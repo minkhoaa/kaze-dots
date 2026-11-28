@@ -234,8 +234,8 @@ pub(crate) fn create_transient_shm_buffer(
     stride: u32,
     fmt: CapturePixelFormat,
 ) -> Option<TransientShmBuffer> {
-    let total = (stride as usize).checked_mul(height as usize)?;
-    if total == 0 {
+    let total = i32::try_from(u64::from(stride) * u64::from(height)).ok()?;
+    if width == 0 || total == 0 || stride < width.checked_mul(4)? {
         return None;
     }
     // SAFETY: `memfd_create` creates a private anonymous CLOEXEC fd; return value checked `>= 0`.
@@ -257,7 +257,7 @@ pub(crate) fn create_transient_shm_buffer(
     let mmap = unsafe { MmapMut::map_mut(&file).ok()? };
     let wl_pool = shm
         .wl_shm()
-        .create_pool(file.as_fd(), total as i32, qh, ScreencopyShmMarker);
+        .create_pool(file.as_fd(), total, qh, ScreencopyShmMarker);
     let wl_buf = wl_pool.create_buffer(
         0,
         width as i32,
@@ -272,7 +272,7 @@ pub(crate) fn create_transient_shm_buffer(
         mmap,
         wl_buf,
         wl_pool,
-        byte_len: total,
+        byte_len: total as usize,
     })
 }
 

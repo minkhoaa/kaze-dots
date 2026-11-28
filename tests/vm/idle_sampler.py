@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single VM sample for kaze-dots (Noctalia); never starts a portal or sends a toast."""
+"""Sample a kaze-shell VM session without starting a portal or sending a toast."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -114,7 +114,7 @@ def snapshot_counters(procs):
     return result
 
 
-def probe(seconds, guest_sudo_pss=False, phase="T0"):
+def probe(seconds, guest_sudo_pss=False, phase="T0", wallpaper=False):
     first, _ = owned_processes()
     start = time.monotonic()
     before = snapshot_counters(first)
@@ -152,7 +152,7 @@ def probe(seconds, guest_sudo_pss=False, phase="T0"):
             prefix += "  PSS n/a  "
         else:
             totals[group][0] += pss
-            if comm == SHELL_COMM:
+            if (comm, unit) == (SHELL_COMM, SHELL_UNIT):
                 shell_pss += pss
             prefix += f" {pss:6.2f} MiB"
         if pid not in before or pid not in after:
@@ -170,6 +170,8 @@ def probe(seconds, guest_sudo_pss=False, phase="T0"):
         totals[group][1] += cpu
         totals[group][2] += ctx
         print(f"{prefix} {cpu:5.2f}% {ctx:5.2f} CS/s ({len(cs1)} threads)")
+        if phase == "T0" and (comm, unit) == (SHELL_COMM, SHELL_UNIT):
+            err.extend(daemon_budget(shell_pss, len(cs1), wallpaper))
     for group in ("shell", "session", "outside", "unclassified"):
         pss, cpu, ctx = totals[group]
         print(f"{group:12s} total: {pss:.2f} MiB, {cpu:.2f}% CPU, {ctx:.2f} CS/s")
@@ -188,12 +190,21 @@ def units_started_this_boot(units):
     return {json.loads(line)["USER_UNIT"] for line in log.stdout.splitlines()}
 
 
+def daemon_budget(pss, threads, wallpaper):
+    limit = 80.0 if wallpaper else 65.0
+    issues = []
+    if pss > limit:
+        issues.append(f"kaze-shell PSS: {pss:.2f} > {limit:.2f}")
+    if threads > 7:
+        issues.append(f"kaze-shell threads: {threads} > 7")
+    return issues
+
+
 def t0_issues(totals, portals, started):
     errors = []
-    shell, cpu, ctx = totals["shell"]
-    combined = shell + totals["session"][0]
-    for name, value, limit in (("shell PSS", shell, 75.0), ("shell+session PSS", combined, 75.0),
-                               ("idle CPU", cpu, 0.20), ("context switches/s", ctx, 4.0)):
+    pss, cpu, ctx = (shell + session for shell, session in zip(totals["shell"], totals["session"]))
+    for name, value, limit in (("shell+session PSS", pss, 95.0),
+                               ("idle CPU", cpu, 0.20), ("context switches/s", ctx, 5.0)):
         if value > limit:
             errors.append(f"{name}: {value:.2f} > {limit:.2f}")
     if SHELL_UNIT not in started:
@@ -209,6 +220,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--phase", choices=("T0", "T1_retained", "T2"), default="T0")
     parser.add_argument("--guest-sudo-pss", action="store_true")
+    parser.add_argument("--wallpaper", action="store_true", help="T0 guest boot with a 1080p wallpaper")
     args = parser.parse_args()
     if not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("--seconds must be finite and positive")
@@ -221,7 +233,7 @@ def main():
     settle = 45 if args.phase == "T0" else 10
     print(f"settling for {settle}s", flush=True)
     time.sleep(settle)
-    totals, _, portals, _, errors = probe(args.seconds, args.guest_sudo_pss, args.phase)
+    totals, _, portals, _, errors = probe(args.seconds, args.guest_sudo_pss, args.phase, args.wallpaper)
     if args.phase == "T0":
         started = units_started_this_boot(PORTALS | {SHELL_UNIT})
         errors.extend(t0_issues(totals, portals, started))

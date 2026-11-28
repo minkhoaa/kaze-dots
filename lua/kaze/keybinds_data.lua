@@ -110,9 +110,9 @@ function M.build(cfg)
             group = "Launchers",
             chord = "SUPER + ALT + T",
             display = "Super + Alt + T",
-            desc = "Open Theme Hub (palettes, styles, wallpaper)",
+            desc = "Open Appearance & Theme Settings",
             kind = "exec",
-            cmd = "kaze-style --hub",
+            cmd = "kaze-shell msg settings-open appearance",
         },
         {
             group = "Launchers",
@@ -120,7 +120,7 @@ function M.build(cfg)
             display = "Super + Shift + W",
             desc = "Open Kaze wallpaper picker",
             kind = "exec",
-            cmd = "sh -c 'dir=\"$HOME/Pictures/Wallpapers\"; f=$(ls -1 \"$dir\" 2>/dev/null | kaze-shell dmenu -p \"Wallpaper > \") && [ -n \"$f\" ] && kaze-shell msg wallpaper-set \"$dir/$f\"'",
+            cmd = "kaze-shell msg launcher-open /wall",
         },
         {
             group = "Launchers",

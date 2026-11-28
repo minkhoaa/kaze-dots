@@ -41,6 +41,7 @@ kaze-lock.workspace = true
 kaze-plugin-rt.workspace = true
 kaze-sys.workspace = true
 kaze-ui.workspace = true
+kaze-wm.workspace = true
 libc.workspace = true
 notify.workspace = true
 serde_json.workspace = true

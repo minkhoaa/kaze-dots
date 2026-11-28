@@ -578,9 +578,9 @@ impl KazeExtension for IslandExtension {
                 DirtyFlags::ISLAND | DirtyFlags::LAYOUT
             }
             SystemEvent::ClockTick(_)
-            | SystemEvent::HyprSynced { .. }
-            | SystemEvent::HyprWorkspaceChanged { .. }
-            | SystemEvent::HyprFocusedMonitor { .. }
+            | SystemEvent::CompositorSynced { .. }
+            | SystemEvent::WorkspaceChanged { .. }
+            | SystemEvent::FocusedMonitorChanged { .. }
             | SystemEvent::DndChanged(_)
             | SystemEvent::NotificationsCountChanged(_) => {
                 if self.is_visible(ctx.state) {

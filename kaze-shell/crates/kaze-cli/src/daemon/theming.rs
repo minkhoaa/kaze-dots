@@ -53,9 +53,9 @@ impl Daemon {
         // and is serialized separately so the compositor and UI stay responsive.
         let enabled = self.state.config.theming.templates.clone();
         if enabled.iter().any(|id| id == "hyprland") {
-            let colors = self.state.palette.for_mode(self.state.theme_mode);
-            let (_, active, inactive, lua) = kaze_core::theme::render_hyprland_lua(colors);
-            self.push_live_hypr_colors(&active, &inactive, &lua);
+            self.wm
+                .backend
+                .theme_borders(self.state.palette.for_mode(self.state.theme_mode));
         }
         let name = self.state.palette.name.clone();
         let job = Job {

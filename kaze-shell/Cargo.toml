@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kaze-core",
+    "crates/kaze-wm",
     "crates/kaze-hypr",
     "crates/kaze-ipc",
     "crates/kaze-sys",
@@ -70,6 +71,7 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 zeroize = { version = "1", features = ["derive"] }
 
 kaze-core = { path = "crates/kaze-core" }
+kaze-wm = { path = "crates/kaze-wm" }
 kaze-hypr = { path = "crates/kaze-hypr" }
 kaze-ipc = { path = "crates/kaze-ipc" }
 kaze-sys = { path = "crates/kaze-sys" }

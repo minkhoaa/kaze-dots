@@ -1,8 +1,10 @@
+mod compositor;
 mod plugins;
 mod settings;
 mod theming;
 mod wallpaper;
 
+use compositor::WmRuntime;
 use calloop::channel;
 use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
@@ -35,7 +37,6 @@ use kaze_ext_settings::SettingsExtension;
 use kaze_ext_switcher::SwitcherExtension;
 use kaze_ext_tray::TrayExtension;
 use kaze_ext_wallpaper::{expand_tilde, validate_wallpaper_file, WallpaperExtension};
-use kaze_hypr::{HyprClient, HyprEvent, ReconnectBackoff};
 use kaze_ipc::{default_socket_path, IpcRequest, IpcResponder, IpcResponse, IpcServer};
 use kaze_plugin_rt::{Command as PluginCommand, PluginStore};
 use kaze_sys::calendar::next_reminder_fire;
@@ -43,6 +44,7 @@ use kaze_sys::hooks::HookRequest;
 use kaze_sys::screentime::ScreenTimeTracker;
 use kaze_sys::{backlight, SysCommand, SysHandle};
 use kaze_ui::UiState;
+use kaze_wm::{Kind as WmKind, WmAction};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use plugins::Plugins;
 use settings::SettingsJobs;
@@ -84,10 +86,7 @@ struct Daemon {
     theme_tx: channel::Sender<ThemeResult>,
     theme_responder: Option<IpcResponder>,
     extensions: Vec<Box<dyn KazeExtension>>,
-    hypr_client: Option<HyprClient>,
-    hypr_token: Option<RegistrationToken>,
-    hypr_backoff: ReconnectBackoff,
-    hypr_reconnect_armed: bool,
+    wm: WmRuntime,
     config_reload_armed: bool,
     timers: HashMap<String, RegistrationToken>,
     pending_dmenu: Option<IpcResponder>,
@@ -234,11 +233,13 @@ impl Daemon {
                 mut windows,
             } => {
                 if windows.is_empty() {
-                    if let Some(ref client) = self.hypr_client {
-                        if let Ok(list) = client.clients(&self.state.monitors) {
-                            windows = list;
-                        }
-                    }
+                    windows = self
+                        .wm
+                        .backend
+                        .windows(&self.state.monitors)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| self.state.windows.clone());
                 }
                 SystemEvent::ScreencopyReady {
                     request_id,
@@ -256,7 +257,7 @@ impl Daemon {
             SystemEvent::OutputRemoved { name } => {
                 self.state.outputs.remove(name);
             }
-            SystemEvent::HyprSynced {
+            SystemEvent::CompositorSynced {
                 monitors,
                 workspaces,
                 active_workspace_id,
@@ -267,7 +268,7 @@ impl Daemon {
                 self.state.active_workspace_id = *active_workspace_id;
                 self.state.focused_monitor = focused_monitor.clone();
             }
-            SystemEvent::HyprWorkspaceChanged { id, .. } => {
+            SystemEvent::WorkspaceChanged { id, .. } => {
                 if *id > 0 {
                     self.state.active_workspace_id = *id;
                     if let Some(ref focused) = self.state.focused_monitor {
@@ -279,7 +280,7 @@ impl Daemon {
                     }
                 }
             }
-            SystemEvent::HyprFocusedMonitor {
+            SystemEvent::FocusedMonitorChanged {
                 monitor,
                 workspace_id,
             } => {
@@ -296,8 +297,16 @@ impl Daemon {
                     }
                 }
             }
-            SystemEvent::HyprConnectionChanged { connected } => {
-                self.state.hypr_connected = *connected;
+            SystemEvent::CompositorConnectionChanged { connected } => {
+                self.state.hypr_connected = *connected && self.state.compositor == WmKind::Hyprland;
+            }
+            SystemEvent::WaylandCompositorChanged => {
+                if self.state.compositor != WmKind::Hyprland
+                    || !self.wm.connected
+                    || self.state.capabilities.window_preview != self.ui.has_toplevel_capture()
+                {
+                    self.sync_compositor();
+                }
             }
             SystemEvent::ClockTick(clock) => {
                 self.state.clock = *clock;
@@ -456,13 +465,11 @@ impl Daemon {
                 let is_sharing = !priv_st.screenshare_apps.is_empty();
                 let mut next = priv_st.clone();
                 if was_sharing != is_sharing {
-                    if let Some(ref client) = self.hypr_client {
-                        client.set_privacy_noscreenshare(
-                            &self.state.config.privacy.hide_on_share,
-                            is_sharing,
-                        );
-                    }
-                    next.noscreenshare_active = is_sharing;
+                    self.wm
+                        .backend
+                        .hide_on_share(&self.state.config.privacy.hide_on_share, is_sharing);
+                    next.noscreenshare_active =
+                        is_sharing && self.state.capabilities.dynamic_layout_rules;
                 } else {
                     next.noscreenshare_active = self.state.privacy.noscreenshare_active;
                 }
@@ -616,10 +623,13 @@ impl Daemon {
             }
             SystemEvent::OutputAdded(_)
             | SystemEvent::OutputRemoved { .. }
-            | SystemEvent::OutputUpdated(_)
-            | SystemEvent::WindowsUpdated { .. } => {
+            | SystemEvent::OutputUpdated(_) => {
+                if self.state.compositor != WmKind::Hyprland || !self.wm.connected {
+                    self.sync_compositor();
+                }
                 self.sync_wallpaper_slideshow();
             }
+            SystemEvent::WindowsUpdated { .. } => self.sync_wallpaper_slideshow(),
             _ => {}
         }
         if matches!(&event, SystemEvent::TimerFired { id } if id == "kaze:solar") {
@@ -714,19 +724,9 @@ impl Daemon {
     fn execute_actions(&mut self, actions: Vec<ShellAction>) {
         for action in actions {
             match action {
-                ShellAction::HyprDispatch(cmd) => {
-                    if let Some(ref client) = self.hypr_client {
-                        let res = if let Some(ws_id) = cmd
-                            .strip_prefix("workspace ")
-                            .and_then(|s| s.trim().parse::<i32>().ok())
-                        {
-                            client.switch_workspace(ws_id)
-                        } else {
-                            client.dispatch(&cmd)
-                        };
-                        if let Err(err) = res {
-                            eprintln!("kaze-shell: hypr dispatch '{cmd}' failed: {err}");
-                        }
+                ShellAction::Wm(action) => {
+                    if let Err(err) = self.perform_wm_action(action) {
+                        eprintln!("kaze-shell: compositor action: {err}");
                     }
                 }
                 ShellAction::SpawnCommand { program, args } => {
@@ -1050,7 +1050,9 @@ impl Daemon {
                 }
                 ShellAction::SetOutputsDpms(on) => {
                     self.state.outputs_dpms_off = !on;
-                    self.ui.set_outputs_dpms(on);
+                    if !self.ui.set_outputs_dpms(on) && self.wm.connected {
+                        let _ = self.wm.backend.output_power(on);
+                    }
                     let _ = self.wayland_conn.flush();
                 }
                 ShellAction::ReleaseSleepInhibitor => {
@@ -1470,19 +1472,6 @@ impl Daemon {
         }
     }
 
-    fn push_live_hypr_colors(&self, active: &str, inactive: &str, eval_lua: &str) {
-        let Some(ref client) = self.hypr_client else {
-            return;
-        };
-        let eval_ok = client
-            .eval(eval_lua)
-            .is_ok_and(|resp| !resp.contains("unknown request") && !resp.contains("error"));
-        if !eval_ok {
-            let _ = client.keyword("general:col.active_border", active);
-            let _ = client.keyword("general:col.inactive_border", inactive);
-        }
-    }
-
     fn apply_layout_preset(&mut self, preset: LayoutPreset, persist: bool) -> Result<(), String> {
         self.state.layout_preset = preset;
         if persist {
@@ -1492,18 +1481,14 @@ impl Daemon {
                 }
             }
         }
-        self.push_live_hypr_layout(preset);
+        self.push_compositor_layout(preset);
         self.dispatch_system_event(SystemEvent::LayoutPresetChanged(preset));
         Ok(())
     }
 
-    fn push_live_hypr_layout(&self, preset: LayoutPreset) {
-        let Some(ref client) = self.hypr_client else {
-            return;
-        };
-        let geom = preset.hypr_geometry();
-        if let Err(err) = client.apply_layout_geometry(&geom) {
-            eprintln!("kaze-shell: applying Hyprland layout geometry failed: {err}");
+    fn push_compositor_layout(&self, preset: LayoutPreset) {
+        if let Err(err) = self.wm.backend.apply_layout(preset) {
+            eprintln!("kaze-shell: applying compositor layout geometry failed: {err}");
         }
     }
 
@@ -1861,6 +1846,32 @@ impl Daemon {
             "plugin" | "plugins-list" | "plugins-reload" | "plugins-refresh" => self.plugin_ipc(&req.cmd, &req.args),
             "greeter-source" if req.args.is_empty() => IpcResponse::ok_data("public greeter inputs", serde_json::json!(kaze_greeter::SyncSource::from_state(&self.state))),
             "ping" => IpcResponse::ok("pong"),
+            "workspace-switch" | "window-focus" | "window-close" => {
+                let action = match req.args.as_slice() {
+                    [id] if req.cmd == "workspace-switch" => id
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|id| {
+                            *id > 0 && (self.state.compositor == WmKind::Hyprland
+                                || self.state.workspaces.iter().any(|ws| ws.id == *id))
+                        })
+                        .map(WmAction::Workspace),
+                    [address] if self.state.windows.iter().any(|w| w.address == *address) => {
+                        Some(if req.cmd == "window-focus" {
+                            WmAction::Focus(address.clone())
+                        } else {
+                            WmAction::Close(address.clone())
+                        })
+                    },
+                    _ => None,
+                };
+                match action.map(|action| self.perform_wm_action(action)) {
+                    Some(Ok(true)) => IpcResponse::ok("ok"),
+                    Some(Err(err)) => IpcResponse::err(err),
+                    Some(Ok(false)) => IpcResponse::err("compositor action unavailable"),
+                    None => IpcResponse::err("expected a workspace or window id"),
+                }
+            }
             "wallpaper-transition" => {
                 use kaze_core::config::WallpaperTransition;
                 match req.args.first().map(|fx| WallpaperTransition::parse(fx)) {
@@ -2381,6 +2392,14 @@ impl Daemon {
                 data["overview_backdrop"] = serde_json::json!(self.ui.overview_backdrop_enabled());
                 data["template_status"] = serde_json::json!(self.theme_jobs.statuses());
                 data["plugins"] = serde_json::json!(self.state.plugin_info.values().collect::<Vec<_>>());
+                data["compositor"] = serde_json::json!({
+                    "detected": self.state.compositor,
+                    "socket_connected": self.wm.connected,
+                    "capabilities": self.state.capabilities,
+                });
+                data["workspaces"] = serde_json::json!(self.state.workspaces);
+                data["windows"] = serde_json::json!(self.state.windows.iter().take(48).map(|w| serde_json::json!({"address":w.address,"app_id":w.class,"workspace":w.workspace_id,"output":w.monitor})).collect::<Vec<_>>());
+                data["active_window_address"] = serde_json::json!(self.state.active_window_address);
                 if let Some(obj) = data.as_object_mut() {
                     obj.insert(
                         "locale".into(),
@@ -2505,231 +2524,6 @@ impl Daemon {
             }
         };
         responder.send(&resp);
-    }
-
-    fn connect_hypr_socket2(&mut self) {
-        if self.hypr_client.is_none() {
-            self.hypr_client = HyprClient::from_env().ok();
-        }
-        let Some(ref client) = self.hypr_client else {
-            self.schedule_hypr_reconnect();
-            return;
-        };
-
-        if let Some(old_token) = self.hypr_token.take() {
-            self.loop_handle.remove(old_token);
-        }
-
-        match client.connect_event_stream() {
-            Ok(stream) => {
-                let source = Generic::new(stream, Interest::READ, Mode::Level);
-                match self
-                    .loop_handle
-                    .insert_source(source, |_readiness, stream, daemon| {
-                        // SAFETY: only reads from the existing socket FD without replacing or dropping it.
-                        let stream_mut = unsafe { stream.get_mut() };
-                        match stream_mut.read_events() {
-                            Ok(Some(events)) => {
-                                daemon.process_hypr_events(events);
-                                Ok(PostAction::Continue)
-                            }
-                            Ok(None) => {
-                                eprintln!("kaze-shell: Hyprland socket2 EOF; scheduling reconnect");
-                                daemon.on_hypr_disconnected();
-                                Ok(PostAction::Remove)
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "kaze-shell: Hyprland socket2 error ({err}); scheduling reconnect"
-                                );
-                                daemon.on_hypr_disconnected();
-                                Ok(PostAction::Remove)
-                            }
-                        }
-                    }) {
-                    Ok(token) => {
-                        self.hypr_token = Some(token);
-                        self.hypr_backoff.reset();
-                        self.dispatch_system_event(SystemEvent::HyprConnectionChanged {
-                            connected: true,
-                        });
-                        self.sync_hypr_snapshot();
-                    }
-                    Err(err) => {
-                        eprintln!("kaze-shell: failed inserting Hyprland source: {err}");
-                        self.schedule_hypr_reconnect();
-                    }
-                }
-            }
-            Err(_) => {
-                self.schedule_hypr_reconnect();
-            }
-        }
-    }
-
-    fn on_hypr_disconnected(&mut self) {
-        self.hypr_token = None;
-        self.dispatch_system_event(SystemEvent::HyprConnectionChanged { connected: false });
-        self.schedule_hypr_reconnect();
-    }
-
-    fn schedule_hypr_reconnect(&mut self) {
-        if self.hypr_reconnect_armed {
-            return;
-        }
-        self.hypr_reconnect_armed = true;
-        let delay = self.hypr_backoff.next_delay();
-        let timer = Timer::from_duration(delay);
-        if self
-            .loop_handle
-            .insert_source(timer, |_, _, daemon| {
-                daemon.hypr_reconnect_armed = false;
-                daemon.connect_hypr_socket2();
-                TimeoutAction::Drop
-            })
-            .is_err()
-        {
-            self.hypr_reconnect_armed = false;
-        }
-    }
-
-    fn sync_hypr_snapshot(&mut self) {
-        let (snap_res, kbd_raw) = {
-            let Some(ref client) = self.hypr_client else {
-                return;
-            };
-            (client.snapshot(), client.active_keyboard_layout())
-        };
-        match snap_res {
-            Ok(snap) => {
-                self.dispatch_system_event(SystemEvent::HyprSynced {
-                    monitors: snap.monitors,
-                    workspaces: snap.workspaces,
-                    active_workspace_id: snap.active_workspace_id,
-                    focused_monitor: snap.focused_monitor,
-                });
-            }
-            Err(err) => {
-                eprintln!("kaze-shell: Hyprland snapshot failed: {err}");
-            }
-        }
-        self.sync_hypr_windows();
-        if let Some(raw) = kbd_raw {
-            if self.state.keyboard.layout_raw != raw {
-                self.dispatch_system_event(SystemEvent::KeyboardLayoutChanged {
-                    raw_name: raw,
-                    source: "hypr".to_string(),
-                });
-            }
-        }
-    }
-
-    fn sync_hypr_windows(&mut self) {
-        let Some(ref client) = self.hypr_client else {
-            return;
-        };
-        let Ok(windows) = client.clients(&self.state.monitors) else {
-            return;
-        };
-        let active_address = client.active_window_address();
-        let fullscreen_outputs: Vec<String> = windows
-            .iter()
-            .filter(|w| w.fullscreen && !w.monitor.is_empty())
-            .map(|w| w.monitor.clone())
-            .collect();
-        self.dispatch_system_event(SystemEvent::WindowsUpdated {
-            windows,
-            active_address,
-            fullscreen_outputs,
-        });
-    }
-
-    fn process_hypr_events(&mut self, events: Vec<HyprEvent>) {
-        let mut need_resync = false;
-        let mut need_windows_sync = false;
-        let mut config_reloaded = false;
-        for ev in events {
-            if ev.requires_full_resync() {
-                need_resync = true;
-            }
-            match ev {
-                HyprEvent::WorkspaceV2 { id, name } => {
-                    self.dispatch_system_event(SystemEvent::HyprWorkspaceChanged { id, name });
-                }
-                HyprEvent::Workspace { name } => {
-                    if let Ok(id) = name.parse::<i32>() {
-                        self.dispatch_system_event(SystemEvent::HyprWorkspaceChanged { id, name });
-                    } else {
-                        need_resync = true;
-                    }
-                }
-                HyprEvent::FocusedMonV2 {
-                    monitor,
-                    workspace_id,
-                } => {
-                    self.dispatch_system_event(SystemEvent::HyprFocusedMonitor {
-                        monitor,
-                        workspace_id: Some(workspace_id),
-                    });
-                }
-                HyprEvent::FocusedMon {
-                    monitor,
-                    workspace_name,
-                } => {
-                    self.dispatch_system_event(SystemEvent::HyprFocusedMonitor {
-                        monitor,
-                        workspace_id: workspace_name.parse::<i32>().ok(),
-                    });
-                }
-                HyprEvent::WindowChanged
-                | HyprEvent::ActiveWindow { .. }
-                | HyprEvent::ActiveWindowV2 { .. }
-                | HyprEvent::Fullscreen { .. } => {
-                    need_windows_sync = true;
-                }
-                HyprEvent::ActiveLayout { layout, .. } => {
-                    self.dispatch_system_event(SystemEvent::KeyboardLayoutChanged {
-                        raw_name: layout,
-                        source: "hypr".to_string(),
-                    });
-                }
-                HyprEvent::Other { kind, data }
-                    if kind == "custom" && data == "kaze-overview:on" =>
-                {
-                    self.set_overview_backdrop(true);
-                }
-                HyprEvent::Other { kind, data }
-                    if kind == "custom" && data == "kaze-overview:off" =>
-                {
-                    self.set_overview_backdrop(false);
-                }
-                HyprEvent::ConfigReloaded => {
-                    config_reloaded = true;
-                }
-                HyprEvent::Screencast { active, .. } => {
-                    if let Some(ref sys) = self.sys {
-                        sys.send(SysCommand::HyprScreencastUpdate(active));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if need_resync {
-            self.sync_hypr_snapshot();
-        } else if need_windows_sync {
-            self.sync_hypr_windows();
-        }
-        if config_reloaded {
-            let colors = self.state.palette.for_mode(self.state.theme_mode);
-            let (_, active, inactive, eval_lua) = kaze_core::theme::render_hyprland_lua(colors);
-            self.push_live_hypr_colors(&active, &inactive, &eval_lua);
-            if self.state.layout_preset != LayoutPreset::Omarchy
-                || self.layout_state_file.as_ref().is_some_and(|p| p.exists())
-            {
-                self.push_live_hypr_layout(self.state.layout_preset);
-            }
-        }
     }
 
     fn sync_config_symlink_watch(&mut self) {
@@ -2883,6 +2677,14 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
 
     let layout_state_file = layout_state_path().ok();
     let mut state = AppState::new(config);
+    state.compositor = kaze_wm::detect(state.config.compositor.backend);
+    if state.config.compositor.backend.is_none()
+        && state.compositor == WmKind::Generic
+        && ui.has_dwl_workspace()
+    {
+        state.compositor = WmKind::Dwl;
+    }
+    let wm = WmRuntime::new(state.compositor);
     state.desktop_apps = scan_applications();
     ui.set_accessibility(
         state.effective_font_scale,
@@ -2962,10 +2764,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         theme_tx,
         theme_responder: None,
         extensions,
-        hypr_client: HyprClient::from_env().ok(),
-        hypr_token: None,
-        hypr_backoff: ReconnectBackoff::default(),
-        hypr_reconnect_armed: false,
+        wm,
         config_reload_armed: false,
         timers: HashMap::new(),
         pending_dmenu: None,
@@ -3088,7 +2887,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         eprintln!("kaze-shell: initial template apply warning: {err}");
     }
     if has_persisted_layout || daemon.state.layout_preset != LayoutPreset::Omarchy {
-        daemon.push_live_hypr_layout(daemon.state.layout_preset);
+        daemon.push_compositor_layout(daemon.state.layout_preset);
     }
     for ev in initial_events {
         daemon.dispatch_system_event(ev);
@@ -3097,7 +2896,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     if daemon.plugins.store.is_some() { let _ = daemon.refresh_plugins(None); }
     daemon.sync_solar_schedule(false);
     daemon.sync_wave2_services();
-    daemon.connect_hypr_socket2();
+    daemon.connect_compositor();
     daemon.fire_hook("started", None, None, None);
 
     event_loop

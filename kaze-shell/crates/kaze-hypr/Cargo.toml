@@ -9,5 +9,6 @@ workspace = true
 
 [dependencies]
 kaze-core.workspace = true
+kaze-wm.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -6,8 +6,12 @@
   Return errors at config and protocol boundaries; a bad reload must leave the active config in use.
 - Register Wayland, socket readiness, timers and channels on the daemon's single
   [`calloop` loop](crates/kaze-cli/src/daemon.rs). Reuse the shared filesystem watcher and system-service channel.
-- Keep the Hyprland event stream non-blocking. On EOF, remove the source and reconnect with backoff;
-  take a fresh snapshot on reconnect rather than polling for workspace or monitor changes.
+- Keep [compositor integration](crates/kaze-wm/src/lib.rs) behind `CompositorBackend` and typed `WmAction`s.
+  Reflect available operations in `inspect`; keep compositor-specific commands out of extensions.
+- Register non-blocking compositor streams on `calloop`. On EOF, clear native state and fall back to
+  available Wayland protocols; reconnect with backoff and a fresh snapshot, never polling for state.
+- Prefer `ext-workspace-v1` and wlroots foreign toplevel when available. Preserve Hyprland's native
+  workspace/address IDs and geometry for display/sharing. See the [backend matrix](../docs/kaze-shell-compositors.md).
 - Keep the [IPC listener](crates/kaze-ipc/src/lib.rs) non-blocking and frames size-limited.
   Bound synchronous reads/writes; defer the responder when waiting for user input, as `dmenu` does.
 - Keep framing independent of command behavior. Test wire changes at both ends with a private socket.

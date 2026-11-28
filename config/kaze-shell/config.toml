@@ -21,6 +21,11 @@ enabled = true # Installed plugins are disabled until explicitly enabled.
 enabled = false # Check the public bundle in doctor; this does not install greetd.
 # avatar = "/home/me/.face"
 
+[compositor]
+# Auto-detected at daemon startup. Override with hyprland, niri, sway, scroll,
+# labwc, mango, dwl, umbriel, or generic. Changes apply at the next login.
+# backend = "generic"
+
 [bar]
 enabled = true
 position = "left"

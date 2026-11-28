@@ -1183,6 +1183,12 @@ pub struct GreeterConfig {
     pub avatar: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CompositorConfig {
+    pub backend: Option<crate::compositor::CompositorKind>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
@@ -1220,6 +1226,7 @@ pub struct Config {
     pub canvas: CanvasConfig,
     pub plugins: PluginConfig,
     pub greeter: GreeterConfig,
+    pub compositor: CompositorConfig,
     pub widget: BTreeMap<String, WidgetInstanceConfig>,
 }
 
@@ -1885,6 +1892,8 @@ fn is_optional_config_key(full: &str) -> bool {
             | "wallpaper.path"
             | "wallpaper.directory"
             | "capture.save_dir"
+            | "compositor.backend"
+            | "greeter.avatar"
             | "hooks.started"
             | "hooks.stopping"
             | "hooks.wallpaper_changed"

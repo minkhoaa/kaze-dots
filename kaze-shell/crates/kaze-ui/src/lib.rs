@@ -1,12 +1,14 @@
 #![deny(clippy::unwrap_used)]
 
 pub mod data_control;
+mod dwl;
 pub mod idle_power;
 pub mod render;
 pub mod screencopy;
 mod toplevel;
 pub mod toplevel_capture;
 mod wallpaper;
+mod wm;
 
 use wallpaper::WallpaperBackgrounds;
 
@@ -179,6 +181,7 @@ pub struct UiState {
     idle_power: IdlePowerState,
     screencopy: ScreencopyState,
     toplevel_capture: ToplevelCaptureState,
+    wm: wm::WaylandWm,
     pending_events: Vec<SystemEvent>,
 }
 
@@ -215,8 +218,15 @@ impl UiState {
             .ok();
         let data_control = if greeter { DataControlState::default() } else { DataControlState::bind_globals(&globals, &qh) };
         let idle_power = IdlePowerState::bind_globals(&globals, &qh);
-        let screencopy = ScreencopyState::bind_globals(&globals, &qh);
-        let toplevel_capture = ToplevelCaptureState::bind_globals(&globals, &qh);
+        let (screencopy, toplevel_capture, wm) = if greeter {
+            Default::default()
+        } else {
+            (
+                ScreencopyState::bind_globals(&globals, &qh),
+                ToplevelCaptureState::bind_globals(&globals, &qh),
+                wm::WaylandWm::bind(&globals, &qh),
+            )
+        };
 
         let viewporter = globals.bind(&qh, 1..=1, ()).ok();
         let state = Self {
@@ -258,6 +268,7 @@ impl UiState {
             idle_power,
             screencopy,
             toplevel_capture,
+            wm,
             pending_events: Vec::new(),
         };
 
@@ -710,6 +721,9 @@ impl UiState {
     }
 
     fn remove_surface(&mut self, id: &str) {
+        if id == "switcher" {
+            self.toplevel_capture.clear_in_flight();
+        }
         self.anim_clock.stop(id);
         if let Some(surface) = self.surfaces.remove(id) {
             let obj_id = surface.surface_id_obj();
@@ -1116,9 +1130,10 @@ impl OutputHandler for UiState {
     fn new_output(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
+        self.wm.dwl.add(qh, output.clone());
         let obj_id = output.id();
         let extracted = self.extract_output_info(&output);
         let (info, refresh_mhz) = match extracted {
@@ -1190,6 +1205,7 @@ impl OutputHandler for UiState {
         output: wl_output::WlOutput,
     ) {
         let obj_id = output.id();
+        self.wm.dwl.remove(&obj_id);
         if let Some(tracked) = self.outputs_by_obj.remove(&obj_id) {
             if let Some(info) = tracked.info {
                 let is_current = self

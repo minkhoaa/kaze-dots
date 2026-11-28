@@ -497,9 +497,9 @@ impl KazeExtension for DockExtension {
                 DirtyFlags::DOCK | DirtyFlags::LAYOUT
             }
             SystemEvent::WindowsUpdated { .. }
-            | SystemEvent::HyprSynced { .. }
-            | SystemEvent::HyprWorkspaceChanged { .. }
-            | SystemEvent::HyprFocusedMonitor { .. }
+            | SystemEvent::CompositorSynced { .. }
+            | SystemEvent::WorkspaceChanged { .. }
+            | SystemEvent::FocusedMonitorChanged { .. }
             | SystemEvent::SessionLockRequested
             | SystemEvent::SessionUnlockRequested
             | SystemEvent::LockWorkerCommitted
@@ -901,7 +901,7 @@ fn activate_or_launch_dock_app(ctx: &mut ShellContext, app_id: &str) {
     let Some(entry) = entries.into_iter().find(|e| e.app_id == app_id) else {
         return;
     };
-    if !entry.window_addrs.is_empty() {
+    if ctx.state.capabilities.window_focus && !entry.window_addrs.is_empty() {
         let next_addr = match ctx.state.active_window_address.as_deref() {
             Some(cur) => {
                 if let Some(pos) = entry.window_addrs.iter().position(|a| a == cur) {
@@ -912,9 +912,7 @@ fn activate_or_launch_dock_app(ctx: &mut ShellContext, app_id: &str) {
             }
             None => &entry.window_addrs[0],
         };
-        ctx.push_action(ShellAction::HyprDispatch(format!(
-            "focuswindow address:{next_addr}"
-        )));
+        ctx.push_action(ShellAction::Wm(kaze_core::compositor::WmAction::Focus(next_addr.clone())));
     } else if let Some(ref d) = entry.desktop {
         if let Some((program, args)) = d.build_command() {
             ctx.push_action(ShellAction::SpawnDetachedApp { program, args });
@@ -989,9 +987,7 @@ fn handle_menu_click(
         }
     } else if target_id == "dockmenu:close" {
         for addr in &menu.entry.window_addrs {
-            ctx.push_action(ShellAction::HyprDispatch(format!(
-                "closewindow address:{addr}"
-            )));
+            ctx.push_action(ShellAction::Wm(kaze_core::compositor::WmAction::Close(addr.clone())));
         }
     } else if let Some(act_id) = target_id.strip_prefix("dockmenu:act:") {
         if let Some(ref d) = menu.entry.desktop {
@@ -1162,7 +1158,7 @@ fn build_dock_menu_surface(
         },
         primary,
     ));
-    if !menu.entry.window_addrs.is_empty() {
+    if state.capabilities.window_close && !menu.entry.window_addrs.is_empty() {
         let label = if menu.entry.window_addrs.len() > 1 {
             format!("Close All ({})", menu.entry.window_addrs.len())
         } else {
@@ -1477,7 +1473,7 @@ mod tests {
         )));
         assert!(!ctx.actions.iter().any(|a| matches!(
             a,
-            ShellAction::SpawnDetachedApp { .. } | ShellAction::HyprDispatch(_)
+            ShellAction::SpawnDetachedApp { .. } | ShellAction::Wm(_)
         )));
     }
 }

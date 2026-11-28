@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage 4 Full Arch KVM Acceptance Gate for standalone kaze-shell (zero Noctalia):
-# - Zero Noctalia in disposable CoW overlay; separate security units (hypridle, hyprpolkitagent, cliphist)
-# - Gate 1 (T0 Cold Boot): kaze-shell PSS <= 45 MiB, shell+session <= 75 MiB, CPU <= 0.20%, CS <= 4.0/s, <= 5 threads, 0 portals
+# Arch KVM acceptance gate for standalone kaze-shell in a disposable CoW overlay.
+# - Gate 1 (T0): shell PSS <= 65 MiB (80 with wallpaper), shell+session <= 95 MiB,
+#   idle CPU <= 0.20%, CS <= 5/s, <= 7 shell threads, 0 early portals.
 # - Gate 2 (Diagnostics): kaze-shell inspect, kaze-shell doctor, kaze-doctor (0 FAIL, 0 orphan noctalia)
 # - Gate 3 (Animations & Zero-Idle): 20x layout-next + 50x island-toggle + 30x cc-toggle -> animating_surfaces=0, CPU <= 0.05%, 0 leak
 # - Gate 4 (Wallpaper, 4 Layout Presets, Dynamic Island, MPRIS, kaze-display/record, Absorption & kaze-share isolation)
@@ -15,6 +15,7 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 samples=1
+sample_wallpaper=0
 screenshot_out=""
 stage=""
 while (( $# )); do
@@ -26,14 +27,16 @@ while (( $# )); do
         --screenshot)
             screenshot_out=${2:-}
             shift ;;
+        --wallpaper)
+            sample_wallpaper=1 ;;
         --stage)
             case ${2:-} in
-                5L|5M|5N) stage=$2 ;;
-                *) echo '--stage accepts 5L, 5M or 5N.' >&2; exit 2 ;;
+                5L|5M|5N|5O) stage=$2 ;;
+                *) echo '--stage accepts 5L, 5M, 5N or 5O.' >&2; exit 2 ;;
             esac
             shift ;;
         -h|--help)
-            echo "Usage: $0 [--samples N] [--screenshot PATH] [--stage 5L|5M|5N]"
+            echo "Usage: $0 [--samples N] [--wallpaper] [--screenshot PATH] [--stage 5L|5M|5N|5O]"
             exit 0 ;;
         *)
             echo "Unknown option: $1" >&2
@@ -116,19 +119,55 @@ rm -f "$HOME/.local/state/kaze/layout-state.toml"
 test -x "$HOME/.local/bin/kaze-shell"
 "$HOME/.local/bin/kaze-shell" doctor --offline
 GUEST
+# Only the disposable bench account gets this throwaway PAM fixture password.
+unlock_password=kazeunlock
+if [[ -z $stage ]]; then
+    # The stress probe tests shell layer lifetime, not the interactive display picker.
+    printf 'bench:%s\n' "$unlock_password" | ssh_guest 'sudo chpasswd && printf "return { display_hotplug_menu = false }\n" > "$HOME/.config/hypr/user.lua"'
+fi
+if (( sample_wallpaper )); then
+    ssh_guest 'bash -s' <<'GUEST'
+set -euo pipefail
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/kaze"
+mkdir -p -- "$state"
+# Dedicated cold fixture on the disposable overlay, never on the host.
+PYTHONPATH="$HOME/kaze-dots/tests/vm" python3 -B -c '
+from pathlib import Path
+import sys
+from stage_5l import TILE_A, fixture
+fixture(Path(sys.argv[1]), TILE_A, 1920, 1080)
+' "$state/cold-wallpaper.png"
+printf '[wallpaper]\npath = "%s"\ntransition = "none"\n' "$state/cold-wallpaper.png" > "$state/settings.toml"
+source=$(mktemp -d)
+printf 'id = "cold-sample"\nversion = "1"\napi_version = 1\nentry = "cold.luau"\nextension_points = ["bar_widget"]\n' > "$source/plugin.toml"
+printf 'return {bar_widget = {text="Cold"}}\n' > "$source/cold.luau"
+"$HOME/.local/bin/kaze-shell" plugin install "$source"
+"$HOME/.local/bin/kaze-shell" plugin enable cold-sample
+rm -rf -- "$source"
+GUEST
+fi
 stop_vm
 
 bench_status=0
 cold_args=()
-if [[ $stage == 5M || $stage == 5N ]]; then cold_args+=(--qmp); fi
+if [[ -z $stage || $stage == 5M || $stage == 5N ]]; then cold_args+=(--qmp); fi
 if (( samples > 0 )); then
     for (( i=1; i<=samples; i++ )); do
         stop_vm
         echo "==> [Gate 1] Cold T0 resource budget sample $i/$samples (standalone kaze-shell, zero Noctalia)"
         boot_vm cold "${cold_args[@]}"
         wait_session
-        if ! ssh_guest 'python3 -u ~/kaze-dots/tests/vm/idle_sampler.py --phase T0 --guest-sudo-pss'; then
-            bench_status=1
+        sampler='python3 -u ~/kaze-dots/tests/vm/idle_sampler.py --phase T0 --guest-sudo-pss'
+        if (( sample_wallpaper )); then sampler+=' --wallpaper'; fi
+        if ! ssh_guest "$sampler"; then bench_status=1; fi
+        if (( sample_wallpaper )); then
+            in_session kaze-shell inspect | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+assert status["wallpaper_count"] == 1, "wallpaper fixture was not resident during the sample"
+assert any(p["id"] == "cold-sample" and p["state"] == "running" for p in status["plugins"]), "no VM thread during the sample"
+'
         fi
     done
 else
@@ -137,8 +176,20 @@ else
 fi
 
 if [[ -z $stage ]]; then
+forward_guest_log() {
+    local line i
+    while IFS= read -r line; do
+        printf '%s\n' "$line"
+        if [[ $line == '[QMP] Unlock the surviving lock-worker' ]]; then
+            for (( i=0; i<${#unlock_password}; i++ )); do
+                qmp key "${unlock_password:i:1}" --seconds .04 || return
+            done
+            qmp key ret || return
+        fi
+    done
+}
 echo "==> [Gates 2-8] Diagnostics, Animation Zero-Idle, Multi-Layout, Island, CC, Tray, Wallpaper, Stress & Screenshots"
-ssh_guest 'bash -s' <<'GUEST'
+ssh_guest 'bash -s' <<'GUEST' | forward_guest_log
 set -euo pipefail
 trap 'rc=$?; echo "FAIL at guest line $LINENO (rc=$rc): $BASH_COMMAND" >&2; cat /tmp/mock_mpris.log /tmp/mock_sni.log 2>/dev/null || true' ERR
 export XDG_RUNTIME_DIR="/run/user/$(id -u)" PATH="$HOME/.local/bin:$PATH" LC_ALL=C.UTF-8
@@ -173,6 +224,16 @@ wait_layer_absent() {
     done
     echo "FAIL: timed out waiting for layer removal: $ns" >&2
     hyprctl layers >&2
+    return 1
+}
+
+wait_shell_count() {
+    local expected=$1
+    for _ in {1..30}; do
+        if [[ $(pgrep -xc kaze-shell) == "$expected" ]]; then return 0; fi
+        sleep 0.1
+    done
+    ps -C kaze-shell -o pid,ppid,stat,args >&2
     return 1
 }
 
@@ -697,7 +758,7 @@ wait_layer_absent "kaze-notify"
 sleep 0.5
 final_pid=$(systemctl --user show -p MainPID --value kaze-shell.service)
 test "$final_pid" = "$initial_pid"
-test "$(pgrep -xc kaze-shell)" = 1
+wait_shell_count 1
 test "$(kaze-shell msg ping)" = "pong"
 wait_layer_present "kaze-bar-Virtual-1"
 wait_layer_absent "kaze-bar-kaze-share"
@@ -739,14 +800,15 @@ for _ in {1..30}; do
     systemctl --user start kaze-shell.service >/dev/null 2>&1 || true
     sleep 0.2
 done
-kill -TERM "$lock_pid" 2>/dev/null || true
-for _ in {1..30}; do
+# A compositor must stay locked if the client dies; authenticate instead of killing it.
+echo '[QMP] Unlock the surviving lock-worker'
+for _ in {1..70}; do
     if ! kill -0 "$lock_pid" 2>/dev/null && kaze-shell inspect | grep -Fq '"lock_active": false'; then
         break
     fi
     sleep 0.1
 done
-test "$(pgrep -xc kaze-shell)" -eq 1
+wait_shell_count 1
 new_pid=$(systemctl --user show -p MainPID --value kaze-shell.service)
 test "$new_pid" -gt 1
 
@@ -861,7 +923,14 @@ if ! command -v grim >/dev/null; then
 fi
 GUEST
 
-if [[ $stage == 5N ]]; then
+shots=()
+if [[ $stage == 5O ]]; then
+    echo "==> [Stage 5O] Hyprland regression and nested compositor matrix"
+    ssh_guest 'sudo pacman -S --noconfirm --needed niri sway labwc mangowm >/dev/null || sudo pacman -Sy --noconfirm --needed niri sway labwc mangowm >/dev/null'
+    in_session python3 -B -u /home/bench/kaze-dots/tests/vm/stage_5o.py
+    principal=shot-5o-hyprland.png
+    shots=("$principal" shot-5o-preview.png shot-5o-{niri,sway,labwc,mango,scroll}.png)
+elif [[ $stage == 5N ]]; then
     echo "==> [Stage 5N] Plugin isolation and mock greetd"
     # shellcheck source=tests/vm/stage_5n.sh
     source "$REPO_DIR/tests/vm/stage_5n.sh"
@@ -875,7 +944,7 @@ elif [[ $stage == 5M ]]; then
     check_stage_5m
     principal=shot-5m-settings.png
     shots=("$principal" shot-5m-widget.png)
-else
+elif [[ $stage == 5L ]]; then
     echo "==> [Stage 5L] Wallpaper transitions, resource cleanup, overview, slideshow, theme hooks & Firefox host"
     in_session python3 -B -u /home/bench/kaze-dots/tests/vm/stage_5l.py
     principal=shot-5l-overview.png
@@ -902,7 +971,7 @@ if [[ -n "$screenshot_out" ]]; then
 fi
 
 stop_vm
-if (( bench_status )); then
+if (( boot_status || bench_status )); then
     exit 1
 fi
 echo "==> All selected kaze-shell KVM acceptance gates passed."

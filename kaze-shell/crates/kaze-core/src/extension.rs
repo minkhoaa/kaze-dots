@@ -2,6 +2,7 @@ use bitflags::bitflags;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::compositor::WmAction;
 use crate::config::SettingEdit;
 use crate::i18n::Locale;
 use crate::layout::LayoutPreset;
@@ -96,23 +97,24 @@ pub enum SystemEvent {
     OutputRemoved {
         name: String,
     },
-    HyprSynced {
+    CompositorSynced {
         monitors: Vec<MonitorState>,
         workspaces: Vec<WorkspaceState>,
         active_workspace_id: i32,
         focused_monitor: Option<String>,
     },
-    HyprWorkspaceChanged {
+    WorkspaceChanged {
         id: i32,
         name: String,
     },
-    HyprFocusedMonitor {
+    FocusedMonitorChanged {
         monitor: String,
         workspace_id: Option<i32>,
     },
-    HyprConnectionChanged {
+    CompositorConnectionChanged {
         connected: bool,
     },
+    WaylandCompositorChanged,
     ClockTick(ClockTime),
     FrameTick {
         surface_id: String,
@@ -386,7 +388,7 @@ pub struct PolkitRequest {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShellAction {
-    HyprDispatch(String),
+    Wm(WmAction),
     SpawnCommand {
         program: String,
         args: Vec<String>,

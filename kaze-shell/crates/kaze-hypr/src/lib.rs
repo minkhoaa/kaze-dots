@@ -1,3 +1,5 @@
+mod wm;
+
 use kaze_core::{HyprGeometrySpec, MonitorState, WindowGeometry, WorkspaceState};
 use serde::Deserialize;
 use std::env;

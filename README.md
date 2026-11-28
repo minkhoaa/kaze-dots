@@ -93,7 +93,12 @@ Switch live anytime with `Super + Shift + I` or `kaze-style <preset>` (0 extra d
 
 ## Benchmarks
 
-Measured in an isolated clean Arch Linux KVM guest (`1920×1080`, VirGL 3D, `Hyprland 0.57.2`, `Noctalia 5.6.0`, `Foot 1.28.0`) using [tests/vm/idle_sampler.py](tests/vm/idle_sampler.py) at **T0** (cold boot → 45s settle → 60s sampling window before any interactive probe). Reproduce locally with `./tests/vm/verify.sh --samples 3` (protocol in [docs/specs/05-verification-and-benchmarks.md](docs/specs/05-verification-and-benchmarks.md)).
+For the native shell, see the [compositor guide](docs/kaze-shell-compositors.md) and
+[VM verification protocol](docs/specs/05-verification-and-benchmarks.md).
+
+The table below is the historical Noctalia 5.6.0 baseline (not a measurement of `kaze-shell`).
+It used Arch Linux KVM at 1920×1080, VirGL, Hyprland 0.57.2 and Foot 1.28.0, with
+45 seconds of settle time and 60 seconds of sampling before interactive checks.
 
 | Metric | Budget (`minimal`) | Measured (`minimal`, steady-state)\* | Measured (`full`)\*\* |
 | --- | --- | --- | --- |

@@ -11,6 +11,8 @@ use kaze_core::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use widgets::{build_widget_visuals, render_visualizer, resolve_widget, WidgetVisual};
 
+use kaze_core::compositor::{CompositorKind, WmAction};
+
 const GHOST_PEEK_TIMER_ID: &str = "bar:ghost-peek-hide";
 const GHOST_PEEK_MS: u64 = 2500;
 const EXEC_TIMER_PREFIX: &str = "bar:exec:";
@@ -523,15 +525,15 @@ impl KazeExtension for BarExtension {
                 self.sync_demand(ctx);
                 DirtyFlags::BAR | DirtyFlags::LAYOUT
             }
-            SystemEvent::HyprSynced { .. }
-            | SystemEvent::HyprWorkspaceChanged { .. }
-            | SystemEvent::HyprFocusedMonitor { .. }
+            SystemEvent::CompositorSynced { .. }
+            | SystemEvent::WorkspaceChanged { .. }
+            | SystemEvent::FocusedMonitorChanged { .. }
             | SystemEvent::WindowsUpdated { .. } => {
                 self.sync_springs(ctx.state, false);
                 self.rebuild(ctx.state);
                 DirtyFlags::BAR
             }
-            SystemEvent::HyprConnectionChanged { .. }
+            SystemEvent::CompositorConnectionChanged { .. }
             | SystemEvent::PluginsChanged
             | SystemEvent::ClockTick(_)
             | SystemEvent::NetworkChanged(_)
@@ -627,20 +629,17 @@ impl KazeExtension for BarExtension {
                 if surface_id == "bar:winmenu" {
                     match target_id.as_str() {
                         "winmenu:fullscreen" => {
-                            ctx.push_action(ShellAction::HyprDispatch("fullscreen 1".into()));
+                            ctx.push_action(ShellAction::Wm(WmAction::Fullscreen));
                         }
                         "winmenu:float" => {
-                            ctx.push_action(ShellAction::HyprDispatch("togglefloating".into()));
+                            ctx.push_action(ShellAction::Wm(WmAction::Floating));
                         }
                         "winmenu:pin" => {
-                            ctx.push_action(ShellAction::HyprDispatch("pin".into()));
+                            ctx.push_action(ShellAction::Wm(WmAction::Pin));
                         }
                         "winmenu:close" => {
                             if let Some(ref m) = self.win_menu {
-                                ctx.push_action(ShellAction::HyprDispatch(format!(
-                                    "closewindow address:{}",
-                                    m.window_addr
-                                )));
+                                ctx.push_action(ShellAction::Wm(WmAction::Close(m.window_addr.clone())));
                             }
                         }
                         _ => {}
@@ -675,9 +674,7 @@ impl KazeExtension for BarExtension {
                 if let Some(ws_str) = target_id.strip_prefix("ws:") {
                     if *button == PointerButton::Left {
                         if let Ok(ws_id) = ws_str.parse::<i32>() {
-                            ctx.push_action(ShellAction::HyprDispatch(format!(
-                                "workspace {ws_id}"
-                            )));
+                            ctx.push_action(ShellAction::Wm(WmAction::Workspace(ws_id)));
                         }
                     } else if *button == PointerButton::Middle {
                         ctx.push_action(ShellAction::SettingsOpen("widget:workspaces".into()));
@@ -688,20 +685,14 @@ impl KazeExtension for BarExtension {
                 if let Some(addr) = target_id.strip_prefix("taskbar:win:") {
                     match button {
                         PointerButton::Left => {
-                            if ctx.state.active_window_address.as_deref() == Some(addr) {
-                                ctx.push_action(ShellAction::HyprDispatch(format!(
-                                    "movetoworkspacesilent special:minimized,address:{addr}"
-                                )));
+                            if ctx.state.capabilities.window_minimize && ctx.state.active_window_address.as_deref() == Some(addr) {
+                                ctx.push_action(ShellAction::Wm(WmAction::Minimize(addr.into())));
                             } else {
-                                ctx.push_action(ShellAction::HyprDispatch(format!(
-                                    "focuswindow address:{addr}"
-                                )));
+                                ctx.push_action(ShellAction::Wm(WmAction::Focus(addr.into())));
                             }
                         }
                         PointerButton::Right => {
-                            ctx.push_action(ShellAction::HyprDispatch(format!(
-                                "closewindow address:{addr}"
-                            )));
+                            ctx.push_action(ShellAction::Wm(WmAction::Close(addr.into())));
                         }
                         PointerButton::Middle => {
                             ctx.push_action(ShellAction::SettingsOpen("widget:taskbar".into()));
@@ -979,8 +970,8 @@ impl KazeExtension for BarExtension {
                 } else if target_id == "brightness" {
                     ctx.push_action(ShellAction::BacklightStep(step));
                 } else if target_id.starts_with("ws:") {
-                    let dir = if *delta_y < 0.0 { "e-1" } else { "e+1" };
-                    ctx.push_action(ShellAction::HyprDispatch(format!("workspace {dir}")));
+                    let output = surface_id.rsplit(':').next().unwrap_or_default().to_string();
+                    ctx.push_action(ShellAction::Wm(WmAction::CycleWorkspace { output, forward: *delta_y > 0.0 }));
                 }
                 DirtyFlags::NONE
             }
@@ -1253,6 +1244,10 @@ fn resolve_bar_layer(
 
 fn collect_workspaces(state: &AppState, output_name: &str) -> Vec<(i32, bool, bool)> {
     let active_ws = state.active_workspace_for_output(output_name);
+    if state.compositor != CompositorKind::Hyprland {
+        return state.workspaces.iter().filter(|ws| ws.monitor.is_empty() || ws.monitor == output_name)
+            .map(|ws| (ws.id, ws.id == active_ws, ws.windows > 0 || ws.urgent)).collect();
+    }
     let mut entries: BTreeMap<i32, bool> = BTreeMap::new();
     for id in 1..=(state.config.bar.persistent_workspaces as i32) {
         entries.insert(id, false);
@@ -1277,6 +1272,15 @@ fn collect_workspaces(state: &AppState, output_name: &str) -> Vec<(i32, bool, bo
         .into_iter()
         .map(|(id, occupied)| (id, id == active_ws, occupied))
         .collect()
+}
+
+fn workspace_label(state: &AppState, id: i32) -> String {
+    if state.compositor != CompositorKind::Hyprland {
+        if let Some(name) = state.workspaces.iter().find(|ws| ws.id == id).map(|ws| ws.name.as_str()).filter(|name| !name.is_empty()) {
+            return name.chars().take(4).collect();
+        }
+    }
+    id.to_string()
 }
 
 fn collect_slot_visuals(
@@ -1763,7 +1767,7 @@ fn build_bar_surface(
             });
             commands.push(PaintCmd::TabularText {
                 rect,
-                text: ws_id.to_string(),
+                text: workspace_label(state, *ws_id),
                 color: text_col,
                 size: 12.0,
                 bold: *focused,
@@ -1945,7 +1949,7 @@ fn build_bar_surface(
             });
             commands.push(PaintCmd::TabularText {
                 rect,
-                text: ws_id.to_string(),
+                text: workspace_label(state, *ws_id),
                 color: text_col,
                 size: 12.0,
                 bold: *focused,
@@ -2171,7 +2175,7 @@ fn build_island_bar_surface(
         });
         commands.push(PaintCmd::TabularText {
             rect,
-            text: ws_id.to_string(),
+            text: workspace_label(state, *ws_id),
             color: text_col,
             size: 11.5,
             bold: *focused,
@@ -2310,7 +2314,7 @@ fn build_swiss_bar_surface(
             });
             cur_x += 14.0;
         }
-        let label = format!("{ws_id:02}");
+        let label = if state.compositor == CompositorKind::Hyprland { format!("{ws_id:02}") } else { workspace_label(state, *ws_id) };
         let cell_w = 24.0f32;
         let rect = Rect::new(cur_x, 0.0, cell_w, bh - 1.0);
         let color = if *focused {
@@ -2492,8 +2496,10 @@ fn build_win_menu_surface(
     let hover = colors.surface_container_color();
 
     let w = 176u32;
-    let items = [
+    let caps = &state.capabilities;
+    let items: Vec<_> = [
         (
+            caps.window_fullscreen,
             "winmenu:fullscreen",
             if menu.fullscreen {
                 "Exit Fullscreen"
@@ -2503,18 +2509,19 @@ fn build_win_menu_surface(
             on_surface,
         ),
         (
+            caps.window_float,
             "winmenu:float",
             if menu.floating { "Tile" } else { "Float" },
             on_surface,
         ),
-        ("winmenu:pin", "Toggle Pin", primary),
-        ("winmenu:close", "Close Window", error),
-    ];
+        (caps.window_pin, "winmenu:pin", "Toggle Pin", primary),
+        (caps.window_close, "winmenu:close", "Close Window", error),
+    ].into_iter().filter(|(supported, ..)| *supported).collect();
     let row_h = 28.0f32;
     let h = 12 + (items.len() as u32) * 28;
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();
-    for (idx, (id, label, col)) in items.iter().enumerate() {
+    for (idx, (_, id, label, col)) in items.iter().enumerate() {
         let rect = Rect::new(6.0, 6.0 + idx as f32 * row_h, w as f32 - 12.0, row_h - 2.0);
         commands.push(PaintCmd::RoundedRect {
             rect,
@@ -2670,7 +2677,7 @@ mod tests {
         );
         assert_eq!(
             ctx.actions,
-            vec![ShellAction::HyprDispatch("workspace 3".into())]
+            vec![ShellAction::Wm(WmAction::Workspace(3))]
         );
 
         ctx.actions.clear();

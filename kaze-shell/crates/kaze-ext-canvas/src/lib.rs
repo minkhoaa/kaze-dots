@@ -962,8 +962,8 @@ impl KazeExtension for CanvasExtension {
             SystemEvent::OutputAdded(_)
             | SystemEvent::OutputUpdated(_)
             | SystemEvent::OutputRemoved { .. }
-            | SystemEvent::HyprSynced { .. }
-            | SystemEvent::HyprFocusedMonitor { .. }
+            | SystemEvent::CompositorSynced { .. }
+            | SystemEvent::FocusedMonitorChanged { .. }
             | SystemEvent::PluginsChanged
             | SystemEvent::ThemeChanged(_) => {
                 self.rebuild_and_sync(ctx);

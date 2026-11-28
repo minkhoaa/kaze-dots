@@ -8,6 +8,8 @@ use kaze_core::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use kaze_core::compositor::WmAction;
+
 const SURFACE_ID: &str = "switcher";
 const NAMESPACE: &str = "kaze-switcher";
 
@@ -196,10 +198,7 @@ impl SwitcherExtension {
     fn commit(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
         let windows = self.ordered_windows(ctx.state);
         if let Some(w) = windows.get(self.selected) {
-            ctx.push_action(ShellAction::HyprDispatch(format!(
-                "focuswindow address:{}",
-                w.address
-            )));
+            ctx.push_action(ShellAction::Wm(WmAction::Focus(w.address.clone())));
         }
         self.close_switcher()
     }
@@ -266,7 +265,7 @@ impl SwitcherExtension {
         };
         self.previews.clear();
 
-        if ctx.state.config.switcher.show_previews {
+        if ctx.state.config.switcher.show_previews && ctx.state.capabilities.window_preview {
             self.request_counter = self.request_counter.wrapping_add(1);
             let req_list: Vec<(String, String, String)> = windows
                 .iter()
@@ -395,10 +394,7 @@ impl KazeExtension for SwitcherExtension {
                     KEY_DELETE => {
                         let windows = self.ordered_windows(ctx.state);
                         if let Some(w) = windows.get(self.selected) {
-                            ctx.push_action(ShellAction::HyprDispatch(format!(
-                                "closewindow address:{}",
-                                w.address
-                            )));
+                            ctx.push_action(ShellAction::Wm(WmAction::Close(w.address.clone())));
                         }
                         DirtyFlags::NONE
                     }
@@ -411,9 +407,7 @@ impl KazeExtension for SwitcherExtension {
                 button,
             } if surface_id == SURFACE_ID => {
                 if let Some(addr) = target_id.strip_prefix("switcher:close:") {
-                    ctx.push_action(ShellAction::HyprDispatch(format!(
-                        "closewindow address:{addr}"
-                    )));
+                    ctx.push_action(ShellAction::Wm(WmAction::Close(addr.into())));
                     return DirtyFlags::NONE;
                 }
                 if let Some(idx_str) = target_id.strip_prefix("switcher:item:") {
@@ -437,7 +431,7 @@ impl KazeExtension for SwitcherExtension {
             SystemEvent::SessionLockRequested | SystemEvent::LockWorkerCommitted => {
                 self.close_switcher()
             }
-            SystemEvent::ConfigReloaded | SystemEvent::ThemeChanged(_) if self.open => {
+            SystemEvent::ConfigReloaded | SystemEvent::ThemeChanged(_) | SystemEvent::CompositorSynced { .. } if self.open => {
                 self.rebuild(ctx.state);
                 DirtyFlags::SWITCHER | DirtyFlags::THEME
             }
@@ -503,10 +497,7 @@ impl KazeExtension for SwitcherExtension {
                 if self.open {
                     let windows = self.ordered_windows(ctx.state);
                     if let Some(w) = windows.get(self.selected) {
-                        ctx.push_action(ShellAction::HyprDispatch(format!(
-                            "closewindow address:{}",
-                            w.address
-                        )));
+                        ctx.push_action(ShellAction::Wm(WmAction::Close(w.address.clone())));
                     }
                 }
                 IpcResult::Handled {
@@ -578,7 +569,7 @@ fn build_switcher_surface(
                     border,
                     on_surface,
                     muted,
-                    error,
+                    state.capabilities.window_close.then_some(error),
                 );
             }
             (w.max(240), h)
@@ -619,18 +610,20 @@ fn build_switcher_surface(
                     align: TextAlign::Left,
                     max_lines: 1,
                 });
-                let close_rect = Rect::new(rect.x + rect.w - 28.0, rect.y + 8.0, 22.0, 22.0);
-                commands.push(PaintCmd::Icon {
-                    rect: Rect::new(close_rect.x + 4.0, close_rect.y + 4.0, 14.0, 14.0),
-                    kind: IconKind::Close,
-                    color: error,
-                    stroke_width: 1.6,
-                    level: None,
-                });
-                hit_targets.push(HitTarget {
-                    rect: close_rect,
-                    id: format!("switcher:close:{}", win.address),
-                });
+                if state.capabilities.window_close {
+                    let close_rect = Rect::new(rect.x + rect.w - 28.0, rect.y + 8.0, 22.0, 22.0);
+                    commands.push(PaintCmd::Icon {
+                        rect: Rect::new(close_rect.x + 4.0, close_rect.y + 4.0, 14.0, 14.0),
+                        kind: IconKind::Close,
+                        color: error,
+                        stroke_width: 1.6,
+                        level: None,
+                    });
+                    hit_targets.push(HitTarget {
+                        rect: close_rect,
+                        id: format!("switcher:close:{}", win.address),
+                    });
+                }
                 hit_targets.push(HitTarget {
                     rect,
                     id: format!("switcher:item:{idx}"),
@@ -672,7 +665,7 @@ fn build_switcher_surface(
                     border,
                     on_surface,
                     muted,
-                    error,
+                    state.capabilities.window_close.then_some(error),
                 );
             }
             (w, h)
@@ -762,7 +755,7 @@ fn draw_preview_card(
     border: Color,
     on_surface: Color,
     muted: Color,
-    error: Color,
+    close_color: Option<Color>,
 ) {
     commands.push(PaintCmd::RoundedRect {
         rect,
@@ -805,18 +798,20 @@ fn draw_preview_card(
         max_lines: 1,
     });
 
-    let close_rect = Rect::new(rect.x + rect.w - 26.0, rect.y + 10.0, 18.0, 18.0);
-    commands.push(PaintCmd::Icon {
-        rect: close_rect,
-        kind: IconKind::Close,
-        color: error,
-        stroke_width: 1.5,
-        level: None,
-    });
-    hit_targets.push(HitTarget {
-        rect: close_rect,
-        id: format!("switcher:close:{}", win.address),
-    });
+    if let Some(color) = close_color {
+        let close_rect = Rect::new(rect.x + rect.w - 26.0, rect.y + 10.0, 18.0, 18.0);
+        commands.push(PaintCmd::Icon {
+            rect: close_rect,
+            kind: IconKind::Close,
+            color,
+            stroke_width: 1.5,
+            level: None,
+        });
+        hit_targets.push(HitTarget {
+            rect: close_rect,
+            id: format!("switcher:close:{}", win.address),
+        });
+    }
     hit_targets.push(HitTarget {
         rect,
         id: format!("switcher:item:{idx}"),
@@ -883,6 +878,7 @@ mod tests {
     #[test]
     fn mru_ordering_all_layouts_and_hold_mode_commit() {
         let mut state = AppState::new(Config::default());
+        state.capabilities.window_preview = true;
         state.windows = vec![
             win("0x1", "foot", "Terminal", 1, "DP-1"),
             win("0x2", "firefox", "Browser", 1, "DP-1"),
@@ -916,7 +912,7 @@ mod tests {
             );
             assert_eq!(
                 ctx.actions,
-                vec![ShellAction::HyprDispatch("focuswindow address:0x1".into())]
+                vec![ShellAction::Wm(WmAction::Focus("0x1".into()))]
             );
             assert!(ext.surfaces().is_empty());
             assert_eq!(ext.cached_preview_count(), 0);
@@ -926,6 +922,7 @@ mod tests {
     #[test]
     fn scope_filter_escape_cancel_and_close_selected() {
         let mut state = AppState::new(Config::default());
+        state.capabilities.window_close = true;
         state.active_workspace_id = 1;
         state.windows = vec![
             win("0x1", "foot", "One", 1, "DP-1"),

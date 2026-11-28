@@ -21,6 +21,9 @@
 - Let `wait_session` establish readiness. Run the [T0 sampler](vm/idle_sampler.py) on cold idle **before** interactive probes.
   Check PSS, CPU, context switches and early portals (processes **and** boot journal); never activate a portal to test for it.
 - `--samples 0` skips the cold resource sample, not the functional checks. Don't report T0 budgets from that run.
+- The default verifier runs the Hyprland stress/lock regression. It uses QMP and a throwaway
+  PAM password on the overlay's `bench` account to unlock the surviving lock worker.
+  Run the stage-specific probes separately so they start in a clean guest session.
 - Run `tests/vm/verify-kaze-shell.sh --stage 5L --screenshot PATH` for the cold
   sample and [wallpaper and theming probes](vm/stage_5l.py). The probe uses
   guest-only `grim` after the cold sample and exports its screenshots beside `PATH`.
@@ -28,6 +31,11 @@
   Settings window, atomic writes and PSS/memfd cleanup after closing it.
 - `--stage 5N --screenshot PATH` runs [plugin fault isolation and mock greetd](vm/stage_5n.py)
   inside the overlay, drives the real greeter via QMP, and inspects the exported public assets.
+- `--stage 5O --screenshot PATH` runs [compositor probes](vm/stage_5o.py) on Hyprland and
+  nested Niri/Sway/Labwc/Mango; it also exercises the shared Scroll path, mock Umbriel IPC
+  and [mock dwl tag activation](vm/dwl_fixture.py).
+- Repeat the cold gate with `--wallpaper` for the 80 MiB shell limit. It stages a 1920×1080
+  image plus one enabled test plugin before boot; check residency only after the cold sample.
 
 ## Blind verification
 

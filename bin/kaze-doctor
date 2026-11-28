@@ -471,8 +471,13 @@ do
     end
 end
 
--- 5. Live session checks (when not --offline and HYPRLAND_INSTANCE_SIGNATURE is non-empty)
+-- 5. Passive shell diagnostics also work on non-Hyprland sessions.
 local hypr_sig = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
+if has_kaze_shell and not offline then
+    local inspect = fs.capture("kaze-shell inspect 2>/dev/null") or ""
+    local detected = inspect:match('"detected"%s*:%s*"([%w_-]+)"')
+    if detected then report_ok("compositor.detected: " .. detected) end
+end
 if offline then
     report_ok("session: skipped live compositor/systemd/D-Bus checks (--offline)")
 elseif not hypr_sig or hypr_sig == "" then

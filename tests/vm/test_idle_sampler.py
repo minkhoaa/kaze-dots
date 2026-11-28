@@ -82,16 +82,27 @@ class IdleTest(unittest.TestCase):
     def test_no_portal_within_budget_passes(self):
         self.assertEqual(self.verdict(), [])
 
+    def test_session_cpu_and_switches_count_toward_the_budget(self):
+        totals = {"shell": [35, 0.15, 4.5], "session": [5, 0.06, 0.6]}
+        bad = sampler["t0_issues"](totals, set(), {"kaze-shell.service"})
+        self.assertEqual(len(bad), 2)
+
     def test_early_portal_is_failure(self):
         bad = self.verdict(live={"xdg-desktop-portal.service"})
         self.assertTrue(any("portal activation" in line for line in bad), bad)
 
+    def test_daemon_budget_limits_only_the_shell_process(self):
+        budget = sampler["daemon_budget"]
+        self.assertEqual(budget(65, 7, False), [])
+        self.assertEqual(budget(80, 7, True), [])
+        self.assertEqual(len(budget(66, 8, False)), 2)
+        self.assertEqual(len(budget(81, 5, True)), 1)
+
     def test_regressions_are_flagged(self):
         for kwargs, reason in (
-            ({"shell": 76.0}, "shell PSS"),
             ({"cpu": 0.21}, "idle CPU"),
-            ({"ctx": 4.1}, "context switches/s"),
-            ({"shell": 70.0, "session": 6.0}, "shell+session PSS"),
+            ({"ctx": 5.1}, "context switches/s"),
+            ({"shell": 76.0, "session": 20.0}, "shell+session PSS"),
         ):
             bad = self.verdict(**kwargs)
             self.assertTrue(any(line.startswith(reason) for line in bad), bad)

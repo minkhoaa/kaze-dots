@@ -39,6 +39,8 @@ IPC Commands (via `kaze-shell msg`):\n\
   layout-set <omarchy|island|swiss|ghost>  Switch active layout preset live\n\
   layout-next                       Cycle to the next layout preset\n\
   layout-list | layout-status       List available presets or print active preset\n\
+  workspace-switch <id>             Activate a workspace listed by inspect\n\
+  window-focus <id> | window-close <id>\n\
   island-toggle                     Expand or collapse Dynamic Island\n\
   island-activity <id> <json>       Update a Dynamic Island Live Activity (display|record|<id>)\n\
   island-clear <id|all>             Clear a Dynamic Island Live Activity\n\
@@ -321,16 +323,32 @@ fn run_doctor_cmd(args: &[String]) -> ExitCode {
                     let pid = data["pid"].as_u64().unwrap_or(0);
                     let preset = data["layout_preset"].as_str().unwrap_or("unknown");
                     let surfaces = data["surface_count"].as_u64().unwrap_or(0);
-                    let hypr_ok = data["hypr_connected"].as_bool().unwrap_or(false);
+                    let compositor = &data["compositor"];
+                    let detected = compositor["detected"].as_str().unwrap_or("hyprland");
+                    let socket = compositor["socket_connected"]
+                        .as_bool()
+                        .or_else(|| data["hypr_connected"].as_bool())
+                        .unwrap_or(false);
                     let notif_ok = data["notifications_bus_owned"].as_bool().unwrap_or(false);
                     let tray_ok = data["tray_bus_owned"].as_bool().unwrap_or(false);
 
                     println!("[OK]   daemon: pid={pid} preset={preset} surfaces={surfaces}");
-                    if hypr_ok {
-                        println!("[OK]   hyprland: IPC connected");
-                    } else {
+                    println!("[OK]   compositor.detected: {detected}");
+                    if let Some(caps) = compositor["capabilities"].as_object() {
+                        let enabled: Vec<_> = caps
+                            .iter()
+                            .filter(|(_, value)| value.as_bool() == Some(true))
+                            .map(|(name, _)| name.as_str())
+                            .collect();
+                        println!("[OK]   compositor.capabilities: {}", enabled.join(", "));
+                    }
+                    if socket {
+                        println!("[OK]   {detected}: IPC connected");
+                    } else if detected == "hyprland" {
                         println!("[FAIL] hyprland: IPC disconnected");
                         fails += 1;
+                    } else {
+                        println!("[OK]   {detected}: Wayland fallback");
                     }
                     if let Some(plugins) = data["plugins"].as_array() {
                         for plugin in plugins {

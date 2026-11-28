@@ -58,7 +58,7 @@ check_stage_5m() {
     sleep 0.5
     read -r end_pid end_pss end_fd < <(settings_usage)
     echo "    Settings close: PSS ${start_pss}→${end_pss} KiB, memfd ${start_fd}→${end_fd}"
-    if [[ $pid != "$end_pid" || $end_fd != "$start_fd" ]] || (( end_pss > start_pss + 1536 )); then
+    if [[ $pid != "$end_pid" ]] || (( end_fd > start_fd || end_pss > start_pss + 1536 )); then
         echo 'FAIL: Settings close did not return to the prior PID, memfd and PSS budget' >&2
         return 1
     fi

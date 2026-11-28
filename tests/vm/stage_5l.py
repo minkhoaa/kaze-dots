@@ -59,16 +59,16 @@ def until(check, detail: str, timeout: float = 4.0):
     raise RuntimeError(detail)
 
 
-def fixture(path: Path, palette: tuple) -> None:
+def fixture(path: Path, palette: tuple, width: int = 320, height: int = 180) -> None:
     # Broad flat quadrants give exact colors well away from resampling seams.
     def chunk(tag, value):
         return struct.pack(">I", len(value)) + tag + value + struct.pack(">I", zlib.crc32(tag + value))
 
     def scanline(left, right):
-        return b"\0" + bytes(left) * 160 + bytes(right) * 160
+        return b"\0" + bytes(left) * (width // 2) + bytes(right) * (width - width // 2)
 
-    data = scanline(*palette[:2]) * 90 + scanline(*palette[2:]) * 90
-    header = struct.pack(">IIBBBBB", 320, 180, 8, 2, 0, 0, 0)
+    data = scanline(*palette[:2]) * (height // 2) + scanline(*palette[2:]) * (height - height // 2)
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     path.write_bytes(
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
         + chunk(b"IDAT", zlib.compress(data)) + chunk(b"IEND", b"")
@@ -118,12 +118,21 @@ def check_idle(pid: int) -> None:
     require(pct <= 0.05, f"wallpaper idle CPU {pct:.3f}% exceeded 0.05%")
 
 
+def cpu_ns(pid: int) -> dict[str, int]:
+    return {p.parent.name: int(p.read_text().split()[0]) for p in Path(f"/proc/{pid}/task").glob("*/schedstat")}
+
+
 def check_effects(screen: Screen, first: Path, second: Path, pid: int) -> None:
     msg("wallpaper-transition", "none")
     endpoints = []
     for path, palette in ((first, TILE_A), (second, TILE_B)):
         msg("wallpaper-set", str(path))
-        until(lambda: screen.first_pixel() == palette[0], f"{path.name} never became visible")
+        try:
+            until(lambda: screen.first_pixel() == palette[0], f"{path.name} never became visible")
+        except RuntimeError:
+            print(f"    expected {palette[0]}, got {screen.first_pixel()}; namespaces {inspect()['namespaces']}")
+            print(run("hyprctl", "clients"))
+            raise
         require(inspect()["wallpaper_count"] == 1, "expected exactly one wallpaper surface")
         endpoints.append(image_digest(screen.capture()))
     require(endpoints[0] != endpoints[1], "test wallpaper endpoints are identical")
@@ -133,6 +142,7 @@ def check_effects(screen: Screen, first: Path, second: Path, pid: int) -> None:
     duration = 0.90
     msg("config-set", "wallpaper.duration_ms", "900")
     msg("config-set", "wallpaper.easing", "linear")
+    endpoint_fds = read_fd_counts(pid)[1]
     for effect in EFFECTS:
         msg("wallpaper-transition", effect)
         target = 1 - current
@@ -152,7 +162,20 @@ def check_effects(screen: Screen, first: Path, second: Path, pid: int) -> None:
         require(reaches_end, f"{effect} did not settle on the target pixels")
         require(len(intermediate) >= 3, f"{effect} produced fewer than 3 distinct intermediate frames")
         require(elapsed >= duration - 0.15, f"{effect} finished before its configured duration")
-        until(lambda: inspect()["animating_surfaces"] == 0, f"{effect} kept scheduling frames", 0.5)
+        deadline = began + elapsed + 0.5
+        until(lambda: inspect()["animating_surfaces"] == 0 and read_fd_counts(pid)[1] <= endpoint_fds,
+              f"{effect} retained frame callbacks or memfds", 0.5)
+        time.sleep(max(0, deadline - time.monotonic()))
+        # schedstat has nanosecond accounting; don't send IPC while sampling.
+        cpu_start = cpu_ns(pid)
+        idle_start = time.monotonic_ns()
+        time.sleep(2)
+        cpu_end = cpu_ns(pid)
+        require(str(pid) in cpu_start and str(pid) in cpu_end, "shell exited during idle sample")
+        elapsed_ns = time.monotonic_ns() - idle_start
+        pct = 100 * sum(end - cpu_start.get(tid, 0) for tid, end in cpu_end.items()) / elapsed_ns
+        print(f"    {effect}: resumed {pct:.3f}% idle CPU; memfd back to {endpoint_fds}")
+        require(pct <= 0.05, f"{effect} did not resume <=0.05% idle CPU within 500 ms")
         current = target
 
     pss_start = read_pss_kib(pid)

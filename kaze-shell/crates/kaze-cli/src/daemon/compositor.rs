@@ -1,0 +1,411 @@
+use super::Daemon;
+use calloop::generic::Generic;
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{Interest, Mode, PostAction};
+use kaze_core::{MonitorState, SystemEvent, WindowGeometry};
+use kaze_hypr::{HyprClient, ReconnectBackoff};
+use kaze_wm::{Capabilities, CompositorBackend, Kind, Snapshot, Update, WmAction};
+
+pub(super) struct WmRuntime {
+    pub backend: Box<dyn CompositorBackend>,
+    pub connected: bool,
+    reconnecting: bool,
+    backoff: ReconnectBackoff,
+    native: Option<Snapshot>,
+}
+
+impl WmRuntime {
+    pub fn new(kind: Kind) -> Self {
+        let backend = if kind == Kind::Hyprland {
+            HyprClient::from_env()
+                .map(|client| Box::new(client) as Box<dyn CompositorBackend>)
+                .unwrap_or_else(|_| kaze_wm::backend(kind))
+        } else {
+            kaze_wm::backend(kind)
+        };
+        Self {
+            backend,
+            connected: false,
+            reconnecting: false,
+            backoff: ReconnectBackoff::default(),
+            native: None,
+        }
+    }
+}
+
+impl Daemon {
+    pub(super) fn connect_compositor(&mut self) {
+        let mut stream = match self.wm.backend.connect() {
+            Ok(Some(stream)) => stream,
+            Ok(None) => {
+                self.sync_compositor();
+                return;
+            }
+            Err(_) => {
+                self.schedule_compositor_reconnect();
+                return;
+            }
+        };
+        let initial = match stream.read_events() {
+            Ok(Some(events)) => events,
+            _ => {
+                self.schedule_compositor_reconnect();
+                return;
+            }
+        };
+        let source = Generic::new(stream, Interest::READ, Mode::Level);
+        match self.loop_handle.insert_source(source, |_, stream, daemon| {
+            // SAFETY: only read the registered fd; do not replace or close it here.
+            let stream = unsafe { stream.get_mut() };
+            match stream.read_events() {
+                Ok(Some(events)) => {
+                    daemon.process_wm_updates(events);
+                    Ok(PostAction::Continue)
+                }
+                _ => {
+                    daemon.compositor_disconnected();
+                    Ok(PostAction::Remove)
+                }
+            }
+        }) {
+            Ok(_) => {
+                self.wm.connected = true;
+                self.wm.backoff.reset();
+                self.dispatch_system_event(SystemEvent::CompositorConnectionChanged {
+                    connected: true,
+                });
+                self.refresh_compositor();
+                self.process_wm_updates(initial);
+            }
+            Err(_) => self.schedule_compositor_reconnect(),
+        }
+    }
+
+    fn compositor_disconnected(&mut self) {
+        self.wm.connected = false;
+        self.wm.native = None;
+        if self.wm.backend.capabilities().overview_events {
+            self.set_overview_backdrop(false);
+        }
+        self.sync_compositor();
+        self.dispatch_system_event(SystemEvent::CompositorConnectionChanged { connected: false });
+        self.schedule_compositor_reconnect();
+    }
+
+    fn schedule_compositor_reconnect(&mut self) {
+        if self.wm.reconnecting {
+            return;
+        }
+        self.wm.reconnecting = true;
+        let timer = Timer::from_duration(self.wm.backoff.next_delay());
+        if self
+            .loop_handle
+            .insert_source(timer, |_, _, daemon| {
+                daemon.wm.reconnecting = false;
+                daemon.connect_compositor();
+                TimeoutAction::Drop
+            })
+            .is_err()
+        {
+            self.wm.reconnecting = false;
+        }
+    }
+
+    fn refresh_compositor(&mut self) {
+        match self.wm.backend.snapshot() {
+            Ok(Some(snapshot)) => self.wm.native = Some(snapshot),
+            Ok(None) => {}
+            Err(error) => eprintln!("kaze-shell: compositor snapshot: {error}"),
+        }
+        self.sync_compositor();
+        if let Some(raw) = self.wm.backend.keyboard_layout() {
+            self.wm_keyboard(raw);
+        }
+    }
+
+    fn wm_keyboard(&mut self, raw_name: String) {
+        if self.state.keyboard.layout_raw != raw_name {
+            self.dispatch_system_event(SystemEvent::KeyboardLayoutChanged {
+                raw_name,
+                source: "compositor".into(),
+            });
+        }
+    }
+
+    fn process_wm_updates(&mut self, updates: Vec<Update>) {
+        let mut resync = false;
+        let mut windows = false;
+        let mut config = false;
+        for update in updates {
+            match update {
+                Update::Snapshot(snapshot) => {
+                    self.wm.native = Some(*snapshot);
+                    self.sync_compositor();
+                }
+                Update::Resync => resync = true,
+                Update::Windows => windows = true,
+                Update::Workspace(id, name) => {
+                    if let Some(native) = &mut self.wm.native {
+                        native.active_workspace_id = id;
+                        if let Some(monitor) =
+                            native.monitors.iter_mut().find(|monitor| monitor.focused)
+                        {
+                            monitor.active_workspace_id = id;
+                        }
+                    }
+                    self.dispatch_system_event(SystemEvent::WorkspaceChanged { id, name });
+                }
+                Update::FocusedMonitor(monitor, workspace_id) => {
+                    if let Some(native) = &mut self.wm.native {
+                        native.focused_monitor = Some(monitor.clone());
+                        for item in &mut native.monitors {
+                            item.focused = item.name == monitor;
+                            if item.focused {
+                                if let Some(id) = workspace_id.filter(|id| *id > 0) {
+                                    item.active_workspace_id = id;
+                                    native.active_workspace_id = id;
+                                }
+                            }
+                        }
+                    }
+                    self.dispatch_system_event(SystemEvent::FocusedMonitorChanged {
+                        monitor,
+                        workspace_id,
+                    });
+                }
+                Update::KeyboardLayout(raw) => self.wm_keyboard(raw),
+                Update::Overview(open) => self.set_overview_backdrop(open),
+                Update::Screencast(active) => {
+                    if let Some(sys) = &self.sys {
+                        sys.send(kaze_sys::SysCommand::HyprScreencastUpdate(active));
+                    }
+                }
+                Update::ConfigReloaded => config = true,
+            }
+        }
+        if resync {
+            self.refresh_compositor();
+        } else if windows {
+            if let Ok(Some(windows)) = self.wm.backend.windows(&self.state.monitors) {
+                if let Some(native) = &mut self.wm.native {
+                    native.active_window = self.wm.backend.active_window();
+                    native.windows = windows;
+                }
+                self.sync_compositor();
+            }
+        }
+        if config {
+            let colors = self.state.palette.for_mode(self.state.theme_mode);
+            self.wm.backend.theme_borders(colors);
+            if self.state.layout_preset != kaze_core::LayoutPreset::Omarchy
+                || self.layout_state_file.as_ref().is_some_and(|p| p.exists())
+            {
+                self.push_compositor_layout(self.state.layout_preset);
+            }
+        }
+    }
+
+    pub(super) fn sync_compositor(&mut self) {
+        let wayland = self.ui.wm_wayland_capabilities();
+        let native_only = if self.wm.connected {
+            self.wm.backend.capabilities()
+        } else {
+            Capabilities::default()
+        };
+        let caps = Capabilities {
+            workspaces: wayland.workspaces || native_only.workspaces,
+            toplevels: wayland.toplevels || native_only.toplevels,
+            window_focus: wayland.window_focus || native_only.window_focus,
+            window_close: wayland.window_close || native_only.window_close,
+            window_minimize: wayland.window_minimize || native_only.window_minimize,
+            window_preview: wayland.window_preview,
+            output_management: native_only.output_management || self.ui.has_output_power(),
+            ..native_only
+        };
+        let capabilities_changed = self.state.capabilities != caps;
+        self.state.capabilities = caps;
+        let kind = self.wm.backend.kind();
+        let mut snapshot = if kind == Kind::Hyprland && self.wm.native.is_some() {
+            self.wm.native.clone().unwrap_or_default()
+        } else {
+            let wl = self
+                .ui
+                .wm_wayland_snapshot(self.state.focused_monitor.as_deref());
+            if let Some(native) = &self.wm.native {
+                merge_wayland(wl, native, wayland.window_close)
+            } else {
+                wl
+            }
+        };
+        for (name, output) in &self.state.outputs {
+            if snapshot
+                .monitors
+                .iter()
+                .any(|monitor| monitor.name == *name && monitor.width > 0)
+            {
+                continue;
+            }
+            let new = MonitorState {
+                name: name.clone(),
+                width: output.width,
+                height: output.height,
+                scale: output.scale as f32,
+                make: output.make.clone(),
+                model: output.model.clone(),
+                serial: output.serial.clone(),
+                ..Default::default()
+            };
+            if let Some(monitor) = snapshot
+                .monitors
+                .iter_mut()
+                .find(|monitor| monitor.name == *name)
+            {
+                *monitor = MonitorState {
+                    active_workspace_id: monitor.active_workspace_id,
+                    focused: monitor.focused,
+                    ..new
+                };
+            } else {
+                snapshot.monitors.push(new);
+            }
+        }
+        if kind == Kind::Niri {
+            for window in &mut snapshot.windows {
+                if let Some(output) = self.state.outputs.get(&window.monitor) {
+                    window.x += output.x;
+                    window.y += output.y;
+                }
+            }
+        }
+        let Snapshot {
+            monitors,
+            workspaces,
+            active_workspace_id,
+            focused_monitor,
+            windows,
+            active_window,
+        } = snapshot;
+        if capabilities_changed
+            || self.state.monitors != monitors
+            || self.state.workspaces != workspaces
+            || self.state.active_workspace_id != active_workspace_id
+            || self.state.focused_monitor != focused_monitor
+        {
+            self.dispatch_system_event(SystemEvent::CompositorSynced {
+                monitors,
+                workspaces,
+                active_workspace_id,
+                focused_monitor,
+            });
+        }
+        if self.state.windows != windows || self.state.active_window_address != active_window {
+            let fullscreen_outputs = windows
+                .iter()
+                .filter(|w| w.fullscreen && !w.monitor.is_empty())
+                .map(|w| w.monitor.clone())
+                .collect();
+            self.dispatch_system_event(SystemEvent::WindowsUpdated {
+                windows,
+                active_address: active_window,
+                fullscreen_outputs,
+            });
+        }
+    }
+
+    pub(super) fn perform_wm_action(&mut self, mut action: WmAction) -> Result<bool, String> {
+        if let WmAction::CycleWorkspace { output, forward } = &action {
+            if self.wm.backend.kind() != Kind::Hyprland {
+                let Some(id) = kaze_wm::cycle(
+                    &self.state.workspaces,
+                    output,
+                    self.state.active_workspace_for_output(output),
+                    *forward,
+                ) else {
+                    return Ok(false);
+                };
+                action = WmAction::Workspace(id);
+            }
+        }
+        if self.ui.wm_wayland_action(&action) {
+            let _ = self.wayland_conn.flush();
+            return Ok(true);
+        }
+        if self.wm.connected {
+            self.wm.backend.perform(&action, &self.state.workspaces)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+fn merge_wayland(mut wl: Snapshot, native: &Snapshot, has_foreign_manager: bool) -> Snapshot {
+    let prefer_workspaces = !wl.workspaces.is_empty() && wl.active_workspace_id != 0;
+    if !prefer_workspaces {
+        wl.workspaces.clone_from(&native.workspaces);
+        wl.active_workspace_id = native.active_workspace_id;
+        wl.monitors.clone_from(&native.monitors);
+    } else {
+        if let Some(focused) = native.focused_monitor.as_deref() {
+            if let Some(monitor) = wl.monitors.iter().find(|mon| mon.name == focused) {
+                wl.active_workspace_id = monitor.active_workspace_id;
+            }
+        }
+        for workspace in &mut wl.workspaces {
+            if let Some(source) = native
+                .workspaces
+                .iter()
+                .find(|ws| same_workspace(ws, workspace))
+            {
+                workspace.windows = source.windows;
+            }
+        }
+    }
+    if wl.focused_monitor.is_none() {
+        wl.focused_monitor.clone_from(&native.focused_monitor);
+    }
+    if !has_foreign_manager || wl.windows.is_empty() {
+        wl.windows.clone_from(&native.windows);
+        wl.active_window.clone_from(&native.active_window);
+    } else {
+        for window in &mut wl.windows {
+            let mut matches = native.windows.iter().filter(|n| {
+                n.title == window.title
+                    && (n.class.eq_ignore_ascii_case(&window.class)
+                        || n.initial_class.eq_ignore_ascii_case(&window.class))
+            });
+            if let Some(native) = matches.next().filter(|_| matches.next().is_none()) {
+                let proto_address = window.address.clone();
+                let monitor = if window.monitor.is_empty() {
+                    native.monitor.clone()
+                } else {
+                    window.monitor.clone()
+                };
+                *window = WindowGeometry {
+                    address: proto_address,
+                    monitor,
+                    fullscreen: window.fullscreen || native.fullscreen,
+                    focused: window.focused,
+                    ..native.clone()
+                };
+            }
+        }
+    }
+    if prefer_workspaces {
+        for window in &mut wl.windows {
+            let old = native
+                .workspaces
+                .iter()
+                .find(|ws| ws.id == window.workspace_id);
+            window.workspace_id = old
+                .and_then(|old| wl.workspaces.iter().find(|ws| same_workspace(old, ws)))
+                .map(|ws| ws.id)
+                .unwrap_or(0);
+        }
+    }
+    wl
+}
+
+fn same_workspace(left: &kaze_core::WorkspaceState, right: &kaze_core::WorkspaceState) -> bool {
+    left.name == right.name
+        && (left.monitor == right.monitor || left.monitor.is_empty() || right.monitor.is_empty())
+}

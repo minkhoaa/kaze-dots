@@ -2,6 +2,7 @@
 
 pub mod anim;
 pub mod canvas;
+pub mod compositor;
 pub mod config;
 pub mod crypto;
 pub mod dconf_read;

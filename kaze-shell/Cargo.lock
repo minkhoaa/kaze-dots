@@ -695,6 +695,7 @@ dependencies = [
  "kaze-plugin-rt",
  "kaze-sys",
  "kaze-ui",
+ "kaze-wm",
  "libc",
  "notify",
  "serde_json",
@@ -901,6 +902,7 @@ name = "kaze-hypr"
 version = "0.1.0"
 dependencies = [
  "kaze-core",
+ "kaze-wm",
  "serde",
  "serde_json",
 ]
@@ -971,12 +973,24 @@ dependencies = [
  "cosmic-text",
  "kaze-core",
  "kaze-ext-wallpaper",
+ "kaze-wm",
  "libc",
  "memmap2",
  "smithay-client-toolkit",
  "tiny-skia",
+ "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "kaze-wm"
+version = "0.1.0"
+dependencies = [
+ "kaze-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

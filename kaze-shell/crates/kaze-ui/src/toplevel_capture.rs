@@ -97,6 +97,23 @@ impl ToplevelCaptureState {
         }
     }
 
+    pub fn has_list(&self) -> bool {
+        self.list_global.is_some()
+    }
+
+    pub fn list_windows(&self) -> Vec<kaze_core::WindowGeometry> {
+        self.toplevels
+            .iter()
+            .filter(|(_, window)| !window.app_id.is_empty() || !window.title.is_empty())
+            .map(|(id, window)| kaze_core::WindowGeometry {
+                address: format!("ext:{}", id.protocol_id()),
+                class: window.app_id.clone(),
+                title: window.title.clone(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
     pub fn is_available(&self) -> bool {
         self.list_global.is_some() && self.source_mgr.is_some() && self.copy_mgr.is_some()
     }
@@ -128,7 +145,17 @@ impl ToplevelCaptureState {
             .collect();
 
         for (address, class, title) in windows.iter().take(12) {
-            let Some(handle_oid) = match_toplevel_oid(&candidates, class, title) else {
+            let direct = address
+                .strip_prefix("ext:")
+                .and_then(|id| id.parse::<u32>().ok());
+            let Some(handle_oid) = (if let Some(id) = direct {
+                candidates
+                    .iter()
+                    .find(|(oid, _, _)| oid.protocol_id() == id)
+                    .map(|(oid, _, _)| oid.clone())
+            } else {
+                match_toplevel_oid(&candidates, class, title)
+            }) else {
                 continue;
             };
             let Some(tracked) = self.toplevels.get(&handle_oid) else {
@@ -158,32 +185,22 @@ impl ToplevelCaptureState {
     }
 }
 
-pub fn match_toplevel_oid(
+fn match_toplevel_oid(
     candidates: &[(ObjectId, &str, &str)],
     class: &str,
     title: &str,
 ) -> Option<ObjectId> {
-    let cls_l = class.trim().to_ascii_lowercase();
-    let title_l = title.trim().to_ascii_lowercase();
-    candidates
-        .iter()
-        .find(|(_, app, t)| {
-            !cls_l.is_empty()
-                && app.trim().to_ascii_lowercase() == cls_l
-                && !title_l.is_empty()
-                && t.trim().to_ascii_lowercase() == title_l
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .find(|(_, _, t)| !title_l.is_empty() && t.trim().to_ascii_lowercase() == title_l)
-        })
-        .or_else(|| {
-            candidates
-                .iter()
-                .find(|(_, app, _)| !cls_l.is_empty() && app.trim().to_ascii_lowercase() == cls_l)
-        })
-        .map(|(oid, _, _)| oid.clone())
+    let class = class.trim();
+    let title = title.trim();
+    if class.is_empty() {
+        return None;
+    }
+    // Never show a different window when a compositor's identity cannot be matched uniquely.
+    let mut matches = candidates.iter().filter(|(_, app, candidate)| {
+        app.trim().eq_ignore_ascii_case(class) && (title.is_empty() || candidate.trim() == title)
+    });
+    let (oid, _, _) = matches.next()?;
+    matches.next().is_none().then(|| oid.clone())
 }
 
 pub fn downscale_straight_rgba_to_premul(
@@ -264,7 +281,12 @@ impl Dispatch<ExtForeignToplevelListV1, ()> for UiState {
                 );
             }
             ext_foreign_toplevel_list_v1::Event::Finished => {
+                if let Some(list) = state.toplevel_capture.list_global.take() {
+                    list.destroy();
+                }
+                state.toplevel_capture.clear_in_flight();
                 state.toplevel_capture.toplevels.clear();
+                state.notify_wm();
             }
             _ => {}
         }
@@ -301,9 +323,11 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for UiState {
                     t.title = t.pending_title.clone();
                     t.app_id = t.pending_app_id.clone();
                 }
+                state.notify_wm();
             }
             ext_foreign_toplevel_handle_v1::Event::Closed => {
                 state.toplevel_capture.toplevels.remove(&oid);
+                state.notify_wm();
             }
             _ => {}
         }
@@ -464,6 +488,15 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_identity_must_be_unambiguous() {
+        let id = ObjectId::null();
+        let candidates = [(id.clone(), "foot", "terminal"), (id, "foot", "editor")];
+        assert!(match_toplevel_oid(&candidates, "foot", "").is_none());
+        assert!(match_toplevel_oid(&candidates, "other", "editor").is_none());
+        assert!(match_toplevel_oid(&candidates, "Foot", "editor").is_some());
+    }
 
     #[test]
     fn downscale_premultiplies_and_preserves_aspect_ratio() {

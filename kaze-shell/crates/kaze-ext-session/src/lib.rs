@@ -66,7 +66,8 @@ impl SessionActionKind {
     pub fn is_supported(self, state: &AppState) -> bool {
         let caps = &state.power_capabilities;
         match self {
-            Self::Lock | Self::Logout => true,
+            Self::Lock => true,
+            Self::Logout => caps.uwsm_active || state.capabilities.session_exit,
             Self::Suspend => caps.can_suspend,
             Self::Hibernate => caps.can_hibernate,
             Self::Reboot => caps.can_reboot,
@@ -181,7 +182,7 @@ impl SessionMenuExtension {
                         args: vec!["stop".into()],
                     });
                 } else {
-                    ctx.push_action(ShellAction::HyprDispatch("exit".into()));
+                    ctx.push_action(ShellAction::Wm(kaze_core::compositor::WmAction::Exit));
                 }
             }
             SessionActionKind::Reboot => {
