@@ -12,20 +12,25 @@ use kaze_core::{
     ShellContext, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
 };
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const SURFACE_REGION: &str = "capture:region";
 const SURFACE_EDITOR: &str = "capture:editor";
-const SURFACE_PICKER: &str = "picker:main";
+const PICKER_PREFIX: &str = "picker:output:";
+const PICKER_DEADLINE: &str = "picker:deadline";
 
 const KEY_ESCAPE: u32 = 0xff1b;
 const KEY_TAB: u32 = 0xff09;
+const KEY_F4: u32 = 0xffc1;
+const KEY_ENTER: u32 = 0xff0d;
+const KEY_KP_ENTER: u32 = 0xff8d;
 
 #[derive(Debug, Clone)]
 enum PendingCaptureMode {
     Full {
         save_only: Option<PathBuf>,
+        annotation_output: Option<PathBuf>,
     },
     Output {
         target: Option<String>,
@@ -37,6 +42,7 @@ enum PendingCaptureMode {
     Window,
     ColorPicker {
         format: ColorFormat,
+        at_pointer: bool,
     },
 }
 
@@ -54,10 +60,12 @@ enum ActiveCaptureUi {
     ColorPicker {
         frames: Vec<CapturedOutputFrame>,
         format: ColorFormat,
-        cursor: (f32, f32),
+        at_pointer: bool,
+        cursor: Option<(String, f32, f32)>,
     },
     Editor {
         canvas: AnnotationCanvas,
+        save_path: Option<PathBuf>,
         preview_premul: Arc<[u8]>,
         tool: ToolKind,
         color_idx: usize,
@@ -121,21 +129,97 @@ impl CaptureExtension {
             return DirtyFlags::NONE;
         }
         self.pending_req = None;
+        if matches!(
+            self.ui,
+            ActiveCaptureUi::ColorPicker {
+                at_pointer: true,
+                ..
+            }
+        ) {
+            ctx.push_action(ShellAction::CancelTimer {
+                id: PICKER_DEADLINE.into(),
+            });
+        }
         self.ui = ActiveCaptureUi::None;
         self.cached_specs.clear();
         self.cached_specs.shrink_to_fit();
         DirtyFlags::CAPTURE | DirtyFlags::LAYOUT
     }
 
+    fn copy_png(&self, ctx: &mut ShellContext) {
+        if let ActiveCaptureUi::Editor { canvas, .. } = &self.ui {
+            match canvas.encode_png() {
+                Ok(bytes) => ctx.push_action(ShellAction::SetClipboardSelection {
+                    mime: "image/png".into(),
+                    bytes,
+                }),
+                Err(err) => eprintln!("kaze-ext-capture: {err}"),
+            }
+        }
+    }
+
+    fn close_editor(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
+        if ctx.state.config.capture.auto_copy_on_close {
+            self.copy_png(ctx);
+        }
+        self.close_all(ctx, false)
+    }
+
+    fn save_editor(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
+        if let ActiveCaptureUi::Editor {
+            canvas,
+            save_path,
+            status,
+            ..
+        } = &mut self.ui
+        {
+            let out = save_path.clone().unwrap_or_else(|| {
+                default_screenshot_path(ctx.state.config.capture.save_dir.as_deref())
+            });
+            *status = Some(match canvas.save_png_to(&out) {
+                Ok(()) => {
+                    let summary = t(ctx.state.locale, I18nKey::AnnotateSaved).to_string();
+                    ctx.push_action(ShellAction::SendNotification {
+                        app_name: "kaze-shell".into(),
+                        summary: summary.clone(),
+                        body: out.display().to_string(),
+                    });
+                    format!("{summary}: {}", out.display())
+                }
+                Err(err) => err,
+            });
+            self.rebuild(ctx.state);
+        }
+        DirtyFlags::CAPTURE
+    }
+
     fn start_capture(&mut self, mode: PendingCaptureMode, ctx: &mut ShellContext) -> IpcResult {
+        let dirty = self.close_editor(ctx);
         let req_id = self.next_req_id;
         self.next_req_id = self.next_req_id.saturating_add(1);
+        let focused_output = || {
+            ctx.state
+                .focused_monitor
+                .as_ref()
+                .filter(|name| {
+                    !ctx.state.is_output_excluded(name) && ctx.state.outputs.contains_key(*name)
+                })
+                .cloned()
+        };
+        let output = match &mode {
+            PendingCaptureMode::Output { target, .. } => target.clone().or_else(focused_output),
+            PendingCaptureMode::Region { .. } | PendingCaptureMode::Window => focused_output(),
+            PendingCaptureMode::Full { .. } | PendingCaptureMode::ColorPicker { .. } => None,
+        };
         self.pending_req = Some((req_id, mode));
-        ctx.push_action(ShellAction::RequestScreencopy { request_id: req_id });
+        ctx.push_action(ShellAction::RequestScreencopy {
+            request_id: req_id,
+            output,
+        });
         IpcResult::Handled {
             ok: true,
             message: format!("requested screencopy {req_id}"),
-            dirty: DirtyFlags::NONE,
+            dirty,
         }
     }
 
@@ -145,9 +229,7 @@ impl CaptureExtension {
         target: Option<&str>,
     ) -> Option<&'a CapturedOutputFrame> {
         if let Some(name) = target {
-            if let Some(f) = frames.iter().find(|f| f.output_name == name) {
-                return Some(f);
-            }
+            return frames.iter().find(|f| f.output_name == name);
         }
         if let Some(ref focused) = state.focused_monitor {
             if let Some(f) = frames.iter().find(|f| &f.output_name == focused) {
@@ -188,11 +270,17 @@ impl CaptureExtension {
         AnnotationCanvas::from_rgba(cw, ch, rgba).ok()
     }
 
-    fn open_editor(&mut self, mut canvas: AnnotationCanvas, ctx: &mut ShellContext) -> DirtyFlags {
+    fn open_editor(
+        &mut self,
+        mut canvas: AnnotationCanvas,
+        save_path: Option<PathBuf>,
+        ctx: &mut ShellContext,
+    ) -> DirtyFlags {
         canvas.backdrop_padding = ctx.state.config.capture.backdrop_padding;
         let preview_premul = rgba_to_premul_arc(&canvas.rgba);
         self.ui = ActiveCaptureUi::Editor {
             canvas,
+            save_path,
             preview_premul,
             tool: ToolKind::Arrow,
             color_idx: 0,
@@ -217,6 +305,85 @@ impl CaptureExtension {
         {
             *preview_premul = rgba_to_premul_arc(&canvas.rgba);
         }
+    }
+
+    fn finish_capture(
+        &mut self,
+        canvas: Result<AnnotationCanvas, String>,
+        save_only: Option<PathBuf>,
+        annotation_output: Option<PathBuf>,
+        ctx: &mut ShellContext,
+    ) -> DirtyFlags {
+        let Ok(canvas) = canvas.inspect_err(|err| eprintln!("kaze-ext-capture: {err}")) else {
+            return self.close_all(ctx, true);
+        };
+        if let Some(path) = save_only {
+            let res = canvas.save_png_to(&path);
+            ctx.push_action(ShellAction::CaptureReply {
+                text: res
+                    .inspect_err(|err| eprintln!("kaze-ext-capture: {err}"))
+                    .ok()
+                    .map(|()| path.display().to_string()),
+            });
+            return self.close_all(ctx, false);
+        }
+        self.open_editor(canvas, annotation_output, ctx)
+    }
+
+    fn choose_color(
+        &mut self,
+        surface_id: &str,
+        x: f32,
+        y: f32,
+        ctx: &mut ShellContext,
+    ) -> DirtyFlags {
+        let ActiveCaptureUi::ColorPicker {
+            frames,
+            format,
+            at_pointer,
+            ..
+        } = &self.ui
+        else {
+            return DirtyFlags::NONE;
+        };
+        let Some(frame) = surface_id
+            .strip_prefix(PICKER_PREFIX)
+            .and_then(|name| frames.iter().find(|frame| frame.output_name == name))
+        else {
+            return DirtyFlags::NONE;
+        };
+        let [r, g, b, _] = Self::sample_pixel_in_frame(frame, x, y);
+        let formatted = format_color(r, g, b, *format);
+        if self.recent_swatches.len() >= 8 {
+            self.recent_swatches.pop_front();
+        }
+        self.recent_swatches.push_back(formatted.clone());
+        ctx.push_action(ShellAction::SetClipboardText(formatted.clone()));
+        if *at_pointer {
+            ctx.push_action(ShellAction::CaptureReply {
+                text: Some(formatted),
+            });
+        } else {
+            ctx.push_action(ShellAction::SendNotification {
+                app_name: "kaze-shell".into(),
+                summary: t(ctx.state.locale, I18nKey::ColorCopied).to_string(),
+                body: formatted,
+            });
+        }
+        self.close_all(ctx, false)
+    }
+
+    fn editor_history(&mut self, redo: bool, state: &AppState) -> DirtyFlags {
+        let ActiveCaptureUi::Editor { canvas, .. } = &mut self.ui else {
+            return DirtyFlags::NONE;
+        };
+        let changed = if redo { canvas.redo() } else { canvas.undo() };
+        if !changed {
+            return DirtyFlags::NONE;
+        }
+        self.refresh_editor_preview();
+        self.rebuild(state);
+        DirtyFlags::CAPTURE
     }
 
     fn sample_pixel_in_frame(frame: &CapturedOutputFrame, lx: f32, ly: f32) -> [u8; 4] {
@@ -390,73 +557,70 @@ impl CaptureExtension {
                 frames,
                 format,
                 cursor,
+                ..
             } => {
-                let Some(frame) = Self::focused_frame(frames, state, None) else {
-                    return;
-                };
-                let w = frame.logical_w.max(1);
-                let h = frame.logical_h.max(1);
-                let lw = w as f32;
-                let lh = h as f32;
-                let px = Self::sample_pixel_in_frame(frame, cursor.0, cursor.1);
-                let formatted = format_color(px[0], px[1], px[2], *format);
-
-                let lx = (cursor.0 + 16.0).min(lw - 220.0);
-                let ly = (cursor.1 + 16.0).min(lh - 52.0);
-                let mut commands = vec![PaintCmd::Image {
-                    rect: Rect::new(0.0, 0.0, lw, lh),
-                    width: frame.pixel_w,
-                    height: frame.pixel_h,
-                    rgba_premul: rgba_to_premul_arc(&frame.rgba),
-                }];
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(lx, ly, 210.0, 42.0),
-                    radius: 10.0,
-                    fill: Some(surface_bg),
-                    stroke: Some(accent),
-                    stroke_width: 1.5,
-                });
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(lx + 8.0, ly + 8.0, 26.0, 26.0),
-                    radius: 6.0,
-                    fill: Some(Color::rgba(px[0], px[1], px[2], 255)),
-                    stroke: Some(fg),
-                    stroke_width: 1.0,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: Rect::new(lx + 42.0, ly + 8.0, 160.0, 26.0),
-                    text: format!("{}  ({})", formatted, format.name()),
-                    color: fg,
-                    size: 12.5,
-                    bold: true,
-                    align: TextAlign::Left,
-                });
-
-                self.cached_specs.push(SurfaceSpec {
-                    id: SURFACE_PICKER.into(),
-                    namespace: "kaze-color-picker".into(),
-                    output: Some(frame.output_name.clone()),
-                    layer: Layer::Overlay,
-                    keyboard_interactivity: KeyboardMode::Exclusive,
-                    anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                    exclusive_zone: -1,
-                    width: w,
-                    height: h,
-                    margin: EdgeInsets::default(),
-                    corner_radius: 0.0,
-                    background: Color::rgba(0, 0, 0, 255),
-                    border_color: Color::TRANSPARENT,
-                    border_width: 0.0,
-                    commands,
-                    hit_targets: vec![HitTarget {
-                        rect: Rect::new(0.0, 0.0, lw, lh),
-                        id: "picker:canvas".into(),
-                    }],
-                    animating: false,
-                    input_regions: None,
-                    ime_cursor_rect: None,
-                    track_pointer_motion: false,
-                });
+                for frame in frames {
+                    let (w, h) = (frame.logical_w.max(1), frame.logical_h.max(1));
+                    let (lw, lh) = (w as f32, h as f32);
+                    let mut commands = Vec::new();
+                    if let Some((_, x, y)) = cursor
+                        .as_ref()
+                        .filter(|(name, ..)| name == &frame.output_name)
+                    {
+                        let [r, g, b, _] = Self::sample_pixel_in_frame(frame, *x, *y);
+                        let lx = (x + 16.0).min(lw - 250.0).max(0.0);
+                        let ly = (y + 16.0).min(lh - 52.0).max(0.0);
+                        commands.extend([
+                            PaintCmd::RoundedRect {
+                                rect: Rect::new(lx, ly, 240.0, 42.0),
+                                radius: 10.0,
+                                fill: Some(surface_bg),
+                                stroke: Some(accent),
+                                stroke_width: 1.5,
+                            },
+                            PaintCmd::RoundedRect {
+                                rect: Rect::new(lx + 8.0, ly + 8.0, 26.0, 26.0),
+                                radius: 6.0,
+                                fill: Some(Color::rgba(r, g, b, 255)),
+                                stroke: Some(fg),
+                                stroke_width: 1.0,
+                            },
+                            PaintCmd::Text {
+                                rect: Rect::new(lx + 42.0, ly + 8.0, 192.0, 26.0),
+                                text: format_color(r, g, b, *format),
+                                color: fg,
+                                size: 12.5,
+                                bold: true,
+                                align: TextAlign::Left,
+                            },
+                        ]);
+                    }
+                    self.cached_specs.push(SurfaceSpec {
+                        id: format!("{PICKER_PREFIX}{}", frame.output_name),
+                        namespace: "kaze-color-picker".into(),
+                        output: Some(frame.output_name.clone()),
+                        layer: Layer::Overlay,
+                        keyboard_interactivity: KeyboardMode::Exclusive,
+                        anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                        exclusive_zone: -1,
+                        width: w,
+                        height: h,
+                        margin: EdgeInsets::default(),
+                        corner_radius: 0.0,
+                        background: Color::TRANSPARENT,
+                        border_color: Color::TRANSPARENT,
+                        border_width: 0.0,
+                        commands,
+                        hit_targets: vec![HitTarget {
+                            rect: Rect::new(0.0, 0.0, lw, lh),
+                            id: "picker:canvas".into(),
+                        }],
+                        animating: false,
+                        input_regions: None,
+                        ime_cursor_rect: None,
+                        track_pointer_motion: true,
+                    });
+                }
             }
             ActiveCaptureUi::Editor {
                 canvas,
@@ -470,8 +634,7 @@ impl CaptureExtension {
                 status,
                 ..
             } => {
-                let win_w = canvas.width.clamp(760, 1560);
-                let win_h = (canvas.height + 84).clamp(480, 940);
+                let (win_w, win_h, canvas_rect) = editor_layout(canvas, state);
                 let fw = win_w as f32;
                 let fh = win_h as f32;
 
@@ -482,7 +645,7 @@ impl CaptureExtension {
                 let bar_y = 10.0;
                 let mut tx = 14.0;
                 for (idx, tk) in ToolKind::ALL.iter().enumerate() {
-                    let bw = 62.0;
+                    let bw = ((fw - 28.0) / ToolKind::ALL.len() as f32 - 4.0).min(74.0);
                     let rect = Rect::new(tx, bar_y, bw, 28.0);
                     let active = *tk == *tool;
                     commands.push(PaintCmd::RoundedRect {
@@ -515,7 +678,6 @@ impl CaptureExtension {
                     tx += bw + 4.0;
                 }
 
-                // Right action buttons: Backdrop, Fill, Undo, Copy, Save
                 let action_btns = [
                     (
                         "capture:backdrop",
@@ -527,14 +689,16 @@ impl CaptureExtension {
                     ),
                     ("capture:fill", if *opaque_fill { "Fill*" } else { "Fill" }),
                     ("capture:undo", "Undo"),
+                    ("capture:redo", "Redo"),
                     ("capture:copy", "Copy"),
                     ("capture:save", "Save"),
+                    ("capture:close", "Close"),
                 ];
                 let mut bx = fw - 14.0;
+                let bw = ((fw - 28.0) / action_btns.len() as f32 - 4.0).min(58.0);
                 for (id, label) in action_btns.iter().rev() {
-                    let bw = 54.0;
                     bx -= bw;
-                    let rect = Rect::new(bx, bar_y, bw, 28.0);
+                    let rect = Rect::new(bx, 42.0, bw, 28.0);
                     commands.push(PaintCmd::RoundedRect {
                         rect,
                         radius: 6.0,
@@ -557,8 +721,6 @@ impl CaptureExtension {
                     bx -= 4.0;
                 }
 
-                // Canvas viewport
-                let canvas_rect = Rect::new(14.0, 50.0, fw - 28.0, fh - 68.0);
                 commands.push(PaintCmd::Image {
                     rect: canvas_rect,
                     width: canvas.width,
@@ -616,11 +778,15 @@ impl CaptureExtension {
                 self.cached_specs.push(SurfaceSpec {
                     id: SURFACE_EDITOR.into(),
                     namespace: "kaze-capture-editor".into(),
-                    output: None,
+                    output: state
+                        .focused_monitor
+                        .as_ref()
+                        .filter(|n| state.outputs.contains_key(*n) && !state.is_output_excluded(n))
+                        .cloned(),
                     layer: Layer::Overlay,
                     keyboard_interactivity: KeyboardMode::Exclusive,
                     anchor: Anchor::empty(),
-                    exclusive_zone: 0,
+                    exclusive_zone: -1,
                     width: win_w,
                     height: win_h,
                     margin: EdgeInsets::default(),
@@ -638,6 +804,31 @@ impl CaptureExtension {
             }
         }
     }
+}
+
+fn editor_layout(canvas: &AnnotationCanvas, state: &AppState) -> (u32, u32, Rect) {
+    let output = state
+        .focused_monitor
+        .as_ref()
+        .and_then(|name| state.outputs.get(name))
+        .or_else(|| state.outputs.values().next());
+    let max_w = output.map_or(1560, |o| (o.width - 24).clamp(240, 1560) as u32);
+    let max_h = output.map_or(940, |o| (o.height - 24).clamp(180, 940) as u32);
+    let w = (canvas.width + 28).max(760).min(max_w);
+    let h = (canvas.height + 104).max(360).min(max_h);
+    let scale =
+        ((w - 28) as f32 / canvas.width as f32).min((h - 104) as f32 / canvas.height as f32);
+    let (image_w, image_h) = (canvas.width as f32 * scale, canvas.height as f32 * scale);
+    let rect = Rect::new((w as f32 - image_w) / 2.0, 78.0, image_w, image_h);
+    (w, h, rect)
+}
+
+fn editor_point(canvas: &AnnotationCanvas, state: &AppState, x: f32, y: f32) -> (f32, f32) {
+    let (_, _, rect) = editor_layout(canvas, state);
+    (
+        (x - rect.x).clamp(0.0, rect.w) * canvas.width as f32 / rect.w,
+        (y - rect.y).clamp(0.0, rect.h) * canvas.height as f32 / rect.h,
+    )
 }
 
 fn rgba_to_premul_arc(rgba: &[u8]) -> Arc<[u8]> {
@@ -675,46 +866,22 @@ impl KazeExtension for CaptureExtension {
                     return DirtyFlags::NONE;
                 }
                 match mode {
-                    PendingCaptureMode::Full { save_only } => {
-                        let Some(frame) = Self::focused_frame(frames, ctx.state, None) else {
-                            return self.close_all(ctx, true);
-                        };
-                        let Ok(canvas) = AnnotationCanvas::from_rgba(
-                            frame.pixel_w,
-                            frame.pixel_h,
-                            frame.rgba.to_vec(),
-                        ) else {
-                            return self.close_all(ctx, true);
-                        };
-                        if let Some(path) = save_only {
-                            let res = canvas.save_png_to(&path);
-                            ctx.push_action(ShellAction::CaptureReply {
-                                text: res.ok().map(|()| path.display().to_string()),
-                            });
-                            return self.close_all(ctx, false);
-                        }
-                        self.open_editor(canvas, ctx)
-                    }
+                    PendingCaptureMode::Full {
+                        save_only,
+                        annotation_output,
+                    } => self.finish_capture(
+                        AnnotationCanvas::from_outputs(frames),
+                        save_only,
+                        annotation_output,
+                        ctx,
+                    ),
                     PendingCaptureMode::Output { target, save_only } => {
-                        let Some(frame) = Self::focused_frame(frames, ctx.state, target.as_deref())
-                        else {
-                            return self.close_all(ctx, true);
-                        };
-                        let Ok(canvas) = AnnotationCanvas::from_rgba(
-                            frame.pixel_w,
-                            frame.pixel_h,
-                            frame.rgba.to_vec(),
-                        ) else {
-                            return self.close_all(ctx, true);
-                        };
-                        if let Some(path) = save_only {
-                            let res = canvas.save_png_to(&path);
-                            ctx.push_action(ShellAction::CaptureReply {
-                                text: res.ok().map(|()| path.display().to_string()),
+                        let canvas = Self::focused_frame(frames, ctx.state, target.as_deref())
+                            .ok_or_else(|| "requested output was not captured".to_string())
+                            .and_then(|frame| {
+                                AnnotationCanvas::from_outputs(std::slice::from_ref(frame))
                             });
-                            return self.close_all(ctx, false);
-                        }
-                        self.open_editor(canvas, ctx)
+                        self.finish_capture(canvas, save_only, None, ctx)
                     }
                     PendingCaptureMode::Region { geom_only } => {
                         self.ui = ActiveCaptureUi::Region {
@@ -742,12 +909,19 @@ impl KazeExtension for CaptureExtension {
                         self.rebuild(ctx.state);
                         DirtyFlags::CAPTURE | DirtyFlags::LAYOUT
                     }
-                    PendingCaptureMode::ColorPicker { format } => {
+                    PendingCaptureMode::ColorPicker { format, at_pointer } => {
                         self.ui = ActiveCaptureUi::ColorPicker {
                             frames: frames.clone(),
                             format,
-                            cursor: (0.0, 0.0),
+                            at_pointer,
+                            cursor: None,
                         };
+                        if at_pointer {
+                            ctx.push_action(ShellAction::ScheduleTimer {
+                                id: PICKER_DEADLINE.into(),
+                                after_ms: 3000,
+                            });
+                        }
                         self.rebuild(ctx.state);
                         DirtyFlags::CAPTURE | DirtyFlags::LAYOUT
                     }
@@ -764,7 +938,9 @@ impl KazeExtension for CaptureExtension {
                 }
                 DirtyFlags::NONE
             }
-            SystemEvent::PointerMotion { surface_id, x, y } => match &mut self.ui {
+            SystemEvent::TimerFired { id } if id == PICKER_DEADLINE => self.close_all(ctx, true),
+            SystemEvent::PointerEnter { surface_id, x, y }
+            | SystemEvent::PointerMotion { surface_id, x, y } => match &mut self.ui {
                 ActiveCaptureUi::Region {
                     frames,
                     windows,
@@ -789,8 +965,15 @@ impl KazeExtension for CaptureExtension {
                     self.rebuild(ctx.state);
                     DirtyFlags::CAPTURE
                 }
-                ActiveCaptureUi::ColorPicker { cursor, .. } if surface_id == SURFACE_PICKER => {
-                    *cursor = (*x, *y);
+                ActiveCaptureUi::ColorPicker {
+                    cursor, at_pointer, ..
+                } if surface_id.starts_with(PICKER_PREFIX) => {
+                    if *at_pointer {
+                        return self.choose_color(surface_id, *x, *y, ctx);
+                    }
+                    *cursor = surface_id
+                        .strip_prefix(PICKER_PREFIX)
+                        .map(|name| (name.to_owned(), *x, *y));
                     self.rebuild(ctx.state);
                     DirtyFlags::CAPTURE
                 }
@@ -808,10 +991,13 @@ impl KazeExtension for CaptureExtension {
                     DirtyFlags::CAPTURE
                 }
                 ActiveCaptureUi::Editor {
-                    cursor, stroke_pts, ..
+                    canvas,
+                    cursor,
+                    stroke_pts,
+                    ..
                 } if surface_id == SURFACE_EDITOR => {
                     *cursor = (*x, *y);
-                    stroke_pts.push((*x - 14.0, *y - 50.0));
+                    stroke_pts.push(editor_point(canvas, ctx.state, *x, *y));
                     self.rebuild(ctx.state);
                     DirtyFlags::CAPTURE
                 }
@@ -824,24 +1010,8 @@ impl KazeExtension for CaptureExtension {
                 x,
                 y,
             } => {
-                if surface_id == SURFACE_PICKER {
-                    if let ActiveCaptureUi::ColorPicker { frames, format, .. } = &self.ui {
-                        if let Some(frame) = Self::focused_frame(frames, ctx.state, None) {
-                            let px = Self::sample_pixel_in_frame(frame, *x, *y);
-                            let formatted = format_color(px[0], px[1], px[2], *format);
-                            if self.recent_swatches.len() >= 8 {
-                                self.recent_swatches.pop_front();
-                            }
-                            self.recent_swatches.push_back(formatted.clone());
-                            ctx.push_action(ShellAction::SetClipboardText(formatted.clone()));
-                            ctx.push_action(ShellAction::SendNotification {
-                                app_name: "kaze-shell".into(),
-                                summary: t(ctx.state.locale, I18nKey::ColorCopied).to_string(),
-                                body: formatted,
-                            });
-                        }
-                    }
-                    return self.close_all(ctx, false);
+                if surface_id.starts_with(PICKER_PREFIX) {
+                    return self.choose_color(surface_id, *x, *y, ctx);
                 }
                 if surface_id == SURFACE_REGION && target_id == "capture:canvas" {
                     if let ActiveCaptureUi::Region {
@@ -871,6 +1041,7 @@ impl KazeExtension for CaptureExtension {
                     match target_id.as_str() {
                         "capture:canvas" => {
                             if let ActiveCaptureUi::Editor {
+                                ref canvas,
                                 ref mut drag_start,
                                 ref mut cursor,
                                 ref mut stroke_pts,
@@ -880,13 +1051,12 @@ impl KazeExtension for CaptureExtension {
                             } = self.ui
                             {
                                 if *tool == ToolKind::Text {
-                                    *text_editing =
-                                        Some((*x - 14.0, *y - 50.0, TextInputState::new(false)));
+                                    *text_editing = Some((*x, *y, TextInputState::new(false)));
                                 } else {
                                     *drag_start = Some((*x, *y));
                                     *cursor = (*x, *y);
                                     stroke_pts.clear();
-                                    stroke_pts.push((*x - 14.0, *y - 50.0));
+                                    stroke_pts.push(editor_point(canvas, ctx.state, *x, *y));
                                 }
                                 self.rebuild(ctx.state);
                                 return DirtyFlags::CAPTURE;
@@ -910,42 +1080,15 @@ impl KazeExtension for CaptureExtension {
                             self.rebuild(ctx.state);
                             return DirtyFlags::CAPTURE;
                         }
-                        "capture:undo" => {
-                            if let ActiveCaptureUi::Editor { ref mut canvas, .. } = self.ui {
-                                if canvas.undo() {
-                                    self.refresh_editor_preview();
-                                }
-                            }
-                            self.rebuild(ctx.state);
-                            return DirtyFlags::CAPTURE;
+                        "capture:undo" | "capture:redo" => {
+                            return self.editor_history(target_id == "capture:redo", ctx.state);
                         }
                         "capture:copy" => {
-                            if let ActiveCaptureUi::Editor { ref canvas, .. } = self.ui {
-                                if let Ok(png) = canvas.encode_png() {
-                                    ctx.push_action(ShellAction::SetClipboardSelection {
-                                        mime: "image/png".into(),
-                                        bytes: png,
-                                    });
-                                }
-                            }
+                            self.copy_png(ctx);
                             return self.close_all(ctx, false);
                         }
-                        "capture:save" => {
-                            if let ActiveCaptureUi::Editor { ref canvas, .. } = self.ui {
-                                let out = default_screenshot_path(
-                                    ctx.state.config.capture.save_dir.as_deref(),
-                                );
-                                if canvas.save_png_to(&out).is_ok() {
-                                    ctx.push_action(ShellAction::SendNotification {
-                                        app_name: "kaze-shell".into(),
-                                        summary: t(ctx.state.locale, I18nKey::AnnotateSaved)
-                                            .to_string(),
-                                        body: out.display().to_string(),
-                                    });
-                                }
-                            }
-                            return self.close_all(ctx, false);
-                        }
+                        "capture:save" => return self.save_editor(ctx),
+                        "capture:close" => return self.close_editor(ctx),
                         _ => {}
                     }
                 }
@@ -996,7 +1139,7 @@ impl KazeExtension for CaptureExtension {
                         None
                     };
                     if let Some(canvas) = action_canvas {
-                        return self.open_editor(canvas, ctx);
+                        return self.open_editor(canvas, None, ctx);
                     }
                     self.rebuild(ctx.state);
                     return DirtyFlags::CAPTURE;
@@ -1005,7 +1148,7 @@ impl KazeExtension for CaptureExtension {
                     if let ActiveCaptureUi::Editor {
                         ref mut canvas,
                         ref mut drag_start,
-                        ref stroke_pts,
+                        ref mut stroke_pts,
                         tool,
                         color_idx,
                         stroke_width,
@@ -1015,12 +1158,15 @@ impl KazeExtension for CaptureExtension {
                     {
                         if let Some((sx, sy)) = drag_start.take() {
                             let c = SWATCH_COLORS[color_idx % SWATCH_COLORS.len()];
+                            let (x0, y0) = editor_point(canvas, ctx.state, sx, sy);
+                            let (x1, y1) = editor_point(canvas, ctx.state, *x, *y);
+                            stroke_pts.push((x1, y1));
                             canvas.apply_shape(
                                 tool,
-                                sx - 14.0,
-                                sy - 50.0,
-                                *x - 14.0,
-                                *y - 50.0,
+                                x0,
+                                y0,
+                                x1,
+                                y1,
                                 stroke_pts,
                                 c,
                                 stroke_width,
@@ -1038,9 +1184,23 @@ impl KazeExtension for CaptureExtension {
                 if !self.is_open() {
                     return DirtyFlags::NONE;
                 }
-                if *surface_id == SURFACE_PICKER {
+                if surface_id.starts_with(PICKER_PREFIX) {
                     if key.keysym == KEY_ESCAPE {
-                        return self.close_all(ctx, false);
+                        return self.close_all(ctx, true);
+                    }
+                    if matches!(key.keysym, KEY_ENTER | KEY_KP_ENTER) {
+                        if let ActiveCaptureUi::ColorPicker {
+                            cursor: Some((name, x, y)),
+                            ..
+                        } = &self.ui
+                        {
+                            return self.choose_color(
+                                &format!("{PICKER_PREFIX}{name}"),
+                                *x,
+                                *y,
+                                ctx,
+                            );
+                        }
                     }
                     if key.keysym == KEY_TAB {
                         if let ActiveCaptureUi::ColorPicker { ref mut format, .. } = self.ui {
@@ -1069,7 +1229,8 @@ impl KazeExtension for CaptureExtension {
                             match ti.handle_key(key, &ctx.state.config.input.keybinds) {
                                 TextInputOutcome::Submit => {
                                     let c = SWATCH_COLORS[color_idx % SWATCH_COLORS.len()];
-                                    canvas.draw_text(tx_pos, ty_pos, &ti.text, c, 18.0, true);
+                                    let (x, y) = editor_point(canvas, ctx.state, tx_pos, ty_pos);
+                                    canvas.draw_text(x, y, &ti.text, c, 18.0, true);
                                     self.refresh_editor_preview();
                                 }
                                 TextInputOutcome::Cancel => {}
@@ -1081,72 +1242,37 @@ impl KazeExtension for CaptureExtension {
                             return DirtyFlags::CAPTURE;
                         }
                     }
-                    if key.keysym == KEY_ESCAPE {
-                        return self.close_all(ctx, false);
+                    if key.keysym == KEY_ESCAPE || (key.keysym == KEY_F4 && key.modifiers.alt) {
+                        return self.close_editor(ctx);
                     }
                     if key.modifiers.ctrl {
-                        match key.utf8.as_deref() {
-                            Some("z") | Some("\u{1a}") => {
-                                if let ActiveCaptureUi::Editor { ref mut canvas, .. } = self.ui {
-                                    let changed = if key.modifiers.shift {
-                                        canvas.redo()
-                                    } else {
-                                        canvas.undo()
-                                    };
-                                    if changed {
-                                        self.refresh_editor_preview();
-                                        self.rebuild(ctx.state);
-                                        return DirtyFlags::CAPTURE;
-                                    }
-                                }
+                        match u8::try_from(key.keysym)
+                            .ok()
+                            .map(|k| k.to_ascii_lowercase())
+                        {
+                            Some(b'z') => {
+                                return self.editor_history(key.modifiers.shift, ctx.state)
                             }
-                            Some("Z") => {
-                                if let ActiveCaptureUi::Editor { ref mut canvas, .. } = self.ui {
-                                    if canvas.redo() {
-                                        self.refresh_editor_preview();
-                                        self.rebuild(ctx.state);
-                                        return DirtyFlags::CAPTURE;
-                                    }
-                                }
-                            }
-                            Some("c") | Some("\u{3}") => {
-                                if let ActiveCaptureUi::Editor { ref canvas, .. } = self.ui {
-                                    if let Ok(png) = canvas.encode_png() {
-                                        ctx.push_action(ShellAction::SetClipboardSelection {
-                                            mime: "image/png".into(),
-                                            bytes: png,
-                                        });
-                                    }
-                                }
+                            Some(b'y') => return self.editor_history(true, ctx.state),
+                            Some(b'c') => {
+                                self.copy_png(ctx);
                                 return self.close_all(ctx, false);
                             }
-                            Some("s") | Some("\u{13}") => {
-                                if let ActiveCaptureUi::Editor { ref canvas, .. } = self.ui {
-                                    let out = default_screenshot_path(
-                                        ctx.state.config.capture.save_dir.as_deref(),
-                                    );
-                                    if canvas.save_png_to(&out).is_ok() {
-                                        ctx.push_action(ShellAction::SendNotification {
-                                            app_name: "kaze-shell".into(),
-                                            summary: t(ctx.state.locale, I18nKey::AnnotateSaved)
-                                                .to_string(),
-                                            body: out.display().to_string(),
-                                        });
-                                    }
-                                }
-                                return self.close_all(ctx, false);
-                            }
+                            Some(b's') => return self.save_editor(ctx),
+                            Some(b'w') => return self.close_editor(ctx),
                             _ => {}
                         }
                     }
                 }
                 DirtyFlags::NONE
             }
-            SystemEvent::SurfaceClosed { surface_id }
-                if surface_id == SURFACE_REGION
-                    || surface_id == SURFACE_EDITOR
-                    || surface_id == SURFACE_PICKER =>
-            {
+            SystemEvent::SurfaceClosed { surface_id } if surface_id == SURFACE_EDITOR => {
+                self.close_editor(ctx)
+            }
+            SystemEvent::SurfaceClosed { surface_id } if surface_id == SURFACE_REGION => {
+                self.close_all(ctx, true)
+            }
+            SystemEvent::SurfaceClosed { surface_id } if surface_id.starts_with(PICKER_PREFIX) => {
                 self.close_all(ctx, true)
             }
             _ => DirtyFlags::NONE,
@@ -1155,19 +1281,107 @@ impl KazeExtension for CaptureExtension {
 
     fn on_ipc(&mut self, cmd: &str, args: &[String], ctx: &mut ShellContext) -> IpcResult {
         match cmd {
+            "annotate-close" if matches!(self.ui, ActiveCaptureUi::Editor { .. }) => {
+                IpcResult::Handled {
+                    ok: true,
+                    message: "closed".into(),
+                    dirty: self.close_editor(ctx),
+                }
+            }
+            "annotate" => {
+                match args {
+                    [] => {
+                        return self.start_capture(
+                            PendingCaptureMode::Full {
+                                save_only: None,
+                                annotation_output: None,
+                            },
+                            ctx,
+                        )
+                    }
+                    [flag, out] if matches!(flag.as_str(), "--output" | "-o") => {
+                        return self.start_capture(
+                            PendingCaptureMode::Full {
+                                save_only: None,
+                                annotation_output: Some(out.into()),
+                            },
+                            ctx,
+                        );
+                    }
+                    _ => {}
+                }
+                let (path, save_path) = match args {
+                    [file] => (Path::new(file), None),
+                    [file, option, output] if matches!(option.as_str(), "--output" | "-o") => {
+                        (Path::new(file), Some(PathBuf::from(output)))
+                    }
+                    _ => {
+                        return IpcResult::Handled {
+                            ok: false,
+                            message: "usage: annotate <FILE> [--output PATH]".into(),
+                            dirty: DirtyFlags::NONE,
+                        }
+                    }
+                };
+                match AnnotationCanvas::open_image(path) {
+                    Ok(canvas) => {
+                        self.close_editor(ctx);
+                        IpcResult::Handled {
+                            ok: true,
+                            message: "annotation opened".into(),
+                            dirty: self.open_editor(canvas, save_path, ctx),
+                        }
+                    }
+                    Err(message) => IpcResult::Handled {
+                        ok: false,
+                        message,
+                        dirty: DirtyFlags::NONE,
+                    },
+                }
+            }
             "color-picker" => {
-                let fmt = args
-                    .first()
-                    .map(|s| ColorFormat::parse(s))
-                    .unwrap_or(ColorFormat::Hex);
-                self.start_capture(PendingCaptureMode::ColorPicker { format: fmt }, ctx)
+                let format = match args {
+                    [] => ColorFormat::Hex,
+                    [format]
+                        if matches!(
+                            format.to_ascii_lowercase().as_str(),
+                            "hex" | "rgb" | "hsl" | "oklch"
+                        ) =>
+                    {
+                        ColorFormat::parse(format)
+                    }
+                    _ => {
+                        return IpcResult::Handled {
+                            ok: false,
+                            message: "usage: color-picker [hex|rgb|hsl|oklch]".into(),
+                            dirty: DirtyFlags::NONE,
+                        }
+                    }
+                };
+                self.start_capture(
+                    PendingCaptureMode::ColorPicker {
+                        format,
+                        at_pointer: !args.is_empty(),
+                    },
+                    ctx,
+                )
             }
             "capture" => {
-                let sub = args.first().map(String::as_str).unwrap_or("full");
+                if let [mode, rest @ ..] = args {
+                    if mode == "annotate" {
+                        return self.on_ipc("annotate", rest, ctx);
+                    }
+                }
+                let (sub, options) = match args.split_first() {
+                    Some((arg, _)) if arg.starts_with('-') => ("full", args),
+                    Some((mode, rest)) => (mode.as_str(), rest),
+                    None => ("full", &[][..]),
+                };
+                let args = options;
                 let mut save_only: Option<PathBuf> = None;
                 let mut geom_only = false;
                 let mut positional: Option<String> = None;
-                let mut i = 1;
+                let mut i = 0;
                 while i < args.len() {
                     match args[i].as_str() {
                         "--save-only" => {
@@ -1186,14 +1400,38 @@ impl KazeExtension for CaptureExtension {
                             geom_only = true;
                             i += 1;
                         }
-                        other => {
-                            positional = Some(other.to_string());
+                        target
+                            if !target.starts_with('-')
+                                && sub == "output"
+                                && positional.is_none() =>
+                        {
+                            positional = Some(target.to_string());
                             i += 1;
+                        }
+                        unknown => {
+                            return IpcResult::Handled {
+                                ok: false,
+                                message: format!("unexpected capture argument '{unknown}'"),
+                                dirty: DirtyFlags::NONE,
+                            };
                         }
                     }
                 }
+                if (geom_only && (sub != "region" || save_only.is_some()))
+                    || (save_only.is_some() && !matches!(sub, "full" | "output"))
+                {
+                    return IpcResult::Handled {
+                        ok: false,
+                        message: "--geom-only needs region; --save-only needs full or output"
+                            .into(),
+                        dirty: DirtyFlags::NONE,
+                    };
+                }
                 let mode = match sub {
-                    "full" => PendingCaptureMode::Full { save_only },
+                    "full" => PendingCaptureMode::Full {
+                        save_only,
+                        annotation_output: None,
+                    },
                     "output" => PendingCaptureMode::Output {
                         target: positional,
                         save_only,
@@ -1227,6 +1465,138 @@ mod tests {
     use kaze_core::{Config, KeyEvent};
 
     #[test]
+    fn editor_draws_at_image_coordinates_undoes_redoes_saves_and_copies() {
+        let dir = std::env::temp_dir().join(format!("kaze-capture-editor-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("private test dir");
+        let source = dir.join("source.png");
+        let saved = dir.join("saved.png");
+        let original = [40, 80, 120, 255].repeat(100 * 70);
+        AnnotationCanvas::from_rgba(100, 70, original.clone())
+            .expect("input")
+            .save_png_to(&source)
+            .expect("save input");
+        let mut state = AppState::new(Config::default());
+        state.config.capture.auto_copy_on_close = true;
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = CaptureExtension::new();
+        let result = ext.on_ipc(
+            "annotate",
+            &[
+                source.display().to_string(),
+                "--output".into(),
+                saved.display().to_string(),
+            ],
+            &mut ctx,
+        );
+        assert!(matches!(result, IpcResult::Handled { ok: true, .. }));
+        assert_eq!(ext.surfaces()[0].layer, Layer::Overlay);
+        let rect = ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .find(|target| target.id == "capture:canvas")
+            .expect("canvas viewport")
+            .rect;
+        let (x, y) = (rect.x + rect.w * 0.2, rect.y + rect.h * 0.2);
+        let (end_x, end_y) = (rect.x + rect.w * 0.8, rect.y + rect.h * 0.8);
+        let surface_id = || SURFACE_EDITOR.to_string();
+        ext.on_event(
+            &SystemEvent::PointerClickAt {
+                surface_id: surface_id(),
+                target_id: "capture:canvas".into(),
+                button: PointerButton::Left,
+                x,
+                y,
+            },
+            &mut ctx,
+        );
+        ext.on_event(
+            &SystemEvent::PointerRelease {
+                surface_id: surface_id(),
+                target_id: "capture:canvas".into(),
+                x: end_x,
+                y: end_y,
+            },
+            &mut ctx,
+        );
+        let rgba = |ext: &CaptureExtension| match &ext.ui {
+            ActiveCaptureUi::Editor { canvas, .. } => canvas.rgba.clone(),
+            _ => panic!("expected annotation layer"),
+        };
+        let edited = rgba(&ext);
+        assert_ne!(edited, original);
+        let key = |keysym, ctrl, shift| SystemEvent::KeyInput {
+            surface_id: surface_id(),
+            key: KeyEvent {
+                keysym,
+                utf8: None,
+                modifiers: kaze_core::KeyModifiers {
+                    ctrl,
+                    shift,
+                    ..Default::default()
+                },
+                pressed: true,
+            },
+        };
+        ext.on_event(&key(u32::from(b'z'), true, false), &mut ctx);
+        assert_eq!(rgba(&ext), original);
+        ext.on_event(&key(u32::from(b'Z'), true, true), &mut ctx);
+        assert_eq!(rgba(&ext), edited);
+        ext.on_event(&key(u32::from(b's'), true, false), &mut ctx);
+        assert_eq!(
+            AnnotationCanvas::open_image(&saved)
+                .expect("Ctrl+S saved PNG")
+                .rgba,
+            edited
+        );
+        ext.on_event(&key(KEY_ESCAPE, false, false), &mut ctx);
+        assert!(ext.surfaces().is_empty());
+        assert!(ctx.actions.iter().any(|action| matches!(action, ShellAction::SetClipboardSelection { mime, bytes } if mime == "image/png" && image::load_from_memory(bytes).is_ok_and(|img| img.into_rgba8().into_raw() == edited))));
+        std::fs::remove_dir_all(&dir).expect("clean test dir");
+    }
+
+    #[test]
+    fn explicit_picker_format_samples_on_wayland_enter_instead_of_assuming_origin() {
+        let mut state = AppState::new(Config::default());
+        let mut ext = CaptureExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_ipc("color-picker", &["rgb".into()], &mut ctx);
+        let id = ext.pending_req.as_ref().expect("capture scheduled").0;
+        ext.on_event(
+            &SystemEvent::ScreencopyReady {
+                request_id: id,
+                windows: vec![],
+                frames: vec![CapturedOutputFrame {
+                    output_name: "DP-3".into(),
+                    logical_x: -2,
+                    logical_y: 0,
+                    logical_w: 2,
+                    logical_h: 1,
+                    pixel_w: 2,
+                    pixel_h: 1,
+                    rgba: Arc::from([10, 20, 30, 255, 200, 30, 80, 255]),
+                }],
+            },
+            &mut ctx,
+        );
+        assert_eq!(ext.surfaces()[0].output.as_deref(), Some("DP-3"));
+        ext.on_event(
+            &SystemEvent::PointerEnter {
+                surface_id: format!("{PICKER_PREFIX}DP-3"),
+                x: 1.5,
+                y: 0.5,
+            },
+            &mut ctx,
+        );
+        let text = "rgb(200, 30, 80)";
+        assert!(ctx
+            .actions
+            .iter()
+            .any(|action| matches!(action, ShellAction::SetClipboardText(value) if value == text)));
+        assert!(ctx.actions.iter().any(|action| matches!(action, ShellAction::CaptureReply { text: Some(value) } if value == text)));
+        assert!(ext.surfaces().is_empty());
+    }
+
+    #[test]
     fn escape_cancels_editor_and_drops_all_capture_surfaces() {
         let mut state = AppState::new(Config::default());
         let mut ext = CaptureExtension::new();
@@ -1237,7 +1607,7 @@ mod tests {
             .actions
             .iter()
             .find_map(|a| match a {
-                ShellAction::RequestScreencopy { request_id } => Some(*request_id),
+                ShellAction::RequestScreencopy { request_id, .. } => Some(*request_id),
                 _ => None,
             })
             .expect("screencopy requested");

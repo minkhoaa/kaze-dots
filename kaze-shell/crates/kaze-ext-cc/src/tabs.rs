@@ -51,7 +51,7 @@ impl CcTab {
             "audio" | "sound" | "mixer" => Some(Self::Audio),
             "sysmon" | "stats" | "system" => Some(Self::Sysmon),
             "weather" => Some(Self::Weather),
-            "screentime" | "screen_time" | "screen-time" => Some(Self::ScreenTime),
+            "screen" | "screentime" | "screen_time" | "screen-time" => Some(Self::ScreenTime),
             "calendar" | "cal" => Some(Self::Calendar),
             "notifications" | "notify" | "notif" => Some(Self::Notifications),
             _ => None,
@@ -1229,7 +1229,7 @@ pub fn render_screentime_tab(
         let m = app.seconds / 60;
         commands.push(PaintCmd::TabularText {
             rect: Rect::new(x0, y, inner_w, 15.0),
-            text: format!("{} — {}m", app.app_id, m),
+            text: format!("{} — {}m {:02}s", app.app_id, m, app.seconds % 60),
             color: pal.on_surface,
             size: 10.5,
             bold: false,

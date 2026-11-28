@@ -39,7 +39,7 @@ use kaze_ext_tray::TrayExtension;
 use kaze_ext_wallpaper::{expand_tilde, validate_wallpaper_file, WallpaperExtension};
 use kaze_ipc::{default_socket_path, IpcRequest, IpcResponder, IpcResponse, IpcServer};
 use kaze_plugin_rt::{Command as PluginCommand, PluginStore};
-use kaze_sys::calendar::next_reminder_fire;
+use kaze_sys::calendar::{next_reminder_fire, ReminderKey};
 use kaze_sys::hooks::HookRequest;
 use kaze_sys::screentime::ScreenTimeTracker;
 use kaze_sys::{backlight, SysCommand, SysHandle};
@@ -49,7 +49,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use plugins::Plugins;
 use settings::SettingsJobs;
 use smithay_client_toolkit::reexports::client::Connection;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
@@ -58,7 +58,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 use theming::{ThemeJobs, ThemeResult};
 use wallpaper::{WallpaperJobs, WallpaperResult};
 
@@ -104,8 +104,12 @@ struct Daemon {
     pre_lock_dnd: Option<bool>,
     lock_pipe_token: Option<RegistrationToken>,
     screentime: ScreenTimeTracker,
-    last_cal_reminder_uid: Option<String>,
+    screentime_idle: bool,
+    next_cal_reminder: Option<u64>,
+    fired_cal_reminders: HashSet<ReminderKey>,
 }
+
+const CAPTURE_TIMEOUT: &str = "capture:screencopy-timeout";
 
 fn epoch_secs_now() -> u64 {
     std::time::SystemTime::now()
@@ -116,11 +120,10 @@ fn epoch_secs_now() -> u64 {
 
 impl Daemon {
     fn sync_wave2_services(&mut self) {
-        self.screentime.configure(
-            self.state.config.screentime.enabled,
-            self.state.config.screentime.retention_days,
-        );
-        self.state.screentime = self.screentime.snapshot(epoch_secs_now());
+        let now = Instant::now();
+        self.screentime
+            .configure(&self.state.config.screentime, now);
+        self.state.screentime = self.screentime.snapshot(now);
         if let Some(ref sys) = self.sys {
             sys.send(SysCommand::ConfigureWeather {
                 cfg: self.state.config.weather.clone(),
@@ -136,16 +139,24 @@ impl Daemon {
     fn arm_next_calendar_reminder(&mut self) {
         let now = epoch_secs_now();
         let lead = self.state.config.calendar.reminder_lead_mins;
-        if let Some(rem) = next_reminder_fire(&self.state.calendar, now, lead) {
-            if self.last_cal_reminder_uid.as_deref() != Some(rem.event_uid.as_str()) {
-                let wait_secs = rem.fire_epoch_secs.saturating_sub(now).max(1);
-                self.schedule_named_timer(
-                    "cal:reminder".to_string(),
-                    Duration::from_secs(wait_secs),
-                );
+        self.fired_cal_reminders
+            .retain(|(_, _, fire)| fire.saturating_add(86400) >= now);
+        if self.state.config.calendar.enabled {
+            if let Some(rem) =
+                next_reminder_fire(&self.state.calendar, now, lead, &self.fired_cal_reminders)
+            {
+                if self.next_cal_reminder != Some(rem.fire_epoch_secs) {
+                    self.next_cal_reminder = Some(rem.fire_epoch_secs);
+                    let deadline = std::time::UNIX_EPOCH + Duration::from_secs(rem.fire_epoch_secs);
+                    let wait = deadline
+                        .duration_since(SystemTime::now())
+                        .unwrap_or_default();
+                    self.schedule_named_timer("cal:reminder".to_string(), wait);
+                }
                 return;
             }
         }
+        self.next_cal_reminder = None;
         self.cancel_named_timer("cal:reminder");
     }
 
@@ -183,6 +194,12 @@ impl Daemon {
     }
 
     fn dispatch_system_event(&mut self, event: SystemEvent) {
+        if matches!(
+            event,
+            SystemEvent::ScreencopyReady { .. } | SystemEvent::ScreencopyFailed { .. }
+        ) {
+            self.cancel_named_timer(CAPTURE_TIMEOUT);
+        }
         let mut wallpaper_updated_palette = false;
         let event = match event {
             SystemEvent::WallpaperReady {
@@ -493,10 +510,14 @@ impl Daemon {
                 }
             }
             SystemEvent::IdleTimeout { .. } => {
-                self.state.screentime = self.screentime.set_paused(true, epoch_secs_now());
+                self.screentime_idle = true;
+                self.state.screentime = self.screentime.set_paused(true, Instant::now());
             }
             SystemEvent::IdleResumed { .. } => {
-                self.state.screentime = self.screentime.set_paused(false, epoch_secs_now());
+                self.screentime_idle = false;
+                self.state.screentime = self
+                    .screentime
+                    .set_paused(self.state.session_locked, Instant::now());
             }
             SystemEvent::PrepareForSleep(_)
             | SystemEvent::SessionLockRequested
@@ -507,11 +528,13 @@ impl Daemon {
             | SystemEvent::PolkitComplete { .. } => {}
             SystemEvent::LockWorkerCommitted => {
                 self.state.session_locked = true;
-                self.state.screentime = self.screentime.set_paused(true, epoch_secs_now());
+                self.state.screentime = self.screentime.set_paused(true, Instant::now());
             }
             SystemEvent::LockWorkerExited => {
                 self.state.session_locked = false;
-                self.state.screentime = self.screentime.set_paused(false, epoch_secs_now());
+                self.state.screentime = self
+                    .screentime
+                    .set_paused(self.screentime_idle, Instant::now());
             }
             SystemEvent::PolkitBusOwned(owned) => {
                 self.state.polkit_bus_owned = *owned;
@@ -552,7 +575,7 @@ impl Daemon {
                 });
                 self.state.screentime = self
                     .screentime
-                    .on_focus_change(active_cls.as_deref(), epoch_secs_now());
+                    .on_focus_change(active_cls.as_deref(), Instant::now());
             }
             SystemEvent::KeyboardLayoutChanged { raw_name, .. } => {
                 self.state.keyboard.layout_raw = raw_name.clone();
@@ -630,6 +653,15 @@ impl Daemon {
         }
         match &event {
             SystemEvent::TimerFired { id } => {
+                if id == CAPTURE_TIMEOUT {
+                    if let Some(request_id) = self.ui.cancel_screencopy() {
+                        let _ = self.wayland_conn.flush();
+                        self.dispatch_system_event(SystemEvent::ScreencopyFailed {
+                            request_id,
+                            error: "compositor did not deliver the screencopy".into(),
+                        });
+                    }
+                }
                 self.wallpaper_timer(id);
                 self.plugin_timer(id);
             }
@@ -648,17 +680,31 @@ impl Daemon {
             self.state.nightlight_manual_override = false;
             self.sync_solar_schedule(true);
         } else if matches!(&event, SystemEvent::TimerFired { id } if id == "cal:reminder") {
+            self.next_cal_reminder = None;
             let now = epoch_secs_now();
             let lead = self.state.config.calendar.reminder_lead_mins;
-            if let Some(rem) = next_reminder_fire(&self.state.calendar, now, lead) {
-                self.last_cal_reminder_uid = Some(rem.event_uid.clone());
-                self.execute_actions(vec![ShellAction::SendNotification {
-                    app_name: "kaze-calendar".to_string(),
-                    summary: rem.title,
-                    body: format!("Starts in {}m", rem.mins_before),
-                }]);
+            if self.state.config.calendar.enabled {
+                while let Some(rem) =
+                    next_reminder_fire(&self.state.calendar, now, lead, &self.fired_cal_reminders)
+                        .filter(|rem| rem.fire_epoch_secs <= now)
+                {
+                    self.fired_cal_reminders.insert(rem.key);
+                    let remaining = rem.start_epoch_secs.saturating_sub(now as i64);
+                    self.execute_actions(vec![ShellAction::SendNotification {
+                        app_name: "kaze-calendar".into(),
+                        summary: rem.title,
+                        body: match remaining {
+                            ..=0 => "Calendar reminder".into(),
+                            1..=59 => format!("Starts in {remaining}s"),
+                            _ => format!("Starts in {}m", remaining / 60),
+                        },
+                    }]);
+                }
             }
             self.arm_next_calendar_reminder();
+        }
+        if self.state.cc_open && matches!(&event, SystemEvent::ClockTick(_)) {
+            self.state.screentime = self.screentime.snapshot(Instant::now());
         }
 
         let prev_unread = self.state.unread_notifications;
@@ -1054,10 +1100,12 @@ impl Daemon {
                 }
                 ShellAction::PersistCanvasWidgets(widgets) => {
                     if let Some(ref sp) = self.settings_path {
-                        if let Err(err) = SettingsStore::set_canvas_widgets(sp, &widgets) {
+                        if let Err(err) =
+                            SettingsStore::set_canvas_widgets(&self.config_path, sp, &widgets)
+                        {
                             eprintln!("kaze-shell: persist canvas widgets failed: {err}");
                         } else {
-                            let _ = self.reload_config();
+                            self.state.config.canvas.widgets = widgets;
                         }
                     }
                 }
@@ -1098,8 +1146,15 @@ impl Daemon {
                         sys.send(SysCommand::PolkitCancel { cookie });
                     }
                 }
-                ShellAction::RequestScreencopy { request_id } => {
-                    if let Err(err) = self.ui.request_screencopy(request_id) {
+                ShellAction::RequestScreencopy { request_id, output } => {
+                    // Commit capture-layer teardown before asking for new pixels.
+                    self.sync_ui_surfaces(DirtyFlags::CAPTURE);
+                    // Hyprland's screencopy export scene is already in logical orientation.
+                    let upright = self.state.compositor == WmKind::Hyprland;
+                    if let Err(err) =
+                        self.ui
+                            .request_screencopy(request_id, output.as_deref(), upright)
+                    {
                         if let Some(resp) = self.pending_capture_reply.take() {
                             resp.send(&IpcResponse::err(err.clone()));
                         }
@@ -1108,6 +1163,7 @@ impl Daemon {
                             error: err,
                         });
                     } else {
+                        self.schedule_named_timer(CAPTURE_TIMEOUT.into(), Duration::from_secs(5));
                         let _ = self.wayland_conn.flush();
                     }
                 }
@@ -1218,7 +1274,7 @@ impl Daemon {
                     }
                 }
                 ShellAction::ScreenTimeReset => {
-                    let st = self.screentime.reset(epoch_secs_now());
+                    let st = self.screentime.reset(Instant::now());
                     self.dispatch_system_event(SystemEvent::ScreenTimeUpdated(st));
                 }
                 ShellAction::CalendarSyncNow => {
@@ -1378,6 +1434,32 @@ impl Daemon {
             "--locale".to_string(),
             self.state.locale.as_str().to_string(),
         ];
+        args.extend(["--config".into(), self.config_path.display().to_string()]);
+        if self.state.config.canvas.enabled && self.state.config.canvas.show_lockscreen_widgets {
+            args.extend([
+                "--canvas-theme-mode".into(),
+                self.state.theme_mode.as_str().into(),
+            ]);
+            if let Some(primary) = self
+                .state
+                .focused_monitor
+                .as_ref()
+                .filter(|name| !self.state.is_output_excluded(name))
+            {
+                args.extend(["--canvas-primary".into(), primary.clone()]);
+            }
+            for name in self
+                .state
+                .outputs
+                .keys()
+                .filter(|name| !self.state.is_output_excluded(name))
+            {
+                let id = self.state.monitor_id(name);
+                if &id != name {
+                    args.extend(["--canvas-monitor-id".into(), name.clone(), id]);
+                }
+            }
+        }
         if !self.state.user_account.username.is_empty() {
             args.push("--username".into());
             args.push(self.state.user_account.username.clone());
@@ -1628,13 +1710,16 @@ impl Daemon {
     fn reload_config(&mut self) -> Result<(), String> {
         match Config::load_layered(&self.config_path, self.settings_path.as_deref()) {
             Ok(new_cfg) => {
+                let mode = if self.state.config.theme.mode == new_cfg.theme.mode {
+                    self.state.theme_mode
+                } else {
+                    new_cfg.theme.mode
+                };
                 if self.state.config == new_cfg
-                    && self.state.theme_mode == new_cfg.theme.mode
                     && self.state.offline_mode == new_cfg.network.offline_mode
                 {
                     return Ok(());
                 }
-                let mode = new_cfg.theme.mode;
                 let offline = new_cfg.network.offline_mode;
                 let layout_changed = self.state.config.layout.preset != new_cfg.layout.preset;
                 let plugin_mode_changed = self.state.config.plugins != new_cfg.plugins;
@@ -1772,11 +1857,18 @@ impl Daemon {
             return;
         }
 
-        if req.cmd == "capture"
-            && req
-                .args
-                .iter()
-                .any(|a| a == "--geom-only" || a == "--save-only")
+        if req.cmd == "color-picker" && !self.ui.has_data_control() {
+            responder.send(&IpcResponse::err(
+                "Wayland clipboard data control unavailable",
+            ));
+            return;
+        }
+        if (req.cmd == "color-picker" && !req.args.is_empty())
+            || (req.cmd == "capture"
+                && req
+                    .args
+                    .iter()
+                    .any(|a| a == "--geom-only" || a == "--save-only"))
         {
             if let Some(prev) = self.pending_capture_reply.take() {
                 prev.send(&IpcResponse::err("cancelled"));
@@ -2428,6 +2520,15 @@ impl Daemon {
                 data["workspaces"] = serde_json::json!(self.state.workspaces);
                 data["windows"] = serde_json::json!(self.state.windows.iter().take(48).map(|w| serde_json::json!({"address":w.address,"app_id":w.class,"workspace":w.workspace_id,"output":w.monitor})).collect::<Vec<_>>());
                 data["active_window_address"] = serde_json::json!(self.state.active_window_address);
+                data["screentime"] = serde_json::json!(self.screentime.snapshot(Instant::now()));
+                data["weather"] = serde_json::json!(self.state.weather);
+                data["calendar"] = serde_json::json!({
+                    "event_count": self.state.calendar.events.len(),
+                    "sources": self.state.calendar.sources.iter().map(|source| serde_json::json!({
+                        "id": source.id, "kind": source.kind, "ok": source.ok,
+                        "last_sync_epoch_secs": source.last_sync_epoch_secs, "error": source.error,
+                    })).collect::<Vec<_>>(),
+                });
                 if let Some(obj) = data.as_object_mut() {
                     obj.insert(
                         "locale".into(),
@@ -2516,6 +2617,9 @@ impl Daemon {
                 let mut handled_resp: Option<IpcResponse> = None;
                 let mut dirty = DirtyFlags::NONE;
                 let mut actions = Vec::new();
+                if matches!(req.cmd.as_str(), "cc-open" | "cc-tab" | "cc-toggle") {
+                    self.state.screentime = self.screentime.snapshot(Instant::now());
+                }
                 {
                     let mut ctx = ShellContext::new(&mut self.state);
                     for ext in &mut self.extensions {
@@ -2537,6 +2641,17 @@ impl Daemon {
                         }
                     }
                     actions.extend(ctx.actions);
+                }
+                if matches!(req.cmd.as_str(), "capture" | "annotate" | "color-picker")
+                    && handled_resp.as_ref().is_some_and(|resp| resp.ok)
+                {
+                    if let Some(prev) = self.pending_capture_reply.take() {
+                        prev.send(&IpcResponse::err("capture superseded"));
+                    }
+                    if req.cmd == "annotate" {
+                        self.ui.cancel_screencopy();
+                        self.cancel_named_timer(CAPTURE_TIMEOUT);
+                    }
                 }
                 self.execute_actions(actions);
                 if !dirty.is_empty() {
@@ -2748,13 +2863,15 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
             .ok()
             .and_then(|kp| s.resolve_master_key(kp).ok())
     });
+    let monotonic_now = Instant::now();
     let screentime = ScreenTimeTracker::new(
-        state.config.screentime.enabled,
-        state.config.screentime.retention_days,
+        &state.config.screentime,
         ScreenTimeTracker::default_store_path().ok(),
         master_key.clone(),
+        epoch_secs_now(),
+        monotonic_now,
     );
-    state.screentime = screentime.snapshot(epoch_secs_now());
+    state.screentime = screentime.snapshot(monotonic_now);
     let clipboard_ext = {
         let store_path = default_clipboard_store_path().ok();
         ClipboardExtension::new(store_path, master_key)
@@ -2815,7 +2932,9 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         pre_lock_dnd: None,
         lock_pipe_token: None,
         screentime,
-        last_cal_reminder_uid: None,
+        screentime_idle: false,
+        next_cal_reminder: None,
+        fired_cal_reminders: HashSet::new(),
     };
     daemon.sync_config_symlink_watch();
 

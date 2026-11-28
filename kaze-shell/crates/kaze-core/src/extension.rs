@@ -518,6 +518,7 @@ pub enum ShellAction {
     },
     RequestScreencopy {
         request_id: u64,
+        output: Option<String>,
     },
     CaptureReply {
         text: Option<String>,

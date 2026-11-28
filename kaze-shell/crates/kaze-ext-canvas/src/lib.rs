@@ -17,6 +17,8 @@ const EDIT_ID_PREFIX: &str = "canvas:edit:";
 const SYSMON_OWNER: &str = "canvas";
 const SMART_SNAP_THRESHOLD: f32 = 6.0;
 const KEY_ESCAPE: u32 = 0xff1b;
+const KEY_ENTER: u32 = 0xff0d;
+const KEY_KP_ENTER: u32 = 0xff8d;
 const KEY_BACKSPACE: u32 = 0xff08;
 const KEY_DELETE: u32 = 0xffff;
 const KEY_LEFT: u32 = 0xff51;
@@ -146,6 +148,7 @@ impl CanvasExtension {
     }
 
     fn sync_from_config(&mut self, state: &AppState) {
+        self.cache = ImageCache::default();
         self.widgets = state.config.canvas.widgets.clone();
         for w in &mut self.widgets {
             w.normalize();
@@ -209,7 +212,6 @@ impl CanvasExtension {
         for w in &mut self.widgets {
             w.normalize();
         }
-        ctx.state.config.canvas.widgets = self.widgets.clone();
         ctx.push_action(ShellAction::PersistCanvasWidgets(self.widgets.clone()));
     }
 
@@ -343,9 +345,8 @@ impl CanvasExtension {
         }
         self.edit_mode = open;
         if !open {
-            self.drag = None;
+            self.finish_drag(ctx);
             self.guides.clear();
-            self.persist_widgets(ctx);
         }
         self.rebuild_and_sync(ctx);
     }
@@ -489,7 +490,8 @@ impl CanvasExtension {
             id: format!("{DESKTOP_ID_PREFIX}{}", out.name),
             namespace: format!("kaze-canvas-{}", out.name),
             output: Some(out.name.clone()),
-            layer: Layer::Background,
+            // Wallpaper can map later; desktop widgets must stay above it.
+            layer: Layer::Bottom,
             keyboard_interactivity: KeyboardMode::None,
             anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
             exclusive_zone: -1,
@@ -670,6 +672,7 @@ impl CanvasExtension {
             self.undo.can_redo(),
             !self.selected_ids.is_empty(),
         );
+        hit_targets.reverse(); // Hit test topmost controls before widgets and the lasso background.
 
         SurfaceSpec {
             id: format!("{EDIT_ID_PREFIX}{}", out.name),
@@ -1224,7 +1227,7 @@ impl KazeExtension for CanvasExtension {
                 if !key.pressed {
                     return DirtyFlags::NONE;
                 }
-                if key.keysym == KEY_ESCAPE {
+                if matches!(key.keysym, KEY_ESCAPE | KEY_ENTER | KEY_KP_ENTER) {
                     self.set_edit_mode(false, ctx);
                     return DirtyFlags::CANVAS;
                 }
@@ -1510,7 +1513,9 @@ fn render_edit_toolbar(
     let gap = 6.0f32;
     let max_fit = ((screen_w - 32.0) / (btn_w + gap)).floor().max(1.0) as usize;
     if items.len() > max_fit {
-        items.truncate(max_fit);
+        let done = items.pop();
+        items.truncate(max_fit - 1);
+        items.extend(done);
     }
     let bar_w = (items.len() as f32) * (btn_w + gap) + 14.0;
     let bar_x = ((screen_w - bar_w) * 0.5).max(8.0);
@@ -1764,7 +1769,7 @@ mod tests {
         let specs = ext.surfaces();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].namespace, "kaze-canvas-DP-1");
-        assert_eq!(specs[0].layer, Layer::Background);
+        assert_eq!(specs[0].layer, Layer::Bottom);
         assert_eq!(specs[0].commands.len(), 10);
         assert_eq!(specs[0].input_regions.as_ref().map(|r| r.len()), Some(10));
 
@@ -1779,6 +1784,49 @@ mod tests {
                 } if owner == "canvas"
             )));
         }
+    }
+
+    #[test]
+    fn enter_and_done_close_canvas_edit_on_small_outputs() {
+        let mut state = base_state();
+        state.outputs.get_mut("DP-1").expect("test output").width = 640;
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = CanvasExtension::new();
+        ext.on_init(&mut ctx);
+        ext.on_ipc("canvas-edit-open", &[], &mut ctx);
+        ext.on_event(
+            &SystemEvent::KeyInput {
+                surface_id: "canvas:edit:DP-1".into(),
+                key: KeyEvent {
+                    keysym: KEY_ENTER,
+                    utf8: None,
+                    modifiers: Default::default(),
+                    pressed: true,
+                },
+            },
+            &mut ctx,
+        );
+        assert!(ext.surfaces().is_empty());
+
+        ext.on_ipc("canvas-edit-open", &[], &mut ctx);
+        let done = ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .find(|target| target.id == "edit:tb:done")
+            .expect("Done stays visible")
+            .clone();
+        ext.on_event(
+            &SystemEvent::PointerClickAt {
+                surface_id: "canvas:edit:DP-1".into(),
+                target_id: done.id,
+                button: PointerButton::Left,
+                x: done.rect.x + 1.0,
+                y: done.rect.y + 1.0,
+            },
+            &mut ctx,
+        );
+        assert!(ext.surfaces().is_empty());
+        assert!(!ext.is_edit_mode());
     }
 
     #[test]

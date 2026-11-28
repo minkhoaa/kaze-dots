@@ -122,14 +122,20 @@ sidebar_mode = "full"
 [weather]
 enabled = false
 refresh_interval_mins = 30
+# endpoint = "https://api.open-meteo.com/v1/forecast"
+# cache_ttl_secs = 1800 # Override refresh_interval_mins for cache expiry.
 
 [screentime]
 enabled = true
 retention_days = 14
+# ignore_apps = ["org.example.App"] # Case-insensitive compositor app IDs.
 
 [calendar]
 enabled = false
 sync_interval_mins = 15
+# vdir_paths = ["~/.local/share/calendars/personal"] # Read locally even when offline.
+# ics_urls = []
+# caldav_urls = []
 
 [canvas]
 enabled = true

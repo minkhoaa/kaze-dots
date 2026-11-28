@@ -29,7 +29,8 @@ Usage:\n\
   kaze-shell inspect\n\
   kaze-shell doctor [--offline] [--config PATH]\n\
   kaze-shell config validate [--strict] [--json] [PATH]\n\
-  kaze-shell annotate <FILE> [--output PATH] [--blur X,Y,W,H] [--backdrop PAD]\n\
+  kaze-shell capture [full|output|region|window|--annotate] [args...]\n\
+  kaze-shell annotate [FILE] [--output PATH] [--blur X,Y,W,H] [--backdrop PAD]\n\
   kaze-shell --help | --version\n\n\
 IPC Commands (via `kaze-shell msg`):\n\
   ping                              Check daemon liveness\n\
@@ -45,7 +46,7 @@ IPC Commands (via `kaze-shell msg`):\n\
   island-activity <id> <json>       Update a Dynamic Island Live Activity (display|record|<id>)\n\
   island-clear <id|all>             Clear a Dynamic Island Live Activity\n\
   island-style <floating|notch>     Switch Dynamic Island geometry style\n\
-  cc-toggle | cc-open | cc-close    Toggle, open, or close Control Center\n\
+  cc-toggle | cc-open [tab] | cc-close  Toggle, open, or close Control Center\n\
   clipboard-toggle                  Toggle Clipboard History overlay (cliphist)\n\
   tray-list | tray-open-menu [id]   Inspect SNI tray items or open DBusMenu popup\n\
   wallpaper-set <path|color:#RRGGBB>              Set wallpaper & extract dynamic Dark/Light theme\n\
@@ -57,7 +58,8 @@ IPC Commands (via `kaze-shell msg`):\n\
   lock | unlock-status              Lock session via ext-session-lock-v1 or inspect lock state
   session-menu-toggle               Toggle native power/session menu overlay
   capture <full|output|region|window> [--save-only PATH] [--geom-only]
-  color-picker [hex|rgb|hsl|oklch]  Pick screen color to native clipboard\n\
+  annotate [FILE] [--output PATH] | annotate-close
+  color-picker [hex|rgb|hsl|oklch]  Click to pick, or specify a format to copy the pixel at the pointer\n\
   theme-mode-toggle                 Toggle Dark/Light mode & regenerate templates\n\
   theme-list | theme-set <name|dynamic> | theme-apply | theme-undo <id>\n\
   display-status <mode> [detail]    Update Display Slot dot (idle|present|virtual-share|virtual-control|recording)\n\
@@ -90,6 +92,10 @@ fn main() -> ExitCode {
     };
 
     if kaze_ext_theming::firefox::is_browser_invocation(&args) {
+        if let Err(err) = kaze_ext_theming::firefox::authorize_browser_invocation(&args) {
+            eprintln!("kaze-shell firefox-native-host: {err}");
+            return ExitCode::FAILURE;
+        }
         return run_firefox_host();
     }
 
@@ -114,6 +120,7 @@ fn main() -> ExitCode {
         "inspect" => run_inspect_cmd(&args[1..]),
         "doctor" => run_doctor_cmd(&args[1..]),
         "config" => run_config_cmd(&args[1..]),
+        "capture" => run_capture_cmd(&args[1..]),
         "annotate" => run_annotate_cmd(&args[1..]),
         other => {
             eprintln!("kaze-shell: unknown subcommand '{other}'");
@@ -574,7 +581,9 @@ fn run_msg_cmd(args: &[String]) -> ExitCode {
         "templates-apply" | "theme-apply" | "theme-undo"
     ) {
         send_request_with_timeout(&sock, &req, Some(std::time::Duration::from_secs(120)))
-    } else if cmd == "capture" && rest.iter().any(|a| a == "--save-only") {
+    } else if (cmd == "capture" && rest.iter().any(|a| a == "--save-only"))
+        || (cmd == "color-picker" && !rest.is_empty())
+    {
         send_request_with_timeout(&sock, &req, Some(std::time::Duration::from_secs(10)))
     } else {
         send_request(&sock, &req)
@@ -692,6 +701,8 @@ fn run_config_cmd(args: &[String]) -> ExitCode {
 
 fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
     let mut cfg = kaze_lock::LockWorkerConfig::default();
+    let mut config_path = None;
+    let mut canvas_mode = None;
     let mut i = 0usize;
     while i < args.len() {
         let next_val = |idx: usize, flag: &str| -> Result<String, ExitCode> {
@@ -703,9 +714,34 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: kaze-shell lock-worker [--ipc-fd FD] [--pam-service SVC] [--grace-secs N] [--no-fprintd] [--no-blur] [--bg HEX] [--wallpaper PATH] [--username USER] [--real-name NAME] [--avatar PATH] [--font FONT] [--font-scale SCALE] [--high-contrast] [--locale CODE]"
+                    "Usage: kaze-shell lock-worker [--config PATH] [--ipc-fd FD] [--pam-service SVC] [--grace-secs N] [--no-fprintd] [--no-blur] [--bg HEX] [--wallpaper PATH] [--username USER] [--real-name NAME] [--avatar PATH] [--font FONT] [--font-scale SCALE] [--high-contrast] [--locale CODE]"
                 );
                 return ExitCode::SUCCESS;
+            }
+            "--config" => match next_val(i, "--config") {
+                Ok(path) => config_path = Some(PathBuf::from(path)),
+                Err(code) => return code,
+            },
+            "--canvas-primary" => match next_val(i, "--canvas-primary") {
+                Ok(output) => cfg.canvas_primary = Some(output),
+                Err(code) => return code,
+            },
+            "--canvas-monitor-id" => {
+                let (Ok(output), Ok(id)) = (
+                    next_val(i, "--canvas-monitor-id"),
+                    next_val(i + 1, "--canvas-monitor-id"),
+                ) else {
+                    return ExitCode::from(2);
+                };
+                cfg.canvas_monitor_ids.insert(output, id);
+                i += 1;
+            }
+            "--canvas-theme-mode" => {
+                canvas_mode = match args.get(i + 1).map(String::as_str) {
+                    Some("dark") => Some(kaze_core::ThemeMode::Dark),
+                    Some("light") => Some(kaze_core::ThemeMode::Light),
+                    _ => return ExitCode::from(2),
+                };
             }
             "--ipc-fd" => match next_val(i, "--ipc-fd") {
                 Ok(v) => match v.parse::<i32>() {
@@ -788,10 +824,13 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
         i += 2;
     }
 
-    if let Ok(cfg_path) = kaze_core::Config::default_path() {
-        let settings_path = kaze_core::Config::settings_path().ok();
-        if let Ok(loaded) = kaze_core::Config::load_layered(&cfg_path, settings_path.as_deref()) {
-            if loaded.canvas.enabled && loaded.canvas.show_lockscreen_widgets {
+    if let Some(path) = config_path.or_else(|| Config::default_path().ok()) {
+        match Config::load_layered(&path, Config::settings_path().ok().as_deref()) {
+            Ok(loaded) if loaded.canvas.enabled && loaded.canvas.show_lockscreen_widgets => {
+                cfg.canvas_theme = loaded.theme;
+                if let Some(mode) = canvas_mode {
+                    cfg.canvas_theme.mode = mode;
+                }
                 cfg.canvas_widgets = loaded
                     .canvas
                     .widgets
@@ -799,6 +838,8 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
                     .filter(|w| w.layer == kaze_core::CanvasLayer::Lockscreen)
                     .collect();
             }
+            Ok(_) => {}
+            Err(err) => eprintln!("kaze-shell lock-worker: skipping canvas widgets: {err}"),
         }
     }
 
@@ -811,21 +852,80 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_capture_cmd(args: &[String]) -> ExitCode {
+    match args.split_first() {
+        Some((option, _)) if matches!(option.as_str(), "-h" | "--help") => {
+            println!("Usage: kaze-capture [full|output|region|window] [--save-only PATH | --geom-only]\n       kaze-capture --annotate [FILE] [--output PATH]");
+            ExitCode::SUCCESS
+        }
+        Some((option, rest)) if option == "--annotate" => run_annotate_cmd(rest),
+        _ => {
+            let mut request = vec!["capture".into()];
+            request.extend_from_slice(args);
+            if let Some(idx) = request.iter().position(|a| a == "--save-only") {
+                if let Some(path) = request.get_mut(idx + 1) {
+                    *path = match capture_path(path) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            eprintln!("kaze-capture: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                }
+            }
+            run_msg_cmd(&request)
+        }
+    }
+}
+
+fn capture_path(path: &str) -> Result<String, String> {
+    std::path::absolute(path)
+        .map_err(|err| err.to_string())?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "absolute path is not UTF-8".into())
+}
+
+fn annotate_error(err: &str) -> ExitCode {
+    eprintln!("kaze-shell annotate: {err}");
+    ExitCode::FAILURE
+}
+
 fn run_annotate_cmd(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "Usage: kaze-shell annotate <FILE> [--output PATH] [--blur X,Y,W,H] [--backdrop PAD]"
+            "Usage: kaze-shell annotate [FILE] [--output PATH] [--blur X,Y,W,H] [--backdrop PAD]\nWithout --blur or --backdrop, open the interactive editor."
         );
         return ExitCode::SUCCESS;
+    }
+    if !args.iter().any(|a| a == "--blur" || a == "--backdrop") {
+        let mut request = vec!["annotate".into()];
+        let mut rest = args;
+        if let Some((file, options)) = args
+            .split_first()
+            .filter(|(file, _)| !file.starts_with('-'))
+        {
+            match capture_path(file) {
+                Ok(path) => request.push(path),
+                Err(err) => return annotate_error(&err),
+            }
+            rest = options;
+        }
+        match rest {
+            [] => {}
+            [opt, path] if matches!(opt.as_str(), "--output" | "-o") => match capture_path(path) {
+                Ok(path) => request.extend([opt.clone(), path]),
+                Err(err) => return annotate_error(&err),
+            },
+            _ => return annotate_error("usage: annotate [FILE] [--output PATH]"),
+        }
+        return run_msg_cmd(&request);
     }
     match kaze_ext_capture::editor::run_annotate_cli(args) {
         Ok(msg) => {
             println!("{msg}");
             ExitCode::SUCCESS
         }
-        Err(err) => {
-            eprintln!("kaze-shell annotate: {err}");
-            ExitCode::FAILURE
-        }
+        Err(err) => annotate_error(&err),
     }
 }

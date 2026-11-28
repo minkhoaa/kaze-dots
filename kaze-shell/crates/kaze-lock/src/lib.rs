@@ -17,8 +17,8 @@ use image::{DynamicImage, ImageReader, RgbaImage};
 use kaze_core::config::InputKeybindsConfig;
 use kaze_core::text_input::{TextInputOutcome, TextInputState};
 use kaze_core::{
-    monitor_id_for, t, Anchor, AppState, CanvasWidget, ClockTime, Color, Config, EdgeInsets,
-    I18nKey, KeyEvent, KeyModifiers, KeyboardMode, Layer, Locale, PaintCmd, Rect, SurfaceSpec,
+    t, Anchor, AppState, CanvasWidget, ClockTime, Color, Config, EdgeInsets, I18nKey, KeyEvent,
+    KeyModifiers, KeyboardMode, Layer, Locale, PaintCmd, Rect, SurfaceSpec,
 };
 use kaze_ext_canvas::{render_lockscreen_widgets, ImageCache};
 use kaze_ui::render::Renderer;
@@ -75,6 +75,9 @@ pub struct LockWorkerConfig {
     pub high_contrast: bool,
     pub locale: Locale,
     pub canvas_widgets: Vec<CanvasWidget>,
+    pub canvas_theme: kaze_core::config::ThemeConfig,
+    pub canvas_primary: Option<String>,
+    pub canvas_monitor_ids: HashMap<String, String>,
 }
 
 impl Default for LockWorkerConfig {
@@ -97,6 +100,9 @@ impl Default for LockWorkerConfig {
             high_contrast: false,
             locale: Locale::En,
             canvas_widgets: Vec::new(),
+            canvas_theme: Default::default(),
+            canvas_primary: None,
+            canvas_monitor_ids: HashMap::new(),
         }
     }
 }
@@ -405,7 +411,7 @@ impl LockWorkerState {
             });
         }
 
-        if !self.cfg.canvas_widgets.is_empty() {
+        if !self.cfg.canvas_widgets.is_empty() && output_name != "kaze-share" {
             self.canvas_state.clock = self.clock;
             let widget_cmds = render_lockscreen_widgets(
                 &self.cfg.canvas_widgets,
@@ -492,6 +498,21 @@ impl LockWorkerState {
     }
 
     fn redraw_dirty(&mut self, conn: &Connection) {
+        let primary = (!self.cfg.canvas_widgets.is_empty())
+            .then(|| {
+                let names = self
+                    .outputs
+                    .values()
+                    .filter_map(|output| self.output_state.info(output)?.name)
+                    .filter(|name| name != "kaze-share");
+                self.cfg
+                    .canvas_primary
+                    .as_ref()
+                    .filter(|name| names.clone().any(|output| &output == *name))
+                    .cloned()
+                    .or_else(|| names.min())
+            })
+            .flatten();
         let keys: Vec<(ObjectId, String, String, bool)> = self
             .outputs
             .iter()
@@ -506,11 +527,14 @@ impl LockWorkerState {
                     .as_ref()
                     .and_then(|i| i.name.clone())
                     .unwrap_or_else(|| format!("out-{idx}"));
-                let mid = info
-                    .as_ref()
-                    .map(|i| monitor_id_for(&out_name, &i.make, &i.model, ""))
+                let mid = self
+                    .cfg
+                    .canvas_monitor_ids
+                    .get(&out_name)
+                    .cloned()
                     .unwrap_or_else(|| out_name.clone());
-                Some((oid.clone(), mid, out_name, idx == 0))
+                let is_primary = primary.as_ref() == Some(&out_name);
+                Some((oid.clone(), mid, out_name, is_primary))
             })
             .collect();
         if keys.is_empty() {
@@ -630,6 +654,10 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
     let (clock, first_min_wait) = ClockTime::now_and_duration_to_next_minute();
     let cancel_fprintd = Arc::new(AtomicBool::new(false));
 
+    let canvas_state = AppState::new(Config {
+        theme: cfg.canvas_theme.clone(),
+        ..Config::default()
+    });
     let mut state = LockWorkerState {
         cfg,
         bg_color,
@@ -662,7 +690,7 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         shake_timer_armed: false,
         clock,
         canvas_cache: ImageCache::default(),
-        canvas_state: AppState::new(Config::default()),
+        canvas_state,
         renderer,
         async_tx: async_tx.clone(),
         cancel_fprintd: Arc::clone(&cancel_fprintd),
@@ -841,6 +869,9 @@ impl OutputHandler for LockWorkerState {
     ) {
         self.outputs.insert(output.id(), output);
         if self.session_lock.is_some() {
+            if !self.cfg.canvas_widgets.is_empty() {
+                self.mark_all_dirty();
+            }
             self.ensure_surfaces(qh);
             let _ = conn.flush();
         }
@@ -852,6 +883,9 @@ impl OutputHandler for LockWorkerState {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        if !self.cfg.canvas_widgets.is_empty() {
+            self.mark_all_dirty();
+        }
     }
 
     fn output_destroyed(
@@ -863,6 +897,9 @@ impl OutputHandler for LockWorkerState {
         let id = output.id();
         self.outputs.remove(&id);
         self.lock_surfaces.remove(&id);
+        if !self.cfg.canvas_widgets.is_empty() {
+            self.mark_all_dirty();
+        }
     }
 }
 
@@ -1155,17 +1192,32 @@ mod tests {
                 layer: kaze_core::CanvasLayer::Lockscreen,
                 kind: kaze_core::CanvasWidgetKind::Sticker,
                 text: "star".into(),
+                monitor_id: Some("Vendor:Panel:1".into()),
+                x: 128.0,
+                y: 96.0,
                 rotation_deg: 30.0,
                 ..Default::default()
             },
         ];
         let state = AppState::new(Config::default());
         let mut cache = ImageCache::default();
-        let cmds = render_lockscreen_widgets(&widgets, &state, "DP-1", "DP-1", true, &mut cache);
+        assert!(
+            render_lockscreen_widgets(&widgets, &state, "eDP-1", "eDP-1", true, &mut cache)
+                .is_empty()
+        );
+        let cmds = render_lockscreen_widgets(
+            &widgets,
+            &state,
+            "Vendor:Panel:1",
+            "DP-1",
+            false,
+            &mut cache,
+        );
         assert_eq!(cmds.len(), 1);
         assert!(matches!(
             cmds[0],
-            PaintCmd::TransformedGroup { rotation_deg, .. } if (rotation_deg - 30.0).abs() < 0.01
+            PaintCmd::TransformedGroup { rect, rotation_deg, .. }
+                if rect.x == 128.0 && rect.y == 96.0 && (rotation_deg - 30.0).abs() < 0.01
         ));
     }
 }

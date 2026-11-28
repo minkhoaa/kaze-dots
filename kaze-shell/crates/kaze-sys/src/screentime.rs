@@ -1,9 +1,11 @@
 use kaze_core::crypto::{EncryptedRecordStore, MasterKey};
 use kaze_core::layout::xdg_state_home;
-use kaze_core::{ScreenTimeAppUsage, ScreenTimeState};
+use kaze_core::{ScreenTimeAppUsage, ScreenTimeConfig, ScreenTimeState};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -24,9 +26,12 @@ struct PersistedScreenTime {
 pub struct ScreenTimeTracker {
     enabled: bool,
     retention_days: u32,
+    ignore_apps: BTreeSet<String>,
     paused: bool,
     active_app: Option<String>,
     active_since_secs: Option<u64>,
+    epoch_origin_secs: u64,
+    monotonic_origin: Instant,
     data: PersistedScreenTime,
     store_path: Option<PathBuf>,
     key: Option<MasterKey>,
@@ -34,17 +39,21 @@ pub struct ScreenTimeTracker {
 
 impl ScreenTimeTracker {
     pub fn new(
-        enabled: bool,
-        retention_days: u32,
+        cfg: &ScreenTimeConfig,
         store_path: Option<PathBuf>,
         key: Option<MasterKey>,
+        epoch_origin_secs: u64,
+        monotonic_origin: Instant,
     ) -> Self {
         let mut tracker = Self {
-            enabled,
-            retention_days: retention_days.clamp(1, 90),
+            enabled: cfg.enabled,
+            retention_days: cfg.retention_days.clamp(1, 90),
+            ignore_apps: ignored(&cfg.ignore_apps),
             paused: false,
             active_app: None,
             active_since_secs: None,
+            epoch_origin_secs,
+            monotonic_origin,
             data: PersistedScreenTime::default(),
             store_path,
             key,
@@ -57,96 +66,113 @@ impl ScreenTimeTracker {
         Ok(xdg_state_home()?.join("kaze").join("screentime.enc"))
     }
 
-    pub fn configure(&mut self, enabled: bool, retention_days: u32) {
-        self.enabled = enabled;
-        self.retention_days = retention_days.clamp(1, 90);
-    }
-
-    pub fn on_focus_change(&mut self, app_id: Option<&str>, now_secs: u64) -> ScreenTimeState {
-        self.flush_elapsed(now_secs);
-        self.active_app = app_id
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        self.active_since_secs = if self.enabled && !self.paused && self.active_app.is_some() {
-            Some(now_secs)
-        } else {
-            None
-        };
-        self.prune_old_days(now_secs / 86400);
+    pub fn configure(&mut self, cfg: &ScreenTimeConfig, now: Instant) {
+        let ignore_apps = ignored(&cfg.ignore_apps);
+        let retention_days = cfg.retention_days.clamp(1, 90);
+        if self.enabled == cfg.enabled
+            && self.ignore_apps == ignore_apps
+            && self.retention_days == retention_days
+        {
+            return;
+        }
+        let now = self.epoch_secs(now);
+        self.flush_elapsed(now);
+        self.enabled = cfg.enabled;
+        self.ignore_apps = ignore_apps;
+        self.retention_days = retention_days;
+        let first_day = self.retention_bounds(now) / 86400;
+        self.data.days.retain(|day, _| *day >= first_day);
+        self.start_tracking(now);
         self.save();
-        self.snapshot(now_secs)
     }
 
-    pub fn set_paused(&mut self, paused: bool, now_secs: u64) -> ScreenTimeState {
+    pub fn on_focus_change(&mut self, app_id: Option<&str>, now: Instant) -> ScreenTimeState {
+        let app = app_id.map(normalize_app).filter(|id| !id.is_empty());
+        if self.active_app != app {
+            let epoch = self.epoch_secs(now);
+            self.flush_elapsed(epoch);
+            self.active_app = app;
+            self.start_tracking(epoch);
+        }
+        self.snapshot(now)
+    }
+
+    pub fn set_paused(&mut self, paused: bool, now: Instant) -> ScreenTimeState {
         if self.paused != paused {
-            self.flush_elapsed(now_secs);
+            let epoch = self.epoch_secs(now);
+            self.flush_elapsed(epoch);
             self.paused = paused;
-            if !paused && self.enabled && self.active_app.is_some() {
-                self.active_since_secs = Some(now_secs);
-            } else {
-                self.active_since_secs = None;
-            }
-            self.save();
+            self.start_tracking(epoch);
         }
-        self.snapshot(now_secs)
+        self.snapshot(now)
     }
 
-    pub fn reset(&mut self, now_secs: u64) -> ScreenTimeState {
+    pub fn reset(&mut self, now: Instant) -> ScreenTimeState {
         self.data.days.clear();
-        self.active_since_secs = if self.enabled && !self.paused && self.active_app.is_some() {
-            Some(now_secs)
-        } else {
-            None
-        };
+        self.start_tracking(self.epoch_secs(now));
         self.save();
-        self.snapshot(now_secs)
+        self.snapshot(now)
     }
 
-    fn flush_elapsed(&mut self, now_secs: u64) {
-        if !self.enabled || self.paused {
-            self.active_since_secs = None;
-            return;
+    fn epoch_secs(&self, now: Instant) -> u64 {
+        self.epoch_origin_secs.saturating_add(
+            now.saturating_duration_since(self.monotonic_origin)
+                .as_secs(),
+        )
+    }
+
+    fn start_tracking(&mut self, now: u64) {
+        self.active_since_secs = (self.enabled
+            && !self.paused
+            && self
+                .active_app
+                .as_ref()
+                .is_some_and(|app| !self.ignore_apps.contains(app)))
+        .then_some(now);
+    }
+
+    fn flush_elapsed(&mut self, now: u64) {
+        if let (Some(app), Some(since)) =
+            (self.active_app.as_deref(), self.active_since_secs.take())
+        {
+            let bounds = self.retention_bounds(now);
+            let since = since.max(bounds);
+            if since < now {
+                record_elapsed(&mut self.data, app, since, now);
+                self.data.days.retain(|day, _| *day >= bounds / 86400);
+                self.save();
+            }
         }
-        let (Some(ref app), Some(since)) = (&self.active_app, self.active_since_secs) else {
-            return;
-        };
-        if now_secs <= since {
-            return;
+    }
+
+    fn retention_bounds(&self, now: u64) -> u64 {
+        (now / 86400).saturating_sub(u64::from(self.retention_days - 1)) * 86400
+    }
+
+    pub fn snapshot(&self, now: Instant) -> ScreenTimeState {
+        let now = self.epoch_secs(now);
+        let today = now / 86400;
+        let mut data = Cow::Borrowed(&self.data);
+        if let (Some(app), Some(since)) = (self.active_app.as_deref(), self.active_since_secs) {
+            record_elapsed(
+                data.to_mut(),
+                app,
+                since.max(self.retention_bounds(now)),
+                now,
+            );
         }
-        // Cap single transition delta at 4 hours cleanly against clock jumps
-        let delta = (now_secs - since).min(14_400);
-        let day = since / 86400;
-        let hour = ((since % 86400) / 3600).min(23) as usize;
-        let entry = self.data.days.entry(day).or_default();
-        entry.total_secs = entry.total_secs.saturating_add(delta);
-        entry.hourly_secs[hour] = entry.hourly_secs[hour].saturating_add(delta);
-        *entry.apps.entry(app.clone()).or_insert(0) += delta;
-        self.active_since_secs = Some(now_secs);
-    }
-
-    fn prune_old_days(&mut self, today_day: u64) {
-        let min_day = today_day.saturating_sub(u64::from(self.retention_days));
-        self.data.days.retain(|&d, _| d >= min_day);
-    }
-
-    pub fn snapshot(&self, now_secs: u64) -> ScreenTimeState {
-        let today = now_secs / 86400;
-        let today_entry = self.data.days.get(&today).cloned().unwrap_or_default();
-        let top_apps_today = top_apps_for_range(&self.data.days, today, 1);
-        let top_apps_3d = top_apps_for_range(&self.data.days, today, 3);
-        let top_apps_14d = top_apps_for_range(&self.data.days, today, 14);
-        let three_day_secs = day_series(&self.data.days, today, 3);
-        let fourteen_day_secs = day_series(&self.data.days, today, 14);
+        let today_entry = data.days.get(&today);
         ScreenTimeState {
             enabled: self.enabled,
             paused: self.paused,
-            today_total_secs: today_entry.total_secs,
-            today_hourly_secs: today_entry.hourly_secs,
-            three_day_secs,
-            fourteen_day_secs,
-            top_apps_today,
-            top_apps_3d,
-            top_apps_14d,
+            ignore_apps: self.ignore_apps.iter().cloned().collect(),
+            today_total_secs: today_entry.map_or(0, |entry| entry.total_secs),
+            today_hourly_secs: today_entry.map_or([0; 24], |entry| entry.hourly_secs),
+            three_day_secs: day_series(&data.days, today, 3),
+            fourteen_day_secs: day_series(&data.days, today, 14),
+            top_apps_today: top_apps_for_range(&data.days, &self.ignore_apps, today, 1),
+            top_apps_3d: top_apps_for_range(&data.days, &self.ignore_apps, today, 3),
+            top_apps_14d: top_apps_for_range(&data.days, &self.ignore_apps, today, 14),
         }
     }
 
@@ -176,8 +202,35 @@ fn save_encrypted_json(path: &Path, key: &MasterKey, val: &PersistedScreenTime) 
     }
 }
 
+fn normalize_app(id: &str) -> String {
+    id.trim().to_ascii_lowercase()
+}
+
+fn ignored(apps: &[String]) -> BTreeSet<String> {
+    apps.iter()
+        .map(|app| normalize_app(app))
+        .filter(|app| !app.is_empty())
+        .collect()
+}
+
+fn record_elapsed(data: &mut PersistedScreenTime, app: &str, mut since: u64, now: u64) {
+    while since < now {
+        let hour = since / 3600;
+        let end = (hour + 1).saturating_mul(3600).min(now);
+        let elapsed = end - since;
+        let entry = data.days.entry(hour / 24).or_default();
+        entry.total_secs = entry.total_secs.saturating_add(elapsed);
+        let bin = &mut entry.hourly_secs[(hour % 24) as usize];
+        *bin = bin.saturating_add(elapsed);
+        let total = entry.apps.entry(app.to_owned()).or_default();
+        *total = total.saturating_add(elapsed);
+        since = end;
+    }
+}
+
 fn top_apps_for_range(
     days: &BTreeMap<u64, PersistedDay>,
+    ignore: &BTreeSet<String>,
     today: u64,
     span: u64,
 ) -> Vec<ScreenTimeAppUsage> {
@@ -186,7 +239,10 @@ fn top_apps_for_range(
     for (&day, entry) in days {
         if day >= min_day && day <= today {
             for (app, &secs) in &entry.apps {
-                *totals.entry(app.clone()).or_insert(0) += secs;
+                if !ignore.contains(app) {
+                    let total = totals.entry(app.clone()).or_default();
+                    *total = total.saturating_add(secs);
+                }
             }
         }
     }
@@ -212,7 +268,7 @@ fn day_series(days: &BTreeMap<u64, PersistedDay>, today: u64, span: u64) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, time::Duration};
 
     #[test]
     fn accumulates_focus_deltas_pauses_on_idle_and_persists_encrypted() {
@@ -222,22 +278,53 @@ mod tests {
         let key = MasterKey::generate();
         let base_ts = 1_700_006_400u64; // divisible-ish epoch day
 
-        let mut tracker = ScreenTimeTracker::new(true, 14, Some(path.clone()), Some(key.clone()));
-        tracker.on_focus_change(Some("firefox"), base_ts);
-        let st1 = tracker.on_focus_change(Some("foot"), base_ts + 120);
+        let cfg = ScreenTimeConfig::default();
+        let clock = Instant::now();
+        let at = |secs| clock + Duration::from_secs(secs);
+        let mut tracker =
+            ScreenTimeTracker::new(&cfg, Some(path.clone()), Some(key.clone()), base_ts, clock);
+        tracker.on_focus_change(Some("firefox"), at(0));
+        let st1 = tracker.on_focus_change(Some("foot"), at(120));
         assert_eq!(st1.today_total_secs, 120);
         assert_eq!(st1.top_apps_today[0].app_id, "firefox");
 
-        // Pause skips elapsed time while idle/locked
-        tracker.set_paused(true, base_ts + 180);
-        let st2 = tracker.on_focus_change(Some("foot"), base_ts + 500);
+        // Pause skips elapsed time while idle/locked.
+        tracker.set_paused(true, at(180));
+        let st2 = tracker.on_focus_change(Some("foot"), at(500));
         assert_eq!(st2.today_total_secs, 180);
 
-        // Encrypted file reload preserves data
-        let tracker2 = ScreenTimeTracker::new(true, 14, Some(path), Some(key));
-        let reloaded = tracker2.snapshot(base_ts + 500);
+        let tracker2 = ScreenTimeTracker::new(&cfg, Some(path), Some(key), base_ts, clock);
+        let reloaded = tracker2.snapshot(at(500));
         assert_eq!(reloaded.today_total_secs, 180);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_snapshots_include_focus_deltas_and_exclude_ignored_apps() {
+        let cfg = ScreenTimeConfig {
+            ignore_apps: vec![" Example.Hidden ".into()],
+            ..Default::default()
+        };
+        let clock = Instant::now();
+        let at = |secs| clock + Duration::from_secs(secs);
+        let mut tracker = ScreenTimeTracker::new(&cfg, None, None, 100 * 86400 - 2, clock);
+        tracker.on_focus_change(Some("first"), at(0));
+        let snapshot = tracker.snapshot(at(3));
+        assert_eq!(snapshot.today_total_secs, 1);
+        assert_eq!(snapshot.three_day_secs[1].1, 2);
+        tracker.on_focus_change(Some("second"), at(5));
+        tracker.on_focus_change(Some("EXAMPLE.HIDDEN"), at(8));
+        let snapshot = tracker.snapshot(at(20));
+        assert_eq!(snapshot.today_total_secs, 6);
+        assert_eq!(
+            snapshot
+                .top_apps_today
+                .iter()
+                .map(|app| app.app_id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(snapshot.ignore_apps, ["example.hidden"]);
     }
 }

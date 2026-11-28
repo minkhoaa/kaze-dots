@@ -45,6 +45,36 @@ fn generated_manifest(value: &Value) -> bool {
     value["name"] == HOST_NAME && value["description"] == DESCRIPTION && value["type"] == "stdio"
 }
 
+pub fn authorize_browser_invocation(args: &[String]) -> Result<(), String> {
+    let [path, extension] = args else {
+        return Err("invalid Firefox invocation".into());
+    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is not set")?;
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    authorize_manifest(Path::new(path), extension, &home, &exe)
+}
+
+fn authorize_manifest(
+    path: &Path,
+    extension: &str,
+    home: &Path,
+    executable: &Path,
+) -> Result<(), String> {
+    if path != manifest_path(home) || !home.is_absolute() || extension.is_empty() {
+        return Err("unrecognized Firefox native host manifest".into());
+    }
+    let manifest = read_json_file(path).map_err(|err| format!("read Firefox manifest: {err}"))?;
+    if !generated_manifest(&manifest)
+        || manifest["path"].as_str() != executable.to_str()
+        || manifest["allowed_extensions"] != json!([extension])
+    {
+        return Err("unauthorized Firefox extension".into());
+    }
+    Ok(())
+}
+
 pub fn install_manifest(home: &Path, executable: &Path, extension_id: &str) -> Result<(), String> {
     let exe = executable
         .to_str()
@@ -272,30 +302,28 @@ fn run_session(
             }
         })
         .map_err(|err| format!("start Firefox input reader: {err}"))?;
-    let mut fallback_factory = Some(fallback);
-    let mut fallback_theme: Option<Value> = None;
-    let mut last: Option<Value> = None;
+    // The pipe itself subscribes, even if the extension never sends a get-theme message.
+    let mut current = read_json_file(path).unwrap_or_else(|_| fallback());
+    let mut send = |value: &Value| match write_message(&mut output, value) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(format!("write Firefox message: {err}")),
+    };
+    if !send(&current)? {
+        return Ok(());
+    }
     for event in events {
-        let next = match event {
-            HostEvent::Request => read_json_file(path).unwrap_or_else(|_| {
-                if let Some(factory) = fallback_factory.take() {
-                    fallback_theme = Some(factory());
+        if let HostEvent::End(result) = event {
+            return result.map_err(|err| format!("read Firefox message: {err}"));
+        }
+        if let Ok(next) = read_json_file(path) {
+            // An immediate get-theme after connect must not leave a duplicate queued frame.
+            if next != current {
+                if !send(&next)? {
+                    break;
                 }
-                fallback_theme.clone().unwrap_or_default()
-            }),
-            HostEvent::Refresh if last.is_some() => match read_json_file(path) {
-                Ok(value) if Some(&value) != last.as_ref() => value,
-                _ => continue,
-            },
-            HostEvent::Refresh => continue,
-            HostEvent::End(result) => {
-                return result.map_err(|err| format!("read Firefox message: {err}"))
+                current = next;
             }
-        };
-        match write_message(&mut output, &next) {
-            Ok(()) => last = Some(next),
-            Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
-            Err(err) => return Err(format!("write Firefox message: {err}")),
         }
     }
     Ok(())
@@ -387,8 +415,15 @@ mod tests {
             MANIFEST_NAME.into(),
             DEFAULT_EXTENSION_ID.into()
         ]));
+        assert!(authorize_manifest(&path, DEFAULT_EXTENSION_ID, &home.0, &binary).is_ok());
+        assert!(authorize_manifest(&path, "unknown@example.org", &home.0, &binary).is_err());
+        assert!(
+            authorize_manifest(&path, DEFAULT_EXTENSION_ID, &home.0, Path::new("/other")).is_err()
+        );
 
         install_manifest(&home.0, &binary, "custom@example.org").expect("update test manifest");
+        assert!(authorize_manifest(&path, DEFAULT_EXTENSION_ID, &home.0, &binary).is_err());
+        assert!(authorize_manifest(&path, "custom@example.org", &home.0, &binary).is_ok());
         remove_manifest(&home.0, &binary).expect("remove generated manifest");
         assert!(!path.exists());
 
@@ -403,7 +438,7 @@ mod tests {
         let dir = TestDirectory::new();
         let path = dir.0.join(SNAPSHOT_NAME);
         let worker_path = path.clone();
-        let (host_input, mut browser_input) = io::pipe().expect("create host input pipe");
+        let (host_input, browser_input) = io::pipe().expect("create host input pipe");
         let (mut browser_output, host_output) = io::pipe().expect("create host output pipe");
         let (sender, messages) = mpsc::channel();
         let reader = thread::spawn(move || loop {
@@ -425,9 +460,7 @@ mod tests {
                 .expect("read framed host response")
         };
 
-        write_message(&mut browser_input, &json!({ "type": "get-theme" }))
-            .expect("send browser request");
-        let initial = receive().expect("receive initial theme");
+        let initial = receive().expect("receive initial theme with no request");
         for role in [
             "frame",
             "toolbar",

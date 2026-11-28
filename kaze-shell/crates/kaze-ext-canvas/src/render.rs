@@ -65,6 +65,9 @@ impl ImageCache {
 }
 
 fn load_premultiplied_image(path: &Path) -> Option<(u32, u32, Arc<[u8]>)> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let decoded = reader.decode().ok()?;
     let resized = if decoded.width() > MAX_IMAGE_DIM || decoded.height() > MAX_IMAGE_DIM {
@@ -625,6 +628,12 @@ fn render_media_widget_body(
         .path
         .as_deref()
         .or_else(|| (!widget.text.trim().is_empty()).then(|| Path::new(widget.text.trim())));
+    let expanded = path_candidate
+        .and_then(|path| path.strip_prefix("~").ok())
+        .and_then(|relative| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(relative))
+        });
+    let path_candidate = expanded.as_deref().or(path_candidate);
 
     if widget.kind == CanvasWidgetKind::Image {
         commands.push(PaintCmd::RoundedRect {
@@ -676,7 +685,8 @@ fn render_media_widget_body(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
         if is_svg {
-            if let Ok(svg_text) = std::fs::read_to_string(p) {
+            if std::fs::metadata(p).is_ok_and(|meta| meta.is_file() && meta.len() <= 1024 * 1024) {
+                let svg_text = std::fs::read_to_string(p).unwrap_or_default();
                 let cmds = parse_svg_sticker(&svg_text, rect, accent);
                 if !cmds.is_empty() {
                     commands.extend(cmds);
@@ -1049,4 +1059,38 @@ fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
         subpaths.push((cur_pts, false));
     }
     subpaths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitmap_widgets_use_decoded_premultiplied_rgba() {
+        let dir = std::env::temp_dir().join(format!("kaze-canvas-raster-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("private fixture dir");
+        let path = dir.join("swatch.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([219, 50, 11, 192]))
+            .save(&path)
+            .expect("write test PNG");
+        let mut cache = ImageCache::default();
+        let state = AppState::new(kaze_core::Config::default());
+        let palette = CanvasPalette::from_state(&state);
+        for kind in [CanvasWidgetKind::Image, CanvasWidgetKind::Sticker] {
+            let widget = CanvasWidget {
+                kind,
+                path: Some(path.clone()),
+                ..Default::default()
+            };
+            let PaintCmd::TransformedGroup { commands, .. } =
+                render_widget_group(&widget, &state, &palette, &mut cache, false)
+            else {
+                panic!("expected bitmap group");
+            };
+            assert!(commands.iter().any(|cmd| matches!(cmd, PaintCmd::Image {
+                width: 2, height: 2, rgba_premul, ..
+            } if rgba_premul[..4] == [164, 37, 8, 192])));
+        }
+        std::fs::remove_dir_all(&dir).expect("clean fixture dir");
+    }
 }

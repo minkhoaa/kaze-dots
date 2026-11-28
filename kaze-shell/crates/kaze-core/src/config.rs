@@ -405,6 +405,9 @@ pub struct WeatherConfig {
     pub city: String,
     pub unit: String,
     pub refresh_interval_mins: u64,
+    #[serde(alias = "endpoint_url", alias = "api_url")]
+    pub endpoint: String,
+    pub cache_ttl_secs: Option<u64>,
 }
 
 impl Default for WeatherConfig {
@@ -416,6 +419,8 @@ impl Default for WeatherConfig {
             city: "Hanoi".to_string(),
             unit: "c".to_string(),
             refresh_interval_mins: 30,
+            endpoint: "https://api.open-meteo.com/v1/forecast".into(),
+            cache_ttl_secs: None,
         }
     }
 }
@@ -425,6 +430,7 @@ impl Default for WeatherConfig {
 pub struct ScreenTimeConfig {
     pub enabled: bool,
     pub retention_days: u32,
+    pub ignore_apps: Vec<String>,
 }
 
 impl Default for ScreenTimeConfig {
@@ -432,6 +438,7 @@ impl Default for ScreenTimeConfig {
         Self {
             enabled: true,
             retention_days: 14,
+            ignore_apps: Vec::new(),
         }
     }
 }
@@ -1322,61 +1329,20 @@ impl SettingsStore {
     }
 
     pub fn set_canvas_widgets(
+        config: &Path,
         path: &Path,
         widgets: &[crate::canvas::CanvasWidget],
     ) -> Result<(), String> {
-        let existing = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(format!("failed reading {}: {err}", path.display())),
-        };
-        let mut doc = existing
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
-        let item = if widgets.is_empty() {
-            toml_edit::Item::Value(toml_edit::Value::Array(toml_edit::Array::new()))
-        } else {
-            let mut aot = toml_edit::ArrayOfTables::new();
-            for raw in widgets {
-                let mut w = raw.clone();
-                w.normalize();
-                let mut t = toml_edit::Table::new();
-                t.insert("id", toml_edit::value(w.id));
-                if let Some(mid) = w.monitor_id {
-                    t.insert("monitor_id", toml_edit::value(mid));
-                }
-                t.insert("layer", toml_edit::value(w.layer.as_str()));
-                t.insert("kind", toml_edit::value(w.kind.as_str()));
-                t.insert("x", toml_edit::value(f64::from(w.x)));
-                t.insert("y", toml_edit::value(f64::from(w.y)));
-                t.insert("width", toml_edit::value(f64::from(w.width)));
-                t.insert("height", toml_edit::value(f64::from(w.height)));
-                t.insert("rotation_deg", toml_edit::value(f64::from(w.rotation_deg)));
-                t.insert("flip_x", toml_edit::value(w.flip_x));
-                t.insert("flip_y", toml_edit::value(w.flip_y));
-                t.insert("z_index", toml_edit::value(i64::from(w.z_index)));
-                t.insert("opacity", toml_edit::value(f64::from(w.opacity)));
-                if !w.title.is_empty() {
-                    t.insert("title", toml_edit::value(w.title));
-                }
-                if !w.text.is_empty() {
-                    t.insert("text", toml_edit::value(w.text));
-                }
-                if let Some(p) = w.path {
-                    t.insert("path", toml_edit::value(p.to_string_lossy().into_owned()));
-                }
-                if let Some(cmd) = w.command {
-                    t.insert("command", toml_edit::value(cmd));
-                }
-                if let Some(col) = w.color {
-                    t.insert("color", toml_edit::value(col));
-                }
-                aot.push(t);
-            }
-            toml_edit::Item::ArrayOfTables(aot)
-        };
-        set_dotted_item(doc.as_table_mut(), &["canvas", "widgets"], item)?;
-        write_atomic(path, &doc.to_string())
+        let value = toml::Value::try_from(widgets).map_err(|err| err.to_string())?;
+        Self::edit(
+            config,
+            path,
+            SettingEdit {
+                key: vec!["canvas".into(), "widgets".into()],
+                value: Some(value),
+            },
+        )
+        .map(|_| ())
     }
 }
 
@@ -1641,6 +1607,15 @@ impl Config {
             || !(-180.0..=180.0).contains(&self.weather.longitude)
         {
             return Err("weather.longitude out of range (-180..=180)".to_string());
+        }
+        if self.weather.enabled {
+            let endpoint = self.weather.endpoint.trim();
+            if !(endpoint.starts_with("https://") || endpoint.starts_with("http://"))
+                || endpoint.chars().any(char::is_whitespace)
+            {
+                return Err("weather.endpoint must be an HTTP(S) URL".into());
+            }
+            self.weather.endpoint = endpoint.to_owned();
         }
         self.screentime.retention_days = self.screentime.retention_days.clamp(1, 90);
         self.canvas.grid_size = self.canvas.grid_size.clamp(4, 64);
@@ -2063,7 +2038,7 @@ left_click_cmd = ["example"]
         fs::write(&cfg_path, "[canvas]\ngrid_size = 16\n").expect("write cfg");
         fs::write(
             &settings_path,
-            "# Keep my comment\n[theme]\nmode = \"dark\"\n",
+            "# Keep my comment\n[theme]\nmode = \"dark\"\n\n[[canvas.widgets]] # widget header\n# widget note\nid = \"clock-1\" # chosen ID\n",
         )
         .expect("write settings");
 
@@ -2080,10 +2055,18 @@ left_click_cmd = ["example"]
             ..Default::default()
         };
         w.normalize();
-        SettingsStore::set_canvas_widgets(&settings_path, &[w.clone()]).expect("persist canvas");
+        SettingsStore::set_canvas_widgets(&cfg_path, &settings_path, std::slice::from_ref(&w))
+            .expect("persist canvas");
 
         let raw = fs::read_to_string(&settings_path).expect("read settings");
-        assert!(raw.contains("# Keep my comment"));
+        for comment in [
+            "# Keep my comment",
+            "# widget header",
+            "# widget note",
+            "# chosen ID",
+        ] {
+            assert_eq!(raw.matches(comment).count(), 1, "{raw}");
+        }
         let loaded = Config::load_layered(&cfg_path, Some(&settings_path)).expect("load layered");
         assert_eq!(loaded.canvas.grid_size, 16);
         assert_eq!(loaded.canvas.widgets.len(), 1);
