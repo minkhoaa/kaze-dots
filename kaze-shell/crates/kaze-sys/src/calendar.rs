@@ -1,34 +1,39 @@
 use calloop::channel::Sender as CalloopSender;
+use futures_util::{stream, StreamExt};
 use kaze_core::crypto::{
-    check_network_allowed, default_master_key_path, load_or_create_keyfile, EncryptedRecordStore,
-    MasterKey,
+    default_master_key_path, load_or_create_keyfile, EncryptedRecordStore, MasterKey,
 };
 use kaze_core::layout::xdg_state_home;
 use kaze_core::{CalendarConfig, CalendarEvent, CalendarSourceStatus, CalendarState, SystemEvent};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::HashSet;
 use std::fs;
+use std::future::pending;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{sleep_until, Instant};
 
 #[derive(Debug, Clone)]
 pub enum CalendarCmd {
     Configure {
         cfg: CalendarConfig,
         offline_mode: bool,
-        oauth_token: Option<String>,
     },
-    SetOfflineMode(bool),
     SyncNow,
 }
 
+pub type ReminderKey = (String, String, u64); // source, UID/instance, fire time
+
 #[derive(Debug, Clone)]
 pub struct ReminderTarget {
+    pub key: ReminderKey,
     pub fire_epoch_secs: u64,
-    pub event_uid: String,
+    pub start_epoch_secs: i64,
     pub title: String,
-    pub mins_before: u32,
 }
 
 pub fn default_calendar_cache_path() -> Result<PathBuf, String> {
@@ -52,34 +57,39 @@ pub fn next_reminder_fire(
     state: &CalendarState,
     now_epoch_secs: u64,
     default_lead_mins: u32,
+    fired: &HashSet<ReminderKey>,
 ) -> Option<ReminderTarget> {
-    let now_i = now_epoch_secs as i64;
-    let mut best: Option<ReminderTarget> = None;
-    for ev in &state.events {
-        let lead_mins = ev.reminder_mins.unwrap_or(default_lead_mins);
-        let fire_at = ev.start_epoch_secs - i64::from(lead_mins) * 60;
-        let clamped_fire = fire_at.max(now_i);
-        if ev.start_epoch_secs >= now_i && fire_at >= now_i - 30 {
-            let candidate = ReminderTarget {
-                fire_epoch_secs: clamped_fire as u64,
-                event_uid: ev.uid.clone(),
-                title: ev.title.clone(),
-                mins_before: lead_mins,
-            };
-            if best
-                .as_ref()
-                .is_none_or(|b| candidate.fire_epoch_secs < b.fire_epoch_secs)
+    state
+        .events
+        .iter()
+        .filter_map(|event| {
+            let lead_mins = event.reminder_mins.unwrap_or(default_lead_mins);
+            let fire_at = event.alarm_epoch_secs.unwrap_or_else(|| {
+                event
+                    .start_epoch_secs
+                    .saturating_sub(i64::from(lead_mins) * 60)
+            });
+            let fire_epoch_secs = u64::try_from(fire_at).ok()?;
+            if fire_epoch_secs.saturating_add(30) < now_epoch_secs
+                || (event.alarm_epoch_secs.is_none()
+                    && event.start_epoch_secs < now_epoch_secs as i64)
             {
-                best = Some(candidate);
+                return None;
             }
-        }
-    }
-    best
+            let key = (event.source_id.clone(), event.uid.clone(), fire_epoch_secs);
+            (!fired.contains(&key)).then(|| ReminderTarget {
+                key,
+                fire_epoch_secs,
+                start_epoch_secs: event.start_epoch_secs,
+                title: event.title.clone(),
+            })
+        })
+        .min_by_key(|target| target.fire_epoch_secs)
 }
 
 /// Pure-Rust RFC 5545 `.ics` parser handling `VEVENT`, `UID`, `SUMMARY`, `LOCATION`,
 /// `DTSTART`, `DTEND`, basic `RRULE` (`DAILY`/`WEEKLY`/`MONTHLY` + `COUNT`/`UNTIL`),
-/// and `VALARM` relative `TRIGGER` (`-PT...M` / `-PT...H`).
+/// and the earliest `VALARM` per event (relative durations or UTC timestamps).
 pub fn parse_ics_events(raw: &str, source_id: &str, default_lead_mins: u32) -> Vec<CalendarEvent> {
     let mut unfolded: Vec<String> = Vec::new();
     for line in raw.replace("\r\n", "\n").lines() {
@@ -101,7 +111,7 @@ pub fn parse_ics_events(raw: &str, source_id: &str, default_lead_mins: u32) -> V
     let mut dtstart: Option<(i64, bool)> = None;
     let mut dtend: Option<(i64, bool)> = None;
     let mut rrule = String::new();
-    let mut alarm_mins: Option<u32> = None;
+    let mut alarms = Vec::new();
 
     for line in unfolded {
         let t = line.trim();
@@ -114,7 +124,7 @@ pub fn parse_ics_events(raw: &str, source_id: &str, default_lead_mins: u32) -> V
             dtstart = None;
             dtend = None;
             rrule.clear();
-            alarm_mins = None;
+            alarms.clear();
             continue;
         }
         if t.eq_ignore_ascii_case("END:VEVENT") {
@@ -132,6 +142,25 @@ pub fn parse_ics_events(raw: &str, source_id: &str, default_lead_mins: u32) -> V
                         } else {
                             format!("{uid}#{idx}")
                         };
+                        let alarm_epoch_secs =
+                            alarms
+                                .iter()
+                                .filter_map(|trigger| match trigger {
+                                    Alarm::Absolute(epoch) if idx == 0 => Some(*epoch),
+                                    Alarm::Absolute(_) => None,
+                                    Alarm::Relative(secs, to_end) => Some(
+                                        inst_start
+                                            .saturating_add(*secs)
+                                            .saturating_add(if *to_end { dur } else { 0 }),
+                                    ),
+                                })
+                                .min();
+                        let reminder_mins = alarm_epoch_secs
+                            .map(|alarm| {
+                                u32::try_from((inst_start.saturating_sub(alarm).max(0)) / 60)
+                                    .unwrap_or(u32::MAX)
+                            })
+                            .unwrap_or(default_lead_mins);
                         out.push(CalendarEvent {
                             uid: if inst_uid.is_empty() {
                                 format!("{source_id}:{inst_start}")
@@ -148,7 +177,8 @@ pub fn parse_ics_events(raw: &str, source_id: &str, default_lead_mins: u32) -> V
                             start_epoch_secs: inst_start,
                             end_epoch_secs: inst_start + dur,
                             all_day,
-                            reminder_mins: alarm_mins.or(Some(default_lead_mins)),
+                            reminder_mins: Some(reminder_mins),
+                            alarm_epoch_secs,
                         });
                     }
                 }
@@ -174,7 +204,9 @@ pub fn parse_ics_events(raw: &str, source_id: &str, default_lead_mins: u32) -> V
         let prop_name = lhs.split(';').next().unwrap_or(lhs).to_ascii_uppercase();
         if in_alarm {
             if prop_name == "TRIGGER" {
-                alarm_mins = parse_valarm_trigger_mins(val);
+                if let Some(alarm) = parse_trigger(lhs, val) {
+                    alarms.push(alarm);
+                }
             }
             continue;
         }
@@ -198,37 +230,66 @@ fn unescape_ics_text(s: &str) -> String {
         .replace("\\\\", "\\")
 }
 
-fn parse_valarm_trigger_mins(raw: &str) -> Option<u32> {
-    let s = raw.trim().trim_start_matches('-').to_ascii_uppercase();
-    let rest = s.strip_prefix("PT").or_else(|| s.strip_prefix('P'))?;
-    if let Some(m) = rest.strip_suffix('M') {
-        return m.parse::<u32>().ok();
+enum Alarm {
+    Absolute(i64),
+    Relative(i64, bool),
+}
+
+fn parse_trigger(property: &str, raw: &str) -> Option<Alarm> {
+    let start = raw.trim().to_ascii_uppercase();
+    if start.ends_with('Z') {
+        return parse_ics_datetime(&start).map(|(epoch, _)| Alarm::Absolute(epoch));
     }
-    if let Some(h) = rest.strip_suffix('H') {
-        return h.parse::<u32>().ok().map(|v| v * 60);
+    let sign = if start.starts_with('-') { -1 } else { 1 };
+    let mut rest = start.trim_start_matches(['-', '+']).strip_prefix('P')?;
+    let mut time = false;
+    let mut has_component = false;
+    let mut seconds = 0i64;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('T').filter(|_| !time) {
+            time = true;
+            rest = after;
+            continue;
+        }
+        let end = rest.find(|c: char| !c.is_ascii_digit())?;
+        let count = rest[..end].parse::<i64>().ok()?;
+        let multiplier = match (time, rest.as_bytes()[end]) {
+            (false, b'W') => 604800,
+            (false, b'D') => 86400,
+            (true, b'H') => 3600,
+            (true, b'M') => 60,
+            (true, b'S') => 1,
+            _ => return None,
+        };
+        seconds = seconds.checked_add(count.checked_mul(multiplier)?)?;
+        has_component = true;
+        rest = &rest[end + 1..];
     }
-    if let Some(d) = rest.strip_suffix('D') {
-        return d.parse::<u32>().ok().map(|v| v * 1440);
-    }
-    None
+    let to_end = property
+        .split(';')
+        .any(|param| param.eq_ignore_ascii_case("RELATED=END"));
+    has_component.then_some(Alarm::Relative(sign * seconds, to_end))
 }
 
 fn parse_ics_datetime(raw: &str) -> Option<(i64, bool)> {
+    // shortcut: date-times without Z are treated as UTC; add TZID support with VTIMEZONE parsing.
     let clean = raw.trim().trim_end_matches('Z');
     if clean.len() == 8 && clean.chars().all(|c| c.is_ascii_digit()) {
         let y: i32 = clean[0..4].parse().ok()?;
         let m: u32 = clean[4..6].parse().ok()?;
         let d: u32 = clean[6..8].parse().ok()?;
-        return Some((civil_to_epoch(y, m, d, 0, 0, 0), true));
+        return ((1..=12).contains(&m) && (1..=31).contains(&d))
+            .then(|| (civil_to_epoch(y, m, d, 0, 0, 0), true));
     }
-    if clean.len() >= 15 && clean.as_bytes()[8] == b'T' {
+    if clean.len() == 15 && clean.is_ascii() && clean.as_bytes()[8] == b'T' {
         let y: i32 = clean[0..4].parse().ok()?;
         let m: u32 = clean[4..6].parse().ok()?;
         let d: u32 = clean[6..8].parse().ok()?;
         let hh: u32 = clean[9..11].parse().ok()?;
         let mm: u32 = clean[11..13].parse().ok()?;
         let ss: u32 = clean[13..15].parse().ok()?;
-        return Some((civil_to_epoch(y, m, d, hh, mm, ss), false));
+        return ((1..=12).contains(&m) && (1..=31).contains(&d) && hh < 24 && mm < 60 && ss <= 60)
+            .then(|| (civil_to_epoch(y, m, d, hh, mm, ss), false));
     }
     None
 }
@@ -297,247 +358,446 @@ pub fn load_vdir_events(
     Ok(events)
 }
 
-async fn sync_all_sources(
-    cfg: &CalendarConfig,
-    offline_mode: bool,
-    oauth_token: Option<&str>,
-    cache_path: Option<&Path>,
-    master_key: Option<&MasterKey>,
-) -> CalendarState {
-    let now = SystemTime::now()
+fn epoch_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut events = Vec::new();
-    let mut sources = Vec::new();
+        .unwrap_or_default()
+        .as_secs()
+}
 
+fn vdir_path(raw: &str) -> PathBuf {
+    raw.strip_prefix("~/")
+        .and_then(|relative| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(relative))
+        })
+        .unwrap_or_else(|| PathBuf::from(raw))
+}
+
+fn local_calendar(cfg: &CalendarConfig) -> CalendarState {
+    let mut state = CalendarState::default();
     for (idx, vdir) in cfg.vdir_paths.iter().enumerate() {
         let id = format!("vdir:{idx}");
-        match load_vdir_events(Path::new(vdir), &id, cfg.reminder_lead_mins) {
-            Ok(mut evs) => {
-                events.append(&mut evs);
-                sources.push(CalendarSourceStatus {
-                    id,
-                    name: vdir.clone(),
-                    kind: "vdir".into(),
-                    ok: true,
-                    last_sync_epoch_secs: now,
-                    error: None,
-                });
+        let result = load_vdir_events(&vdir_path(vdir), &id, cfg.reminder_lead_mins);
+        let error = match result {
+            Ok(events) => {
+                state.events.extend(events);
+                None
             }
-            Err(err) => {
-                sources.push(CalendarSourceStatus {
-                    id,
-                    name: vdir.clone(),
-                    kind: "vdir".into(),
-                    ok: false,
-                    last_sync_epoch_secs: now,
-                    error: Some(err),
-                });
-            }
-        }
-    }
-
-    let remote_allowed = check_network_allowed(offline_mode).is_ok();
-    for (idx, url) in cfg.ics_urls.iter().enumerate() {
-        let id = format!("ics:{idx}");
-        if !remote_allowed {
-            sources.push(CalendarSourceStatus {
-                id,
-                name: url.clone(),
-                kind: "ics".into(),
-                ok: false,
-                last_sync_epoch_secs: now,
-                error: Some("offline_mode".into()),
-            });
-            continue;
-        }
-        match fetch_ics_url(url, None, None, None).await {
-            Ok(raw) => {
-                events.extend(parse_ics_events(&raw, &id, cfg.reminder_lead_mins));
-                sources.push(CalendarSourceStatus {
-                    id,
-                    name: url.clone(),
-                    kind: "ics".into(),
-                    ok: true,
-                    last_sync_epoch_secs: now,
-                    error: None,
-                });
-            }
-            Err(err) => sources.push(CalendarSourceStatus {
-                id,
-                name: url.clone(),
-                kind: "ics".into(),
-                ok: false,
-                last_sync_epoch_secs: now,
-                error: Some(err),
-            }),
-        }
-    }
-
-    for (idx, url) in cfg.caldav_urls.iter().enumerate() {
-        let id = format!("caldav:{idx}");
-        if !remote_allowed {
-            sources.push(CalendarSourceStatus {
-                id,
-                name: url.clone(),
-                kind: "caldav".into(),
-                ok: false,
-                last_sync_epoch_secs: now,
-                error: Some("offline_mode".into()),
-            });
-            continue;
-        }
-        let cert =
-            (!cfg.caldav_client_cert.trim().is_empty()).then_some(cfg.caldav_client_cert.as_str());
-        let key =
-            (!cfg.caldav_client_key.trim().is_empty()).then_some(cfg.caldav_client_key.as_str());
-        match fetch_ics_url(url, cert, key, oauth_token).await {
-            Ok(raw) => {
-                events.extend(parse_ics_events(&raw, &id, cfg.reminder_lead_mins));
-                sources.push(CalendarSourceStatus {
-                    id,
-                    name: url.clone(),
-                    kind: "caldav".into(),
-                    ok: true,
-                    last_sync_epoch_secs: now,
-                    error: None,
-                });
-            }
-            Err(err) => sources.push(CalendarSourceStatus {
-                id,
-                name: url.clone(),
-                kind: "caldav".into(),
-                ok: false,
-                last_sync_epoch_secs: now,
-                error: Some(err),
-            }),
-        }
-    }
-
-    events.sort_by_key(|e| e.start_epoch_secs);
-    let mut state = CalendarState { events, sources };
-    if state.events.is_empty() {
-        if let (Some(cp), Some(mk)) = (cache_path, master_key) {
-            if let Some(cached) = load_cached_calendar(cp, mk) {
-                state.events = cached.events;
-            }
-        }
-    } else if let (Some(cp), Some(mk)) = (cache_path, master_key) {
-        save_cached_calendar(cp, mk, &state);
+            Err(err) => Some(err),
+        };
+        state.sources.push(CalendarSourceStatus {
+            id,
+            name: vdir.clone(),
+            kind: "vdir".into(),
+            ok: error.is_none(),
+            last_sync_epoch_secs: epoch_secs(),
+            error,
+        });
     }
     state
 }
 
-async fn fetch_ics_url(
+fn publish_calendar(
+    remote: &CalendarState,
+    local: &CalendarState,
+    updates: &CalloopSender<SystemEvent>,
+) {
+    let mut state = remote.clone();
+    state.sources.extend(local.sources.iter().cloned());
+    state.events.extend(local.events.iter().cloned());
+    state.events.sort_by_key(|ev| ev.start_epoch_secs);
+    let _ = updates.send(SystemEvent::CalendarUpdated(state));
+}
+
+async fn sync_remote_sources(
+    cfg: CalendarConfig,
+    offline_mode: bool,
+    session_bus: Option<zbus::Connection>,
+    mut local: watch::Receiver<CalendarState>,
+    cached: CalendarState,
+    updates: CalloopSender<SystemEvent>,
+) -> CalendarState {
+    let mut state = CalendarState::default();
+    let mut remote = Vec::new();
+
+    for (kind, urls) in [("ics", &cfg.ics_urls), ("caldav", &cfg.caldav_urls)] {
+        for (idx, url) in urls.iter().enumerate() {
+            let id = format!("{kind}:{idx}");
+            let previous = cached
+                .sources
+                .iter()
+                .find(|source| source.kind == kind && source.name == *url);
+            if let Some(previous) = previous {
+                state.events.extend(
+                    cached
+                        .events
+                        .iter()
+                        .filter(|ev| ev.source_id == previous.id)
+                        .cloned()
+                        .map(|mut ev| {
+                            ev.source_id.clone_from(&id);
+                            ev
+                        }),
+                );
+            }
+            if !offline_mode {
+                remote.push((state.sources.len(), kind == "caldav", url.clone()));
+            }
+            state.sources.push(CalendarSourceStatus {
+                id,
+                name: url.clone(),
+                kind: kind.into(),
+                ok: false,
+                last_sync_epoch_secs: previous.map_or(0, |old| old.last_sync_epoch_secs),
+                error: Some(
+                    if offline_mode {
+                        "offline_mode"
+                    } else {
+                        "syncing"
+                    }
+                    .into(),
+                ),
+            });
+        }
+    }
+    // Local events and reminders do not wait for a network source (even a hung one).
+    publish_calendar(&state, &local.borrow_and_update(), &updates);
+
+    let mut requests = stream::iter(remote)
+        .map(|(index, caldav, url): (usize, bool, String)| {
+            let cfg = &cfg;
+            let bus = session_bus.as_ref();
+            async move {
+                let token = if caldav && !cfg.google_oauth_client_id.trim().is_empty() {
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        crate::dbus_secrets::read_named_secret(bus, "kaze-google-oauth-token"),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
+                (
+                    index,
+                    fetch_calendar_source(
+                        &url,
+                        caldav.then_some(cfg),
+                        token.as_ref().map(|secret| secret.as_str()),
+                        caldav,
+                    )
+                    .await,
+                )
+            }
+        })
+        .buffer_unordered(4);
+    loop {
+        let next = tokio::select! {
+            result = requests.next() => result,
+            changed = local.changed() => {
+                if changed.is_err() { break; }
+                publish_calendar(&state, &local.borrow_and_update(), &updates);
+                continue;
+            }
+        };
+        let Some((index, result)) = next else {
+            break;
+        };
+        let source = &mut state.sources[index];
+        let result =
+            result.and_then(|body| parse_calendar_response(&body, source, cfg.reminder_lead_mins));
+        source.last_sync_epoch_secs = epoch_secs();
+        source.ok = result.is_ok();
+        source.error = match result {
+            Ok(events) => {
+                state.events.retain(|ev| ev.source_id != source.id);
+                state.events.extend(events);
+                None
+            }
+            Err(err) => Some(err),
+        };
+        publish_calendar(&state, &local.borrow_and_update(), &updates);
+    }
+    state
+}
+
+const CALDAV_QUERY: &str = r#"<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+<D:prop><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR">
+<C:comp-filter name="VEVENT"/></C:comp-filter></C:filter></C:calendar-query>"#;
+
+async fn fetch_calendar_source(
     url: &str,
-    cert: Option<&str>,
-    key: Option<&str>,
+    caldav: Option<&CalendarConfig>,
     bearer: Option<&str>,
+    report: bool,
 ) -> Result<String, String> {
-    let mut args = vec![
-        "-fsSL".to_string(),
-        "--max-time".to_string(),
-        "12".to_string(),
-    ];
-    if let (Some(c), Some(k)) = (cert, key) {
-        args.push("--cert".to_string());
-        args.push(c.to_string());
-        args.push("--key".to_string());
-        args.push(k.to_string());
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-q",
+        "-fsS",
+        "--proto",
+        "=https,http",
+        "--max-time",
+        "12",
+        "--max-filesize",
+        "4194304",
+        "--globoff",
+    ]);
+    if report {
+        cmd.args([
+            "-X",
+            "REPORT",
+            "-H",
+            "Depth: 1",
+            "-H",
+            "Content-Type: application/xml; charset=utf-8",
+            "--data-binary",
+            CALDAV_QUERY,
+        ]);
     }
-    if let Some(tok) = bearer {
-        args.push("-H".to_string());
-        args.push(format!("Authorization: Bearer {tok}"));
+    if let Some(cfg) = caldav {
+        if !cfg.caldav_client_cert.is_empty() {
+            cmd.args(["--cert", &cfg.caldav_client_cert]);
+        }
+        if !cfg.caldav_client_key.is_empty() {
+            cmd.args(["--key", &cfg.caldav_client_key]);
+        }
+    } else {
+        cmd.arg("--location");
     }
-    args.push(url.to_string());
-    let out = Command::new("curl")
-        .args(&args)
-        .output()
+    let bearer = caldav.and(bearer);
+    if let Some(token) = bearer {
+        if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid calendar OAuth bearer token".into());
+        }
+        // curl reads the private header from stdin, not the process command line.
+        cmd.args(["--header", "@-"]).stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd
+        .args(["--write-out", "\n%{http_code}", "--", url])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("curl error: {e}"))?;
+    if let Some(token) = bearer {
+        let mut input = child.stdin.take().ok_or("missing curl header pipe")?;
+        input
+            .write_all(format!("Authorization: Bearer {token}\n").as_bytes())
+            .await
+            .map_err(|e| format!("write calendar OAuth header: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
         .await
         .map_err(|e| format!("curl error: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("HTTP sync failed ({})", out.status));
+    let output = String::from_utf8(out.stdout).map_err(|_| "calendar response is not UTF-8")?;
+    let (body, status) = output.rsplit_once('\n').unwrap_or(("", "000"));
+    if report && matches!(status, "404" | "405" | "501") {
+        // Existing configurations may point to an exported ICS feed, not a collection.
+        return Box::pin(fetch_calendar_source(url, caldav, bearer, false)).await;
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    if !out.status.success() || !status.starts_with('2') {
+        return Err(format!(
+            "calendar sync failed (HTTP {status}, {})",
+            out.status
+        ));
+    }
+    Ok(body.to_owned())
+}
+
+fn parse_calendar_response(
+    raw: &str,
+    source: &CalendarSourceStatus,
+    lead: u32,
+) -> Result<Vec<CalendarEvent>, String> {
+    let raw = raw.trim_start_matches('\u{feff}').trim();
+    if raw
+        .lines()
+        .next()
+        .is_some_and(|line| line.trim().eq_ignore_ascii_case("BEGIN:VCALENDAR"))
+        && raw
+            .lines()
+            .next_back()
+            .is_some_and(|line| line.trim().eq_ignore_ascii_case("END:VCALENDAR"))
+    {
+        return Ok(parse_ics_events(raw, &source.id, lead));
+    }
+    // A successful empty REPORT has no calendar-data properties (possibly a self-closing body).
+    if source.kind == "caldav" {
+        if let Some(body) = xml_elements(raw, "multistatus").next() {
+            return Ok(xml_elements(body, "calendar-data")
+                .flat_map(|text| {
+                    let text = text.trim();
+                    let ics = text
+                        .strip_prefix("<![CDATA[")
+                        .and_then(|body| body.strip_suffix("]]>"))
+                        .map_or_else(|| decode_xml(text), str::to_owned);
+                    parse_ics_events(&ics, &source.id, lead)
+                })
+                .collect());
+        }
+    }
+    Err("calendar response has no VCALENDAR or CalDAV multistatus".into())
+}
+
+// shortcut: extract CalDAV response properties only; use a full parser if adding XML discovery.
+fn xml_elements<'a>(mut xml: &'a str, local: &'a str) -> impl Iterator<Item = &'a str> {
+    std::iter::from_fn(move || loop {
+        let (_, mark) = xml.split_once('<')?;
+        let (tag, body) = mark.split_once('>')?;
+        xml = body;
+        let qname = tag
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+        if qname.rsplit(':').next() == Some(local) {
+            if tag.ends_with('/') {
+                return Some("");
+            }
+            let (text, tail) = body.split_once(&format!("</{qname}>"))?;
+            xml = tail;
+            return Some(text);
+        }
+    })
+}
+
+fn decode_xml(mut text: &str) -> String {
+    let mut decoded = String::with_capacity(text.len());
+    while let Some((head, tail)) = text.split_once('&') {
+        decoded.push_str(head);
+        if let Some(end) = tail.bytes().take(12).position(|byte| byte == b';') {
+            let (entity, rest) = (&tail[..end], &tail[end + 1..]);
+            let value = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => entity
+                    .strip_prefix('#')
+                    .and_then(|code| {
+                        code.strip_prefix('x').map_or_else(
+                            || code.parse().ok(),
+                            |hex| u32::from_str_radix(hex, 16).ok(),
+                        )
+                    })
+                    .and_then(char::from_u32),
+            };
+            if let Some(value) = value {
+                decoded.push(value);
+                text = rest;
+                continue;
+            }
+        }
+        decoded.push('&');
+        text = tail;
+    }
+    decoded.push_str(text);
+    decoded
 }
 
 pub async fn run_calendar_task(
     event_tx: CalloopSender<SystemEvent>,
     mut cmd_rx: mpsc::UnboundedReceiver<CalendarCmd>,
     cache_path: Option<PathBuf>,
+    session_bus: Option<zbus::Connection>,
 ) {
     let mut cfg = CalendarConfig::default();
     let mut offline_mode = true;
-    let mut oauth_token: Option<String> = None;
-    let mut master_key: Option<MasterKey> = None;
-    let mut cache_loaded = false;
-    let (vdir_tx, mut vdir_rx) = mpsc::unbounded_channel::<()>();
-    let mut _watcher: Option<RecommendedWatcher> = None;
+    let mut master_key = None;
+    let mut cached = CalendarState::default();
+    let (vdir_tx, mut vdir_rx) = mpsc::channel(1);
+    let mut _watcher = None;
+    let mut sync = None;
+    let (local, local_changes) = watch::channel(CalendarState::default());
+    let mut sync_at: Option<Instant> = None;
 
     loop {
-        let sleep_dur = if !cfg.enabled {
-            Duration::from_secs(86400 * 365)
-        } else {
-            Duration::from_secs(cfg.sync_interval_mins.max(5) * 60)
+        let command = tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => cmd,
+            ev = vdir_rx.recv(), if cfg.enabled => {
+                if ev.is_none() { break; }
+                // A filesystem burst must not restart curls or trigger extra requests.
+                local.send_replace(local_calendar(&cfg));
+                if sync.is_none() {
+                    publish_calendar(&cached, &local.borrow(), &event_tx);
+                }
+                continue;
+            },
+            _ = async {
+                if let Some(at) = sync_at { sleep_until(at).await } else { pending().await }
+            } => Some(CalendarCmd::SyncNow),
+            state = async {
+                if let Some(job) = &mut sync { job.await } else { pending().await }
+            } => {
+                sync = None;
+                cached = state;
+                if let (Some(path), Some(key)) = (cache_path.as_deref(), master_key.as_ref()) {
+                    save_cached_calendar(path, key, &cached);
+                }
+                if !offline_mode && !(cfg.ics_urls.is_empty() && cfg.caldav_urls.is_empty()) {
+                    let interval = Duration::from_secs(cfg.sync_interval_mins.clamp(5, 525600) * 60);
+                    sync_at = Some(Instant::now() + interval);
+                }
+                continue;
+            }
         };
-        let should_sync = tokio::select! {
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else { break; };
-                match cmd {
-                    CalendarCmd::Configure { cfg: next, offline_mode: om, oauth_token: tok } => {
-                        cfg = next;
-                        offline_mode = om;
-                        oauth_token = tok;
-                        if cfg.enabled {
-                            if master_key.is_none() {
-                                master_key = default_master_key_path()
-                                    .ok()
-                                    .and_then(|kp| load_or_create_keyfile(&kp).ok());
-                            }
-                            if !cache_loaded {
-                                cache_loaded = true;
-                                if let (Some(ref cp), Some(ref mk)) = (&cache_path, &master_key) {
-                                    if let Some(cached) = load_cached_calendar(cp, mk) {
-                                        let _ = event_tx.send(SystemEvent::CalendarUpdated(cached));
-                                    }
-                                }
-                            }
-                            _watcher = build_vdir_watcher(&cfg.vdir_paths, vdir_tx.clone());
-                        } else {
-                            _watcher = None;
-                        }
-                        cfg.enabled
+        match command {
+            None => break,
+            Some(CalendarCmd::Configure {
+                cfg: next,
+                offline_mode: offline,
+            }) => {
+                if cfg == next && offline_mode == offline {
+                    continue;
+                }
+                if cfg.enabled != next.enabled || cfg.vdir_paths != next.vdir_paths {
+                    _watcher = if next.enabled {
+                        build_vdir_watcher(&next.vdir_paths, vdir_tx.clone())
+                    } else {
+                        None
+                    };
+                }
+                cfg = next;
+                offline_mode = offline;
+                if cfg.enabled && master_key.is_none() {
+                    master_key = cache_path.as_ref().and_then(|_| {
+                        load_or_create_keyfile(&default_master_key_path().ok()?).ok()
+                    });
+                    if let (Some(path), Some(key)) = (cache_path.as_deref(), master_key.as_ref()) {
+                        cached = load_cached_calendar(path, key).unwrap_or_default();
                     }
-                    CalendarCmd::SetOfflineMode(om) => {
-                        offline_mode = om;
-                        false
-                    }
-                    CalendarCmd::SyncNow => cfg.enabled,
                 }
             }
-            ev = vdir_rx.recv(), if cfg.enabled => ev.is_some(),
-            _ = tokio::time::sleep(sleep_dur), if cfg.enabled => true,
-        };
-        if !should_sync {
-            continue;
+            Some(CalendarCmd::SyncNow) if !cfg.enabled => continue,
+            Some(CalendarCmd::SyncNow) => {}
         }
-        let st = sync_all_sources(
-            &cfg,
-            offline_mode,
-            oauth_token.as_deref(),
-            cache_path.as_deref(),
-            master_key.as_ref(),
-        )
-        .await;
-        let _ = event_tx.send(SystemEvent::CalendarUpdated(st));
+        sync_at = None;
+        sync = if cfg.enabled {
+            local.send_replace(local_calendar(&cfg));
+            // Reconfiguration drops remote futures and their curl children before trying again.
+            Some(Box::pin(sync_remote_sources(
+                cfg.clone(),
+                offline_mode,
+                session_bus.clone(),
+                local_changes.clone(),
+                cached.clone(),
+                event_tx.clone(),
+            )))
+        } else {
+            let _ = event_tx.send(SystemEvent::CalendarUpdated(CalendarState::default()));
+            None
+        };
     }
 }
 
-fn build_vdir_watcher(
-    vdirs: &[String],
-    tx: mpsc::UnboundedSender<()>,
-) -> Option<RecommendedWatcher> {
+fn build_vdir_watcher(vdirs: &[String], tx: mpsc::Sender<()>) -> Option<RecommendedWatcher> {
     if vdirs.is_empty() {
         return None;
     }
@@ -547,15 +807,15 @@ fn build_vdir_watcher(
                 ev.kind,
                 EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
             ) {
-                let _ = tx.send(());
+                let _ = tx.try_send(());
             }
         }
     })
     .ok()?;
     let mut any = false;
     for dir in vdirs {
-        let p = Path::new(dir);
-        if p.is_dir() && watcher.watch(p, RecursiveMode::NonRecursive).is_ok() {
+        let p = vdir_path(dir);
+        if p.is_dir() && watcher.watch(&p, RecursiveMode::NonRecursive).is_ok() {
             any = true;
         }
     }
@@ -569,6 +829,127 @@ fn build_vdir_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remote_sources_publish_independent_results_and_offline_uses_local_vdir() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("private HTTP socket");
+        let base = format!("http://{}", listener.local_addr().expect("local address"));
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:item\r\nSUMMARY:Appointment\r\nDTSTART:20300608T101500Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT14S\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let server = std::thread::spawn(move || {
+            let (mut left, _) = listener.accept().expect("first request");
+            let (mut right, _) = listener.accept().expect("second request");
+            let mut requests = Vec::new();
+            for socket in [&mut left, &mut right] {
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("bounded read");
+                let mut request = [0; 1024];
+                let n = socket.read(&mut request).expect("HTTP request");
+                let request = String::from_utf8_lossy(&request[..n]);
+                requests.push(request.lines().next().unwrap_or_default().to_owned());
+            }
+            for (request, socket) in requests.iter().zip([&mut left, &mut right]) {
+                if request.starts_with("GET /events ") {
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ics}",
+                        ics.len()
+                    )
+                    .expect("valid ICS response");
+                } else {
+                    assert!(request.starts_with("REPORT /calendar "));
+                    socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").expect("failed CalDAV response");
+                }
+            }
+        });
+        let cfg = CalendarConfig {
+            enabled: true,
+            ics_urls: vec![format!("{base}/events")],
+            caldav_urls: vec![format!("{base}/calendar")],
+            ..Default::default()
+        };
+        let (_local, changes) = watch::channel(CalendarState::default());
+        let (tx, _) = calloop::channel::channel();
+        let state = tokio::time::timeout(
+            Duration::from_secs(5),
+            sync_remote_sources(cfg, false, None, changes, CalendarState::default(), tx),
+        )
+        .await
+        .expect("both sources finished");
+        server.join().expect("HTTP server exits");
+        assert!(state.sources[0].ok);
+        assert!(!state.sources[1].ok);
+        assert_eq!(state.events[0].title, "Appointment");
+
+        let dir = std::env::temp_dir().join(format!("kaze-cal-vdir-{}", std::process::id()));
+        fs::create_dir(&dir).expect("private vdir");
+        fs::write(dir.join("event.ics"), ics).expect("local ICS");
+        let cfg = CalendarConfig {
+            enabled: true,
+            vdir_paths: vec![dir.display().to_string()],
+            ics_urls: vec![format!("{base}/events")],
+            ..Default::default()
+        };
+        let local = local_calendar(&cfg);
+        assert!(local.sources[0].ok);
+        assert_eq!(
+            local.events[0].alarm_epoch_secs,
+            Some(local.events[0].start_epoch_secs - 14)
+        );
+        let (_local, changes) = watch::channel(local);
+        let (tx, rx) = calloop::channel::channel();
+        let offline = sync_remote_sources(cfg, true, None, changes, state, tx).await;
+        assert_eq!(offline.sources[0].error.as_deref(), Some("offline_mode"));
+        let SystemEvent::CalendarUpdated(displayed) =
+            rx.try_recv().expect("published offline agenda")
+        else {
+            panic!("expected calendar update");
+        };
+        assert_eq!(
+            displayed.events.len(),
+            2,
+            "cached and local events both remain available offline"
+        );
+        assert!(displayed
+            .events
+            .iter()
+            .any(|event| event.source_id.starts_with("vdir:")));
+        fs::remove_dir_all(&dir).expect("clean vdir");
+    }
+
+    #[test]
+    fn parses_caldav_multistatus_and_second_precision_alarm() {
+        let raw = "<d:multistatus xmlns:d='DAV:' xmlns:c='urn:ietf:params:xml:ns:caldav'>\n\
+                   <d:response><d:propstat><d:prop><c:calendar-data>BEGIN:VCALENDAR\n\
+                   BEGIN:VEVENT\nUID:meeting\nSUMMARY:Design &amp; review&#33;\nDTSTART:20300608T101500Z\n\
+                   BEGIN:VALARM\nTRIGGER:-PT23S\nEND:VALARM\nEND:VEVENT\nEND:VCALENDAR\n\
+                   </c:calendar-data></d:prop></d:propstat></d:response></d:multistatus>";
+        let source = CalendarSourceStatus {
+            id: "caldav:1".into(),
+            kind: "caldav".into(),
+            ..Default::default()
+        };
+        let events = parse_calendar_response(raw, &source, 15).expect("multistatus");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Design & review!");
+        let fire = (events[0].start_epoch_secs - 23) as u64;
+        let mut other = events[0].clone();
+        other.source_id = "local:0".into();
+        other.alarm_epoch_secs = Some((fire + 1) as i64);
+        let state = CalendarState {
+            events: vec![events[0].clone(), other],
+            sources: vec![],
+        };
+        let first = next_reminder_fire(&state, fire - 1, 15, &HashSet::new()).expect("alarm");
+        assert_eq!(first.fire_epoch_secs, fire);
+        let fired = HashSet::from([first.key]);
+        let next = next_reminder_fire(&state, fire, 15, &fired).expect("next alarm");
+        assert_eq!(next.fire_epoch_secs, fire + 1);
+        assert_ne!(next.key.0, "caldav:1");
+        assert!(parse_calendar_response("<html>Unavailable</html>", &source, 15).is_err());
+    }
 
     #[test]
     fn parses_ics_rrule_valarm_and_offline_cache_roundtrip() {
@@ -600,9 +981,14 @@ END:VCALENDAR";
             events: events.clone(),
             sources: vec![],
         };
-        let rem = next_reminder_fire(&st, (events[0].start_epoch_secs - 900) as u64, 15)
-            .expect("reminder target");
-        assert_eq!(rem.event_uid, "standup-1");
+        let rem = next_reminder_fire(
+            &st,
+            (events[0].start_epoch_secs - 900) as u64,
+            15,
+            &HashSet::new(),
+        )
+        .expect("reminder target");
+        assert_eq!(rem.key.1, "standup-1");
         assert_eq!(
             rem.fire_epoch_secs,
             (events[0].start_epoch_secs - 600) as u64

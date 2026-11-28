@@ -373,40 +373,43 @@ impl UiState {
             .request_previews(request_id, windows, max_width, &self.qh);
     }
 
-    pub fn request_screencopy(&mut self, request_id: u64) -> Result<(), String> {
-        let targets: Vec<(ScreencopyFrameTag, wl_output::WlOutput)> = self
-            .outputs_by_obj
-            .values()
-            .filter_map(|tracked| {
-                let parsed = tracked.info.as_ref()?;
-                let sctk_info = self.output_state.info(&tracked.wl_output);
-                let (lx, ly) = sctk_info
-                    .as_ref()
-                    .and_then(|i| i.logical_position.or(Some(i.location)))
-                    .unwrap_or((0, 0));
-                let transform = sctk_info
-                    .as_ref()
-                    .map(|i| OutputTransform::from_wl(i.transform))
-                    .unwrap_or(OutputTransform::Normal);
-                Some((
-                    ScreencopyFrameTag {
-                        request_id,
-                        output_name: parsed.name.clone(),
-                        logical_x: lx,
-                        logical_y: ly,
-                        logical_w: parsed.width.max(1) as u32,
-                        logical_h: parsed.height.max(1) as u32,
-                        transform,
-                    },
-                    tracked.wl_output.clone(),
-                ))
-            })
-            .collect();
-        self.screencopy.capture_outputs(
-            request_id,
-            targets.iter().map(|(t, o)| (t.clone(), o)),
-            &self.qh,
-        )
+    pub fn request_screencopy(
+        &mut self,
+        request_id: u64,
+        output: Option<&str>,
+        already_upright: bool,
+    ) -> Result<(), String> {
+        let targets = self.outputs_by_obj.values().filter_map(|tracked| {
+            let parsed = tracked.info.as_ref()?;
+            if output.is_some_and(|name| parsed.name != name) {
+                return None;
+            }
+            let transform = self
+                .output_state
+                .info(&tracked.wl_output)
+                .map_or(OutputTransform::Normal, |info| {
+                    OutputTransform::from_wl(info.transform)
+                });
+            Some((
+                ScreencopyFrameTag {
+                    request_id,
+                    output_name: parsed.name.clone(),
+                    logical_x: parsed.x,
+                    logical_y: parsed.y,
+                    logical_w: parsed.width.max(1) as u32,
+                    logical_h: parsed.height.max(1) as u32,
+                    transform,
+                    already_upright,
+                },
+                &tracked.wl_output,
+            ))
+        });
+        self.screencopy
+            .capture_outputs(request_id, targets, &self.qh)
+    }
+
+    pub fn cancel_screencopy(&mut self) -> Option<u64> {
+        self.screencopy.cancel_capture()
     }
 
     pub fn configure_idle_timeouts(&mut self, stages: &[(String, u64)]) -> bool {
@@ -894,10 +897,13 @@ impl UiState {
         let (width, height) = if let Some((w, h)) = info.logical_size {
             (w.max(1), h.max(1))
         } else if let Some(mode) = current_mode {
-            (
-                (mode.dimensions.0 / scale).max(1),
-                (mode.dimensions.1 / scale).max(1),
-            )
+            let (w, h) = mode.dimensions;
+            let (w, h) = if OutputTransform::from_wl(info.transform).swaps_axes() {
+                (h, w)
+            } else {
+                (w, h)
+            };
+            ((w / scale).max(1), (h / scale).max(1))
         } else {
             (1920, 1080)
         };
@@ -1660,6 +1666,8 @@ impl PointerHandler for UiState {
                                         || target.id.contains(":canvas")
                                         || target.id.starts_with("dock:item:")
                                         || target.id.starts_with("canvas:")
+                                        || (surface_id.starts_with("canvas:edit:")
+                                            && !target.id.starts_with("edit:tb:"))
                                         || target.id.starts_with("settings:reorder:"))
                                 {
                                     self.pointer_drag =

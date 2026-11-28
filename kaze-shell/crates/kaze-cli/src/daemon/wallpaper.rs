@@ -197,6 +197,9 @@ impl Daemon {
                 }
                 Err(error) => self.dispatch_system_event(SystemEvent::WallpaperFailed { error }),
             }
+        } else {
+            drop(result);
+            trim_decode_heap();
         }
         self.start_wallpaper_job();
     }
@@ -374,8 +377,12 @@ fn decode(
         slideshow: job.slideshow,
         payload,
     });
+    trim_decode_heap();
+}
+
+fn trim_decode_heap() {
     #[cfg(target_env = "gnu")]
-    // SAFETY: releases unused glibc arena pages after decoding.
+    // SAFETY: releases unused glibc arena pages after decoding or discarding the result.
     unsafe {
         libc::malloc_trim(0);
     }

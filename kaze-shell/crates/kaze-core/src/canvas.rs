@@ -9,6 +9,7 @@ pub const CANVAS_UNDO_CAP: usize = 64;
 pub enum CanvasLayer {
     #[default]
     Desktop,
+    #[serde(alias = "lock")]
     Lockscreen,
 }
 
@@ -143,6 +144,7 @@ pub struct CanvasWidget {
     pub opacity: f32,
     pub title: String,
     pub text: String,
+    #[serde(alias = "image_path")]
     pub path: Option<PathBuf>,
     pub command: Option<String>,
     pub color: Option<String>,

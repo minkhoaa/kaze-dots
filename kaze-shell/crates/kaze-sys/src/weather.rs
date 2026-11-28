@@ -1,12 +1,15 @@
 use calloop::channel::Sender as CalloopSender;
 use kaze_core::crypto::check_network_allowed;
 use kaze_core::{SystemEvent, WeatherConfig, WeatherDaily, WeatherHourly, WeatherState};
+use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
+use std::future::pending;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use tokio::time::{sleep_until, Instant};
 
 #[derive(Debug, Clone)]
 pub enum WeatherCmd {
@@ -14,8 +17,37 @@ pub enum WeatherCmd {
         cfg: WeatherConfig,
         offline_mode: bool,
     },
-    SetOfflineMode(bool),
     RefreshNow,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Cache {
+    endpoint: String,
+    latitude: f64,
+    longitude: f64,
+    state: WeatherState,
+}
+
+impl Cache {
+    fn new(cfg: &WeatherConfig, state: WeatherState) -> Self {
+        Self {
+            endpoint: cfg.endpoint.clone(),
+            latitude: cfg.latitude,
+            longitude: cfg.longitude,
+            state,
+        }
+    }
+
+    fn for_location(&self, cfg: &WeatherConfig) -> Option<WeatherState> {
+        (self.endpoint == cfg.endpoint
+            && self.latitude == cfg.latitude
+            && self.longitude == cfg.longitude)
+            .then(|| {
+                let mut state = self.state.clone();
+                state.location_name.clone_from(&cfg.city);
+                state
+            })
+    }
 }
 
 fn weather_cache_path() -> PathBuf {
@@ -31,21 +63,19 @@ fn weather_cache_path() -> PathBuf {
     base.join("kaze-shell").join("weather.json")
 }
 
-fn load_cached_weather() -> Option<WeatherState> {
-    let raw = fs::read_to_string(weather_cache_path()).ok()?;
-    let mut st: WeatherState = serde_json::from_str(&raw).ok()?;
-    st.stale = true;
-    Some(st)
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
-fn save_cached_weather(state: &WeatherState) {
-    let path = weather_cache_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string(state) {
-        let _ = fs::write(path, json);
-    }
+fn cache_remaining(cfg: &WeatherConfig, state: &WeatherState, now: u64) -> Duration {
+    let secs = cfg
+        .cache_ttl_secs
+        .unwrap_or_else(|| cfg.refresh_interval_mins.max(5).saturating_mul(60))
+        .min(365 * 86400);
+    Duration::from_secs(secs.saturating_sub(now.saturating_sub(state.updated_epoch_secs)))
 }
 
 pub fn wmo_condition_label(code: u32) -> String {
@@ -66,11 +96,16 @@ pub fn parse_open_meteo_json(raw: &str, city: &str, now_secs: u64) -> Result<Wea
         serde_json::from_str(raw).map_err(|e| format!("invalid open-meteo JSON: {e}"))?;
     let cur = val
         .get("current")
-        .ok_or_else(|| "missing current weather block".to_string())?;
+        .or_else(|| val.get("current_weather"))
+        .ok_or("missing current weather block")?;
     let temp_c = cur
         .get("temperature_2m")
+        .or_else(|| cur.get("temperature"))
         .and_then(|v| v.as_f64())
-        .unwrap_or(0.0) as f32;
+        .ok_or("missing current temperature")? as f32;
+    if !temp_c.is_finite() {
+        return Err("non-finite current temperature".into());
+    }
     let feels_like_c = cur
         .get("apparent_temperature")
         .and_then(|v| v.as_f64())
@@ -82,10 +117,12 @@ pub fn parse_open_meteo_json(raw: &str, city: &str, now_secs: u64) -> Result<Wea
         .min(100) as u8;
     let wind_kph = cur
         .get("wind_speed_10m")
+        .or_else(|| cur.get("windspeed"))
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0) as f32;
     let code = cur
         .get("weather_code")
+        .or_else(|| cur.get("weathercode"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
 
@@ -149,25 +186,44 @@ pub fn parse_open_meteo_json(raw: &str, city: &str, now_secs: u64) -> Result<Wea
     })
 }
 
-async fn fetch_open_meteo(cfg: &WeatherConfig) -> Result<WeatherState, String> {
-    let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&hourly=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto",
+fn forecast_url(cfg: &WeatherConfig) -> String {
+    let endpoint = cfg
+        .endpoint
+        .split('#')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['?', '&']);
+    let separator = if endpoint.contains('?') { '&' } else { '?' };
+    format!(
+        "{endpoint}{separator}latitude={:.4}&longitude={:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&hourly=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto",
         cfg.latitude, cfg.longitude
-    );
+    )
+}
+
+async fn fetch_open_meteo(cfg: WeatherConfig) -> Result<WeatherState, String> {
+    let url = forecast_url(&cfg);
     let out = Command::new("curl")
-        .args(["-fsSL", "--max-time", "10", &url])
+        .args([
+            "-q",
+            "-fsSL",
+            "--proto",
+            "=https,http",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "1048576",
+            "--globoff",
+            "--",
+            &url,
+        ])
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("curl launch failed: {e}"))?;
     if !out.status.success() {
         return Err(format!("curl failed with status {}", out.status));
     }
-    let body = String::from_utf8_lossy(&out.stdout);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    parse_open_meteo_json(&body, &cfg.city, now)
+    parse_open_meteo_json(&String::from_utf8_lossy(&out.stdout), &cfg.city, now_secs())
 }
 
 /// Weather fetcher using Open-Meteo API over `curl`, respecting `offline_mode` (0 network calls when offline).
@@ -177,70 +233,170 @@ pub async fn run_weather_task(
 ) {
     let mut cfg = WeatherConfig::default();
     let mut offline_mode = true;
+    let mut cache: Option<Cache> = None;
+    let mut cache_loaded = false;
     let mut failure_streak = 0u32;
-
-    if let Some(cached) = load_cached_weather() {
-        let _ = event_tx.send(SystemEvent::WeatherUpdated(cached));
-    }
+    let mut fetch = None;
+    let mut refresh_at: Option<Instant> = None;
 
     loop {
-        let sleep_dur = if !cfg.enabled {
-            Duration::from_secs(86400 * 365)
-        } else if failure_streak > 0 {
-            Duration::from_secs((60u64 << failure_streak.min(5)).min(3600))
-        } else {
-            Duration::from_secs(cfg.refresh_interval_mins.max(5) * 60)
+        let command = tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => cmd,
+            _ = async {
+                if let Some(at) = refresh_at { sleep_until(at).await } else { pending().await }
+            } => Some(WeatherCmd::RefreshNow),
+            result = async {
+                if let Some(job) = &mut fetch { job.await } else { pending().await }
+            } => {
+                fetch = None;
+                let state = match result {
+                    Ok(state) => {
+                        failure_streak = 0;
+                        let refresh = if cfg.cache_ttl_secs == Some(0) {
+                            Duration::from_secs(cfg.refresh_interval_mins.clamp(5, 525600) * 60)
+                        } else {
+                            cache_remaining(&cfg, &state, now_secs()).max(Duration::from_secs(1))
+                        };
+                        refresh_at = Some(Instant::now() + refresh);
+                        let snapshot = Cache::new(&cfg, state.clone());
+                        if let Ok(json) = serde_json::to_string(&snapshot) {
+                            let _ = kaze_core::theme::write_atomic(&weather_cache_path(), &json);
+                        }
+                        cache = Some(snapshot);
+                        state
+                    }
+                    Err(error) => {
+                        failure_streak = failure_streak.saturating_add(1);
+                        refresh_at = Some(Instant::now() + Duration::from_secs((60u64 << failure_streak.min(5)).min(3600)));
+                        let mut state = cache.as_ref().and_then(|cache| cache.for_location(&cfg)).unwrap_or_default();
+                        state.stale = true;
+                        state.error = Some(error);
+                        state
+                    }
+                };
+                let _ = event_tx.send(SystemEvent::WeatherUpdated(state));
+                continue;
+            }
         };
-
-        let trigger = tokio::select! {
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else { break; };
-                match cmd {
-                    WeatherCmd::Configure { cfg: next, offline_mode: om } => {
-                        cfg = next;
-                        offline_mode = om;
-                        cfg.enabled
-                    }
-                    WeatherCmd::SetOfflineMode(om) => {
-                        offline_mode = om;
-                        cfg.enabled
-                    }
-                    WeatherCmd::RefreshNow => cfg.enabled,
+        match command {
+            None => break,
+            Some(WeatherCmd::Configure {
+                cfg: next,
+                offline_mode: offline,
+            }) => {
+                if next == cfg && offline_mode == offline {
+                    continue;
                 }
-            }
-            _ = tokio::time::sleep(sleep_dur), if cfg.enabled => true,
-        };
-
-        if !trigger {
-            continue;
-        }
-        if let Err(err) = check_network_allowed(offline_mode) {
-            let mut st = load_cached_weather().unwrap_or_default();
-            st.offline_blocked = true;
-            st.error = Some(err.to_string());
-            let _ = event_tx.send(SystemEvent::WeatherUpdated(st));
-            continue;
-        }
-        match fetch_open_meteo(&cfg).await {
-            Ok(st) => {
+                cfg = next;
+                offline_mode = offline;
+                fetch = None; // Kill any in-flight curl when going offline or changing location.
                 failure_streak = 0;
-                save_cached_weather(&st);
-                let _ = event_tx.send(SystemEvent::WeatherUpdated(st));
             }
-            Err(err) => {
-                failure_streak = failure_streak.saturating_add(1);
-                let mut st = load_cached_weather().unwrap_or_default();
-                st.stale = true;
-                st.error = Some(err);
-                let _ = event_tx.send(SystemEvent::WeatherUpdated(st));
+            Some(WeatherCmd::RefreshNow) if !cfg.enabled || fetch.is_some() => continue,
+            Some(WeatherCmd::RefreshNow) => {}
+        }
+        refresh_at = None;
+        if !cfg.enabled {
+            let _ = event_tx.send(SystemEvent::WeatherUpdated(WeatherState::default()));
+            continue;
+        }
+        if !cache_loaded {
+            cache = fs::read_to_string(weather_cache_path())
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            cache_loaded = true;
+        }
+        let mut state = cache
+            .as_ref()
+            .and_then(|cached| cached.for_location(&cfg))
+            .unwrap_or_default();
+        if let Err(err) = check_network_allowed(offline_mode) {
+            state.stale = state.available;
+            state.offline_blocked = true;
+            state.error = Some(err.to_string());
+        } else {
+            let remaining = cache_remaining(&cfg, &state, now_secs());
+            if !state.available || remaining.is_zero() {
+                fetch = Some(Box::pin(fetch_open_meteo(cfg.clone())));
+                state.stale = state.available;
+            } else {
+                refresh_at = Some(Instant::now() + remaining);
             }
         }
+        let _ = event_tx.send(SystemEvent::WeatherUpdated(state));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn curl_uses_the_configured_forecast_endpoint() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("private HTTP socket");
+        let endpoint = format!(
+            "http://{}/forecast",
+            listener.local_addr().expect("local address")
+        );
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("weather request");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("bounded read");
+            let mut first_line = String::new();
+            BufReader::new(&socket)
+                .read_line(&mut first_line)
+                .expect("HTTP request line");
+            assert!(first_line.starts_with("GET /forecast?latitude="));
+            let body = r#"{"current":{"temperature_2m":19.25,"weather_code":0}}"#;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("forecast response");
+        });
+        let state = fetch_open_meteo(WeatherConfig {
+            endpoint,
+            ..Default::default()
+        })
+        .await
+        .expect("forecast");
+        server.join().expect("HTTP server exits");
+        assert_eq!(state.temp_c, 19.25);
+    }
+
+    #[test]
+    fn cache_identity_and_deadline_follow_endpoint_location_and_ttl() {
+        let mut config = WeatherConfig {
+            endpoint: "http://localhost:8080/forecast?units=metric".into(),
+            cache_ttl_secs: Some(90),
+            ..WeatherConfig::default()
+        };
+        assert!(forecast_url(&config)
+            .starts_with("http://localhost:8080/forecast?units=metric&latitude="));
+        let cached = Cache::new(
+            &config,
+            WeatherState {
+                updated_epoch_secs: 1000,
+                available: true,
+                ..Default::default()
+            },
+        );
+        let state = cached
+            .for_location(&config)
+            .expect("matching location cache");
+        assert_eq!(
+            cache_remaining(&config, &state, 1040),
+            Duration::from_secs(50)
+        );
+        assert!(cache_remaining(&config, &state, 1090).is_zero());
+        config.latitude += 1.0;
+        assert!(cached.for_location(&config).is_none());
+    }
 
     #[test]
     fn parses_open_meteo_response_and_blocks_network_in_offline_mode() {

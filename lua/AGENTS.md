@@ -17,6 +17,8 @@
   never interpolate a label into a shell command. Resolve the selected label against the offered entries.
 - Distinguish an empty selection from `nil, err`; for timed prompts check the timeout return as well.
   Cancellation must not apply the default action of a destructive menu.
+- [`kaze-capture`](../bin/kaze-capture) forwards arguments to `kaze-shell capture`; keep annotation and
+  screencopy in the Wayland shell, not another screenshot process.
 - Publish display and recorder changes when they occur (e.g. `kaze-shell msg display-status idle`), not from a watcher.
   Restore presentation bars on the recorded outputs; do not change the `kaze-share` bar's visibility.
   Take DND ownership only after reading its prior state; undo DND only if the display operation enabled it.

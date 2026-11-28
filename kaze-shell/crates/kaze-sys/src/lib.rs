@@ -325,6 +325,7 @@ fn run_sys_thread(
             event_tx.clone(),
             cal_cmd_rx,
             cal_cache_path,
+            sess_conn.clone(),
         ));
         let mut caffeine_inhibit_fd: Option<zbus::zvariant::OwnedFd> = None;
 
@@ -465,21 +466,7 @@ fn run_sys_thread(
                     let _ = weather_cmd_tx.send(weather::WeatherCmd::RefreshNow);
                 }
                 SysCommand::ConfigureCalendar { cfg, offline_mode } => {
-                    let tok = if cfg.google_oauth_client_id.trim().is_empty() {
-                        None
-                    } else {
-                        dbus_secrets::read_named_secret(
-                            sess_conn.as_ref(),
-                            "kaze-google-oauth-token",
-                        )
-                        .await
-                        .map(|z| z.to_string())
-                    };
-                    let _ = cal_cmd_tx.send(calendar::CalendarCmd::Configure {
-                        cfg,
-                        offline_mode,
-                        oauth_token: tok,
-                    });
+                    let _ = cal_cmd_tx.send(calendar::CalendarCmd::Configure { cfg, offline_mode });
                 }
                 SysCommand::CalendarSyncNow => {
                     let _ = cal_cmd_tx.send(calendar::CalendarCmd::SyncNow);

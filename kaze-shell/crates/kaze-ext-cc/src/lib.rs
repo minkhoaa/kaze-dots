@@ -552,6 +552,17 @@ impl KazeExtension for ControlCenterExtension {
                     DirtyFlags::NONE
                 }
             }
+            SystemEvent::ScreenTimeUpdated(_)
+            | SystemEvent::WindowsUpdated { .. }
+            | SystemEvent::ClockTick(_)
+            | SystemEvent::IdleTimeout { .. }
+            | SystemEvent::IdleResumed { .. }
+            | SystemEvent::LockWorkerExited
+                if self.open && self.active_tab == CcTab::ScreenTime =>
+            {
+                self.rebuild(ctx.state);
+                DirtyFlags::CC
+            }
             SystemEvent::NetworkChanged(_)
             | SystemEvent::BluetoothChanged(_)
             | SystemEvent::AudioChanged { .. }
@@ -567,7 +578,6 @@ impl KazeExtension for ControlCenterExtension {
             | SystemEvent::NotificationsCountChanged(_)
             | SystemEvent::SysmonUpdated(_)
             | SystemEvent::WeatherUpdated(_)
-            | SystemEvent::ScreenTimeUpdated(_)
             | SystemEvent::CalendarUpdated(_)
             | SystemEvent::LayoutPresetChanged(_)
             | SystemEvent::ThemeChanged(_)
@@ -602,9 +612,14 @@ impl KazeExtension for ControlCenterExtension {
             "cc-open" => {
                 let mut dirty = DirtyFlags::NONE;
                 if let Some(tab_arg) = args.first() {
-                    if let Some(tab) = CcTab::from_name(tab_arg) {
-                        dirty |= self.set_tab(tab, ctx);
-                    }
+                    let Some(tab) = CcTab::from_name(tab_arg) else {
+                        return IpcResult::Handled {
+                            ok: false,
+                            message: format!("unknown Control Center tab '{tab_arg}'"),
+                            dirty,
+                        };
+                    };
+                    dirty |= self.set_tab(tab, ctx);
                 }
                 dirty |= self.set_open(true, ctx);
                 IpcResult::Handled {
@@ -916,6 +931,26 @@ mod tests {
     use kaze_core::{
         AudioStreamInfo, Config, KeyEvent, KeyModifiers, NotificationItem, NotificationUrgency,
     };
+
+    #[test]
+    fn cc_open_screen_selects_screen_time_and_releases_sysmon() {
+        let mut state = AppState::new(Config::default());
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = ControlCenterExtension::new();
+        ext.on_ipc("cc-open", &["sysmon".into()], &mut ctx);
+        ctx.actions.clear();
+        let result = ext.on_ipc("cc-open", &["screen".into()], &mut ctx);
+        assert!(matches!(result, IpcResult::Handled { ok: true, .. }));
+        assert_eq!(ext.active_tab_name(), "screentime");
+        assert!(ctx.actions.contains(&ShellAction::SetSysmonSubscriber {
+            owner: "cc".into(),
+            active: false
+        }));
+        assert!(ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .any(|target| target.id == "cc:screentime:reset"));
+    }
 
     #[test]
     fn cc_toggle_creates_and_destroys_surface_cleanly() {

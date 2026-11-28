@@ -287,6 +287,7 @@ pub struct ScreenTimeAppUsage {
 pub struct ScreenTimeState {
     pub enabled: bool,
     pub paused: bool,
+    pub ignore_apps: Vec<String>,
     pub today_total_secs: u64,
     pub today_hourly_secs: [u64; 24],
     pub three_day_secs: Vec<(String, u64)>,
@@ -307,6 +308,8 @@ pub struct CalendarEvent {
     pub end_epoch_secs: i64,
     pub all_day: bool,
     pub reminder_mins: Option<u32>,
+    /// Explicit VALARM fire time, including offsets with second precision.
+    pub alarm_epoch_secs: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

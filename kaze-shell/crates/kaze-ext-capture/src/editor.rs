@@ -4,10 +4,10 @@ use cosmic_text::{
     Attrs, Buffer as CosmicBuffer, Color as CosmicColor, Family, FontSystem, Metrics, Shaping,
     SwashCache, Wrap,
 };
-use image::{ColorType, ImageEncoder, ImageReader};
+use image::{imageops, ColorType, ImageEncoder, ImageReader, RgbaImage};
+use kaze_core::CapturedOutputFrame;
 use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::BufWriter;
+use std::fs;
 use std::path::{Path, PathBuf};
 use tiny_skia::{
     Color as SkiaColor, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect as SkiaRect,
@@ -106,7 +106,70 @@ impl AnnotationCanvas {
         })
     }
 
+    pub fn from_outputs(frames: &[CapturedOutputFrame]) -> Result<Self, String> {
+        let mut outputs: Vec<_> = frames
+            .iter()
+            .filter(|f| f.output_name != "kaze-share")
+            .collect();
+        let [first, ..] = outputs.as_slice() else {
+            return Err("no physical outputs in screencopy".into());
+        };
+        if outputs.len() == 1 {
+            return Self::from_rgba(first.pixel_w, first.pixel_h, first.rgba.to_vec());
+        }
+        let x0 = outputs
+            .iter()
+            .map(|f| i64::from(f.logical_x))
+            .min()
+            .unwrap_or(0);
+        let y0 = outputs
+            .iter()
+            .map(|f| i64::from(f.logical_y))
+            .min()
+            .unwrap_or(0);
+        let mut width = 0i64;
+        let mut height = 0i64;
+        let mut density = 1.0f64;
+        for f in &outputs {
+            if f.logical_w == 0 || f.logical_h == 0 || f.pixel_w == 0 || f.pixel_h == 0 {
+                return Err("invalid screencopy output dimensions".into());
+            }
+            width = width.max(i64::from(f.logical_x) + i64::from(f.logical_w) - x0);
+            height = height.max(i64::from(f.logical_y) + i64::from(f.logical_h) - y0);
+            density = density
+                .max(f64::from(f.pixel_w) / f64::from(f.logical_w))
+                .max(f64::from(f.pixel_h) / f64::from(f.logical_h));
+        }
+        let to_pixel = |logical: i64| (logical as f64 * density).round() as u32;
+        let (width, height) = (to_pixel(width), to_pixel(height));
+        if u64::from(width) * u64::from(height) > 64 * 1024 * 1024 {
+            return Err("stitched screenshot exceeds 64 megapixels".into());
+        }
+        let mut result = RgbaImage::new(width, height);
+        // Mirrored outputs can overlap; use a stable order independent of Wayland reply order.
+        outputs.sort_by_key(|f| &f.output_name);
+        for f in outputs {
+            let x = i64::from(f.logical_x) - x0;
+            let y = i64::from(f.logical_y) - y0;
+            let (px, py) = (to_pixel(x), to_pixel(y));
+            let w = to_pixel(x + i64::from(f.logical_w)) - px;
+            let h = to_pixel(y + i64::from(f.logical_h)) - py;
+            let image = RgbaImage::from_raw(f.pixel_w, f.pixel_h, f.rgba.to_vec())
+                .ok_or("invalid screencopy pixels")?;
+            let image = if (w, h) != image.dimensions() {
+                imageops::resize(&image, w, h, imageops::FilterType::Triangle)
+            } else {
+                image
+            };
+            imageops::replace(&mut result, &image, i64::from(px), i64::from(py));
+        }
+        Self::from_rgba(width, height, result.into_raw())
+    }
+
     pub fn open_image(path: &Path) -> Result<Self, String> {
+        if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return Err(format!("{} is not a readable image file", path.display()));
+        }
         let reader = ImageReader::open(path)
             .map_err(|e| format!("failed opening {}: {e}", path.display()))?
             .with_guessed_format()
@@ -569,27 +632,23 @@ impl AnnotationCanvas {
     }
 
     pub fn encode_png(&self) -> Result<Vec<u8>, String> {
-        let (w, h, rgba) = self.export_rgba();
+        let backdrop;
+        let (w, h, rgba) = if self.backdrop_enabled && self.backdrop_padding != 0 {
+            backdrop = self.export_rgba();
+            (backdrop.0, backdrop.1, backdrop.2.as_slice())
+        } else {
+            (self.width, self.height, self.rgba.as_slice())
+        };
         let mut out = Vec::new();
         let encoder = image::codecs::png::PngEncoder::new(&mut out);
         encoder
-            .write_image(&rgba, w, h, ColorType::Rgba8.into())
+            .write_image(rgba, w, h, ColorType::Rgba8.into())
             .map_err(|e| format!("failed encoding PNG: {e}"))?;
         Ok(out)
     }
 
     pub fn save_png_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
-        }
-        let png = self.encode_png()?;
-        let file =
-            File::create(path).map_err(|e| format!("failed writing {}: {e}", path.display()))?;
-        let mut writer = BufWriter::new(file);
-        std::io::Write::write_all(&mut writer, &png)
-            .map_err(|e| format!("failed flushing PNG: {e}"))?;
-        Ok(())
+        kaze_core::theme::write_atomic_bytes(path, &self.encode_png()?, Some(0o600))
     }
 
     fn to_pixmap_premul(&self) -> Option<Pixmap> {
@@ -677,15 +736,14 @@ pub fn default_screenshot_path(save_dir: Option<&Path>) -> PathBuf {
             .join("Pictures")
             .join("Screenshots")
     });
-    let ts = unix_timestamp_secs();
-    dir.join(format!("kaze-{ts}.png"))
-}
-
-fn unix_timestamp_secs() -> u64 {
-    std::time::SystemTime::now()
+    let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or_default();
+    dir.join(format!(
+        "kaze-{}-{:09}.png",
+        ts.as_secs(),
+        ts.subsec_nanos()
+    ))
 }
 
 pub fn run_annotate_cli(args: &[String]) -> Result<String, String> {
@@ -761,6 +819,33 @@ pub fn run_annotate_cli(args: &[String]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stitches_negative_and_scaled_outputs_without_the_share_output() {
+        let frame = |name: &str, x, y, scale, color: [u8; 4]| CapturedOutputFrame {
+            output_name: name.into(),
+            logical_x: x,
+            logical_y: y,
+            logical_w: 2,
+            logical_h: 2,
+            pixel_w: 2 * scale,
+            pixel_h: 2 * scale,
+            rgba: color.repeat((4 * scale * scale) as usize).into(),
+        };
+        let a = [122, 15, 53, 255];
+        let b = [8, 193, 42, 255];
+        let frames = [
+            frame("DP-1", 0, 0, 2u32, b),
+            frame("DP-2", -2, -1, 1, a),
+            frame("kaze-share", 2, 0, 1, [255; 4]),
+        ];
+        let canvas = AnnotationCanvas::from_outputs(&frames).expect("stitched frames");
+        assert_eq!((canvas.width, canvas.height), (8, 6));
+        assert_eq!(&canvas.rgba[0..4], &a);
+        assert_eq!(&canvas.rgba[16..20], &[0; 4]);
+        assert_eq!(&canvas.rgba[(2 * 8 + 4) * 4..][..4], &b);
+        assert_eq!(&canvas.rgba[(5 * 8 + 7) * 4..][..4], &b);
+    }
 
     #[test]
     fn destructive_blur_mutates_interior_and_preserves_exterior() {

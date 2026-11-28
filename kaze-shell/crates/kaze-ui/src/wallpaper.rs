@@ -59,9 +59,12 @@ struct Transition {
 }
 
 impl Transition {
-    fn snapshot(&mut self) -> Option<Vec<u8>> {
-        let buffer = self.slots.get(self.last_attached?)?;
-        Some(self.pool.raw_data_mut(&buffer.slot())[..self.to.len()].to_vec())
+    fn into_snapshot(mut self) -> Vec<u8> {
+        if let Some(buffer) = self.last_attached.and_then(|index| self.slots.get(index)) {
+            // Reuse the old source allocation; the interrupted effect's SHM and target drop here.
+            copy_interrupted_frame(&mut self.from, self.pool.raw_data_mut(&buffer.slot()));
+        }
+        self.from
     }
 
     fn draw(&mut self, layer: &LayerSurface, size: (i32, i32), qh: &QueueHandle<UiState>) {
@@ -83,6 +86,10 @@ impl Transition {
         }
         request_frame(layer, qh);
     }
+}
+
+fn copy_interrupted_frame(source: &mut [u8], presented_slot: &[u8]) {
+    source.copy_from_slice(&presented_slot[..source.len()]);
 }
 
 pub(crate) struct WallpaperSurface {
@@ -431,17 +438,22 @@ impl WallpaperSurface {
         config: &WallpaperConfig,
         origin: Option<(f32, f32)>,
     ) {
+        let interrupted = self.transition.take();
         let duration = Duration::from_millis(config.duration_ms);
         if duration.is_zero() || config.transition == WallpaperTransition::None {
-            self.transition = None;
+            drop(interrupted);
             self.present_final(shm, &pixels);
+            drop(pixels);
+            trim_glibc_heap();
             return;
         }
-        let from = self
-            .transition
-            .take()
-            .map(|mut transition| transition.snapshot().unwrap_or(transition.from))
+        let replacing_effect = interrupted.is_some();
+        let from = interrupted
+            .map(Transition::into_snapshot)
             .or_else(|| self.resident.as_mut().map(Frame::snapshot));
+        if replacing_effect {
+            trim_glibc_heap();
+        }
         let make_slots = || {
             let mut pool = SlotPool::new(pixels.len().next_multiple_of(64) * 2, shm).ok()?;
             let (width, height) = self.size;
@@ -453,9 +465,12 @@ impl WallpaperSurface {
                 .ok()?;
             Some((pool, [a, b]))
         };
-        let Some((from, (pool, slots))) = from.and_then(|from| Some((from, make_slots()?))) else {
-            self.transition = None;
+        let Some((from, (pool, slots))) =
+            from.and_then(|from| make_slots().map(|slots| (from, slots)))
+        else {
             self.present_final(shm, &pixels);
+            drop(pixels);
+            trim_glibc_heap();
             return;
         };
         let (width, height) = self.size;
@@ -521,4 +536,18 @@ fn submit(
     }
     surface.commit();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_frame_reuses_source_allocation_and_ignores_slot_padding() {
+        let mut source = Vec::from([1, 2, 3, 4]);
+        let allocation = source.as_ptr();
+        copy_interrupted_frame(&mut source, &[22, 33, 44, 255, 0, 0, 0, 0]);
+        assert_eq!(source, [22, 33, 44, 255]);
+        assert_eq!(source.as_ptr(), allocation);
+    }
 }

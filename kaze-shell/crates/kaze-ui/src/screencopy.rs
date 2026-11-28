@@ -29,6 +29,7 @@ pub enum CapturePixelFormat {
     Xrgb8888,
     Abgr8888,
     Xbgr8888,
+    Xbgr2101010,
 }
 
 impl CapturePixelFormat {
@@ -38,6 +39,7 @@ impl CapturePixelFormat {
             WEnum::Value(wl_shm::Format::Xrgb8888) => Some(Self::Xrgb8888),
             WEnum::Value(wl_shm::Format::Abgr8888) => Some(Self::Abgr8888),
             WEnum::Value(wl_shm::Format::Xbgr8888) => Some(Self::Xbgr8888),
+            WEnum::Value(wl_shm::Format::Xbgr2101010) => Some(Self::Xbgr2101010),
             _ => None,
         }
     }
@@ -48,6 +50,7 @@ impl CapturePixelFormat {
             Self::Xrgb8888 => wl_shm::Format::Xrgb8888,
             Self::Abgr8888 => wl_shm::Format::Abgr8888,
             Self::Xbgr8888 => wl_shm::Format::Xbgr8888,
+            Self::Xbgr2101010 => wl_shm::Format::Xbgr2101010,
         }
     }
 }
@@ -65,6 +68,13 @@ pub enum OutputTransform {
 }
 
 impl OutputTransform {
+    pub fn swaps_axes(self) -> bool {
+        matches!(
+            self,
+            Self::Rot90 | Self::Rot270 | Self::Flipped90 | Self::Flipped270
+        )
+    }
+
     pub fn from_wl(t: WlTransform) -> Self {
         match t {
             WlTransform::_90 => Self::Rot90,
@@ -83,9 +93,8 @@ pub fn should_capture_output(name: &str) -> bool {
     !name.trim().is_empty() && name != "kaze-share"
 }
 
-/// Normalizes a raw SHM screencopy buffer (`Argb8888`/`Xrgb8888`/`Abgr8888`/`Xbgr8888`)
-/// accounting for `stride`, `YInvert`, and all 8 `wl_output::Transform` variants into
-/// upright straight `RGBA8888` pixels `(out_w, out_h, Vec<u8>)`.
+/// Normalizes raw SHM accounting for row padding, inversion and output transform
+/// into upright straight RGBA pixels `(out_w, out_h, Vec<u8>)`.
 pub fn normalize_screencopy_buffer(
     src: &[u8],
     width: u32,
@@ -115,15 +124,31 @@ pub fn normalize_screencopy_buffer(
                 CapturePixelFormat::Xrgb8888 => (src[s + 2], src[s + 1], src[s], 255),
                 CapturePixelFormat::Abgr8888 => (src[s], src[s + 1], src[s + 2], src[s + 3]),
                 CapturePixelFormat::Xbgr8888 => (src[s], src[s + 1], src[s + 2], 255),
+                CapturePixelFormat::Xbgr2101010 => {
+                    let word = u32::from_le_bytes([src[s], src[s + 1], src[s + 2], src[s + 3]]);
+                    let channel = |shift: u32| (((word >> shift & 1023) * 255 + 511) / 1023) as u8;
+                    (channel(0), channel(10), channel(20), 255)
+                }
             };
-            upright[d] = r;
-            upright[d + 1] = g;
-            upright[d + 2] = b;
+            let straight = |v| {
+                if a == 0 || a == 255 {
+                    v
+                } else {
+                    (u16::from(v) * 255 / u16::from(a)).min(255) as u8
+                }
+            };
+            upright[d] = straight(r);
+            upright[d + 1] = straight(g);
+            upright[d + 2] = straight(b);
             upright[d + 3] = a;
         }
     }
 
-    apply_transform(&upright, w, h, transform)
+    if transform == OutputTransform::Normal {
+        (width, height, upright)
+    } else {
+        apply_transform(&upright, w, h, transform)
+    }
 }
 
 fn apply_transform(
@@ -132,19 +157,11 @@ fn apply_transform(
     bh: usize,
     transform: OutputTransform,
 ) -> (u32, u32, Vec<u8>) {
-    let (out_w, out_h) = match transform {
-        OutputTransform::Normal
-        | OutputTransform::Rot180
-        | OutputTransform::Flipped
-        | OutputTransform::Flipped180 => (bw, bh),
-        OutputTransform::Rot90
-        | OutputTransform::Rot270
-        | OutputTransform::Flipped90
-        | OutputTransform::Flipped270 => (bh, bw),
+    let (out_w, out_h) = if transform.swaps_axes() {
+        (bh, bw)
+    } else {
+        (bw, bh)
     };
-    if transform == OutputTransform::Normal {
-        return (out_w as u32, out_h as u32, src.to_vec());
-    }
     let mut dst = vec![0u8; out_w * out_h * 4];
     for dy in 0..out_h {
         for dx in 0..out_w {
@@ -209,6 +226,7 @@ pub struct ScreencopyFrameTag {
     pub logical_w: u32,
     pub logical_h: u32,
     pub transform: OutputTransform,
+    pub already_upright: bool,
 }
 
 pub(crate) struct TransientShmBuffer {
@@ -323,12 +341,19 @@ impl ScreencopyState {
         self.manager.is_some()
     }
 
+    pub fn cancel_capture(&mut self) -> Option<u64> {
+        self.in_flight.clear();
+        self.batches.drain().next().map(|(id, _)| id)
+    }
+
     pub fn capture_outputs<'a>(
         &mut self,
         request_id: u64,
         targets: impl Iterator<Item = (ScreencopyFrameTag, &'a WlOutput)>,
         qh: &QueueHandle<UiState>,
     ) -> Result<(), String> {
+        // The capture extension accepts one batch at a time.
+        self.cancel_capture();
         let Some(ref mgr) = self.manager else {
             return Err("zwlr_screencopy_manager_v1 unavailable".to_string());
         };
@@ -390,7 +415,12 @@ impl ScreencopyState {
                     active.stride,
                     fmt,
                     active.y_invert,
-                    active.tag.transform,
+                    capture_transform(
+                        active.tag.transform,
+                        active.tag.already_upright,
+                        (active.width, active.height),
+                        (active.tag.logical_w, active.tag.logical_h),
+                    ),
                 );
                 if pw > 0 && ph > 0 && !rgba.is_empty() {
                     out_frame = Some(CapturedOutputFrame {
@@ -417,17 +447,14 @@ impl ScreencopyState {
             batch.error = Some(err_msg.unwrap_or("screencopy capture failed").to_string());
         }
 
-        if batch.frames.len() >= batch.expected
-            || (batch.error.is_some()
-                && !self.in_flight.values().any(|a| a.tag.request_id == req_id))
-        {
+        if batch.error.is_some() || batch.frames.len() >= batch.expected {
             if let Some(completed) = self.batches.remove(&req_id) {
-                if completed.frames.is_empty() {
+                if let Some(error) = completed.error {
+                    self.in_flight
+                        .retain(|_, frame| frame.tag.request_id != req_id);
                     pending_events.push(SystemEvent::ScreencopyFailed {
                         request_id: req_id,
-                        error: completed
-                            .error
-                            .unwrap_or_else(|| "screencopy produced 0 frames".to_string()),
+                        error,
                     });
                 } else {
                     pending_events.push(SystemEvent::ScreencopyReady {
@@ -438,6 +465,26 @@ impl ScreencopyState {
                 }
             }
         }
+    }
+}
+
+fn capture_transform(
+    output: OutputTransform,
+    already_upright: bool,
+    pixels: (u32, u32),
+    logical: (u32, u32),
+) -> OutputTransform {
+    // Quarter turns can also be distinguished by aspect ratio across protocol implementations.
+    if output.swaps_axes() && pixels.0 != pixels.1 && logical.0 != logical.1 {
+        if (pixels.0 > pixels.1) == (logical.0 > logical.1) {
+            OutputTransform::Normal
+        } else {
+            output
+        }
+    } else if already_upright {
+        OutputTransform::Normal
+    } else {
+        output
     }
 }
 
@@ -516,12 +563,9 @@ impl Dispatch<ZwlrScreencopyFrameV1, u64> for UiState {
                 height,
                 stride,
             } => {
-                let Some(parsed) = CapturePixelFormat::from_wl_shm(format) else {
-                    return;
-                };
                 if let Some(active) = state.screencopy.in_flight.get_mut(&oid) {
                     if active.format.is_none() {
-                        active.format = Some(parsed);
+                        active.format = CapturePixelFormat::from_wl_shm(format);
                         active.width = width;
                         active.height = height;
                         active.stride = stride;
@@ -587,7 +631,23 @@ mod tests {
         match fmt {
             CapturePixelFormat::Argb8888 | CapturePixelFormat::Xrgb8888 => [b, g, r, a],
             CapturePixelFormat::Abgr8888 | CapturePixelFormat::Xbgr8888 => [r, g, b, a],
+            CapturePixelFormat::Xbgr2101010 => unreachable!("8-bit test encoder"),
         }
+    }
+
+    #[test]
+    fn decodes_hyprland_ten_bit_shm() {
+        let signal = 1023u32 | (512 << 10) | (4 << 20);
+        let (_, _, rgba) = normalize_screencopy_buffer(
+            &signal.to_le_bytes(),
+            1,
+            1,
+            4,
+            CapturePixelFormat::Xbgr2101010,
+            false,
+            OutputTransform::Normal,
+        );
+        assert_eq!(rgba, [255, 128, 1, 255]);
     }
 
     #[test]
@@ -611,6 +671,25 @@ mod tests {
             // With YInvert, row 1 becomes top row (y=0, x=0) -> #E61919
             assert_eq!(&rgba[0..4], &[230, 25, 25, 255]);
         }
+    }
+
+    #[test]
+    fn applies_a_quarter_turn_only_to_native_orientation_buffers() {
+        let portrait = (4, 8);
+        let rotate = OutputTransform::Rot90;
+        assert_eq!(
+            capture_transform(rotate, true, (8, 16), portrait),
+            OutputTransform::Normal
+        );
+        assert_eq!(capture_transform(rotate, false, (16, 8), portrait), rotate);
+        assert_eq!(
+            capture_transform(rotate, false, (8, 16), portrait),
+            OutputTransform::Normal
+        );
+        assert_eq!(
+            capture_transform(OutputTransform::Rot180, true, (8, 16), portrait),
+            OutputTransform::Normal
+        );
     }
 
     #[test]

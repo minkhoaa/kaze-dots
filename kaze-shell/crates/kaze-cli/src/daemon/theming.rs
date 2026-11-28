@@ -40,6 +40,13 @@ impl ThemeJobs {
 }
 
 impl Daemon {
+    pub(super) fn toggle_theme_mode(&mut self) -> Result<ThemeMode, String> {
+        let next = self.state.theme_mode.toggled();
+        self.dispatch_system_event(kaze_core::SystemEvent::ThemeChanged(next));
+        self.apply_templates()?;
+        Ok(next)
+    }
+
     pub(super) fn apply_templates(&mut self) -> Result<String, String> {
         self.queue_template_apply(None)
     }
@@ -167,15 +174,8 @@ impl Daemon {
                         .map_err(|err| format!("could not find kaze-shell binary: {err}"))?;
                     if config.enabled {
                         firefox::install_manifest(&home, &executable, &config.extension_id)
-                    } else if self
-                        .theme_jobs
-                        .firefox_manifest
-                        .as_ref()
-                        .is_some_and(|old| old.enabled)
-                    {
-                        firefox::remove_manifest(&home, &executable)
                     } else {
-                        Ok(())
+                        firefox::remove_manifest(&home, &executable)
                     }
                 });
             if let Err(err) = result {
@@ -184,11 +184,10 @@ impl Daemon {
                 self.theme_jobs.firefox_manifest = Some(config.clone());
             }
         }
-        if config.enabled {
-            let colors = self.state.palette.for_mode(self.state.theme_mode);
-            if let Err(err) = firefox::publish_palette(colors) {
-                eprintln!("kaze-shell: Firefox theme: {err}");
-            }
+        // The local stdio command also follows the theme; only the browser manifest is opt-in.
+        let colors = self.state.palette.for_mode(self.state.theme_mode);
+        if let Err(err) = firefox::publish_palette(colors) {
+            eprintln!("kaze-shell: Firefox theme: {err}");
         }
     }
 }

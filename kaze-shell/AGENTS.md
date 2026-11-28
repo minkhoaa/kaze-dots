@@ -25,6 +25,10 @@
 - Power capabilities are refreshed off the UI loop only at startup and while the session menu is open.
   Polkit completes requests only after the trusted PAM helper confirms success; cancel only that request's
   socket or owned child. Audio reconnects via EOF, bounded backoff and shared filesystem notifications.
+- [Weather](crates/kaze-sys/src/weather.rs) and [calendar](crates/kaze-sys/src/calendar.rs) use the
+  existing system-service runtime. Offline mode cancels remote jobs but leaves local calendar watches
+  and the single next-reminder timer active. [Screen Time](crates/kaze-sys/src/screentime.rs) measures
+  monotonic focus deltas; take snapshots on events or `inspect`, not a polling timer.
 
 ## Rendering and lifetime
 
@@ -34,6 +38,9 @@
 - Draw configured, dirty surfaces. Drive animation with frame callbacks and stop requesting frames at rest.
 - On close or output removal, stop its frame clock, clear input references and drop the surface and pool.
   Check retained PSS after repeated popup or hotplug cycles, not just after the first draw.
+- [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.
+  Keep Hyprland's already-upright screencopy frames upright. Full capture stitches physical outputs only;
+  annotation edits source pixels, not layer coordinates.
 
 ## Bars, overlays and input
 
@@ -58,8 +65,8 @@
   inside the configured home or XDG directories unless the template opts out explicitly.
   Lifecycle hook IPC carries its recursion depth through deferred jobs. See the
   [config and hook contract](../docs/kaze-shell-controls.md#session-hooks).
-- Firefox theme sync uses an atomic color snapshot subscribed to by `firefox-native-host`.
-  Install only a manifest owned by this binary and allow only the configured extension ID.
+- `firefox-native-host` sends the current atomic color snapshot on connection and pushes subsequent changes.
+  Browser launch must use this binary's installed manifest and its single configured extension ID.
 
 ## Settings window
 

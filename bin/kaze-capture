@@ -1,0 +1,11 @@
+#!/usr/bin/env lua
+
+local dir = arg[0]:match("^(.*)/[^/]+$") or "."
+local data = os.getenv("XDG_DATA_HOME")
+if not data or data == "" then data = (os.getenv("HOME") or "") .. "/.local/share" end
+package.path = dir .. "/../lua/?.lua;" .. data .. "/kaze-dots/lua/?.lua;" .. package.path
+local fs = require("kaze.fs")
+
+local command = { "exec kaze-shell capture" }
+for _, value in ipairs(arg) do command[#command + 1] = fs.shell_quote(value) end
+os.exit(fs.exit_status(os.execute(table.concat(command, " "))))
