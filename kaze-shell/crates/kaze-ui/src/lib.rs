@@ -4,6 +4,7 @@ pub mod data_control;
 pub mod idle_power;
 pub mod render;
 pub mod screencopy;
+mod toplevel;
 pub mod toplevel_capture;
 mod wallpaper;
 
@@ -12,6 +13,7 @@ use wallpaper::WallpaperBackgrounds;
 use data_control::{ClipboardPipeRead, ClipboardPipeWrite, DataControlState};
 use idle_power::IdlePowerState;
 use screencopy::{OutputTransform, ScreencopyFrameTag, ScreencopyState};
+use toplevel::{SurfaceRole, XdgShell};
 use toplevel_capture::ToplevelCaptureState;
 
 use kaze_core::{
@@ -110,7 +112,7 @@ struct TrackedOutput {
 
 struct ManagedSurface {
     spec: SurfaceSpec,
-    layer: LayerSurface,
+    role: SurfaceRole,
     pool: SlotPool,
     configured: bool,
     logical_width: u32,
@@ -122,7 +124,7 @@ struct ManagedSurface {
 
 impl ManagedSurface {
     fn surface_id_obj(&self) -> ObjectId {
-        self.layer.wl_surface().id()
+        self.role.wl_surface().id()
     }
 }
 
@@ -145,6 +147,7 @@ pub struct UiState {
     compositor_state: CompositorState,
     shm: Shm,
     layer_shell: LayerShell,
+    xdg_shell: Option<XdgShell>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
     text_input: Option<ZwpTextInputV3>,
     idle_inhibit_manager: Option<ZwpIdleInhibitManagerV1>,
@@ -214,6 +217,7 @@ impl UiState {
             compositor_state,
             shm,
             layer_shell,
+            xdg_shell: XdgShell::bind(&globals, &qh).ok(),
             text_input_manager,
             text_input: None,
             idle_inhibit_manager,
@@ -253,10 +257,25 @@ impl UiState {
 
     pub fn set_font(&mut self, font_hint: &str) {
         self.renderer.reload_font_if_needed(font_hint);
+        if let Some(renderer) = self.settings_renderer() {
+            renderer.reload_font_if_needed(font_hint);
+        }
     }
 
     pub fn set_accessibility(&mut self, font_scale: f32, high_contrast: bool) {
         self.renderer.set_accessibility(font_scale, high_contrast);
+        if let Some(renderer) = self.settings_renderer() {
+            renderer.set_accessibility(font_scale, high_contrast);
+        }
+    }
+
+    fn settings_renderer(&mut self) -> Option<&mut Renderer> {
+        let surface = self.surfaces.get_mut(kaze_core::surface::SETTINGS_SURFACE)?;
+        if let SurfaceRole::Window(_, renderer) = &mut surface.role {
+            Some(renderer)
+        } else {
+            None
+        }
     }
 
     pub fn drain_events(&mut self) -> Vec<SystemEvent> {
@@ -425,7 +444,7 @@ impl UiState {
             return false;
         };
         let target_surface = if let Some(s) = self.surfaces.values().next() {
-            s.layer.wl_surface().clone()
+            s.role.wl_surface().clone()
         } else {
             // In Ghost preset with 0 visible surfaces, bind a tiny 1x1 transparent anchor
             // strictly while Caffeine is enabled, and drop it immediately when disabled.
@@ -536,7 +555,7 @@ impl UiState {
                         | DirtyFlags::SWITCHER
                         | DirtyFlags::CORNERS
                         | DirtyFlags::CANVAS,
-                );
+                ) && matches!(existing.role, SurfaceRole::Layer(_));
 
                 let recreate = existing.spec.namespace != spec.namespace
                     || existing.spec.output != spec.output;
@@ -558,25 +577,27 @@ impl UiState {
                     let size_changed =
                         existing.spec.width != spec.width || existing.spec.height != spec.height;
                     let input_changed = existing.spec.input_regions != spec.input_regions;
-                    if layer_geom_changed {
-                        apply_layer_geometry(&existing.layer, &spec);
-                    }
-                    if input_changed {
-                        apply_input_regions(
-                            &self.compositor_state,
-                            existing.layer.wl_surface(),
-                            spec.input_regions.as_deref(),
-                        );
+                    if let SurfaceRole::Layer(layer) = &existing.role {
+                        if layer_geom_changed {
+                            apply_layer_geometry(layer, &spec);
+                        }
+                        if input_changed {
+                            apply_input_regions(
+                                &self.compositor_state,
+                                layer.wl_surface(),
+                                spec.input_regions.as_deref(),
+                            );
+                        }
+                        if size_changed {
+                            // Wait for compositor configure before attaching a resized buffer.
+                            existing.configured = false;
+                        }
+                        if layer_geom_changed || input_changed {
+                            layer.commit();
+                        }
                     }
                     existing.spec = spec;
                     existing.dirty = true;
-                    if size_changed {
-                        // Wait for compositor configure before attaching a resized buffer.
-                        existing.configured = false;
-                    }
-                    if layer_geom_changed || input_changed {
-                        existing.layer.commit();
-                    }
                 } else if content_changed || force_redraw || spec.animating {
                     existing.spec = spec;
                     existing.dirty = true;
@@ -624,20 +645,28 @@ impl UiState {
 
         let wl_surface = self.compositor_state.create_surface(&self.qh);
         let obj_id = wl_surface.id();
-        let layer = self.layer_shell.create_layer_surface(
-            &self.qh,
-            wl_surface,
-            to_wlr_layer(spec.layer),
-            Some(spec.namespace.clone()),
-            wl_out.as_ref(),
-        );
-        apply_layer_geometry(&layer, &spec);
-        apply_input_regions(
-            &self.compositor_state,
-            layer.wl_surface(),
-            spec.input_regions.as_deref(),
-        );
-        layer.commit();
+        let role = if spec.id == kaze_core::surface::SETTINGS_SURFACE {
+            let Some(window) = self.create_settings_window(wl_surface) else {
+                return;
+            };
+            SurfaceRole::Window(window, Box::new(self.renderer.for_settings()))
+        } else {
+            let layer = self.layer_shell.create_layer_surface(
+                &self.qh,
+                wl_surface,
+                to_wlr_layer(spec.layer),
+                Some(spec.namespace.clone()),
+                wl_out.as_ref(),
+            );
+            apply_layer_geometry(&layer, &spec);
+            apply_input_regions(
+                &self.compositor_state,
+                layer.wl_surface(),
+                spec.input_regions.as_deref(),
+            );
+            layer.commit();
+            SurfaceRole::Layer(layer)
+        };
 
         let init_w = spec.width.max(42);
         let init_h = spec.height.max(42);
@@ -659,7 +688,7 @@ impl UiState {
                 logical_width: spec.width,
                 logical_height: spec.height,
                 spec,
-                layer,
+                role,
                 pool,
                 configured: false,
                 scale,
@@ -677,6 +706,9 @@ impl UiState {
             if self.pointer_surface.as_ref() == Some(&obj_id) {
                 self.pointer_surface = None;
             }
+            if self.pointer_drag.as_ref().is_some_and(|(surface, _)| surface == id) {
+                self.pointer_drag = None;
+            }
             if self.keyboard_surface.as_ref() == Some(&obj_id) {
                 self.keyboard_surface = None;
                 self.disable_ime();
@@ -685,7 +717,7 @@ impl UiState {
                 self.ime_surface = None;
                 self.disable_ime();
             }
-            // Dropping `surface` destroys `LayerSurface`, `wl_surface`, and `SlotPool` (munmaps SHM).
+            // Drop the shell role, wl_surface and its SHM pool together.
             drop(surface);
             self.renderer.trim_caches();
             trim_glibc_heap();
@@ -734,10 +766,13 @@ impl UiState {
             return;
         };
 
-        self.renderer
-            .render_spec(&surface.spec, logical_w, logical_h, scale, canvas);
+        let renderer = match &mut surface.role {
+            SurfaceRole::Layer(_) => &mut self.renderer,
+            SurfaceRole::Window(_, renderer) => renderer,
+        };
+        renderer.render_spec(&surface.spec, logical_w, logical_h, scale, canvas);
 
-        let wl_surface = surface.layer.wl_surface();
+        let wl_surface = surface.role.wl_surface();
         wl_surface.set_buffer_scale(scale);
         if let Err(err) = buffer.attach_to(wl_surface) {
             eprintln!("kaze-ui: buffer attach failed for {id}: {err}");
@@ -1503,7 +1538,8 @@ impl PointerHandler for UiState {
                                         && (target.id.contains(":slider:")
                                             || target.id.contains(":canvas")
                                             || target.id.starts_with("dock:item:")
-                                            || target.id.starts_with("canvas:"))
+                                            || target.id.starts_with("canvas:")
+                                            || target.id.starts_with("settings:reorder:"))
                                     {
                                         self.pointer_drag =
                                             Some((surface_id.clone(), target.id.clone()));

@@ -2,6 +2,7 @@ use bitflags::bitflags;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::config::SettingEdit;
 use crate::i18n::Locale;
 use crate::layout::LayoutPreset;
 use crate::state::{
@@ -36,7 +37,8 @@ bitflags! {
         const SWITCHER  = 1 << 16;
         const CORNERS   = 1 << 17;
         const CANVAS    = 1 << 18;
-        const ALL       = 0b0111_1111_1111_1111_1111;
+        const SETTINGS  = 1 << 19;
+        const ALL       = (1 << 20) - 1;
     }
 }
 
@@ -193,6 +195,23 @@ pub enum SystemEvent {
     },
     SettingsOpenRequested {
         target: String,
+    },
+    SurfaceResized {
+        surface_id: String,
+        width: u32,
+        height: u32,
+    },
+    SettingsStatus {
+        warnings: Vec<String>,
+        error: Option<String>,
+        can_undo: bool,
+        themes: Vec<String>,
+        templates: Vec<String>,
+    },
+    SettingsDiagnostics(Vec<String>),
+    SettingsThumbnails {
+        directory: PathBuf,
+        images: Vec<(PathBuf, u32, u32, Arc<[u8]>)>,
     },
     SysmonUpdated(SysmonState),
     WeatherUpdated(WeatherState),
@@ -490,6 +509,13 @@ pub enum ShellAction {
         body: String,
     },
     SettingsOpen(String),
+    SettingsEdit(SettingEdit),
+    SettingsPreview(SettingEdit),
+    SettingsUndo,
+    SettingsRefreshStatus,
+    SettingsDoctor,
+    SettingsLoadThumbnails(PathBuf),
+    SettingsRunCommand { cmd: String, args: Vec<String> },
     PersistSetting {
         key: String,
         value_toml: String,

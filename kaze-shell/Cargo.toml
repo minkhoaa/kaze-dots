@@ -22,6 +22,7 @@ members = [
     "crates/kaze-ext-clipboard",
     "crates/kaze-ext-idle",
     "crates/kaze-ext-session",
+    "crates/kaze-ext-settings",
     "crates/kaze-ext-polkit",
     "crates/kaze-ext-capture",
     "crates/kaze-lock",
@@ -57,7 +58,7 @@ sha2 = { version = "0.10", default-features = false }
 smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "process"] }
-toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse", "display"] }
 toml_edit = "0.25"
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
@@ -87,6 +88,7 @@ kaze-ext-theming = { path = "crates/kaze-ext-theming" }
 kaze-ext-clipboard = { path = "crates/kaze-ext-clipboard" }
 kaze-ext-idle = { path = "crates/kaze-ext-idle" }
 kaze-ext-session = { path = "crates/kaze-ext-session" }
+kaze-ext-settings = { path = "crates/kaze-ext-settings" }
 kaze-ext-polkit = { path = "crates/kaze-ext-polkit" }
 kaze-ext-capture = { path = "crates/kaze-ext-capture" }
 kaze-lock = { path = "crates/kaze-lock" }

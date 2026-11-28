@@ -497,9 +497,17 @@ function M.build(cfg)
             cmd = "kaze-shell msg dock-toggle",
         },
         {
-            group = "Windows",
+            group = "Desktop",
             chord = "SUPER + Comma",
             display = "Super + ,",
+            desc = "Open Kaze Settings",
+            kind = "exec",
+            cmd = "kaze-shell msg settings-toggle",
+        },
+        {
+            group = "Windows",
+            chord = "SUPER + CTRL + Comma",
+            display = "Super + Ctrl + ,",
             desc = "Toggle window group",
             kind = "group_toggle",
         },

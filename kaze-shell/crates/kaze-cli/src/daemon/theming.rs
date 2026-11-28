@@ -150,6 +150,9 @@ impl Daemon {
         } else if !response.ok {
             eprintln!("kaze-shell: {}", response.message);
         }
+        if self.ui.has_settings_window() {
+            self.sync_settings_status(None);
+        }
         self.start_theme_job();
     }
 

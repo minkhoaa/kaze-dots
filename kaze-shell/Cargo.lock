@@ -655,6 +655,7 @@ dependencies = [
  "kaze-ext-osd",
  "kaze-ext-polkit",
  "kaze-ext-session",
+ "kaze-ext-settings",
  "kaze-ext-switcher",
  "kaze-ext-theming",
  "kaze-ext-tray",
@@ -798,6 +799,14 @@ name = "kaze-ext-session"
 version = "0.1.0"
 dependencies = [
  "kaze-core",
+]
+
+[[package]]
+name = "kaze-ext-settings"
+version = "0.1.0"
+dependencies = [
+ "kaze-core",
+ "toml",
 ]
 
 [[package]]

@@ -154,6 +154,14 @@ hl.window_rule({
     no_focus = true,
 })
 
+hl.window_rule({
+    name = "kaze-settings",
+    match = { class = "^kaze-settings$" },
+    float = true,
+    size = "980 680",
+    center = true,
+})
+
 -- Disable Hyprland layer animations on kaze-shell surfaces so spring physics never double-animate or tear.
 hl.layer_rule({
     name = "kaze-shell-no-anim",

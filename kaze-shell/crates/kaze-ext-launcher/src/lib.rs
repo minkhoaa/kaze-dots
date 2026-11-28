@@ -9,6 +9,7 @@ use calc::{evaluate_calculator, looks_like_math_expression};
 use desktop::{scan_applications, AppCategory, DesktopApp};
 use emoji::{load_recent_emojis, recent_emoji_path, record_recent_emoji, search_emojis};
 use frecency::FrecencyStore;
+use kaze_core::config::LauncherProvider;
 use kaze_core::text_input::matches_binding;
 use kaze_core::{
     t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, ImeEvent, IpcResult,
@@ -101,9 +102,9 @@ const PANELS: &[PanelItem] = &[
     },
     PanelItem {
         id: "settings",
-        title_en: "Reload Configuration",
-        title_vi: "Tải lại cấu hình",
-        subtitle: "Reload config.toml & settings.toml overrides",
+        title_en: "Open Settings",
+        title_vi: "Mở cài đặt",
+        subtitle: "Edit settings.toml without changing config.toml",
     },
 ];
 
@@ -274,7 +275,8 @@ impl LauncherExtension {
                 }
             }
             LauncherMode::Apps => {
-                if let Some(sub) = trimmed.strip_prefix("/emoji") {
+                let enabled = |provider| state.config.launcher.providers.contains(&provider);
+                if let Some(sub) = trimmed.strip_prefix("/emoji").filter(|_| enabled(LauncherProvider::Emoji)) {
                     for (entry, score) in search_emojis(sub.trim(), &self.recent_emojis) {
                         self.filtered.push(FilteredItem {
                             kind: ItemKind::Emoji(entry.glyph.to_string()),
@@ -283,7 +285,7 @@ impl LauncherExtension {
                             score,
                         });
                     }
-                } else if let Some(sub) = trimmed.strip_prefix("/pan") {
+                } else if let Some(sub) = trimmed.strip_prefix("/pan").filter(|_| enabled(LauncherProvider::Panels)) {
                     let sub_q = sub.trim();
                     for p in PANELS {
                         let title = match state.locale {
@@ -300,7 +302,7 @@ impl LauncherExtension {
                         }
                     }
                     self.filtered.sort_by_key(|a| std::cmp::Reverse(a.score));
-                } else if let Some(sub) = trimmed.strip_prefix("/wall") {
+                } else if let Some(sub) = trimmed.strip_prefix("/wall").filter(|_| enabled(LauncherProvider::Wallpaper)) {
                     self.ensure_wallpapers_loaded(state);
                     let sub_q = sub.trim();
                     for wp in &self.wallpapers {
@@ -319,7 +321,7 @@ impl LauncherExtension {
                     }
                     self.filtered.sort_by_key(|a| std::cmp::Reverse(a.score));
                 } else {
-                    if looks_like_math_expression(trimmed) {
+                    if enabled(LauncherProvider::Calculator) && looks_like_math_expression(trimmed) {
                         let calc = evaluate_calculator(trimmed, state.offline_mode);
                         self.filtered.push(FilteredItem {
                             kind: ItemKind::Calc {
@@ -335,7 +337,7 @@ impl LauncherExtension {
                             score: 10_000,
                         });
                     }
-                    if !trimmed.starts_with('=') && !trimmed.starts_with("/calc") {
+                    if enabled(LauncherProvider::Apps) && !trimmed.starts_with('=') && !trimmed.starts_with("/calc") {
                         for (index, app) in self.apps.iter().enumerate() {
                             if !self.category.matches_app(app) {
                                 continue;
@@ -401,6 +403,7 @@ impl LauncherExtension {
         }
         self.ensure_apps_loaded();
         self.mode = LauncherMode::Apps;
+        self.grid_mode = ctx.state.config.launcher.grid_mode;
         self.input.clear();
         if let Some(p) = prefix {
             let trimmed = p.trim();
@@ -546,7 +549,7 @@ impl LauncherExtension {
                             args: vec!["msg".into(), "offline-mode-toggle".into()],
                         });
                     }
-                    "settings" => ctx.push_action(ShellAction::ReloadConfig),
+                    "settings" => ctx.push_action(ShellAction::SettingsOpen(String::new())),
                     _ => {}
                 }
                 DirtyFlags::LAUNCHER | DirtyFlags::LAYOUT
@@ -834,6 +837,9 @@ impl KazeExtension for LauncherExtension {
                     return self.close_cancel(ctx);
                 }
                 if self.is_open() {
+                    if matches!(event, SystemEvent::ConfigReloaded) && matches!(self.mode, LauncherMode::Apps) {
+                        self.grid_mode = ctx.state.config.launcher.grid_mode;
+                    }
                     self.refilter(ctx.state);
                     self.rebuild(ctx.state);
                     return DirtyFlags::LAUNCHER | DirtyFlags::THEME;

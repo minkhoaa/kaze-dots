@@ -279,6 +279,18 @@ fn wallpaper_source_exists(path: &Path) -> bool {
     decode::solid_color(path).is_ok_and(|color| color.is_some()) || path.is_file()
 }
 
+pub fn wallpaper_thumbnail(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut image = decode::decode(path)?.thumbnail(144, 81).into_rgba8();
+    let (width, height) = image.dimensions();
+    for pixel in image.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+    Ok((width, height, image.into_raw()))
+}
+
 pub fn default_wallpaper_dir() -> Option<PathBuf> {
     let home = env::var_os("HOME")?;
     Some(PathBuf::from(home).join("Pictures").join("Wallpapers"))

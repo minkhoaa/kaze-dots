@@ -1,3 +1,4 @@
+mod settings;
 mod theming;
 mod wallpaper;
 
@@ -29,6 +30,7 @@ use kaze_ext_notify::NotifyExtension;
 use kaze_ext_osd::OsdExtension;
 use kaze_ext_polkit::PolkitExtension;
 use kaze_ext_session::SessionMenuExtension;
+use kaze_ext_settings::SettingsExtension;
 use kaze_ext_switcher::SwitcherExtension;
 use kaze_ext_tray::TrayExtension;
 use kaze_ext_wallpaper::{expand_tilde, validate_wallpaper_file, WallpaperExtension};
@@ -40,6 +42,7 @@ use kaze_sys::screentime::ScreenTimeTracker;
 use kaze_sys::{backlight, SysCommand, SysHandle};
 use kaze_ui::UiState;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use settings::SettingsJobs;
 use smithay_client_toolkit::reexports::client::Connection;
 use std::collections::HashMap;
 use std::fs;
@@ -68,6 +71,8 @@ struct Daemon {
     state: AppState,
     config_path: PathBuf,
     settings_path: Option<PathBuf>,
+    settings_jobs: SettingsJobs,
+    event_tx: channel::Sender<SystemEvent>,
     layout_state_file: Option<PathBuf>,
     backlight_dir: Option<PathBuf>,
     theme_jobs: ThemeJobs,
@@ -569,9 +574,11 @@ impl Daemon {
                     .widget_exec_outputs
                     .insert(instance_id.clone(), output.clone());
             }
-            SystemEvent::SettingsOpenRequested { target } => {
-                self.state.last_settings_target = Some(target.clone());
-            }
+            SystemEvent::SettingsThumbnails { .. } => self.finish_settings_thumbnails(),
+            SystemEvent::SettingsDiagnostics(_) => self.finish_settings_doctor(),
+            SystemEvent::SettingsOpenRequested { .. }
+            | SystemEvent::SurfaceResized { .. }
+            | SystemEvent::SettingsStatus { .. } => {}
             SystemEvent::SysmonUpdated(s) => {
                 self.state.sysmon = s.clone();
             }
@@ -988,8 +995,22 @@ impl Daemon {
                     }
                 }
                 ShellAction::SettingsOpen(target) => {
-                    self.state.last_settings_target = Some(target.clone());
-                    self.dispatch_system_event(SystemEvent::SettingsOpenRequested { target });
+                    if self.ui.has_xdg_shell() {
+                        self.dispatch_system_event(SystemEvent::SettingsOpenRequested { target });
+                    }
+                }
+                ShellAction::SettingsEdit(edit) => self.edit_settings(edit),
+                ShellAction::SettingsPreview(edit) => self.preview_setting(edit),
+                ShellAction::SettingsUndo => self.undo_settings(),
+                ShellAction::SettingsRefreshStatus => self.sync_settings_status(None),
+                ShellAction::SettingsDoctor => self.run_settings_doctor(),
+                ShellAction::SettingsLoadThumbnails(path) => self.load_settings_thumbnails(path),
+                ShellAction::SettingsRunCommand { cmd, args } => {
+                    if cmd == "overview-backdrop" {
+                        self.set_overview_backdrop(!self.ui.overview_backdrop_enabled());
+                    } else {
+                        self.invoke_extension_ipc(&cmd, &args);
+                    }
                 }
                 ShellAction::PersistSetting { key, value_toml } => {
                     if let Some(ref sp) = self.settings_path {
@@ -1599,6 +1620,7 @@ impl Daemon {
                 }
                 let mode = new_cfg.theme.mode;
                 let offline = new_cfg.network.offline_mode;
+                let layout_changed = self.state.config.layout.preset != new_cfg.layout.preset;
                 let prev_locale = self.state.locale;
                 let new_locale = Locale::resolve(&new_cfg.general.locale);
                 let new_font_scale = AppState::compute_effective_font_scale(&new_cfg);
@@ -1633,6 +1655,9 @@ impl Daemon {
                 self.state.offline_mode = offline;
                 self.state.locale = new_locale;
                 self.state.effective_font_scale = new_font_scale;
+                if layout_changed {
+                    self.apply_layout_preset(self.state.config.layout.preset, false)?;
+                }
                 if new_wallpaper {
                     self.reset_wallpaper_slideshow();
                 }
@@ -2282,14 +2307,8 @@ impl Daemon {
                     Err(err) => IpcResponse::err(err),
                 }
             }
-            "settings-open" => {
-                let target = req.args.join(" ");
-                if target.trim().is_empty() {
-                    IpcResponse::err("usage: settings-open <target>")
-                } else {
-                    self.execute_actions(vec![ShellAction::SettingsOpen(target.clone())]);
-                    IpcResponse::ok(format!("settings-open {target}"))
-                }
+            "settings-open" | "settings-toggle" if !self.ui.has_xdg_shell() => {
+                IpcResponse::err("xdg-shell is not available")
             }
             "status" | "inspect" => {
                 let outputs: Vec<&String> = self.state.outputs.keys().collect();
@@ -2729,7 +2748,10 @@ impl Daemon {
             .loop_handle
             .insert_source(timer, |_, _, daemon| {
                 daemon.config_reload_armed = false;
-                let _ = daemon.reload_config();
+                let result = daemon.reload_config();
+                if daemon.ui.has_settings_window() {
+                    daemon.sync_settings_status(result.err());
+                }
                 TimeoutAction::Drop
             })
             .is_err()
@@ -2824,7 +2846,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     let (sys_tx, sys_rx) = channel::channel::<SystemEvent>();
     let (wallpaper_tx, wallpaper_rx) = channel::channel();
     let (theme_tx, theme_rx) = channel::channel();
-    let sys_handle = match SysHandle::spawn(sys_tx) {
+    let sys_handle = match SysHandle::spawn(sys_tx.clone()) {
         Ok(h) => Some(h),
         Err(err) => {
             eprintln!("kaze-shell: kaze-sys disabled: {err}");
@@ -2893,6 +2915,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         Box::new(PolkitExtension::new()),
         Box::new(CaptureExtension::new()),
         Box::new(CanvasExtension::new()),
+        Box::new(SettingsExtension::default()),
     ];
 
     let mut daemon = Daemon {
@@ -2903,6 +2926,8 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         state,
         config_path,
         settings_path,
+        settings_jobs: SettingsJobs::default(),
+        event_tx: sys_tx,
         layout_state_file,
         backlight_dir,
         theme_jobs: ThemeJobs::default(),

@@ -65,6 +65,8 @@ IPC Commands (via `kaze-shell msg`):\n\
   notify-clear                      Dismiss active notification popups & unread badge\n\
   launcher-toggle | launcher-close  Toggle or close the App Launcher / dmenu overlay\n\
   offline-mode-status | offline-mode-toggle | offline-mode-set <on|off>\n\
+  settings-open [section[:target]]  Open desktop settings at the specified page\n\
+  settings-toggle                   Open or close desktop settings\n\
   config-set <key> <value>          Write Layer-2 override in settings.toml\n\
   config-unset <key>                Remove Layer-2 override from settings.toml\n\
   reload                            Reload config.toml + settings.toml without restarting\n\

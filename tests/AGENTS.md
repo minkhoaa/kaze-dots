@@ -24,6 +24,8 @@
 - Run `tests/vm/verify-kaze-shell.sh --stage 5L --screenshot PATH` for the cold
   sample and [wallpaper and theming probes](vm/stage_5l.py). The probe uses
   guest-only `grim` after the cold sample and exports its screenshots beside `PATH`.
+- `--stage 5M --screenshot PATH` uses [QMP input](vm/stage_5m.sh) to exercise the real
+  Settings window, atomic writes and PSS/memfd cleanup after closing it.
 
 ## Blind verification
 

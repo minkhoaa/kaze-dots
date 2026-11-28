@@ -65,6 +65,8 @@ enabled = true
 width = 560
 max_rows = 9
 offset_y = 120
+grid_mode = false
+providers = ["apps", "calculator", "emoji", "panels", "wallpaper"]
 
 [display]
 left_click_cmd = ["kaze-display", "--menu"]

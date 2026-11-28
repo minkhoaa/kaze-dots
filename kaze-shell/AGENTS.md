@@ -32,6 +32,13 @@
 - Firefox theme sync uses an atomic color snapshot subscribed to by `firefox-native-host`.
   Install only a manifest owned by this binary and allow only the configured extension ID.
 
+## Settings window
+
+- Keep `settings-open`/`settings-toggle` and bar widget deep links on the same Settings view.
+  Drop the `xdg_toplevel`, its SHM pool and its renderer together on close.
+- Use the [validated overlay transaction](crates/kaze-core/src/config/settings.rs) for GUI edits,
+  reset and undo. Never write `config.toml`; slider previews stay in memory until the 150 ms timer.
+
 ## Headless checks
 
 - From this directory, use `cargo fmt --all -- --check` and `cargo check --workspace --frozen`.

@@ -17,9 +17,13 @@ def main():
         pointer = actions.add_parser(name)
         pointer.add_argument("x", type=int)
         pointer.add_argument("y", type=int)
+        if name != "move":
+            pointer.add_argument("--button", choices=("left", "middle", "right"), default="left")
         if name == "drag":
             pointer.add_argument("end_x", type=int)
             pointer.add_argument("end_y", type=int)
+            pointer.add_argument("--steps", type=int, default=1)
+            pointer.add_argument("--duration", type=float, default=0.1)
     args = p.parse_args()
 
     with socket.socket(socket.AF_UNIX) as conn:
@@ -57,12 +61,17 @@ def main():
                 move(args.x, args.y)
                 if args.action != "move":
                     time.sleep(.1)
-                    send({"type": "btn", "data": {"down": True, "button": "left"}})
+                    send({"type": "btn", "data": {"down": True, "button": args.button}})
                     time.sleep(.1)
                     if args.action == "drag":
-                        move(args.end_x, args.end_y)
-                        time.sleep(.1)
-                    send({"type": "btn", "data": {"down": False, "button": "left"}})
+                        start = time.monotonic()
+                        for step in range(1, max(1, args.steps) + 1):
+                            ratio = step / max(1, args.steps)
+                            time.sleep(max(0, start + ratio * args.duration - time.monotonic()))
+                            move(round(args.x + ratio * (args.end_x - args.x)),
+                                 round(args.y + ratio * (args.end_y - args.y)))
+                        time.sleep(.03)
+                    send({"type": "btn", "data": {"down": False, "button": args.button}})
 
 
 if __name__ == "__main__":

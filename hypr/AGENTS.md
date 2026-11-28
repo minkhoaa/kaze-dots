@@ -23,6 +23,7 @@
 - Keep `kaze-shell-no-anim` in [rules.lua](rules.lua) matched to the shell's animated layer namespaces.
   The shell drives its own frames. Overview integrations can emit custom socket2 events
   with payloads `kaze-overview:on` and `kaze-overview:off` for the backdrop.
+- `kaze-settings` is an `xdg_toplevel` app ID, not a layer namespace; keep its floating rule separate.
 
 ## Verify
 

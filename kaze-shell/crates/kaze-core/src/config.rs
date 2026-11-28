@@ -9,6 +9,9 @@ use crate::state::ThemeMode;
 use crate::surface::Color;
 use crate::theme::write_atomic;
 
+mod settings;
+pub use settings::{SettingEdit, SettingsUndo};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BarPosition {
@@ -489,6 +492,16 @@ impl Default for CornersConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherProvider {
+    Apps,
+    Calculator,
+    Emoji,
+    Panels,
+    Wallpaper,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
@@ -496,6 +509,8 @@ pub struct LauncherConfig {
     pub width: u32,
     pub max_rows: usize,
     pub offset_y: i32,
+    pub grid_mode: bool,
+    pub providers: Vec<LauncherProvider>,
 }
 
 impl Default for LauncherConfig {
@@ -505,6 +520,9 @@ impl Default for LauncherConfig {
             width: 560,
             max_rows: 9,
             offset_y: 120,
+            grid_mode: false,
+            providers: vec![LauncherProvider::Apps, LauncherProvider::Calculator,
+                LauncherProvider::Emoji, LauncherProvider::Panels, LauncherProvider::Wallpaper],
         }
     }
 }
@@ -1430,6 +1448,15 @@ impl Config {
 
     /// Loads the 2-layer stack (`Defaults < config.toml < settings.toml`).
     pub fn load_layered(config_path: &Path, settings_path: Option<&Path>) -> Result<Self, String> {
+        let overlay = match settings_path.map(fs::read_to_string).transpose() {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("failed reading settings overrides: {err}")),
+        };
+        Self::with_settings(config_path, overlay.as_deref())
+    }
+
+    fn with_settings(config_path: &Path, overlay: Option<&str>) -> Result<Self, String> {
         let mut merged = match fs::read_to_string(config_path) {
             Ok(raw) => raw
                 .parse::<toml::Table>()
@@ -1438,17 +1465,11 @@ impl Config {
             Err(err) => return Err(format!("failed reading {}: {err}", config_path.display())),
         };
 
-        if let Some(sp) = settings_path {
-            match fs::read_to_string(sp) {
-                Ok(raw) => {
-                    let overlay = raw
-                        .parse::<toml::Table>()
-                        .map_err(|e| format!("invalid settings {}: {e}", sp.display()))?;
-                    merge_toml_tables(&mut merged, overlay);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(format!("failed reading {}: {err}", sp.display())),
-            }
+        if let Some(raw) = overlay {
+            let overlay = raw
+                .parse::<toml::Table>()
+                .map_err(|e| format!("invalid settings overrides: {e}"))?;
+            merge_toml_tables(&mut merged, overlay);
         }
 
         let mut cfg: Self = toml::Value::Table(merged)

@@ -616,6 +616,12 @@ impl Renderer {
         self.rich_text.is_some()
     }
 
+    pub(crate) fn for_settings(&self) -> Self {
+        let mut renderer = Self::new(&self.font_hint);
+        renderer.set_accessibility(self.font_scale, self.high_contrast);
+        renderer
+    }
+
     /// Drops transient glyph/shaping caches after surface destruction so bursty workloads
     /// (hotplug, 30x notifications, launcher cycles) return heap pages back to the OS.
     pub fn trim_caches(&mut self) {

@@ -16,7 +16,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 samples=1
 screenshot_out=""
-stage_5l_only=0
+stage=""
 while (( $# )); do
     case "$1" in
         --samples)
@@ -27,11 +27,11 @@ while (( $# )); do
             screenshot_out=${2:-}
             shift ;;
         --stage)
-            if [[ ${2:-} != 5L ]]; then echo '--stage accepts 5L.' >&2; exit 2; fi
-            stage_5l_only=1
+            if [[ ${2:-} != 5L && ${2:-} != 5M ]]; then echo '--stage accepts 5L or 5M.' >&2; exit 2; fi
+            stage=$2
             shift ;;
         -h|--help)
-            echo "Usage: $0 [--samples N] [--screenshot PATH] [--stage 5L]"
+            echo "Usage: $0 [--samples N] [--screenshot PATH] [--stage 5L|5M]"
             exit 0 ;;
         *)
             echo "Unknown option: $1" >&2
@@ -117,22 +117,24 @@ GUEST
 stop_vm
 
 bench_status=0
+cold_args=()
+if [[ $stage == 5M ]]; then cold_args+=(--qmp); fi
 if (( samples > 0 )); then
     for (( i=1; i<=samples; i++ )); do
         stop_vm
         echo "==> [Gate 1] Cold T0 resource budget sample $i/$samples (standalone kaze-shell, zero Noctalia)"
-        boot_vm cold
+        boot_vm cold "${cold_args[@]}"
         wait_session
         if ! ssh_guest 'python3 -u ~/kaze-dots/tests/vm/idle_sampler.py --phase T0 --guest-sudo-pss'; then
             bench_status=1
         fi
     done
 else
-    boot_vm cold
+    boot_vm cold "${cold_args[@]}"
     wait_session
 fi
 
-if (( ! stage_5l_only )); then
+if [[ -z $stage ]]; then
 echo "==> [Gates 2-8] Diagnostics, Animation Zero-Idle, Multi-Layout, Island, CC, Tray, Wallpaper, Stress & Screenshots"
 ssh_guest 'bash -s' <<'GUEST'
 set -euo pipefail
@@ -848,7 +850,6 @@ echo "    [PASS] Gate 8: Wave 2 smoke & dormant/zero-leak checks PASS"
 GUEST
 fi
 
-echo "==> [Stage 5L] Wallpaper transitions, resource cleanup, overview, slideshow, theme hooks & Firefox host"
 ssh_guest 'bash -s' <<'GUEST'
 set -euo pipefail
 # Install the screenshot oracle only after verifying the shell without helpers.
@@ -856,26 +857,36 @@ if ! command -v grim >/dev/null; then
     sudo pacman -S --noconfirm --needed grim >/dev/null ||
         sudo pacman -Sy --noconfirm --needed grim >/dev/null
 fi
-~/kaze-dots/tests/vm/in_session.sh python3 -B -u ~/kaze-dots/tests/vm/stage_5l.py
 GUEST
+
+if [[ $stage == 5M ]]; then
+    echo "==> [Stage 5M] Settings window, edits and retained resources"
+    # shellcheck source=tests/vm/stage_5m.sh
+    source "$REPO_DIR/tests/vm/stage_5m.sh"
+    check_stage_5m
+    principal=shot-5m-settings.png
+    shots=("$principal" shot-5m-widget.png)
+else
+    echo "==> [Stage 5L] Wallpaper transitions, resource cleanup, overview, slideshow, theme hooks & Firefox host"
+    in_session python3 -B -u /home/bench/kaze-dots/tests/vm/stage_5l.py
+    principal=shot-5l-overview.png
+    shots=(shot-5l-solid.png "$principal" shot-5l-interrupted.png)
+fi
 
 if [[ -n "$screenshot_out" ]]; then
     mkdir -p -- "$(dirname -- "$screenshot_out")"
     shot_dir=$(dirname -- "$screenshot_out")
-    if (( ! stage_5l_only )); then
+    if [[ -z $stage ]]; then
+        principal=shot-01-omarchy.png
         for name in shot-01-omarchy.png shot-02-island.png shot-03-swiss.png shot-04-ghost-peek.png shot-05-cc.png shot-06-tray-menu.png shot-07-canvas-edit.png; do
             scp -i "$VMDIR/bench_id_ed25519" -P 22222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 "bench@127.0.0.1:/tmp/$name" "$shot_dir/$name" 2>/dev/null || true
         done
     fi
-    for name in shot-5l-solid.png shot-5l-overview.png shot-5l-interrupted.png; do
+    for name in "${shots[@]}"; do
         scp -i "$VMDIR/bench_id_ed25519" -P 22222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             "bench@127.0.0.1:/tmp/$name" "$shot_dir/$name"
     done
-    principal=shot-01-omarchy.png
-    if (( stage_5l_only )); then
-        principal=shot-5l-overview.png
-    fi
     if [[ -f "$shot_dir/$principal" && "$screenshot_out" != "$shot_dir/$principal" ]]; then
         cp -f -- "$shot_dir/$principal" "$screenshot_out"
     fi

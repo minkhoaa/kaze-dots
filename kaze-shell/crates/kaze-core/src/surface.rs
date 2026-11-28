@@ -1,6 +1,8 @@
 use bitflags::bitflags;
 use std::sync::Arc;
 
+pub const SETTINGS_SURFACE: &str = "kaze-settings";
+
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct Anchor: u8 {
