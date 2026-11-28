@@ -344,9 +344,11 @@ def check_share_output():
     require(guest_run("hyprctl", "output", "create", "headless", "kaze-share") == "ok", "could not create share output")
     try:
         until(lambda: "kaze-share" in hypr_inspect()["outputs"], "share output was not discovered")
+        until(lambda: "kaze-bar-kaze-share" in hypr_inspect()["namespaces"], "share bar did not map")
         layers = json.loads(guest_run("hyprctl", "-j", "layers"))["kaze-share"]["levels"]
-        require(not any(layer["namespace"].startswith("kaze-") for stack in layers.values() for layer in stack),
-                "shell drew on the share output")
+        namespaces = [layer["namespace"] for stack in layers.values() for layer in stack]
+        require([ns for ns in namespaces if ns.startswith("kaze-")] == ["kaze-bar-kaze-share"],
+                "share output must host only its bar")
     finally:
         guest_run("hyprctl", "output", "remove", "kaze-share")
     until(lambda: "kaze-share" not in hypr_inspect()["outputs"], "removed share output stayed in the snapshot")

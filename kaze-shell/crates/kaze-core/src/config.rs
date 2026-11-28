@@ -170,6 +170,18 @@ pub struct BarConfig {
     pub keyboard_aliases: BTreeMap<String, String>,
 }
 
+impl BarConfig {
+    pub const DEFAULT_END_SLOTS: [&'static str; 7] = [
+        "tray",
+        "display",
+        "net",
+        "vol",
+        "bat",
+        "notifications",
+        "cc",
+    ];
+}
+
 impl Default for BarConfig {
     fn default() -> Self {
         Self {
@@ -190,15 +202,10 @@ impl Default for BarConfig {
             font: "JetBrainsMono Nerd Font".to_string(),
             start_slots: Vec::new(),
             center_slots: Vec::new(),
-            end_slots: vec![
-                "tray".to_string(),
-                "display".to_string(),
-                "net".to_string(),
-                "vol".to_string(),
-                "bat".to_string(),
-                "notifications".to_string(),
-                "cc".to_string(),
-            ],
+            end_slots: Self::DEFAULT_END_SLOTS
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             bars: Vec::new(),
             monitors: BTreeMap::new(),
             keyboard_aliases: BTreeMap::new(),

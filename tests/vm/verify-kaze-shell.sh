@@ -429,8 +429,8 @@ kaze-shell inspect | grep -Fq 'Sơn Tùng'
 
 kaze-display virtual-share 9
 sleep 0.35
-# kaze-share must NEVER have bar, island, or wallpaper
-! hyprctl layers | grep -Fq "namespace: kaze-bar-kaze-share"
+# kaze-share keeps a bar, but not a wallpaper.
+wait_layer_present "kaze-bar-kaze-share"
 ! hyprctl layers | grep -Fq "namespace: kaze-wallpaper-kaze-share"
 now_s=$(date +%s)
 kaze-shell msg island-activity record "{\"active\":true,\"started_at\":${now_s},\"audio\":true,\"gif\":false}" >/dev/null
@@ -723,15 +723,15 @@ hyprctl output remove kaze-hotplug-test >/dev/null
 wait_layer_absent "kaze-bar-kaze-hotplug-test"
 sleep 0.3
 
-# Verify virtual presentation output kaze-share spawns zero shell surfaces
+# Only the per-output bar belongs on kaze-share.
 hyprctl output create headless kaze-share >/dev/null
-sleep 0.4
-if hyprctl layers | grep -Eq 'kaze-(bar|dock|canvas|hot-corner|screen-corner)-.*kaze-share'; then
-    echo "FAIL: kaze-share must remain excluded from shell surfaces" >&2
+wait_layer_present "kaze-bar-kaze-share"
+if hyprctl layers | grep -Eq 'kaze-(wallpaper|dock|canvas|hot-corner|screen-corner)-.*kaze-share'; then
+    echo "FAIL: kaze-share must remain excluded from non-bar shell surfaces" >&2
     exit 1
 fi
 hyprctl output remove kaze-share >/dev/null
-sleep 0.2
+wait_layer_absent "kaze-bar-kaze-share"
 
 pss_start=$(read_pss_kib "$initial_pid")
 echo "    stress start: PID=$initial_pid PSS=${pss_start} KiB"

@@ -97,6 +97,7 @@ pub enum SystemEvent {
     OutputRemoved {
         name: String,
     },
+    OutputsPowerChanged,
     CompositorSynced {
         monitors: Vec<MonitorState>,
         workspaces: Vec<WorkspaceState>,
@@ -116,6 +117,7 @@ pub enum SystemEvent {
     },
     WaylandCompositorChanged,
     ClockTick(ClockTime),
+    OsdRequested(OsdKind),
     FrameTick {
         surface_id: String,
         dt_secs: f32,
@@ -355,6 +357,49 @@ pub enum SystemEvent {
         request_id: u64,
         error: String,
     },
+}
+
+impl SystemEvent {
+    pub fn osd_kind(
+        &self,
+        config: &crate::config::OsdConfig,
+        last_lock_bits: &mut Option<(bool, bool, bool)>,
+    ) -> Option<OsdKind> {
+        let kind = match self {
+            Self::OsdRequested(kind) => Some(*kind),
+            Self::AudioChanged { trigger_osd, .. } => *trigger_osd,
+            Self::BacklightChanged {
+                trigger_osd: true, ..
+            } => Some(OsdKind::Brightness),
+            Self::KeyboardLayoutChanged { raw_name, .. }
+                if config.show_keyboard_layout && !raw_name.trim().is_empty() =>
+            {
+                Some(OsdKind::KeyboardLayout)
+            }
+            Self::LockKeysChanged {
+                caps_lock,
+                num_lock,
+                scroll_lock,
+            } => {
+                *last_lock_bits = Some((*caps_lock, *num_lock, *scroll_lock));
+                config.show_lock_keys.then_some(OsdKind::LockKeys)
+            }
+            Self::ModifiersChanged {
+                caps_lock,
+                num_lock,
+                scroll_lock,
+                ..
+            } => {
+                let bits = (*caps_lock, *num_lock, *scroll_lock);
+                let changed = last_lock_bits
+                    .replace(bits)
+                    .is_some_and(|prev| prev != bits);
+                (config.show_lock_keys && changed).then_some(OsdKind::LockKeys)
+            }
+            _ => None,
+        };
+        kind.filter(|_| config.enabled)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

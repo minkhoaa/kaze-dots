@@ -756,6 +756,23 @@ fi
             local keep_noc = assert(fs.read_file(home .. "/noc-calls"))
             assert_true(not keep_noc:find("msg dnd-off", 1, true), "must preserve pre-existing user DND")
 
+            local physical_json = assert(fs.read_file(home .. "/mock-monitors.json"))
+            fs.write_atomic(home .. "/mock-monitors.json", [=[[
+              {"id":0,"name":"Nested-1","width":1920,"height":1080,"hardwareDetails":{"backend":"headless"},"activeWorkspace":{"id":1}},
+              {"id":1,"name":"Nested-2","width":1280,"height":720,"hardwareDetails":{"backend":"headless"},"activeWorkspace":{"id":2}}
+            ]]=])
+            fs.write_atomic(home .. "/noc-calls", "")
+            local nested_out, nested_ok = read_all(cli_env .. " TEST_DND=off " .. kdisplay .. " present 3 2>&1")
+            assert_true(nested_ok, "nested present must succeed: " .. nested_out)
+            local nested_log = assert(fs.read_file(home .. "/noc-calls"))
+            assert_contains(nested_log, "msg bar-hide Nested-2\n")
+            assert_contains(nested_log, "msg dnd-on\n")
+            assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-present >/dev/null 2>&1"))
+            assert_contains(assert(fs.read_file(home .. "/noc-calls")), "msg dnd-off\n")
+            local share_plan = assert(display.plan("virtual-share", display.parse_monitors(assert(fs.read_file(home .. "/mock-monitors.json"))), {}))
+            assert_contains(table.concat(share_plan.eval_cmds, "\n"), 'output = "kaze-share"')
+            fs.write_atomic(home .. "/mock-monitors.json", physical_json)
+
             -- 4. virtual-share + toggle-preview + toggle-window-share + stop-virtual ordering
             fs.write_atomic(home .. "/hypr-calls", "")
             fs.write_atomic(home .. "/noc-calls", "")
@@ -765,7 +782,7 @@ fi
             local p_pin = assert(vs_log:find('output = "eDP-1"', 1, true))
             local p_ks = assert(vs_log:find('output = "kaze-share"', 1, true))
             assert_true(p_pin < p_ks, "primary must be pinned at 0x0 before configuring kaze-share")
-            assert_contains(assert(fs.read_file(home .. "/noc-calls")), "msg bar-hide kaze-share\n")
+            assert_true(not assert(fs.read_file(home .. "/noc-calls")):find("msg bar-hide kaze-share", 1, true))
             local vs_st = json.decode(assert(fs.read_file(runtime .. "/kaze/display-state.json")))
             assert_eq(vs_st.bar_hidden_monitors, nil, "virtual-share must not record kaze-share in bar_hidden_monitors")
 
@@ -1089,7 +1106,7 @@ fi
             assert_contains(vs_reload_hypr, "reload\n")
             assert_contains(vs_reload_hypr, 'output = "kaze-share", mode = "1920x1080@60", position = "9999x0", scale = 1')
             assert_contains(vs_reload_hypr, 'name = "kaze-share-edge"')
-            assert_contains(assert(fs.read_file(home .. "/noc-calls")), "msg bar-hide kaze-share\n")
+            assert_true(not assert(fs.read_file(home .. "/noc-calls")):find("msg bar-hide kaze-share", 1, true))
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-virtual >/dev/null 2>&1"))
 
             -- 11. Zero-monitor --on-disconnect still cleans up active present + restores DND

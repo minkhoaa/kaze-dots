@@ -625,6 +625,14 @@ impl ClockTime {
     /// Reads current local wall-clock time via `localtime_r` and returns both the
     /// formatted clock components and the exact duration until the next `:00` minute tick.
     pub fn now_and_duration_to_next_minute() -> (Self, Duration) {
+        Self::now_and_wait(60)
+    }
+
+    pub fn now_and_duration_to_next_second() -> (Self, Duration) {
+        Self::now_and_wait(1)
+    }
+
+    fn now_and_wait(period_secs: u64) -> (Self, Duration) {
         let now = SystemTime::now();
         let since_epoch = now.duration_since(UNIX_EPOCH).unwrap_or_default();
         let secs = since_epoch.as_secs() as libc::time_t;
@@ -646,10 +654,9 @@ impl ClockTime {
             )
         };
 
-        let elapsed_in_minute_nanos = u64::from(second) * 1_000_000_000 + u64::from(subsec_nanos);
-        let remaining_nanos = (60_000_000_000u64)
-            .saturating_sub(elapsed_in_minute_nanos)
-            .max(1_000_000);
+        let elapsed_nanos =
+            (u64::from(second) % period_secs) * 1_000_000_000 + u64::from(subsec_nanos);
+        let remaining_nanos = (period_secs * 1_000_000_000 - elapsed_nanos).max(1_000_000);
         // Add 15ms slack past the exact second boundary so wall-clock jitter never wakes at :59.999.
         let wait = Duration::from_nanos(remaining_nanos + 15_000_000);
 

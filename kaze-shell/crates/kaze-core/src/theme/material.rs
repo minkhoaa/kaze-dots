@@ -204,7 +204,9 @@ pub(super) fn colors(seed: Color, mode: ThemeMode) -> PaletteColors {
     let on_surface = neutral.hex(tone(90, 10));
     let on_surface_variant = neutral_variant.hex(tone(80, 30));
     let surface_variant = neutral_variant.hex(tone(30, 90));
-    let primary_hex = primary.hex(accent);
+    // Brightening vivid seeds all the way to tone 80 clips their chroma into pastels.
+    let primary_accent = tone(80 - (chroma / 0.22 * 22.0).round() as u8, 40);
+    let primary_hex = primary.hex(primary_accent);
     let primary_container = primary.hex(container);
     let secondary_hex = secondary.hex(accent);
     let tertiary_hex = tertiary.hex(accent);
@@ -240,7 +242,7 @@ pub(super) fn colors(seed: Color, mode: ThemeMode) -> PaletteColors {
 
     PaletteColors {
         primary: primary_hex,
-        on_primary: primary.hex(on_accent),
+        on_primary: neutral.hex(tone(5, 100)),
         primary_container,
         on_primary_container: primary.hex(on_container),
         secondary: secondary_hex,
@@ -330,6 +332,14 @@ mod tests {
         let fg = luminance(foreground);
         let bg = luminance(background);
         (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+    }
+
+    #[test]
+    fn vivid_wallpaper_seed_keeps_its_chroma_in_the_primary_role() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let red = colors(Color::rgba(230, 25, 25, 255), mode).primary_color();
+            assert!(red.r > 170 && red.b < 70, "{mode:?}: {red:?}");
+        }
     }
 
     #[test]

@@ -166,6 +166,23 @@ impl KazeExtension for CornersExtension {
             | SystemEvent::LockWorkerCommitted
             | SystemEvent::LockWorkerExited => {
                 self.rebuild(ctx.state);
+                self.pending_dwell.retain(|rest| {
+                    let keep = !matches!(event, SystemEvent::ConfigReloaded)
+                        && self
+                            .cached_specs
+                            .iter()
+                            .any(|spec| spec.id.strip_prefix("corners:hot:") == Some(rest));
+                    if !keep {
+                        ctx.push_action(ShellAction::CancelTimer {
+                            id: format!("{DWELL_PREFIX}{rest}"),
+                        });
+                    }
+                    keep
+                });
+                self.last_trigger.retain(|rest, _| {
+                    rest.split_once(':')
+                        .is_some_and(|(_, out)| ctx.state.outputs.contains_key(out))
+                });
                 DirtyFlags::CORNERS
             }
             SystemEvent::PointerEnter { surface_id, .. } => {
@@ -175,7 +192,7 @@ impl KazeExtension for CornersExtension {
                 let Some((key, out)) = rest.split_once(':') else {
                     return DirtyFlags::NONE;
                 };
-                if !ctx.state.config.corners.hot_enabled {
+                if !self.cached_specs.iter().any(|spec| spec.id == *surface_id) {
                     return DirtyFlags::NONE;
                 }
                 let act = Self::action_for_corner(ctx.state, key).clone();
@@ -205,7 +222,8 @@ impl KazeExtension for CornersExtension {
                 }
                 DirtyFlags::NONE
             }
-            SystemEvent::PointerLeave { surface_id } => {
+            SystemEvent::PointerLeave { surface_id }
+            | SystemEvent::SurfaceClosed { surface_id } => {
                 if let Some(rest) = surface_id.strip_prefix("corners:hot:") {
                     if self.pending_dwell.remove(rest) {
                         ctx.push_action(ShellAction::CancelTimer {
@@ -218,9 +236,13 @@ impl KazeExtension for CornersExtension {
             SystemEvent::TimerFired { id } => {
                 if let Some(rest) = id.strip_prefix(DWELL_PREFIX) {
                     if self.pending_dwell.remove(rest) {
-                        if let Some((key, _)) = rest.split_once(':') {
+                        if let Some((key, out)) = rest.split_once(':') {
                             let act = Self::action_for_corner(ctx.state, key).clone();
-                            if Self::corner_has_action(&act) {
+                            if ctx.state.config.corners.hot_enabled
+                                && Self::corner_has_action(&act)
+                                && !(act.disable_in_fullscreen
+                                    && ctx.state.fullscreen_outputs.contains(out))
+                            {
                                 self.execute_corner_action(rest, &act, ctx);
                             }
                         }
@@ -249,7 +271,7 @@ fn build_hot_corner_surface(output: &OutputInfo, corner: CornerDescriptor) -> Su
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::None,
         anchor: corner.anchor,
-        exclusive_zone: 0,
+        exclusive_zone: -1,
         width: 4,
         height: 4,
         margin: EdgeInsets::default(),
@@ -280,7 +302,7 @@ fn build_screen_corner_surface(
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::None,
         anchor: corner.anchor,
-        exclusive_zone: 0,
+        exclusive_zone: -1,
         width: side,
         height: side,
         margin: EdgeInsets::default(),
@@ -365,6 +387,11 @@ mod tests {
             ext.on_init(&mut ctx);
         }
         assert_eq!(ext.surfaces().len(), 1);
+        assert_eq!(
+            ext.surfaces()[0].exclusive_zone,
+            -1,
+            "sensor must reach the physical edge"
+        );
 
         // Enter & leave early cancels dwell timer with zero commands run
         {

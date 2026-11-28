@@ -12,12 +12,14 @@ use kaze_core::compositor::WmAction;
 
 const SURFACE_ID: &str = "switcher";
 const NAMESPACE: &str = "kaze-switcher";
+pub const USAGE: &str = "switcher-open [next|prev] [scope=all|workspace|monitor] [layout=carousel|compact|grid|icons] [query=TEXT]";
 
 const KEY_TAB: u32 = 0xff09;
 const KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 const KEY_RETURN: u32 = 0xff0d;
 const KEY_KP_ENTER: u32 = 0xff8d;
 const KEY_ESCAPE: u32 = 0xff1b;
+const KEY_BACKSPACE: u32 = 0xff08;
 const KEY_DELETE: u32 = 0xffff;
 const KEY_LEFT: u32 = 0xff51;
 const KEY_UP: u32 = 0xff52;
@@ -33,6 +35,18 @@ enum SwitcherLayout {
 }
 
 impl SwitcherLayout {
+    fn shows_previews(self) -> bool {
+        matches!(self, Self::Carousel | Self::Grid)
+    }
+
+    fn page_size(self) -> usize {
+        match self {
+            Self::Carousel => 6,
+            Self::Grid => 9,
+            Self::Compact | Self::Icons => 10,
+        }
+    }
+
     fn from_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "compact" => Self::Compact,
@@ -45,6 +59,7 @@ impl SwitcherLayout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwitcherScope {
+    Configured,
     All,
     Workspace,
     Monitor,
@@ -60,6 +75,8 @@ pub struct SwitcherExtension {
     open: bool,
     selected: usize,
     scope: SwitcherScope,
+    query: String,
+    hold_pressed: bool,
     layout_override: Option<SwitcherLayout>,
     request_counter: u64,
     previews: HashMap<String, PreviewBuf>,
@@ -78,7 +95,9 @@ impl SwitcherExtension {
         Self {
             open: false,
             selected: 0,
-            scope: SwitcherScope::All,
+            scope: SwitcherScope::Configured,
+            query: String::new(),
+            hold_pressed: false,
             layout_override: None,
             request_counter: 0,
             previews: HashMap::new(),
@@ -97,7 +116,7 @@ impl SwitcherExtension {
 
     fn effective_scope(&self, state: &AppState) -> SwitcherScope {
         match self.scope {
-            SwitcherScope::All => {
+            SwitcherScope::Configured => {
                 if state.config.switcher.current_workspace_only {
                     SwitcherScope::Workspace
                 } else if state.config.switcher.current_monitor_only {
@@ -111,40 +130,45 @@ impl SwitcherExtension {
     }
 
     fn ordered_windows(&self, state: &AppState) -> Vec<WindowGeometry> {
-        let mut by_addr: HashMap<&str, &WindowGeometry> = HashMap::new();
-        for w in &state.windows {
-            by_addr.insert(w.address.as_str(), w);
-        }
-        let mut ordered: Vec<WindowGeometry> = Vec::with_capacity(state.windows.len());
+        let mut by_addr: HashMap<&str, &WindowGeometry> = state
+            .windows
+            .iter()
+            .map(|w| (w.address.as_str(), w))
+            .collect();
+        let mut ordered = Vec::with_capacity(by_addr.len());
         for addr in &state.window_mru {
             if let Some(w) = by_addr.remove(addr.as_str()) {
                 ordered.push(w.clone());
             }
         }
-        let mut remaining: Vec<&WindowGeometry> = by_addr.into_values().collect();
-        remaining.sort_by_key(|w| w.focus_history_id);
+        let mut remaining: Vec<_> = by_addr.into_values().collect();
+        remaining.sort_by(|a, b| {
+            a.focus_history_id
+                .cmp(&b.focus_history_id)
+                .then_with(|| a.address.cmp(&b.address))
+        });
         for w in remaining {
             ordered.push(w.clone());
         }
 
         let scope = self.effective_scope(state);
-        match scope {
-            SwitcherScope::All => ordered,
-            SwitcherScope::Workspace => {
-                let target_ws = state.active_workspace_id;
-                ordered
-                    .into_iter()
-                    .filter(|w| w.workspace_id == target_ws)
-                    .collect()
-            }
-            SwitcherScope::Monitor => {
-                let mon = state.focused_monitor.as_deref();
-                ordered
-                    .into_iter()
-                    .filter(|w| mon.is_none_or(|m| w.monitor.is_empty() || w.monitor == m))
-                    .collect()
-            }
-        }
+        let query = self.query.trim().to_lowercase();
+        ordered.retain(|w| {
+            let in_scope = match scope {
+                SwitcherScope::All | SwitcherScope::Configured => true,
+                SwitcherScope::Workspace => w.workspace_id == state.active_workspace_id,
+                SwitcherScope::Monitor => state
+                    .focused_monitor
+                    .as_deref()
+                    .is_none_or(|m| w.monitor.is_empty() || w.monitor == m),
+            };
+            in_scope
+                && (query.is_empty()
+                    || [&w.title, &w.class, &w.initial_class]
+                        .iter()
+                        .any(|value| value.to_lowercase().contains(&query)))
+        });
+        ordered
     }
 
     fn load_icon(&mut self, icon_name: &str) -> Option<PreviewBuf> {
@@ -188,17 +212,22 @@ impl SwitcherExtension {
         }
         self.open = false;
         self.selected = 0;
-        self.scope = SwitcherScope::All;
+        self.scope = SwitcherScope::Configured;
         self.layout_override = None;
+        self.hold_pressed = false;
+        self.query.clear();
         self.previews.clear();
+        self.icon_cache.clear();
         self.cached_spec = None;
         DirtyFlags::SWITCHER | DirtyFlags::LAYOUT
     }
 
     fn commit(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
-        let windows = self.ordered_windows(ctx.state);
-        if let Some(w) = windows.get(self.selected) {
-            ctx.push_action(ShellAction::Wm(WmAction::Focus(w.address.clone())));
+        if self.open {
+            let windows = self.ordered_windows(ctx.state);
+            if let Some(w) = windows.get(self.selected) {
+                ctx.push_action(ShellAction::Wm(WmAction::Focus(w.address.clone())));
+            }
         }
         self.close_switcher()
     }
@@ -223,8 +252,6 @@ impl SwitcherExtension {
             return self.close_switcher();
         }
         let mut reverse = false;
-        self.scope = SwitcherScope::All;
-        self.layout_override = None;
         for arg in args {
             match arg.as_str() {
                 "prev" | "back" => reverse = true,
@@ -233,13 +260,18 @@ impl SwitcherExtension {
                     self.scope = match s.trim_start_matches("scope=") {
                         "workspace" | "ws" => SwitcherScope::Workspace,
                         "monitor" | "mon" => SwitcherScope::Monitor,
-                        _ => SwitcherScope::All,
+                        "all" => SwitcherScope::All,
+                        _ => SwitcherScope::Configured,
                     };
                 }
                 s if s.starts_with("layout=") => {
                     self.layout_override =
                         Some(SwitcherLayout::from_str(s.trim_start_matches("layout=")));
                 }
+                "carousel" | "compact" | "grid" | "icons" => {
+                    self.layout_override = Some(SwitcherLayout::from_str(arg))
+                }
+                s if s.starts_with("query=") => self.set_query(s.trim_start_matches("query=")),
                 _ => {}
             }
         }
@@ -249,12 +281,14 @@ impl SwitcherExtension {
         }
 
         let windows = self.ordered_windows(ctx.state);
-        if windows.is_empty() {
+        if windows.is_empty() && self.query.is_empty() {
+            self.scope = SwitcherScope::Configured;
+            self.layout_override = None;
             return DirtyFlags::NONE;
         }
 
         self.open = true;
-        self.selected = if windows.len() >= 2 {
+        self.selected = if windows.len() >= 2 && self.query.is_empty() {
             if reverse {
                 windows.len() - 1
             } else {
@@ -265,7 +299,11 @@ impl SwitcherExtension {
         };
         self.previews.clear();
 
-        if ctx.state.config.switcher.show_previews && ctx.state.capabilities.window_preview {
+        if ctx.state.config.switcher.show_previews
+            && ctx.state.capabilities.window_preview
+            && self.layout(ctx.state).shows_previews()
+            && !windows.is_empty()
+        {
             self.request_counter = self.request_counter.wrapping_add(1);
             let req_list: Vec<(String, String, String)> = windows
                 .iter()
@@ -288,23 +326,30 @@ impl SwitcherExtension {
         DirtyFlags::SWITCHER | DirtyFlags::LAYOUT
     }
 
+    fn set_query(&mut self, query: &str) {
+        self.query = query.chars().take(128).collect();
+        self.selected = 0;
+    }
+
+    fn layout(&self, state: &AppState) -> SwitcherLayout {
+        self.layout_override
+            .unwrap_or_else(|| SwitcherLayout::from_str(&state.config.switcher.layout))
+    }
+
     fn rebuild(&mut self, state: &AppState) {
         if !self.open || !state.config.switcher.enabled || state.session_locked {
-            self.cached_spec = None;
+            self.close_switcher();
             return;
         }
         let windows = self.ordered_windows(state);
-        if windows.is_empty() {
-            self.cached_spec = None;
-            return;
-        }
-        self.selected = self.selected.min(windows.len() - 1);
-        let layout = self
-            .layout_override
-            .unwrap_or_else(|| SwitcherLayout::from_str(&state.config.switcher.layout));
+        self.selected = self.selected.min(windows.len().saturating_sub(1));
+        let layout = self.layout(state);
+        let start = self.selected / layout.page_size() * layout.page_size();
+        let end = (start + layout.page_size()).min(windows.len());
+        let windows = &windows[start..end];
 
         let mut resolved_icons: HashMap<String, PreviewBuf> = HashMap::new();
-        for w in &windows {
+        for w in windows {
             let cls = if w.class.is_empty() {
                 &w.initial_class
             } else {
@@ -319,11 +364,12 @@ impl SwitcherExtension {
 
         self.cached_spec = Some(build_switcher_surface(
             state,
-            &windows,
-            self.selected,
+            windows,
+            self.selected - start,
             layout,
             &self.previews,
             &resolved_icons,
+            &self.query,
         ));
     }
 }
@@ -356,7 +402,9 @@ impl KazeExtension for SwitcherExtension {
                 if !self.open {
                     return DirtyFlags::NONE;
                 }
-                if self.ordered_windows(ctx.state).is_empty() {
+                self.previews
+                    .retain(|address, _| ctx.state.windows.iter().any(|w| w.address == *address));
+                if ctx.state.windows.is_empty() && self.query.is_empty() {
                     self.close_switcher()
                 } else {
                     self.rebuild(ctx.state);
@@ -368,13 +416,11 @@ impl KazeExtension for SwitcherExtension {
                 modifiers,
                 ..
             } => {
-                if self.open
-                    && (surface_id == SURFACE_ID || surface_id.is_empty())
-                    && ctx.state.config.switcher.hold_mode
-                    && !modifiers.alt
-                    && !modifiers.logo
-                {
-                    return self.commit(ctx);
+                if self.open && surface_id == SURFACE_ID && ctx.state.config.switcher.hold_mode {
+                    let pressed = modifiers.alt || modifiers.logo;
+                    if std::mem::replace(&mut self.hold_pressed, pressed) && !pressed {
+                        return self.commit(ctx);
+                    }
                 }
                 DirtyFlags::NONE
             }
@@ -398,6 +444,27 @@ impl KazeExtension for SwitcherExtension {
                         }
                         DirtyFlags::NONE
                     }
+                    KEY_BACKSPACE => {
+                        self.query
+                            .truncate(kaze_core::text_input::prev_grapheme_boundary(
+                                &self.query,
+                                self.query.len(),
+                            ));
+                        self.selected = 0;
+                        self.rebuild(ctx.state);
+                        DirtyFlags::SWITCHER
+                    }
+                    _ if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo => {
+                        if let Some(text) = &key.utf8 {
+                            let left = 128usize.saturating_sub(self.query.chars().count());
+                            self.query
+                                .extend(text.chars().filter(|ch| !ch.is_control()).take(left));
+                            self.selected = 0;
+                            self.rebuild(ctx.state);
+                            return DirtyFlags::SWITCHER;
+                        }
+                        DirtyFlags::NONE
+                    }
                     _ => DirtyFlags::NONE,
                 }
             }
@@ -406,18 +473,24 @@ impl KazeExtension for SwitcherExtension {
                 target_id,
                 button,
             } if surface_id == SURFACE_ID => {
-                if let Some(addr) = target_id.strip_prefix("switcher:close:") {
-                    ctx.push_action(ShellAction::Wm(WmAction::Close(addr.into())));
-                    return DirtyFlags::NONE;
-                }
-                if let Some(idx_str) = target_id.strip_prefix("switcher:item:") {
-                    if let Ok(idx) = idx_str.parse::<usize>() {
-                        self.selected = idx;
+                if self.open {
+                    if let Some(addr) = target_id.strip_prefix("switcher:close:") {
                         if *button == PointerButton::Left {
-                            return self.commit(ctx);
+                            ctx.push_action(ShellAction::Wm(WmAction::Close(addr.into())));
                         }
-                        self.rebuild(ctx.state);
-                        return DirtyFlags::SWITCHER;
+                    } else if let Some(addr) = target_id.strip_prefix("switcher:item:") {
+                        if let Some(index) = self
+                            .ordered_windows(ctx.state)
+                            .iter()
+                            .position(|w| w.address == addr)
+                        {
+                            self.selected = index;
+                            if *button == PointerButton::Left {
+                                return self.commit(ctx);
+                            }
+                            self.rebuild(ctx.state);
+                            return DirtyFlags::SWITCHER;
+                        }
                     }
                 }
                 DirtyFlags::NONE
@@ -434,6 +507,8 @@ impl KazeExtension for SwitcherExtension {
             SystemEvent::ConfigReloaded
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::CompositorSynced { .. }
+            | SystemEvent::WorkspaceChanged { .. }
+            | SystemEvent::FocusedMonitorChanged { .. }
                 if self.open =>
             {
                 self.rebuild(ctx.state);
@@ -445,7 +520,17 @@ impl KazeExtension for SwitcherExtension {
 
     fn on_ipc(&mut self, cmd: &str, args: &[String], ctx: &mut ShellContext) -> IpcResult {
         match cmd {
-            "switcher-open" => {
+            "switcher-open" | "switcher" | "kaze-switcher" => {
+                if args
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+                {
+                    return IpcResult::Handled {
+                        ok: true,
+                        message: USAGE.into(),
+                        dirty: DirtyFlags::NONE,
+                    };
+                }
                 let dirty = self.open_switcher(args, ctx);
                 IpcResult::Handled {
                     ok: true,
@@ -455,6 +540,15 @@ impl KazeExtension for SwitcherExtension {
                         "no windows".into()
                     },
                     dirty,
+                }
+            }
+            "switcher-filter" if self.open => {
+                self.set_query(&args.join(" "));
+                self.rebuild(ctx.state);
+                IpcResult::Handled {
+                    ok: true,
+                    message: format!("matches={}", self.ordered_windows(ctx.state).len()),
+                    dirty: DirtyFlags::SWITCHER,
                 }
             }
             "switcher-next" => {
@@ -526,6 +620,7 @@ fn build_switcher_surface(
     layout: SwitcherLayout,
     previews: &HashMap<String, PreviewBuf>,
     icons: &HashMap<String, PreviewBuf>,
+    query: &str,
 ) -> SurfaceSpec {
     let colors = state.palette.for_mode(state.theme_mode);
     let bar = &state.config.bar;
@@ -547,7 +642,7 @@ fn build_switcher_surface(
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();
 
-    let (surf_w, surf_h) = match layout {
+    let (mut surf_w, mut surf_h) = match layout {
         SwitcherLayout::Carousel => {
             let visible = windows.len().min(6);
             let card_w = 188.0f32;
@@ -561,7 +656,6 @@ fn build_switcher_surface(
                 draw_preview_card(
                     &mut commands,
                     &mut hit_targets,
-                    idx,
                     win,
                     rect,
                     idx == selected,
@@ -630,7 +724,7 @@ fn build_switcher_surface(
                 }
                 hit_targets.push(HitTarget {
                     rect,
-                    id: format!("switcher:item:{idx}"),
+                    id: format!("switcher:item:{}", win.address),
                 });
             }
             (w, h)
@@ -657,7 +751,6 @@ fn build_switcher_surface(
                 draw_preview_card(
                     &mut commands,
                     &mut hit_targets,
-                    idx,
                     win,
                     rect,
                     idx == selected,
@@ -701,7 +794,7 @@ fn build_switcher_surface(
                 );
                 hit_targets.push(HitTarget {
                     rect,
-                    id: format!("switcher:item:{idx}"),
+                    id: format!("switcher:item:{}", win.address),
                 });
             }
             if let Some(sel) = windows.get(selected) {
@@ -718,6 +811,29 @@ fn build_switcher_surface(
             (w.max(220), h)
         }
     };
+    if windows.is_empty() {
+        (surf_w, surf_h) = (280, 56);
+        commands.push(PaintCmd::Text {
+            rect: Rect::new(0.0, 0.0, surf_w as f32, surf_h as f32),
+            text: "No matching windows".into(),
+            color: on_surface,
+            size: 14.0,
+            bold: false,
+            align: TextAlign::Center,
+        });
+    }
+    if !query.is_empty() {
+        commands.push(PaintCmd::RichText {
+            rect: Rect::new(pad, (surf_h - 8) as f32, surf_w as f32 - pad * 2.0, 24.0),
+            text: query.into(),
+            color: muted,
+            size: 12.0,
+            bold: false,
+            align: TextAlign::Center,
+            max_lines: 1,
+        });
+        surf_h += 24;
+    }
 
     SurfaceSpec {
         id: SURFACE_ID.to_string(),
@@ -726,7 +842,7 @@ fn build_switcher_surface(
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::Exclusive,
         anchor: Anchor::empty(),
-        exclusive_zone: 0,
+        exclusive_zone: -1,
         width: surf_w,
         height: surf_h,
         margin: EdgeInsets::default(),
@@ -747,7 +863,6 @@ fn build_switcher_surface(
 fn draw_preview_card(
     commands: &mut Vec<PaintCmd>,
     hit_targets: &mut Vec<HitTarget>,
-    idx: usize,
     win: &WindowGeometry,
     rect: Rect,
     is_sel: bool,
@@ -818,7 +933,7 @@ fn draw_preview_card(
     }
     hit_targets.push(HitTarget {
         rect,
-        id: format!("switcher:item:{idx}"),
+        id: format!("switcher:item:{}", win.address),
     });
 }
 
@@ -896,24 +1011,31 @@ mod tests {
             ext.on_ipc("switcher-open", &[format!("layout={layout}")], &mut ctx);
             assert!(ext.is_open());
             assert_eq!(ext.surfaces().len(), 1);
-            assert!(ctx
-                .actions
-                .iter()
-                .any(|a| matches!(a, ShellAction::RequestWindowPreviews { .. })));
-
-            // Release Alt in hold mode commits selected window (index 1 in MRU = 0x1)
-            ctx.actions.clear();
-            ext.on_event(
-                &SystemEvent::ModifiersChanged {
-                    surface_id: SURFACE_ID.into(),
-                    modifiers: KeyModifiers::default(),
-                    caps_lock: false,
-                    num_lock: false,
-                    scroll_lock: false,
-                    layout_idx: 0,
-                },
-                &mut ctx,
+            assert_eq!(
+                ctx.actions
+                    .iter()
+                    .any(|a| matches!(a, ShellAction::RequestWindowPreviews { .. })),
+                matches!(layout, "carousel" | "grid")
             );
+
+            // Initial modifier report on focus is not an Alt release.
+            ctx.actions.clear();
+            let modifiers = |alt| SystemEvent::ModifiersChanged {
+                surface_id: SURFACE_ID.into(),
+                modifiers: KeyModifiers {
+                    alt,
+                    ..KeyModifiers::default()
+                },
+                caps_lock: false,
+                num_lock: false,
+                scroll_lock: false,
+                layout_idx: 0,
+            };
+            ext.on_event(&modifiers(false), &mut ctx);
+            assert!(ext.is_open() && ctx.actions.is_empty());
+            ext.on_event(&modifiers(true), &mut ctx);
+            // Release Alt in hold mode commits selected window (index 1 in MRU = 0x1).
+            ext.on_event(&modifiers(false), &mut ctx);
             assert_eq!(
                 ctx.actions,
                 vec![ShellAction::Wm(WmAction::Focus("0x1".into()))]
@@ -921,6 +1043,50 @@ mod tests {
             assert!(ext.surfaces().is_empty());
             assert_eq!(ext.cached_preview_count(), 0);
         }
+    }
+
+    #[test]
+    fn aliases_filter_by_title_close_by_identity_and_release_preview_memory() {
+        let mut state = AppState::new(Config::default());
+        state.windows = vec![
+            win("0x1", "foot", "Terminal", 1, "DP-1"),
+            win("0x2", "code", "Editor", 1, "DP-1"),
+        ];
+        state.capabilities.window_preview = true;
+        state.capabilities.window_close = true;
+        let mut ext = SwitcherExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_ipc("kaze-switcher", &[], &mut ctx);
+        ext.on_ipc("switcher-filter", &["term".into()], &mut ctx);
+        assert!(ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .all(|hit| hit.id.ends_with("0x1")));
+        ctx.actions.clear();
+        ext.on_ipc("switcher-close-selected", &[], &mut ctx);
+        assert_eq!(
+            ctx.actions,
+            [ShellAction::Wm(WmAction::Close("0x1".into()))]
+        );
+        let pixels = Arc::<[u8]>::from([0; 4]);
+        ext.on_event(
+            &SystemEvent::WindowPreviewReady {
+                request_id: ext.request_counter,
+                address: "0x1".into(),
+                width: 1,
+                height: 1,
+                rgba_premul: Arc::clone(&pixels),
+            },
+            &mut ctx,
+        );
+        assert!(Arc::strong_count(&pixels) > 1);
+        ext.on_ipc("switcher-commit", &[], &mut ctx);
+        assert_eq!(
+            ctx.actions.last(),
+            Some(&ShellAction::Wm(WmAction::Focus("0x1".into())))
+        );
+        assert!(ext.surfaces().is_empty());
+        assert_eq!(Arc::strong_count(&pixels), 1);
     }
 
     #[test]

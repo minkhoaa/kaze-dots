@@ -10,6 +10,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 const DOCK_REVEAL_TIMER_PREFIX: &str = "dock:reveal:";
+const DOCK_HIDE_TIMER_PREFIX: &str = "dock:hide:";
+const DOCK_TRIGGER_PREFIX: &str = "dock:trigger:";
 
 type CachedIcon = (u32, u32, Arc<[u8]>);
 
@@ -90,26 +92,27 @@ impl DockExtension {
         output: &OutputInfo,
         entries: &[DockEntry],
     ) -> bool {
-        if self.revealed_outputs.contains(&output.name) {
+        if self.revealed_outputs.contains(&output.name)
+            || self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.output_name == output.name)
+        {
             return false;
         }
+        let workspace = state.active_workspace_for_output(&output.name);
+        // shortcut: use compositor geometry events, upgrade when Hyprland reports in-workspace dragging/resizing.
+        let dock_rect = dock_screen_rect(state, output, entries.len());
+        let overlaps = |w: &WindowGeometry| {
+            (w.monitor.is_empty() || w.monitor == output.name)
+                && (w.workspace_id <= 0 || w.workspace_id == workspace)
+                && (w.fullscreen || rects_overlap(dock_rect, window_rect(w)))
+        };
         match Self::effective_hide_mode(state) {
             DockHideMode::Never => false,
             DockHideMode::Always => true,
-            DockHideMode::DodgeActive => {
-                let dock_rect = estimated_dock_screen_rect(state, output, entries.len());
-                state.active_window().is_some_and(|w| {
-                    (w.monitor.is_empty() || w.monitor == output.name)
-                        && (w.fullscreen || rects_overlap(dock_rect, window_rect(w)))
-                })
-            }
-            DockHideMode::DodgeAny => {
-                let dock_rect = estimated_dock_screen_rect(state, output, entries.len());
-                state.windows.iter().any(|w| {
-                    (w.monitor.is_empty() || w.monitor == output.name)
-                        && (w.fullscreen || rects_overlap(dock_rect, window_rect(w)))
-                })
-            }
+            DockHideMode::DodgeActive => state.active_window().is_some_and(overlaps),
+            DockHideMode::DodgeAny => state.windows.iter().any(overlaps),
         }
     }
 
@@ -118,6 +121,9 @@ impl DockExtension {
             .retain(|name, _| state.outputs.contains_key(name));
         self.hide_springs
             .retain(|name, _| state.outputs.contains_key(name));
+        if !state.config.dock.enabled || self.manually_hidden || state.session_locked {
+            return;
+        }
         let entries = build_dock_entries(state);
         for output in state.outputs.values() {
             let mag_target = if self.pointer_axis.contains_key(&output.name) {
@@ -144,12 +150,35 @@ impl DockExtension {
                 .hide_springs
                 .entry(output.name.clone())
                 .or_insert_with(|| Spring::snappy(hide_target));
-            if snap {
+            // A fullscreen client can prevent a covered Top layer from receiving any frame.
+            if snap || (hide_target > 0.0 && state.fullscreen_outputs.contains(&output.name)) {
                 hsp.snap(hide_target);
             } else {
                 hsp.set_target(hide_target);
             }
         }
+    }
+
+    fn clear_hover(&mut self, output: &str, ctx: &mut ShellContext) {
+        self.pointer_axis.remove(output);
+        for (prefix, set) in [
+            (DOCK_REVEAL_TIMER_PREFIX, &mut self.pending_reveal),
+            (DOCK_HIDE_TIMER_PREFIX, &mut self.revealed_outputs),
+        ] {
+            if set.remove(output) {
+                ctx.push_action(ShellAction::CancelTimer {
+                    id: format!("{prefix}{output}"),
+                });
+            }
+        }
+    }
+
+    fn reset_hover(&mut self, ctx: &mut ShellContext) {
+        for output in ctx.state.outputs.keys().cloned().collect::<Vec<_>>() {
+            self.clear_hover(&output, ctx);
+        }
+        self.drag = None;
+        self.menu = None;
     }
 
     fn load_icon(&mut self, icon_name: &str) -> Option<CachedIcon> {
@@ -216,10 +245,11 @@ impl DockExtension {
             let ptr = self.pointer_axis.get(&output.name).copied();
             let hidden_settled = hide_sp.is_settled() && hide_sp.value >= 0.99;
 
-            if hidden_settled {
+            if hidden_settled || self.revealed_outputs.contains(&output.name) {
                 self.cached_specs
-                    .push(build_dock_trigger_strip(state, output));
-            } else {
+                    .push(build_dock_trigger_strip(state, output, entries.len()));
+            }
+            if !hidden_settled {
                 let spec = self.build_dock_surface(state, output, &entries, ptr, mag_sp, hide_sp);
                 self.cached_specs.push(spec);
             }
@@ -256,11 +286,7 @@ impl DockExtension {
         let max_mag = dock.magnification.clamp(1.0, 2.2);
         let mag_headroom = (icon_sz * (max_mag - 1.0)).ceil();
         let depth = icon_sz + pad * 2.0 + mag_headroom;
-        let main_len = (pad * 2.0
-            + entries.len() as f32 * icon_sz
-            + entries.len().saturating_sub(1) as f32 * spacing
-            + mag_headroom * 0.5)
-            .ceil() as u32;
+        let main_len = dock_length(state, entries.len());
 
         let is_vertical = dock.position.is_vertical();
         let (width, height) = if is_vertical {
@@ -274,7 +300,9 @@ impl DockExtension {
             BarPosition::Left => Anchor::LEFT,
             BarPosition::Right => Anchor::RIGHT,
         };
-        let shift = (hide_sp.value.clamp(0.0, 1.0) * depth).round() as i32;
+        let shift = (hide_sp.value.clamp(0.0, 1.0)
+            * (depth + dock.margin_edge as f32 - 1.0).max(0.0))
+        .round() as i32;
         let edge_m = dock.margin_edge - shift;
         let margin = match dock.position {
             BarPosition::Bottom => EdgeInsets {
@@ -430,9 +458,9 @@ impl DockExtension {
         }
 
         let exclusive_zone = if Self::effective_hide_mode(state) == DockHideMode::Never {
-            (panel_h.round() as i32) + dock.margin_edge
+            panel_h.round() as i32
         } else {
-            0
+            -1
         };
 
         let blur_enabled = dock
@@ -452,7 +480,13 @@ impl DockExtension {
             id: format!("dock:{}", output.name),
             namespace,
             output: Some(output.name.clone()),
-            layer: Layer::Top,
+            layer: if self.revealed_outputs.contains(&output.name)
+                && state.fullscreen_outputs.contains(&output.name)
+            {
+                Layer::Overlay
+            } else {
+                Layer::Top
+            },
             keyboard_interactivity: KeyboardMode::None,
             anchor,
             exclusive_zone,
@@ -491,6 +525,11 @@ impl KazeExtension for DockExtension {
             | SystemEvent::ConfigReloaded
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::ApplicationsChanged => {
+                if let SystemEvent::OutputRemoved { name } = event {
+                    self.clear_hover(name, ctx);
+                } else if matches!(event, SystemEvent::ConfigReloaded) {
+                    self.reset_hover(ctx);
+                }
                 self.icon_cache.clear();
                 self.sync_springs(ctx.state, true);
                 self.rebuild(ctx.state);
@@ -504,6 +543,9 @@ impl KazeExtension for DockExtension {
             | SystemEvent::SessionUnlockRequested
             | SystemEvent::LockWorkerCommitted
             | SystemEvent::LockWorkerExited => {
+                if ctx.state.session_locked {
+                    self.reset_hover(ctx);
+                }
                 self.sync_springs(ctx.state, false);
                 self.rebuild(ctx.state);
                 DirtyFlags::DOCK
@@ -537,63 +579,85 @@ impl KazeExtension for DockExtension {
             }
             SystemEvent::PointerEnter { surface_id, x, y }
             | SystemEvent::PointerMotion { surface_id, x, y } => {
-                if let Some(out) = surface_id.strip_prefix("dock:") {
-                    if out == "menu" {
-                        return DirtyFlags::NONE;
-                    }
-                    let axis = if ctx.state.config.dock.position.is_vertical() {
-                        *y
-                    } else {
-                        *x
-                    };
-                    self.pointer_axis.insert(out.to_string(), axis);
-                    let entries = build_dock_entries(ctx.state);
-                    let should_reveal_delay = ctx
-                        .state
-                        .outputs
-                        .get(out)
-                        .is_some_and(|o| self.should_hide_on_output(ctx.state, o, &entries));
-                    if should_reveal_delay && !self.pending_reveal.contains(out) {
-                        self.pending_reveal.insert(out.to_string());
+                if let Some(out) = surface_id.strip_prefix(DOCK_TRIGGER_PREFIX) {
+                    ctx.push_action(ShellAction::CancelTimer {
+                        id: format!("{DOCK_HIDE_TIMER_PREFIX}{out}"),
+                    });
+                    if !self.revealed_outputs.contains(out)
+                        && self.pending_reveal.insert(out.to_string())
+                    {
                         ctx.push_action(ShellAction::ScheduleTimer {
                             id: format!("{DOCK_REVEAL_TIMER_PREFIX}{out}"),
                             after_ms: ctx.state.config.dock.reveal_delay_ms,
                         });
                     }
-                    self.sync_springs(ctx.state, false);
-                    self.rebuild(ctx.state);
-                    return DirtyFlags::DOCK;
+                    return DirtyFlags::NONE;
                 }
-                DirtyFlags::NONE
-            }
-            SystemEvent::PointerLeave { surface_id } => {
-                let Some(out) = surface_id.strip_prefix("dock:") else {
+                let Some(out) = surface_id
+                    .strip_prefix("dock:")
+                    .filter(|out| *out != "menu")
+                else {
                     return DirtyFlags::NONE;
                 };
-                if out == "menu" {
-                    return DirtyFlags::NONE;
+                if self.revealed_outputs.contains(out) {
+                    ctx.push_action(ShellAction::CancelTimer {
+                        id: format!("{DOCK_HIDE_TIMER_PREFIX}{out}"),
+                    });
                 }
+                let axis = if ctx.state.config.dock.position.is_vertical() {
+                    *y
+                } else {
+                    *x
+                };
+                self.pointer_axis.insert(out.to_string(), axis);
+                self.sync_springs(ctx.state, false);
+                self.rebuild(ctx.state);
+                DirtyFlags::DOCK
+            }
+            SystemEvent::PointerLeave { surface_id } => {
+                let Some(out) = surface_id
+                    .strip_prefix(DOCK_TRIGGER_PREFIX)
+                    .or_else(|| surface_id.strip_prefix("dock:"))
+                    .filter(|out| *out != "menu")
+                else {
+                    return DirtyFlags::NONE;
+                };
                 self.pointer_axis.remove(out);
                 if self.pending_reveal.remove(out) {
                     ctx.push_action(ShellAction::CancelTimer {
                         id: format!("{DOCK_REVEAL_TIMER_PREFIX}{out}"),
                     });
                 }
-                self.revealed_outputs.remove(out);
+                if self.revealed_outputs.contains(out) {
+                    // Keep the dock open while the pointer crosses from the strip to the panel.
+                    ctx.push_action(ShellAction::ScheduleTimer {
+                        id: format!("{DOCK_HIDE_TIMER_PREFIX}{out}"),
+                        after_ms: 120,
+                    });
+                }
                 self.sync_springs(ctx.state, false);
                 self.rebuild(ctx.state);
                 DirtyFlags::DOCK
             }
             SystemEvent::TimerFired { id } => {
-                if let Some(out) = id.strip_prefix(DOCK_REVEAL_TIMER_PREFIX) {
-                    if self.pending_reveal.remove(out) && self.pointer_axis.contains_key(out) {
-                        self.revealed_outputs.insert(out.to_string());
-                        self.sync_springs(ctx.state, false);
-                        self.rebuild(ctx.state);
-                        return DirtyFlags::DOCK;
-                    }
+                let changed = if let Some(out) = id.strip_prefix(DOCK_REVEAL_TIMER_PREFIX) {
+                    self.pending_reveal.remove(out)
+                        && !self.manually_hidden
+                        && !ctx.state.session_locked
+                        && ctx.state.config.dock.enabled
+                        && self.revealed_outputs.insert(out.to_string())
+                } else if let Some(out) = id.strip_prefix(DOCK_HIDE_TIMER_PREFIX) {
+                    self.revealed_outputs.remove(out)
+                } else {
+                    false
+                };
+                if changed {
+                    self.sync_springs(ctx.state, false);
+                    self.rebuild(ctx.state);
+                    DirtyFlags::DOCK
+                } else {
+                    DirtyFlags::NONE
                 }
-                DirtyFlags::NONE
             }
             SystemEvent::PointerClickAt {
                 surface_id,
@@ -690,6 +754,7 @@ impl KazeExtension for DockExtension {
             } => {
                 if surface_id == "dock:menu" {
                     let dirty = handle_menu_click(&mut self.menu, target_id, ctx, |_| {});
+                    self.sync_springs(ctx.state, false);
                     self.rebuild(ctx.state);
                     return dirty;
                 }
@@ -749,6 +814,8 @@ impl KazeExtension for DockExtension {
         match cmd {
             "dock-toggle" => {
                 self.manually_hidden = !self.manually_hidden;
+                self.reset_hover(ctx);
+                self.sync_springs(ctx.state, true);
                 self.rebuild(ctx.state);
                 IpcResult::Handled {
                     ok: true,
@@ -762,6 +829,7 @@ impl KazeExtension for DockExtension {
             }
             "dock-show" => {
                 self.manually_hidden = false;
+                self.sync_springs(ctx.state, true);
                 self.rebuild(ctx.state);
                 IpcResult::Handled {
                     ok: true,
@@ -771,6 +839,8 @@ impl KazeExtension for DockExtension {
             }
             "dock-hide" => {
                 self.manually_hidden = true;
+                self.reset_hover(ctx);
+                self.sync_springs(ctx.state, true);
                 self.rebuild(ctx.state);
                 IpcResult::Handled {
                     ok: true,
@@ -1064,28 +1134,27 @@ fn build_dock_entries(state: &AppState) -> Vec<DockEntry> {
     entries
 }
 
-fn estimated_dock_screen_rect(state: &AppState, output: &OutputInfo, count: usize) -> Rect {
+fn dock_length(state: &AppState, count: usize) -> u32 {
+    let icon = state.config.dock.icon_size.max(24) as f32;
+    let headroom = (icon * (state.config.dock.magnification.clamp(1.0, 2.2) - 1.0)).ceil();
+    (20.0 + count as f32 * icon + count.saturating_sub(1) as f32 * 8.0 + headroom * 0.5).ceil()
+        as u32
+}
+
+fn dock_screen_rect(state: &AppState, output: &OutputInfo, count: usize) -> Rect {
     let dock = &state.config.dock;
-    let icon_sz = dock.icon_size.max(24) as f32;
-    let panel_depth = icon_sz + 20.0 + dock.margin_edge as f32;
-    let panel_len = (20.0 + count.max(1) as f32 * (icon_sz + 8.0)).min(output.width as f32);
+    let depth = dock.icon_size.max(24) as f32 + 20.0;
+    let len = dock_length(state, count) as f32;
     let ow = output.width as f32;
     let oh = output.height as f32;
+    let x = output.x as f32;
+    let y = output.y as f32;
+    let margin = dock.margin_edge as f32;
     match dock.position {
-        BarPosition::Bottom => Rect::new(
-            (ow - panel_len) * 0.5,
-            oh - panel_depth,
-            panel_len,
-            panel_depth,
-        ),
-        BarPosition::Top => Rect::new((ow - panel_len) * 0.5, 0.0, panel_len, panel_depth),
-        BarPosition::Left => Rect::new(0.0, (oh - panel_len) * 0.5, panel_depth, panel_len),
-        BarPosition::Right => Rect::new(
-            ow - panel_depth,
-            (oh - panel_len) * 0.5,
-            panel_depth,
-            panel_len,
-        ),
+        BarPosition::Bottom => Rect::new(x + (ow - len) * 0.5, y + oh - depth - margin, len, depth),
+        BarPosition::Top => Rect::new(x + (ow - len) * 0.5, y + margin, len, depth),
+        BarPosition::Left => Rect::new(x + margin, y + (oh - len) * 0.5, depth, len),
+        BarPosition::Right => Rect::new(x + ow - depth - margin, y + (oh - len) * 0.5, depth, len),
     }
 }
 
@@ -1097,22 +1166,23 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
 }
 
-fn build_dock_trigger_strip(state: &AppState, output: &OutputInfo) -> SurfaceSpec {
-    let pos = state.config.dock.position;
-    let (anchor, width, height) = match pos {
-        BarPosition::Bottom => (Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, 0, 2),
-        BarPosition::Top => (Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, 0, 2),
-        BarPosition::Left => (Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM, 2, 0),
-        BarPosition::Right => (Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM, 2, 0),
+fn build_dock_trigger_strip(state: &AppState, output: &OutputInfo, count: usize) -> SurfaceSpec {
+    let length = dock_length(state, count);
+    let depth = state.config.dock.margin_edge.clamp(0, 128) as u32 + 2;
+    let (anchor, width, height) = match state.config.dock.position {
+        BarPosition::Bottom => (Anchor::BOTTOM, length, depth),
+        BarPosition::Top => (Anchor::TOP, length, depth),
+        BarPosition::Left => (Anchor::LEFT, depth, length),
+        BarPosition::Right => (Anchor::RIGHT, depth, length),
     };
     SurfaceSpec {
-        id: format!("dock:{}", output.name),
+        id: format!("{DOCK_TRIGGER_PREFIX}{}", output.name),
         namespace: format!("kaze-dock-trigger-{}", output.name),
         output: Some(output.name.clone()),
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::None,
         anchor,
-        exclusive_zone: 0,
+        exclusive_zone: -1,
         width,
         height,
         margin: EdgeInsets::default(),
@@ -1338,14 +1408,17 @@ mod tests {
         cfg.dock.pinned_apps = vec!["foot.desktop".into()];
 
         let mut state = AppState::new(cfg);
-        state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+        let mut output = virtual_out("DP-1");
+        output.x = -1920;
+        output.y = 1080;
+        state.outputs.insert(output.name.clone(), output);
         // Floating window in center of screen -> does not touch bottom dock
         state.windows.push(WindowGeometry {
             address: "0x1".into(),
             class: "foot".into(),
             monitor: "DP-1".into(),
-            x: 600,
-            y: 300,
+            x: -1320,
+            y: 1380,
             w: 500,
             h: 400,
             focused: true,
@@ -1360,13 +1433,13 @@ mod tests {
         }
         assert_eq!(ext.surfaces()[0].namespace, "kaze-dock-DP-1");
 
-        // Maximize window so it reaches bottom dock edge -> hides to 2px trigger strip
+        // Maximize window on the displaced output -> hides to an edge strip.
         state.windows[0] = WindowGeometry {
             address: "0x1".into(),
             class: "foot".into(),
             monitor: "DP-1".into(),
-            x: 0,
-            y: 0,
+            x: -1920,
+            y: 1080,
             w: 1920,
             h: 1080,
             focused: true,
@@ -1397,15 +1470,16 @@ mod tests {
             }
         }
         assert_eq!(ext.surfaces()[0].namespace, "kaze-dock-trigger-DP-1");
-        assert_eq!(ext.surfaces()[0].height, 2);
+        assert_eq!(ext.surfaces()[0].exclusive_zone, -1);
+        assert!(!ext.surfaces()[0].animating);
 
         // Hover edge schedules reveal delay and timer brings dock back
         {
             let mut ctx = ShellContext::new(&mut state);
             ext.on_event(
                 &SystemEvent::PointerEnter {
-                    surface_id: "dock:DP-1".into(),
-                    x: 960.0,
+                    surface_id: "dock:trigger:DP-1".into(),
+                    x: 10.0,
                     y: 1.0,
                 },
                 &mut ctx,
@@ -1421,7 +1495,25 @@ mod tests {
                 &mut ctx,
             );
         }
-        assert_eq!(ext.surfaces()[0].namespace, "kaze-dock-DP-1");
+        assert!(ext
+            .surfaces()
+            .iter()
+            .any(|spec| spec.namespace == "kaze-dock-DP-1"));
+        assert!(ext
+            .surfaces()
+            .iter()
+            .any(|spec| spec.id == "dock:trigger:DP-1"));
+        let mut ctx = ShellContext::new(&mut state);
+        for _ in 0..90 {
+            ext.on_event(
+                &SystemEvent::FrameTick {
+                    surface_id: "dock:DP-1".into(),
+                    dt_secs: 1.0 / 60.0,
+                },
+                &mut ctx,
+            );
+        }
+        assert!(ext.surfaces().iter().all(|spec| !spec.animating));
     }
 
     #[test]

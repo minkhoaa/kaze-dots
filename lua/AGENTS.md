@@ -18,7 +18,10 @@
 - Distinguish an empty selection from `nil, err`; for timed prompts check the timeout return as well.
   Cancellation must not apply the default action of a destructive menu.
 - Publish display and recorder changes when they occur (e.g. `kaze-shell msg display-status idle`), not from a watcher.
-  Restore bars on the recorded outputs; undo DND only if the display operation enabled it.
+  Restore presentation bars on the recorded outputs; do not change the `kaze-share` bar's visibility.
+  Take DND ownership only after reading its prior state; undo DND only if the display operation enabled it.
+  A manual presentation can target headless outputs other than `kaze-share`; don't open an automatic
+  hotplug menu for them.
 - Keep session ownership checks in [kaze.session](kaze/session.lua): a stale compositor must not stop
   another session's target or clear its activation environment. Lock via `kaze-shell msg lock` before the logind fallback.
 

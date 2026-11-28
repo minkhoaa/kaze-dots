@@ -32,7 +32,10 @@ impl OsdExtension {
     }
 
     fn show(&mut self, kind: OsdKind, ctx: &mut ShellContext) -> DirtyFlags {
-        if !ctx.state.config.osd.enabled || ctx.state.island_absorbs_osd() {
+        if !ctx.state.config.osd.enabled
+            || ctx.state.island_absorbs_osd()
+            || ctx.state.session_locked
+        {
             return self.hide(ctx);
         }
         self.active_kind = Some(kind);
@@ -65,48 +68,12 @@ impl KazeExtension for OsdExtension {
     fn on_init(&mut self, _ctx: &mut ShellContext) {}
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
+        if let Some(kind) = event.osd_kind(&ctx.state.config.osd, &mut self.last_lock_bits) {
+            return self.show(kind, ctx);
+        }
         match event {
-            SystemEvent::AudioChanged {
-                trigger_osd: Some(kind),
-                ..
-            } => self.show(*kind, ctx),
-            SystemEvent::BacklightChanged {
-                trigger_osd: true, ..
-            } => self.show(OsdKind::Brightness, ctx),
-            SystemEvent::KeyboardLayoutChanged { raw_name, .. } => {
-                if ctx.state.config.osd.show_keyboard_layout && !raw_name.trim().is_empty() {
-                    self.show(OsdKind::KeyboardLayout, ctx)
-                } else {
-                    DirtyFlags::NONE
-                }
-            }
-            SystemEvent::LockKeysChanged {
-                caps_lock,
-                num_lock,
-                scroll_lock,
-            } => {
-                self.last_lock_bits = Some((*caps_lock, *num_lock, *scroll_lock));
-                if ctx.state.config.osd.show_lock_keys {
-                    self.show(OsdKind::LockKeys, ctx)
-                } else {
-                    DirtyFlags::NONE
-                }
-            }
-            SystemEvent::ModifiersChanged {
-                caps_lock,
-                num_lock,
-                scroll_lock,
-                ..
-            } => {
-                let bits = (*caps_lock, *num_lock, *scroll_lock);
-                let prev = self.last_lock_bits.replace(bits);
-                if ctx.state.config.osd.show_lock_keys && prev.is_some_and(|p| p != bits) {
-                    self.show(OsdKind::LockKeys, ctx)
-                } else {
-                    DirtyFlags::NONE
-                }
-            }
             SystemEvent::TimerFired { id } if id == OSD_TIMER_ID => self.hide(ctx),
+            SystemEvent::LockWorkerCommitted => self.hide(ctx),
             SystemEvent::ConfigReloaded
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::LayoutPresetChanged(_) => {
@@ -199,6 +166,13 @@ fn build_osd_surface(state: &AppState, kind: OsdKind) -> SurfaceSpec {
     let track_bg = colors.surface_container_color();
 
     let (icon, pct, accent, label) = match kind {
+        OsdKind::Volume if !state.audio.available => (IconKind::Volume, 0, error_col, "N/A".into()),
+        OsdKind::Mic if state.audio.source_name.is_empty() => {
+            (IconKind::MicMuted, 0, error_col, "N/A".into())
+        }
+        OsdKind::Brightness if !state.backlight.present => {
+            (IconKind::Brightness, 0, error_col, "N/A".into())
+        }
         OsdKind::Volume => {
             if state.audio.muted {
                 (IconKind::VolumeMuted, 0u8, error_col, "MUTE".to_string())
@@ -300,7 +274,7 @@ fn build_osd_surface(state: &AppState, kind: OsdKind) -> SurfaceSpec {
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::None,
         anchor,
-        exclusive_zone: 0,
+        exclusive_zone: -1,
         width: osd.width.max(160),
         height: osd.height.max(36),
         margin,
@@ -311,7 +285,7 @@ fn build_osd_surface(state: &AppState, kind: OsdKind) -> SurfaceSpec {
         commands,
         hit_targets: Vec::new(),
         animating: false,
-        input_regions: None,
+        input_regions: Some(Vec::new()),
         ime_cursor_rect: None,
         track_pointer_motion: false,
     }
@@ -376,6 +350,27 @@ mod tests {
     }
 
     #[test]
+    fn island_absorption_clears_standalone_osd_and_handles_keyboard_too() {
+        let mut ext = OsdExtension::new();
+        let mut state = AppState::new(Config::default());
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_event(&SystemEvent::OsdRequested(OsdKind::Volume), &mut ctx);
+        assert_eq!(ext.surfaces().len(), 1);
+        ctx.state.config.island.enabled = true;
+        ctx.state.config.island.absorb_osd = true;
+        ctx.state.config.island.absorb_notify = true;
+        ext.on_event(&SystemEvent::ConfigReloaded, &mut ctx);
+        ext.on_event(
+            &SystemEvent::KeyboardLayoutChanged {
+                raw_name: "English".into(),
+                source: "test".into(),
+            },
+            &mut ctx,
+        );
+        assert!(ext.surfaces().is_empty());
+    }
+
+    #[test]
     fn osd_center_keyboard_layout_and_lock_keys_work() {
         let mut cfg = Config::default();
         cfg.osd.position = "center".into();
@@ -397,6 +392,8 @@ mod tests {
         }
         let spec = ext.surfaces();
         assert_eq!(spec[0].anchor, Anchor::empty());
+        assert_eq!(spec[0].exclusive_zone, -1);
+        assert_eq!(spec[0].input_regions, Some(Vec::new()));
         assert!(spec[0]
             .commands
             .iter()
