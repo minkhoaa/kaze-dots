@@ -1,5 +1,8 @@
 use super::UiState;
-use kaze_core::{surface::SETTINGS_SURFACE, SystemEvent};
+use kaze_core::{
+    surface::{GREETER_SURFACE, SETTINGS_SURFACE},
+    SystemEvent,
+};
 use smithay_client_toolkit::reexports::client::protocol::wl_surface::WlSurface;
 use smithay_client_toolkit::reexports::client::{Connection, Proxy, QueueHandle};
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
@@ -32,15 +35,20 @@ impl UiState {
         self.surfaces.contains_key(SETTINGS_SURFACE)
     }
 
-    pub(crate) fn create_settings_window(&self, surface: WlSurface) -> Option<Window> {
+    pub(crate) fn create_toplevel(&self, surface: WlSurface, id: &str) -> Option<Window> {
         let Some(shell) = &self.xdg_shell else {
             surface.destroy();
             return None;
         };
         let window = shell.create_window(surface, WindowDecorations::RequestServer, &self.qh);
-        window.set_app_id(SETTINGS_SURFACE);
-        window.set_title("Kaze Settings");
-        window.set_min_size(Some((650, 460)));
+        window.set_app_id(id);
+        if id == GREETER_SURFACE {
+            window.set_title("Kaze Login");
+            window.set_fullscreen(None);
+        } else {
+            window.set_title("Kaze Settings");
+            window.set_min_size(Some((650, 460)));
+        }
         window.commit();
         Some(window)
     }
@@ -48,14 +56,14 @@ impl UiState {
 
 impl WindowHandler for UiState {
     fn request_close(&mut self, conn: &Connection, _: &QueueHandle<Self>, window: &Window) {
-        if self
+        if let Some(id) = self
             .surface_key_by_obj
-            .contains_key(&window.wl_surface().id())
+            .get(&window.wl_surface().id())
+            .cloned()
         {
-            self.remove_surface(SETTINGS_SURFACE);
-            self.pending_events.push(SystemEvent::SurfaceClosed {
-                surface_id: SETTINGS_SURFACE.into(),
-            });
+            self.remove_surface(&id);
+            self.pending_events
+                .push(SystemEvent::SurfaceClosed { surface_id: id });
             let _ = conn.flush();
         }
     }
@@ -68,11 +76,14 @@ impl WindowHandler for UiState {
         configure: WindowConfigure,
         _: u32,
     ) {
-        let Some(surface) = self
-            .surfaces
-            .get_mut(SETTINGS_SURFACE)
-            .filter(|surface| surface.surface_id_obj() == window.wl_surface().id())
+        let Some(id) = self
+            .surface_key_by_obj
+            .get(&window.wl_surface().id())
+            .cloned()
         else {
+            return;
+        };
+        let Some(surface) = self.surfaces.get_mut(&id) else {
             return;
         };
         surface.configured = true;
@@ -84,12 +95,16 @@ impl WindowHandler for UiState {
             surface.logical_height = height;
             surface.dirty = true;
             self.pending_events.push(SystemEvent::SurfaceResized {
-                surface_id: SETTINGS_SURFACE.into(),
+                surface_id: id,
                 width,
                 height,
             });
+            if surface.frame_in_flight {
+                // XDG resize/reconfigure can arrive without a callback for the previous size.
+                surface.frame_in_flight = false;
+            }
         } else if surface.dirty && !surface.frame_in_flight {
-            self.draw_surface(SETTINGS_SURFACE);
+            self.draw_surface(&id);
             let _ = conn.flush();
         }
     }

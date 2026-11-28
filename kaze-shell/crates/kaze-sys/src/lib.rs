@@ -17,6 +17,8 @@ mod dbus_upower;
 pub mod ddc;
 pub mod hooks;
 pub mod pipewire_privacy;
+mod plugin_jobs;
+pub use plugin_jobs::PluginJob;
 pub mod pulse_native;
 pub mod screentime;
 pub mod sysmon;
@@ -147,6 +149,8 @@ pub enum SysCommand {
         instance_id: String,
         command: String,
     },
+    PluginJob { id: String, ticket: u64, job: PluginJob },
+    CancelPluginJobs(Option<String>),
     Shutdown,
 }
 
@@ -313,6 +317,7 @@ fn run_sys_thread(
         ));
         let mut caffeine_inhibit_fd: Option<zbus::zvariant::OwnedFd> = None;
 
+        let mut plugin_jobs = plugin_jobs::Jobs::default();
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 SysCommand::AudioStepVolume(delta) => {
@@ -589,6 +594,8 @@ fn run_sys_thread(
                         }
                     });
                 }
+                SysCommand::PluginJob { id, ticket, job } => plugin_jobs.submit(event_tx.clone(), id, ticket, job),
+                SysCommand::CancelPluginJobs(id) => plugin_jobs.cancel(id.as_deref()),
                 SysCommand::Shutdown => break,
             }
         }

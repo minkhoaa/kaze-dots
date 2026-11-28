@@ -1,3 +1,4 @@
+mod plugins;
 mod settings;
 mod theming;
 mod wallpaper;
@@ -36,12 +37,14 @@ use kaze_ext_tray::TrayExtension;
 use kaze_ext_wallpaper::{expand_tilde, validate_wallpaper_file, WallpaperExtension};
 use kaze_hypr::{HyprClient, HyprEvent, ReconnectBackoff};
 use kaze_ipc::{default_socket_path, IpcRequest, IpcResponder, IpcResponse, IpcServer};
+use kaze_plugin_rt::{Command as PluginCommand, PluginStore};
 use kaze_sys::calendar::next_reminder_fire;
 use kaze_sys::hooks::HookRequest;
 use kaze_sys::screentime::ScreenTimeTracker;
 use kaze_sys::{backlight, SysCommand, SysHandle};
 use kaze_ui::UiState;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use plugins::Plugins;
 use settings::SettingsJobs;
 use smithay_client_toolkit::reexports::client::Connection;
 use std::collections::HashMap;
@@ -61,6 +64,7 @@ enum WatchNotice {
     Config,
     Backlight,
     Applications,
+    Plugins,
 }
 
 struct Daemon {
@@ -72,6 +76,7 @@ struct Daemon {
     config_path: PathBuf,
     settings_path: Option<PathBuf>,
     settings_jobs: SettingsJobs,
+    plugins: Plugins,
     event_tx: channel::Sender<SystemEvent>,
     layout_state_file: Option<PathBuf>,
     backlight_dir: Option<PathBuf>,
@@ -417,6 +422,8 @@ impl Daemon {
             }
             SystemEvent::OfflineModeChanged(offline) => {
                 self.state.offline_mode = *offline;
+                if *offline { self.cancel_plugin_jobs(None); }
+                let _ = self.plugin_command(PluginCommand::Offline(*offline));
                 self.sync_wave2_services();
             }
             SystemEvent::LocaleChanged(locale) => {
@@ -576,6 +583,8 @@ impl Daemon {
             }
             SystemEvent::SettingsThumbnails { .. } => self.finish_settings_thumbnails(),
             SystemEvent::SettingsDiagnostics(_) => self.finish_settings_doctor(),
+            SystemEvent::PluginJobDone { id, ticket, action, response } => self.plugin_job_done(id, *ticket, action, response),
+            SystemEvent::PluginsChanged | SystemEvent::PluginMatches { .. } => {}
             SystemEvent::SettingsOpenRequested { .. }
             | SystemEvent::SurfaceResized { .. }
             | SystemEvent::SettingsStatus { .. } => {}
@@ -601,7 +610,10 @@ impl Daemon {
             | SystemEvent::ScreencopyFailed { .. } => {}
         }
         match &event {
-            SystemEvent::TimerFired { id } => self.wallpaper_timer(id),
+            SystemEvent::TimerFired { id } => {
+                self.wallpaper_timer(id);
+                self.plugin_timer(id);
+            }
             SystemEvent::OutputAdded(_)
             | SystemEvent::OutputRemoved { .. }
             | SystemEvent::OutputUpdated(_)
@@ -1005,6 +1017,8 @@ impl Daemon {
                 ShellAction::SettingsRefreshStatus => self.sync_settings_status(None),
                 ShellAction::SettingsDoctor => self.run_settings_doctor(),
                 ShellAction::SettingsLoadThumbnails(path) => self.load_settings_thumbnails(path),
+                ShellAction::PluginAction { id, action, args } => { let _ = self.plugin_command(PluginCommand::Action { id, action, args }); }
+                ShellAction::PluginSearch { id, query } => { let _ = self.plugin_command(PluginCommand::Search { id, query }); }
                 ShellAction::SettingsRunCommand { cmd, args } => {
                     if cmd == "overview-backdrop" {
                         self.set_overview_backdrop(!self.ui.overview_backdrop_enabled());
@@ -1621,6 +1635,8 @@ impl Daemon {
                 let mode = new_cfg.theme.mode;
                 let offline = new_cfg.network.offline_mode;
                 let layout_changed = self.state.config.layout.preset != new_cfg.layout.preset;
+                let plugin_mode_changed = self.state.config.plugins != new_cfg.plugins;
+                let offline_changed = self.state.offline_mode != offline;
                 let prev_locale = self.state.locale;
                 let new_locale = Locale::resolve(&new_cfg.general.locale);
                 let new_font_scale = AppState::compute_effective_font_scale(&new_cfg);
@@ -1655,6 +1671,11 @@ impl Daemon {
                 self.state.offline_mode = offline;
                 self.state.locale = new_locale;
                 self.state.effective_font_scale = new_font_scale;
+                if offline_changed {
+                    if offline { self.cancel_plugin_jobs(None); }
+                    let _ = self.plugin_command(PluginCommand::Offline(offline));
+                }
+                if plugin_mode_changed { self.schedule_plugin_refresh(); }
                 if layout_changed {
                     self.apply_layout_preset(self.state.config.layout.preset, false)?;
                 }
@@ -1837,6 +1858,8 @@ impl Daemon {
         }
 
         let resp = match req.cmd.as_str() {
+            "plugin" | "plugins-list" | "plugins-reload" | "plugins-refresh" => self.plugin_ipc(&req.cmd, &req.args),
+            "greeter-source" if req.args.is_empty() => IpcResponse::ok_data("public greeter inputs", serde_json::json!(kaze_greeter::SyncSource::from_state(&self.state))),
             "ping" => IpcResponse::ok("pong"),
             "wallpaper-transition" => {
                 use kaze_core::config::WallpaperTransition;
@@ -2357,6 +2380,7 @@ impl Daemon {
                 });
                 data["overview_backdrop"] = serde_json::json!(self.ui.overview_backdrop_enabled());
                 data["template_status"] = serde_json::json!(self.theme_jobs.statuses());
+                data["plugins"] = serde_json::json!(self.state.plugin_info.values().collect::<Vec<_>>());
                 if let Some(obj) = data.as_object_mut() {
                     obj.insert(
                         "locale".into(),
@@ -2833,11 +2857,13 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     let app_dirs = launcher_desktop::existing_watch_dirs();
     let (fs_tx, fs_rx) = channel::channel::<WatchNotice>();
     let watched_config_target: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let plugin_store = PluginStore::from_env().and_then(|store| { store.prepare()?; Ok(store) }).ok();
     let fs_watcher = start_shared_watcher(
         &config_path,
         settings_path.as_deref(),
         backlight_dir.as_deref(),
         &app_dirs,
+        plugin_store.as_ref().map(PluginStore::root),
         fs_tx,
         Arc::clone(&watched_config_target),
     );
@@ -2846,6 +2872,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     let (sys_tx, sys_rx) = channel::channel::<SystemEvent>();
     let (wallpaper_tx, wallpaper_rx) = channel::channel();
     let (theme_tx, theme_rx) = channel::channel();
+    let (plugin_tx, plugin_rx) = channel::sync_channel(16);
     let sys_handle = match SysHandle::spawn(sys_tx.clone()) {
         Ok(h) => Some(h),
         Err(err) => {
@@ -2927,6 +2954,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         config_path,
         settings_path,
         settings_jobs: SettingsJobs::default(),
+        plugins: Plugins::new(plugin_store, plugin_tx),
         event_tx: sys_tx,
         layout_state_file,
         backlight_dir,
@@ -2975,6 +3003,10 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         })
         .map_err(|e| format!("failed inserting theme channel: {e}"))?;
 
+    loop_handle.insert_source(plugin_rx, |event, _, daemon| {
+        if let channel::Event::Msg(result) = event { daemon.accept_plugin_event(result); }
+    }).map_err(|e| format!("failed inserting plugin channel: {e}"))?;
+
     // 1. Signals: clean shutdown on SIGTERM/SIGINT + child reaping on SIGCHLD (0 zombies).
     loop_handle
         .insert_source(signals, |event, _, daemon| match event.signal() {
@@ -3022,6 +3054,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
                         daemon.schedule_config_reload();
                     }
                     WatchNotice::Backlight => daemon.handle_backlight_fs_event(),
+                    WatchNotice::Plugins => daemon.schedule_plugin_refresh(),
                     WatchNotice::Applications => {
                         daemon.dispatch_system_event(SystemEvent::ApplicationsChanged);
                     }
@@ -3061,6 +3094,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         daemon.dispatch_system_event(ev);
     }
     daemon.init_extensions();
+    if daemon.plugins.store.is_some() { let _ = daemon.refresh_plugins(None); }
     daemon.sync_solar_schedule(false);
     daemon.sync_wave2_services();
     daemon.connect_hypr_socket2();
@@ -3079,6 +3113,7 @@ fn start_shared_watcher(
     settings_path: Option<&Path>,
     backlight_dir: Option<&Path>,
     app_dirs: &[PathBuf],
+    plugin_dir: Option<&Path>,
     tx: channel::Sender<WatchNotice>,
     watched_config_target: Arc<Mutex<Option<PathBuf>>>,
 ) -> Option<RecommendedWatcher> {
@@ -3101,6 +3136,7 @@ fn start_shared_watcher(
     let settings_parent_for_cb = settings_parent.clone();
     let bl_dir_owned = backlight_dir.map(Path::to_path_buf);
     let app_dirs_owned: Vec<PathBuf> = app_dirs.to_vec();
+    let plugin_dir_owned = plugin_dir.map(Path::to_path_buf);
 
     let mut watcher =
         match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -3145,6 +3181,18 @@ fn start_shared_watcher(
                         continue;
                     }
                 }
+                if plugin_dir_owned.as_ref().is_some_and(|root| {
+                    path.strip_prefix(root).is_ok_and(|path| {
+                        let mut parts = path.components();
+                        parts.next().is_some_and(|first| !first.as_os_str().as_encoded_bytes().starts_with(b"."))
+                            && (path == Path::new("enabled.toml") || path.components().count() == 1
+                                || path.extension().is_some_and(|ext| ext == "luau")
+                                || path.file_name().is_some_and(|file| file == "plugin.toml"))
+                    })
+                }) {
+                    let _ = tx.send(WatchNotice::Plugins);
+                    continue;
+                }
                 if app_dirs_owned.iter().any(|dir| path.starts_with(dir)) {
                     let _ = tx.send(WatchNotice::Applications);
                 }
@@ -3175,5 +3223,6 @@ fn start_shared_watcher(
     for dir in app_dirs {
         let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
     }
+    if let Some(dir) = plugin_dir { let _ = watcher.watch(dir, RecursiveMode::Recursive); }
     Some(watcher)
 }

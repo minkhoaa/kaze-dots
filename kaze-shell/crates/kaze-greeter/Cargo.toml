@@ -1,0 +1,24 @@
+[package]
+name = "kaze-greeter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+calloop.workspace = true
+calloop-wayland-source.workspace = true
+image.workspace = true
+kaze-core.workspace = true
+kaze-ext-wallpaper.workspace = true
+kaze-lock.workspace = true
+kaze-ui.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+smithay-client-toolkit.workspace = true
+toml = { workspace = true, features = ["display"] }
+zeroize.workspace = true

@@ -11,6 +11,8 @@ pub mod i18n;
 pub mod layout;
 pub mod solar;
 pub mod state;
+pub mod greeter;
+pub mod plugin;
 pub mod surface;
 pub mod text_input;
 pub mod theme;

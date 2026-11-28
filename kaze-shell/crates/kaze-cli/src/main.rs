@@ -1,6 +1,8 @@
 #![deny(clippy::unwrap_used)]
 
 mod daemon;
+mod greeter;
+mod plugins;
 
 use kaze_core::Config;
 use kaze_ipc::{default_socket_path, send_request, send_request_with_timeout, IpcRequest};
@@ -18,7 +20,10 @@ Usage:\n\
   kaze-shell daemon [--config PATH]\n\
   kaze-shell firefox-native-host\n\
   kaze-shell theme <list|set|apply|undo> [args...]\n\
+  kaze-shell plugin <list|install|enable|disable|reload|remove> [args...]\n\
   kaze-shell lock-worker [OPTIONS]\n\
+  kaze-shell greeter\n\
+  kaze-shell greeter-sync [--target DIR]\n\
   kaze-shell dmenu [-p|--prompt TEXT]\n\
   kaze-shell msg <command> [args...]\n\
   kaze-shell inspect\n\
@@ -97,6 +102,9 @@ fn main() -> ExitCode {
         }
         "firefox-native-host" if args.len() == 1 => run_firefox_host(),
         "theme" => run_theme_cmd(&args[1..]),
+        "plugin" => plugins::run(&args[1..]),
+        "greeter" => greeter::run(&args[1..], false),
+        "greeter-sync" => greeter::run(&args[1..], true),
         "daemon" => run_daemon_cmd(&args[1..]),
         "lock-worker" => run_lock_worker_cmd(&args[1..]),
         "dmenu" => run_dmenu_cmd(&args[1..]),
@@ -211,9 +219,12 @@ fn run_doctor_cmd(args: &[String]) -> ExitCode {
         None => Config::default_path(),
     };
     let loaded_cfg = match cfg_path {
-        Ok(path) => match Config::load_from_path(&path) {
+        Ok(path) => match Config::load_layered(&path, Config::settings_path().ok().as_deref()) {
             Ok(cfg) => {
                 println!("[OK]   config: {}", path.display());
+                for issue in Config::validate_file(&path).warnings {
+                    println!("[WARN] config: {}: {}", issue.path, issue.message);
+                }
                 Some(cfg)
             }
             Err(err) => {
@@ -243,6 +254,13 @@ fn run_doctor_cmd(args: &[String]) -> ExitCode {
         println!("[OK]   font: '{font_hint}' resolved via fontconfig");
     } else {
         println!("[WARN] font: '{font_hint}' could not be verified via fc-match");
+    }
+
+    if loaded_cfg.as_ref().is_some_and(|cfg| cfg.greeter.enabled) {
+        match kaze_greeter::verify(std::path::Path::new(kaze_core::greeter::CACHE_DIR)) {
+            Ok(()) => println!("[OK]   greeter-sync: public bundle ready"),
+            Err(err) => println!("[WARN] greeter-sync: {err}; run greeter-sync"),
+        }
     }
 
     if offline {
@@ -313,6 +331,15 @@ fn run_doctor_cmd(args: &[String]) -> ExitCode {
                     } else {
                         println!("[FAIL] hyprland: IPC disconnected");
                         fails += 1;
+                    }
+                    if let Some(plugins) = data["plugins"].as_array() {
+                        for plugin in plugins {
+                            if plugin["state"] == "faulted" {
+                                let id = plugin["id"].as_str().unwrap_or("unknown");
+                                let reason = plugin["reason"].as_str().unwrap_or("unknown reason");
+                                println!("[WARN] plugin {id} Faulted: {reason}");
+                            }
+                        }
                     }
                     if notif_ok {
                         println!("[OK]   dbus: owns org.freedesktop.Notifications");

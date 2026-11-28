@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::config::SettingEdit;
 use crate::i18n::Locale;
 use crate::layout::LayoutPreset;
+use crate::plugin::PluginCard;
 use crate::state::{
     AppState, AudioState, BacklightState, BatteryState, BluetoothState, CalendarState, ClockTime,
     MediaState, MonitorState, NetworkState, NotificationItem, OutputInfo, PowerCapabilities,
@@ -209,6 +210,9 @@ pub enum SystemEvent {
         templates: Vec<String>,
     },
     SettingsDiagnostics(Vec<String>),
+    PluginsChanged,
+    PluginMatches { id: String, query: String, items: Vec<PluginCard> },
+    PluginJobDone { id: String, ticket: u64, action: String, response: String },
     SettingsThumbnails {
         directory: PathBuf,
         images: Vec<(PathBuf, u32, u32, Arc<[u8]>)>,
@@ -515,6 +519,8 @@ pub enum ShellAction {
     SettingsRefreshStatus,
     SettingsDoctor,
     SettingsLoadThumbnails(PathBuf),
+    PluginAction { id: String, action: String, args: Vec<String> },
+    PluginSearch { id: String, query: String },
     SettingsRunCommand { cmd: String, args: Vec<String> },
     PersistSetting {
         key: String,

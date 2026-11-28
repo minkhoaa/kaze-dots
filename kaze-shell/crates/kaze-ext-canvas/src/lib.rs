@@ -405,7 +405,9 @@ impl CanvasExtension {
         state: &AppState,
     ) -> Option<SurfaceSpec> {
         let items = self.matching_widgets(CanvasLayer::Desktop, mid, &out.name, is_primary);
-        if items.is_empty() {
+        let plugin_cards = state.plugin_ui.iter().filter_map(|(id, view)| Some((id, view.desktop.as_ref()?)))
+            .take(if is_primary { 8 } else { 0 });
+        if items.is_empty() && plugin_cards.clone().next().is_none() {
             return None;
         }
         let pal = CanvasPalette::from_state(state);
@@ -447,6 +449,18 @@ impl CanvasExtension {
                 }
                 _ => {}
             }
+        }
+
+        let colors = state.palette.for_mode(state.theme_mode);
+        for (i, (id, card)) in plugin_cards.enumerate() {
+            let rect = Rect::new((out.width - 280).max(10) as f32, 24.0 + i as f32 * 53.0, 240.0, 46.0);
+            commands.push(PaintCmd::RoundedRect { rect, radius: 10.0, fill: Some(colors.surface_container_color()),
+                stroke: Some(colors.outline_variant_color()), stroke_width: 1.0 });
+            commands.push(PaintCmd::RichText { rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
+                text: card.text.clone(), color: Color::from_hex_or(&card.color, colors.on_surface_color()),
+                size: 15.0, bold: false, align: TextAlign::Center, max_lines: 2 });
+            hit_targets.push(HitTarget { rect, id: format!("canvas:plugin:{id}") });
+            input_regions.push(rect);
         }
 
         Some(SurfaceSpec {
@@ -950,6 +964,7 @@ impl KazeExtension for CanvasExtension {
             | SystemEvent::OutputRemoved { .. }
             | SystemEvent::HyprSynced { .. }
             | SystemEvent::HyprFocusedMonitor { .. }
+            | SystemEvent::PluginsChanged
             | SystemEvent::ThemeChanged(_) => {
                 self.rebuild_and_sync(ctx);
                 DirtyFlags::CANVAS
@@ -1020,7 +1035,12 @@ impl KazeExtension for CanvasExtension {
                 y,
             } if surface_id.starts_with(DESKTOP_ID_PREFIX) && *button == PointerButton::Left => {
                 let _ = (x, y);
-                if let Some(wid) = target_id.strip_prefix("canvas:quick:") {
+                if let Some(id) = target_id.strip_prefix("canvas:plugin:") {
+                    if let Some(card) = ctx.state.plugin_ui.get(id).and_then(|view| view.desktop.as_ref()) {
+                        let action = if card.action.is_empty() { "desktop_click".into() } else { card.action.clone() };
+                        ctx.push_action(ShellAction::PluginAction { id: id.into(), action, args: Vec::new() });
+                    }
+                } else if let Some(wid) = target_id.strip_prefix("canvas:quick:") {
                     if let Some(w) = self.widgets.iter().find(|w| w.id == wid) {
                         let cmd_raw = w
                             .command

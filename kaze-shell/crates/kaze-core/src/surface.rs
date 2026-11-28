@@ -2,6 +2,7 @@ use bitflags::bitflags;
 use std::sync::Arc;
 
 pub const SETTINGS_SURFACE: &str = "kaze-settings";
+pub const GREETER_SURFACE: &str = "kaze-greeter";
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

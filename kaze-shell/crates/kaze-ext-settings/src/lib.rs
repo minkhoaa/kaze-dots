@@ -38,6 +38,8 @@ struct SettingsView {
     directory: Option<PathBuf>,
     images: Thumbnails,
     show_images: bool,
+    show_plugins: bool,
+    plugin_count: usize,
     warnings: Vec<String>,
     diagnostics: Vec<String>,
     themes: Vec<String>,
@@ -77,6 +79,8 @@ impl SettingsView {
             directory: None,
             images: Vec::new(),
             show_images: false,
+            show_plugins: false,
+            plugin_count: 0,
             warnings: Vec::new(),
             diagnostics: Vec::new(),
             themes: Vec::new(),
@@ -96,11 +100,13 @@ impl SettingsView {
         self.edit = None;
         self.items = None;
         self.show_images = false;
+        self.show_plugins = false;
         self.details = false;
     }
 
     fn sync(&mut self, state: &AppState) {
         self.fields = fields(state, &self.focus);
+        self.plugin_count = state.plugin_info.len();
         if let Some(items) = &mut self.items {
             if let Some(field) = self
                 .fields
@@ -222,6 +228,8 @@ impl SettingsView {
     fn count(&self) -> usize {
         if self.show_images {
             self.images.len()
+        } else if self.show_plugins {
+            self.plugin_count
         } else if self.details {
             self.warnings.len() + self.diagnostics.len()
         } else if let Some(items) = &self.items {
@@ -349,6 +357,18 @@ impl SettingsView {
             if let Some(profile) = ctx.state.power_profile.available_profiles.get(index) {
                 ctx.push_action(ShellAction::SetPowerProfile(profile.clone()));
             }
+        } else if let Some((verb, plugin)) = id
+            .strip_prefix("settings:plugin:")
+            .and_then(|target| target.split_once(':'))
+        {
+            if matches!(verb, "enable" | "disable" | "reload")
+                && ctx.state.plugin_info.contains_key(plugin)
+            {
+                ctx.push_action(ShellAction::SpawnCommand {
+                    program: "kaze-shell".into(),
+                    args: vec!["plugin".into(), verb.into(), plugin.into()],
+                });
+            }
         } else if let Some(index) = number(id, "settings:remove:") {
             if let Some(items) = &self.items {
                 let mut values = items.values.clone();
@@ -370,6 +390,7 @@ impl SettingsView {
                 "settings:search" => {
                     self.search = true;
                     self.show_images = false;
+                    self.show_plugins = false;
                     self.items = None;
                     self.details = false;
                     self.edit = None;
@@ -393,9 +414,18 @@ impl SettingsView {
                     }
                 }
                 "settings:library" => self.file_library(ctx),
+                "settings:plugins" => {
+                    self.show_plugins = true;
+                    self.scroll = 0;
+                }
+                "settings:greeter" => ctx.push_action(ShellAction::SpawnCommand {
+                    program: "kaze-shell".into(),
+                    args: vec!["greeter-sync".into()],
+                }),
                 "settings:back" => {
                     self.items = None;
                     self.show_images = false;
+                    self.show_plugins = false;
                     self.details = false;
                     self.edit = None;
                     self.focus.clear();
@@ -607,6 +637,7 @@ impl KazeExtension for SettingsExtension {
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::LocaleChanged(_)
             | SystemEvent::WallpaperReady { .. } => view.sync(ctx.state),
+            SystemEvent::PluginsChanged => view.plugin_count = ctx.state.plugin_info.len(),
             SystemEvent::CalendarUpdated(_) | SystemEvent::PowerProfileChanged(_) => {}
             SystemEvent::SettingsStatus {
                 warnings,
@@ -681,7 +712,11 @@ impl KazeExtension for SettingsExtension {
                     } else if !view.query.text.is_empty() {
                         view.query.clear();
                         view.scroll = 0;
-                    } else if view.items.is_some() || view.show_images || view.details {
+                    } else if view.items.is_some()
+                        || view.show_images
+                        || view.show_plugins
+                        || view.details
+                    {
                         view.select("settings:back", ctx);
                     } else {
                         return self.close(ctx);

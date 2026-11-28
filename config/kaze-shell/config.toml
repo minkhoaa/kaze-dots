@@ -14,6 +14,13 @@ templates = ["hyprland", "foot", "gtk3", "gtk4", "btop"]
 [theming.firefox]
 enabled = false
 
+[plugins]
+enabled = true # Installed plugins are disabled until explicitly enabled.
+
+[greeter]
+enabled = false # Check the public bundle in doctor; this does not install greetd.
+# avatar = "/home/me/.face"
+
 [bar]
 enabled = true
 position = "left"

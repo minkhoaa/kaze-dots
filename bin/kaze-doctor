@@ -353,6 +353,21 @@ do
         end
     end
 
+    if has_kaze_shell then
+        local summary = fs.capture("kaze-shell doctor --offline 2>/dev/null") or ""
+        for line in summary:gmatch("[^\r\n]+") do
+            local level, detail = line:match("^%[(%u+)%]%s+(greeter%-sync:.*)$")
+            if level == "OK" then report_ok(detail)
+            elseif level == "WARN" then report_warn(detail) end
+        end
+        if not offline then
+            local plugins = fs.capture("kaze-shell plugin list 2>/dev/null") or ""
+            for line in plugins:gmatch("[^\r\n]+") do
+                if line:match("\tfaulted") then report_warn("kaze-shell: " .. line) end
+            end
+        end
+    end
+
     local noc_cfg = fs.config_dir() .. "/noctalia/config.toml"
     if cmd_exists("noctalia") and fs.file_exists(noc_cfg) then
         local ok_val = os.execute("noctalia config validate " .. fs.shell_quote(noc_cfg) .. " >/dev/null 2>&1")

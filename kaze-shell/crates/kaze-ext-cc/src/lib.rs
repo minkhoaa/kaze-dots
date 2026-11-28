@@ -30,6 +30,7 @@ const PAD_X: f32 = 14.0;
 pub struct ControlCenterExtension {
     open: bool,
     active_tab: CcTab,
+    plugin_panel: Option<String>,
     pending_power_confirm: Option<String>,
     wifi_prompt_ssid: Option<String>,
     wifi_password: TextInputState,
@@ -49,6 +50,7 @@ impl ControlCenterExtension {
         Self {
             open: false,
             active_tab: CcTab::Home,
+            plugin_panel: None,
             pending_power_confirm: None,
             wifi_prompt_ssid: None,
             wifi_password: TextInputState::new(true),
@@ -67,13 +69,13 @@ impl ControlCenterExtension {
     }
 
     fn sync_on_demand_services(&mut self, ctx: &mut ShellContext) {
-        let want_bt = self.open && self.active_tab == CcTab::Bluetooth;
+        let want_bt = self.open && self.plugin_panel.is_none() && self.active_tab == CcTab::Bluetooth;
         if want_bt != self.bt_discovery_active {
             self.bt_discovery_active = want_bt;
             ctx.push_action(ShellAction::BluetoothSetDiscovery(want_bt));
         }
 
-        let want_sysmon = self.open && self.active_tab == CcTab::Sysmon;
+        let want_sysmon = self.open && self.plugin_panel.is_none() && self.active_tab == CcTab::Sysmon;
         if want_sysmon != self.sysmon_active {
             self.sysmon_active = want_sysmon;
             ctx.push_action(ShellAction::SetSysmonSubscriber {
@@ -105,7 +107,7 @@ impl ControlCenterExtension {
     }
 
     fn set_tab(&mut self, tab: CcTab, ctx: &mut ShellContext) -> DirtyFlags {
-        if self.active_tab == tab {
+        if self.plugin_panel.take().is_none() && self.active_tab == tab {
             return DirtyFlags::NONE;
         }
         self.active_tab = tab;
@@ -125,13 +127,15 @@ impl ControlCenterExtension {
             self.cached_spec = None;
             return;
         }
-        self.cached_spec = Some(build_cc_surface(
+        let mut spec = build_cc_surface(
             state,
             self.active_tab,
             self.pending_power_confirm.as_deref(),
             self.wifi_prompt_ssid.as_deref(),
             &self.wifi_password,
-        ));
+        );
+        append_plugin_cards(&mut spec, state, self.active_tab, self.plugin_panel.as_deref());
+        self.cached_spec = Some(spec);
     }
 
     fn handle_slider(&self, target_id: &str, x: f32, ctx: &mut ShellContext) -> DirtyFlags {
@@ -166,6 +170,24 @@ impl ControlCenterExtension {
             return DirtyFlags::NONE;
         }
 
+        if let Some(id) = target_id.strip_prefix("cc:plugin:tab:") {
+            if ctx.state.plugin_ui.get(id).is_some_and(|view| view.panel.is_some()) {
+                self.plugin_panel = Some(id.into());
+                self.sync_on_demand_services(ctx);
+                self.rebuild(ctx.state);
+                return DirtyFlags::CC;
+            }
+        }
+        if let Some((kind, id)) = target_id.strip_prefix("cc:plugin:").and_then(|target| target.split_once(':')) {
+            if let Some(view) = ctx.state.plugin_ui.get(id) {
+                let card = if kind == "panel" { &view.panel } else { &view.shortcut };
+                if let Some(card) = card {
+                    let action = if card.action.is_empty() { kind.into() } else { card.action.clone() };
+                    ctx.push_action(ShellAction::PluginAction { id: id.into(), action, args: Vec::new() });
+                }
+            }
+            return DirtyFlags::NONE;
+        }
         if let Some(tab_name) = target_id.strip_prefix("cc:tab:") {
             if let Some(tab) = CcTab::from_name(tab_name) {
                 return self.set_tab(tab, ctx);
@@ -486,6 +508,14 @@ impl KazeExtension for ControlCenterExtension {
                     DirtyFlags::NONE
                 }
             }
+            SystemEvent::PluginsChanged => {
+                if self.plugin_panel.as_ref().is_some_and(|id| ctx.state.plugin_ui.get(id).is_none_or(|view| view.panel.is_none())) {
+                    self.plugin_panel = None;
+                }
+                self.sync_on_demand_services(ctx);
+                self.rebuild(ctx.state);
+                if self.open { DirtyFlags::CC } else { DirtyFlags::NONE }
+            }
             SystemEvent::NetworkChanged(_)
             | SystemEvent::BluetoothChanged(_)
             | SystemEvent::AudioChanged { .. }
@@ -577,6 +607,43 @@ impl KazeExtension for ControlCenterExtension {
     fn surfaces(&self) -> Vec<SurfaceSpec> {
         self.cached_spec.clone().into_iter().collect()
     }
+}
+
+fn append_plugin_cards(spec: &mut SurfaceSpec, state: &AppState, tab: CcTab, selected: Option<&str>) {
+    let palette = state.palette.for_mode(state.theme_mode);
+    let x = tabs::sidebar_width(state) + PAD_X;
+    let w = (spec.width as f32 - x - PAD_X).max(120.0);
+    let mut y = spec.height as f32;
+    if let Some((id, card)) = selected.and_then(|id| Some((id, state.plugin_ui.get(id)?.panel.as_ref()?))) {
+        spec.commands.clear();
+        spec.hit_targets.clear();
+        y = 16.0;
+        append_plugin_row(spec, palette, Rect::new(x, y, w, 36.0), "Home".into(), "cc:tab:home".into(), None);
+        y += 44.0;
+        append_plugin_row(spec, palette, Rect::new(x, y, w, 60.0), card.text.clone(), format!("cc:plugin:panel:{id}"), Some(&card.color));
+        y += 68.0;
+    } else if tab == CcTab::Home {
+        for (id, view) in state.plugin_ui.iter().take(6) {
+            if let Some(card) = &view.shortcut {
+                append_plugin_row(spec, palette, Rect::new(x, y, w, 30.0), card.text.clone(), format!("cc:plugin:shortcut:{id}"), Some(&card.color));
+                y += 36.0;
+            }
+        }
+    }
+    for (id, _) in state.plugin_ui.iter().filter(|(_, view)| view.panel.is_some()).take(6) {
+        append_plugin_row(spec, palette, Rect::new(x, y, w, 30.0), format!("+ {id}"), format!("cc:plugin:tab:{id}"), None);
+        y += 36.0;
+    }
+    spec.height = y.ceil() as u32;
+}
+
+fn append_plugin_row(spec: &mut SurfaceSpec, palette: &kaze_core::PaletteColors, rect: Rect,
+    text: String, id: String, color: Option<&str>) {
+    spec.commands.push(PaintCmd::RoundedRect { rect, radius: 8.0, fill: Some(palette.surface_container_color()),
+        stroke: Some(palette.outline_variant_color()), stroke_width: 1.0 });
+    spec.commands.push(PaintCmd::RichText { rect, text, color: kaze_core::Color::from_hex_or(color.unwrap_or(""), palette.on_surface_color()),
+        size: 13.0, bold: false, align: TextAlign::Center, max_lines: 2 });
+    spec.hit_targets.push(kaze_core::HitTarget { rect, id });
 }
 
 fn build_cc_surface(

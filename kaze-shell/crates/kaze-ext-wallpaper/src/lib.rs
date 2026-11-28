@@ -279,6 +279,13 @@ fn wallpaper_source_exists(path: &Path) -> bool {
     decode::solid_color(path).is_ok_and(|color| color.is_some()) || path.is_file()
 }
 
+pub fn load_public_image(path: &Path) -> Result<DynamicImage, String> {
+    if let Some(color) = decode::solid_color(path)? {
+        return Ok(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([color.r, color.g, color.b, 255]))));
+    }
+    decode::decode(path)
+}
+
 pub fn wallpaper_thumbnail(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let mut image = decode::decode(path)?.thumbnail(144, 81).into_rgba8();
     let (width, height) = image.dimensions();

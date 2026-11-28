@@ -27,11 +27,13 @@ while (( $# )); do
             screenshot_out=${2:-}
             shift ;;
         --stage)
-            if [[ ${2:-} != 5L && ${2:-} != 5M ]]; then echo '--stage accepts 5L or 5M.' >&2; exit 2; fi
-            stage=$2
+            case ${2:-} in
+                5L|5M|5N) stage=$2 ;;
+                *) echo '--stage accepts 5L, 5M or 5N.' >&2; exit 2 ;;
+            esac
             shift ;;
         -h|--help)
-            echo "Usage: $0 [--samples N] [--screenshot PATH] [--stage 5L|5M]"
+            echo "Usage: $0 [--samples N] [--screenshot PATH] [--stage 5L|5M|5N]"
             exit 0 ;;
         *)
             echo "Unknown option: $1" >&2
@@ -118,7 +120,7 @@ stop_vm
 
 bench_status=0
 cold_args=()
-if [[ $stage == 5M ]]; then cold_args+=(--qmp); fi
+if [[ $stage == 5M || $stage == 5N ]]; then cold_args+=(--qmp); fi
 if (( samples > 0 )); then
     for (( i=1; i<=samples; i++ )); do
         stop_vm
@@ -859,7 +861,14 @@ if ! command -v grim >/dev/null; then
 fi
 GUEST
 
-if [[ $stage == 5M ]]; then
+if [[ $stage == 5N ]]; then
+    echo "==> [Stage 5N] Plugin isolation and mock greetd"
+    # shellcheck source=tests/vm/stage_5n.sh
+    source "$REPO_DIR/tests/vm/stage_5n.sh"
+    check_stage_5n
+    principal=shot-5n-greeter.png
+    shots=("$principal" shot-5n-plugin.png)
+elif [[ $stage == 5M ]]; then
     echo "==> [Stage 5M] Settings window, edits and retained resources"
     # shellcheck source=tests/vm/stage_5m.sh
     source "$REPO_DIR/tests/vm/stage_5m.sh"

@@ -1166,6 +1166,23 @@ impl Default for CanvasConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginConfig {
+    pub enabled: bool,
+}
+
+impl Default for PluginConfig {
+    fn default() -> Self { Self { enabled: true } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GreeterConfig {
+    pub enabled: bool,
+    pub avatar: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
@@ -1201,6 +1218,8 @@ pub struct Config {
     pub screentime: ScreenTimeConfig,
     pub calendar: CalendarConfig,
     pub canvas: CanvasConfig,
+    pub plugins: PluginConfig,
+    pub greeter: GreeterConfig,
     pub widget: BTreeMap<String, WidgetInstanceConfig>,
 }
 

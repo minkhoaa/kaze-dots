@@ -505,6 +505,14 @@ function M.build(cfg)
             cmd = "kaze-shell msg settings-toggle",
         },
         {
+            group = "Desktop",
+            chord = "SUPER + ALT + Comma",
+            display = "Super + Alt + ,",
+            desc = "Reload installed plugins",
+            kind = "exec",
+            cmd = "kaze-shell plugin reload all",
+        },
+        {
             group = "Windows",
             chord = "SUPER + CTRL + Comma",
             display = "Super + Ctrl + ,",

@@ -532,6 +532,7 @@ impl KazeExtension for BarExtension {
                 DirtyFlags::BAR
             }
             SystemEvent::HyprConnectionChanged { .. }
+            | SystemEvent::PluginsChanged
             | SystemEvent::ClockTick(_)
             | SystemEvent::NetworkChanged(_)
             | SystemEvent::BluetoothChanged(_)
@@ -658,6 +659,19 @@ impl KazeExtension for BarExtension {
                     .unwrap_or_default()
                     .to_string();
 
+                if let Some(id) = target_id.strip_prefix("plugin:") {
+                    match button {
+                        PointerButton::Middle => ctx.push_action(ShellAction::SettingsOpen("system".into())),
+                        PointerButton::Left | PointerButton::Right => {
+                            if let Some(card) = ctx.state.plugin_ui.get(id).and_then(|view| view.bar.as_ref()) {
+                                let action = if card.action.is_empty() { "bar_click".into() } else { card.action.clone() };
+                                let button = if *button == PointerButton::Left { "left" } else { "right" };
+                                ctx.push_action(ShellAction::PluginAction { id: id.into(), action, args: vec![button.into()] });
+                            }
+                        }
+                    }
+                    return DirtyFlags::NONE;
+                }
                 if let Some(ws_str) = target_id.strip_prefix("ws:") {
                     if *button == PointerButton::Left {
                         if let Ok(ws_id) = ws_str.parse::<i32>() {
@@ -958,7 +972,9 @@ impl KazeExtension for BarExtension {
                 }
                 let mag = if modifiers.shift { 1 } else { 5 };
                 let step = if *delta_y < 0.0 { mag } else { -mag };
-                if target_id == "vol" {
+                if let Some(id) = target_id.strip_prefix("plugin:") {
+                    ctx.push_action(ShellAction::PluginAction { id: id.into(), action: "bar_scroll".into(), args: vec![delta_y.to_string()] });
+                } else if target_id == "vol" {
                     ctx.push_action(ShellAction::AudioStepVolume(step));
                 } else if target_id == "brightness" {
                     ctx.push_action(ShellAction::BacklightStep(step));
@@ -1273,6 +1289,17 @@ fn collect_slot_visuals(
         out.extend(build_widget_visuals(state, name, output_name));
     }
     out
+}
+
+fn collect_end_slots(state: &AppState, bar: &EffectiveBar, output: &str) -> Vec<WidgetVisual> {
+    let mut slots = collect_slot_visuals(state, &bar.end_slots, output);
+    for (id, _) in state.plugin_ui.iter().filter(|(_, view)| view.bar.is_some()).take(8) {
+        let slot = format!("plugin:{id}");
+        if ![&bar.start_slots, &bar.center_slots, &bar.end_slots].into_iter().any(|slots| slots.contains(&slot)) {
+            slots.extend(build_widget_visuals(state, &slot, output));
+        }
+    }
+    slots
 }
 
 fn push_widget_visual(
@@ -1599,7 +1626,7 @@ fn build_bar_surface(
     let workspaces = collect_workspaces(state, &output.name);
     let start_slots = collect_slot_visuals(state, &bar.start_slots, &output.name);
     let center_slots = collect_slot_visuals(state, &bar.center_slots, &output.name);
-    let end_slots = collect_slot_visuals(state, &bar.end_slots, &output.name);
+    let end_slots = collect_end_slots(state, bar, &output.name);
     let has_peek = start_slots
         .iter()
         .chain(center_slots.iter())
@@ -2104,7 +2131,7 @@ fn build_island_bar_surface(
     let spacing = 4.0f32;
 
     let workspaces = collect_workspaces(state, &output.name);
-    let end_slots = collect_slot_visuals(state, &bar.end_slots, &output.name);
+    let end_slots = collect_end_slots(state, bar, &output.name);
 
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();

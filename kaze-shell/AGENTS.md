@@ -39,6 +39,15 @@
 - Use the [validated overlay transaction](crates/kaze-core/src/config/settings.rs) for GUI edits,
   reset and undo. Never write `config.toml`; slider previews stay in memory until the 150 ms timer.
 
+## Plugins and greeter
+
+- [Luau plugins](crates/kaze-plugin-rt/) use one demand-started worker and bounded channels.
+  Grant declared capabilities explicitly with `plugin enable ID --grant ...`; never call blocking host APIs in a VM tick.
+  Plugin fault or disable releases its timers, requests and views; offline mode cancels HTTP and exec work.
+- `greeter` uses greetd only for authentication; it does not read private session state.
+  [`greeter-sync`](crates/kaze-greeter/src/sync.rs) exports a typed public bundle and re-encoded images.
+  Provision the default public cache directory for the designated exporter; do not run sync with elevated privileges.
+
 ## Headless checks
 
 - From this directory, use `cargo fmt --all -- --check` and `cargo check --workspace --frozen`.

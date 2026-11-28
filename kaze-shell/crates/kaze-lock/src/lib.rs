@@ -1,7 +1,11 @@
 #![deny(clippy::unwrap_used)]
 
+pub mod auth_view;
 pub mod fprintd;
 pub mod pam;
+
+pub use auth_view::mask_password_bullets;
+use auth_view::{paint_auth, AuthView};
 
 use calloop::channel::{self, Sender as CalloopSender};
 use calloop::timer::{TimeoutAction, Timer};
@@ -15,7 +19,6 @@ use kaze_core::text_input::{TextInputOutcome, TextInputState};
 use kaze_core::{
     monitor_id_for, t, Anchor, AppState, CanvasWidget, ClockTime, Color, Config, EdgeInsets,
     I18nKey, KeyEvent, KeyModifiers, KeyboardMode, Layer, Locale, PaintCmd, Rect, SurfaceSpec,
-    TextAlign,
 };
 use kaze_ext_canvas::{render_lockscreen_widgets, ImageCache};
 use kaze_ui::render::Renderer;
@@ -51,7 +54,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone)]
@@ -119,11 +121,6 @@ struct CachedWallpaper {
     width: u32,
     height: u32,
     rgba_premul: Arc<[u8]>,
-}
-
-pub fn mask_password_bullets(input: &str) -> String {
-    let count = input.graphemes(true).count();
-    "\u{2022}".repeat(count)
 }
 
 pub fn compute_shake_offset(elapsed_secs: f32) -> f32 {
@@ -239,7 +236,7 @@ fn cover_scale_premul(base: &RgbaImage, out_w: u32, out_h: u32) -> Arc<[u8]> {
     Arc::<[u8]>::from(cropped.into_raw())
 }
 
-fn load_circular_avatar(path: &Path, size: u32) -> Option<Arc<[u8]>> {
+pub fn load_circular_avatar(path: &Path, size: u32) -> Option<Arc<[u8]>> {
     let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let decoded = reader.decode().ok()?;
     let resized = decoded
@@ -426,117 +423,16 @@ impl LockWorkerState {
             .map(|t| compute_shake_offset(t.elapsed().as_secs_f32()))
             .unwrap_or(0.0);
 
-        let clock_str = self.clock.format_hh_mm();
-        commands.push(PaintCmd::Text {
-            rect: Rect::new(0.0, (lh * 0.16).max(40.0), lw, 88.0),
-            text: clock_str,
-            color: Color::rgba(235, 238, 245, 255),
-            size: 72.0,
-            bold: true,
-            align: TextAlign::Center,
-        });
-
-        let card_w = 380.0_f32.min((lw - 48.0).max(260.0));
-        let card_h = 250.0_f32;
-        let card_x = (lw - card_w) * 0.5 + shake_dx;
-        let card_y = (lh - card_h) * 0.52;
-
-        commands.push(PaintCmd::RoundedRect {
-            rect: Rect::new(card_x, card_y, card_w, card_h),
-            radius: 20.0,
-            fill: Some(Color::rgba(22, 22, 30, 225)),
-            stroke: Some(if self.error_message.is_some() {
-                Color::rgba(232, 85, 85, 255)
-            } else {
-                Color::rgba(255, 255, 255, 34)
-            }),
-            stroke_width: 1.5,
-        });
-
-        let avatar_size = 56.0_f32;
-        let avatar_x = card_x + (card_w - avatar_size) * 0.5;
-        let avatar_y = card_y + 20.0;
-        if let Some((img_sz, ref rgba)) = self.avatar_premul {
-            commands.push(PaintCmd::Image {
-                rect: Rect::new(avatar_x, avatar_y, avatar_size, avatar_size),
-                width: img_sz,
-                height: img_sz,
-                rgba_premul: Arc::clone(rgba),
-            });
-        } else {
-            commands.push(PaintCmd::Circle {
-                cx: avatar_x + avatar_size * 0.5,
-                cy: avatar_y + avatar_size * 0.5,
-                radius: avatar_size * 0.5,
-                fill: Color::rgba(122, 162, 247, 255),
-            });
-            commands.push(PaintCmd::RichText {
-                rect: Rect::new(avatar_x, avatar_y, avatar_size, avatar_size),
-                text: self.initials.clone(),
-                color: Color::rgba(22, 22, 30, 255),
-                size: 20.0,
-                bold: true,
-                align: TextAlign::Center,
-                max_lines: 1,
-            });
-        }
-
         let display_name = if self.cfg.real_name.trim().is_empty() {
             &self.cfg.username
         } else {
             &self.cfg.real_name
         };
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(
-                card_x + 16.0,
-                avatar_y + avatar_size + 10.0,
-                card_w - 32.0,
-                26.0,
-            ),
-            text: display_name.to_string(),
-            color: Color::rgba(235, 238, 245, 255),
-            size: 16.0,
-            bold: true,
-            align: TextAlign::Center,
-            max_lines: 1,
-        });
-
-        let field_x = card_x + 24.0;
-        let field_y = card_y + 128.0;
-        let field_w = card_w - 48.0;
-        let field_h = 40.0;
-        commands.push(PaintCmd::RoundedRect {
-            rect: Rect::new(field_x, field_y, field_w, field_h),
-            radius: 10.0,
-            fill: Some(Color::rgba(36, 36, 50, 240)),
-            stroke: Some(Color::rgba(140, 168, 255, 110)),
-            stroke_width: 1.0,
-        });
-
-        let masked = mask_password_bullets(&self.input.text);
-        let cursor_graphemes = self.input.text[..self.input.cursor.min(self.input.text.len())]
-            .graphemes(true)
-            .count();
         let placeholder = if self.authenticating {
-            t(self.cfg.locale, I18nKey::LockUnlocking).to_string()
+            t(self.cfg.locale, I18nKey::LockUnlocking)
         } else {
-            t(self.cfg.locale, I18nKey::LockPasswordPlaceholder).to_string()
+            t(self.cfg.locale, I18nKey::LockPasswordPlaceholder)
         };
-        commands.push(PaintCmd::TextInputField {
-            rect: Rect::new(field_x + 12.0, field_y, field_w - 24.0, field_h),
-            text: masked,
-            preedit: String::new(),
-            cursor_byte: cursor_graphemes * 3,
-            selection: None,
-            placeholder,
-            password_mode: true,
-            color: Color::rgba(238, 241, 248, 255),
-            preedit_color: Color::rgba(122, 162, 247, 255),
-            selection_color: Color::rgba(122, 162, 247, 90),
-            placeholder_color: Color::rgba(200, 204, 220, 120),
-            size: 15.0,
-        });
-
         let status_text = if let Some(ref err) = self.error_message {
             err.clone()
         } else {
@@ -552,21 +448,12 @@ impl LockWorkerState {
             }
             flags.join("  •  ")
         };
-        if !status_text.is_empty() {
-            commands.push(PaintCmd::RichText {
-                rect: Rect::new(card_x + 16.0, field_y + field_h + 12.0, card_w - 32.0, 24.0),
-                text: status_text,
-                color: if self.error_message.is_some() {
-                    Color::rgba(243, 139, 168, 255)
-                } else {
-                    Color::rgba(200, 205, 220, 180)
-                },
-                size: 12.5,
-                bold: false,
-                align: TextAlign::Center,
-                max_lines: 1,
-            });
-        }
+        paint_auth(&mut commands, AuthView {
+            width: lw, height: lh, corner_radius: 20.0, dx: shake_dx, clock: self.clock,
+            display_name, initials: &self.initials, avatar: self.avatar_premul.as_ref(),
+            input: &self.input, placeholder, message: &status_text, error: self.error_message.is_some(),
+            colors: &kaze_core::greeter::GreeterColors::default(),
+        });
 
         SurfaceSpec {
             id: "lock:screen".into(),

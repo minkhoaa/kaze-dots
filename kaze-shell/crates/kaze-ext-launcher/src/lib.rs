@@ -45,6 +45,7 @@ enum ItemKind {
     Emoji(String),
     Panel(&'static str),
     Wallpaper(PathBuf),
+    Plugin { id: String, action: String },
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +128,8 @@ pub struct LauncherExtension {
     grid_mode: bool,
     input: TextInputState,
     filtered: Vec<FilteredItem>,
+    plugin_query: Option<(String, String)>,
+    plugin_matches: Vec<kaze_core::plugin::PluginCard>,
     selected: usize,
     scroll_offset: usize,
     cached_spec: Option<SurfaceSpec>,
@@ -165,6 +168,8 @@ impl LauncherExtension {
             grid_mode: false,
             input: TextInputState::new(false),
             filtered: Vec::new(),
+            plugin_query: None,
+            plugin_matches: Vec::new(),
             selected: 0,
             scroll_offset: 0,
             cached_spec: None,
@@ -251,6 +256,21 @@ impl LauncherExtension {
         }
     }
 
+    fn refresh_plugin_query(&mut self, ctx: &mut ShellContext) {
+        let input = self.effective_query();
+        let query = if self.mode == LauncherMode::Apps {
+            let (prefix, query) = input.trim().split_once(char::is_whitespace).unwrap_or((input.trim(), ""));
+            ctx.state.plugin_ui.iter().find_map(|(id, view)| (view.prefix.as_deref() == Some(prefix))
+                .then(|| (id.clone(), query.trim().chars().take(256).collect::<String>())))
+        } else { None };
+        if self.plugin_query == query { return; }
+        self.plugin_matches.clear();
+        self.plugin_query = query;
+        if let Some((id, query)) = &self.plugin_query {
+            ctx.push_action(ShellAction::PluginSearch { id: id.clone(), query: query.clone() });
+        }
+    }
+
     fn refilter(&mut self, state: &AppState) {
         let max_rows = state.config.launcher.max_rows;
         let q = self.effective_query();
@@ -276,7 +296,12 @@ impl LauncherExtension {
             }
             LauncherMode::Apps => {
                 let enabled = |provider| state.config.launcher.providers.contains(&provider);
-                if let Some(sub) = trimmed.strip_prefix("/emoji").filter(|_| enabled(LauncherProvider::Emoji)) {
+                if let Some((id, _)) = &self.plugin_query {
+                    self.filtered.extend(self.plugin_matches.iter().map(|card| FilteredItem {
+                        kind: ItemKind::Plugin { id: id.clone(), action: card.action.clone() },
+                        title: card.text.clone(), subtitle: card.tooltip.clone(), score: 0,
+                    }));
+                } else if let Some(sub) = trimmed.strip_prefix("/emoji").filter(|_| enabled(LauncherProvider::Emoji)) {
                     for (entry, score) in search_emojis(sub.trim(), &self.recent_emojis) {
                         self.filtered.push(FilteredItem {
                             kind: ItemKind::Emoji(entry.glyph.to_string()),
@@ -420,6 +445,9 @@ impl LauncherExtension {
         self.scroll_offset = 0;
         self.refilter(ctx.state);
         self.rebuild(ctx.state);
+        self.refresh_plugin_query(ctx);
+        self.refilter(ctx.state);
+        self.rebuild(ctx.state);
         DirtyFlags::LAUNCHER | DirtyFlags::LAYOUT
     }
 
@@ -450,6 +478,8 @@ impl LauncherExtension {
         self.selected = 0;
         self.scroll_offset = 0;
         self.cached_spec = None;
+        self.plugin_query = None;
+        self.plugin_matches.clear();
         if was_dmenu {
             ctx.push_action(ShellAction::DmenuReply { selected: None });
         }
@@ -508,6 +538,13 @@ impl LauncherExtension {
                     return DirtyFlags::NONE;
                 }
                 ctx.push_action(ShellAction::SetClipboardText(copy_value));
+                self.close_cancel(ctx)
+            }
+            ItemKind::Plugin { id, action } => {
+                ctx.push_action(ShellAction::PluginAction {
+                    id, action: if action.is_empty() { "launcher_activate".into() } else { action },
+                    args: vec![chosen.title],
+                });
                 self.close_cancel(ctx)
             }
             ItemKind::Emoji(glyph) => {
@@ -692,6 +729,7 @@ impl LauncherExtension {
                 }
                 TextInputOutcome::Changed => {
                     self.selected = 0;
+                    self.refresh_plugin_query(ctx);
                     self.refilter(ctx.state);
                     self.rebuild(ctx.state);
                     DirtyFlags::LAUNCHER
@@ -714,6 +752,7 @@ impl LauncherExtension {
         ) {
             self.selected = 0;
         }
+        self.refresh_plugin_query(ctx);
         self.refilter(ctx.state);
         self.rebuild(ctx.state);
         DirtyFlags::LAUNCHER
@@ -806,6 +845,18 @@ impl KazeExtension for LauncherExtension {
             {
                 self.close_cancel(ctx)
             }
+            SystemEvent::PluginsChanged if self.is_open() => {
+                self.refresh_plugin_query(ctx);
+                self.refilter(ctx.state);
+                self.rebuild(ctx.state);
+                DirtyFlags::LAUNCHER
+            }
+            SystemEvent::PluginMatches { id, query, items } if self.is_open() && self.plugin_query.as_ref().is_some_and(|(i, q)| id == i && query == q) => {
+                self.plugin_matches.clone_from(items);
+                self.refilter(ctx.state);
+                self.rebuild(ctx.state);
+                DirtyFlags::LAUNCHER
+            }
             SystemEvent::ApplicationsChanged => {
                 self.apps_dirty = true;
                 if matches!(self.mode, LauncherMode::Apps) {
@@ -821,6 +872,7 @@ impl KazeExtension for LauncherExtension {
             {
                 if self.input.paste_text(text) {
                     self.selected = 0;
+                    self.refresh_plugin_query(ctx);
                     self.refilter(ctx.state);
                     self.rebuild(ctx.state);
                     DirtyFlags::LAUNCHER
@@ -912,6 +964,7 @@ impl KazeExtension for LauncherExtension {
                 if let Some(q) = args.first() {
                     self.input.set_text(q);
                     self.selected = 0;
+                    self.refresh_plugin_query(ctx);
                     self.refilter(ctx.state);
                 }
                 let dirty = self.activate_selected(ctx);

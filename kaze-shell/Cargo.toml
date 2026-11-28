@@ -26,6 +26,8 @@ members = [
     "crates/kaze-ext-polkit",
     "crates/kaze-ext-capture",
     "crates/kaze-lock",
+    "crates/kaze-plugin-rt",
+    "crates/kaze-greeter",
     "crates/kaze-cli",
 ]
 
@@ -92,6 +94,8 @@ kaze-ext-settings = { path = "crates/kaze-ext-settings" }
 kaze-ext-polkit = { path = "crates/kaze-ext-polkit" }
 kaze-ext-capture = { path = "crates/kaze-ext-capture" }
 kaze-lock = { path = "crates/kaze-lock" }
+kaze-plugin-rt = { path = "crates/kaze-plugin-rt" }
+kaze-greeter = { path = "crates/kaze-greeter" }
 
 # Keep variables inspectable in our crates; keep source locations in dependencies.
 [profile.dev.package."*"]
@@ -101,4 +105,3 @@ debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "abort"

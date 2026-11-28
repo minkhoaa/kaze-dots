@@ -284,11 +284,12 @@ impl UiState {
             .outputs_by_obj
             .get(self.output_obj_by_name.get(output)?)?
             .wl_output;
+        let shell = self.layer_shell.as_ref()?;
         let wl_surface = self.compositor_state.create_surface(&self.qh);
         if pass_through {
             apply_input_regions(&self.compositor_state, &wl_surface, Some(&[]));
         }
-        let layer = self.layer_shell.create_layer_surface(
+        let layer = shell.create_layer_surface(
             &self.qh,
             wl_surface,
             Layer::Background,

@@ -324,6 +324,8 @@ impl SettingsView {
         let title = if self.show_images {
             ui.translate(("Wallpaper library", "Thư viện hình nền"))
                 .into()
+        } else if self.show_plugins {
+            ui.translate(("Plugin Manager", "Quản lý plugin")).into()
         } else if self.details {
             ui.translate(("Warnings and diagnostics", "Cảnh báo và chẩn đoán"))
                 .into()
@@ -361,8 +363,11 @@ impl SettingsView {
             );
             y += 36.0;
         }
-        let detail =
-            !self.focus.is_empty() || self.show_images || self.items.is_some() || self.details;
+        let detail = !self.focus.is_empty()
+            || self.show_images
+            || self.show_plugins
+            || self.items.is_some()
+            || self.details;
         if !searching && detail {
             ui.button(
                 Rect::new(x, y, 91.0, 32.0),
@@ -388,6 +393,7 @@ impl SettingsView {
         if !searching
             && self.items.is_none()
             && !self.show_images
+            && !self.show_plugins
             && !self.details
             && self.edit.is_none()
             && self.focus.is_empty()
@@ -411,14 +417,16 @@ impl SettingsView {
                 )],
                 "idle" => &[("settings:session", ("Session menu", "Tùy chọn phiên"))],
                 "system" => &[
+                    ("settings:plugins", ("Plugin Manager", "Quản lý plugin")),
+                    ("settings:greeter", ("Sync greeter", "Đồng bộ đăng nhập")),
                     ("settings:details", ("Diagnostics", "Chẩn đoán")),
-                    ("settings:retry", ("Check again", "Kiểm tra lại")),
                 ],
                 _ => &[],
             };
             for (index, (id, title)) in actions.iter().enumerate() {
+                let button_w = (content_w / actions.len() as f32).min(154.0);
                 ui.button(
-                    Rect::new(x + index as f32 * 154.0, y, 146.0, 32.0),
+                    Rect::new(x + index as f32 * button_w, y, button_w - 8.0, 32.0),
                     *id,
                     ui.translate(*title),
                     false,
@@ -637,6 +645,65 @@ impl SettingsView {
                 ui.text(
                     Rect::new(x, y, content_w, 37.0),
                     ui.translate(("No wallpaper previews available", "Chưa có ảnh xem trước")),
+                    ui.muted,
+                    13.0,
+                    false,
+                    TextAlign::Left,
+                );
+            }
+        } else if self.show_plugins {
+            for (index, (id, plugin)) in state
+                .plugin_info
+                .iter()
+                .skip(self.scroll)
+                .take(count)
+                .enumerate()
+            {
+                use kaze_core::plugin::PluginStatus::*;
+                let at = y + index as f32 * (row_h + 6.0);
+                let (status, verb) = match &plugin.status {
+                    Disabled => ("Disabled".into(), "enable"),
+                    Running => ("Running".into(), "disable"),
+                    Loading => ("Loading".into(), "disable"),
+                    Faulted { reason } => (format!("Faulted: {reason}"), "disable"),
+                };
+                ui.text(
+                    Rect::new(x, at, content_w - 185.0, 23.0),
+                    format!("{id} {}", plugin.version),
+                    ui.fg,
+                    14.0,
+                    true,
+                    TextAlign::Left,
+                );
+                ui.text(
+                    Rect::new(x, at + 22.0, content_w - 185.0, 24.0),
+                    status,
+                    ui.muted,
+                    11.0,
+                    false,
+                    TextAlign::Left,
+                );
+                ui.button(
+                    Rect::new(x + content_w - 179.0, at, 87.0, 34.0),
+                    format!("settings:plugin:{verb}:{id}"),
+                    if verb == "enable" {
+                        ui.translate(("Enable", "Bật"))
+                    } else {
+                        ui.translate(("Disable", "Tắt"))
+                    },
+                    false,
+                );
+                ui.button(
+                    Rect::new(x + content_w - 85.0, at, 85.0, 34.0),
+                    format!("settings:plugin:reload:{id}"),
+                    ui.translate(("Reload", "Tải lại")),
+                    false,
+                );
+            }
+            if self.plugin_count == 0 {
+                ui.text(
+                    Rect::new(x, y, content_w, 33.0),
+                    ui.translate(("No plugins installed", "Chưa cài plugin")),
                     ui.muted,
                     13.0,
                     false,
