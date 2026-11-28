@@ -16,6 +16,8 @@ fn print_usage() {
         "kaze-shell {}\n\n\
 Usage:\n\
   kaze-shell daemon [--config PATH]\n\
+  kaze-shell firefox-native-host\n\
+  kaze-shell theme <list|set|apply|undo> [args...]\n\
   kaze-shell lock-worker [OPTIONS]\n\
   kaze-shell dmenu [-p|--prompt TEXT]\n\
   kaze-shell msg <command> [args...]\n\
@@ -39,8 +41,9 @@ IPC Commands (via `kaze-shell msg`):\n\
   cc-toggle | cc-open | cc-close    Toggle, open, or close Control Center\n\
   clipboard-toggle                  Toggle Clipboard History overlay (cliphist)\n\
   tray-list | tray-open-menu [id]   Inspect SNI tray items or open DBusMenu popup\n\
-  wallpaper-set <path>              Set wallpaper & extract dynamic Dark/Light theme\n\
+  wallpaper-set <path|color:#RRGGBB>              Set wallpaper & extract dynamic Dark/Light theme\n\
   wallpaper-next | wallpaper-clear  Cycle or clear wallpaper background\n\
+  wallpaper-transition <fx> | overview-backdrop <on|off|toggle>\n\
   nightlight-toggle | nightlight-set <on|off|K>\n\
   caffeine-toggle | caffeine-set <on|off>
   inhibit                           Toggle idle/sleep caffeine inhibitor
@@ -49,7 +52,7 @@ IPC Commands (via `kaze-shell msg`):\n\
   capture <full|output|region|window> [--save-only PATH] [--geom-only]
   color-picker [hex|rgb|hsl|oklch]  Pick screen color to native clipboard\n\
   theme-mode-toggle                 Toggle Dark/Light mode & regenerate templates\n\
-  templates-apply                   Regenerate Hyprland, Foot, GTK3/4, btop themes\n\
+  theme-list | theme-set <name|dynamic> | theme-apply | theme-undo <id>\n\
   display-status <mode> [detail]    Update Display Slot dot (idle|present|virtual-share|virtual-control|recording)\n\
   volume-up [step]                  Raise default sink volume (default 5%)\n\
   volume-down [step]                Lower default sink volume (default 5%)\n\
@@ -77,6 +80,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
+    if kaze_ext_theming::firefox::is_browser_invocation(&args) {
+        return run_firefox_host();
+    }
+
     match subcmd {
         "-h" | "--help" | "help" => {
             print_usage();
@@ -86,6 +93,8 @@ fn main() -> ExitCode {
             println!("kaze-shell {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        "firefox-native-host" if args.len() == 1 => run_firefox_host(),
+        "theme" => run_theme_cmd(&args[1..]),
         "daemon" => run_daemon_cmd(&args[1..]),
         "lock-worker" => run_lock_worker_cmd(&args[1..]),
         "dmenu" => run_dmenu_cmd(&args[1..]),
@@ -100,6 +109,27 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn run_firefox_host() -> ExitCode {
+    match kaze_ext_theming::firefox::run_native_host() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("kaze-shell firefox-native-host: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_theme_cmd(args: &[String]) -> ExitCode {
+    let Some(action @ ("list" | "set" | "apply" | "undo")) = args.first().map(String::as_str)
+    else {
+        eprintln!("Usage: kaze-shell theme <list|set|apply|undo> [args...]");
+        return ExitCode::from(2);
+    };
+    let mut request = vec![format!("theme-{action}")];
+    request.extend_from_slice(&args[1..]);
+    run_msg_cmd(&request)
 }
 
 fn run_inspect_cmd(args: &[String]) -> ExitCode {
@@ -492,6 +522,11 @@ fn run_msg_cmd(args: &[String]) -> ExitCode {
 
     let send_res = if cmd == "capture" && rest.iter().any(|a| a == "--geom-only") {
         send_request_with_timeout(&sock, &req, None)
+    } else if matches!(
+        cmd.as_str(),
+        "templates-apply" | "theme-apply" | "theme-undo"
+    ) {
+        send_request_with_timeout(&sock, &req, Some(std::time::Duration::from_secs(120)))
     } else if cmd == "capture" && rest.iter().any(|a| a == "--save-only") {
         send_request_with_timeout(&sock, &req, Some(std::time::Duration::from_secs(10)))
     } else {

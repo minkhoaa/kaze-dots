@@ -10,3 +10,4 @@ workspace = true
 [dependencies]
 image.workspace = true
 kaze-core.workspace = true
+libc.workspace = true

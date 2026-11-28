@@ -202,9 +202,9 @@ impl HyprClient {
         parse_snapshot(&monitors_raw, &workspaces_raw, &active_raw)
     }
 
-    pub fn clients(&self) -> Result<Vec<WindowGeometry>, HyprError> {
+    pub fn clients(&self, monitors: &[MonitorState]) -> Result<Vec<WindowGeometry>, HyprError> {
         let raw = self.request("j/clients")?;
-        parse_clients(&raw)
+        parse_clients(&raw, monitors)
     }
 
     pub fn active_window_address(&self) -> Option<String> {
@@ -346,7 +346,10 @@ fn is_fullscreen_val(val: &serde_json::Value) -> bool {
     }
 }
 
-pub fn parse_clients(clients_json: &str) -> Result<Vec<WindowGeometry>, HyprError> {
+fn parse_clients(
+    clients_json: &str,
+    monitors: &[MonitorState],
+) -> Result<Vec<WindowGeometry>, HyprError> {
     let raw: Vec<RawClient> = serde_json::from_str(clients_json)?;
     Ok(raw
         .into_iter()
@@ -361,7 +364,11 @@ pub fn parse_clients(clients_json: &str) -> Result<Vec<WindowGeometry>, HyprErro
                 workspace_id: c.workspace.id,
                 monitor: match c.monitor {
                     serde_json::Value::String(s) => s,
-                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Number(n) => monitors
+                        .iter()
+                        .find(|m| Some(i64::from(m.id)) == n.as_i64())
+                        .map(|m| m.name.clone())
+                        .unwrap_or_default(),
                     _ => String::new(),
                 },
                 x: c.at[0],
@@ -680,6 +687,27 @@ mod tests {
         assert_eq!(snap.active_workspace_id, 2);
         assert_eq!(snap.workspaces.len(), 2);
         assert_eq!(snap.workspaces[1].windows, 0);
+    }
+
+    #[test]
+    fn resolves_numeric_client_monitor_to_output_name() {
+        let monitors = parse_snapshot(r#"[{"id":7,"name":"DP-1"}]"#, "[]", "{}")
+            .expect("monitor snapshot")
+            .monitors;
+        let windows = parse_clients(
+            r#"[
+                {"monitor":7,"fullscreen":2,"mapped":true,"size":[1920,1080]},
+                {"monitor":"DP-2","fullscreen":true,"mapped":true,"size":[640,480]},
+                {"monitor":-1,"mapped":true,"size":[640,480]}
+            ]"#,
+            &monitors,
+        )
+        .expect("client list");
+        assert_eq!(windows[0].monitor, "DP-1");
+        assert!(windows[0].fullscreen);
+        assert_eq!(windows[1].monitor, "DP-2");
+        assert!(windows[1].fullscreen);
+        assert!(windows[2].monitor.is_empty());
     }
 
     #[test]

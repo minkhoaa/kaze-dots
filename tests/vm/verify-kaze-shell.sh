@@ -16,6 +16,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 samples=1
 screenshot_out=""
+stage_5l_only=0
 while (( $# )); do
     case "$1" in
         --samples)
@@ -25,8 +26,12 @@ while (( $# )); do
         --screenshot)
             screenshot_out=${2:-}
             shift ;;
+        --stage)
+            if [[ ${2:-} != 5L ]]; then echo '--stage accepts 5L.' >&2; exit 2; fi
+            stage_5l_only=1
+            shift ;;
         -h|--help)
-            echo "Usage: $0 [--samples N] [--screenshot PATH]"
+            echo "Usage: $0 [--samples N] [--screenshot PATH] [--stage 5L]"
             exit 0 ;;
         *)
             echo "Unknown option: $1" >&2
@@ -49,7 +54,10 @@ make_overlay "$BASE_VMDIR" "$OVERLAY_PARENT/vm"
 VMDIR="$OVERLAY_PARENT/vm"
 
 cleanup() {
-    stop_vm || true
+    if ! stop_vm; then
+        echo "Leaving running guest overlay at $OVERLAY_PARENT" >&2
+        return 1
+    fi
     rm -rf -- "$OVERLAY_PARENT"
 }
 trap cleanup EXIT
@@ -124,7 +132,8 @@ else
     wait_session
 fi
 
-echo "==> [Gates 2-6] Diagnostics, Animation Zero-Idle, Multi-Layout, Island, CC, Tray, Wallpaper, Stress & Grim Shots"
+if (( ! stage_5l_only )); then
+echo "==> [Gates 2-8] Diagnostics, Animation Zero-Idle, Multi-Layout, Island, CC, Tray, Wallpaper, Stress & Screenshots"
 ssh_guest 'bash -s' <<'GUEST'
 set -euo pipefail
 trap 'rc=$?; echo "FAIL at guest line $LINENO (rc=$rc): $BASH_COMMAND" >&2; cat /tmp/mock_mpris.log /tmp/mock_sni.log 2>/dev/null || true' ERR
@@ -837,16 +846,38 @@ echo "$w2_inspect" | grep -Fq '"surface_count": 1'
 kaze-doctor
 echo "    [PASS] Gate 8: Wave 2 smoke & dormant/zero-leak checks PASS"
 GUEST
+fi
+
+echo "==> [Stage 5L] Wallpaper transitions, resource cleanup, overview, slideshow, theme hooks & Firefox host"
+ssh_guest 'bash -s' <<'GUEST'
+set -euo pipefail
+# Install the screenshot oracle only after verifying the shell without helpers.
+if ! command -v grim >/dev/null; then
+    sudo pacman -S --noconfirm --needed grim >/dev/null ||
+        sudo pacman -Sy --noconfirm --needed grim >/dev/null
+fi
+~/kaze-dots/tests/vm/in_session.sh python3 -B -u ~/kaze-dots/tests/vm/stage_5l.py
+GUEST
 
 if [[ -n "$screenshot_out" ]]; then
     mkdir -p -- "$(dirname -- "$screenshot_out")"
     shot_dir=$(dirname -- "$screenshot_out")
-    for name in shot-01-omarchy.png shot-02-island.png shot-03-swiss.png shot-04-ghost-peek.png shot-05-cc.png shot-06-tray-menu.png shot-07-canvas-edit.png; do
+    if (( ! stage_5l_only )); then
+        for name in shot-01-omarchy.png shot-02-island.png shot-03-swiss.png shot-04-ghost-peek.png shot-05-cc.png shot-06-tray-menu.png shot-07-canvas-edit.png; do
+            scp -i "$VMDIR/bench_id_ed25519" -P 22222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                "bench@127.0.0.1:/tmp/$name" "$shot_dir/$name" 2>/dev/null || true
+        done
+    fi
+    for name in shot-5l-solid.png shot-5l-overview.png shot-5l-interrupted.png; do
         scp -i "$VMDIR/bench_id_ed25519" -P 22222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            "bench@127.0.0.1:/tmp/$name" "$shot_dir/$name" 2>/dev/null || true
+            "bench@127.0.0.1:/tmp/$name" "$shot_dir/$name"
     done
-    if [[ -f "$shot_dir/shot-01-omarchy.png" && "$screenshot_out" != "$shot_dir/shot-01-omarchy.png" ]]; then
-        cp -f -- "$shot_dir/shot-01-omarchy.png" "$screenshot_out"
+    principal=shot-01-omarchy.png
+    if (( stage_5l_only )); then
+        principal=shot-5l-overview.png
+    fi
+    if [[ -f "$shot_dir/$principal" && "$screenshot_out" != "$shot_dir/$principal" ]]; then
+        cp -f -- "$shot_dir/$principal" "$screenshot_out"
     fi
 fi
 
@@ -854,4 +885,4 @@ stop_vm
 if (( bench_status )); then
     exit 1
 fi
-echo "==> ALL kaze-shell Wave 1 KVM acceptance gates PASSED."
+echo "==> All selected kaze-shell KVM acceptance gates passed."

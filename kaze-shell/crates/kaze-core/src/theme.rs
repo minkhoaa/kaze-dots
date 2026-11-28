@@ -2,11 +2,14 @@ pub use crate::config::xdg_config_home;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::state::ThemeMode;
 use crate::surface::Color;
+
+mod material;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -104,20 +107,52 @@ impl TerminalColors {
 pub struct PaletteColors {
     pub primary: String,
     pub on_primary: String,
+    #[serde(default)]
+    pub primary_container: String,
+    #[serde(default)]
+    pub on_primary_container: String,
     pub secondary: String,
     pub on_secondary: String,
+    #[serde(default)]
+    pub secondary_container: String,
+    #[serde(default)]
+    pub on_secondary_container: String,
     pub tertiary: String,
     pub on_tertiary: String,
+    #[serde(default)]
+    pub tertiary_container: String,
+    #[serde(default)]
+    pub on_tertiary_container: String,
     pub error: String,
     pub on_error: String,
+    #[serde(default)]
+    pub error_container: String,
+    #[serde(default)]
+    pub on_error_container: String,
     pub surface: String,
     pub on_surface: String,
+    #[serde(default)]
+    pub surface_dim: String,
+    #[serde(default)]
+    pub surface_bright: String,
+    #[serde(default)]
+    pub surface_container_lowest: String,
+    #[serde(default)]
+    pub surface_container_low: String,
     pub surface_container: String,
     pub on_surface_container: String,
+    #[serde(default)]
+    pub surface_container_high: String,
+    #[serde(default)]
+    pub surface_container_highest: String,
     pub surface_variant: String,
     pub on_surface_variant: String,
     pub outline: String,
     pub outline_variant: String,
+    #[serde(default)]
+    pub scrim: String,
+    #[serde(default)]
+    pub shadow: String,
     pub terminal: TerminalColors,
 }
 
@@ -147,6 +182,7 @@ impl PaletteColors {
             outline: "#54546d".into(),
             outline_variant: "#363646".into(),
             terminal: TerminalColors::kanagawa_dark(),
+            ..material::colors(Color::rgba(0x7e, 0x9c, 0xd8, 255), ThemeMode::Dark)
         }
     }
 
@@ -169,7 +205,76 @@ impl PaletteColors {
             outline: "#8a8980".into(),
             outline_variant: "#c7bc8a".into(),
             terminal: TerminalColors::kanagawa_light(),
+            ..material::colors(Color::rgba(0x4d, 0x69, 0x9b, 255), ThemeMode::Light)
         }
+    }
+
+    pub fn role(&self, name: &str) -> Option<&str> {
+        Some(match name {
+            "primary" => &self.primary,
+            "on_primary" => &self.on_primary,
+            "primary_container" => &self.primary_container,
+            "on_primary_container" => &self.on_primary_container,
+            "secondary" => &self.secondary,
+            "on_secondary" => &self.on_secondary,
+            "secondary_container" => &self.secondary_container,
+            "on_secondary_container" => &self.on_secondary_container,
+            "tertiary" => &self.tertiary,
+            "on_tertiary" => &self.on_tertiary,
+            "tertiary_container" => &self.tertiary_container,
+            "on_tertiary_container" => &self.on_tertiary_container,
+            "error" => &self.error,
+            "on_error" => &self.on_error,
+            "error_container" => &self.error_container,
+            "on_error_container" => &self.on_error_container,
+            "surface" => &self.surface,
+            "on_surface" => &self.on_surface,
+            "surface_dim" => &self.surface_dim,
+            "surface_bright" => &self.surface_bright,
+            "surface_container_lowest" => &self.surface_container_lowest,
+            "surface_container_low" => &self.surface_container_low,
+            "surface_container" => &self.surface_container,
+            "on_surface_container" => &self.on_surface_container,
+            "surface_container_high" => &self.surface_container_high,
+            "surface_container_highest" => &self.surface_container_highest,
+            "surface_variant" => &self.surface_variant,
+            "on_surface_variant" => &self.on_surface_variant,
+            "outline" => &self.outline,
+            "outline_variant" => &self.outline_variant,
+            "scrim" => &self.scrim,
+            "shadow" => &self.shadow,
+            _ => return None,
+        })
+    }
+
+    fn complete_material_roles(&mut self, mode: ThemeMode) {
+        let seed = self.primary_color();
+        let generated = material::colors(seed, mode);
+        macro_rules! fill_missing {
+            ($($role:ident),+ $(,)?) => {
+                $(if self.$role.is_empty() {
+                    self.$role = generated.$role;
+                })+
+            };
+        }
+        fill_missing!(
+            primary_container,
+            on_primary_container,
+            secondary_container,
+            on_secondary_container,
+            tertiary_container,
+            on_tertiary_container,
+            error_container,
+            on_error_container,
+            surface_dim,
+            surface_bright,
+            surface_container_lowest,
+            surface_container_low,
+            surface_container_high,
+            surface_container_highest,
+            scrim,
+            shadow,
+        );
     }
 
     pub fn color(&self, hex: &str, fallback: Color) -> Color {
@@ -247,10 +352,48 @@ impl ResolvedPalette {
         }
     }
 
+    pub fn from_seed(name: impl Into<String>, seed: Color) -> Self {
+        Self {
+            name: name.into(),
+            dark: material::colors(seed, ThemeMode::Dark),
+            light: material::colors(seed, ThemeMode::Light),
+        }
+    }
+
+    pub fn builtin_names() -> &'static [&'static str] {
+        material::BUILTIN_NAMES
+    }
+
+    pub fn available_names(custom_dir: Option<&Path>) -> Vec<String> {
+        let mut names: Vec<String> = Self::builtin_names()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        for dir in Self::search_dirs(custom_dir) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            names.extend(entries.flatten().filter_map(|entry| {
+                let path = entry.path();
+                if path.extension()? != "json" || !path.is_file() {
+                    return None;
+                }
+                Some(path.file_stem()?.to_str()?.to_owned())
+            }));
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     /// Loads a palette JSON (v2 format matching `config/noctalia/palettes/*.json`)
     /// from configured `palettes_dir`, `~/.config/kaze-shell/palettes`, or
     /// `~/.config/noctalia/palettes`, falling back cleanly to built-in Kanagawa.
     pub fn load(name: &str, custom_dir: Option<&Path>) -> Self {
+        Self::load_from_dirs(name, &Self::search_dirs(custom_dir))
+    }
+
+    fn search_dirs(custom_dir: Option<&Path>) -> Vec<PathBuf> {
         let mut search_dirs = Vec::new();
         if let Some(d) = custom_dir {
             search_dirs.push(d.to_path_buf());
@@ -262,10 +405,13 @@ impl ResolvedPalette {
             }
             Err(err) => eprintln!("kaze-shell: skipping user palette directories: {err}"),
         }
-        Self::load_from_dirs(name, &search_dirs)
+        search_dirs
     }
 
     fn load_from_dirs(name: &str, search_dirs: &[PathBuf]) -> Self {
+        if Path::new(name).file_name().and_then(|p| p.to_str()) != Some(name) {
+            return Self::kanagawa();
+        }
         let file_name = format!("{name}.json");
         for dir in search_dirs {
             let candidate = dir.join(&file_name);
@@ -285,14 +431,17 @@ impl ResolvedPalette {
                     if parsed.name.is_empty() {
                         parsed.name = name.to_string();
                     }
+                    parsed.dark.complete_material_roles(ThemeMode::Dark);
+                    parsed.light.complete_material_roles(ThemeMode::Light);
                     return parsed;
                 }
                 Err(err) => eprintln!("kaze-shell: invalid palette {}: {err}", candidate.display()),
             }
         }
-        if name != "Kanagawa" {
-            eprintln!("kaze-shell: no usable {name:?} palette; using built-in Kanagawa");
+        if let Some(palette) = material::builtin(name) {
+            return palette;
         }
+        eprintln!("kaze-shell: no usable {name:?} palette; using built-in Kanagawa");
         Self::kanagawa()
     }
 }
@@ -334,23 +483,42 @@ pub struct GeneratedTheme {
 }
 
 pub fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    write_atomic_bytes(path, content.as_bytes(), None)
+}
+
+pub fn write_atomic_bytes(path: &Path, content: &[u8], mode: Option<u32>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("create_dir_all({}): {e}", parent.display()))?;
     }
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let mut file =
-        fs::File::create(&tmp_path).map_err(|e| format!("create({}): {e}", tmp_path.display()))?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("write({}): {e}", tmp_path.display()))?;
-    file.sync_all()
-        .map_err(|e| format!("sync({}): {e}", tmp_path.display()))?;
-    drop(file);
-    fs::rename(&tmp_path, path).map_err(|e| {
+
+    let (tmp_path, mut file) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!(".kaze-theme.tmp.{}.{seq}", std::process::id()));
+        let result = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode.unwrap_or(0o666))
+            .open(&tmp_path);
+        match result {
+            Ok(file) => break (tmp_path, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("create({}): {err}", tmp_path.display())),
+        }
+    };
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(content)?;
+        if let Some(mode) = mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    result.map_err(|err| {
         let _ = fs::remove_file(&tmp_path);
-        format!("rename({} -> {}): {e}", tmp_path.display(), path.display())
+        format!("write atomically {}: {err}", path.display())
     })
 }
 

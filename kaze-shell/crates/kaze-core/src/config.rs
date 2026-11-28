@@ -586,13 +586,96 @@ pub struct LayoutConfig {
     pub preset: LayoutPreset,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WallpaperFillMode {
+    #[default]
+    Fill,
+    Fit,
+    Stretch,
+    Center,
+    Tile,
+    Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WallpaperTransition {
+    None,
+    #[default]
+    Fade,
+    Wipe,
+    Disc,
+    Stripes,
+    Zoom,
+    Honeycomb,
+    Vortex,
+    Pixel,
+    Diamond,
+    Golden,
+    Melt,
+    Crt,
+}
+
+impl WallpaperTransition {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "none" => Ok(Self::None),
+            "fade" => Ok(Self::Fade),
+            "wipe" => Ok(Self::Wipe),
+            "disc" => Ok(Self::Disc),
+            "stripes" => Ok(Self::Stripes),
+            "zoom" => Ok(Self::Zoom),
+            "honeycomb" => Ok(Self::Honeycomb),
+            "vortex" => Ok(Self::Vortex),
+            "pixel" => Ok(Self::Pixel),
+            "diamond" => Ok(Self::Diamond),
+            "golden" => Ok(Self::Golden),
+            "melt" => Ok(Self::Melt),
+            "crt" => Ok(Self::Crt),
+            _ => Err(format!("unknown wallpaper transition '{value}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperEasing {
+    Linear,
+    EaseIn,
+    EaseOut,
+    #[default]
+    EaseInOut,
+}
+
+impl WallpaperEasing {
+    pub fn sample(self, progress: f32) -> f32 {
+        let t = progress.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => t,
+            Self::EaseIn => t * t,
+            Self::EaseOut => t * (2.0 - t),
+            Self::EaseInOut => t * t * (3.0 - 2.0 * t),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WallpaperConfig {
     pub enabled: bool,
     pub path: Option<PathBuf>,
     pub directory: Option<PathBuf>,
     pub dynamic_palette: bool,
+    pub fill_mode: WallpaperFillMode,
+    pub fill_background: String,
+    pub transition: WallpaperTransition,
+    pub duration_ms: u64,
+    pub easing: WallpaperEasing,
+    pub angle_deg: f32,
+    pub disc_follow_pointer: bool,
+    pub interval_secs: u64,
+    pub pause_on_fullscreen: bool,
 }
 
 impl Default for WallpaperConfig {
@@ -602,6 +685,50 @@ impl Default for WallpaperConfig {
             path: None,
             directory: None,
             dynamic_palette: true,
+            fill_mode: WallpaperFillMode::Fill,
+            fill_background: "#000000".into(),
+            transition: WallpaperTransition::Fade,
+            duration_ms: 450,
+            easing: WallpaperEasing::EaseInOut,
+            angle_deg: 0.0,
+            disc_follow_pointer: false,
+            interval_secs: 0,
+            pause_on_fullscreen: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FirefoxThemeConfig {
+    pub enabled: bool,
+    pub extension_id: String,
+}
+
+impl Default for FirefoxThemeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            extension_id: "kaze-shell-theme@kaze-shell".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemingConfig {
+    pub templates: Vec<String>,
+    pub firefox: FirefoxThemeConfig,
+}
+
+impl Default for ThemingConfig {
+    fn default() -> Self {
+        Self {
+            templates: ["hyprland", "foot", "gtk3", "gtk4", "btop"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            firefox: FirefoxThemeConfig::default(),
         }
     }
 }
@@ -1028,6 +1155,7 @@ pub struct Config {
     pub network: NetworkConfig,
     pub layout: LayoutConfig,
     pub theme: ThemeConfig,
+    pub theming: ThemingConfig,
     pub bar: BarConfig,
     pub island: IslandConfig,
     pub osd: OsdConfig,
@@ -1337,6 +1465,12 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), String> {
+        if !self.wallpaper.angle_deg.is_finite() || self.wallpaper.duration_ms > 60_000 {
+            return Err("wallpaper requires a finite angle and duration_ms <= 60000".into());
+        }
+        if Color::from_hex(&self.wallpaper.fill_background).is_none() {
+            return Err("wallpaper.fill_background must be a hex color".into());
+        }
         if self.bar.thickness < 16 || self.bar.thickness > 256 {
             return Err(format!(
                 "bar.thickness={} out of range (16..=256)",

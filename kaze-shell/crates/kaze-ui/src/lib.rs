@@ -5,6 +5,9 @@ pub mod idle_power;
 pub mod render;
 pub mod screencopy;
 pub mod toplevel_capture;
+mod wallpaper;
+
+use wallpaper::WallpaperBackgrounds;
 
 use data_control::{ClipboardPipeRead, ClipboardPipeWrite, DataControlState};
 use idle_power::IdlePowerState;
@@ -130,15 +133,6 @@ struct PendingIme {
     delete_surrounding: Option<(u32, u32)>,
 }
 
-struct WallpaperSurface {
-    layer: LayerSurface,
-    pool: SlotPool,
-    width: u32,
-    height: u32,
-    configured: bool,
-    pending_bgra: Option<Vec<u8>>,
-}
-
 struct GammaEntry {
     control: ZwlrGammaControlV1,
     ramp_size: Option<u32>,
@@ -175,8 +169,7 @@ pub struct UiState {
     output_obj_by_name: HashMap<String, ObjectId>,
     surfaces: HashMap<String, ManagedSurface>,
     surface_key_by_obj: HashMap<ObjectId, String>,
-    wallpapers: HashMap<String, WallpaperSurface>,
-    wallpaper_output_by_obj: HashMap<ObjectId, String>,
+    wallpapers: WallpaperBackgrounds,
     anim_clock: AnimationClock,
     renderer: Renderer,
     data_control: DataControlState,
@@ -213,6 +206,7 @@ impl UiState {
         let screencopy = ScreencopyState::bind_globals(&globals, &qh);
         let toplevel_capture = ToplevelCaptureState::bind_globals(&globals, &qh);
 
+        let viewporter = globals.bind(&qh, 1..=1, ()).ok();
         let state = Self {
             registry_state: RegistryState::new(&globals),
             seat_state: SeatState::new(&globals, &qh),
@@ -244,8 +238,7 @@ impl UiState {
             output_obj_by_name: HashMap::new(),
             surfaces: HashMap::new(),
             surface_key_by_obj: HashMap::new(),
-            wallpapers: HashMap::new(),
-            wallpaper_output_by_obj: HashMap::new(),
+            wallpapers: WallpaperBackgrounds::new(viewporter),
             anim_clock: AnimationClock::default(),
             renderer: Renderer::new(font_hint),
             data_control,
@@ -271,11 +264,12 @@ impl UiState {
     }
 
     pub fn surface_count(&self) -> usize {
-        self.surfaces.len() + self.wallpapers.len()
+        self.surfaces.len() + self.wallpapers.count()
     }
 
     pub fn animating_surface_count(&self) -> usize {
         self.surfaces.values().filter(|s| s.spec.animating).count()
+            + self.wallpapers.transition_count()
     }
 
     pub fn has_idle_inhibit(&self) -> bool {
@@ -412,7 +406,7 @@ impl UiState {
     }
 
     pub fn wallpaper_count(&self) -> usize {
-        self.wallpapers.len()
+        self.wallpapers.surfaces.len()
     }
 
     /// Enables or disables Wayland idle inhibition (`zwp_idle_inhibit_manager_v1`) for Caffeine.
@@ -498,107 +492,12 @@ impl UiState {
         true
     }
 
-    /// Uploads a decoded, pre-scaled BGRA wallpaper frame into a single-slot SHM `Background`
-    /// surface (`kaze-wallpaper-<output>`) and drops the heap pixel vector immediately.
-    pub fn set_wallpaper_buffer(
-        &mut self,
-        output_name: &str,
-        width: u32,
-        height: u32,
-        bgra_premul: Vec<u8>,
-    ) {
-        if output_name == "kaze-share" || width == 0 || height == 0 {
-            return;
-        }
-        let Some(wl_out) = self
-            .output_obj_by_name
-            .get(output_name)
-            .and_then(|obj| self.outputs_by_obj.get(obj))
-            .map(|t| t.wl_output.clone())
-        else {
-            return;
-        };
-
-        let expected_len = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
-        if bgra_premul.len() < expected_len {
-            return;
-        }
-
-        if let Some(existing) = self.wallpapers.get_mut(output_name) {
-            if existing.width == width
-                && existing.height == height
-                && existing.configured
-                && write_wallpaper_frame(existing, &bgra_premul)
-            {
-                drop(bgra_premul);
-                trim_glibc_heap();
-                return;
-            }
-        }
-
-        self.remove_wallpaper_for_output(output_name);
-        let wl_surface = self.compositor_state.create_surface(&self.qh);
-        let obj_id = wl_surface.id();
-        let layer = self.layer_shell.create_layer_surface(
-            &self.qh,
-            wl_surface,
-            WlrLayer::Background,
-            Some(format!("kaze-wallpaper-{output_name}")),
-            Some(&wl_out),
-        );
-        layer.set_anchor(
-            LayerAnchor::TOP | LayerAnchor::BOTTOM | LayerAnchor::LEFT | LayerAnchor::RIGHT,
-        );
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.commit();
-
-        let Ok(pool) = SlotPool::new(expected_len.max(4096), &self.shm) else {
-            eprintln!("kaze-ui: failed allocating wallpaper SHM pool for {output_name}");
-            return;
-        };
-
-        self.wallpaper_output_by_obj
-            .insert(obj_id, output_name.to_string());
-        self.wallpapers.insert(
-            output_name.to_string(),
-            WallpaperSurface {
-                layer,
-                pool,
-                width,
-                height,
-                configured: false,
-                pending_bgra: Some(bgra_premul),
-            },
-        );
-    }
-
-    pub fn clear_wallpapers(&mut self) {
-        self.wallpaper_output_by_obj.clear();
-        self.wallpapers.clear();
-        trim_glibc_heap();
-    }
-
-    fn remove_wallpaper_for_output(&mut self, output_name: &str) {
-        if let Some(wp) = self.wallpapers.remove(output_name) {
-            let obj_id = wp.layer.wl_surface().id();
-            self.wallpaper_output_by_obj.remove(&obj_id);
-            drop(wp);
-        }
-    }
-
     pub fn active_namespaces(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .surfaces
             .values()
             .map(|s| s.spec.namespace.clone())
-            .chain(
-                self.wallpapers
-                    .keys()
-                    .map(|out| format!("kaze-wallpaper-{out}")),
-            )
+            .chain(self.wallpapers.namespaces())
             .collect();
         names.sort();
         names
@@ -875,12 +774,15 @@ impl UiState {
         } else {
             (1920, 1080)
         };
+        let (x, y) = info.logical_position.unwrap_or(info.location);
         Some((
             OutputInfo {
                 name,
                 width,
                 height,
                 scale,
+                x,
+                y,
                 make: info.make,
                 model: info.model,
                 serial: String::new(),
@@ -1108,6 +1010,9 @@ impl CompositorHandler for UiState {
         time: u32,
     ) {
         let obj_id = surface.id();
+        if self.wallpaper_frame(&obj_id) {
+            return;
+        }
         if let Some(id) = self.surface_key_by_obj.get(&obj_id).cloned() {
             let (animating, should_redraw, output_name) =
                 if let Some(managed) = self.surfaces.get_mut(&id) {
@@ -1260,8 +1165,7 @@ impl OutputHandler for UiState {
 impl LayerShellHandler for UiState {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
         let obj_id = layer.wl_surface().id();
-        if let Some(out_name) = self.wallpaper_output_by_obj.remove(&obj_id) {
-            self.wallpapers.remove(&out_name);
+        if self.wallpaper_closed(&obj_id) {
             return;
         }
         if let Some(id) = self.surface_key_by_obj.get(&obj_id).cloned() {
@@ -1280,15 +1184,7 @@ impl LayerShellHandler for UiState {
         _serial: u32,
     ) {
         let obj_id = layer.wl_surface().id();
-        if let Some(out_name) = self.wallpaper_output_by_obj.get(&obj_id).cloned() {
-            if let Some(wp) = self.wallpapers.get_mut(&out_name) {
-                wp.configured = true;
-                if let Some(bgra) = wp.pending_bgra.take() {
-                    let _ = write_wallpaper_frame(wp, &bgra);
-                    drop(bgra);
-                    trim_glibc_heap();
-                }
-            }
+        if self.wallpaper_configure(&obj_id, &configure) {
             return;
         }
         let Some(id) = self.surface_key_by_obj.get(&obj_id).cloned() else {
@@ -1668,28 +1564,6 @@ fn trim_glibc_heap() {
     unsafe {
         libc::malloc_trim(0);
     }
-}
-
-fn write_wallpaper_frame(wp: &mut WallpaperSurface, bgra: &[u8]) -> bool {
-    let stride = (wp.width as i32).saturating_mul(4);
-    let Ok((buffer, canvas)) = wp.pool.create_buffer(
-        wp.width as i32,
-        wp.height as i32,
-        stride,
-        wl_shm::Format::Argb8888,
-    ) else {
-        return false;
-    };
-    let len = canvas.len().min(bgra.len());
-    canvas[..len].copy_from_slice(&bgra[..len]);
-    let wl_surface = wp.layer.wl_surface();
-    wl_surface.set_buffer_scale(1);
-    if buffer.attach_to(wl_surface).is_err() {
-        return false;
-    }
-    wl_surface.damage_buffer(0, 0, wp.width as i32, wp.height as i32);
-    wl_surface.commit();
-    true
 }
 
 /// Computes normalized RGB multipliers for color temperature `temp_k` (Tanner approximation).

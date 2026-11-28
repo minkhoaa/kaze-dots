@@ -1,3 +1,6 @@
+mod theming;
+mod wallpaper;
+
 use calloop::channel;
 use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
@@ -7,11 +10,10 @@ use calloop_wayland_source::WaylandSource;
 use kaze_core::desktop::scan_applications;
 use kaze_core::layout::{layout_state_path, load_persisted_preset, save_persisted_preset};
 use kaze_core::solar::evaluate_solar_now;
-use kaze_core::theme::generate_all_templates;
 use kaze_core::{
     resolve_keyboard_alias, AppState, ClockTime, Config, DirtyFlags, IpcResult, KazeExtension,
     LayoutPreset, Locale, NotificationItem, NotificationUrgency, ResolvedPalette, SettingsStore,
-    ShellAction, ShellContext, SystemEvent, ThemePaths,
+    ShellAction, ShellContext, SystemEvent,
 };
 use kaze_ext_bar::BarExtension;
 use kaze_ext_canvas::CanvasExtension;
@@ -29,9 +31,7 @@ use kaze_ext_polkit::PolkitExtension;
 use kaze_ext_session::SessionMenuExtension;
 use kaze_ext_switcher::SwitcherExtension;
 use kaze_ext_tray::TrayExtension;
-use kaze_ext_wallpaper::{
-    expand_tilde, load_wallpaper_job, validate_wallpaper_file, WallpaperExtension,
-};
+use kaze_ext_wallpaper::{expand_tilde, validate_wallpaper_file, WallpaperExtension};
 use kaze_hypr::{HyprClient, HyprEvent, ReconnectBackoff};
 use kaze_ipc::{default_socket_path, IpcRequest, IpcResponder, IpcResponse, IpcServer};
 use kaze_sys::calendar::next_reminder_fire;
@@ -51,6 +51,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use theming::{ThemeJobs, ThemeResult};
+use wallpaper::{WallpaperJobs, WallpaperResult};
 
 enum WatchNotice {
     Config,
@@ -68,7 +70,9 @@ struct Daemon {
     settings_path: Option<PathBuf>,
     layout_state_file: Option<PathBuf>,
     backlight_dir: Option<PathBuf>,
-    theme_paths: ThemePaths,
+    theme_jobs: ThemeJobs,
+    theme_tx: channel::Sender<ThemeResult>,
+    theme_responder: Option<IpcResponder>,
     extensions: Vec<Box<dyn KazeExtension>>,
     hypr_client: Option<HyprClient>,
     hypr_token: Option<RegistrationToken>,
@@ -78,8 +82,9 @@ struct Daemon {
     timers: HashMap<String, RegistrationToken>,
     pending_dmenu: Option<IpcResponder>,
     pending_wallpaper_set: Option<IpcResponder>,
+    wallpaper_jobs: WallpaperJobs,
+    wallpaper_tx: channel::Sender<WallpaperResult>,
     pending_capture_reply: Option<IpcResponder>,
-    event_tx: channel::Sender<SystemEvent>,
     sys: Option<SysHandle>,
     fs_watcher: Option<RecommendedWatcher>,
     watched_symlink_dir: Option<PathBuf>,
@@ -191,12 +196,6 @@ impl Daemon {
                         Some(next_wall),
                     );
                 }
-                let mut uploaded_meta = Vec::with_capacity(buffers.len());
-                for (out_name, w, h, bgra) in buffers {
-                    self.ui.set_wallpaper_buffer(&out_name, w, h, bgra);
-                    uploaded_meta.push((out_name, w, h, Vec::new()));
-                }
-                let _ = self.wayland_conn.flush();
                 if let Some(pal) = palette {
                     self.state.palette = *pal;
                     if let Err(err) = self.apply_templates() {
@@ -210,7 +209,7 @@ impl Daemon {
                 SystemEvent::WallpaperReady {
                     path,
                     palette: None,
-                    buffers: uploaded_meta,
+                    buffers,
                 }
             }
             SystemEvent::WallpaperFailed { error } => {
@@ -226,7 +225,7 @@ impl Daemon {
             } => {
                 if windows.is_empty() {
                     if let Some(ref client) = self.hypr_client {
-                        if let Ok(list) = client.clients() {
+                        if let Ok(list) = client.clients(&self.state.monitors) {
                             windows = list;
                         }
                     }
@@ -594,6 +593,16 @@ impl Daemon {
             | SystemEvent::ScreencopyReady { .. }
             | SystemEvent::ScreencopyFailed { .. } => {}
         }
+        match &event {
+            SystemEvent::TimerFired { id } => self.wallpaper_timer(id),
+            SystemEvent::OutputAdded(_)
+            | SystemEvent::OutputRemoved { .. }
+            | SystemEvent::OutputUpdated(_)
+            | SystemEvent::WindowsUpdated { .. } => {
+                self.sync_wallpaper_slideshow();
+            }
+            _ => {}
+        }
         if matches!(&event, SystemEvent::TimerFired { id } if id == "kaze:solar") {
             self.state.nightlight_manual_override = false;
             self.sync_solar_schedule(true);
@@ -624,6 +633,23 @@ impl Daemon {
             actions.extend(ctx.actions);
         }
 
+        if matches!(
+            event,
+            SystemEvent::OutputAdded(_)
+                | SystemEvent::OutputUpdated(_)
+                | SystemEvent::OutputRemoved { .. }
+        ) && self.pending_wallpaper_set.is_some()
+        {
+            if let Some(path) = self.wallpaper_jobs.latest_path().cloned() {
+                actions
+                    .retain(|action| !matches!(action, ShellAction::RequestWallpaperLoad { .. }));
+                self.request_wallpaper(
+                    path,
+                    self.wallpaper_outputs(false),
+                    self.state.config.wallpaper.dynamic_palette,
+                );
+            }
+        }
         self.execute_actions(actions);
         if !dirty.is_empty() {
             self.sync_ui_surfaces(dirty);
@@ -837,34 +863,17 @@ impl Daemon {
                     outputs,
                     extract_palette,
                 } => {
-                    let tx = self.event_tx.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("kaze-wallpaper".to_string())
-                        .spawn(move || {
-                            match load_wallpaper_job(&path, &outputs, extract_palette) {
-                                Ok((palette, buffers)) => {
-                                    let _ = tx.send(SystemEvent::WallpaperReady {
-                                        path,
-                                        palette: palette.map(Box::new),
-                                        buffers,
-                                    });
-                                }
-                                Err(err) => {
-                                    eprintln!("kaze-shell: wallpaper load failed: {err}");
-                                    let _ = tx.send(SystemEvent::WallpaperFailed { error: err });
-                                }
-                            }
-                            #[cfg(target_env = "gnu")]
-                            // SAFETY: releases decoded source image arena pages back to the kernel.
-                            unsafe {
-                                libc::malloc_trim(0);
-                            }
-                        });
+                    let full_layout = self.state.config.wallpaper.fill_mode
+                        == kaze_core::config::WallpaperFillMode::Span
+                        || self.wallpaper_jobs.latest_path().is_some();
+                    let outputs = if full_layout {
+                        self.wallpaper_outputs(false)
+                    } else {
+                        outputs
+                    };
+                    self.request_wallpaper(path, outputs, extract_palette);
                 }
-                ShellAction::ClearWallpaper => {
-                    self.ui.clear_wallpapers();
-                    let _ = self.wayland_conn.flush();
-                }
+                ShellAction::ClearWallpaper => self.clear_wallpapers(),
                 ShellAction::DmenuReply { selected } => {
                     if let Some(responder) = self.pending_dmenu.take() {
                         match selected {
@@ -1426,26 +1435,6 @@ impl Daemon {
         }
     }
 
-    fn apply_templates(&mut self) -> Result<String, String> {
-        let generated = generate_all_templates(
-            &self.state.palette,
-            self.state.theme_mode,
-            &self.theme_paths,
-            true,
-        )?;
-        self.push_live_hypr_colors(
-            &generated.hypr_active_border,
-            &generated.hypr_inactive_border,
-            &generated.hypr_eval_lua,
-        );
-        Ok(format!(
-            "applied {} ({}, btop_signaled={})",
-            self.state.palette.name,
-            self.state.theme_mode.as_str(),
-            generated.btop_signaled
-        ))
-    }
-
     fn push_live_hypr_colors(&self, active: &str, inactive: &str, eval_lua: &str) {
         let Some(ref client) = self.hypr_client else {
             return;
@@ -1602,16 +1591,36 @@ impl Daemon {
     fn reload_config(&mut self) -> Result<(), String> {
         match Config::load_layered(&self.config_path, self.settings_path.as_deref()) {
             Ok(new_cfg) => {
+                if self.state.config == new_cfg
+                    && self.state.theme_mode == new_cfg.theme.mode
+                    && self.state.offline_mode == new_cfg.network.offline_mode
+                {
+                    return Ok(());
+                }
                 let mode = new_cfg.theme.mode;
                 let offline = new_cfg.network.offline_mode;
                 let prev_locale = self.state.locale;
                 let new_locale = Locale::resolve(&new_cfg.general.locale);
                 let new_font_scale = AppState::compute_effective_font_scale(&new_cfg);
                 let high_contrast = new_cfg.accessibility.high_contrast;
-                let palette = ResolvedPalette::load(
-                    &new_cfg.theme.palette,
-                    new_cfg.theme.palettes_dir.as_deref(),
-                );
+                let theme_changed = self.state.config.theme.palette != new_cfg.theme.palette
+                    || self.state.config.theme.palettes_dir != new_cfg.theme.palettes_dir;
+                let new_wallpaper = self.state.config.wallpaper != new_cfg.wallpaper;
+                let wallpaper_source_changed =
+                    self.state.config.wallpaper.path != new_cfg.wallpaper.path;
+                let needs_wallpaper = self.state.config.wallpaper.fill_mode
+                    != new_cfg.wallpaper.fill_mode
+                    || self.state.config.wallpaper.fill_background
+                        != new_cfg.wallpaper.fill_background
+                    || self.state.config.wallpaper.enabled != new_cfg.wallpaper.enabled
+                    || wallpaper_source_changed
+                    || (theme_changed && new_cfg.theme.palette.eq_ignore_ascii_case("dynamic"));
+                if theme_changed {
+                    self.state.palette = ResolvedPalette::load(
+                        &new_cfg.theme.palette,
+                        new_cfg.theme.palettes_dir.as_deref(),
+                    );
+                }
                 self.ui.set_font(&new_cfg.bar.font);
                 self.ui.set_accessibility(new_font_scale, high_contrast);
                 self.ui.configure_clipboard(
@@ -1624,7 +1633,37 @@ impl Daemon {
                 self.state.offline_mode = offline;
                 self.state.locale = new_locale;
                 self.state.effective_font_scale = new_font_scale;
-                self.state.palette = palette;
+                if new_wallpaper {
+                    self.reset_wallpaper_slideshow();
+                }
+                if !self.state.config.wallpaper.enabled {
+                    self.clear_wallpapers();
+                } else if needs_wallpaper {
+                    let path = if wallpaper_source_changed {
+                        self.state.config.wallpaper.path.clone()
+                    } else {
+                        self.state
+                            .wallpaper_path
+                            .clone()
+                            .or_else(|| self.state.config.wallpaper.path.clone())
+                    };
+                    if let Some(path) = path {
+                        self.request_wallpaper(
+                            path,
+                            self.wallpaper_outputs(false),
+                            self.state.config.wallpaper.dynamic_palette
+                                || self
+                                    .state
+                                    .config
+                                    .theme
+                                    .palette
+                                    .eq_ignore_ascii_case("dynamic"),
+                        );
+                    } else if wallpaper_source_changed {
+                        self.state.wallpaper_path = None;
+                        self.clear_wallpapers();
+                    }
+                }
                 if let Err(err) = self.apply_templates() {
                     eprintln!("kaze-shell: template regeneration after reload failed: {err}");
                 }
@@ -1729,9 +1768,27 @@ impl Daemon {
             return;
         }
 
+        match req.cmd.as_str() {
+            "theme-apply" | "templates-apply" => {
+                let _ = self.queue_template_apply(Some(responder));
+                return;
+            }
+            "theme-undo" => {
+                if req.args.len() == 1 {
+                    self.queue_template_undo(req.args[0].clone(), responder);
+                } else {
+                    responder.send(&IpcResponse::err("usage: theme-undo <template_id>"));
+                }
+                return;
+            }
+            _ => {}
+        }
+
         if req.cmd == "wallpaper-set" {
             let Some(raw) = req.args.first() else {
-                responder.send(&IpcResponse::err("usage: wallpaper-set <path>"));
+                responder.send(&IpcResponse::err(
+                    "usage: wallpaper-set <path|color:#RRGGBB>",
+                ));
                 return;
             };
             let path = expand_tilde(raw);
@@ -1739,13 +1796,7 @@ impl Daemon {
                 responder.send(&IpcResponse::err(err));
                 return;
             }
-            let outputs: Vec<(String, u32, u32)> = self
-                .state
-                .outputs
-                .values()
-                .filter(|o| o.name != "kaze-share" && o.width > 0 && o.height > 0)
-                .map(|o| (o.name.clone(), o.width as u32, o.height as u32))
-                .collect();
+            let outputs = self.wallpaper_outputs(false);
             if outputs.is_empty() {
                 self.state.wallpaper_path = Some(path.clone());
                 responder.send(&IpcResponse::ok(format!("queued {}", path.display())));
@@ -1755,16 +1806,39 @@ impl Daemon {
                 prev.send(&IpcResponse::err("superseded by newer wallpaper-set"));
             }
             self.pending_wallpaper_set = Some(responder);
-            self.execute_actions(vec![ShellAction::RequestWallpaperLoad {
-                path,
-                outputs,
-                extract_palette: self.state.config.wallpaper.dynamic_palette,
-            }]);
+            self.reset_wallpaper_slideshow();
+            self.request_wallpaper(path, outputs, self.state.config.wallpaper.dynamic_palette);
             return;
         }
 
         let resp = match req.cmd.as_str() {
             "ping" => IpcResponse::ok("pong"),
+            "wallpaper-transition" => {
+                use kaze_core::config::WallpaperTransition;
+                match req.args.first().map(|fx| WallpaperTransition::parse(fx)) {
+                    Some(Ok(fx)) => {
+                        self.state.config.wallpaper.transition = fx;
+                        IpcResponse::ok(req.args[0].clone())
+                    }
+                    Some(Err(err)) => IpcResponse::err(err),
+                    None => IpcResponse::err("usage: wallpaper-transition <fx>"),
+                }
+            }
+            "overview-backdrop" => {
+                let show = match req.args.first().map(String::as_str) {
+                    Some("on") => true,
+                    Some("off") => false,
+                    Some("toggle") => !self.ui.overview_backdrop_enabled(),
+                    _ => {
+                        responder.send(&IpcResponse::err(
+                            "usage: overview-backdrop <on|off|toggle>",
+                        ));
+                        return;
+                    }
+                };
+                self.set_overview_backdrop(show);
+                IpcResponse::ok(if show { "on" } else { "off" })
+            }
             "theme-mode-toggle" => {
                 let next = self.state.theme_mode.toggled();
                 self.state.theme_mode = next;
@@ -1776,10 +1850,42 @@ impl Daemon {
                     Err(err) => IpcResponse::err(err),
                 }
             }
-            "templates-apply" => match self.apply_templates() {
-                Ok(msg) => IpcResponse::ok(msg),
-                Err(err) => IpcResponse::err(err),
-            },
+            "theme-list" => {
+                let names = ResolvedPalette::available_names(
+                    self.state.config.theme.palettes_dir.as_deref(),
+                );
+                IpcResponse::ok_data(names.join("\n"), serde_json::json!(names))
+            }
+            "theme-set" => {
+                let Some(name) = req.args.first() else {
+                    responder.send(&IpcResponse::err("usage: theme-set <name|dynamic>"));
+                    return;
+                };
+                let palettes = ResolvedPalette::available_names(
+                    self.state.config.theme.palettes_dir.as_deref(),
+                );
+                let Some(name) = palettes
+                    .iter()
+                    .find(|candidate| candidate.eq_ignore_ascii_case(name))
+                else {
+                    responder.send(&IpcResponse::err(format!("unknown theme '{name}'")));
+                    return;
+                };
+                let Some(settings) = self.settings_path.as_deref() else {
+                    responder.send(&IpcResponse::err("settings location unavailable"));
+                    return;
+                };
+                let result = SettingsStore::set_override(
+                    settings,
+                    "theme.palette",
+                    &serde_json::Value::String(name.clone()).to_string(),
+                )
+                .and_then(|()| self.reload_config());
+                match result {
+                    Ok(()) => IpcResponse::ok(name),
+                    Err(err) => IpcResponse::err(err),
+                }
+            }
             "reload" => match self.reload_config() {
                 Ok(()) => IpcResponse::ok("reloaded"),
                 Err(err) => IpcResponse::err(err),
@@ -2230,6 +2336,8 @@ impl Daemon {
                     "animating_surfaces": self.ui.animating_surface_count(),
                     "namespaces": self.ui.active_namespaces(),
                 });
+                data["overview_backdrop"] = serde_json::json!(self.ui.overview_backdrop_enabled());
+                data["template_status"] = serde_json::json!(self.theme_jobs.statuses());
                 if let Some(obj) = data.as_object_mut() {
                     obj.insert(
                         "locale".into(),
@@ -2477,7 +2585,7 @@ impl Daemon {
         let Some(ref client) = self.hypr_client else {
             return;
         };
-        let Ok(windows) = client.clients() else {
+        let Ok(windows) = client.clients(&self.state.monitors) else {
             return;
         };
         let active_address = client.active_window_address();
@@ -2541,6 +2649,16 @@ impl Daemon {
                         raw_name: layout,
                         source: "hypr".to_string(),
                     });
+                }
+                HyprEvent::Other { kind, data }
+                    if kind == "custom" && data == "kaze-overview:on" =>
+                {
+                    self.set_overview_backdrop(true);
+                }
+                HyprEvent::Other { kind, data }
+                    if kind == "custom" && data == "kaze-overview:off" =>
+                {
+                    self.set_overview_backdrop(false);
                 }
                 HyprEvent::ConfigReloaded => {
                     config_reloaded = true;
@@ -2704,7 +2822,8 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
 
     // Single background `tokio` current_thread runtime for D-Bus + native pipewire-pulse (1 thread).
     let (sys_tx, sys_rx) = channel::channel::<SystemEvent>();
-    let event_tx = sys_tx.clone();
+    let (wallpaper_tx, wallpaper_rx) = channel::channel();
+    let (theme_tx, theme_rx) = channel::channel();
     let sys_handle = match SysHandle::spawn(sys_tx) {
         Ok(h) => Some(h),
         Err(err) => {
@@ -2740,7 +2859,6 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
             state.backlight = bl;
         }
     }
-    let theme_paths = ThemePaths::default_paths()?;
     let master_key = sys_handle.as_ref().and_then(|s| {
         kaze_core::crypto::default_master_key_path()
             .ok()
@@ -2787,7 +2905,9 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         settings_path,
         layout_state_file,
         backlight_dir,
-        theme_paths,
+        theme_jobs: ThemeJobs::default(),
+        theme_tx,
+        theme_responder: None,
         extensions,
         hypr_client: HyprClient::from_env().ok(),
         hypr_token: None,
@@ -2797,8 +2917,9 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         timers: HashMap::new(),
         pending_dmenu: None,
         pending_wallpaper_set: None,
+        wallpaper_jobs: WallpaperJobs::default(),
+        wallpaper_tx,
         pending_capture_reply: None,
-        event_tx,
         sys: sys_handle,
         fs_watcher,
         watched_symlink_dir: None,
@@ -2812,6 +2933,22 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         last_cal_reminder_uid: None,
     };
     daemon.sync_config_symlink_watch();
+
+    loop_handle
+        .insert_source(wallpaper_rx, |event, _, daemon| {
+            if let channel::Event::Msg(result) = event {
+                daemon.accept_wallpaper_result(result);
+            }
+        })
+        .map_err(|e| format!("failed inserting wallpaper channel: {e}"))?;
+
+    loop_handle
+        .insert_source(theme_rx, |event, _, daemon| {
+            if let channel::Event::Msg(result) = event {
+                daemon.accept_theme_result(result);
+            }
+        })
+        .map_err(|e| format!("failed inserting theme channel: {e}"))?;
 
     // 1. Signals: clean shutdown on SIGTERM/SIGINT + child reaping on SIGCHLD (0 zombies).
     loop_handle

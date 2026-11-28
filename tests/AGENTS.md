@@ -21,6 +21,9 @@
 - Let `wait_session` establish readiness. Run the [T0 sampler](vm/idle_sampler.py) on cold idle **before** interactive probes.
   Check PSS, CPU, context switches and early portals (processes **and** boot journal); never activate a portal to test for it.
 - `--samples 0` skips the cold resource sample, not the functional checks. Don't report T0 budgets from that run.
+- Run `tests/vm/verify-kaze-shell.sh --stage 5L --screenshot PATH` for the cold
+  sample and [wallpaper and theming probes](vm/stage_5l.py). The probe uses
+  guest-only `grim` after the cold sample and exports its screenshots beside `PATH`.
 
 ## Blind verification
 

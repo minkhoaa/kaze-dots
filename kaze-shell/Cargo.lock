@@ -656,6 +656,7 @@ dependencies = [
  "kaze-ext-polkit",
  "kaze-ext-session",
  "kaze-ext-switcher",
+ "kaze-ext-theming",
  "kaze-ext-tray",
  "kaze-ext-wallpaper",
  "kaze-hypr",
@@ -808,6 +809,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaze-ext-theming"
+version = "0.1.0"
+dependencies = [
+ "kaze-core",
+ "libc",
+ "notify",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
+
+[[package]]
 name = "kaze-ext-tray"
 version = "0.1.0"
 dependencies = [
@@ -820,6 +834,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "kaze-core",
+ "libc",
 ]
 
 [[package]]
@@ -883,6 +898,7 @@ dependencies = [
  "ab_glyph",
  "cosmic-text",
  "kaze-core",
+ "kaze-ext-wallpaper",
  "libc",
  "memmap2",
  "smithay-client-toolkit",

@@ -11,6 +11,7 @@ workspace = true
 ab_glyph.workspace = true
 cosmic-text.workspace = true
 kaze-core.workspace = true
+kaze-ext-wallpaper.workspace = true
 libc.workspace = true
 memmap2.workspace = true
 smithay-client-toolkit.workspace = true

@@ -1634,6 +1634,7 @@ mod tests {
                 make: "Dell".into(),
                 model: "U2723QE".into(),
                 serial: "SER1".into(),
+                ..OutputInfo::default()
             },
         );
         state.monitors.push(MonitorState {

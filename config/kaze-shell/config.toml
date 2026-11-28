@@ -8,6 +8,12 @@ preset = "omarchy"
 mode = "dark"
 palette = "Kanagawa"
 
+[theming]
+templates = ["hyprland", "foot", "gtk3", "gtk4", "btop"]
+
+[theming.firefox]
+enabled = false
+
 [bar]
 enabled = true
 position = "left"
@@ -67,6 +73,12 @@ right_click_cmd = ["kaze-display", "toggle-window-share"]
 [wallpaper]
 enabled = true
 dynamic_palette = true
+fill_mode = "fill"
+transition = "fade"
+duration_ms = 450
+easing = "ease_in_out"
+interval_secs = 0
+pause_on_fullscreen = true
 
 [dock]
 enabled = false

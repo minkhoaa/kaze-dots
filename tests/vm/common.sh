@@ -117,15 +117,15 @@ fi
 sudo systemctl stop getty@tty1.service
 mkdir -p ~/kaze-dots
 GUEST
-    tar -C "$REPO_DIR" \
-        --exclude=.git --exclude=.pi \
-        --exclude='kaze-shell/target/debug' \
-        --exclude='kaze-shell/target/release/build' \
-        --exclude='kaze-shell/target/release/deps' \
-        --exclude='kaze-shell/target/release/incremental' \
-        --exclude='kaze-shell/target/release/.fingerprint' \
-        --exclude='kaze-shell/target/release/examples' \
-        -czf - . | ssh_guest 'tar xzf - -C ~/kaze-dots'
+    # Stage source files and the executable. Directory metadata and ignored build
+    # artifacts can change independently while a verifier is packing the checkout.
+    {
+        git -C "$REPO_DIR" ls-files --cached --others --exclude-standard --deduplicate -z || return
+        if [[ -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]]; then
+            printf '%s\0' kaze-shell/target/release/kaze-shell
+        fi
+    } | tar -C "$REPO_DIR" --null --no-recursion -czf - -T - |
+        ssh_guest 'tar xzf - -C ~/kaze-dots'
 }
 
 make_overlay() {

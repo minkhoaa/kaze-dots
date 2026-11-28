@@ -23,6 +23,15 @@
 - On close or output removal, stop its frame clock, clear input references and drop the surface and pool.
   Check retained PSS after repeated popup or hotplug cycles, not just after the first draw.
 
+## Wallpaper and templates
+
+- Decode wallpaper and precompute the overview backdrop on the wallpaper worker.
+  Keep one resident SHM frame per output and release transition slots when the frame clock stops.
+- Serialize template application and hooks off the UI loop. Keep managed output paths
+  inside the configured home or XDG directories unless the template opts out explicitly.
+- Firefox theme sync uses an atomic color snapshot subscribed to by `firefox-native-host`.
+  Install only a manifest owned by this binary and allow only the configured extension ID.
+
 ## Headless checks
 
 - From this directory, use `cargo fmt --all -- --check` and `cargo check --workspace --frozen`.
