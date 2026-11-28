@@ -65,6 +65,7 @@ use wallpaper::{WallpaperJobs, WallpaperResult};
 enum WatchNotice {
     Config,
     Backlight,
+    AudioSocket,
     Applications,
     Plugins,
 }
@@ -100,6 +101,7 @@ struct Daemon {
     watched_config_target: Arc<Mutex<Option<PathBuf>>>,
     children: Vec<Child>,
     active_lock_pid: Option<u32>,
+    lock_spawn_pending: bool,
     lock_committed: bool,
     pre_lock_dnd: Option<bool>,
     lock_pipe_token: Option<RegistrationToken>,
@@ -494,19 +496,17 @@ impl Daemon {
             SystemEvent::PowerCapabilitiesChanged(caps) => {
                 self.state.power_capabilities = caps.clone();
             }
-            SystemEvent::SessionUnlockRequested => {
-                if let Some(pid) = self.active_lock_pid {
-                    // SAFETY: signal our own active lock-worker child to unlock on logind Unlock.
-                    unsafe {
-                        libc::kill(pid as i32, libc::SIGTERM);
-                    }
-                }
-            }
+            // An unauthenticated logind signal must not terminate the lock worker.
+            SystemEvent::SessionUnlockRequested => {}
             SystemEvent::IdleTimeout { .. } => {
                 self.state.screentime = self.screentime.set_paused(true, epoch_secs_now());
             }
             SystemEvent::IdleResumed { .. } => {
                 self.state.screentime = self.screentime.set_paused(false, epoch_secs_now());
+            }
+            SystemEvent::LockInputReleased => {
+                self.finish_lock_request();
+                return;
             }
             SystemEvent::PrepareForSleep(_)
             | SystemEvent::SessionLockRequested
@@ -731,6 +731,12 @@ impl Daemon {
         for ext in &self.extensions {
             specs.extend(ext.surfaces());
         }
+        if self.lock_spawn_pending || self.active_lock_pid.is_some() {
+            specs.retain(|s| {
+                s.keyboard_interactivity == kaze_core::KeyboardMode::None
+                    || s.id == kaze_core::surface::SETTINGS_SURFACE
+            });
+        }
         let has_capture_surface = specs
             .iter()
             .any(|s| s.id.starts_with("capture:") || s.id.starts_with("picker:"));
@@ -835,6 +841,11 @@ impl Daemon {
                 ShellAction::SystemPower(action) => {
                     if let Some(ref sys) = self.sys {
                         sys.send(SysCommand::SystemPower(action));
+                    }
+                }
+                ShellAction::RefreshPowerCapabilities => {
+                    if let Some(ref sys) = self.sys {
+                        sys.send(SysCommand::RefreshPowerCapabilities);
                     }
                 }
                 ShellAction::NotifyClosed { id, reason } => {
@@ -1097,7 +1108,7 @@ impl Daemon {
                     }
                 }
                 ShellAction::LockSession => {
-                    self.spawn_lock_worker();
+                    self.request_lock_worker();
                 }
                 ShellAction::PolkitSubmitPassword {
                     cookie,
@@ -1353,11 +1364,20 @@ impl Daemon {
             let pid = child.id();
             match child.try_wait() {
                 Ok(None) => true,
-                _ => {
+                Ok(Some(_)) => {
                     if self.active_lock_pid == Some(pid) {
                         lock_exited = true;
                     }
                     false
+                }
+                Err(err) => {
+                    if self.active_lock_pid == Some(pid) && err.raw_os_error() != Some(libc::ECHILD)
+                    {
+                        true
+                    } else {
+                        lock_exited |= self.active_lock_pid == Some(pid);
+                        false
+                    }
                 }
             }
         });
@@ -1371,19 +1391,21 @@ impl Daemon {
             self.loop_handle.remove(token);
         }
         if self.active_lock_pid.take().is_some() {
-            self.lock_committed = false;
             let depth = std::mem::take(&mut self.lock_hook_depth);
             self.with_hook_depth(depth, |daemon| {
-                if let Some(prev_dnd) = daemon.pre_lock_dnd.take() {
-                    daemon.dispatch_system_event(SystemEvent::DndChanged(prev_dnd));
+                if std::mem::take(&mut daemon.lock_committed) {
+                    if let Some(prev_dnd) = daemon.pre_lock_dnd.take() {
+                        daemon.dispatch_system_event(SystemEvent::DndChanged(prev_dnd));
+                    }
+                    daemon.fire_hook("session_unlocked", None, None, None);
                 }
-                daemon.fire_hook("session_unlocked", None, None, None);
                 daemon.dispatch_system_event(SystemEvent::LockWorkerExited);
             });
+            self.sync_ui_surfaces(DirtyFlags::LAYOUT);
         }
     }
 
-    fn spawn_lock_worker(&mut self) {
+    fn request_lock_worker(&mut self) {
         self.reap_children();
         if self.active_lock_pid.is_some() {
             if self.lock_committed {
@@ -1391,15 +1413,32 @@ impl Daemon {
             }
             return;
         }
-        let Ok(exe) = std::env::current_exe() else {
-            eprintln!("kaze-shell: unable to locate current_exe for lock-worker");
+        if self.lock_spawn_pending {
             return;
-        };
-        let Ok((parent_sock, child_sock)) = UnixStream::pair() else {
-            eprintln!("kaze-shell: failed creating lock-worker socketpair");
-            return;
-        };
-        let _ = parent_sock.set_nonblocking(true);
+        }
+        self.lock_spawn_pending = true;
+        self.lock_hook_depth = self.hook_depth;
+        if self.ui.release_keyboard_layers_for_lock(&self.wayland_conn) {
+            let _ = self.wayland_conn.flush();
+        } else {
+            self.finish_lock_request();
+        }
+    }
+
+    fn finish_lock_request(&mut self) {
+        if std::mem::take(&mut self.lock_spawn_pending) {
+            if let Err(err) = self.spawn_lock_worker() {
+                eprintln!("kaze-shell: failed spawning lock-worker: {err}");
+                self.lock_hook_depth = 0;
+                self.sync_ui_surfaces(DirtyFlags::LAYOUT);
+            }
+        }
+    }
+
+    fn spawn_lock_worker(&mut self) -> std::io::Result<()> {
+        let exe = std::env::current_exe()?;
+        let (parent_sock, child_sock) = UnixStream::pair()?;
+        parent_sock.set_nonblocking(true)?;
         let child_raw = child_sock.into_raw_fd();
 
         let cfg = &self.state.config.lockscreen;
@@ -1439,6 +1478,9 @@ impl Daemon {
         if !cfg.fprintd {
             args.push("--no-fprintd".into());
         }
+        if !cfg.media_keys {
+            args.push("--no-media-keys".into());
+        }
         if !cfg.blur {
             args.push("--no-blur".into());
         }
@@ -1454,10 +1496,12 @@ impl Daemon {
         // SAFETY: `setsid` and `fcntl(F_SETFD)` are async-signal-safe; clears FD_CLOEXEC only in child.
         unsafe {
             cmd.pre_exec(move || {
-                libc::setsid();
                 let flags = libc::fcntl(child_raw, libc::F_GETFD);
-                if flags >= 0 {
-                    libc::fcntl(child_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                if libc::setsid() < 0
+                    || flags < 0
+                    || libc::fcntl(child_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
             });
@@ -1469,71 +1513,63 @@ impl Daemon {
             drop(OwnedFd::from_raw_fd(child_raw));
         }
 
-        let child = match spawned {
-            Ok(c) => c,
-            Err(err) => {
-                eprintln!("kaze-shell: failed spawning lock-worker: {err}");
-                return;
-            }
-        };
+        let child = spawned?;
         self.active_lock_pid = Some(child.id());
-        self.lock_hook_depth = self.hook_depth;
         self.lock_committed = false;
         self.children.push(child);
 
         if let Some(old_token) = self.lock_pipe_token.take() {
             self.loop_handle.remove(old_token);
         }
-        let mut buf_acc = Vec::<u8>::new();
+        let pid = self.active_lock_pid;
+        let mut message = [0; kaze_lock::LOCK_COMMITTED.len()];
+        let mut read = 0;
         let source = Generic::new(parent_sock, Interest::READ, Mode::Level);
-        if let Ok(token) = self
+        match self
             .loop_handle
             .insert_source(source, move |_, sock, daemon| {
-                let mut tmp = [0u8; 128];
-                let sock_ref = unsafe { sock.get_mut() };
-                loop {
-                    match sock_ref.read(&mut tmp) {
-                        Ok(0) => {
-                            daemon.lock_pipe_token = None;
-                            daemon.handle_lock_worker_exit();
-                            return Ok(PostAction::Remove);
-                        }
-                        Ok(n) => {
-                            buf_acc.extend_from_slice(&tmp[..n]);
-                            if !daemon.lock_committed
-                                && buf_acc.windows(22).any(|w| w == b"LOCKED_FRAME_COMMITTED")
-                            {
-                                daemon.lock_committed = true;
-                                daemon.with_hook_depth(daemon.lock_hook_depth, |daemon| {
-                                    if daemon.state.config.lockscreen.dnd
-                                        && daemon.pre_lock_dnd.is_none()
-                                    {
-                                        daemon.pre_lock_dnd = Some(daemon.state.dnd);
-                                        if !daemon.state.dnd {
-                                            daemon.dispatch_system_event(SystemEvent::DndChanged(
-                                                true,
-                                            ));
-                                        }
-                                    }
-                                    daemon.fire_hook("session_locked", None, None, None);
-                                    daemon.dispatch_system_event(SystemEvent::LockWorkerCommitted);
-                                });
-                            }
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if daemon.active_lock_pid != pid {
+                    return Ok(PostAction::Remove);
+                }
+                match (&**sock).read(&mut message[read..]) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        read += n;
+                        if read < message.len() {
                             return Ok(PostAction::Continue);
                         }
-                        Err(_) => {
-                            daemon.lock_pipe_token = None;
-                            daemon.handle_lock_worker_exit();
-                            return Ok(PostAction::Remove);
+                        if message == kaze_lock::LOCK_COMMITTED {
+                            daemon.lock_committed = true;
+                            daemon.with_hook_depth(daemon.lock_hook_depth, |daemon| {
+                                if daemon.state.config.lockscreen.dnd {
+                                    daemon.pre_lock_dnd = Some(daemon.state.dnd);
+                                    if !daemon.state.dnd {
+                                        daemon.dispatch_system_event(SystemEvent::DndChanged(true));
+                                    }
+                                }
+                                daemon.fire_hook("session_locked", None, None, None);
+                                daemon.dispatch_system_event(SystemEvent::LockWorkerCommitted);
+                            });
                         }
                     }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        return Ok(PostAction::Continue);
+                    }
+                    Err(err) => eprintln!("kaze-shell: lock-worker acknowledgement: {err}"),
                 }
-            })
-        {
-            self.lock_pipe_token = Some(token);
+                // Only SIGCHLD/try_wait determines when the lock worker has exited.
+                daemon.lock_pipe_token = None;
+                Ok(PostAction::Remove)
+            }) {
+            Ok(token) => self.lock_pipe_token = Some(token),
+            Err(err) => eprintln!("kaze-shell: failed watching lock-worker acknowledgement: {err}"),
         }
+        Ok(())
     }
 
     fn apply_layout_preset(&mut self, preset: LayoutPreset, persist: bool) -> Result<(), String> {
@@ -2361,10 +2397,17 @@ impl Daemon {
                 }
             },
             "lock" => {
-                self.spawn_lock_worker();
-                IpcResponse::ok(format!("locked pid={}", self.active_lock_pid.unwrap_or(0)))
+                self.request_lock_worker();
+                if let Some(pid) = self.active_lock_pid {
+                    IpcResponse::ok(format!("locked pid={pid}"))
+                } else if self.lock_spawn_pending {
+                    IpcResponse::ok("locking")
+                } else {
+                    IpcResponse::err("failed to start lock worker")
+                }
             }
             "unlock-status" => {
+                self.reap_children();
                 if let Some(pid) = self.active_lock_pid {
                     IpcResponse::ok(format!(
                         "locked pid={pid} committed={}",
@@ -2891,6 +2934,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         watched_config_target,
         children: Vec::new(),
         active_lock_pid: None,
+        lock_spawn_pending: false,
         lock_committed: false,
         pre_lock_dnd: None,
         lock_pipe_token: None,
@@ -2972,6 +3016,21 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
                         daemon.schedule_config_reload();
                     }
                     WatchNotice::Backlight => daemon.handle_backlight_fs_event(),
+                    WatchNotice::AudioSocket => {
+                        // Re-add the child watch if PipeWire replaced its runtime directory.
+                        if let Some((watcher, socket)) = daemon
+                            .fs_watcher
+                            .as_mut()
+                            .zip(kaze_sys::pulse_native::pulse_socket_path())
+                        {
+                            if let Some(dir) = socket.parent().filter(|d| d.is_dir()) {
+                                let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
+                            }
+                        }
+                        if let Some(sys) = &daemon.sys {
+                            sys.send(SysCommand::AudioSocketChanged);
+                        }
+                    }
                     WatchNotice::Plugins => daemon.schedule_plugin_refresh(),
                     WatchNotice::Applications => {
                         daemon.dispatch_system_event(SystemEvent::ApplicationsChanged);
@@ -3055,6 +3114,8 @@ fn start_shared_watcher(
         .map(|n| n.to_os_string());
     let settings_parent_for_cb = settings_parent.clone();
     let bl_dir_owned = backlight_dir.map(Path::to_path_buf);
+    let audio_path = kaze_sys::pulse_native::pulse_socket_path();
+    let audio_socket = audio_path.clone();
     let app_dirs_owned: Vec<PathBuf> = app_dirs.to_vec();
     let plugin_dir_owned = plugin_dir.map(Path::to_path_buf);
 
@@ -3072,6 +3133,13 @@ fn start_shared_watcher(
             }
             let symlink_target = watched_config_target.lock().ok().and_then(|g| g.clone());
             for path in &ev.paths {
+                if audio_socket
+                    .as_deref()
+                    .is_some_and(|socket| path == socket || Some(path.as_path()) == socket.parent())
+                {
+                    let _ = tx.send(WatchNotice::AudioSocket);
+                    continue;
+                }
                 let matches_config = config_name.as_ref().is_some_and(|expected| {
                     path.file_name().is_some_and(|n| n == expected.as_os_str())
                         && config_parent_for_cb
@@ -3141,6 +3209,14 @@ fn start_shared_watcher(
     }
     if let Some(bl_dir) = backlight_dir {
         let _ = watcher.watch(bl_dir, RecursiveMode::NonRecursive);
+    }
+    if let Some(dir) = audio_path.as_deref().and_then(Path::parent) {
+        if let Some(runtime) = dir.parent() {
+            let _ = watcher.watch(runtime, RecursiveMode::NonRecursive);
+        }
+        if dir.is_dir() {
+            let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
+        }
     }
     for dir in app_dirs {
         let _ = watcher.watch(dir, RecursiveMode::NonRecursive);

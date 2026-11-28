@@ -6,7 +6,7 @@ use super::{
 use calloop::channel::Sender;
 use kaze_core::SystemEvent;
 use std::{io, time::Duration};
-use tokio::{io::AsyncReadExt, net::UnixStream, task::JoinHandle, time::Instant};
+use tokio::{net::UnixStream, task::JoinHandle, time::Instant};
 
 const CREATE_RECORD_STREAM: u32 = 5;
 const RECORD_STREAM_KILLED: u32 = 65;
@@ -105,11 +105,7 @@ fn record_request(w: &mut TagWriter, source: &str, fps: u32) {
 
 async fn open_monitor(source: &str, fps: u32) -> io::Result<(PulseConn, u32)> {
     let path = pulse_socket_path().ok_or_else(|| io::Error::other("Pulse socket unavailable"))?;
-    let stream = UnixStream::connect(path).await?;
-    let mut conn = PulseConn {
-        stream,
-        next_tag: 1,
-    };
+    let mut conn = PulseConn::new(UnixStream::connect(path).await?);
     let version = conn
         .call(PA_COMMAND_AUTH, |w| {
             w.put_u32(PA_PROTOCOL_VERSION);
@@ -162,18 +158,10 @@ async fn read_spectrum(
     let period = Duration::from_secs_f64(1.0 / f64::from(fps));
     let mut last_emit = Instant::now() - period;
     let mut last_bars = Vec::new();
-    let mut header = [0u8; 20];
-    let mut payload = Vec::new();
     let mut samples = [0; SAMPLE_COUNT];
     loop {
-        conn.stream.read_exact(&mut header).await?;
-        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let ch = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-        if len > 256 * 1024 {
-            return Err(io::Error::other("record packet exceeds safety limit"));
-        }
-        payload.resize(len, 0);
-        conn.stream.read_exact(&mut payload).await?;
+        let (ch, payload) = conn.read_frame(256 * 1024).await?;
+        let len = payload.len();
         if ch == PA_INVALID_INDEX {
             let mut r = TagReader::new(&payload);
             let opcode = r.read_u32();
@@ -218,13 +206,10 @@ mod tests {
     #[tokio::test]
     async fn monitor_forwards_only_the_selected_audio_channel_and_releases_the_socket(
     ) -> io::Result<()> {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (stream, mut server) = UnixStream::pair()?;
-        let conn = PulseConn {
-            stream,
-            next_tag: 1,
-        };
+        let conn = PulseConn::new(stream);
         let (events, received) = calloop::channel::channel();
         let samples: Vec<u8> = (0..SAMPLE_COUNT)
             .flat_map(|i| {

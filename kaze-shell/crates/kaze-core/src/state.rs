@@ -401,6 +401,7 @@ pub struct AudioStreamInfo {
     pub media_name: String,
     pub volume_pct: u8,
     pub muted: bool,
+    pub corked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

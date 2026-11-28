@@ -40,6 +40,7 @@ pub enum SysCommand {
     AudioSetVolume(u8),
     AudioToggleMute,
     AudioToggleMicMute,
+    AudioSocketChanged,
     AudioSetDefaultSink(String),
     AudioSetDefaultSource(String),
     AudioSetStreamVolume {
@@ -104,6 +105,7 @@ pub enum SysCommand {
     CalendarSyncNow,
     SetCaffeineInhibit(bool),
     SystemPower(String),
+    RefreshPowerCapabilities,
     NotifyClosed {
         id: u32,
         reason: u32,
@@ -236,7 +238,7 @@ fn run_sys_thread(
         let (power_cmd_tx, power_cmd_rx) = mpsc::unbounded_channel();
         let (ddc_cmd_tx, ddc_cmd_rx) = mpsc::unbounded_channel();
         let (privacy_tx, privacy_rx) = mpsc::unbounded_channel();
-        let (sleep_rel_tx, sleep_rel_rx) = mpsc::unbounded_channel();
+        let (logind_cmd_tx, logind_cmd_rx) = mpsc::unbounded_channel();
         let (polkit_cmd_tx, polkit_cmd_rx) = mpsc::unbounded_channel();
         let (sysmon_cmd_tx, sysmon_cmd_rx) = mpsc::unbounded_channel();
         let (weather_cmd_tx, weather_cmd_rx) = mpsc::unbounded_channel();
@@ -258,7 +260,7 @@ fn run_sys_thread(
             tokio::spawn(dbus_logind::run_logind_task(
                 c,
                 event_tx.clone(),
-                sleep_rel_rx,
+                logind_cmd_rx,
             ))
         });
         let privacy_task = tokio::spawn(pipewire_privacy::run_privacy_task(
@@ -341,6 +343,9 @@ fn run_sys_thread(
                 SysCommand::AudioToggleMicMute => {
                     let _ = audio_cmd_tx.send(pulse_native::AudioCmd::ToggleMicMute);
                 }
+                SysCommand::AudioSocketChanged => {
+                    let _ = audio_cmd_tx.send(pulse_native::AudioCmd::SocketChanged);
+                }
                 SysCommand::AudioSetDefaultSink(name) => {
                     let _ = audio_cmd_tx.send(pulse_native::AudioCmd::SetDefaultSink(name));
                 }
@@ -390,7 +395,11 @@ fn run_sys_thread(
                         privacy_tx.send(pipewire_privacy::PrivacyUpdate::HyprScreencast(active));
                 }
                 SysCommand::ReleaseSleepInhibitor => {
-                    let _ = sleep_rel_tx.send(());
+                    let _ = logind_cmd_tx.send(dbus_logind::LogindCommand::ReleaseSleepInhibitor);
+                }
+                SysCommand::RefreshPowerCapabilities => {
+                    let _ =
+                        logind_cmd_tx.send(dbus_logind::LogindCommand::RefreshPowerCapabilities);
                 }
                 SysCommand::PolkitSubmitPassword {
                     cookie,
@@ -623,7 +632,8 @@ fn run_sys_thread(
             t.abort();
         }
         accounts_task.abort();
-        polkit_task.abort();
+        drop(polkit_cmd_tx);
+        let _ = polkit_task.await;
         if let Some(t) = logind_task {
             t.abort();
         }

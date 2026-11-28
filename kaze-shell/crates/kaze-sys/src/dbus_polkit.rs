@@ -4,14 +4,19 @@ use calloop::channel::Sender as CalloopSender;
 use kaze_core::{PolkitRequest, SystemEvent};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot};
+use zbus::message::Header;
+use zbus::names::{OwnedUniqueName, WellKnownName};
 use zbus::zvariant::{OwnedValue, Value};
-use zbus::{Connection, Proxy};
+use zbus::Connection;
 use zeroize::Zeroizing;
 
 const AGENT_OBJECT_PATH: &str = "/org/kaze/PolicyKit1/AuthenticationAgent";
@@ -19,6 +24,8 @@ const AUTHORITY_DEST: &str = "org.freedesktop.PolicyKit1";
 const AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 const AUTHORITY_IFACE: &str = "org.freedesktop.PolicyKit1.Authority";
 const DEFAULT_HELPER_PATH: &str = "/usr/lib/polkit-1/polkit-agent-helper-1";
+const HELPER_SOCKET: &str = "/run/polkit/agent-helper.socket";
+const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
@@ -51,32 +58,57 @@ pub enum HelperLine {
 }
 
 pub fn parse_helper_line(line: &str) -> HelperLine {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    if let Some(rest) = trimmed.strip_prefix("PAM_PROMPT_ECHO_OFF") {
-        return HelperLine::Prompt {
-            msg: rest.trim().to_string(),
-            echo: false,
-        };
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (command, text) = line.split_once(' ').unwrap_or((line, ""));
+    match command {
+        "PAM_PROMPT_ECHO_OFF" | "PAM_PROMPT_ECHO_ON" => HelperLine::Prompt {
+            msg: decode_helper_text(text),
+            echo: command == "PAM_PROMPT_ECHO_ON",
+        },
+        "PAM_ERROR_MSG" => HelperLine::Error(decode_helper_text(text)),
+        "PAM_TEXT_INFO" => HelperLine::Info(decode_helper_text(text)),
+        "SUCCESS" if line == command => HelperLine::Success,
+        "FAILURE" if line == command => HelperLine::Failure,
+        _ => HelperLine::Unknown,
     }
-    if let Some(rest) = trimmed.strip_prefix("PAM_PROMPT_ECHO_ON") {
-        return HelperLine::Prompt {
-            msg: rest.trim().to_string(),
-            echo: true,
-        };
+}
+
+fn decode_helper_text(text: &str) -> String {
+    // The PAM helper writes GLib-escaped lines (octal escapes encode UTF-8 bytes).
+    let mut chars = text.trim().bytes().peekable();
+    let mut decoded = Vec::with_capacity(text.len());
+    while let Some(b) = chars.next() {
+        decoded.push(if b == b'\\' {
+            match chars.next() {
+                Some(b'n') => b'\n',
+                Some(b'r') => b'\r',
+                Some(b't') => b'\t',
+                Some(b'b') => b'\x08',
+                Some(b'f') => b'\x0c',
+                Some(b'v') => b'\x0b',
+                Some(b'a') => b'\x07',
+                Some(oct @ b'0'..=b'7') => {
+                    let mut value = oct - b'0';
+                    for _ in 0..2 {
+                        let Some(next) = chars.next_if(|b| (b'0'..=b'7').contains(b)) else {
+                            break;
+                        };
+                        value = (value << 3) | (next - b'0');
+                    }
+                    value
+                }
+                Some(other) => other,
+                None => b'\\',
+            }
+        } else {
+            b
+        });
     }
-    if let Some(rest) = trimmed.strip_prefix("PAM_ERROR_MSG") {
-        return HelperLine::Error(rest.trim().to_string());
-    }
-    if let Some(rest) = trimmed.strip_prefix("PAM_TEXT_INFO") {
-        return HelperLine::Info(rest.trim().to_string());
-    }
-    if trimmed == "SUCCESS" {
-        return HelperLine::Success;
-    }
-    if trimmed == "FAILURE" {
-        return HelperLine::Failure;
-    }
-    HelperLine::Unknown
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn valid_helper_line(text: &str, limit: usize) -> bool {
+    text.len() <= limit && !text.contains(['\r', '\n', '\0'])
 }
 
 fn resolve_uid_username(uid: u32) -> Option<String> {
@@ -106,27 +138,11 @@ pub fn extract_identities(identities: &[(String, HashMap<String, OwnedValue>)]) 
                     .ok()
                     .and_then(|v| u32::try_from(v).ok())
             });
-            if let Some(u) = uid {
-                if let Some(name) = resolve_uid_username(u) {
-                    if !out.contains(&name) {
-                        out.push(name);
-                    }
-                    continue;
-                }
-            }
-        }
-        if let Some(val) = details.get("name") {
-            if let Ok(name) = String::try_from(val.clone()) {
-                if !name.is_empty() && !out.contains(&name) {
-                    out.push(name);
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        if let Ok(u) = std::env::var("USER") {
-            if !u.is_empty() {
-                out.push(u);
+            if let Some(name) = uid
+                .and_then(resolve_uid_username)
+                .filter(|name| !out.contains(name))
+            {
+                out.push(name);
             }
         }
     }
@@ -138,17 +154,42 @@ enum InternalMsg {
         request: PolkitRequest,
         reply: oneshot::Sender<Result<(), PolkitDBusError>>,
     },
-    DbusCancel {
+    Cancel {
         cookie: String,
     },
 }
 
+enum CoordinatorEvent {
+    Authority(InternalMsg),
+    Command(PolkitCmd),
+    Helper(HelperLine),
+}
+
 struct PolkitAgentInterface {
     tx: mpsc::UnboundedSender<InternalMsg>,
+    authority: Arc<OnceLock<OwnedUniqueName>>,
+}
+
+impl PolkitAgentInterface {
+    fn check_sender(&self, header: &Header<'_>) -> Result<(), PolkitDBusError> {
+        if self
+            .authority
+            .get()
+            .zip(header.sender())
+            .is_some_and(|(owner, sender)| owner.as_str() == sender.as_str())
+        {
+            Ok(())
+        } else {
+            Err(PolkitDBusError::Failed(
+                "Not the registered Polkit authority".into(),
+            ))
+        }
+    }
 }
 
 #[zbus::interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
 impl PolkitAgentInterface {
+    #[allow(clippy::too_many_arguments)] // The authority defines this D-Bus method signature.
     async fn begin_authentication(
         &self,
         action_id: String,
@@ -157,7 +198,15 @@ impl PolkitAgentInterface {
         details: HashMap<String, String>,
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedValue>)>,
+        #[zbus(header)] header: Header<'_>,
     ) -> Result<(), PolkitDBusError> {
+        self.check_sender(&header)?;
+        let identities = extract_identities(&identities);
+        if cookie.is_empty() || !valid_helper_line(&cookie, 4096) || identities.is_empty() {
+            return Err(PolkitDBusError::Failed(
+                "Invalid authentication request".into(),
+            ));
+        }
         let mut sorted_details: Vec<(String, String)> = details.into_iter().collect();
         sorted_details.sort_by(|a, b| a.0.cmp(&b.0));
         let request = PolkitRequest {
@@ -165,7 +214,7 @@ impl PolkitAgentInterface {
             action_id,
             message,
             icon_name,
-            identities: extract_identities(&identities),
+            identities,
             details: sorted_details,
         };
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -182,8 +231,13 @@ impl PolkitAgentInterface {
         })
     }
 
-    async fn cancel_authentication(&self, cookie: String) -> zbus::fdo::Result<()> {
-        let _ = self.tx.send(InternalMsg::DbusCancel { cookie });
+    async fn cancel_authentication(
+        &self,
+        cookie: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), PolkitDBusError> {
+        self.check_sender(&header)?;
+        let _ = self.tx.send(InternalMsg::Cancel { cookie });
         Ok(())
     }
 }
@@ -203,66 +257,102 @@ struct PendingEntry {
     reply: oneshot::Sender<Result<(), PolkitDBusError>>,
 }
 
+type HelperRead = Box<dyn AsyncRead + Send + Unpin>;
+type HelperWrite = Box<dyn AsyncWrite + Send + Unpin>;
+
 struct ActiveHelper {
-    cookie: String,
-    child: Child,
-    stdin: tokio::process::ChildStdin,
-    prompt_received: bool,
+    child: Option<Child>,
+    input: HelperWrite,
+    lines: Lines<BufReader<HelperRead>>,
+    user: String,
+    waiting_for_response: bool,
     queued_password: Option<Zeroizing<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HelperDone {
-    Success,
-    Failure,
-}
-
-async fn spawn_helper_process(
-    helper_path: &Path,
-    cookie: &str,
-    user: &str,
-) -> Result<
-    (
-        Child,
-        tokio::process::ChildStdin,
-        tokio::process::ChildStdout,
-    ),
-    String,
-> {
-    if !helper_path.exists() {
-        return Err(format!("Helper missing: {}", helper_path.display()));
+impl ActiveHelper {
+    async fn open(socket: &Path, executable: &Path, user: &str, cookie: &str) -> io::Result<Self> {
+        if user.starts_with('-') || !valid_helper_line(user, 4096) {
+            return Err(io::Error::other("Invalid authentication identity"));
+        }
+        let stream = tokio::time::timeout(HELPER_IO_TIMEOUT, UnixStream::connect(socket)).await;
+        let (child, input, output): (_, HelperWrite, HelperRead) = if let Ok(Ok(stream)) = stream {
+            if stream.peer_cred()?.uid() != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Untrusted Polkit helper socket",
+                ));
+            }
+            let (output, input) = stream.into_split();
+            (None, Box::new(input), Box::new(output))
+        } else {
+            let mut child = Command::new(executable)
+                .arg(user)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+                let _ = child.kill().await;
+                return Err(io::Error::other("Polkit helper pipes unavailable"));
+            };
+            (Some(child), Box::new(input), Box::new(output))
+        };
+        let mut helper = Self {
+            child,
+            input,
+            lines: BufReader::new(output).lines(),
+            user: user.into(),
+            waiting_for_response: false,
+            queued_password: None,
+        };
+        let result = async {
+            // Newer Polkit reads the identity on its per-request socket; legacy helpers take argv[1].
+            if helper.child.is_none() {
+                helper.send_line(user).await?;
+            }
+            helper.send_line(cookie).await
+        }
+        .await;
+        if let Err(err) = result {
+            helper.stop().await;
+            return Err(err);
+        }
+        Ok(helper)
     }
-    let mut cmd = Command::new(helper_path);
-    cmd.arg(user)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed spawning helper {}: {e}", helper_path.display()))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Helper stdin unavailable".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Helper stdout unavailable".to_string())?;
-    let line = format!("{cookie}\n");
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("Failed writing polkit cookie: {e}"))?;
-    let _ = stdin.flush().await;
-    Ok((child, stdin, stdout))
+
+    async fn send_line(&mut self, line: &str) -> io::Result<()> {
+        let mut buf = Zeroizing::new(Vec::with_capacity(line.len() + 1));
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+        tokio::time::timeout(HELPER_IO_TIMEOUT, self.input.write_all(&buf)).await?
+    }
+
+    async fn answer(&mut self, password: Zeroizing<String>) -> io::Result<()> {
+        if self.waiting_for_response {
+            self.waiting_for_response = false;
+            self.send_line(&password).await?;
+        } else if self.queued_password.is_none() {
+            self.queued_password = Some(password);
+        }
+        Ok(())
+    }
+
+    async fn stop(mut self) {
+        // Drop only this conversation's socket/pipes; systemd reaps its own socket helpers.
+        drop(self.input);
+        drop(self.lines);
+        if let Some(ref mut child) = self.child {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
 }
 
-async fn send_password_to_helper(helper: &mut ActiveHelper, password: Zeroizing<String>) -> bool {
-    let mut buf = Zeroizing::new(Vec::with_capacity(password.len() + 1));
-    buf.extend_from_slice(password.as_bytes());
-    buf.push(b'\n');
-    helper.stdin.write_all(&buf).await.is_ok() && helper.stdin.flush().await.is_ok()
+async fn stop_helper(helper: &mut Option<ActiveHelper>) {
+    if let Some(h) = helper.take() {
+        h.stop().await;
+    }
 }
 
 pub async fn run_polkit_task(
@@ -275,7 +365,11 @@ pub async fn run_polkit_task(
         return;
     };
     let (internal_tx, internal_rx) = mpsc::unbounded_channel();
-    let iface = PolkitAgentInterface { tx: internal_tx };
+    let authority = Arc::new(OnceLock::new());
+    let iface = PolkitAgentInterface {
+        tx: internal_tx,
+        authority: Arc::clone(&authority),
+    };
     if conn
         .object_server()
         .at(AGENT_OBJECT_PATH, iface)
@@ -286,39 +380,66 @@ pub async fn run_polkit_task(
         return;
     }
 
-    let registered = register_with_authority(&conn).await;
-    let _ = event_tx.send(SystemEvent::PolkitBusOwned(registered));
-
-    run_polkit_coordinator(
-        PathBuf::from(DEFAULT_HELPER_PATH),
-        event_tx,
-        cmd_rx,
-        internal_rx,
+    let registered = tokio::time::timeout(
+        Duration::from_secs(3),
+        register_with_authority(&conn, &authority),
     )
-    .await;
+    .await
+    .unwrap_or(false);
+    let _ = event_tx.send(SystemEvent::PolkitBusOwned(registered));
+    if registered {
+        run_polkit_coordinator(
+            Path::new(HELPER_SOCKET),
+            Path::new(DEFAULT_HELPER_PATH),
+            event_tx,
+            cmd_rx,
+            internal_rx,
+        )
+        .await;
+    }
+    let _ = conn
+        .object_server()
+        .remove::<PolkitAgentInterface, _>(AGENT_OBJECT_PATH)
+        .await;
 }
 
-async fn register_with_authority(conn: &Connection) -> bool {
+async fn register_with_authority(conn: &Connection, authority: &OnceLock<OwnedUniqueName>) -> bool {
     let Some(session_id) = resolve_session_id(conn).await else {
         eprintln!("kaze-sys: polkit agent skipped — no active logind session_id found");
         return false;
     };
-    let Ok(auth) = Proxy::new(conn, AUTHORITY_DEST, AUTHORITY_PATH, AUTHORITY_IFACE).await else {
-        eprintln!("kaze-sys: polkit authority proxy unavailable");
-        return false;
-    };
-    let mut subject_details: HashMap<&str, Value<'_>> = HashMap::new();
-    subject_details.insert("session-id", Value::from(session_id));
+    let subject_details = HashMap::from([("session-id", Value::from(session_id))]);
     let subject = ("unix-session", subject_details);
     let locale = std::env::var("LANG").unwrap_or_else(|_| "en_US.UTF-8".to_string());
-    match auth
-        .call::<_, _, ()>(
+    let Ok(dbus) = zbus::fdo::DBusProxy::new(conn).await else {
+        return false;
+    };
+    let Ok(name) = WellKnownName::try_from(AUTHORITY_DEST) else {
+        return false;
+    };
+    // Resolve the unique sender before registration, activating the authority only if needed.
+    let owner = match dbus.get_name_owner(name.clone().into()).await {
+        Ok(owner) => owner,
+        Err(_) => {
+            let _ = dbus.start_service_by_name(name.clone(), 0).await;
+            let Ok(owner) = dbus.get_name_owner(name.into()).await else {
+                return false;
+            };
+            owner
+        }
+    };
+    let _ = authority.set(owner.clone());
+    match conn
+        .call_method(
+            Some(owner.as_str()),
+            AUTHORITY_PATH,
+            Some(AUTHORITY_IFACE),
             "RegisterAuthenticationAgent",
             &(subject, locale, AGENT_OBJECT_PATH),
         )
         .await
     {
-        Ok(()) => true,
+        Ok(_) => true,
         Err(err) => {
             eprintln!("kaze-sys: RegisterAuthenticationAgent failed: {err}");
             false
@@ -326,227 +447,183 @@ async fn register_with_authority(conn: &Connection) -> bool {
     }
 }
 
+async fn start_helper(
+    socket: &Path,
+    executable: &Path,
+    user: &str,
+    cookie: &str,
+    tx: &CalloopSender<SystemEvent>,
+) -> Option<ActiveHelper> {
+    match ActiveHelper::open(socket, executable, user, cookie).await {
+        Ok(helper) => Some(helper),
+        Err(err) => {
+            let _ = tx.send(SystemEvent::PolkitError {
+                cookie: cookie.into(),
+                message: format!("Unable to start Polkit helper: {err}"),
+            });
+            let _ = tx.send(SystemEvent::PolkitComplete {
+                cookie: cookie.into(),
+                success: false,
+            });
+            None
+        }
+    }
+}
+
 async fn run_polkit_coordinator(
-    helper_path: PathBuf,
+    socket: &Path,
+    executable: &Path,
     event_tx: CalloopSender<SystemEvent>,
     mut cmd_rx: mpsc::UnboundedReceiver<PolkitCmd>,
     mut internal_rx: mpsc::UnboundedReceiver<InternalMsg>,
 ) {
     let mut queue: VecDeque<PendingEntry> = VecDeque::new();
     let mut active: Option<PendingEntry> = None;
-    let helper_slot: Arc<Mutex<Option<ActiveHelper>>> = Arc::new(Mutex::new(None));
-    let (helper_evt_tx, mut helper_evt_rx) = mpsc::unbounded_channel::<(String, HelperDone)>();
-
-    let activate_helper = |cookie: &str, user: &str, pw: Option<Zeroizing<String>>| {
-        let h_path = helper_path.clone();
-        let c_str = cookie.to_string();
-        let u_str = user.to_string();
-        let evt_tx = event_tx.clone();
-        let done_tx = helper_evt_tx.clone();
-        let slot = Arc::clone(&helper_slot);
-        tokio::spawn(async move {
-            match spawn_helper_process(&h_path, &c_str, &u_str).await {
-                Ok((child, stdin, stdout)) => {
-                    {
-                        let mut guard = slot.lock().await;
-                        *guard = Some(ActiveHelper {
-                            cookie: c_str.clone(),
-                            child,
-                            stdin,
-                            prompt_received: false,
-                            queued_password: pw,
-                        });
-                    }
-                    let mut lines = BufReader::new(stdout).lines();
-                    let mut final_outcome = HelperDone::Failure;
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        match parse_helper_line(&line) {
-                            HelperLine::Prompt { msg, echo } => {
-                                let mut guard = slot.lock().await;
-                                if let Some(ref mut h) = *guard {
-                                    if h.cookie == c_str {
-                                        h.prompt_received = true;
-                                        if let Some(pending_pw) = h.queued_password.take() {
-                                            let _ = send_password_to_helper(h, pending_pw).await;
-                                        }
-                                    }
-                                }
-                                let _ = evt_tx.send(SystemEvent::PolkitPrompt {
-                                    cookie: c_str.clone(),
-                                    prompt: if msg.is_empty() {
-                                        "Password".to_string()
-                                    } else {
-                                        msg
-                                    },
-                                    echo,
-                                });
-                            }
-                            HelperLine::Error(msg) => {
-                                let _ = evt_tx.send(SystemEvent::PolkitError {
-                                    cookie: c_str.clone(),
-                                    message: msg,
-                                });
-                            }
-                            HelperLine::Info(_) => {}
-                            HelperLine::Success => {
-                                final_outcome = HelperDone::Success;
-                                break;
-                            }
-                            HelperLine::Failure => {
-                                final_outcome = HelperDone::Failure;
-                                break;
-                            }
-                            HelperLine::Unknown => {}
-                        }
-                    }
-                    {
-                        let mut guard = slot.lock().await;
-                        if let Some(mut h) = guard.take() {
-                            if h.cookie == c_str {
-                                let _ = h.child.wait().await;
-                            } else {
-                                *guard = Some(h);
-                            }
-                        }
-                    }
-                    let _ = done_tx.send((c_str, final_outcome));
-                }
-                Err(err) => {
-                    let _ = evt_tx.send(SystemEvent::PolkitError {
-                        cookie: c_str.clone(),
-                        message: err,
-                    });
-                    let _ = done_tx.send((c_str, HelperDone::Failure));
-                }
-            }
-        });
-    };
+    let mut helper: Option<ActiveHelper> = None;
 
     loop {
-        tokio::select! {
-            msg = internal_rx.recv() => {
-                let Some(msg) = msg else { break; };
-                match msg {
-                    InternalMsg::Begin { request, reply } => {
-                        let _ = event_tx.send(SystemEvent::PolkitBegin(request.clone()));
-                        let entry = PendingEntry { request, reply };
-                        if active.is_none() {
-                            let c = entry.request.cookie.clone();
-                            let u = entry.request.identities.first().cloned().unwrap_or_else(|| "root".into());
-                            active = Some(entry);
-                            activate_helper(&c, &u, None);
-                        } else {
-                            queue.push_back(entry);
-                        }
-                    }
-                    InternalMsg::DbusCancel { cookie } => {
-                        let _ = event_tx.send(SystemEvent::PolkitCancel { cookie: cookie.clone() });
-                        if active.as_ref().is_some_and(|a| a.request.cookie == cookie) {
-                            kill_active_helper(&helper_slot, &cookie).await;
-                            if let Some(done) = active.take() {
-                                let _ = done.reply.send(Err(PolkitDBusError::Cancelled("Cancelled".into())));
-                            }
-                            if let Some(next) = queue.pop_front() {
-                                let c = next.request.cookie.clone();
-                                let u = next.request.identities.first().cloned().unwrap_or_else(|| "root".into());
-                                active = Some(next);
-                                activate_helper(&c, &u, None);
-                            }
-                        } else {
-                            cancel_in_queue(&mut queue, &cookie);
-                        }
+        if active.is_none() {
+            active = queue.pop_front();
+            if let Some(entry) = &active {
+                if let Some(user) = entry.request.identities.first() {
+                    helper =
+                        start_helper(socket, executable, user, &entry.request.cookie, &event_tx)
+                            .await;
+                }
+            }
+        }
+        let msg = tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => cmd.map(CoordinatorEvent::Command),
+            msg = internal_rx.recv() => msg.map(CoordinatorEvent::Authority),
+            line = async {
+                match helper.as_mut() {
+                    Some(h) => h.lines.next_line().await,
+                    None => std::future::pending().await,
+                }
+            } => Some(CoordinatorEvent::Helper(line.ok().flatten().map_or(HelperLine::Failure, |line| parse_helper_line(&line)))),
+        };
+        let Some(msg) = msg else {
+            break;
+        };
+        let from_authority = matches!(msg, CoordinatorEvent::Authority(_));
+        match msg {
+            CoordinatorEvent::Authority(InternalMsg::Begin { request, reply }) => {
+                let duplicate = active
+                    .iter()
+                    .chain(&queue)
+                    .any(|entry| entry.request.cookie == request.cookie);
+                if duplicate {
+                    let _ = reply.send(Err(PolkitDBusError::Failed(
+                        "Duplicate authentication cookie".into(),
+                    )));
+                } else {
+                    let _ = event_tx.send(SystemEvent::PolkitBegin(request.clone()));
+                    queue.push_back(PendingEntry { request, reply });
+                }
+            }
+            CoordinatorEvent::Authority(InternalMsg::Cancel { cookie })
+            | CoordinatorEvent::Command(PolkitCmd::Cancel { cookie }) => {
+                let cancelled = if active.as_ref().is_some_and(|a| a.request.cookie == cookie) {
+                    stop_helper(&mut helper).await;
+                    active.take()
+                } else {
+                    queue
+                        .iter()
+                        .position(|a| a.request.cookie == cookie)
+                        .and_then(|idx| queue.remove(idx))
+                };
+                if let Some(entry) = cancelled {
+                    let _ = entry.reply.send(Err(PolkitDBusError::Cancelled(
+                        "Authentication cancelled".into(),
+                    )));
+                    if from_authority {
+                        let _ = event_tx.send(SystemEvent::PolkitCancel { cookie });
                     }
                 }
             }
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else { break; };
-                match cmd {
-                    PolkitCmd::SubmitPassword { cookie, user, password } => {
-                        if active.as_ref().is_some_and(|a| a.request.cookie == cookie) {
-                            let mut guard = helper_slot.lock().await;
-                            if let Some(ref mut h) = *guard {
-                                if h.cookie == cookie {
-                                    if h.prompt_received {
-                                        let _ = send_password_to_helper(h, password).await;
-                                    } else {
-                                        h.queued_password = Some(password);
-                                    }
-                                    continue;
-                                }
-                            }
-                            drop(guard);
-                            activate_helper(&cookie, &user, Some(password));
-                        }
-                    }
-                    PolkitCmd::Cancel { cookie } => {
-                        if active.as_ref().is_some_and(|a| a.request.cookie == cookie) {
-                            kill_active_helper(&helper_slot, &cookie).await;
-                            if let Some(done) = active.take() {
-                                let _ = done.reply.send(Err(PolkitDBusError::Cancelled("Cancelled by user".into())));
-                            }
-                            if let Some(next) = queue.pop_front() {
-                                let c = next.request.cookie.clone();
-                                let u = next.request.identities.first().cloned().unwrap_or_else(|| "root".into());
-                                active = Some(next);
-                                activate_helper(&c, &u, None);
-                            }
-                        } else {
-                            cancel_in_queue(&mut queue, &cookie);
-                        }
-                    }
-                }
-            }
-            res = helper_evt_rx.recv() => {
-                let Some((cookie, outcome)) = res else { continue; };
-                if !active.as_ref().is_some_and(|a| a.request.cookie == cookie) {
+            CoordinatorEvent::Command(PolkitCmd::SubmitPassword {
+                cookie,
+                user,
+                password,
+            }) => {
+                if !active.as_ref().is_some_and(|entry| {
+                    entry.request.cookie == cookie && entry.request.identities.contains(&user)
+                }) {
                     continue;
                 }
-                match outcome {
-                    HelperDone::Success => {
-                        if let Some(done) = active.take() {
-                            let _ = done.reply.send(Ok(()));
-                        }
-                        let _ = event_tx.send(SystemEvent::PolkitComplete { cookie, success: true });
-                        if let Some(next) = queue.pop_front() {
-                            let c = next.request.cookie.clone();
-                            let u = next.request.identities.first().cloned().unwrap_or_else(|| "root".into());
-                            active = Some(next);
-                            activate_helper(&c, &u, None);
-                        }
-                    }
-                    HelperDone::Failure => {
-                        let _ = event_tx.send(SystemEvent::PolkitComplete { cookie, success: false });
+                // Linux-PAM's helper reads one response with fgets(PAM_MAX_RESP_SIZE).
+                if !valid_helper_line(&password, 510) {
+                    stop_helper(&mut helper).await;
+                    let _ = event_tx.send(SystemEvent::PolkitError {
+                        cookie: cookie.clone(),
+                        message: "Invalid authentication response".into(),
+                    });
+                    let _ = event_tx.send(SystemEvent::PolkitComplete {
+                        cookie,
+                        success: false,
+                    });
+                    continue;
+                }
+                if helper.as_ref().is_none_or(|h| h.user != user) {
+                    stop_helper(&mut helper).await;
+                    helper = start_helper(socket, executable, &user, &cookie, &event_tx).await;
+                }
+                if let Some(h) = &mut helper {
+                    if h.answer(password).await.is_err() {
+                        stop_helper(&mut helper).await;
+                        let _ = event_tx.send(SystemEvent::PolkitComplete {
+                            cookie,
+                            success: false,
+                        });
                     }
                 }
             }
+            CoordinatorEvent::Helper(line) => {
+                let Some(entry) = &active else {
+                    continue;
+                };
+                let cookie = entry.request.cookie.clone();
+                let success = line == HelperLine::Success;
+                match line {
+                    HelperLine::Prompt { msg, echo } => {
+                        let Some(h) = &mut helper else {
+                            continue;
+                        };
+                        h.waiting_for_response = true;
+                        if let Some(secret) = h.queued_password.take() {
+                            if h.answer(secret).await.is_ok() {
+                                continue;
+                            }
+                        } else {
+                            let _ = event_tx.send(SystemEvent::PolkitPrompt {
+                                cookie,
+                                prompt: msg,
+                                echo,
+                            });
+                            continue;
+                        }
+                    }
+                    HelperLine::Error(message) => {
+                        let _ = event_tx.send(SystemEvent::PolkitError { cookie, message });
+                        continue;
+                    }
+                    HelperLine::Info(_) => continue,
+                    HelperLine::Success | HelperLine::Failure | HelperLine::Unknown => {}
+                }
+                stop_helper(&mut helper).await;
+                if success {
+                    // The trusted PAM helper already sent the authority's response before SUCCESS
+                    // (Response2 for the executable, Response3 for the systemd socket on Polkit 127+).
+                    if let Some(done) = active.take() {
+                        let _ = done.reply.send(Ok(()));
+                    }
+                }
+                let _ = event_tx.send(SystemEvent::PolkitComplete { cookie, success });
+            }
         }
     }
-}
-
-async fn kill_active_helper(slot: &Arc<Mutex<Option<ActiveHelper>>>, cookie: &str) {
-    let mut guard = slot.lock().await;
-    if let Some(mut h) = guard.take() {
-        if h.cookie == cookie {
-            let _ = h.child.kill().await;
-            let _ = h.child.wait().await;
-        } else {
-            *guard = Some(h);
-        }
-    }
-}
-
-fn cancel_in_queue(queue: &mut VecDeque<PendingEntry>, cookie: &str) {
-    let mut remaining = VecDeque::with_capacity(queue.len());
-    while let Some(entry) = queue.pop_front() {
-        if entry.request.cookie == cookie {
-            let _ = entry
-                .reply
-                .send(Err(PolkitDBusError::Cancelled("Cancelled".into())));
-        } else {
-            remaining.push_back(entry);
-        }
-    }
-    *queue = remaining;
+    stop_helper(&mut helper).await;
 }
 
 #[cfg(test)]
@@ -573,51 +650,186 @@ mod tests {
             parse_helper_line("PAM_ERROR_MSG Authentication failure"),
             HelperLine::Error("Authentication failure".into())
         );
+        assert_eq!(
+            parse_helper_line(r"PAM_ERROR_MSG R\303\251essayez\nici"),
+            HelperLine::Error("Réessayez\nici".into())
+        );
         assert_eq!(parse_helper_line("SUCCESS\n"), HelperLine::Success);
+        assert_eq!(
+            parse_helper_line("SUCCESS not authenticated"),
+            HelperLine::Unknown
+        );
         assert_eq!(parse_helper_line("FAILURE\r\n"), HelperLine::Failure);
+        assert!(!valid_helper_line("extra\nline", 510));
+        assert!(!valid_helper_line("before\0after", 510));
+    }
+
+    fn begin(
+        tx: &mpsc::UnboundedSender<InternalMsg>,
+        cookie: &str,
+    ) -> oneshot::Receiver<Result<(), PolkitDBusError>> {
+        let (reply, rx) = oneshot::channel();
+        tx.send(InternalMsg::Begin {
+            request: PolkitRequest {
+                cookie: cookie.into(),
+                action_id: "org.example.manage".into(),
+                message: "Auth".into(),
+                icon_name: String::new(),
+                identities: vec!["alice".into()],
+                details: Vec::new(),
+            },
+            reply,
+        })
+        .expect("queue request");
+        rx
+    }
+
+    async fn next_event(
+        rx: &calloop::channel::Channel<SystemEvent>,
+        matches: impl Fn(&SystemEvent) -> bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) if matches(&event) => break,
+                    Ok(_) => {}
+                    Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+        })
+        .await
+        .expect("matching Polkit event");
     }
 
     #[tokio::test]
-    async fn missing_helper_emits_error_and_cancel_returns_cancelled() {
+    async fn wrong_response_retries_same_cookie_and_cancel_only_reaps_its_conversation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("kaze-polkit-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("private helper fixture directory");
+        let fixture = dir.join("helper");
+        std::fs::write(
+            &fixture,
+            r#"#!/bin/sh
+IFS= read -r cookie || exit 1
+printf 'PAM_PROMPT_ECHO_OFF %s\n' "$$"
+IFS= read -r answer || exit 1
+if [ "$answer" = granted ]; then
+    printf 'SUCCESS\n'
+else
+    printf 'PAM_ERROR_MSG Authentication failed\nFAILURE\n'
+fi
+"#,
+        )
+        .expect("write helper fixture");
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700))
+            .expect("executable test helper");
         let (ev_tx, ev_rx) = calloop::channel::channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (int_tx, int_rx) = mpsc::unbounded_channel();
-        let handle = tokio::spawn(run_polkit_coordinator(
-            PathBuf::from("/nonexistent/polkit-agent-helper-1"),
-            ev_tx,
-            cmd_rx,
-            int_rx,
+        let handle = tokio::spawn(async move {
+            run_polkit_coordinator(
+                &fixture.with_extension("socket"),
+                &fixture,
+                ev_tx,
+                cmd_rx,
+                int_rx,
+            )
+            .await;
+        });
+
+        let mut first = begin(&int_tx, "first");
+        let second = begin(&int_tx, "second");
+        let submit = |cookie: &str, password: &str| {
+            cmd_tx
+                .send(PolkitCmd::SubmitPassword {
+                    cookie: cookie.into(),
+                    user: "alice".into(),
+                    password: Zeroizing::new(password.into()),
+                })
+                .expect("submit");
+        };
+        next_event(
+            &ev_rx,
+            |e| matches!(e, SystemEvent::PolkitPrompt { cookie, .. } if cookie == "first"),
+        )
+        .await;
+        submit("first", "wrong");
+        next_event(
+            &ev_rx,
+            |e| matches!(e, SystemEvent::PolkitError { cookie, .. } if cookie == "first"),
+        )
+        .await;
+        next_event(&ev_rx, |e| matches!(e, SystemEvent::PolkitComplete { cookie, success: false } if cookie == "first")).await;
+        assert!(matches!(
+            first.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        submit("first", "granted");
+        tokio::time::timeout(Duration::from_secs(3), first)
+            .await
+            .expect("first finishes")
+            .expect("reply")
+            .expect("success");
+        next_event(
+            &ev_rx,
+            |e| matches!(e, SystemEvent::PolkitPrompt { cookie, .. } if cookie == "second"),
+        )
+        .await;
+        cmd_tx
+            .send(PolkitCmd::Cancel {
+                cookie: "second".into(),
+            })
+            .expect("cancel");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), second)
+                .await
+                .expect("second finishes")
+                .expect("reply"),
+            Err(PolkitDBusError::Cancelled(_))
         ));
 
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let _ = int_tx.send(InternalMsg::Begin {
-            request: PolkitRequest {
-                cookie: "cookie-1".into(),
-                action_id: "org.freedesktop.policykit.exec".into(),
-                message: "Auth".into(),
-                icon_name: String::new(),
-                identities: vec!["root".into()],
-                details: Vec::new(),
-            },
-            reply: reply_tx,
-        });
-
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let _ = cmd_tx.send(PolkitCmd::Cancel {
-            cookie: "cookie-1".into(),
-        });
-        let res = reply_rx.await.expect("reply received");
-        assert!(matches!(res, Err(PolkitDBusError::Cancelled(_))));
-        drop(int_tx);
-        drop(cmd_tx);
-        let _ = handle.await;
-
-        let mut events = Vec::new();
-        while let Ok(ev) = ev_rx.try_recv() {
-            events.push(ev);
+        let mut unrelated = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("unrelated child");
+        for i in 0..10 {
+            let cookie = format!("cancel-{i}");
+            let reply = begin(&int_tx, &cookie);
+            let pid = std::cell::Cell::new(0u32);
+            next_event(&ev_rx, |event| match event {
+                SystemEvent::PolkitPrompt {
+                    cookie: actual,
+                    prompt,
+                    ..
+                } if *actual == cookie => {
+                    pid.set(prompt.parse().expect("test helper PID"));
+                    true
+                }
+                _ => false,
+            })
+            .await;
+            cmd_tx.send(PolkitCmd::Cancel { cookie }).expect("cancel");
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(3), reply)
+                    .await
+                    .expect("cancel settles")
+                    .expect("reply"),
+                Err(PolkitDBusError::Cancelled(_))
+            ));
+            assert!(
+                !Path::new(&format!("/proc/{}", pid.get())).exists(),
+                "own helper not reaped"
+            );
         }
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, SystemEvent::PolkitError { .. })));
+        assert!(unrelated.try_wait().expect("unrelated status").is_none());
+        unrelated
+            .kill()
+            .await
+            .expect("cleanup unrelated test child");
+        drop(cmd_tx);
+        handle.await.expect("coordinator shutdown");
+        std::fs::remove_dir_all(dir).expect("fixture cleanup");
     }
 }

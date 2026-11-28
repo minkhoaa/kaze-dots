@@ -327,6 +327,7 @@ pub enum SystemEvent {
     PrepareForSleep(bool),
     SessionLockRequested,
     SessionUnlockRequested,
+    LockInputReleased,
     LockWorkerCommitted,
     LockWorkerExited,
     PowerCapabilitiesChanged(PowerCapabilities),
@@ -483,6 +484,7 @@ pub enum ShellAction {
     LayoutCycle,
     ToggleControlCenter,
     SystemPower(String),
+    RefreshPowerCapabilities,
     NotifyClosed {
         id: u32,
         reason: u32,

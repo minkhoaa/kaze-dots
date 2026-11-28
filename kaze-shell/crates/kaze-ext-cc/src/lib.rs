@@ -1088,6 +1088,7 @@ mod tests {
             media_name: "Video".into(),
             volume_pct: 80,
             muted: false,
+            corked: false,
         });
         let mut ext = ControlCenterExtension::new();
         {

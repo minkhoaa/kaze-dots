@@ -5,7 +5,7 @@ use std::env;
 use std::f32::consts::PI;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -35,7 +35,7 @@ const PA_COMMAND_SET_SOURCE_MUTE: u32 = 40;
 const PA_COMMAND_SET_DEFAULT_SINK: u32 = 44;
 const PA_COMMAND_SET_DEFAULT_SOURCE: u32 = 45;
 const PA_COMMAND_SUBSCRIBE_EVENT: u32 = 66;
-const PA_COMMAND_SET_SINK_INPUT_MUTE: u32 = 75;
+const PA_COMMAND_SET_SINK_INPUT_MUTE: u32 = 69;
 
 const PA_SUBSCRIPTION_MASK_SINK: u32 = 0x0001;
 const PA_SUBSCRIPTION_MASK_SOURCE: u32 = 0x0002;
@@ -47,6 +47,7 @@ const PA_INVALID_INDEX: u32 = 0xFFFF_FFFF;
 const PA_VOLUME_NORM: u32 = 0x0001_0000; // 65536 = 100%
 const PA_VOLUME_MAX_PCT: u8 = 150;
 const PA_PROTOCOL_VERSION: u32 = 35;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 const TAG_STRING: u8 = b't';
 const TAG_STRING_NULL: u8 = b'N';
@@ -76,6 +77,7 @@ pub enum AudioCmd {
     SetDefaultSource(String),
     SetStreamVolume { index: u32, pct: u8 },
     SetStreamMute { index: u32, muted: bool },
+    SocketChanged,
     SetSpectrumSubscribers { count: usize, fps: u32 },
 }
 
@@ -105,6 +107,11 @@ impl TagWriter {
 
     fn put_u8(&mut self, value: u8) {
         self.buf.extend_from_slice(&[TAG_U8, value]);
+    }
+
+    #[cfg(test)]
+    fn put_null_string(&mut self) {
+        self.buf.push(TAG_STRING_NULL);
     }
 
     fn put_bool(&mut self, v: bool) {
@@ -365,21 +372,22 @@ pub fn pct_to_pa_volume(pct: u8) -> u32 {
 struct PulseConn {
     stream: UnixStream,
     next_tag: u32,
+    received: Vec<u8>,
+    state_changed: bool,
 }
 
 impl PulseConn {
-    async fn connect() -> io::Result<Self> {
-        let sock = pulse_socket_path().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "XDG_RUNTIME_DIR/pulse/native unavailable",
-            )
-        })?;
-        let stream = UnixStream::connect(sock).await?;
-        let mut conn = Self {
+    fn new(stream: UnixStream) -> Self {
+        Self {
             stream,
             next_tag: 1,
-        };
+            received: Vec::with_capacity(4096),
+            state_changed: false,
+        }
+    }
+
+    async fn connect_at(sock: &Path) -> io::Result<Self> {
+        let mut conn = Self::new(UnixStream::connect(sock).await?);
         conn.handshake().await?;
         Ok(conn)
     }
@@ -400,24 +408,37 @@ impl PulseConn {
     }
 
     async fn read_packet(&mut self) -> io::Result<Vec<u8>> {
-        let mut header = [0u8; 20];
-        self.stream.read_exact(&mut header).await?;
-        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        if len > 4 * 1024 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "pulse packet exceeds 4 MiB safety limit",
-            ));
-        }
-        let mut payload = vec![0u8; len];
-        if len > 0 {
-            self.stream.read_exact(&mut payload).await?;
-        }
-        Ok(payload)
+        self.read_frame(4 * 1024 * 1024).await.map(|(_, body)| body)
     }
 
-    /// Sends a command and reads packets until the matching `tag` reply arrives
-    /// (ignoring interleaved `SUBSCRIBE_EVENT` notifications safely).
+    async fn read_frame(&mut self, max_len: usize) -> io::Result<(u32, Vec<u8>)> {
+        loop {
+            if self.received.len() >= 20 {
+                let len = u32::from_be_bytes(self.received[..4].try_into().expect("length field"))
+                    as usize;
+                if len > max_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "pulse packet exceeds safety limit",
+                    ));
+                }
+                if self.received.len() >= 20 + len {
+                    let channel =
+                        u32::from_be_bytes(self.received[4..8].try_into().expect("channel field"));
+                    let payload = self.received[20..20 + len].to_vec();
+                    self.received.drain(..20 + len);
+                    return Ok((channel, payload));
+                }
+            }
+            // A control command can win select! between the header and payload.
+            // Keep the partial frame on the connection, not in the cancelled future.
+            if self.stream.read_buf(&mut self.received).await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+    }
+
+    /// Preserves interleaved subscription events while waiting for a tagged reply.
     async fn call(
         &mut self,
         cmd: u32,
@@ -440,6 +461,7 @@ impl PulseConn {
                 continue;
             };
             if opcode == PA_COMMAND_SUBSCRIBE_EVENT {
+                self.state_changed = true;
                 continue;
             }
             if reply_tag == tag {
@@ -707,6 +729,9 @@ fn parse_device_list(body: &[u8], default_name: &str) -> Vec<AudioDeviceInfo> {
                 || r.read_string().is_none()
                 || r.read_u32().is_none()
                 || r.read_u32().is_none()
+                || r.read_string().is_none() // availability group (since v34)
+                || r.read_u32().is_none()
+            // port type (since v34)
             {
                 return out;
             }
@@ -757,10 +782,10 @@ fn parse_sink_input_list(body: &[u8]) -> Vec<AudioStreamInfo> {
         let Some(props) = r.read_proplist() else {
             break;
         };
-        if r.read_bool().is_none() || r.read_bool().is_none() || r.read_bool().is_none() {
+        let Some(corked) = r.read_bool() else { break };
+        if r.read_bool().is_none() || r.read_bool().is_none() || r.skip_any().is_none() {
             break;
         }
-        let _ = r.skip_any(); // format_info
         let app_name = props
             .get("application.name")
             .cloned()
@@ -773,6 +798,7 @@ fn parse_sink_input_list(body: &[u8]) -> Vec<AudioStreamInfo> {
             media_name,
             volume_pct: volume_to_pct(&cvol),
             muted,
+            corked,
         });
     }
     out
@@ -850,7 +876,7 @@ fn parse_device_volume_mute(body: &[u8]) -> Option<(u32, Vec<u32>, bool)> {
     Some((index, cvol, mute))
 }
 
-fn pulse_socket_path() -> Option<PathBuf> {
+pub fn pulse_socket_path() -> Option<PathBuf> {
     let rt = env::var("XDG_RUNTIME_DIR").ok()?;
     if rt.is_empty() {
         return None;
@@ -881,55 +907,101 @@ fn read_pulse_cookie() -> Vec<u8> {
 pub async fn run_audio_task(
     event_tx: CalloopSender<SystemEvent>,
     privacy_tx: mpsc::UnboundedSender<PrivacyUpdate>,
+    cmd_rx: mpsc::UnboundedReceiver<AudioCmd>,
+) {
+    if let Some(socket) = pulse_socket_path() {
+        observe_audio(&socket, event_tx, privacy_tx, cmd_rx).await;
+    }
+}
+
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+
+async fn wait_to_reconnect(
+    cmds: &mut mpsc::UnboundedReceiver<AudioCmd>,
+    delay: &mut Option<Duration>,
+    spectrum: &mut SpectrumMonitor,
+    events: &CalloopSender<SystemEvent>,
+) -> bool {
+    let wait = *delay;
+    let retry = async {
+        if let Some(wait) = wait {
+            tokio::time::sleep(wait).await;
+        } else {
+            // Wait for the shared filesystem watcher if the service is still down.
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(retry);
+    loop {
+        tokio::select! {
+            _ = &mut retry => {
+                *delay = wait.map(|d| d * 2).filter(|&d| d <= Duration::from_secs(4));
+                return true;
+            }
+            cmd = cmds.recv() => match cmd {
+                Some(AudioCmd::SocketChanged) => {
+                    *delay = Some(FIRST_RETRY);
+                    return true;
+                }
+                Some(AudioCmd::SetSpectrumSubscribers { count, fps }) => {
+                    spectrum.set_demand(count, fps, events);
+                }
+                Some(_) => {}, // Never replay stale device commands after reconnect.
+                None => return false,
+            }
+        }
+    }
+}
+
+async fn observe_audio(
+    socket: &Path,
+    event_tx: CalloopSender<SystemEvent>,
+    privacy_tx: mpsc::UnboundedSender<PrivacyUpdate>,
     mut cmd_rx: mpsc::UnboundedReceiver<AudioCmd>,
 ) {
-    let mut backoff = Duration::from_millis(250);
-    let max_backoff = Duration::from_secs(5);
-    let mut last_state: Option<AudioState> = None;
+    let mut retry = Some(FIRST_RETRY);
     let mut spectrum = SpectrumMonitor::default();
-
     loop {
-        spectrum.set_sink(None, &event_tx);
-        match PulseConn::connect().await {
-            Ok(mut conn) => {
-                backoff = Duration::from_millis(250);
-                let mut sink_channels = 2usize;
-                if let Ok((st, ch, mic_apps)) = conn.fetch_state().await {
-                    sink_channels = ch;
-                    let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
-                    spectrum.set_sink(Some(&st.sink_name), &event_tx);
-                    if last_state.as_ref() != Some(&st) {
-                        let _ = event_tx.send(SystemEvent::AudioChanged {
-                            state: st.clone(),
-                            trigger_osd: None,
-                        });
-                        last_state = Some(st);
-                    }
-                }
+        let connection = tokio::time::timeout(REQUEST_TIMEOUT, async {
+            let mut conn = PulseConn::connect_at(socket).await?;
+            let initial = conn.fetch_state().await?;
+            Ok::<_, io::Error>((conn, initial))
+        })
+        .await;
+        match connection {
+            Ok(Ok((mut conn, (state, mut sink_channels, mic_apps)))) => {
+                retry = Some(FIRST_RETRY);
+                spectrum.set_sink(Some(&state.sink_name), &event_tx);
+                let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
+                let _ = event_tx.send(SystemEvent::AudioChanged {
+                    state: state.clone(),
+                    trigger_osd: None,
+                });
+                let mut last_state = state;
 
                 loop {
+                    let state_changed = conn.state_changed;
                     tokio::select! {
-                        pkt = conn.read_packet() => {
-                            match pkt {
-                                Ok(data) => {
-                                    let mut r = TagReader::new(&data);
-                                    if r.read_u32() == Some(PA_COMMAND_SUBSCRIBE_EVENT) {
-                                        if let Ok((st, ch, mic_apps)) = conn.fetch_state().await {
-                                            sink_channels = ch;
-                                            let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
-                                            spectrum.set_sink(Some(&st.sink_name), &event_tx);
-                                            let trigger = compute_osd_trigger(last_state.as_ref(), &st);
-                                            if last_state.as_ref() != Some(&st) {
-                                                let _ = event_tx.send(SystemEvent::AudioChanged {
-                                                    state: st.clone(),
-                                                    trigger_osd: trigger,
-                                                });
-                                                last_state = Some(st);
-                                            }
-                                        }
-                                    }
-                                }
+                        event = async {
+                            if state_changed { Ok(true) } else {
+                                conn.read_packet().await.map(|data| TagReader::new(&data).read_u32() == Some(PA_COMMAND_SUBSCRIBE_EVENT))
+                            }
+                        } => {
+                            match event {
+                                Ok(false) => continue,
                                 Err(_) => break,
+                                Ok(true) => conn.state_changed = false,
+                            }
+                            let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
+                            sink_channels = ch;
+                            let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
+                            spectrum.set_sink(Some(&st.sink_name), &event_tx);
+                            if last_state != st {
+                                let trigger = compute_osd_trigger(&last_state, &st);
+                                let _ = event_tx.send(SystemEvent::AudioChanged {
+                                    state: st.clone(), trigger_osd: trigger,
+                                });
+                                last_state = st;
                             }
                         }
                         cmd = cmd_rx.recv() => {
@@ -938,8 +1010,11 @@ pub async fn run_audio_task(
                                 spectrum.set_demand(count, fps, &event_tx);
                                 continue;
                             }
-                            if let Some(ref cur) = last_state {
-                                let res = match cmd {
+                            if matches!(cmd, AudioCmd::SocketChanged) {
+                                continue;
+                            }
+                            let cur = &last_state;
+                            let res = tokio::time::timeout(REQUEST_TIMEOUT, async { match cmd {
                                     AudioCmd::StepVolume(delta) if !cur.sink_name.is_empty() => {
                                         let next_pct = (i32::from(cur.volume_pct) + delta)
                                             .clamp(0, i32::from(PA_VOLUME_MAX_PCT)) as u8;
@@ -970,42 +1045,39 @@ pub async fn run_audio_task(
                                         conn.set_sink_input_mute(index, muted).await
                                     }
                                     _ => Ok(()),
-                                };
-                                if res.is_err() {
-                                    break;
-                                }
-                                if let Ok((st, ch, mic_apps)) = conn.fetch_state().await {
-                                    sink_channels = ch;
-                                    let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
-                                    spectrum.set_sink(Some(&st.sink_name), &event_tx);
-                                    let trigger = match cmd {
-                                        AudioCmd::StepVolume(_) | AudioCmd::SetVolume(_) | AudioCmd::ToggleMute => Some(OsdKind::Volume),
-                                        AudioCmd::ToggleMicMute => Some(OsdKind::Mic),
-                                        _ => None,
-                                    };
-                                    let _ = event_tx.send(SystemEvent::AudioChanged {
-                                        state: st.clone(),
-                                        trigger_osd: trigger,
-                                    });
-                                    last_state = Some(st);
-                                }
+                            } }).await;
+                            if !matches!(res, Ok(Ok(()))) {
+                                break;
                             }
+                            let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
+                            sink_channels = ch;
+                            let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
+                            spectrum.set_sink(Some(&st.sink_name), &event_tx);
+                            let trigger = match cmd {
+                                AudioCmd::StepVolume(_) | AudioCmd::SetVolume(_) | AudioCmd::ToggleMute if st.available => Some(OsdKind::Volume),
+                                AudioCmd::ToggleMicMute if !st.source_name.is_empty() => Some(OsdKind::Mic),
+                                _ => None,
+                            };
+                            let _ = event_tx.send(SystemEvent::AudioChanged {
+                                state: st.clone(),
+                                trigger_osd: trigger,
+                            });
+                            last_state = st;
                         }
                     }
                 }
+                spectrum.set_sink(None, &event_tx);
+                let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(Vec::new()));
+                let _ = event_tx.send(SystemEvent::AudioChanged {
+                    state: AudioState::default(),
+                    trigger_osd: None,
+                });
+                // The listening socket may have stayed alive through the server restart.
+                continue;
             }
-            Err(_) => {
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {
-                        backoff = (backoff * 2).min(max_backoff);
-                    }
-                    cmd = cmd_rx.recv() => {
-                        match cmd {
-                            Some(AudioCmd::SetSpectrumSubscribers { count, fps }) => spectrum.set_demand(count, fps, &event_tx),
-                            None => return,
-                            _ => {}
-                        }
-                    }
+            _ => {
+                if !wait_to_reconnect(&mut cmd_rx, &mut retry, &mut spectrum, &event_tx).await {
+                    return;
                 }
             }
         }
@@ -1079,9 +1151,10 @@ pub fn compute_spectrum_bars(samples: &[i16], n_bars: usize) -> Vec<u8> {
     bars
 }
 
-fn compute_osd_trigger(prev: Option<&AudioState>, next: &AudioState) -> Option<OsdKind> {
-    let prev = prev?;
-    if prev.sink_name == next.sink_name
+fn compute_osd_trigger(prev: &AudioState, next: &AudioState) -> Option<OsdKind> {
+    if prev.available
+        && next.available
+        && prev.sink_name == next.sink_name
         && !next.sink_name.is_empty()
         && (prev.volume_pct != next.volume_pct || prev.muted != next.muted)
     {
@@ -1099,6 +1172,156 @@ fn compute_osd_trigger(prev: Option<&AudioState>, next: &AudioState) -> Option<O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn packet_read_can_resume_after_a_command_interrupts_a_partial_frame() {
+        let (client, mut server) = UnixStream::pair().expect("socket pair");
+        let mut conn = PulseConn::new(client);
+        let mut header = [0; 20];
+        header[..4].copy_from_slice(&3_u32.to_be_bytes());
+        server.write_all(&header).await.expect("header");
+        server.write_all(&[1]).await.expect("first payload byte");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), conn.read_packet())
+                .await
+                .is_err()
+        );
+        server.write_all(&[2, 3]).await.expect("remaining payload");
+        assert_eq!(conn.read_packet().await.expect("resumed packet"), [1, 2, 3]);
+    }
+
+    async fn serve_test_sink(
+        stream: UnixStream,
+        mut volume: u8,
+        mut changes: mpsc::UnboundedReceiver<u8>,
+        subscribed: oneshot::Sender<()>,
+    ) {
+        let mut conn = PulseConn::new(stream);
+        let mut subscribed = Some(subscribed);
+        loop {
+            let (cmd, tag) = tokio::select! {
+                result = conn.read_packet() => {
+                    let Ok(body) = result else { break; };
+                    let mut r = TagReader::new(&body);
+                    (r.read_u32().expect("opcode"), r.read_u32().expect("tag"))
+                }
+                Some(pct) = changes.recv() => {
+                    volume = pct;
+                    let mut w = TagWriter::default();
+                    w.put_u32(66); // SUBSCRIBE_EVENT
+                    w.put_u32(u32::MAX);
+                    w.put_u32(0x10); // sink CHANGE
+                    w.put_u32(1);
+                    conn.send_packet(&w.finish()).await.expect("notify sink change");
+                    continue;
+                }
+            };
+            let mut w = TagWriter::default();
+            w.put_u32(2); // REPLY
+            w.put_u32(tag);
+            match cmd {
+                8 | 9 => w.put_u32(35),
+                35 => {
+                    if let Some(tx) = subscribed.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                20 => {
+                    for field in ["PulseAudio", "35", "user", "host"] {
+                        w.put_string(field);
+                    }
+                    w.put_sample_spec(3, 2, 48_000);
+                    w.put_string("test-sink");
+                    w.put_null_string();
+                }
+                21 => {
+                    w.put_u32(1);
+                    w.put_string("test-sink");
+                    w.put_string("Test Sink");
+                    w.put_sample_spec(3, 2, 48_000);
+                    w.put_channel_map(&[1, 2]);
+                    w.put_u32(0);
+                    w.put_cvolume(&[pct_to_pa_volume(volume); 2]);
+                    w.put_bool(false);
+                }
+                22 | 24 | 30 | 32 => {}
+                _ => panic!("unexpected test command {cmd}"),
+            }
+            if conn.send_packet(&w.finish()).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    async fn audio_event(
+        events: &calloop::channel::Channel<SystemEvent>,
+    ) -> (AudioState, Option<OsdKind>) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(SystemEvent::AudioChanged { state, trigger_osd }) = events.try_recv() {
+                    return (state, trigger_osd);
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("audio state event")
+    }
+
+    #[tokio::test]
+    async fn socket_replacement_takes_fresh_snapshot_and_subscribes_to_real_volume_changes() {
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("kaze-audio-test-{}", std::process::id()));
+        fs::create_dir(&dir).expect("private audio fixture directory");
+        let socket = dir.join("native");
+        let first = UnixListener::bind(&socket).expect("bind original server");
+        let (ev_tx, ev_rx) = calloop::channel::channel();
+        let (privacy_tx, _privacy_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn({
+            let socket = socket.clone();
+            async move { observe_audio(&socket, ev_tx, privacy_tx, cmd_rx).await }
+        });
+        let (changes, rx) = mpsc::unbounded_channel();
+        let (sub_tx, sub_rx) = oneshot::channel();
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(3), first.accept())
+            .await
+            .expect("first connects")
+            .expect("first accepts");
+        let server = tokio::spawn(serve_test_sink(stream, 35, rx, sub_tx));
+        sub_rx.await.expect("first subscribes");
+        assert_eq!(audio_event(&ev_rx).await.0.volume_pct, 35);
+        drop(changes);
+        drop(first);
+        fs::remove_file(&socket).expect("remove original socket");
+        server.abort();
+        assert!(!audio_event(&ev_rx).await.0.available);
+
+        let restarted = UnixListener::bind(&socket).expect("bind replacement server");
+        cmd_tx
+            .send(AudioCmd::SocketChanged)
+            .expect("watcher notification");
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(3), restarted.accept())
+            .await
+            .expect("reconnect")
+            .expect("replacement accepts");
+        let (changes, rx) = mpsc::unbounded_channel();
+        let (sub_tx, sub_rx) = oneshot::channel();
+        let server = tokio::spawn(serve_test_sink(stream, 50, rx, sub_tx));
+        sub_rx.await.expect("replacement subscribes");
+        let (initial, osd) = audio_event(&ev_rx).await;
+        assert_eq!((initial.volume_pct, osd), (50, None));
+        changes.send(64).expect("change sink volume");
+        let (next, osd) = audio_event(&ev_rx).await;
+        assert_eq!((next.volume_pct, osd), (64, Some(OsdKind::Volume)));
+
+        drop(cmd_tx);
+        task.await.expect("audio task shutdown");
+        server.await.expect("fixture observes connection closed");
+        fs::remove_dir_all(dir).expect("fixture cleanup");
+    }
 
     #[test]
     fn converts_pulse_cvolume_percentages_accurately() {
@@ -1108,6 +1331,36 @@ mod tests {
         assert_eq!(pct_to_pa_volume(100), PA_VOLUME_NORM);
         assert_eq!(pct_to_pa_volume(50), PA_VOLUME_NORM / 2);
         assert_eq!(volume_to_pct(&[pct_to_pa_volume(75)]), 75);
+    }
+
+    #[test]
+    fn decodes_corked_playback_streams_for_idle_inhibit() {
+        let mut w = TagWriter::default();
+        w.put_u32(1);
+        w.put_string("Playback");
+        for id in [0, 4, 6] {
+            w.put_u32(id);
+        }
+        w.put_sample_spec(3, 2, 48_000);
+        w.put_channel_map(&[1, 2]);
+        w.put_cvolume(&[PA_VOLUME_NORM; 2]);
+        for _ in 0..2 {
+            w.buf.push(TAG_USEC);
+            w.buf.extend_from_slice(&[0; 8]);
+        }
+        w.put_string("PipeWire");
+        w.put_string("PipeWire");
+        w.put_bool(false);
+        w.put_proplist(&[("application.name", "Player")]);
+        w.put_bool(true); // corked
+        w.put_bool(true); // has volume
+        w.put_bool(true); // writable volume
+        w.buf.extend_from_slice(&[TAG_FORMAT_INFO, TAG_U8, 1]);
+        w.put_proplist(&[]);
+        let streams = parse_sink_input_list(&w.finish());
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].app_name, "Player");
+        assert!(streams[0].corked);
     }
 
     #[test]

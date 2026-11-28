@@ -16,6 +16,7 @@ use wayland_protocols_wlr::output_power_management::v1::client::{
 #[derive(Default)]
 pub struct IdlePowerState {
     idle_notifier: Option<ExtIdleNotifierV1>,
+    idle_seat: Option<WlSeat>,
     notifications: Vec<ExtIdleNotificationV1>,
     pending_stages: Option<Vec<(String, u64)>>,
     output_power_mgr: Option<ZwlrOutputPowerManagerV1>,
@@ -26,6 +27,7 @@ impl IdlePowerState {
     pub fn bind_globals(globals: &GlobalList, qh: &QueueHandle<UiState>) -> Self {
         Self {
             idle_notifier: globals.bind::<ExtIdleNotifierV1, _, _>(qh, 1..=2, ()).ok(),
+            idle_seat: None,
             notifications: Vec::new(),
             pending_stages: None,
             output_power_mgr: globals
@@ -48,7 +50,7 @@ impl IdlePowerState {
     }
 
     pub fn on_seat(&mut self, seat: &WlSeat, qh: &QueueHandle<UiState>) {
-        if self.notifications.is_empty() {
+        if self.idle_seat.is_none() {
             if let Some(stages) = self.pending_stages.clone() {
                 self.configure_timeouts(&stages, seat, qh);
             }
@@ -62,9 +64,8 @@ impl IdlePowerState {
         qh: &QueueHandle<UiState>,
     ) -> bool {
         self.pending_stages = Some(stages.to_vec());
-        for old in self.notifications.drain(..) {
-            old.destroy();
-        }
+        self.clear_notifications();
+        self.idle_seat = Some(seat.clone());
         let Some(ref notifier) = self.idle_notifier else {
             return false;
         };
@@ -74,6 +75,21 @@ impl IdlePowerState {
             self.notifications.push(notif);
         }
         true
+    }
+
+    pub(crate) fn remove_seat(&mut self, seat: &WlSeat) -> bool {
+        if self.idle_seat.as_ref() != Some(seat) {
+            return false;
+        }
+        self.idle_seat = None;
+        self.clear_notifications();
+        true
+    }
+
+    fn clear_notifications(&mut self) {
+        for old in self.notifications.drain(..) {
+            old.destroy();
+        }
     }
 
     pub fn set_dpms<'a>(
@@ -125,12 +141,15 @@ impl Dispatch<ExtIdleNotifierV1, ()> for UiState {
 impl Dispatch<ExtIdleNotificationV1, String> for UiState {
     fn event(
         state: &mut Self,
-        _proxy: &ExtIdleNotificationV1,
+        proxy: &ExtIdleNotificationV1,
         event: ext_idle_notification_v1::Event,
         stage_id: &String,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if !state.idle_power.notifications.contains(proxy) {
+            return;
+        }
         match event {
             ext_idle_notification_v1::Event::Idled => {
                 state.pending_events.push(SystemEvent::IdleTimeout {

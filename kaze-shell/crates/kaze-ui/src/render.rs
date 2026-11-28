@@ -685,9 +685,25 @@ impl Renderer {
         scale: i32,
         out_argb8888: &mut [u8],
     ) {
-        let s = scale.max(1) as f32;
-        let px_w = logical_w.saturating_mul(scale.max(1) as u32);
-        let px_h = logical_h.saturating_mul(scale.max(1) as u32);
+        let scale = scale.max(1) as u32;
+        self.render_spec_scaled(
+            spec,
+            (
+                logical_w.saturating_mul(scale),
+                logical_h.saturating_mul(scale),
+            ),
+            scale as f32,
+            out_argb8888,
+        );
+    }
+
+    pub fn render_spec_scaled(
+        &mut self,
+        spec: &SurfaceSpec,
+        (px_w, px_h): (u32, u32),
+        s: f32,
+        out_argb8888: &mut [u8],
+    ) {
         let Some(mut pixmap) = Pixmap::new(px_w, px_h) else {
             out_argb8888.fill(0);
             return;
@@ -695,8 +711,8 @@ impl Renderer {
 
         pixmap.fill(SkiaColor::TRANSPARENT);
 
-        let w = logical_w as f32 * s;
-        let h = logical_h as f32 * s;
+        let w = px_w as f32;
+        let h = px_h as f32;
         let radius = (spec.corner_radius * s).min(w * 0.5).min(h * 0.5);
 
         // Background frame
