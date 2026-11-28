@@ -408,6 +408,7 @@ mod tests {
             id: "sample".into(),
             version: "1.0".into(),
             status: PluginStatus::Disabled,
+            extension_points: BTreeSet::new(),
             permissions: BTreeSet::new(),
             granted: BTreeSet::new(),
         };

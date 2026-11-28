@@ -1,33 +1,50 @@
 use calloop::channel::Sender as CalloopSender;
 use kaze_core::{SystemEvent, UserAccountState};
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::sync::mpsc;
 use zbus::{Connection, Proxy};
 
 const ACCOUNTS_DEST: &str = "org.freedesktop.Accounts";
 const ACCOUNTS_USER_IFACE: &str = "org.freedesktop.Accounts.User";
 
-/// Queries `org.freedesktop.Accounts` (`/org/freedesktop/Accounts/User<UID>`) for
-/// `IconFile`, `RealName`, and `UserName`, falling back cleanly to `~/.face` and initials.
-pub async fn run_accounts_task(conn: Option<Connection>, event_tx: CalloopSender<SystemEvent>) {
+/// Refresh AccountsService and local avatar fallbacks only at startup and on reload.
+pub async fn run_accounts_task(
+    conn: Option<Connection>,
+    event_tx: CalloopSender<SystemEvent>,
+    mut refresh: mpsc::Receiver<()>,
+) {
     // SAFETY: `getuid` has no preconditions and always succeeds.
     let uid = unsafe { libc::getuid() };
-    let fallback_user = env::var("USER").unwrap_or_else(|_| "user".to_string());
+    let user = env::var("USER").unwrap_or_else(|_| "user".to_string());
     let home = env::var_os("HOME").map(PathBuf::from);
-
-    let state = if let Some(ref c) = conn {
-        query_accounts_service(c, uid, &fallback_user, home.as_deref()).await
-    } else {
-        resolve_account_fallback(None, &fallback_user, &fallback_user, home.as_deref())
-    };
-    let _ = event_tx.send(SystemEvent::UserAccountChanged(state));
+    loop {
+        let state = match conn.as_ref() {
+            Some(conn) => tokio::time::timeout(
+                Duration::from_secs(3),
+                query_accounts_service(conn, uid, &user, home.as_deref()),
+            )
+            .await
+            .ok(),
+            None => None,
+        }
+        .unwrap_or_else(|| resolve_account_fallback(None, &user, &user, home.as_deref()));
+        if event_tx
+            .send(SystemEvent::UserAccountChanged(state))
+            .is_err()
+            || refresh.recv().await.is_none()
+        {
+            break;
+        }
+    }
 }
 
 async fn query_accounts_service(
     conn: &Connection,
     uid: u32,
     fallback_user: &str,
-    home: Option<&std::path::Path>,
+    home: Option<&Path>,
 ) -> UserAccountState {
     let path = format!("/org/freedesktop/Accounts/User{uid}");
     let Ok(proxy) = Proxy::new(conn, ACCOUNTS_DEST, path.as_str(), ACCOUNTS_USER_IFACE).await
@@ -56,7 +73,7 @@ pub fn resolve_account_fallback(
     accounts_icon: Option<&str>,
     username: &str,
     real_name: &str,
-    home: Option<&std::path::Path>,
+    home: Option<&Path>,
 ) -> UserAccountState {
     let mut state = UserAccountState::from_username(username, real_name);
     if let Some(icon) = accounts_icon.map(str::trim).filter(|s| !s.is_empty()) {
@@ -82,8 +99,7 @@ mod tests {
     #[test]
     fn accounts_fallback_prefers_accounts_icon_then_dot_face_then_initials() {
         let dir = std::env::temp_dir().join(format!("kaze-acct-fb-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::create_dir(&dir).expect("isolated account fixtures");
 
         let acct_icon = dir.join("avatar.png");
         let face_icon = dir.join(".face");
@@ -94,19 +110,15 @@ mod tests {
         assert_eq!(s1.icon_path.as_deref(), Some(acct_icon.as_path()));
         assert_eq!(s1.initials, "KN");
 
-        let s2 = resolve_account_fallback(
-            Some("/nonexistent/icon.png"),
-            "khoa",
-            "Khoa Nguyen",
-            Some(&dir),
-        );
+        std::fs::remove_file(&acct_icon).expect("avatar removed");
+        let s2 = resolve_account_fallback(acct_icon.to_str(), "khoa", "Khoa Nguyen", Some(&dir));
         assert_eq!(s2.icon_path.as_deref(), Some(face_icon.as_path()));
 
-        let _ = std::fs::remove_file(&face_icon);
-        let s3 = resolve_account_fallback(None, "khoa", "Khoa", Some(&dir));
+        std::fs::remove_file(&face_icon).expect(".face removed");
+        let s3 = resolve_account_fallback(acct_icon.to_str(), "khoa", "Khoa Nguyen", Some(&dir));
         assert_eq!(s3.icon_path, None);
-        assert_eq!(s3.initials, "K");
+        assert_eq!(s3.initials, "KN");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(dir).expect("test cleanup");
     }
 }

@@ -8,7 +8,7 @@ PKG_MIN_PORTALS=(xdg-desktop-portal xdg-desktop-portal-hyprland xdg-desktop-port
 PKG_MIN_TERM=(foot zsh zsh-autosuggestions zsh-syntax-highlighting zsh-completions)
 PKG_MIN_AUDIO=(pipewire pipewire-pulse pipewire-alsa wireplumber)
 PKG_MIN_SYS=(wl-clipboard xdg-utils playerctl networkmanager bluez bluez-utils btop)
-PKG_MIN_FONTS=(ttf-jetbrains-mono-nerd adwaita-cursors lua)
+PKG_MIN_FONTS=(ttf-jetbrains-mono-nerd noto-fonts-cjk adwaita-cursors lua)
 
 MINIMAL_PACKAGES=(
     "${PKG_MIN_DESKTOP[@]}"
@@ -26,7 +26,7 @@ PKG_AUR_PREREQS=(base-devel git)
 
 PKG_FULL_CAPTURE=(wf-recorder ffmpeg wl-mirror)
 PKG_FULL_APPS=(thunar adw-gtk-theme papirus-icon-theme xdg-user-dirs yazi imv zathura zathura-pdf-poppler)
-PKG_FULL_IME=(gnome-keyring fcitx5 fcitx5-bamboo fcitx5-gtk noto-fonts noto-fonts-cjk noto-fonts-emoji)
+PKG_FULL_IME=(gnome-keyring fcitx5 fcitx5-bamboo fcitx5-gtk noto-fonts noto-fonts-emoji)
 PKG_FULL_CLI=(fzf zoxide eza bat ripgrep fd starship fastfetch)
 
 FULL_EXTRA_PACKAGES=(

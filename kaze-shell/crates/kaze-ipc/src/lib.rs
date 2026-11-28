@@ -20,6 +20,18 @@ pub struct IpcRequest {
     pub args: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct WireRequest<T> {
+    #[serde(flatten)]
+    request: T,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    hook_depth: u32,
+}
+
+fn is_zero(depth: &u32) -> bool {
+    *depth == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IpcResponse {
     pub ok: bool,
@@ -58,9 +70,14 @@ impl IpcResponse {
 /// or hold a client connection open across event-loop ticks (e.g. `kaze-shell dmenu`).
 pub struct IpcResponder {
     stream: UnixStream,
+    hook_depth: u32,
 }
 
 impl IpcResponder {
+    pub fn hook_depth(&self) -> u32 {
+        self.hook_depth
+    }
+
     pub fn send(mut self, resp: &IpcResponse) {
         let _ = self
             .stream
@@ -134,8 +151,18 @@ impl IpcServer {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                     match read_request_line(&stream) {
-                        Ok(req) => handler(req, IpcResponder { stream }),
-                        Err(msg) => IpcResponder { stream }.send(&IpcResponse::err(msg)),
+                        Ok(wire) => handler(
+                            wire.request,
+                            IpcResponder {
+                                stream,
+                                hook_depth: wire.hook_depth,
+                            },
+                        ),
+                        Err(msg) => IpcResponder {
+                            stream,
+                            hook_depth: 0,
+                        }
+                        .send(&IpcResponse::err(msg)),
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -172,7 +199,7 @@ impl Drop for IpcServer {
     }
 }
 
-fn read_request_line(stream: &UnixStream) -> Result<IpcRequest, String> {
+fn read_request_line(stream: &UnixStream) -> Result<WireRequest<IpcRequest>, String> {
     let mut reader = BufReader::new(stream.take(MAX_LINE_BYTES as u64));
     let mut line = String::new();
     let n = reader
@@ -181,8 +208,7 @@ fn read_request_line(stream: &UnixStream) -> Result<IpcRequest, String> {
     if n == 0 {
         return Err("empty IPC request".to_string());
     }
-    serde_json::from_str::<IpcRequest>(line.trim())
-        .map_err(|e| format!("invalid JSON request: {e}"))
+    serde_json::from_str(line.trim()).map_err(|e| format!("invalid JSON request: {e}"))
 }
 
 pub fn send_request(path: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
@@ -194,12 +220,30 @@ pub fn send_request_with_timeout(
     req: &IpcRequest,
     read_timeout: Option<Duration>,
 ) -> Result<IpcResponse, String> {
+    let depth = env::var("KAZE_HOOK_DEPTH")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|value| u32::try_from(value).unwrap_or(u32::MAX))
+        .unwrap_or_default();
+    send_wire_request(path, req, read_timeout, depth)
+}
+
+fn send_wire_request(
+    path: &Path,
+    req: &IpcRequest,
+    read_timeout: Option<Duration>,
+    hook_depth: u32,
+) -> Result<IpcResponse, String> {
     let mut stream = UnixStream::connect(path)
         .map_err(|e| format!("cannot connect to {}: {e}", path.display()))?;
     let _ = stream.set_read_timeout(read_timeout);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-    let mut payload = serde_json::to_string(req).map_err(|e| format!("encode IPC request: {e}"))?;
+    let mut payload = serde_json::to_string(&WireRequest {
+        request: req,
+        hook_depth,
+    })
+    .map_err(|e| format!("encode IPC request: {e}"))?;
     payload.push('\n');
     stream
         .write_all(payload.as_bytes())
@@ -277,13 +321,14 @@ mod tests {
         let server = IpcServer::bind(sock.clone()).expect("bind server");
         let sock_client = sock.clone();
         let client_handle = thread::spawn(move || {
-            send_request_with_timeout(
+            send_wire_request(
                 &sock_client,
                 &IpcRequest {
                     cmd: "dmenu".into(),
                     args: vec!["A\nB".into()],
                 },
                 None,
+                2,
             )
         });
 
@@ -291,6 +336,7 @@ mod tests {
         for _ in 0..50 {
             server.accept_with_responder(|req, responder| {
                 assert_eq!(req.cmd, "dmenu");
+                assert_eq!(responder.hook_depth(), 2);
                 saved = Some(responder);
             });
             if saved.is_some() {

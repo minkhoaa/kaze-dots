@@ -193,14 +193,14 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         "pipewire", "pipewire-pulse", "pipewire-alsa", "wireplumber",
         "wl-clipboard", "xdg-utils", "playerctl",
         "networkmanager", "bluez", "bluez-utils", "btop",
-        "ttf-jetbrains-mono-nerd", "adwaita-cursors", "lua",
+        "ttf-jetbrains-mono-nerd", "noto-fonts-cjk", "adwaita-cursors", "lua",
     }
 
     local FULL_EXTRA_PKGS = {
         "wf-recorder", "ffmpeg", "wl-mirror",
         "thunar", "adw-gtk-theme", "papirus-icon-theme", "xdg-user-dirs",
         "yazi", "imv", "zathura", "zathura-pdf-poppler", "gnome-keyring",
-        "fcitx5", "fcitx5-bamboo", "fcitx5-gtk", "noto-fonts", "noto-fonts-cjk",
+        "fcitx5", "fcitx5-bamboo", "fcitx5-gtk", "noto-fonts",
         "noto-fonts-emoji", "fzf", "zoxide", "eza", "bat", "ripgrep", "fd",
         "starship", "fastfetch",
     }
@@ -1352,7 +1352,7 @@ exit 0
             end)
         end)
 
-        test("bb.pkg.minimal_manifest_exact_27", function()
+        test("bb.pkg.minimal_manifest_exact_26", function()
             with_sandbox({}, function(sb)
                 local variants = {
                     { "--dry-run" },

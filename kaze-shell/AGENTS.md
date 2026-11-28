@@ -11,7 +11,8 @@
 - Register non-blocking compositor streams on `calloop`. On EOF, clear native state and fall back to
   available Wayland protocols; reconnect with backoff and a fresh snapshot, never polling for state.
 - Prefer `ext-workspace-v1` and wlroots foreign toplevel when available. Preserve Hyprland's native
-  workspace/address IDs and geometry for display/sharing. See the [backend matrix](../docs/kaze-shell-compositors.md).
+  workspace/address IDs and geometry for display/sharing, and Sway/Scroll's native window IDs for
+  typed IPC actions. See the [backend matrix](../docs/kaze-shell-compositors.md).
 - Keep the [IPC listener](crates/kaze-ipc/src/lib.rs) non-blocking and frames size-limited.
   Bound synchronous reads/writes; defer the responder when waiting for user input, as `dmenu` does.
 - Keep framing independent of command behavior. Test wire changes at both ends with a private socket.
@@ -33,6 +34,8 @@
   Keep one resident SHM frame per output and release transition slots when the frame clock stops.
 - Serialize template application and hooks off the UI loop. Keep managed output paths
   inside the configured home or XDG directories unless the template opts out explicitly.
+  Lifecycle hook IPC carries its recursion depth through deferred jobs. See the
+  [config and hook contract](../docs/kaze-shell-controls.md#session-hooks).
 - Firefox theme sync uses an atomic color snapshot subscribed to by `firefox-native-host`.
   Install only a manifest owned by this binary and allow only the configured extension ID.
 

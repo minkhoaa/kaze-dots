@@ -142,7 +142,6 @@ impl DataControlState {
     }
 
     pub fn note_captured(&mut self, mime: &str, bytes: &[u8]) {
-        self.last_selection_was_secret = false;
         self.last_non_secret = Some((mime.to_string(), bytes.to_vec()));
     }
 
@@ -152,10 +151,6 @@ impl DataControlState {
         bytes: Vec<u8>,
         qh: &QueueHandle<UiState>,
     ) -> bool {
-        self.self_owned_pending = true;
-        self.last_selection_was_secret = false;
-        self.last_non_secret = Some((mime.clone(), bytes.clone()));
-
         let mut advertised = vec![mime.clone()];
         if mime.starts_with("text/plain") {
             for alias in [
@@ -169,76 +164,73 @@ impl DataControlState {
                 }
             }
         }
-        let payload: Arc<[u8]> = Arc::from(bytes);
-
         if let (Some(ref mgr), Some(ref dev)) = (&self.ext_mgr, &self.ext_device) {
-            if let Some(old) = self.ext_source.take() {
-                old.destroy();
-            }
             let src = mgr.create_data_source(qh, ());
             for m in &advertised {
                 src.offer(m.clone());
             }
             dev.set_selection(Some(&src));
-            self.ext_source = Some(src);
-            self.active_source_payload = Some((advertised, payload));
-            return true;
-        }
-        if let (Some(ref mgr), Some(ref dev)) = (&self.wlr_mgr, &self.wlr_device) {
-            if let Some(old) = self.wlr_source.take() {
+            if let Some(old) = self.ext_source.replace(src) {
                 old.destroy();
             }
+        } else if let (Some(ref mgr), Some(ref dev)) = (&self.wlr_mgr, &self.wlr_device) {
             let src = mgr.create_data_source(qh, ());
             for m in &advertised {
                 src.offer(m.clone());
             }
             dev.set_selection(Some(&src));
-            self.wlr_source = Some(src);
-            self.active_source_payload = Some((advertised, payload));
-            return true;
+            if let Some(old) = self.wlr_source.replace(src) {
+                old.destroy();
+            }
+        } else {
+            return false;
         }
-        false
+        if let Some(old) = self.current_offer.take() {
+            old.destroy();
+        }
+        self.self_owned_pending = true;
+        self.last_selection_was_secret = false;
+        self.last_non_secret = Some((mime, bytes.clone()));
+        self.active_source_payload = Some((advertised, Arc::from(bytes)));
+        true
     }
 
-    pub fn request_paste_text(&mut self, surface_id: String) -> bool {
-        if let Some((mime, bytes)) = &self.last_non_secret {
-            if mime.starts_with("text/") || mime == "UTF8_STRING" {
-                if let Some((read_fd, write_fd)) = create_nonblocking_pipe() {
-                    let mut wfile = std::fs::File::from(write_fd);
-                    let _ = std::io::Write::write_all(&mut wfile, bytes);
-                    drop(wfile);
-                    self.pending_reads.push(ClipboardPipeRead {
-                        mime: mime.clone(),
-                        fd: read_fd,
-                        max_bytes: 1024 * 1024,
-                        source_is_self: true,
-                        paste_surface_id: Some(surface_id),
-                    });
-                    return true;
-                }
+    /// `None` means the current selection is being read asynchronously.
+    pub fn request_paste_text(&mut self, surface_id: &str) -> Option<String> {
+        const MAX_PASTE_BYTES: usize = 1024 * 1024;
+        if let Some(offer) = &self.current_offer {
+            if let Some((mime, (read_fd, write_fd))) =
+                pick_text_mime(offer.mimes()).zip(create_nonblocking_pipe())
+            {
+                use std::os::fd::AsFd;
+                offer.receive(mime.clone(), write_fd.as_fd());
+                drop(write_fd);
+                self.pending_reads.push(ClipboardPipeRead {
+                    mime,
+                    fd: read_fd,
+                    max_bytes: MAX_PASTE_BYTES,
+                    source_is_self: true,
+                    paste_surface_id: Some(surface_id.to_string()),
+                });
+                return None;
+            }
+        } else if let Some((mimes, bytes)) = &self.active_source_payload {
+            if bytes.len() <= MAX_PASTE_BYTES && pick_text_mime(mimes).is_some() {
+                return Some(String::from_utf8_lossy(bytes).into_owned());
             }
         }
-        let Some(ref offer) = self.current_offer else {
-            return false;
-        };
-        let Some(text_mime) = pick_text_mime(offer.mimes()) else {
-            return false;
-        };
-        if let Some((read_fd, write_fd)) = create_nonblocking_pipe() {
-            offer.receive(text_mime.clone(), unsafe {
-                BorrowedFd::borrow_raw(std::os::fd::AsRawFd::as_raw_fd(&write_fd))
-            });
-            drop(write_fd);
-            self.pending_reads.push(ClipboardPipeRead {
-                mime: text_mime,
-                fd: read_fd,
-                max_bytes: 1024 * 1024,
-                source_is_self: true,
-                paste_surface_id: Some(surface_id),
-            });
-            return true;
+        Some(String::new())
+    }
+
+    fn queue_write(&mut self, fd: OwnedFd, mime: &str) {
+        if let Some((mimes, bytes)) = &self.active_source_payload {
+            if mimes.iter().any(|m| m == mime) {
+                self.pending_writes.push(ClipboardPipeWrite {
+                    fd,
+                    bytes: Arc::clone(bytes),
+                });
+            }
         }
-        false
     }
 
     fn handle_selection_offer(&mut self, offer_id: ObjectId, active: ActiveOffer) {
@@ -293,7 +285,7 @@ impl DataControlState {
         if let Some(old) = self.current_offer.take() {
             old.destroy();
         }
-        if self.persist && !self.last_selection_was_secret {
+        if self.persist && !self.last_selection_was_secret && !self.self_owned_pending {
             if let Some((mime, bytes)) = self.last_non_secret.clone() {
                 self.set_selection(mime, bytes, qh);
             }
@@ -430,13 +422,8 @@ impl Dispatch<ExtDataControlSourceV1, ()> for UiState {
     ) {
         match event {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                if let Some((mimes, bytes)) = &state.data_control.active_source_payload {
-                    if mimes.iter().any(|m| m == &mime_type) || !mimes.is_empty() {
-                        state.data_control.pending_writes.push(ClipboardPipeWrite {
-                            fd,
-                            bytes: Arc::clone(bytes),
-                        });
-                    }
+                if state.data_control.ext_source.as_ref() == Some(proxy) {
+                    state.data_control.queue_write(fd, &mime_type);
                 }
             }
             ext_data_control_source_v1::Event::Cancelled => {
@@ -540,13 +527,8 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for UiState {
     ) {
         match event {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                if let Some((mimes, bytes)) = &state.data_control.active_source_payload {
-                    if mimes.iter().any(|m| m == &mime_type) || !mimes.is_empty() {
-                        state.data_control.pending_writes.push(ClipboardPipeWrite {
-                            fd,
-                            bytes: Arc::clone(bytes),
-                        });
-                    }
+                if state.data_control.wlr_source.as_ref() == Some(proxy) {
+                    state.data_control.queue_write(fd, &mime_type);
                 }
             }
             zwlr_data_control_source_v1::Event::Cancelled => {
@@ -563,5 +545,26 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for UiState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_reads_owned_selection_not_retained_history() {
+        let mut clipboard = DataControlState::default();
+        clipboard.note_captured("text/plain", b"old history");
+        assert_eq!(clipboard.request_paste_text("input"), Some(String::new()));
+
+        let query = "foo 👩\u{200d}💻".repeat(10_000);
+        clipboard.active_source_payload =
+            Some((vec!["text/plain".into()], Arc::from(query.as_bytes())));
+        assert_eq!(
+            clipboard.request_paste_text("input").as_deref(),
+            Some(query.as_str())
+        );
+        assert!(clipboard.pending_reads.is_empty());
     }
 }

@@ -15,6 +15,16 @@ use tiny_skia::{
 };
 
 const KAPPA: f32 = 0.552_284_8;
+const ARCH_CJK_FONT: &str = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc";
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(ch as u32,
+            0x1100..=0x11ff | 0x2e80..=0x9fff | 0xa960..=0xa97f | 0xac00..=0xd7ff
+                | 0xf900..=0xfaff | 0xff00..=0xffef | 0x1b000..=0x1b16f | 0x20000..=0x323af
+        )
+    })
+}
 
 /// Read-only memory-mapped TTF/OTF font: zero eager outline unpacking and shared
 /// clean file-backed pages so Nerd Fonts add <1 MiB PSS at T0.
@@ -50,6 +60,7 @@ struct CachedGlyph {
 struct RichTextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    cjk_checked: bool,
 }
 
 impl RichTextEngine {
@@ -98,6 +109,22 @@ impl RichTextEngine {
         Self {
             font_system: FontSystem::new_with_locale_and_db("en-US".to_string(), db),
             swash_cache: SwashCache::new(),
+            cjk_checked: false,
+        }
+    }
+
+    fn ensure_cjk(&mut self, text: &str) {
+        if self.cjk_checked || !contains_cjk(text) {
+            return;
+        }
+        self.cjk_checked = true;
+        // Map the collection only on demand; never scan or load CJK fonts for idle Latin UI.
+        let path = std::path::Path::new(ARCH_CJK_FONT);
+        let db = self.font_system.db_mut();
+        if db.load_font_file(path).is_err() {
+            if let Some(path) = resolve_font_path("Noto Sans CJK SC:charset=4e00") {
+                let _ = db.load_font_file(path);
+            }
         }
     }
 
@@ -119,6 +146,7 @@ impl RichTextEngine {
         let rw = (rect.w * scale).max(1.0);
         let rh = (rect.h * scale).max(1.0);
         let line_height = (px_size * 1.32).max(px_size + 2.0);
+        self.ensure_cjk(text);
 
         let mut buffer =
             CosmicBuffer::new(&mut self.font_system, Metrics::new(px_size, line_height));
@@ -386,6 +414,7 @@ impl RichTextEngine {
         }
 
         let line_height = (px_size * 1.32).max(px_size + 2.0);
+        self.ensure_cjk(&display);
         let mut buffer =
             CosmicBuffer::new(&mut self.font_system, Metrics::new(px_size, line_height));
         buffer.set_wrap(Wrap::None);
@@ -607,9 +636,12 @@ impl Renderer {
         }
     }
 
-    pub fn set_accessibility(&mut self, font_scale: f32, high_contrast: bool) {
-        self.font_scale = font_scale.clamp(0.75, 2.0);
+    pub fn set_accessibility(&mut self, font_scale: f32, high_contrast: bool) -> bool {
+        let font_scale = font_scale.clamp(0.75, 2.0);
+        let changed = self.font_scale != font_scale || self.high_contrast != high_contrast;
+        self.font_scale = font_scale;
         self.high_contrast = high_contrast;
+        changed
     }
 
     pub fn has_rich_text_engine(&self) -> bool {
@@ -1147,6 +1179,14 @@ impl Renderer {
         let ry = rect.y * scale;
         let rw = rect.w * scale;
         let rh = rect.h * scale;
+
+        if contains_cjk(text) {
+            let engine = self
+                .rich_text
+                .get_or_insert_with(|| RichTextEngine::new(&self.font_hint));
+            engine.draw(pixmap, rect, text, color, px_size, bold, align, 1, scale);
+            return;
+        }
 
         let font_available = if bold {
             self.bold_font.is_some() || self.regular_font.is_some()
@@ -2786,6 +2826,42 @@ mod tests {
     }
 
     #[test]
+    fn cjk_notifies_with_real_glyphs_when_noto_cjk_is_installed() {
+        if !std::path::Path::new(ARCH_CJK_FONT).is_file() {
+            eprintln!("install noto-fonts-cjk to exercise CJK pixels");
+            return;
+        }
+        let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
+        let mut draw = |text: &str| {
+            let spec = make_spec(vec![PaintCmd::RichText {
+                rect: Rect::new(8.0, 8.0, 224.0, 44.0),
+                text: text.into(),
+                color: Color::rgba(255, 255, 255, 255),
+                size: 18.0,
+                bold: true,
+                align: TextAlign::Left,
+                max_lines: 1,
+            }]);
+            let mut buf = vec![0; 240 * 60 * 4];
+            renderer.render_spec(&spec, 240, 60, 1, &mut buf);
+            buf
+        };
+        let tofu = draw("\u{fffd}\u{fffd}\u{fffd}");
+        let han = draw("漢字文");
+        let kana = draw("かな語");
+        let hangul = draw("안녕하세요");
+        for rendered in [&han, &kana, &hangul] {
+            assert!(rendered
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[0] > 0x60));
+            assert_ne!(*rendered, tofu);
+        }
+        assert_ne!(han, draw("山水風"));
+    }
+
+    #[test]
     fn notch_pill_renders_concave_ears_with_transparent_lower_outer_corners() {
         let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
         let mut spec = make_spec(vec![PaintCmd::NotchPill {
@@ -2811,12 +2887,13 @@ mod tests {
     }
 
     #[test]
-    fn accessibility_font_scale_extremes_and_high_contrast_render_cleanly() {
-        for scale_factor in [0.75f32, 2.0f32] {
-            let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
-            renderer.set_accessibility(scale_factor, true);
+    fn accessibility_font_scale_redraws_text_and_bar_numbers_in_place() {
+        let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
+        let mut draw = |scale_factor| {
+            assert!(renderer.set_accessibility(scale_factor, true));
+            assert!(!renderer.set_accessibility(scale_factor, true));
             let mut spec = make_spec(vec![
-                PaintCmd::Text {
+                PaintCmd::TabularText {
                     rect: Rect::new(4.0, 4.0, 120.0, 24.0),
                     text: "12:34".into(),
                     color: Color::rgba(0xdc, 0xd7, 0xba, 0xff),
@@ -2837,9 +2914,14 @@ mod tests {
             spec.border_width = 0.0;
             let mut buf = vec![0u8; 240 * 60 * 4];
             renderer.render_spec(&spec, 240, 60, 1, &mut buf);
-            // High contrast applies a border even when spec.border_width was 0.0.
-            assert_eq!(buf[3], 255);
-        }
+            assert!(buf[0] >= 0xb0, "high contrast draws a border");
+            buf
+        };
+        let small = draw(0.75);
+        let large = draw(2.0);
+        let row = 240 * 4;
+        assert_ne!(small[4 * row..28 * row], large[4 * row..28 * row]);
+        assert_ne!(small[30 * row..56 * row], large[30 * row..56 * row]);
     }
 
     #[test]

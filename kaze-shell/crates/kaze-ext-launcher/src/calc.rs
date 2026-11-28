@@ -14,24 +14,25 @@ pub fn looks_like_math_expression(raw: &str) -> bool {
     if s.is_empty() {
         return false;
     }
-    if s.starts_with('=') || s.starts_with("/calc") {
+    if explicit_expression(s).is_some() {
         return true;
     }
-    // Auto-detect arithmetic expression only if it starts with digit/`(`/minus and has an operator.
     let first = s.chars().next().unwrap_or(' ');
-    (first.is_ascii_digit() || first == '(' || first == '-')
-        && s.chars().any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '%'))
-        && !s.contains('/') // avoid path-like strings unless preceded by `=`
-        || s.contains(" to ")
+    (first.is_ascii_digit() || matches!(first, '(' | '-' | '+'))
+        && (split_conversion(s).is_some()
+            || (!s.contains('/') // Avoid paths unless explicitly in calculator mode.
+                && s.chars().any(|c| matches!(c, '+' | '-' | '*' | '^' | '%'))))
+}
+
+fn explicit_expression(text: &str) -> Option<&str> {
+    text.strip_prefix('=').or_else(|| {
+        text.strip_prefix("/calc")
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })
 }
 
 pub fn evaluate_calculator(raw: &str, offline_mode: bool) -> CalcResult {
-    let expr = raw
-        .trim()
-        .strip_prefix('=')
-        .or_else(|| raw.trim().strip_prefix("/calc"))
-        .unwrap_or(raw)
-        .trim();
+    let expr = explicit_expression(raw.trim()).unwrap_or(raw).trim();
 
     if expr.is_empty() {
         return CalcResult {
@@ -197,6 +198,9 @@ fn try_unit_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
         return None;
     }
     let val: f64 = num_part.parse().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
     let to_unit = rhs.trim();
 
     // Temperature
@@ -261,6 +265,9 @@ fn try_unit_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
         _ => return None,
     };
     let res = val * factor;
+    if !res.is_finite() {
+        return None;
+    }
     let fmt = format_number(res);
     Some(CalcResult {
         input: lhs.to_string(),
@@ -355,6 +362,9 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
 }
 
 fn parse_and_eval(expr: &str) -> Result<f64, String> {
+    if expr.len() > 1024 {
+        return Err("expression exceeds 1024 bytes".into());
+    }
     let tokens = tokenize(expr)?;
     let mut pos = 0usize;
     let val = parse_add(&tokens, &mut pos)?;
@@ -375,10 +385,10 @@ fn parse_add(tokens: &[Tok], pos: &mut usize) -> Result<f64, String> {
 }
 
 fn parse_mul(tokens: &[Tok], pos: &mut usize) -> Result<f64, String> {
-    let mut lhs = parse_pow(tokens, pos)?;
+    let mut lhs = parse_unary(tokens, pos)?;
     while let Some(Tok::Op(op @ ('*' | '/' | '%'))) = tokens.get(*pos) {
         *pos += 1;
-        let rhs = parse_pow(tokens, pos)?;
+        let rhs = parse_unary(tokens, pos)?;
         lhs = match op {
             '*' => lhs * rhs,
             '/' => {
@@ -400,10 +410,10 @@ fn parse_mul(tokens: &[Tok], pos: &mut usize) -> Result<f64, String> {
 }
 
 fn parse_pow(tokens: &[Tok], pos: &mut usize) -> Result<f64, String> {
-    let base = parse_unary(tokens, pos)?;
+    let base = parse_primary(tokens, pos)?;
     if matches!(tokens.get(*pos), Some(Tok::Op('^'))) {
         *pos += 1;
-        let exp = parse_pow(tokens, pos)?;
+        let exp = parse_unary(tokens, pos)?;
         return Ok(base.powf(exp));
     }
     Ok(base)
@@ -419,7 +429,7 @@ fn parse_unary(tokens: &[Tok], pos: &mut usize) -> Result<f64, String> {
             *pos += 1;
             parse_unary(tokens, pos)
         }
-        _ => parse_primary(tokens, pos),
+        _ => parse_pow(tokens, pos),
     }
 }
 
@@ -499,6 +509,14 @@ mod tests {
 
         let s = evaluate_calculator("= sqrt(81) + abs(-3)", false);
         assert_eq!(s.copy_value, "12");
+        assert_eq!(
+            evaluate_calculator("= -2^2 + 2^-3", false).copy_value,
+            "-3.875"
+        );
+        assert!(looks_like_math_expression("50 cm in m"));
+        assert_eq!(evaluate_calculator("50 cm in m", false).copy_value, "0.5");
+        assert!(!looks_like_math_expression("/calculator"));
+        assert!(evaluate_calculator(&"-".repeat(1025), false).is_error);
 
         let div_zero = evaluate_calculator("= 1 / 0", false);
         assert!(div_zero.is_error);

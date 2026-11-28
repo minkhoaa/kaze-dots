@@ -1,6 +1,6 @@
 # Kaze Shell plugins (API v1)
 
-Install a directory with `plugin.toml` and its single `.luau` entry. `kaze-shell plugin install PATH` copies the files; edit the deployed files under `$XDG_STATE_HOME/kaze/plugins/ID/` for hot reload. For Git, use `kaze-shell plugin install URL --rev TAG_OR_COMMIT`. Installation does not execute the plugin.
+Install a directory with `plugin.toml` and its single `.luau` entry. `kaze-shell plugin install PATH` copies the files; edit the deployed files under `$XDG_STATE_HOME/kaze/plugins/ID/` for hot reload. For Git, use `kaze-shell plugin install URL --rev TAG_OR_COMMIT`. Installation does not execute the plugin. `kaze-shell plugin list --json` and `kaze-shell inspect` report each plugin's manifest `extension_points`, independently of its currently visible cards or granted permissions.
 
 ```toml
 id = "samples"

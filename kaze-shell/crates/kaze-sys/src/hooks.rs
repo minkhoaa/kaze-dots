@@ -3,7 +3,15 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
-const MAX_HOOK_DEPTH: u32 = 3;
+pub const MAX_HOOK_DEPTH: u32 = 3;
+
+pub fn inherited_depth() -> u32 {
+    env::var("KAZE_HOOK_DEPTH")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|depth| depth.min(u64::from(MAX_HOOK_DEPTH)) as u32)
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 pub struct HookRequest {
@@ -13,16 +21,18 @@ pub struct HookRequest {
     pub old: Option<String>,
     pub new: Option<String>,
     pub value: Option<String>,
+    pub depth: u32,
 }
 
-/// Runs a lifecycle hook asynchronously in its own process group (`setpgid(0, 0)`),
-/// enforces `KAZE_HOOK_DEPTH < 3` against infinite recursion, and kills+reaps the
-/// process group if it exceeds `timeout_secs` (leaving zero zombie processes).
-pub async fn run_hook(req: HookRequest) {
-    let cur_depth = env::var("KAZE_HOOK_DEPTH")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
+pub(crate) async fn run_queue(mut queue: tokio::sync::mpsc::Receiver<HookRequest>) {
+    while let Some(req) = queue.recv().await {
+        run_hook(req).await;
+    }
+}
+
+/// Wait for one hook off the UI loop; on timeout kill its process group and reap the child.
+async fn run_hook(req: HookRequest) {
+    let cur_depth = inherited_depth().max(req.depth);
     if cur_depth >= MAX_HOOK_DEPTH {
         eprintln!(
             "kaze-sys: skipping hook '{}' (KAZE_HOOK_DEPTH={} >= {MAX_HOOK_DEPTH})",
@@ -36,25 +46,19 @@ pub async fn run_hook(req: HookRequest) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .env("KAZE_HOOK_EVENT", &req.event)
         .env("KAZE_HOOK_DEPTH", (cur_depth + 1).to_string());
-    if let Some(ref old) = req.old {
-        cmd.env("KAZE_HOOK_OLD", old);
-    }
-    if let Some(ref new) = req.new {
-        cmd.env("KAZE_HOOK_NEW", new);
-    }
-    if let Some(ref val) = req.value {
-        cmd.env("KAZE_HOOK_VALUE", val);
-    }
-
-    // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the hook process group
-    // so a timeout cleanly kills all grandchild processes spawned by `sh -c`.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
-        });
+    for (key, value) in [
+        ("KAZE_HOOK_OLD", req.old),
+        ("KAZE_HOOK_NEW", req.new),
+        ("KAZE_HOOK_VALUE", req.value),
+    ] {
+        if let Some(value) = value {
+            cmd.env(key, value);
+        } else {
+            cmd.env_remove(key);
+        }
     }
 
     let mut child = match cmd.spawn() {
@@ -67,7 +71,10 @@ pub async fn run_hook(req: HookRequest) {
 
     let timeout = Duration::from_secs(req.timeout_secs.max(1));
     match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(_status)) => {}
+        Ok(Ok(status)) if !status.success() => {
+            eprintln!("kaze-sys: hook '{}' exited with {status}", req.event);
+        }
+        Ok(Ok(_)) => {}
         Ok(Err(err)) => {
             eprintln!("kaze-sys: hook '{}' wait error: {err}", req.event);
         }
@@ -95,39 +102,42 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "current_thread")]
-    async fn hook_timeout_kills_and_reaps_without_blocking() {
-        let start = std::time::Instant::now();
-        run_hook(HookRequest {
-            command: "sleep 30".into(),
-            timeout_secs: 1,
-            event: "started".into(),
-            old: None,
-            new: None,
-            value: None,
-        })
-        .await;
-        assert!(start.elapsed() < Duration::from_secs(4));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn hook_non_zero_exit_and_env_payload_complete_cleanly() {
-        let marker = std::env::temp_dir().join(format!("kaze-hook-env-{}", std::process::id()));
-        let _ = std::fs::remove_file(&marker);
-        let cmd = format!(
-            "printf '%s|%s|%s|%s|%s' \"$KAZE_HOOK_EVENT\" \"$KAZE_HOOK_OLD\" \"$KAZE_HOOK_NEW\" \"$KAZE_HOOK_VALUE\" \"$KAZE_HOOK_DEPTH\" > '{}'; exit 1",
+    async fn serial_hooks_keep_running_after_failure_and_timeout_but_stop_at_depth_limit() {
+        let dir = std::env::temp_dir().join(format!("kaze-hook-env-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("isolated hook output");
+        let marker = dir.join("events");
+        let record = format!(
+            "printf '%s|%s|%s|%s|%s\\n' \"$KAZE_HOOK_EVENT\" \"$KAZE_HOOK_OLD\" \"$KAZE_HOOK_NEW\" \"$KAZE_HOOK_VALUE\" \"$KAZE_HOOK_DEPTH\" >> '{}'",
             marker.display()
         );
-        run_hook(HookRequest {
-            command: cmd,
-            timeout_secs: 5,
-            event: "theme_mode_changed".into(),
-            old: Some("dark".into()),
-            new: Some("light".into()),
-            value: Some("light".into()),
-        })
-        .await;
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for (event, command, depth) in [
+            (
+                "theme_mode_changed",
+                format!("sleep 0.05; {record}; exit 1"),
+                0,
+            ),
+            ("layout_changed", format!("{record}; sleep 30"), 1),
+            ("dnd_changed", record.clone(), 2),
+            ("started", record, 3),
+        ] {
+            tx.try_send(HookRequest {
+                command,
+                timeout_secs: 1,
+                event: event.into(),
+                old: Some("before".into()),
+                new: Some("after".into()),
+                value: Some("value".into()),
+                depth,
+            })
+            .expect("queue hook");
+        }
+        drop(tx);
+        let start = std::time::Instant::now();
+        run_queue(rx).await;
+        assert!(start.elapsed() < Duration::from_secs(4));
         let recorded = std::fs::read_to_string(&marker).expect("hook marker");
-        assert_eq!(recorded, "theme_mode_changed|dark|light|light|1");
-        let _ = std::fs::remove_file(&marker);
+        assert_eq!(recorded, "theme_mode_changed|before|after|value|1\nlayout_changed|before|after|value|2\ndnd_changed|before|after|value|3\n");
+        std::fs::remove_dir_all(dir).expect("test cleanup");
     }
 }

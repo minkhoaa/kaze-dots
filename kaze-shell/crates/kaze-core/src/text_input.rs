@@ -1,7 +1,8 @@
 use crate::config::InputKeybindsConfig;
 use crate::extension::{ImeEvent, KeyEvent};
+use std::ops::Range;
 use unicode_bidi::BidiInfo;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use zeroize::Zeroize;
 
 const KEY_BACKSPACE: u32 = 0xff08;
@@ -283,9 +284,7 @@ impl TextInputState {
                 }
                 if self.cursor > 0 {
                     let prev = prev_grapheme_boundary(&self.text, self.cursor);
-                    self.text.replace_range(prev..self.cursor, "");
-                    self.cursor = prev;
-                    self.anchor = None;
+                    self.replace(prev..self.cursor, "");
                     return TextInputOutcome::Changed;
                 }
                 TextInputOutcome::None
@@ -296,8 +295,7 @@ impl TextInputState {
                 }
                 if self.cursor < self.text.len() {
                     let next = next_grapheme_boundary(&self.text, self.cursor);
-                    self.text.replace_range(self.cursor..next, "");
-                    self.anchor = None;
+                    self.replace(self.cursor..next, "");
                     return TextInputOutcome::Changed;
                 }
                 TextInputOutcome::None
@@ -334,17 +332,25 @@ impl TextInputState {
         let Some((s, e)) = self.selection_range() else {
             return false;
         };
-        self.text.replace_range(s..e, "");
-        self.cursor = s;
-        self.anchor = None;
+        self.replace(s..e, "");
         true
     }
 
-    fn insert_str(&mut self, s: &str) {
-        self.delete_selection();
-        let pos = self.cursor.min(self.text.len());
-        self.text.insert_str(pos, s);
-        self.cursor = pos + s.len();
+    fn insert_str(&mut self, text: &str) {
+        let (start, end) = self.selection_range().unwrap_or((self.cursor, self.cursor));
+        self.replace(start..end, text);
+    }
+
+    fn replace(&mut self, range: Range<usize>, text: &str) {
+        let pos = range.start + text.len();
+        self.text.replace_range(range, text);
+        let mut cursor = GraphemeCursor::new(pos, self.text.len(), true);
+        // Insertion/deletion can join clusters across the edit point (e.g. inserting ZWJ).
+        self.cursor = if cursor.is_boundary(&self.text, 0) == Ok(true) {
+            pos
+        } else {
+            next_grapheme_boundary(&self.text, pos)
+        };
         self.anchor = None;
     }
 
@@ -356,9 +362,7 @@ impl TextInputState {
             return false;
         }
         let target = prev_word_boundary(&self.text, self.cursor);
-        self.text.replace_range(target..self.cursor, "");
-        self.cursor = target;
-        self.anchor = None;
+        self.replace(target..self.cursor, "");
         true
     }
 
@@ -370,8 +374,7 @@ impl TextInputState {
             return false;
         }
         let target = next_word_boundary(&self.text, self.cursor);
-        self.text.replace_range(self.cursor..target, "");
-        self.anchor = None;
+        self.replace(self.cursor..target, "");
         true
     }
 
@@ -386,26 +389,25 @@ impl TextInputState {
             end += 1;
         }
         if start < end {
-            self.text.replace_range(start..end, "");
-            self.cursor = start;
+            self.replace(start..end, "");
         }
     }
 }
 
 pub fn prev_grapheme_boundary(s: &str, idx: usize) -> usize {
-    let clamped = idx.min(s.len());
-    s[..clamped]
-        .grapheme_indices(true)
-        .next_back()
-        .map_or(0, |(pos, _)| pos)
+    GraphemeCursor::new(s.ceil_char_boundary(idx.min(s.len())), s.len(), true)
+        .prev_boundary(s, 0)
+        .ok()
+        .flatten()
+        .unwrap_or(0)
 }
 
 pub fn next_grapheme_boundary(s: &str, idx: usize) -> usize {
-    let clamped = idx.min(s.len());
-    s[clamped..]
-        .grapheme_indices(true)
-        .nth(1)
-        .map_or(s.len(), |(rel, _)| clamped + rel)
+    GraphemeCursor::new(s.floor_char_boundary(idx.min(s.len())), s.len(), true)
+        .next_boundary(s, 0)
+        .ok()
+        .flatten()
+        .unwrap_or(s.len())
 }
 
 fn prev_word_boundary(s: &str, idx: usize) -> usize {
@@ -550,6 +552,23 @@ mod tests {
             &kb,
         );
         assert_eq!(copy_out, TextInputOutcome::Copy("Xin chào مرحبا ".into()));
+    }
+
+    #[test]
+    fn editing_joined_emoji_keeps_caret_at_a_cluster_boundary() {
+        let mut ti = TextInputState::new(false);
+        let kb = InputKeybindsConfig::default();
+        let plain = KeyModifiers::default();
+        ti.set_text("a👩👩b");
+        ti.handle_key(&key(KEY_LEFT, None, plain), &kb);
+        ti.handle_key(&key(KEY_LEFT, None, plain), &kb);
+        assert!(ti.paste_text("\u{200d}"));
+        assert_eq!(ti.cursor, "a👩\u{200d}👩".len());
+        ti.handle_key(&key(KEY_BACKSPACE, None, plain), &kb);
+        assert_eq!(ti.text, "ab");
+        ti.handle_key(&key(KEY_HOME, None, plain), &kb);
+        ti.handle_key(&key(KEY_DELETE, None, plain), &kb);
+        assert_eq!(ti.text, "b");
     }
 
     #[test]

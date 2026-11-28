@@ -26,8 +26,10 @@ changes take effect at the next shell start.
 `kaze-shell inspect` reports `compositor.detected`, `socket_connected`, and
 `capabilities`, together with workspace/window IDs. A false `socket_connected` is expected
 for a Wayland-only adapter. If a native stream fails, the shell keeps using available
-Wayland protocols and reconnects with backoff. Non-Hyprland layout presets change the
-shell surfaces only; they do not rewrite the compositor's layouts or rules.
+Wayland protocols and reconnects with backoff. While Sway/Scroll IPC is connected,
+window IDs come from its native tree (`i3:CON_ID`), and focus/close use `RUN_COMMAND`
+on its socket even if a foreign-toplevel manager is advertised. Non-Hyprland layout
+presets change the shell surfaces only; they do not rewrite compositor rules.
 
 Compositor bindings can use `kaze-shell msg workspace-switch ID`, `window-focus ID`,
 `window-close ID`, `launcher-open /wall`, `wallpaper-next`, `theme-mode-toggle`, and

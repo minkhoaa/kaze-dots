@@ -546,7 +546,7 @@ pub enum ShellAction {
         id: String,
         query: String,
     },
-    SettingsRunCommand {
+    InvokeCommand {
         cmd: String,
         args: Vec<String>,
     },

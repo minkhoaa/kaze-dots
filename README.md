@@ -93,7 +93,8 @@ Switch live anytime with `Super + Shift + I` or `kaze-style <preset>` (0 extra d
 
 ## Benchmarks
 
-For the native shell, see the [compositor guide](docs/kaze-shell-compositors.md) and
+For the native shell, see the [controls and settings](docs/kaze-shell-controls.md),
+[compositor guide](docs/kaze-shell-compositors.md), and
 [VM verification protocol](docs/specs/05-verification-and-benchmarks.md).
 
 The table below is the historical Noctalia 5.6.0 baseline (not a measurement of `kaze-shell`).
@@ -138,8 +139,8 @@ It used Arch Linux KVM at 1920×1080, VirGL, Hyprland 0.57.2 and Foot 1.28.0, wi
 
 | Profile | Official Packages | Included |
 | --- | --- | --- |
-| `minimal` | 27 core + add-ons | Hyprland, Noctalia, Foot, Zsh (+ plugins), PipeWire/WirePlumber, NetworkManager, BlueZ, `btop`, JetBrainsMono Nerd Font, Lua, XDG portals |
-| `full` | 55 core + add-ons | Everything in `minimal` + Thunar, `papirus-icon-theme`, `xdg-user-dirs`, Yazi (Sixel), Zathura, `imv`, `wf-recorder`/`ffmpeg`/`slurp`, `hyprpicker`, `wl-mirror`, `gnome-keyring`, `fcitx5-bamboo`, Noto fonts (Latin/CJK/Emoji), `fzf`, `zoxide`, `eza`, `bat`, `ripgrep`, `fd`, `starship`, `fastfetch` |
+| `minimal` | 26 core + add-ons | Hyprland, Noctalia, Foot, Zsh (+ plugins), PipeWire/WirePlumber, NetworkManager, BlueZ, `btop`, JetBrainsMono Nerd Font, Noto CJK font collection, Lua, XDG portals |
+| `full` | 51 core + add-ons | Everything in `minimal` + Thunar, `papirus-icon-theme`, `xdg-user-dirs`, Yazi (Sixel), Zathura, `imv`, `wf-recorder`/`ffmpeg`/`slurp`, `hyprpicker`, `wl-mirror`, `gnome-keyring`, `fcitx5-bamboo`, Noto fonts (Latin/Emoji), `fzf`, `zoxide`, `eza`, `bat`, `ripgrep`, `fd`, `starship`, `fastfetch` |
 
 *(Default add-ons: `greetd` + `noctalia-greeter` for login screen and `base-devel` + `git` for `yay-bin`; disable with `--dm none --aur none`.)*
 

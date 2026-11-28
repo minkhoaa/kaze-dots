@@ -232,7 +232,7 @@ impl Daemon {
                 .ui
                 .wm_wayland_snapshot(self.state.focused_monitor.as_deref());
             if let Some(native) = &self.wm.native {
-                merge_wayland(wl, native, wayland.window_close)
+                merge_wayland(wl, native, wayland.window_close, kind)
             } else {
                 wl
             }
@@ -338,7 +338,12 @@ impl Daemon {
     }
 }
 
-fn merge_wayland(mut wl: Snapshot, native: &Snapshot, has_foreign_manager: bool) -> Snapshot {
+fn merge_wayland(
+    mut wl: Snapshot,
+    native: &Snapshot,
+    has_foreign_manager: bool,
+    kind: Kind,
+) -> Snapshot {
     let prefer_workspaces = !wl.workspaces.is_empty() && wl.active_workspace_id != 0;
     if !prefer_workspaces {
         wl.workspaces.clone_from(&native.workspaces);
@@ -363,7 +368,9 @@ fn merge_wayland(mut wl: Snapshot, native: &Snapshot, has_foreign_manager: bool)
     if wl.focused_monitor.is_none() {
         wl.focused_monitor.clone_from(&native.focused_monitor);
     }
-    if !has_foreign_manager || wl.windows.is_empty() {
+    // Sway/Scroll's native IDs and tree are authoritative while IPC is connected.
+    // A wlroots object ID cannot be used as an i3 con_id in RUN_COMMAND.
+    if matches!(kind, Kind::Sway | Kind::Scroll) || !has_foreign_manager || wl.windows.is_empty() {
         wl.windows.clone_from(&native.windows);
         wl.active_window.clone_from(&native.active_window);
     } else {
@@ -408,4 +415,30 @@ fn merge_wayland(mut wl: Snapshot, native: &Snapshot, has_foreign_manager: bool)
 fn same_workspace(left: &kaze_core::WorkspaceState, right: &kaze_core::WorkspaceState) -> bool {
     left.name == right.name
         && (left.monitor == right.monitor || left.monitor.is_empty() || right.monitor.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sway_and_scroll_expose_native_targets_instead_of_foreign_handle_ids() {
+        let snapshot = |id: &str| Snapshot {
+            windows: vec![WindowGeometry {
+                address: id.into(),
+                class: "term".into(),
+                title: "Terminal".into(),
+                ..Default::default()
+            }],
+            active_window: Some(id.into()),
+            ..Default::default()
+        };
+        for kind in [Kind::Sway, Kind::Scroll] {
+            let merged = merge_wayland(snapshot("wlr:4"), &snapshot("i3:504"), true, kind);
+            assert_eq!(merged.windows[0].address, "i3:504");
+            assert_eq!(merged.active_window.as_deref(), Some("i3:504"));
+        }
+        let merged = merge_wayland(snapshot("wlr:4"), &snapshot("niri:504"), true, Kind::Niri);
+        assert_eq!(merged.windows[0].address, "wlr:4");
+    }
 }

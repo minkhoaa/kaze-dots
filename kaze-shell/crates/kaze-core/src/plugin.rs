@@ -135,6 +135,7 @@ pub struct PluginInfo {
     pub version: String,
     #[serde(flatten)]
     pub status: PluginStatus,
+    pub extension_points: BTreeSet<ExtensionPoint>,
     pub permissions: BTreeSet<Permission>,
     pub granted: BTreeSet<Permission>,
 }

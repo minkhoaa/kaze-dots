@@ -22,6 +22,7 @@ use std::path::PathBuf;
 const SURFACE_ID: &str = "launcher:main";
 const NAMESPACE: &str = "kaze-launcher";
 
+const KEY_ESCAPE: u32 = 0xff1b;
 const KEY_HOME: u32 = 0xff50;
 const KEY_UP: u32 = 0xff52;
 const KEY_DOWN: u32 = 0xff54;
@@ -127,6 +128,7 @@ pub struct LauncherExtension {
     category: AppCategory,
     grid_mode: bool,
     input: TextInputState,
+    paste_keys: Option<Vec<KeyEvent>>,
     filtered: Vec<FilteredItem>,
     plugin_query: Option<(String, String)>,
     plugin_matches: Vec<kaze_core::plugin::PluginCard>,
@@ -167,6 +169,7 @@ impl LauncherExtension {
             category: AppCategory::All,
             grid_mode: false,
             input: TextInputState::new(false),
+            paste_keys: None,
             filtered: Vec::new(),
             plugin_query: None,
             plugin_matches: Vec::new(),
@@ -312,6 +315,9 @@ impl LauncherExtension {
             }
             LauncherMode::Apps => {
                 let enabled = |provider| state.config.launcher.providers.contains(&provider);
+                let (prefix, tail) = trimmed
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((trimmed, ""));
                 if let Some((id, _)) = &self.plugin_query {
                     self.filtered
                         .extend(self.plugin_matches.iter().map(|card| FilteredItem {
@@ -323,11 +329,14 @@ impl LauncherExtension {
                             subtitle: card.tooltip.clone(),
                             score: 0,
                         }));
-                } else if let Some(sub) = trimmed
-                    .strip_prefix("/emoji")
-                    .filter(|_| enabled(LauncherProvider::Emoji))
+                } else if (prefix == "/emoji" || trimmed.starts_with(':'))
+                    && enabled(LauncherProvider::Emoji)
                 {
-                    for (entry, score) in search_emojis(sub.trim(), &self.recent_emojis) {
+                    let query = trimmed
+                        .strip_prefix(':')
+                        .map(|q| q.trim_end_matches(':'))
+                        .unwrap_or(tail);
+                    for (entry, score) in search_emojis(query.trim(), &self.recent_emojis) {
                         self.filtered.push(FilteredItem {
                             kind: ItemKind::Emoji(entry.glyph.to_string()),
                             title: format!("{}  {}", entry.glyph, entry.keywords),
@@ -335,11 +344,8 @@ impl LauncherExtension {
                             score,
                         });
                     }
-                } else if let Some(sub) = trimmed
-                    .strip_prefix("/pan")
-                    .filter(|_| enabled(LauncherProvider::Panels))
-                {
-                    let sub_q = sub.trim();
+                } else if prefix == "/pan" && enabled(LauncherProvider::Panels) {
+                    let sub_q = tail.trim();
                     for p in PANELS {
                         let title = match state.locale {
                             kaze_core::Locale::Vi => p.title_vi,
@@ -355,12 +361,9 @@ impl LauncherExtension {
                         }
                     }
                     self.filtered.sort_by_key(|a| std::cmp::Reverse(a.score));
-                } else if let Some(sub) = trimmed
-                    .strip_prefix("/wall")
-                    .filter(|_| enabled(LauncherProvider::Wallpaper))
-                {
+                } else if prefix == "/wall" && enabled(LauncherProvider::Wallpaper) {
                     self.ensure_wallpapers_loaded(state);
-                    let sub_q = sub.trim();
+                    let sub_q = tail.trim();
                     for wp in &self.wallpapers {
                         let name = wp
                             .file_name()
@@ -396,7 +399,7 @@ impl LauncherExtension {
                     }
                     if enabled(LauncherProvider::Apps)
                         && !trimmed.starts_with('=')
-                        && !trimmed.starts_with("/calc")
+                        && prefix != "/calc"
                     {
                         for (index, app) in self.apps.iter().enumerate() {
                             if !self.category.matches_app(app) {
@@ -457,29 +460,22 @@ impl LauncherExtension {
         self.clamp_scroll(max_rows);
     }
 
-    fn open_apps(&mut self, prefix: Option<&str>, ctx: &mut ShellContext) -> DirtyFlags {
+    fn open_apps(&mut self, query: &str, ctx: &mut ShellContext) -> DirtyFlags {
         if matches!(self.mode, LauncherMode::Dmenu { .. }) {
             ctx.push_action(ShellAction::DmenuReply { selected: None });
         }
         self.ensure_apps_loaded();
         self.mode = LauncherMode::Apps;
         self.grid_mode = ctx.state.config.launcher.grid_mode;
-        self.input.clear();
-        if let Some(p) = prefix {
-            let trimmed = p.trim();
-            if !trimmed.is_empty() {
-                let text = if trimmed.starts_with('/') || trimmed.starts_with('=') {
-                    format!("{trimmed} ")
-                } else {
-                    trimmed.to_string()
-                };
-                self.input.set_text(&text);
-            }
+        let query = query.trim();
+        self.input.set_text(query);
+        if query.starts_with('/') && !query.contains(char::is_whitespace) {
+            self.input.paste_text(" ");
         }
+        self.paste_keys = None;
+        self.wallpapers_loaded = false;
         self.selected = 0;
         self.scroll_offset = 0;
-        self.refilter(ctx.state);
-        self.rebuild(ctx.state);
         self.refresh_plugin_query(ctx);
         self.refilter(ctx.state);
         self.rebuild(ctx.state);
@@ -495,6 +491,8 @@ impl LauncherExtension {
         self.mode = LauncherMode::Dmenu { prompt, items };
         self.grid_mode = false;
         self.input.clear();
+        self.paste_keys = None;
+        self.refresh_plugin_query(ctx);
         self.selected = 0;
         self.scroll_offset = 0;
         self.refilter(ctx.state);
@@ -509,6 +507,7 @@ impl LauncherExtension {
         let was_dmenu = matches!(self.mode, LauncherMode::Dmenu { .. });
         self.mode = LauncherMode::Closed;
         self.input.clear();
+        self.paste_keys = None;
         self.filtered.clear();
         self.selected = 0;
         self.scroll_offset = 0;
@@ -598,38 +597,22 @@ impl LauncherExtension {
                 self.close_cancel(ctx)
             }
             ItemKind::Panel(id) => {
-                self.mode = LauncherMode::Closed;
-                self.input.clear();
-                self.filtered.clear();
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.cached_spec = None;
-                match id {
-                    "cc" => ctx.push_action(ShellAction::ToggleControlCenter),
-                    "clip" => {
-                        ctx.push_action(ShellAction::SpawnCommand {
-                            program: "kaze-shell".into(),
-                            args: vec!["msg".into(), "clipboard-toggle".into()],
-                        });
-                    }
-                    "session" => {
-                        ctx.push_action(ShellAction::SpawnCommand {
-                            program: "kaze-shell".into(),
-                            args: vec!["msg".into(), "session-menu-toggle".into()],
-                        });
-                    }
-                    "theme" => ctx.push_action(ShellAction::ThemeModeToggle),
-                    "layout" => ctx.push_action(ShellAction::LayoutCycle),
-                    "offline" => {
-                        ctx.push_action(ShellAction::SpawnCommand {
-                            program: "kaze-shell".into(),
-                            args: vec!["msg".into(), "offline-mode-toggle".into()],
-                        });
-                    }
-                    "settings" => ctx.push_action(ShellAction::SettingsOpen(String::new())),
-                    _ => {}
-                }
-                DirtyFlags::LAUNCHER | DirtyFlags::LAYOUT
+                let invoke = |cmd: &str| ShellAction::InvokeCommand {
+                    cmd: cmd.into(),
+                    args: Vec::new(),
+                };
+                let action = match id {
+                    "cc" => invoke("cc-open"),
+                    "clip" => invoke("clipboard-toggle"),
+                    "session" => invoke("session-menu-toggle"),
+                    "theme" => ShellAction::ThemeModeToggle,
+                    "layout" => ShellAction::LayoutCycle,
+                    "offline" => invoke("offline-mode-toggle"),
+                    "settings" => ShellAction::SettingsOpen(String::new()),
+                    _ => return DirtyFlags::NONE,
+                };
+                ctx.push_action(action);
+                self.close_cancel(ctx)
             }
             ItemKind::Wallpaper(path) => {
                 let outputs: Vec<(String, u32, u32)> = ctx
@@ -639,25 +622,28 @@ impl LauncherExtension {
                     .filter(|o| o.name != "kaze-share" && o.width > 0 && o.height > 0)
                     .map(|o| (o.name.clone(), o.width as u32, o.height as u32))
                     .collect();
-                let extract = ctx.state.config.wallpaper.dynamic_palette;
-                self.mode = LauncherMode::Closed;
-                self.input.clear();
-                self.filtered.clear();
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.cached_spec = None;
                 ctx.push_action(ShellAction::RequestWallpaperLoad {
                     path,
                     outputs,
-                    extract_palette: extract,
+                    extract_palette: ctx.state.config.wallpaper.dynamic_palette,
                 });
-                DirtyFlags::LAUNCHER | DirtyFlags::LAYOUT
+                self.close_cancel(ctx)
             }
         }
     }
 
     fn handle_key(&mut self, key: &KeyEvent, ctx: &mut ShellContext) -> DirtyFlags {
         if !self.is_open() || !key.pressed {
+            return DirtyFlags::NONE;
+        }
+        if let Some(keys) = self
+            .paste_keys
+            .as_mut()
+            .filter(|_| key.keysym != KEY_ESCAPE)
+        {
+            if keys.len() < 64 {
+                keys.push(key.clone());
+            }
             return DirtyFlags::NONE;
         }
         let max_rows = ctx.state.config.launcher.max_rows;
@@ -695,9 +681,6 @@ impl LauncherExtension {
                     return DirtyFlags::LAUNCHER;
                 }
                 0x0067 | 0x0047 => {
-                    return self.close_cancel(ctx);
-                }
-                0x0063 | 0x0043 if self.input.selection_range().is_none() => {
                     return self.close_cancel(ctx);
                 }
                 _ => {}
@@ -757,11 +740,13 @@ impl LauncherExtension {
                 TextInputOutcome::Cut(s) => {
                     ctx.push_action(ShellAction::SetClipboardText(s));
                     self.selected = 0;
+                    self.refresh_plugin_query(ctx);
                     self.refilter(ctx.state);
                     self.rebuild(ctx.state);
                     DirtyFlags::LAUNCHER
                 }
                 TextInputOutcome::RequestPaste => {
+                    self.paste_keys = Some(Vec::new());
                     ctx.push_action(ShellAction::RequestClipboardPaste {
                         surface_id: SURFACE_ID.to_string(),
                     });
@@ -916,15 +901,21 @@ impl KazeExtension for LauncherExtension {
             SystemEvent::ClipboardTextPasted { surface_id, text }
                 if surface_id == SURFACE_ID && self.is_open() =>
             {
+                let Some(keys) = self.paste_keys.take() else {
+                    return DirtyFlags::NONE;
+                };
+                let mut dirty = DirtyFlags::NONE;
                 if self.input.paste_text(text) {
                     self.selected = 0;
                     self.refresh_plugin_query(ctx);
                     self.refilter(ctx.state);
                     self.rebuild(ctx.state);
-                    DirtyFlags::LAUNCHER
-                } else {
-                    DirtyFlags::NONE
+                    dirty |= DirtyFlags::LAUNCHER;
                 }
+                for key in keys {
+                    dirty |= self.handle_key(&key, ctx);
+                }
+                dirty
             }
             SystemEvent::ConfigReloaded
             | SystemEvent::LocaleChanged(_)
@@ -939,6 +930,7 @@ impl KazeExtension for LauncherExtension {
                         && matches!(self.mode, LauncherMode::Apps)
                     {
                         self.grid_mode = ctx.state.config.launcher.grid_mode;
+                        self.wallpapers_loaded = false;
                     }
                     self.refilter(ctx.state);
                     self.rebuild(ctx.state);
@@ -968,8 +960,7 @@ impl KazeExtension for LauncherExtension {
                         dirty,
                     }
                 } else {
-                    let prefix = args.first().map(String::as_str);
-                    let dirty = self.open_apps(prefix, ctx);
+                    let dirty = self.open_apps(&args.join(" "), ctx);
                     IpcResult::Handled {
                         ok: true,
                         message: "opened".into(),
@@ -985,8 +976,7 @@ impl KazeExtension for LauncherExtension {
                         dirty: DirtyFlags::NONE,
                     };
                 }
-                let prefix = args.first().map(String::as_str);
-                let dirty = self.open_apps(prefix, ctx);
+                let dirty = self.open_apps(&args.join(" "), ctx);
                 IpcResult::Handled {
                     ok: true,
                     message: "opened".into(),
@@ -1009,8 +999,8 @@ impl KazeExtension for LauncherExtension {
                         dirty: DirtyFlags::NONE,
                     };
                 }
-                if let Some(q) = args.first() {
-                    self.input.set_text(q);
+                if !args.is_empty() {
+                    self.input.set_text(&args.join(" "));
                     self.selected = 0;
                     self.refresh_plugin_query(ctx);
                     self.refilter(ctx.state);
@@ -1513,7 +1503,8 @@ mod tests {
     use kaze_core::{Config, KeyModifiers};
 
     const KEY_RETURN: u32 = 0xff0d;
-    const KEY_ESCAPE: u32 = 0xff1b;
+    const KEY_BACKSPACE: u32 = 0xff08;
+    const KEY_DELETE: u32 = 0xffff;
 
     fn key(keysym: u32, utf8: Option<&str>, ctrl: bool) -> SystemEvent {
         SystemEvent::KeyInput {
@@ -1621,21 +1612,144 @@ mod tests {
     }
 
     #[test]
+    fn dmenu_paste_and_rapid_edit_shortcuts_preserve_graphemes_and_key_order() {
+        let mut state = AppState::new(Config::default());
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = LauncherExtension::new();
+        ext.on_ipc(
+            "dmenu-open",
+            &["Choose".into(), "pear\ncherry".into()],
+            &mut ctx,
+        );
+        ext.on_event(&key(b'v'.into(), None, true), &mut ctx);
+        assert_eq!(
+            ctx.actions,
+            vec![ShellAction::RequestClipboardPaste {
+                surface_id: SURFACE_ID.into()
+            }]
+        );
+        ctx.actions.clear();
+        for event in [
+            key(KEY_BACKSPACE, None, false),
+            key(KEY_HOME, None, false),
+            key(KEY_DELETE, None, false),
+            key(b'a'.into(), None, true),
+            key(b'c'.into(), None, true),
+        ] {
+            ext.on_event(&event, &mut ctx);
+        }
+        assert!(
+            ctx.actions.is_empty(),
+            "edit keys wait for the pending paste"
+        );
+        ext.on_event(
+            &SystemEvent::ClipboardTextPasted {
+                surface_id: SURFACE_ID.into(),
+                text: "xpear 👩\u{200d}💻".into(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(
+            ctx.actions,
+            vec![ShellAction::SetClipboardText("pear ".into())]
+        );
+        assert!(ext.is_open());
+    }
+
+    #[test]
+    fn launcher_queries_activate_panels_emoji_and_wallpapers_without_external_ipc() {
+        let mut state = AppState::new(Config::default());
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = LauncherExtension::new();
+        ext.set_apps_for_test(Vec::new());
+        ext.recent_emoji_path = None;
+        let open = |ext: &mut LauncherExtension, ctx: &mut ShellContext, args: &[&str]| {
+            ext.on_ipc(
+                "launcher-open",
+                &args.iter().map(|q| q.to_string()).collect::<Vec<_>>(),
+                ctx,
+            );
+        };
+        open(&mut ext, &mut ctx, &["/pan", "control", "center"]);
+        assert!(ext
+            .filtered
+            .iter()
+            .any(|row| matches!(row.kind, ItemKind::Panel("cc"))));
+        ext.on_event(&key(KEY_RETURN, None, false), &mut ctx);
+        assert_eq!(
+            ctx.actions.pop(),
+            Some(ShellAction::InvokeCommand {
+                cmd: "cc-open".into(),
+                args: vec![]
+            })
+        );
+        open(&mut ext, &mut ctx, &[":smile"]);
+        let ItemKind::Emoji(glyph) = ext.filtered[0].kind.clone() else {
+            panic!("emoji query")
+        };
+        ext.on_event(&key(KEY_RETURN, None, false), &mut ctx);
+        assert_eq!(
+            ctx.actions.pop(),
+            Some(ShellAction::SetClipboardText(glyph))
+        );
+        let path = PathBuf::from("/photos/Sunrise.jpg");
+        open(&mut ext, &mut ctx, &[]);
+        ext.set_wallpapers_for_test(vec![path.clone()]);
+        ext.on_event(
+            &SystemEvent::ImeInput {
+                surface_id: SURFACE_ID.into(),
+                ime: ImeEvent::Commit("/wall sunrise".into()),
+            },
+            &mut ctx,
+        );
+        ext.on_event(&key(KEY_RETURN, None, false), &mut ctx);
+        assert!(
+            matches!(ctx.actions.pop(), Some(ShellAction::RequestWallpaperLoad { path: selected, .. }) if selected == path)
+        );
+        assert!(!ext.is_open());
+    }
+
+    #[test]
+    fn launcher_relabels_an_open_surface_after_locale_change() {
+        let mut state = AppState::new(Config::default());
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = LauncherExtension::new();
+        ext.set_apps_for_test(Vec::new());
+        ctx.state.locale = kaze_core::Locale::En;
+        ext.on_ipc("launcher-open", &[], &mut ctx);
+        let has_prompt = |ext: &LauncherExtension, locale| {
+            ext.surfaces()[0].commands.iter().any(|cmd| {
+            matches!(cmd, PaintCmd::RichText { text, .. } if text == t(locale, I18nKey::LauncherPromptApps))
+        })
+        };
+        assert!(has_prompt(&ext, kaze_core::Locale::En));
+        ctx.state.locale = kaze_core::Locale::Vi;
+        ext.on_event(&SystemEvent::LocaleChanged(kaze_core::Locale::Vi), &mut ctx);
+        assert!(has_prompt(&ext, kaze_core::Locale::Vi));
+        assert!(!has_prompt(&ext, kaze_core::Locale::En));
+    }
+
+    #[test]
     fn app_launcher_supports_categories_grid_toggle_calculator_and_emoji() {
         let mut state = AppState::new(Config::default());
         state.offline_mode = true;
         let mut ext = LauncherExtension::new();
         ext.set_apps_for_test(sample_apps());
+        ext.recent_emoji_path = None;
 
         {
             let mut ctx = ShellContext::new(&mut state);
             ext.on_ipc("launcher-toggle", &[], &mut ctx);
             assert_eq!(ext.filtered.len(), 2);
 
-            // Tab toggles List <-> Grid.
+            let list_height = ext.surfaces()[0].height;
             assert!(!ext.is_grid_mode());
-            ext.on_event(&key(KEY_TAB, None, false), &mut ctx);
+            ext.on_event(&key(b'g'.into(), None, true), &mut ctx);
             assert!(ext.is_grid_mode());
+            assert_ne!(ext.surfaces()[0].height, list_height);
+            ext.on_event(&key(b'g'.into(), None, true), &mut ctx);
+            assert!(!ext.is_grid_mode());
+            assert_eq!(ext.surfaces()[0].height, list_height);
 
             // Category filter narrows to System.
             ext.on_event(
@@ -1650,18 +1764,23 @@ mod tests {
             assert_eq!(ext.filtered.len(), 1);
             assert_eq!(ext.filtered[0].title, "Yazi");
 
-            // Calculator copies `70` cleanly on Enter.
-            ext.on_event(
-                &SystemEvent::ImeInput {
-                    surface_id: SURFACE_ID.into(),
-                    ime: ImeEvent::Commit("= (12 + 8) * 3.5".into()),
-                },
-                &mut ctx,
-            );
-            ext.on_event(&key(KEY_RETURN, None, false), &mut ctx);
-            assert!(ctx
-                .actions
-                .contains(&ShellAction::SetClipboardText("70".into())));
+            for (query, expected) in [("=7+4*2", "15"), ("= 500 cm to m", "5")] {
+                if !ext.is_open() {
+                    ext.on_ipc("launcher-open", &[], &mut ctx);
+                }
+                for ch in query.bytes() {
+                    ext.on_event(
+                        &key(ch.into(), Some(&char::from(ch).to_string()), false),
+                        &mut ctx,
+                    );
+                }
+                ext.on_event(&key(KEY_RETURN, None, false), &mut ctx);
+                assert_eq!(
+                    ctx.actions.pop(),
+                    Some(ShellAction::SetClipboardText(expected.into()))
+                );
+                assert!(!ext.is_open());
+            }
         }
         assert!(ext.surfaces().is_empty());
 

@@ -186,9 +186,6 @@ impl SettingsView {
         preview: bool,
     ) {
         self.error = None;
-        if self.pending.as_ref().is_some_and(|edit| edit.key != key) || !preview {
-            self.flush(ctx);
-        }
         let value = match value {
             Some(Value::String(text))
                 if text.is_empty()
@@ -199,6 +196,14 @@ impl SettingsView {
             }
             other => other,
         };
+        if value.is_none() && self.pending.as_ref().is_some_and(|edit| edit.key == key) {
+            self.pending = None;
+            ctx.push_action(ShellAction::CancelTimer {
+                id: WRITE_TIMER.into(),
+            });
+        } else if self.pending.as_ref().is_some_and(|edit| edit.key != key) || !preview {
+            self.flush(ctx);
+        }
         let edit = SettingEdit { key, value };
         if preview {
             ctx.push_action(ShellAction::SettingsPreview(edit.clone()));
@@ -493,11 +498,11 @@ impl SettingsView {
                 }
                 "settings:save" => self.submit(ctx),
                 "settings:cancel" => self.edit = None,
-                "settings:overview" => ctx.push_action(ShellAction::SettingsRunCommand {
+                "settings:overview" => ctx.push_action(ShellAction::InvokeCommand {
                     cmd: "overview-backdrop".into(),
                     args: vec!["toggle".into()],
                 }),
-                "settings:canvas" => ctx.push_action(ShellAction::SettingsRunCommand {
+                "settings:canvas" => ctx.push_action(ShellAction::InvokeCommand {
                     cmd: "canvas-edit-toggle".into(),
                     args: Vec::new(),
                 }),
@@ -506,7 +511,7 @@ impl SettingsView {
                     program: "kaze-display".into(),
                     args: vec!["--menu".into()],
                 }),
-                "settings:session" => ctx.push_action(ShellAction::SettingsRunCommand {
+                "settings:session" => ctx.push_action(ShellAction::InvokeCommand {
                     cmd: "session-menu-toggle".into(),
                     args: Vec::new(),
                 }),
@@ -929,6 +934,68 @@ mod tests {
     }
 
     #[test]
+    fn resetting_font_scale_from_search_removes_only_the_override_and_cancels_preview() {
+        let dir = std::env::temp_dir().join(format!("kaze-font-reset-{}", std::process::id()));
+        fs::create_dir(&dir).expect("private settings directory");
+        let config = dir.join("config.toml");
+        let overlay = dir.join("settings.toml");
+        let base = "# Handwritten\n[accessibility]\nfont_scale = 0.90\n";
+        fs::write(&config, base).expect("base config");
+        fs::write(&overlay, "# Keep this\n[accessibility]\nfont_scale = 1.40 # Reading size\nhigh_contrast = true\n")
+            .expect("settings override");
+        let mut state =
+            AppState::new(Config::load_layered(&config, Some(&overlay)).expect("load config"));
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = SettingsExtension::default();
+        ext.open("accessibility:font_scale", &mut ctx)
+            .expect("open font scale");
+        let slider = ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .find(|h| h.id.starts_with("settings:slider:"))
+            .expect("font scale slider")
+            .id
+            .clone();
+        click(&mut ext, &slider, &mut ctx);
+        assert!(ctx
+            .actions
+            .iter()
+            .any(|a| matches!(a, ShellAction::SettingsPreview(_))));
+        click(&mut ext, "settings:search", &mut ctx);
+        ext.on_event(
+            &SystemEvent::ImeInput {
+                surface_id: SETTINGS_SURFACE.into(),
+                ime: kaze_core::ImeEvent::Commit("font scale".into()),
+            },
+            &mut ctx,
+        );
+        let reset = slider.replace(":slider:", ":reset:");
+        ctx.actions.clear();
+        click(&mut ext, &reset, &mut ctx);
+        let [ShellAction::CancelTimer { id }, ShellAction::SettingsEdit(edit)] =
+            ctx.actions.as_slice()
+        else {
+            panic!(
+                "expected preview cancellation followed by reset: {:?}",
+                ctx.actions
+            );
+        };
+        assert_eq!(id, WRITE_TIMER);
+        assert_eq!(edit.key, ["accessibility", "font_scale"]);
+        assert!(edit.value.is_none());
+        SettingsStore::edit(&config, &overlay, edit.clone()).expect("apply Reset");
+        let text = fs::read_to_string(&overlay).expect("updated overlay");
+        assert!(!text.contains("font_scale"));
+        for preserved in ["# Keep this", "# Reading size", "high_contrast = true"] {
+            assert_eq!(text.matches(preserved).count(), 1, "{text}");
+        }
+        let cfg = Config::load_layered(&config, Some(&overlay)).expect("effective reset");
+        assert_eq!(cfg.accessibility.font_scale, 0.90);
+        assert_eq!(fs::read(&config).expect("base bytes"), base.as_bytes());
+        fs::remove_dir_all(dir).expect("test cleanup");
+    }
+
+    #[test]
     fn compositor_backend_and_greeter_avatar_clear_to_none_and_validate() {
         let mut ext = SettingsExtension::default();
         let mut cfg = Config::default();
@@ -1078,6 +1145,7 @@ mod tests {
                 id: "alpha".into(),
                 version: "1.0.0".into(),
                 status: PluginStatus::Disabled,
+                extension_points: BTreeSet::new(),
                 permissions: BTreeSet::from([Permission::Ipc, Permission::Http]),
                 granted: BTreeSet::new(),
             },
@@ -1088,6 +1156,7 @@ mod tests {
                 id: "beta".into(),
                 version: "2.0.0".into(),
                 status: PluginStatus::Running,
+                extension_points: BTreeSet::new(),
                 permissions: BTreeSet::from([Permission::Http]),
                 granted: BTreeSet::from([Permission::Http]),
             },
@@ -1098,6 +1167,7 @@ mod tests {
                 id: "gamma".into(),
                 version: "0.1.0".into(),
                 status: PluginStatus::Disabled,
+                extension_points: BTreeSet::new(),
                 permissions: BTreeSet::new(),
                 granted: BTreeSet::new(),
             },

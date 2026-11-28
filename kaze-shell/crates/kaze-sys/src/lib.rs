@@ -129,6 +129,7 @@ pub enum SysCommand {
         item_id: i32,
     },
     RunHook(hooks::HookRequest),
+    RefreshUserAccount,
     ResolveMasterKey {
         fallback_path: PathBuf,
         reply: oneshot::Sender<Result<MasterKey, String>>,
@@ -240,6 +241,8 @@ fn run_sys_thread(
         let (sysmon_cmd_tx, sysmon_cmd_rx) = mpsc::unbounded_channel();
         let (weather_cmd_tx, weather_cmd_rx) = mpsc::unbounded_channel();
         let (cal_cmd_tx, cal_cmd_rx) = mpsc::unbounded_channel();
+        let (hook_tx, hook_rx) = mpsc::channel(32);
+        let (accounts_tx, accounts_rx) = mpsc::channel(1);
 
         // Share ONE System Bus and ONE Session Bus connection across all observers
         // (2 sockets total instead of 6; avoids spawning parallel zbus/tokio handshake threads).
@@ -298,9 +301,11 @@ fn run_sys_thread(
         let sni_task = sess_conn
             .clone()
             .map(|c| tokio::spawn(dbus_sni::run_sni_task(c, event_tx.clone(), tray_cmd_rx)));
+        let hook_task = tokio::spawn(hooks::run_queue(hook_rx));
         let accounts_task = tokio::spawn(dbus_accounts::run_accounts_task(
             sys_conn.clone(),
             event_tx.clone(),
+            accounts_rx,
         ));
         let polkit_task = tokio::spawn(dbus_polkit::run_polkit_task(
             sys_conn.clone(),
@@ -530,7 +535,12 @@ fn run_sys_thread(
                     });
                 }
                 SysCommand::RunHook(req) => {
-                    tokio::spawn(hooks::run_hook(req));
+                    if let Err(err) = hook_tx.try_send(req) {
+                        eprintln!("kaze-sys: hook queue unavailable: {err}");
+                    }
+                }
+                SysCommand::RefreshUserAccount => {
+                    let _ = accounts_tx.try_send(());
                 }
                 SysCommand::ResolveMasterKey {
                     fallback_path,
@@ -552,18 +562,18 @@ fn run_sys_thread(
                 } => {
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
-                        if let Some(bytes) = read_nonblocking_pipe_bounded(fd, max_bytes).await {
-                            if let Some(surface_id) = paste_surface_id {
-                                let text = String::from_utf8_lossy(&bytes).into_owned();
-                                let _ =
-                                    tx.send(SystemEvent::ClipboardTextPasted { surface_id, text });
-                            } else {
-                                let _ = tx.send(SystemEvent::ClipboardOfferCaptured {
-                                    mime,
-                                    bytes,
-                                    source_is_self,
-                                });
-                            }
+                        let bytes = read_nonblocking_pipe_bounded(fd, max_bytes).await;
+                        if let Some(surface_id) = paste_surface_id {
+                            let text = bytes
+                                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                                .unwrap_or_default();
+                            let _ = tx.send(SystemEvent::ClipboardTextPasted { surface_id, text });
+                        } else if let Some(bytes) = bytes {
+                            let _ = tx.send(SystemEvent::ClipboardOfferCaptured {
+                                mime,
+                                bytes,
+                                source_is_self,
+                            });
                         }
                     });
                 }
@@ -639,6 +649,9 @@ fn run_sys_thread(
         if let Some(t) = sni_task {
             t.abort();
         }
+        // The final lifecycle hook was queued just before Shutdown.
+        drop(hook_tx);
+        let _ = hook_task.await;
     });
 }
 
@@ -715,4 +728,20 @@ async fn write_nonblocking_pipe(fd: OwnedFd, bytes: &[u8]) {
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod clipboard_pipe_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn clipboard_pipe_transfers_larger_than_one_buffer_without_truncation() {
+        let (read, write) = std::io::pipe().expect("clipboard pipe");
+        let bytes = "Clipboard 👩\u{200d}💻\n".as_bytes().repeat(16_384);
+        let (received, ()) = tokio::join!(
+            read_nonblocking_pipe_bounded(read.into(), bytes.len()),
+            write_nonblocking_pipe(write.into(), &bytes),
+        );
+        assert_eq!(received.as_deref(), Some(bytes.as_slice()));
+    }
 }

@@ -244,6 +244,7 @@ fn refresh(
                 let info = PluginInfo {
                     id: id.clone(),
                     version: source.manifest.version.clone(),
+                    extension_points: source.manifest.extension_points.clone(),
                     permissions,
                     granted,
                     status: if allowed.is_some() {
@@ -259,6 +260,7 @@ fn refresh(
                 PluginInfo {
                     id: id.clone(),
                     version: String::new(),
+                    extension_points: BTreeSet::new(),
                     permissions: BTreeSet::new(),
                     granted: BTreeSet::new(),
                     status: PluginStatus::Faulted { reason },

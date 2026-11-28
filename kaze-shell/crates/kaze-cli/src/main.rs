@@ -47,6 +47,7 @@ IPC Commands (via `kaze-shell msg`):\n\
   island-style <floating|notch>     Switch Dynamic Island geometry style\n\
   cc-toggle | cc-open | cc-close    Toggle, open, or close Control Center\n\
   clipboard-toggle                  Toggle Clipboard History overlay (cliphist)\n\
+  clipboard-clear [--all]           Clear history, keeping pinned entries unless --all\n\
   tray-list | tray-open-menu [id]   Inspect SNI tray items or open DBusMenu popup\n\
   wallpaper-set <path|color:#RRGGBB>              Set wallpaper & extract dynamic Dark/Light theme\n\
   wallpaper-next | wallpaper-clear  Cycle or clear wallpaper background\n\
@@ -71,7 +72,9 @@ IPC Commands (via `kaze-shell msg`):\n\
   dnd-status | dnd-on | dnd-off | dnd-toggle\n\
   notify-clear                      Dismiss active notification popups & unread badge\n\
   launcher-toggle | launcher-close  Toggle or close the App Launcher / dmenu overlay\n\
+  launcher-open [query]             Open launcher, optionally with a search query\n\
   offline-mode-status | offline-mode-toggle | offline-mode-set <on|off>\n\
+  locale-status | locale-set <en|vi>  Read or change the live shell language\n\
   settings-open [section[:target]]  Open desktop settings at the specified page\n\
   settings-toggle                   Open or close desktop settings\n\
   config-set <key> <value>          Write Layer-2 override in settings.toml\n\
@@ -550,9 +553,13 @@ fn run_daemon_cmd(args: &[String]) -> ExitCode {
 
 fn run_msg_cmd(args: &[String]) -> ExitCode {
     let Some((cmd, rest)) = args.split_first() else {
-        eprintln!("kaze-shell msg: missing command (try `kaze-shell msg ping`)");
+        eprintln!("kaze-shell msg: missing command (try `kaze-shell msg --help`)");
         return ExitCode::from(2);
     };
+    if matches!(cmd.as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
 
     let sock = match default_socket_path() {
         Ok(p) => p,

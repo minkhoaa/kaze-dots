@@ -21,6 +21,7 @@ type Loaded = (
 
 pub(super) struct WallpaperResult {
     path: PathBuf,
+    hook_depth: u32,
     generation: u64,
     slideshow: bool,
     payload: Result<Loaded, String>,
@@ -29,6 +30,7 @@ pub(super) struct WallpaperResult {
 struct WallpaperRequest {
     generation: u64,
     path: PathBuf,
+    hook_depth: u32,
     layout: Vec<WallpaperOutput>,
     targets: Vec<String>,
     slideshow: bool,
@@ -102,6 +104,7 @@ impl Daemon {
         self.wallpaper_jobs.generation = self.wallpaper_jobs.generation.wrapping_add(1);
         self.wallpaper_jobs.queued = Some(WallpaperRequest {
             generation: self.wallpaper_jobs.generation,
+            hook_depth: self.hook_depth,
             extract_palette: extract_palette
                 || self
                     .state
@@ -183,10 +186,12 @@ impl Daemon {
                     }
                     self.finish_wallpaper_transitions();
                     if !result.slideshow || !uploaded.is_empty() {
-                        self.dispatch_system_event(SystemEvent::WallpaperReady {
-                            path: result.path,
-                            palette: palette.map(Box::new),
-                            buffers: uploaded,
+                        self.with_hook_depth(result.hook_depth, |daemon| {
+                            daemon.dispatch_system_event(SystemEvent::WallpaperReady {
+                                path: result.path,
+                                palette: palette.map(Box::new),
+                                buffers: uploaded,
+                            });
                         });
                     }
                 }
@@ -364,6 +369,7 @@ fn decode(
     });
     let _ = tx.send(WallpaperResult {
         path: job.path,
+        hook_depth: job.hook_depth,
         generation: job.generation,
         slideshow: job.slideshow,
         payload,

@@ -246,8 +246,11 @@ struct RawWorkspace {
     id: u64,
     name: String,
     output: String,
+    #[serde(default)]
     focused: bool,
+    #[serde(default)]
     visible: bool,
+    #[serde(default)]
     urgent: bool,
 }
 #[derive(Default, Deserialize)]
@@ -445,6 +448,59 @@ mod tests {
         assert_eq!(state.workspaces[0].windows, 1);
         assert_eq!(state.active_window.as_deref(), Some("i3:28"));
         assert!(state.windows[0].floating && state.windows[0].fullscreen);
+    }
+
+    #[test]
+    fn sway_and_scroll_send_binary_focus_and_close_commands_for_tree_ids() {
+        for kind in [Kind::Sway, Kind::Scroll] {
+            let sock = TempSock::new("toplevel-actions");
+            let listener = UnixListener::bind(&sock.0).expect("bind private i3 socket");
+            let server = thread::spawn(move || {
+                for (request, payload, reply) in [
+                    (
+                        GET_WORKSPACES,
+                        "",
+                        r#"[{"id":3,"name":"web","output":"DP-1","focused":true}]"#,
+                    ),
+                    (
+                        GET_TREE,
+                        "",
+                        r#"{"type":"output","name":"DP-1","nodes":[{"type":"workspace","id":3,"nodes":[{"type":"con","id":5000000000,"app_id":"browser","focused":true}]}]}"#,
+                    ),
+                    (
+                        COMMAND,
+                        "[con_id=5000000000] focus",
+                        r#"[{"success":true}]"#,
+                    ),
+                    (COMMAND, "[con_id=5000000000] kill", r#"[{"success":true}]"#),
+                ] {
+                    let (mut stream, _) = listener.accept().expect("mock i3 request");
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                        .expect("read timeout");
+                    assert_eq!(
+                        response(&mut stream, request).expect("request frame"),
+                        payload.as_bytes()
+                    );
+                    send(&mut stream, request, reply.as_bytes()).expect("i3 response frame");
+                }
+            });
+            let backend = I3::new(sock.0.clone(), kind);
+            let state = backend
+                .snapshot()
+                .expect("get native snapshot")
+                .expect("snapshot");
+            let address = state.windows[0].address.clone();
+            for action in [WmAction::Focus(address.clone()), WmAction::Close(address)] {
+                assert!(backend
+                    .perform(&action, &state.workspaces)
+                    .expect("send RUN_COMMAND"));
+            }
+            assert!(backend
+                .perform(&WmAction::Close("wlr:8".into()), &state.workspaces)
+                .is_err());
+            server.join().expect("mock server exited");
+        }
     }
 
     #[test]

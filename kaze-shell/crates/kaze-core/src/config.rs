@@ -762,16 +762,10 @@ pub struct GeneralConfig {
     pub locale: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct NetworkConfig {
     pub offline_mode: bool,
-}
-
-impl Default for NetworkConfig {
-    fn default() -> Self {
-        Self { offline_mode: true }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -881,7 +875,7 @@ impl Default for InputKeybindsConfig {
             clear_line: "Ctrl+U".into(),
             kill_to_end: "Ctrl+K".into(),
             delete_word: "Ctrl+W".into(),
-            toggle_layout: "Tab".into(),
+            toggle_layout: "Ctrl+G".into(),
         }
     }
 }
@@ -1441,6 +1435,33 @@ fn remove_dotted_item(table: &mut toml_edit::Table, keys: &[&str]) -> bool {
     removed
 }
 
+fn parse_config_table(raw: &str) -> Result<toml::Table, toml::de::Error> {
+    let mut table = raw.parse::<toml::Table>()?;
+    // Normalize each layer before merging so an override can use either spelling.
+    if let Some(hooks) = table.get_mut("hooks").and_then(toml::Value::as_table_mut) {
+        for (key, event) in [
+            ("on_start", "started"),
+            ("on_stop", "stopping"),
+            ("on_wallpaper_change", "wallpaper_changed"),
+            ("on_theme_mode_change", "theme_mode_changed"),
+            ("on_layout_change", "layout_changed"),
+            ("on_session_lock", "session_locked"),
+            ("on_session_unlock", "session_unlocked"),
+            ("on_battery_percentage_change", "battery_percentage_changed"),
+            ("on_ac_state_change", "ac_state_changed"),
+            ("on_power_profile_change", "power_profile_changed"),
+            ("on_dnd_change", "dnd_changed"),
+            ("on_reboot", "rebooting"),
+            ("on_suspend", "suspending"),
+        ] {
+            if let Some(value) = hooks.remove(key) {
+                hooks.insert(event.into(), value);
+            }
+        }
+    }
+    Ok(table)
+}
+
 fn merge_toml_tables(
     base: &mut toml::map::Map<String, toml::Value>,
     overlay: toml::map::Map<String, toml::Value>,
@@ -1491,17 +1512,15 @@ impl Config {
 
     fn with_settings(config_path: &Path, overlay: Option<&str>) -> Result<Self, String> {
         let mut merged = match fs::read_to_string(config_path) {
-            Ok(raw) => raw
-                .parse::<toml::Table>()
+            Ok(raw) => parse_config_table(&raw)
                 .map_err(|e| format!("invalid config {}: {e}", config_path.display()))?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
             Err(err) => return Err(format!("failed reading {}: {err}", config_path.display())),
         };
 
         if let Some(raw) = overlay {
-            let overlay = raw
-                .parse::<toml::Table>()
-                .map_err(|e| format!("invalid settings overrides: {e}"))?;
+            let overlay =
+                parse_config_table(raw).map_err(|e| format!("invalid settings overrides: {e}"))?;
             merge_toml_tables(&mut merged, overlay);
         }
 
@@ -1513,7 +1532,10 @@ impl Config {
     }
 
     pub fn parse_toml(raw: &str) -> Result<Self, String> {
-        let mut cfg: Self = toml::from_str(raw).map_err(|e| e.to_string())?;
+        let table = parse_config_table(raw).map_err(|err| err.to_string())?;
+        let mut cfg: Self = toml::Value::Table(table)
+            .try_into()
+            .map_err(|err: toml::de::Error| err.to_string())?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1696,7 +1718,7 @@ impl Config {
             }
         };
 
-        let table: toml::Table = match raw.parse() {
+        let table = match parse_config_table(&raw) {
             Ok(t) => t,
             Err(err) => {
                 errors.push(ValidationIssue {
@@ -1933,6 +1955,29 @@ mod tests {
     }
 
     #[test]
+    fn hook_overrides_accept_legacy_and_on_change_keys() {
+        let dir = std::env::temp_dir().join(format!("kaze-hook-config-{}", std::process::id()));
+        fs::create_dir(&dir).expect("isolated settings");
+        let base = dir.join("config.toml");
+        let settings = dir.join("settings.toml");
+        fs::write(
+            &base,
+            "[hooks]\non_layout_change = 'old-layout'\ndnd_changed = 'old-dnd'\n",
+        )
+        .expect("base config");
+        fs::write(
+            &settings,
+            "[hooks]\nlayout_changed = 'new-layout'\non_dnd_change = 'new-dnd'\n",
+        )
+        .expect("settings override");
+        let cfg = Config::load_layered(&base, Some(&settings)).expect("layered config");
+        assert_eq!(cfg.hooks.command_for("layout_changed"), Some("new-layout"));
+        assert_eq!(cfg.hooks.command_for("dnd_changed"), Some("new-dnd"));
+        assert!(Config::validate_file(&settings).warnings.is_empty());
+        fs::remove_dir_all(dir).expect("test cleanup");
+    }
+
+    #[test]
     fn partial_and_unknown_keys_parse_cleanly() {
         let raw = r#"
 [theme]
@@ -2016,11 +2061,16 @@ left_click_cmd = ["example"]
         assert_eq!(after_unset.bar.thickness, 48);
         assert_eq!(after_unset.theme.mode, ThemeMode::Light);
 
-        SettingsStore::set_override(&settings_path, "network.offline_mode", "false")
-            .expect("set override");
+        SettingsStore::set_override(&settings_path, "network.offline_mode", "true")
+            .expect("set offline override");
         let after_set =
             Config::load_layered(&cfg_path, Some(&settings_path)).expect("load after set");
-        assert!(!after_set.network.offline_mode);
+        assert!(after_set.network.offline_mode);
+        SettingsStore::remove_override(&settings_path, "network.offline_mode")
+            .expect("remove offline override");
+        let after_reset =
+            Config::load_layered(&cfg_path, Some(&settings_path)).expect("load after reset");
+        assert!(!after_reset.network.offline_mode);
 
         let _ = fs::remove_dir_all(&dir);
     }

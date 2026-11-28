@@ -227,7 +227,14 @@ impl KazeExtension for WallpaperExtension {
                 }
             }
             "wallpaper-clear" => {
-                ctx.state.wallpaper_path = None;
+                if let Some(old) = ctx.state.wallpaper_path.take() {
+                    ctx.push_action(ShellAction::RunHook {
+                        event: "wallpaper_changed".into(),
+                        old: Some(old.display().to_string()),
+                        new: None,
+                        value: None,
+                    });
+                }
                 self.loaded_outputs.clear();
                 self.last_cycle_attempt = None;
                 ctx.push_action(ShellAction::ClearWallpaper);

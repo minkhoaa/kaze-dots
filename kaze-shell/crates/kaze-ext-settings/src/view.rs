@@ -176,7 +176,12 @@ impl Ui {
     fn field(&mut self, rect: Rect, index: usize, field: &Field, value: &Value, result: bool) {
         self.rect(rect, self.panel, 8.0);
         let left = rect.x + 11.0;
-        let label_width = if result { rect.w - 20.0 } else { rect.w * 0.40 };
+        let button_width = 74.0 * self.font_scale.max(1.0);
+        let label_width = if result {
+            rect.w - button_width - 26.0
+        } else {
+            rect.w * 0.40
+        };
         self.text(
             Rect::new(left, rect.y + 1.0, label_width, rect.h * 0.54),
             field.title(self.locale),
@@ -193,12 +198,22 @@ impl Ui {
             false,
             TextAlign::Left,
         );
+        let row_y = rect.y + (rect.h - 34.0) * 0.5;
+        self.button(
+            Rect::new(
+                rect.x + rect.w - button_width - 9.0,
+                row_y,
+                button_width,
+                34.0,
+            ),
+            format!("settings:reset:{index}"),
+            self.translate(("Reset", "Đặt lại")),
+            false,
+        );
         if result {
             self.hit(rect, format!("settings:field:{index}"));
             return;
         }
-        let row_y = rect.y + (rect.h - 34.0) * 0.5;
-        let button_width = 74.0;
         let control_width = (rect.w * 0.56 - button_width - 13.0).max(30.0);
         let control_x = rect.x + rect.w - button_width - control_width - 17.0;
         let control = Rect::new(control_x, row_y, control_width, 34.0);
@@ -249,17 +264,6 @@ impl Ui {
                 value.as_bool() == Some(true),
             );
         }
-        self.button(
-            Rect::new(
-                rect.x + rect.w - button_width - 9.0,
-                row_y,
-                button_width,
-                34.0,
-            ),
-            format!("settings:reset:{index}"),
-            self.translate(("Reset", "Đặt lại")),
-            false,
-        );
     }
 }
 

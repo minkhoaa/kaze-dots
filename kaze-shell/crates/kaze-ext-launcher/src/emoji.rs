@@ -295,12 +295,8 @@ pub fn record_recent_emoji(path: &Path, glyph: &str) {
     recent.retain(|g| g != glyph);
     recent.insert(0, glyph.to_string());
     recent.truncate(24);
-    let quoted: Vec<String> = recent
-        .iter()
-        .map(|g| format!("\"{}\"", g.escape_default()))
-        .collect();
-    let body = format!("recent = [{}]\n", quoted.join(", "));
-    let _ = write_atomic(path, &body);
+    let items = toml::Value::Array(recent.into_iter().map(toml::Value::String).collect());
+    let _ = write_atomic(path, &format!("recent = {items}\n"));
 }
 
 pub fn search_emojis(query: &str, recent: &[String]) -> Vec<(&'static EmojiEntry, i32)> {

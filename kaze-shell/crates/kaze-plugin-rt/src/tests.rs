@@ -289,6 +289,7 @@ fn three_consecutive_action_errors_fault_plugin_without_affecting_sibling() {
             id: "flaky".into(),
             version: "1.0".into(),
             status: PluginStatus::Running,
+            extension_points: BTreeSet::new(),
             permissions: BTreeSet::new(),
             granted: BTreeSet::new(),
         },
@@ -335,7 +336,7 @@ fn three_consecutive_action_errors_fault_plugin_without_affecting_sibling() {
     fs::create_dir(&healthy_src).expect("healthy src dir");
     fs::write(
         healthy_src.join("plugin.toml"),
-        "id = 'healthy'\nversion = '1.0'\napi_version = 1\nentry = 'main.luau'\nextension_points = ['bar_widget', 'launcher_provider']\nprefix = '/healthy'\n",
+        "id = 'healthy'\nversion = '1.0'\napi_version = 1\nentry = 'main.luau'\nextension_points = ['bar_widget', 'desktop_widget', 'cc_shortcut', 'panel', 'launcher_provider', 'background_service']\nprefix = '/healthy'\n",
     )
     .expect("healthy manifest file");
     fs::write(
@@ -395,6 +396,23 @@ fn three_consecutive_action_errors_fault_plugin_without_affecting_sibling() {
     };
     assert!(!parked);
     assert_eq!(plugins.len(), 2);
+    assert_eq!(plugins[1].id, "healthy");
+    let points = plugins[1]
+        .extension_points
+        .iter()
+        .map(|point| point.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        points,
+        [
+            "bar_widget",
+            "desktop_widget",
+            "panel",
+            "cc_shortcut",
+            "launcher_provider",
+            "background_service"
+        ]
+    );
     for info in &plugins {
         assert_eq!(
             info.status,

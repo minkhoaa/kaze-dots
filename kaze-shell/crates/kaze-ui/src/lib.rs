@@ -301,9 +301,13 @@ impl UiState {
     }
 
     pub fn set_accessibility(&mut self, font_scale: f32, high_contrast: bool) {
-        self.renderer.set_accessibility(font_scale, high_contrast);
-        if let Some(renderer) = self.settings_renderer() {
-            renderer.set_accessibility(font_scale, high_contrast);
+        if self.renderer.set_accessibility(font_scale, high_contrast) {
+            for surface in self.surfaces.values_mut() {
+                if let SurfaceRole::Window(_, renderer) = &mut surface.role {
+                    renderer.set_accessibility(font_scale, high_contrast);
+                }
+                surface.dirty = true;
+            }
         }
     }
 
@@ -439,7 +443,7 @@ impl UiState {
         self.data_control.note_captured(mime, bytes);
     }
 
-    pub fn request_clipboard_paste_text(&mut self, surface_id: String) -> bool {
+    pub fn request_clipboard_paste_text(&mut self, surface_id: &str) -> Option<String> {
         self.data_control.request_paste_text(surface_id)
     }
 
@@ -617,12 +621,18 @@ impl UiState {
                         || existing.spec.width != spec.width
                         || existing.spec.height != spec.height
                         || existing.spec.margin != spec.margin;
-                    let size_changed =
-                        existing.spec.width != spec.width || existing.spec.height != spec.height;
                     let input_changed = existing.spec.input_regions != spec.input_regions;
                     if let SurfaceRole::Layer(layer) = &existing.role {
                         if layer_geom_changed {
                             apply_layer_geometry(layer, &spec);
+                            // After the initial configure, client-sized dimensions can resize
+                            // even when the compositor does not send another configure.
+                            if spec.width != 0 && spec.width != existing.spec.width {
+                                existing.logical_width = spec.width;
+                            }
+                            if spec.height != 0 && spec.height != existing.spec.height {
+                                existing.logical_height = spec.height;
+                            }
                         }
                         if input_changed {
                             apply_input_regions(
@@ -630,10 +640,6 @@ impl UiState {
                                 layer.wl_surface(),
                                 spec.input_regions.as_deref(),
                             );
-                        }
-                        if size_changed {
-                            // Wait for compositor configure before attaching a resized buffer.
-                            existing.configured = false;
                         }
                         if layer_geom_changed || input_changed {
                             layer.commit();

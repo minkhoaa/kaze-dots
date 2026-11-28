@@ -103,6 +103,8 @@ struct Daemon {
     lock_committed: bool,
     pre_lock_dnd: Option<bool>,
     lock_pipe_token: Option<RegistrationToken>,
+    lock_hook_depth: u32,
+    hook_depth: u32,
     screentime: ScreenTimeTracker,
     last_cal_reminder_uid: Option<String>,
 }
@@ -167,8 +169,16 @@ impl Daemon {
                 old,
                 new,
                 value,
+                depth: self.hook_depth,
             }));
         }
+    }
+
+    fn with_hook_depth(&mut self, depth: u32, f: impl FnOnce(&mut Self)) {
+        let previous = self.hook_depth;
+        self.hook_depth = previous.max(depth);
+        f(self);
+        self.hook_depth = previous;
     }
 
     fn init_extensions(&mut self) {
@@ -935,7 +945,17 @@ impl Daemon {
                     let _ = self.wayland_conn.flush();
                 }
                 ShellAction::RequestClipboardPaste { surface_id } => {
-                    if self.ui.request_clipboard_paste_text(surface_id) {
+                    let text = if self.sys.is_some() {
+                        self.ui.request_clipboard_paste_text(&surface_id)
+                    } else {
+                        Some(String::new())
+                    };
+                    if let Some(text) = text {
+                        self.dispatch_system_event(SystemEvent::ClipboardTextPasted {
+                            surface_id,
+                            text,
+                        });
+                    } else {
                         self.pump_clipboard_pipes();
                         let _ = self.wayland_conn.flush();
                     }
@@ -1036,13 +1056,17 @@ impl Daemon {
                 ShellAction::PluginSearch { id, query } => {
                     let _ = self.plugin_command(PluginCommand::Search { id, query });
                 }
-                ShellAction::SettingsRunCommand { cmd, args } => {
-                    if cmd == "overview-backdrop" {
+                ShellAction::InvokeCommand { cmd, args } => match cmd.as_str() {
+                    "overview-backdrop" => {
                         self.set_overview_backdrop(!self.ui.overview_backdrop_enabled());
-                    } else {
-                        self.invoke_extension_ipc(&cmd, &args);
                     }
-                }
+                    "offline-mode-toggle" => {
+                        self.dispatch_system_event(SystemEvent::OfflineModeChanged(
+                            !self.state.offline_mode,
+                        ));
+                    }
+                    _ => self.invoke_extension_ipc(&cmd, &args),
+                },
                 ShellAction::PersistSetting { key, value_toml } => {
                     if let Some(ref sp) = self.settings_path {
                         if let Err(err) = SettingsStore::set_override(sp, &key, &value_toml) {
@@ -1333,11 +1357,14 @@ impl Daemon {
         }
         if self.active_lock_pid.take().is_some() {
             self.lock_committed = false;
-            if let Some(prev_dnd) = self.pre_lock_dnd.take() {
-                self.dispatch_system_event(SystemEvent::DndChanged(prev_dnd));
-            }
-            self.fire_hook("session_unlocked", None, None, None);
-            self.dispatch_system_event(SystemEvent::LockWorkerExited);
+            let depth = std::mem::take(&mut self.lock_hook_depth);
+            self.with_hook_depth(depth, |daemon| {
+                if let Some(prev_dnd) = daemon.pre_lock_dnd.take() {
+                    daemon.dispatch_system_event(SystemEvent::DndChanged(prev_dnd));
+                }
+                daemon.fire_hook("session_unlocked", None, None, None);
+                daemon.dispatch_system_event(SystemEvent::LockWorkerExited);
+            });
         }
     }
 
@@ -1435,6 +1462,7 @@ impl Daemon {
             }
         };
         self.active_lock_pid = Some(child.id());
+        self.lock_hook_depth = self.hook_depth;
         self.lock_committed = false;
         self.children.push(child);
 
@@ -1461,16 +1489,20 @@ impl Daemon {
                                 && buf_acc.windows(22).any(|w| w == b"LOCKED_FRAME_COMMITTED")
                             {
                                 daemon.lock_committed = true;
-                                if daemon.state.config.lockscreen.dnd
-                                    && daemon.pre_lock_dnd.is_none()
-                                {
-                                    daemon.pre_lock_dnd = Some(daemon.state.dnd);
-                                    if !daemon.state.dnd {
-                                        daemon.dispatch_system_event(SystemEvent::DndChanged(true));
+                                daemon.with_hook_depth(daemon.lock_hook_depth, |daemon| {
+                                    if daemon.state.config.lockscreen.dnd
+                                        && daemon.pre_lock_dnd.is_none()
+                                    {
+                                        daemon.pre_lock_dnd = Some(daemon.state.dnd);
+                                        if !daemon.state.dnd {
+                                            daemon.dispatch_system_event(SystemEvent::DndChanged(
+                                                true,
+                                            ));
+                                        }
                                     }
-                                }
-                                daemon.fire_hook("session_locked", None, None, None);
-                                daemon.dispatch_system_event(SystemEvent::LockWorkerCommitted);
+                                    daemon.fire_hook("session_locked", None, None, None);
+                                    daemon.dispatch_system_event(SystemEvent::LockWorkerCommitted);
+                                });
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1490,7 +1522,6 @@ impl Daemon {
     }
 
     fn apply_layout_preset(&mut self, preset: LayoutPreset, persist: bool) -> Result<(), String> {
-        self.state.layout_preset = preset;
         if persist {
             if let Some(ref path) = self.layout_state_file {
                 if let Err(err) = save_persisted_preset(path, preset) {
@@ -1628,6 +1659,9 @@ impl Daemon {
     fn reload_config(&mut self) -> Result<(), String> {
         match Config::load_layered(&self.config_path, self.settings_path.as_deref()) {
             Ok(new_cfg) => {
+                if let Some(sys) = &self.sys {
+                    sys.send(SysCommand::RefreshUserAccount);
+                }
                 if self.state.config == new_cfg
                     && self.state.theme_mode == new_cfg.theme.mode
                     && self.state.offline_mode == new_cfg.network.offline_mode
@@ -1635,6 +1669,7 @@ impl Daemon {
                     return Ok(());
                 }
                 let mode = new_cfg.theme.mode;
+                let mode_changed = self.state.theme_mode != mode;
                 let offline = new_cfg.network.offline_mode;
                 let layout_changed = self.state.config.layout.preset != new_cfg.layout.preset;
                 let plugin_mode_changed = self.state.config.plugins != new_cfg.plugins;
@@ -1669,10 +1704,12 @@ impl Daemon {
                     new_cfg.clipboard.persist,
                 );
                 self.state.config = new_cfg;
-                self.state.theme_mode = mode;
                 self.state.offline_mode = offline;
                 self.state.locale = new_locale;
                 self.state.effective_font_scale = new_font_scale;
+                if mode_changed {
+                    self.dispatch_system_event(SystemEvent::ThemeChanged(mode));
+                }
                 if offline_changed {
                     if offline {
                         self.cancel_plugin_jobs(None);
@@ -1735,6 +1772,12 @@ impl Daemon {
     }
 
     fn handle_ipc(&mut self, req: IpcRequest, responder: IpcResponder) {
+        self.with_hook_depth(responder.hook_depth(), |daemon| {
+            daemon.dispatch_ipc(req, responder)
+        });
+    }
+
+    fn dispatch_ipc(&mut self, req: IpcRequest, responder: IpcResponder) {
         if req.cmd == "dmenu-open" {
             if let Some(prev) = self.pending_dmenu.take() {
                 prev.send(&IpcResponse::err("cancelled"));
@@ -2325,15 +2368,13 @@ impl Daemon {
                 _ => IpcResponse::err("usage: offline-mode-set <on|off>"),
             },
             "locale-status" => IpcResponse::ok(self.state.locale.as_str()),
-            "locale-set" => {
-                let Some(code) = req.args.first().map(String::as_str) else {
-                    responder.send(&IpcResponse::err("usage: locale-set <en|vi>"));
-                    return;
-                };
-                let next = Locale::from_code(code).unwrap_or(Locale::En);
-                self.dispatch_system_event(SystemEvent::LocaleChanged(next));
-                IpcResponse::ok(next.as_str())
-            }
+            "locale-set" => match req.args.as_slice() {
+                [code] if let Some(next) = Locale::from_code(code) => {
+                    self.dispatch_system_event(SystemEvent::LocaleChanged(next));
+                    IpcResponse::ok(next.as_str())
+                }
+                _ => IpcResponse::err("usage: locale-set <en|vi>"),
+            },
             "config-set" => {
                 let (Some(key), Some(val)) = (req.args.first(), req.args.get(1)) else {
                     responder.send(&IpcResponse::err("usage: config-set <dotted_key> <value>"));
@@ -2814,6 +2855,8 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         lock_committed: false,
         pre_lock_dnd: None,
         lock_pipe_token: None,
+        lock_hook_depth: 0,
+        hook_depth: kaze_sys::hooks::inherited_depth(),
         screentime,
         last_cal_reminder_uid: None,
     };

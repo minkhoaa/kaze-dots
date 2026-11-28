@@ -751,7 +751,17 @@ impl KazeExtension for ClipboardExtension {
                 }
             }
             "clipboard-clear" => {
-                let all = args.iter().any(|a| a == "--all");
+                let all = match args {
+                    [] => false,
+                    [flag] if flag == "--all" => true,
+                    _ => {
+                        return IpcResult::Handled {
+                            ok: false,
+                            message: "usage: clipboard-clear [--all]".into(),
+                            dirty: DirtyFlags::NONE,
+                        }
+                    }
+                };
                 self.clear_history(all);
                 let dirty = if self.open {
                     self.refilter(ctx.state.config.launcher.max_rows);
@@ -1096,6 +1106,14 @@ mod tests {
         // `clipboard-clear` preserves pinned item; reload from disk still has it.
         {
             let mut ctx = ShellContext::new(&mut state);
+            assert!(matches!(
+                ext.on_ipc(
+                    "clipboard-clear",
+                    &["--all".into(), "unexpected".into()],
+                    &mut ctx
+                ),
+                IpcResult::Handled { ok: false, .. }
+            ));
             ext.on_ipc("clipboard-clear", &[], &mut ctx);
         }
         assert_eq!(ext.entries().len(), 1);

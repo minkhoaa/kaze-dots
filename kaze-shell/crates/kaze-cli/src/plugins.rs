@@ -64,6 +64,7 @@ fn execute(args: &[String]) -> Result<String, String> {
                     let info = match source {
                         Ok(source) => PluginInfo {
                             version: source.manifest.version,
+                            extension_points: source.manifest.extension_points,
                             permissions: source.manifest.permissions,
                             status: if grants.contains_key(&id) {
                                 PluginStatus::Loading
@@ -77,6 +78,7 @@ fn execute(args: &[String]) -> Result<String, String> {
                             id,
                             version: String::new(),
                             status: PluginStatus::Faulted { reason },
+                            extension_points: BTreeSet::new(),
                             permissions: BTreeSet::new(),
                             granted,
                         },
