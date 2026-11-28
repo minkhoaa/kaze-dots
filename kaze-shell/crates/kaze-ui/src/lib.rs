@@ -19,8 +19,8 @@ use toplevel::{SurfaceRole, XdgShell};
 use toplevel_capture::ToplevelCaptureState;
 
 use kaze_core::{
-    Anchor, DirtyFlags, ImeEvent, KeyEvent as CoreKeyEvent, KeyModifiers, KeyboardMode, Layer,
-    OutputInfo, PointerButton, Rect, SurfaceSpec, SystemEvent, SPRING_MAX_DT_SECS,
+    Anchor, DirtyFlags, HitTarget, ImeEvent, KeyEvent as CoreKeyEvent, KeyModifiers, KeyboardMode,
+    Layer, OutputInfo, PointerButton, Rect, SurfaceSpec, SystemEvent, SPRING_MAX_DT_SECS,
 };
 use render::Renderer;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
@@ -41,7 +41,7 @@ use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, Poin
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor as LayerAnchor, KeyboardInteractivity, Layer as WlrLayer, LayerShell, LayerShellHandler,
-    LayerSurface, LayerSurfaceConfigure,
+    LayerSurface, LayerSurfaceConfigure, SurfaceKind,
 };
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
@@ -585,23 +585,26 @@ impl UiState {
             if let Some(existing) = self.surfaces.get_mut(&id_key) {
                 let geom_changed = !existing.spec.geometry_eq(&spec);
                 let content_changed = existing.spec != spec;
+                // Bar ticks carry their paint changes in the spec; don't redraw other layers for them.
                 let force_redraw = dirty.intersects(
-                    DirtyFlags::BAR
-                        | DirtyFlags::ISLAND
+                    DirtyFlags::ISLAND
                         | DirtyFlags::OSD
                         | DirtyFlags::NOTIFY
                         | DirtyFlags::LAUNCHER
                         | DirtyFlags::CC
                         | DirtyFlags::TRAY
-                        | DirtyFlags::THEME
                         | DirtyFlags::DOCK
                         | DirtyFlags::SWITCHER
                         | DirtyFlags::CORNERS
                         | DirtyFlags::CANVAS,
-                ) && matches!(existing.role, SurfaceRole::Layer(_));
+                ) && matches!(existing.role, SurfaceRole::Layer(_))
+                    || dirty.contains(DirtyFlags::THEME);
 
+                let layer_changed = existing.spec.layer != spec.layer;
                 let recreate = existing.spec.namespace != spec.namespace
-                    || existing.spec.output != spec.output;
+                    || existing.spec.output != spec.output
+                    || (layer_changed
+                        && matches!(&existing.role, SurfaceRole::Layer(layer) if !can_set_layer(layer)));
                 if recreate {
                     let id = spec.id.clone();
                     self.remove_surface(&id);
@@ -617,11 +620,12 @@ impl UiState {
                         || existing.spec.width != spec.width
                         || existing.spec.height != spec.height
                         || existing.spec.margin != spec.margin;
-                    let size_changed =
-                        existing.spec.width != spec.width || existing.spec.height != spec.height;
                     let input_changed = existing.spec.input_regions != spec.input_regions;
                     if let SurfaceRole::Layer(layer) = &existing.role {
                         if layer_geom_changed {
+                            if layer_changed {
+                                layer.set_layer(to_wlr_layer(spec.layer));
+                            }
                             apply_layer_geometry(layer, &spec);
                         }
                         if input_changed {
@@ -631,10 +635,8 @@ impl UiState {
                                 spec.input_regions.as_deref(),
                             );
                         }
-                        if size_changed {
-                            // Wait for compositor configure before attaching a resized buffer.
-                            existing.configured = false;
-                        }
+                        // A compositor can keep the previous size (e.g. when it clamps both requests).
+                        // Keep drawing at the last configured size until it sends a new configure.
                         if layer_geom_changed || input_changed {
                             layer.commit();
                         }
@@ -1048,8 +1050,15 @@ fn apply_input_regions(
     }
 }
 
+fn hit_target_at(targets: &[HitTarget], x: f32, y: f32) -> Option<&HitTarget> {
+    targets.iter().find(|target| target.rect.contains(x, y))
+}
+
+fn can_set_layer(layer: &LayerSurface) -> bool {
+    matches!(layer.kind(), SurfaceKind::Wlr(proxy) if proxy.version() >= 2)
+}
+
 fn apply_layer_geometry(layer: &LayerSurface, spec: &SurfaceSpec) {
-    layer.set_layer(to_wlr_layer(spec.layer));
     layer.set_anchor(to_layer_anchor(spec.anchor));
     layer.set_size(spec.width, spec.height);
     layer.set_exclusive_zone(spec.exclusive_zone);
@@ -1591,32 +1600,29 @@ impl PointerHandler for UiState {
                     let surf_obj = event.surface.id();
                     if let Some(surface_id) = self.surface_key_by_obj.get(&surf_obj) {
                         if let Some(managed) = self.surfaces.get(surface_id) {
-                            for target in &managed.spec.hit_targets {
-                                if target.rect.contains(px, py) {
-                                    if btn == PointerButton::Left
-                                        && (target.id.contains(":slider:")
-                                            || target.id.contains(":canvas")
-                                            || target.id.starts_with("dock:item:")
-                                            || target.id.starts_with("canvas:")
-                                            || target.id.starts_with("settings:reorder:"))
-                                    {
-                                        self.pointer_drag =
-                                            Some((surface_id.clone(), target.id.clone()));
-                                    }
-                                    self.pending_events.push(SystemEvent::PointerClick {
-                                        surface_id: surface_id.clone(),
-                                        target_id: target.id.clone(),
-                                        button: btn,
-                                    });
-                                    self.pending_events.push(SystemEvent::PointerClickAt {
-                                        surface_id: surface_id.clone(),
-                                        target_id: target.id.clone(),
-                                        button: btn,
-                                        x: px,
-                                        y: py,
-                                    });
-                                    break;
+                            if let Some(target) = hit_target_at(&managed.spec.hit_targets, px, py) {
+                                if btn == PointerButton::Left
+                                    && (target.id.contains(":slider:")
+                                        || target.id.contains(":canvas")
+                                        || target.id.starts_with("dock:item:")
+                                        || target.id.starts_with("canvas:")
+                                        || target.id.starts_with("settings:reorder:"))
+                                {
+                                    self.pointer_drag =
+                                        Some((surface_id.clone(), target.id.clone()));
                                 }
+                                self.pending_events.push(SystemEvent::PointerClick {
+                                    surface_id: surface_id.clone(),
+                                    target_id: target.id.clone(),
+                                    button: btn,
+                                });
+                                self.pending_events.push(SystemEvent::PointerClickAt {
+                                    surface_id: surface_id.clone(),
+                                    target_id: target.id.clone(),
+                                    button: btn,
+                                    x: px,
+                                    y: py,
+                                });
                             }
                         }
                     }
@@ -1634,16 +1640,13 @@ impl PointerHandler for UiState {
                     let surf_obj = event.surface.id();
                     if let Some(surface_id) = self.surface_key_by_obj.get(&surf_obj) {
                         if let Some(managed) = self.surfaces.get(surface_id) {
-                            for target in &managed.spec.hit_targets {
-                                if target.rect.contains(px, py) {
-                                    self.pending_events.push(SystemEvent::PointerScroll {
-                                        surface_id: surface_id.clone(),
-                                        target_id: target.id.clone(),
-                                        delta_y: delta,
-                                        modifiers: self.modifiers,
-                                    });
-                                    break;
-                                }
+                            if let Some(target) = hit_target_at(&managed.spec.hit_targets, px, py) {
+                                self.pending_events.push(SystemEvent::PointerScroll {
+                                    surface_id: surface_id.clone(),
+                                    target_id: target.id.clone(),
+                                    delta_y: delta,
+                                    modifiers: self.modifiers,
+                                });
                             }
                         }
                     }
@@ -1893,6 +1896,29 @@ delegate_registry!(UiState);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_hit_targets_win_before_the_card_or_bar_background() {
+        let targets = [
+            HitTarget {
+                rect: Rect::new(8.0, 8.0, 18.0, 18.0),
+                id: "button".into(),
+            },
+            HitTarget {
+                rect: Rect::new(0.0, 0.0, 100.0, 80.0),
+                id: "background".into(),
+            },
+        ];
+        assert_eq!(
+            hit_target_at(&targets, 10.0, 10.0).map(|hit| hit.id.as_str()),
+            Some("button")
+        );
+        assert_eq!(
+            hit_target_at(&targets, 60.0, 50.0).map(|hit| hit.id.as_str()),
+            Some("background")
+        );
+        assert!(hit_target_at(&targets, 100.0, 100.0).is_none());
+    }
 
     #[test]
     fn animation_clock_paces_60_to_144hz_clamps_33ms_and_stops_cleanly() {

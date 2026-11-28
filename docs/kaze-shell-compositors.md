@@ -13,7 +13,7 @@ changes take effect at the next shell start.
 
 | Backend | Integration |
 | --- | --- |
-| `hyprland` | Socket and socket2 (`HYPRLAND_INSTANCE_SIGNATURE`), native workspaces/window geometry, `/eval` layout/theme rules and `noscreenshare`. `kaze-share` is excluded from shell surfaces and capture. Current Hyprland offers SHM previews through the standard toplevel capture protocols. |
+| `hyprland` | Socket and socket2 (`HYPRLAND_INSTANCE_SIGNATURE`), native workspaces/window geometry, `/eval` layout/theme rules and `noscreenshare`. `kaze-share` gets an edge-to-edge bar but no wallpaper or popup surfaces bound to it, and shell capture excludes it. Current Hyprland offers SHM previews through the standard toplevel capture protocols. |
 | `niri` | `$NIRI_SOCKET` snapshots and actions, including Overview Backdrop on native overview events. |
 | `sway` | `$SWAYSOCK` (i3 IPC) snapshots and actions. |
 | `scroll` | `$SCROLLSOCK` or `$SWAYSOCK` (i3 IPC), using the Sway adapter. |

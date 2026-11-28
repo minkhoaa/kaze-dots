@@ -12,12 +12,12 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 use crate::pipewire_privacy::PrivacyUpdate;
+mod spectrum;
+use spectrum::SpectrumMonitor;
 
 // PulseAudio Native Protocol command opcodes (verified against PipeWire module-protocol-pulse/commands.h).
 const PA_COMMAND_ERROR: u32 = 0;
 const PA_COMMAND_REPLY: u32 = 2;
-const PA_COMMAND_CREATE_RECORD_STREAM: u32 = 5;
-const PA_COMMAND_DELETE_RECORD_STREAM: u32 = 6;
 const PA_COMMAND_AUTH: u32 = 8;
 const PA_COMMAND_SET_CLIENT_NAME: u32 = 9;
 const PA_COMMAND_GET_SERVER_INFO: u32 = 20;
@@ -103,8 +103,8 @@ impl TagWriter {
         self.buf.extend_from_slice(map);
     }
 
-    fn put_null_string(&mut self) {
-        self.buf.push(TAG_STRING_NULL);
+    fn put_u8(&mut self, value: u8) {
+        self.buf.extend_from_slice(&[TAG_U8, value]);
     }
 
     fn put_bool(&mut self, v: bool) {
@@ -886,9 +886,10 @@ pub async fn run_audio_task(
     let mut backoff = Duration::from_millis(250);
     let max_backoff = Duration::from_secs(5);
     let mut last_state: Option<AudioState> = None;
-    let mut spectrum_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut spectrum = SpectrumMonitor::default();
 
     loop {
+        spectrum.set_sink(None, &event_tx);
         match PulseConn::connect().await {
             Ok(mut conn) => {
                 backoff = Duration::from_millis(250);
@@ -896,6 +897,7 @@ pub async fn run_audio_task(
                 if let Ok((st, ch, mic_apps)) = conn.fetch_state().await {
                     sink_channels = ch;
                     let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
+                    spectrum.set_sink(Some(&st.sink_name), &event_tx);
                     if last_state.as_ref() != Some(&st) {
                         let _ = event_tx.send(SystemEvent::AudioChanged {
                             state: st.clone(),
@@ -915,6 +917,7 @@ pub async fn run_audio_task(
                                         if let Ok((st, ch, mic_apps)) = conn.fetch_state().await {
                                             sink_channels = ch;
                                             let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
+                                            spectrum.set_sink(Some(&st.sink_name), &event_tx);
                                             let trigger = compute_osd_trigger(last_state.as_ref(), &st);
                                             if last_state.as_ref() != Some(&st) {
                                                 let _ = event_tx.send(SystemEvent::AudioChanged {
@@ -930,34 +933,9 @@ pub async fn run_audio_task(
                             }
                         }
                         cmd = cmd_rx.recv() => {
-                            let Some(cmd) = cmd else {
-                                if let Some(h) = spectrum_task.take() {
-                                    h.abort();
-                                }
-                                return;
-                            };
+                            let Some(cmd) = cmd else { return };
                             if let AudioCmd::SetSpectrumSubscribers { count, fps } = cmd {
-                                let spectrum_fps = fps.clamp(10, 60);
-                                if count == 0 {
-                                    if let Some(h) = spectrum_task.take() {
-                                        h.abort();
-                                    }
-                                    let _ = event_tx.send(SystemEvent::AudioSpectrum(Vec::new()));
-                                } else if spectrum_task.is_none() {
-                                    let monitor_src = last_state
-                                        .as_ref()
-                                        .map(|s| format!("{}.monitor", s.sink_name))
-                                        .unwrap_or_default();
-                                    if !monitor_src.is_empty() {
-                                        let tx = event_tx.clone();
-                                        let fps_local = spectrum_fps;
-                                        spectrum_task = Some(tokio::spawn(run_spectrum_monitor(
-                                            tx,
-                                            monitor_src,
-                                            fps_local,
-                                        )));
-                                    }
-                                }
+                                spectrum.set_demand(count, fps, &event_tx);
                                 continue;
                             }
                             if let Some(ref cur) = last_state {
@@ -999,8 +977,9 @@ pub async fn run_audio_task(
                                 if let Ok((st, ch, mic_apps)) = conn.fetch_state().await {
                                     sink_channels = ch;
                                     let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
+                                    spectrum.set_sink(Some(&st.sink_name), &event_tx);
                                     let trigger = match cmd {
-                                        AudioCmd::StepVolume(_) | AudioCmd::ToggleMute => Some(OsdKind::Volume),
+                                        AudioCmd::StepVolume(_) | AudioCmd::SetVolume(_) | AudioCmd::ToggleMute => Some(OsdKind::Volume),
                                         AudioCmd::ToggleMicMute => Some(OsdKind::Mic),
                                         _ => None,
                                     };
@@ -1021,11 +1000,10 @@ pub async fn run_audio_task(
                         backoff = (backoff * 2).min(max_backoff);
                     }
                     cmd = cmd_rx.recv() => {
-                        if cmd.is_none() {
-                            if let Some(h) = spectrum_task.take() {
-                                h.abort();
-                            }
-                            return;
+                        match cmd {
+                            Some(AudioCmd::SetSpectrumSubscribers { count, fps }) => spectrum.set_demand(count, fps, &event_tx),
+                            None => return,
+                            _ => {}
                         }
                     }
                 }
@@ -1033,116 +1011,6 @@ pub async fn run_audio_task(
         }
     }
 }
-
-async fn run_spectrum_monitor(
-    event_tx: CalloopSender<SystemEvent>,
-    monitor_source: String,
-    fps: u32,
-) {
-    let Ok(sock) = pulse_socket_path().ok_or(()) else {
-        return;
-    };
-    let Ok(stream) = UnixStream::connect(sock).await else {
-        return;
-    };
-    let mut conn = PulseConn {
-        stream,
-        next_tag: 1,
-    };
-    let cookie = read_pulse_cookie();
-    if conn
-        .call(PA_COMMAND_AUTH, |w| {
-            w.put_u32(PA_PROTOCOL_VERSION);
-            w.put_arbitrary(&cookie);
-        })
-        .await
-        .is_err()
-    {
-        return;
-    }
-    if conn
-        .call(PA_COMMAND_SET_CLIENT_NAME, |w| {
-            w.put_proplist(&[("application.name", "kaze-spectrum")]);
-        })
-        .await
-        .is_err()
-    {
-        return;
-    }
-
-    let reply = conn
-        .call(PA_COMMAND_CREATE_RECORD_STREAM, |w| {
-            w.put_sample_spec(3, 1, 16_000); // PA_SAMPLE_S16LE=3, 1ch, 16kHz
-            w.put_channel_map(&[0]);
-            w.put_u32(PA_INVALID_INDEX);
-            w.put_string(&monitor_source);
-            w.put_u32(512 * 4); // maxlength
-            w.put_bool(false); // corked
-            w.put_u32(512); // fragsize
-            w.put_u32(0); // syncid
-            w.put_cvolume(&[PA_VOLUME_NORM]);
-            w.put_bool(false); // no_remap
-            w.put_bool(false); // no_remix
-            w.put_bool(false); // fix_format
-            w.put_bool(false); // fix_rate
-            w.put_bool(false); // fix_channels
-            w.put_bool(false); // no_move
-            w.put_bool(false); // variable_rate
-            w.put_bool(false); // peak_detect
-            w.put_bool(true); // adjust_latency
-            w.put_proplist(&[("media.name", "kaze-spectrum-fft")]);
-            w.put_null_string();
-        })
-        .await;
-    let Ok(reply_bytes) = reply else {
-        return;
-    };
-    let mut r = TagReader::new(&reply_bytes);
-    let stream_idx = r.read_u32().unwrap_or(0);
-    let frame_period = Duration::from_millis((1000 / u64::from(fps.max(10))).max(16));
-    let mut last_emit = tokio::time::Instant::now();
-    let mut ring = Vec::<i16>::with_capacity(512);
-    let mut header = [0u8; 20];
-
-    loop {
-        if conn.stream.read_exact(&mut header).await.is_err() {
-            break;
-        }
-        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let ch = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-        if len > 256 * 1024 {
-            break;
-        }
-        let mut payload = vec![0u8; len];
-        if len > 0 && conn.stream.read_exact(&mut payload).await.is_err() {
-            break;
-        }
-        if ch != PA_INVALID_INDEX && payload.len() >= 2 {
-            let (chunks, _) = payload.as_chunks::<2>();
-            for chunk in chunks {
-                ring.push(i16::from_le_bytes(*chunk));
-            }
-            if ring.len() > 512 {
-                let excess = ring.len() - 512;
-                ring.drain(..excess);
-            }
-            if ring.len() >= 256 && last_emit.elapsed() >= frame_period {
-                let slice = &ring[ring.len() - 256..];
-                let bars = compute_spectrum_bars(slice, 20);
-                let _ = event_tx.send(SystemEvent::AudioSpectrum(bars));
-                last_emit = tokio::time::Instant::now();
-            }
-        }
-    }
-    let _ = conn
-        .call(PA_COMMAND_DELETE_RECORD_STREAM, |w| {
-            w.put_u32(stream_idx);
-        })
-        .await;
-    let _ = stream_mut_unused(&mut conn.stream).await;
-}
-
-async fn stream_mut_unused(_s: &mut UnixStream) {}
 
 /// Pure-Rust 256-point Hann-windowed radix-2 Cooley-Tukey FFT binned into `n_bars` (`0..=100`).
 pub fn compute_spectrum_bars(samples: &[i16], n_bars: usize) -> Vec<u8> {

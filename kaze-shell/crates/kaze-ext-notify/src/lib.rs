@@ -84,6 +84,8 @@ impl NotifyExtension {
 
     fn rebuild(&mut self, state: &mut AppState) {
         self.sync_counts(state);
+        self.expanded_groups
+            .retain(|app| self.visible.iter().any(|item| item.app_name == *app));
         self.cached_spec = build_notify_surface(
             state,
             &self.visible,
@@ -111,23 +113,23 @@ impl NotifyExtension {
 
     fn schedule_expiry(&mut self, item: &NotificationItem, ctx: &mut ShellContext) {
         let timer_id = Self::timer_id(item.id);
-        let timeout_ms: Option<u64> = if item.expire_timeout_ms == 0 {
-            None
-        } else if item.expire_timeout_ms > 0 {
-            Some((item.expire_timeout_ms as u64).max(250))
-        } else {
-            // expire_timeout_ms < 0: server default.
-            // Critical notifications never auto-expire by default.
-            match item.urgency {
-                NotificationUrgency::Critical => None,
-                NotificationUrgency::Low => {
-                    Some(ctx.state.config.notifications.low_timeout_ms.max(500))
+        let timeout_ms: Option<u64> =
+            if item.urgency == NotificationUrgency::Critical || item.expire_timeout_ms == 0 {
+                None
+            } else if item.expire_timeout_ms > 0 {
+                Some((item.expire_timeout_ms as u64).max(250))
+            } else {
+                // expire_timeout_ms < 0: server default.
+                match item.urgency {
+                    NotificationUrgency::Critical => None,
+                    NotificationUrgency::Low => {
+                        Some(ctx.state.config.notifications.low_timeout_ms.max(500))
+                    }
+                    NotificationUrgency::Normal => {
+                        Some(ctx.state.config.notifications.default_timeout_ms.max(500))
+                    }
                 }
-                NotificationUrgency::Normal => {
-                    Some(ctx.state.config.notifications.default_timeout_ms.max(500))
-                }
-            }
-        };
+            };
 
         let now = self.current_time();
         match timeout_ms {
@@ -227,6 +229,7 @@ impl NotifyExtension {
                     reason: REASON_UNDEFINED,
                 });
             }
+            self.timers.remove(&old_id);
             self.visible[idx] = item.clone();
         } else {
             self.visible.insert(0, item.clone());
@@ -241,6 +244,7 @@ impl NotifyExtension {
                     .rposition(|n| n.urgency != NotificationUrgency::Critical)
                     .unwrap_or(self.visible.len() - 1);
                 let evicted = self.visible.remove(evict_idx);
+                self.timers.remove(&evicted.id);
                 ctx.push_action(ShellAction::CancelTimer {
                     id: Self::timer_id(evicted.id),
                 });
@@ -251,7 +255,9 @@ impl NotifyExtension {
             }
         }
 
-        self.schedule_expiry(item, ctx);
+        if self.visible.iter().any(|visible| visible.id == item.id) {
+            self.schedule_expiry(item, ctx);
+        }
         self.rebuild(ctx.state);
         DirtyFlags::NOTIFY
     }
@@ -322,6 +328,32 @@ impl NotifyExtension {
         }
     }
 
+    fn invoke_action(&mut self, id: u32, key: Option<&str>, ctx: &mut ShellContext) -> DirtyFlags {
+        let Some(item) = self.visible.iter().find(|item| item.id == id) else {
+            return DirtyFlags::NONE;
+        };
+        let action = match key {
+            Some(key) => item.actions.iter().find(|action| action.key == key),
+            None => item
+                .actions
+                .iter()
+                .find(|action| action.key == "default")
+                .or_else(|| item.actions.first()),
+        };
+        let Some(action) = action else {
+            return DirtyFlags::NONE;
+        };
+        ctx.push_action(ShellAction::NotifyActionInvoked {
+            id,
+            action_key: action.key.clone(),
+        });
+        if item.resident {
+            DirtyFlags::NONE
+        } else {
+            self.dismiss_by_id(id, REASON_DISMISSED, true, ctx)
+        }
+    }
+
     fn handle_click(
         &mut self,
         target_id: &str,
@@ -341,7 +373,9 @@ impl NotifyExtension {
                     let ids: Vec<u32> = self
                         .visible
                         .iter()
-                        .filter(|n| n.app_name == app_key)
+                        .filter(|n| {
+                            n.app_name == app_key && n.urgency != NotificationUrgency::Critical
+                        })
                         .map(|n| n.id)
                         .collect();
                     let mut dirty = DirtyFlags::NONE;
@@ -361,21 +395,7 @@ impl NotifyExtension {
                 return DirtyFlags::NONE;
             };
             match button {
-                PointerButton::Left => {
-                    let resident = self
-                        .visible
-                        .iter()
-                        .find(|n| n.id == id)
-                        .is_some_and(|n| n.resident);
-                    ctx.push_action(ShellAction::NotifyActionInvoked {
-                        id,
-                        action_key: action_key.to_string(),
-                    });
-                    if !resident {
-                        return self.dismiss_by_id(id, REASON_DISMISSED, true, ctx);
-                    }
-                    return DirtyFlags::NONE;
-                }
+                PointerButton::Left => return self.invoke_action(id, Some(action_key), ctx),
                 PointerButton::Right => {
                     return self.dismiss_by_id(id, REASON_DISMISSED, true, ctx);
                 }
@@ -388,18 +408,7 @@ impl NotifyExtension {
                 return DirtyFlags::NONE;
             };
             match button {
-                PointerButton::Left => {
-                    let default_action = self.visible.iter().find(|n| n.id == id).and_then(|n| {
-                        n.actions
-                            .iter()
-                            .find(|a| a.key == "default")
-                            .map(|a| a.key.clone())
-                    });
-                    if let Some(action_key) = default_action {
-                        ctx.push_action(ShellAction::NotifyActionInvoked { id, action_key });
-                    }
-                    return self.dismiss_by_id(id, REASON_DISMISSED, true, ctx);
-                }
+                PointerButton::Left => return self.invoke_action(id, None, ctx),
                 PointerButton::Right => {
                     return self.dismiss_by_id(id, REASON_DISMISSED, true, ctx);
                 }
@@ -432,7 +441,11 @@ impl KazeExtension for NotifyExtension {
                 if let Some(raw_id) = id.strip_prefix(EXPIRE_TIMER_PREFIX) {
                     if let Ok(notif_id) = raw_id.parse::<u32>() {
                         // Expired popups leave unread_notifications intact until dismissed or cleared.
-                        return self.dismiss_by_id(notif_id, REASON_EXPIRED, false, ctx);
+                        if self.timers.contains_key(&notif_id)
+                            && self.hovered_card_id != Some(notif_id)
+                        {
+                            return self.dismiss_by_id(notif_id, REASON_EXPIRED, false, ctx);
+                        }
                     }
                 }
                 DirtyFlags::NONE
@@ -452,6 +465,16 @@ impl KazeExtension for NotifyExtension {
                                         .and_then(|r| r.split(':').next())
                                 })
                                 .and_then(|s| s.parse::<u32>().ok())
+                                .or_else(|| {
+                                    let app = t.id.strip_prefix("notify:group:")?;
+                                    self.visible
+                                        .iter()
+                                        .find(|item| {
+                                            item.app_name == app
+                                                && item.urgency != NotificationUrgency::Critical
+                                        })
+                                        .map(|item| item.id)
+                                })
                         })
                 });
                 self.pause_hover(hovered, ctx)
@@ -464,6 +487,9 @@ impl KazeExtension for NotifyExtension {
                 target_id,
                 button,
             } if surface_id == SURFACE_ID => self.handle_click(target_id, *button, ctx),
+            SystemEvent::SurfaceClosed { surface_id } if surface_id == SURFACE_ID => {
+                self.pause_hover(None, ctx)
+            }
             SystemEvent::ConfigReloaded
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::LayoutPresetChanged(_) => {
@@ -472,6 +498,7 @@ impl KazeExtension for NotifyExtension {
                 }
                 while self.visible.len() > ctx.state.config.notifications.max_visible {
                     if let Some(evicted) = self.visible.pop() {
+                        self.timers.remove(&evicted.id);
                         ctx.push_action(ShellAction::CancelTimer {
                             id: Self::timer_id(evicted.id),
                         });
@@ -484,7 +511,7 @@ impl KazeExtension for NotifyExtension {
                 while self.history.len() > ctx.state.config.notifications.history_limit {
                     self.history.pop_back();
                 }
-                if !self.visible.is_empty() {
+                if self.cached_spec.is_some() || !self.visible.is_empty() {
                     self.rebuild(ctx.state);
                     DirtyFlags::NOTIFY | DirtyFlags::THEME
                 } else {
@@ -616,29 +643,32 @@ fn build_notify_surface(
     let outline_variant = colors.outline_variant_color();
     let surface_container = colors.surface_container_color();
 
-    let mut display_items: Vec<(NotificationItem, Option<(String, usize)>)> = Vec::new();
-    if cfg.group_by_app {
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for item in visible {
-            if !item.app_name.is_empty() {
-                *counts.entry(item.app_name.clone()).or_insert(0) += 1;
+    let mut display_items = Vec::new();
+    let mut seen_groups = HashSet::new();
+    for item in visible {
+        let group = if cfg.group_by_app
+            && !item.app_name.is_empty()
+            && item.urgency != NotificationUrgency::Critical
+        {
+            visible
+                .iter()
+                .filter(|other| {
+                    other.app_name == item.app_name
+                        && other.urgency != NotificationUrgency::Critical
+                })
+                .count()
+        } else {
+            1
+        };
+        if group < 2 {
+            display_items.push((item, None));
+        } else {
+            let expanded = expanded_groups.contains(&item.app_name);
+            if seen_groups.insert(&item.app_name) {
+                display_items.push((item, Some((group, expanded))));
+            } else if expanded {
+                display_items.push((item, None));
             }
-        }
-        let mut seen_groups: HashSet<String> = HashSet::new();
-        for item in visible {
-            let count = counts.get(&item.app_name).copied().unwrap_or(1);
-            if !item.app_name.is_empty() && count >= 2 && !expanded_groups.contains(&item.app_name)
-            {
-                if seen_groups.insert(item.app_name.clone()) {
-                    display_items.push((item.clone(), Some((item.app_name.clone(), count))));
-                }
-            } else {
-                display_items.push((item.clone(), None));
-            }
-        }
-    } else {
-        for item in visible {
-            display_items.push((item.clone(), None));
         }
     }
 
@@ -669,6 +699,7 @@ fn build_notify_surface(
 
     let mut commands = Vec::with_capacity(display_items.len() * 6);
     let mut hit_targets = Vec::with_capacity(display_items.len() * 2);
+    let mut input_regions = Vec::with_capacity(display_items.len());
     let mut cur_y = 0.0f32;
 
     for (idx, (item, group_info)) in display_items.iter().enumerate() {
@@ -750,6 +781,7 @@ fn build_notify_surface(
 
         let card_h = (pad_top + inner_h + pad_bottom).ceil();
         let card_rect = Rect::new(0.0, cur_y, card_w, card_h);
+        input_regions.push(card_rect);
 
         commands.push(PaintCmd::RoundedRect {
             rect: card_rect,
@@ -816,7 +848,7 @@ fn build_notify_surface(
                     bold: true,
                     align: TextAlign::Center,
                 });
-            } else if let Some((_, count)) = group_info {
+            } else if let Some((count, expanded)) = group_info {
                 let badge_rect = Rect::new(pad_left + content_w - badge_w, row_y, badge_w, 15.0);
                 commands.push(PaintCmd::RoundedRect {
                     rect: badge_rect,
@@ -827,12 +859,22 @@ fn build_notify_surface(
                 });
                 commands.push(PaintCmd::Text {
                     rect: badge_rect,
-                    text: format!("+{} more", count - 1),
+                    text: if *expanded {
+                        "Show less".into()
+                    } else {
+                        format!("+{} more", count - 1)
+                    },
                     color: primary,
                     size: 9.5,
                     bold: true,
                     align: TextAlign::Center,
                 });
+                if *expanded {
+                    hit_targets.push(HitTarget {
+                        rect: badge_rect,
+                        id: format!("notify:group:{}", item.app_name),
+                    });
+                }
             }
             row_y += meta_h + 2.0;
         }
@@ -915,10 +957,10 @@ fn build_notify_surface(
             }
         }
 
-        if let Some((ref app_name, _)) = group_info {
+        if matches!(group_info, Some((_, false))) {
             hit_targets.push(HitTarget {
                 rect: card_rect,
-                id: format!("notify:group:{app_name}"),
+                id: format!("notify:group:{}", item.app_name),
             });
         } else {
             hit_targets.push(HitTarget {
@@ -935,7 +977,12 @@ fn build_notify_surface(
 
     Some(SurfaceSpec {
         id: SURFACE_ID.to_string(),
-        namespace: NAMESPACE.to_string(),
+        namespace: if cfg.group_by_app {
+            "kaze-notify-group"
+        } else {
+            NAMESPACE
+        }
+        .into(),
         output: None,
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::None,
@@ -951,7 +998,7 @@ fn build_notify_surface(
         commands,
         hit_targets,
         animating: false,
-        input_regions: None,
+        input_regions: Some(input_regions),
         ime_cursor_rect: None,
         track_pointer_motion: true,
     })
@@ -1027,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn dnd_suppresses_normal_but_allows_critical_without_default_timeout() {
+    fn dnd_suppresses_normal_but_critical_ignores_explicit_timeout() {
         let mut state = AppState::new(Config::default());
         state.dnd = true;
         let mut ext = NotifyExtension::new();
@@ -1043,7 +1090,8 @@ mod tests {
         assert_eq!(ext.history_items().len(), 1);
         assert_eq!(state.unread_notifications, 1);
 
-        let crit = sample_notif(11, NotificationUrgency::Critical, "Pin yếu 5% ⚠️");
+        let mut crit = sample_notif(11, NotificationUrgency::Critical, "Pin yếu 5% ⚠️");
+        crit.expire_timeout_ms = 250;
         {
             let mut ctx = ShellContext::new(&mut state);
             let dirty = ext.on_event(&SystemEvent::NotificationReceived(crit), &mut ctx);
@@ -1055,7 +1103,13 @@ mod tests {
                 !ctx.actions
                     .iter()
                     .any(|a| matches!(a, ShellAction::ScheduleTimer { .. })),
-                "critical notification must not auto-expire on default timeout"
+                "critical notification must ignore a client-specified timeout"
+            );
+            ext.on_event(
+                &SystemEvent::TimerFired {
+                    id: "notify:expire:11".into(),
+                },
+                &mut ctx,
             );
         }
         assert_eq!(ext.visible_items().len(), 1);
@@ -1147,6 +1201,39 @@ mod tests {
     }
 
     #[test]
+    fn action_without_default_is_clickable_and_right_click_dismisses_resident() {
+        let mut state = AppState::new(Config::default());
+        let mut ext = NotifyExtension::new();
+        let mut item = sample_notif(1, NotificationUrgency::Normal, "New message");
+        item.resident = true;
+        item.actions.push(NotificationAction {
+            key: "open".into(),
+            label: "Open".into(),
+        });
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_event(&SystemEvent::NotificationReceived(item), &mut ctx);
+        let spec = ext.surfaces().pop().expect("notification");
+        let card = spec.hit_targets.last().expect("card target");
+        assert_eq!(card.id, "notify:card:1");
+        assert_eq!(spec.hit_targets[0].id, "notify:action:1:open");
+        ctx.actions.clear();
+        ext.handle_click(&card.id, PointerButton::Left, &mut ctx);
+        assert_eq!(
+            ctx.actions,
+            [ShellAction::NotifyActionInvoked {
+                id: 1,
+                action_key: "open".into()
+            }]
+        );
+        ext.handle_click(&card.id, PointerButton::Right, &mut ctx);
+        assert!(ctx.actions.contains(&ShellAction::NotifyClosed {
+            id: 1,
+            reason: REASON_DISMISSED
+        }));
+        assert!(ext.surfaces().is_empty());
+    }
+
+    #[test]
     fn history_ring_buffer_caps_at_configured_limit() {
         let mut cfg = Config::default();
         cfg.notifications.history_limit = 5;
@@ -1205,7 +1292,8 @@ mod tests {
         assert_eq!(card_targets[0].id, "notify:group:chat");
         assert_eq!(card_targets[1].id, "notify:card:3");
 
-        // Expand group on click -> renders 3 cards
+        assert_eq!(spec[0].namespace, "kaze-notify-group");
+        // Expand group in place on click -> renders 3 cards.
         {
             let mut ctx = ShellContext::new(&mut state);
             ext.on_event(
@@ -1225,6 +1313,9 @@ mod tests {
                 .count(),
             3
         );
+
+        assert_eq!(ext.surfaces()[0].namespace, spec[0].namespace);
+        assert_eq!(ext.surfaces()[0].id, spec[0].id);
 
         // Hover pauses timer and leave resumes with remaining duration
         let card3_rect = ext.surfaces()[0]

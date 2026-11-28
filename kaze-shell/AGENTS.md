@@ -27,6 +27,21 @@
 - On close or output removal, stop its frame clock, clear input references and drop the surface and pool.
   Check retained PSS after repeated popup or hotplug cycles, not just after the first draw.
 
+## Bars, overlays and input
+
+- `[widget.<id>]` defines a named instance; `inspect.widget_instances` lists those IDs.
+  Explicit `[[bar.bars]]` instances keep their own edges and slots across layout presets.
+  `layer = "auto"` returns to Top after its popover closes. Middle-click a bar or widget to open Settings.
+- `kaze-share` keeps a flush, non-exclusive bar unless hidden with `bar-hide kaze-share`.
+  Do not attach wallpaper, Island, dock or corner surfaces to that output; shell capture still excludes it.
+- Align visible `%S`, `%T` and `%r` clocks to second boundaries; otherwise use the shared minute clock.
+  Open the [passive sink-monitor stream](crates/kaze-sys/src/pulse_native/spectrum.rs) only on spectrum demand.
+- `kaze-shell msg switcher-open --help` lists layout and scope options. Use keyboard text or
+  `switcher-filter` to filter; release a held modifier or press Enter to commit, Escape to cancel.
+- Keep a grouped notification stack (`notifications.group_by_app`) on one stable `kaze-notify-group`
+  layer; card actions use the D-Bus action key and critical toasts ignore expiry. Route both explicit
+  `osd-show` and hardware OSD events through the same Island absorption rules.
+
 ## Wallpaper and templates
 
 - Decode wallpaper and precompute the overview backdrop on the wallpaper worker.

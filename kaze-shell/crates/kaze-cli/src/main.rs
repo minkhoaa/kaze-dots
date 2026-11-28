@@ -25,6 +25,7 @@ Usage:\n\
   kaze-shell greeter\n\
   kaze-shell greeter-sync [--target DIR]\n\
   kaze-shell dmenu [-p|--prompt TEXT]\n\
+  kaze-shell switcher [options]\n\
   kaze-shell msg <command> [args...]\n\
   kaze-shell inspect\n\
   kaze-shell doctor [--offline] [--config PATH]\n\
@@ -70,7 +71,12 @@ IPC Commands (via `kaze-shell msg`):\n\
   media <play-pause|next|prev|stop> Control active MPRIS player\n\
   dnd-status | dnd-on | dnd-off | dnd-toggle\n\
   notify-clear                      Dismiss active notification popups & unread badge\n\
+  osd-show [volume|mic|brightness|keyboard-layout|lock-keys] | osd-hide\n\
   launcher-toggle | launcher-close  Toggle or close the App Launcher / dmenu overlay\n\
+  {}\n\
+  switcher | kaze-switcher          Aliases for switcher-open\n\
+  switcher-filter [TEXT] | switcher-next | switcher-prev\n\
+  switcher-commit | switcher-cancel | switcher-close-selected\n\
   offline-mode-status | offline-mode-toggle | offline-mode-set <on|off>\n\
   settings-open [section[:target]]  Open desktop settings at the specified page\n\
   settings-toggle                   Open or close desktop settings\n\
@@ -78,7 +84,8 @@ IPC Commands (via `kaze-shell msg`):\n\
   config-unset <key>                Remove Layer-2 override from settings.toml\n\
   reload                            Reload config.toml + settings.toml without restarting\n\
   inspect | status                  Print daemon JSON diagnostics",
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"),
+        kaze_ext_switcher::USAGE,
     );
 }
 
@@ -110,6 +117,7 @@ fn main() -> ExitCode {
         "daemon" => run_daemon_cmd(&args[1..]),
         "lock-worker" => run_lock_worker_cmd(&args[1..]),
         "dmenu" => run_dmenu_cmd(&args[1..]),
+        "switcher" | "kaze-switcher" => run_msg_cmd(&args),
         "msg" => run_msg_cmd(&args[1..]),
         "inspect" => run_inspect_cmd(&args[1..]),
         "doctor" => run_doctor_cmd(&args[1..]),
@@ -553,6 +561,15 @@ fn run_msg_cmd(args: &[String]) -> ExitCode {
         eprintln!("kaze-shell msg: missing command (try `kaze-shell msg ping`)");
         return ExitCode::from(2);
     };
+
+    if matches!(cmd.as_str(), "switcher" | "kaze-switcher" | "switcher-open")
+        && rest
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        println!("Usage: kaze-shell msg {}", kaze_ext_switcher::USAGE);
+        return ExitCode::SUCCESS;
+    }
 
     let sock = match default_socket_path() {
         Ok(p) => p,

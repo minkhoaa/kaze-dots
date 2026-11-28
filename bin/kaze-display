@@ -545,9 +545,6 @@ local function reapply_virtual_share_after_reload(state, primary_mon)
         return
     end
     hypr_eval('hl.monitor({ output = "kaze-share", mode = "1920x1080@60", position = "9999x0", scale = 1, disabled = false, mirror = "" })')
-    if cmd_exists("kaze-shell") then
-        os.execute("kaze-shell msg bar-hide kaze-share >/dev/null 2>&1 || true")
-    end
     if state.virtual_workspace then
         set_edge_to_edge_workspace(state.virtual_workspace, "kaze-share-edge", "kaze-share")
         local existing_ws = get_workspaces_and_clients()
@@ -633,16 +630,13 @@ local function shell_dnd_status()
 end
 
 local function enable_managed_dnd(state)
-    if not cmd_exists("kaze-shell") then
+    if state.dnd_managed then
         return
     end
     local cur = shell_dnd_status()
-    if not state.dnd_managed then
+    if cur == "on" or (cur == "off" and os.execute("kaze-shell msg dnd-on >/dev/null 2>&1")) then
         state.dnd_managed = true
         state.dnd_was_active = (cur == "on")
-        if not state.dnd_was_active then
-            os.execute("kaze-shell msg dnd-on >/dev/null 2>&1 || true")
-        end
     end
 end
 
@@ -1432,11 +1426,22 @@ if cmd == "--hotplug" then
 end
 
 local state = load_state()
-local internal, externals = display.pick_roles(monitors)
+local presenting = cmd == "present" or cmd == "switch-present" or cmd == "present-current"
+    or (state.mode == "present" and (cmd == "stop-present" or cmd == "toggle-control"))
+local sharing = cmd == "virtual-share" or cmd == "switch-share" or cmd == "stop-virtual"
+    or (state.virtual_monitor == "kaze-share" and (cmd == "toggle-window-share" or cmd == "toggle-virtual-control" or cmd == "toggle-control"))
+local internal, externals = display.pick_roles(monitors, presenting)
+if not internal and sharing then
+    internal, externals = display.pick_roles(monitors, true)
+end
 local primary_phys = display.pick_primary_enabled(internal, externals)
 local target_ext = nil
 if type(target_override) == "string" and target_override ~= "" then
     target_ext = find_monitor_by_name(externals, target_override)
+    if not target_ext and presenting then
+        io.stderr:write("kaze-display: external monitor not found: " .. target_override .. "\n")
+        os.exit(1)
+    end
 end
 target_ext = target_ext or externals[1]
 
@@ -1828,9 +1833,6 @@ local function run_virtual_share(ws_arg, interactive_pick)
     end
     if state.virtual_workspace and tostring(state.virtual_workspace) ~= tostring(ws_id) then
         evacuate_workspace_to_primary(state.virtual_workspace, "kaze-share-edge", "kaze-share", primary, existing_ws)
-    end
-    if cmd_exists("kaze-shell") then
-        os.execute("kaze-shell msg bar-hide kaze-share >/dev/null 2>&1 || true")
     end
     set_edge_to_edge_workspace(ws_id, "kaze-share-edge", "kaze-share")
     move_workspace_to_monitor(ws_id, "kaze-share", primary, existing_ws)

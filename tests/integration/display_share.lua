@@ -1723,7 +1723,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         mode = function(v) return tostring(v or ""):find("1920x1080@60", 1, true) ~= nil end,
       }, "extend-left")
 
-      assert_contains(sb:noctalia_log(), "msg bar-hide kaze-share", "must hide bar on kaze-share")
+      assert_true(not log_has_line(sb:noctalia_log(), "msg bar-hide kaze-share"), "must preserve bar visibility on kaze-share")
       local st = sb:read_state()
       assert_true(st ~= nil, "state missing after virtual-share")
       if type(st.bar_hidden_monitors) == "table" then

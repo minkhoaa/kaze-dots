@@ -69,8 +69,25 @@ impl CompositorBackend for HyprClient {
             }
             WmAction::CycleWorkspace { forward: true, .. } => "workspace e+1".into(),
             WmAction::CycleWorkspace { forward: false, .. } => "workspace e-1".into(),
-            WmAction::Focus(id) if address(id) => format!("focuswindow address:{id}"),
-            WmAction::Close(id) if address(id) => format!("closewindow address:{id}"),
+            WmAction::Focus(id) | WmAction::Close(id) if address(id) => {
+                let (lua, legacy) = if matches!(action, WmAction::Focus(_)) {
+                    ("focus", "focuswindow")
+                } else {
+                    ("window.close", "closewindow")
+                };
+                if self
+                    .eval(&format!(
+                        "hl.dispatch(hl.dsp.{lua}({{ window = \"address:{id}\" }}))"
+                    ))
+                    .is_ok_and(|reply| reply.trim() == "ok")
+                {
+                    return Ok(true);
+                }
+                return self
+                    .dispatch(&format!("{legacy} address:{id}"))
+                    .map(|reply| reply.trim() == "ok")
+                    .map_err(|err| err.to_string());
+            }
             WmAction::Minimize(id) if address(id) => {
                 format!("movetoworkspacesilent special:minimized,address:{id}")
             }
@@ -162,5 +179,55 @@ impl EventStream for HyprEventStream {
             updates.push(Update::Windows);
         }
         Ok(Some(updates))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HyprPaths;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn window_focus_and_close_prefer_lua_and_fall_back_to_legacy_dispatch() -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("kaze-hypr-actions-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path)?;
+        let client = HyprClient::new(HyprPaths {
+            command_sock: path.clone(),
+            event_sock: path.clone(),
+        });
+        let server = std::thread::spawn(move || -> io::Result<Vec<String>> {
+            let mut received = Vec::new();
+            for reply in ["ok", "unknown request", "ok"] {
+                let (mut stream, _) = listener.accept()?;
+                let mut command = String::new();
+                stream.read_to_string(&mut command)?;
+                received.push(command);
+                stream.write_all(reply.as_bytes())?;
+            }
+            Ok(received)
+        });
+        assert!(client
+            .perform(&WmAction::Focus("0x123".into()), &[])
+            .expect("focus"));
+        assert!(client
+            .perform(&WmAction::Close("0x456".into()), &[])
+            .expect("close"));
+        assert!(!client
+            .perform(&WmAction::Close("bogus".into()), &[])
+            .expect("invalid ID"));
+        let requests = server.join().expect("mock socket server")?;
+        std::fs::remove_file(path)?;
+        assert_eq!(
+            requests,
+            [
+                r#"/eval hl.dispatch(hl.dsp.focus({ window = "address:0x123" }))"#,
+                r#"/eval hl.dispatch(hl.dsp.window.close({ window = "address:0x456" }))"#,
+                "/dispatch closewindow address:0x456",
+            ]
+        );
+        Ok(())
     }
 }

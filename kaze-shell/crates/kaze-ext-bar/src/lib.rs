@@ -3,23 +3,28 @@
 mod widgets;
 
 use kaze_core::{
-    Anchor, AppState, BarLayerMode, BarMonitorOverride, BarPosition, Color, DirtyFlags,
+    Anchor, AppState, BarLayerMode, BarMonitorOverride, BarPosition, ClockTime, Color, DirtyFlags,
     DisplayStatus, EdgeInsets, HitTarget, IpcResult, KazeExtension, KeyboardMode, Layer,
     LayoutPreset, NetworkKind, OutputInfo, PaintCmd, PointerButton, Rect, ShellAction,
     ShellContext, Spring, SurfaceSpec, SystemEvent, TextAlign,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use widgets::{build_widget_visuals, render_visualizer, resolve_widget, WidgetVisual};
+use widgets::{
+    build_widget_visuals, clock_has_seconds, render_visualizer, resolve_widget, WidgetVisual,
+};
 
 use kaze_core::compositor::{CompositorKind, WmAction};
 
 const GHOST_PEEK_TIMER_ID: &str = "bar:ghost-peek-hide";
 const GHOST_PEEK_MS: u64 = 2500;
 const EXEC_TIMER_PREFIX: &str = "bar:exec:";
+const SECONDS_TIMER_ID: &str = "bar:clock-seconds";
+const BAR_BACKGROUND: &str = "bar:background";
 
 #[derive(Debug, Clone)]
 struct WinMenuState {
     output_name: String,
+    bar_id: String,
     bar_position: BarPosition,
     window_addr: String,
     floating: bool,
@@ -28,9 +33,8 @@ struct WinMenuState {
 
 #[derive(Debug, Clone)]
 struct EffectiveBar {
-    #[allow(dead_code)]
-    id: String,
     surface_id: String,
+    style: LayoutPreset,
     namespace: String,
     output_name: String,
     enabled: bool,
@@ -64,8 +68,9 @@ pub struct BarExtension {
     ghost_peeking: bool,
     ghost_spring: Spring,
     win_menu: Option<WinMenuState>,
-    subscribed_spectrum: bool,
+    spectrum_fps: Option<u32>,
     subscribed_sysmon: bool,
+    seconds_clock: bool,
     scheduled_exec_timers: BTreeMap<String, u64>,
 }
 
@@ -86,8 +91,9 @@ impl BarExtension {
             ghost_peeking: false,
             ghost_spring: Spring::snappy(-42.0),
             win_menu: None,
-            subscribed_spectrum: false,
+            spectrum_fps: None,
             subscribed_sysmon: false,
+            seconds_clock: false,
             scheduled_exec_timers: BTreeMap::new(),
         }
     }
@@ -102,13 +108,19 @@ impl BarExtension {
         }
         let mut out = Vec::new();
         for output in state.outputs.values() {
-            if state.is_output_excluded(&output.name) || state.is_bar_hidden(&output.name) {
+            let is_share = output.name == "kaze-share";
+            if (!is_share && state.is_output_excluded(&output.name))
+                || state.is_bar_hidden(&output.name)
+            {
                 continue;
             }
             let mon_override = find_monitor_override(state, &output.name);
             if state.config.bar.bars.is_empty() {
+                if state.hidden_bars.contains(&format!("main:{}", output.name)) {
+                    continue;
+                }
                 let mut eff = EffectiveBar {
-                    id: "main".to_string(),
+                    style: implicit_bar_style(state, mon_override.is_some()),
                     surface_id: format!("bar:{}", output.name),
                     namespace: if state.config.bar.island_mode
                         && state.layout_preset != LayoutPreset::Ghost
@@ -165,7 +177,7 @@ impl BarExtension {
                             format!("kaze-bar-{}-{}", inst.id, output.name)
                         };
                     let mut eff = EffectiveBar {
-                        id: inst.id.clone(),
+                        style: LayoutPreset::Omarchy,
                         surface_id,
                         namespace,
                         output_name: output.name.clone(),
@@ -197,7 +209,37 @@ impl BarExtension {
                 }
             }
         }
+        for bar in &mut out {
+            if bar.output_name == "kaze-share" {
+                if bar.style == LayoutPreset::Island {
+                    bar.position = BarPosition::Top;
+                    bar.thickness = 34;
+                }
+                if bar.style != LayoutPreset::Swiss {
+                    bar.style = LayoutPreset::Omarchy;
+                }
+                bar.island_mode = false;
+                bar.section_mode = "solid".into();
+                bar.length = 0;
+                bar.margin_edge = 0;
+                bar.margin_ends = 0;
+                bar.corner_radius = 0.0;
+                bar.exclusive = false;
+                if bar.surface_id == "bar:kaze-share" {
+                    bar.namespace = "kaze-bar-kaze-share".into();
+                }
+            }
+        }
         out
+    }
+
+    fn tick_seconds_clock(ctx: &mut ShellContext) {
+        let (clock, wait) = ClockTime::now_and_duration_to_next_second();
+        ctx.state.clock = clock;
+        ctx.push_action(ShellAction::ScheduleTimer {
+            id: SECONDS_TIMER_ID.into(),
+            after_ms: wait.as_millis() as u64,
+        });
     }
 
     fn sync_demand(&mut self, ctx: &mut ShellContext) {
@@ -206,37 +248,46 @@ impl BarExtension {
         } else {
             self.effective_bars(ctx.state)
         };
-        let ghost_visible =
-            ctx.state.layout_preset != LayoutPreset::Ghost || self.ghost_should_show(ctx.state);
-        let visible_slots: Vec<String> = if ghost_visible {
-            active_bars
-                .iter()
-                .flat_map(|b| {
-                    b.start_slots
-                        .iter()
-                        .chain(b.center_slots.iter())
-                        .chain(b.end_slots.iter())
-                        .cloned()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let need_spectrum = visible_slots
+        let visible_slots: Vec<_> = active_bars
             .iter()
-            .any(|s| resolve_widget(ctx.state, s).kind == "audio_visualizer");
-        if need_spectrum != self.subscribed_spectrum {
-            self.subscribed_spectrum = need_spectrum;
+            .filter(|bar| self.is_visible(bar, ctx.state))
+            .flat_map(|bar| {
+                bar.start_slots
+                    .iter()
+                    .chain(&bar.center_slots)
+                    .chain(&bar.end_slots)
+            })
+            .map(|slot| resolve_widget(ctx.state, slot))
+            .collect();
+
+        let seconds_clock = visible_slots
+            .iter()
+            .any(|widget| widget.kind == "clock" && clock_has_seconds(&widget.cfg.format));
+        if seconds_clock != self.seconds_clock {
+            self.seconds_clock = seconds_clock;
+            if seconds_clock {
+                Self::tick_seconds_clock(ctx);
+                self.rebuild(ctx.state);
+            } else {
+                ctx.push_action(ShellAction::CancelTimer {
+                    id: SECONDS_TIMER_ID.into(),
+                });
+            }
+        }
+
+        let spectrum_fps = visible_slots
+            .iter()
+            .any(|widget| widget.kind == "audio_visualizer")
+            .then_some(ctx.state.config.audio.spectrum_frame_rate);
+        if spectrum_fps != self.spectrum_fps {
+            self.spectrum_fps = spectrum_fps;
             ctx.push_action(ShellAction::SetSpectrumSubscriber {
                 owner: "bar".to_string(),
-                active: need_spectrum,
+                active: spectrum_fps.is_some(),
             });
         }
 
-        let need_sysmon = visible_slots
-            .iter()
-            .any(|s| resolve_widget(ctx.state, s).kind == "sysmon");
+        let need_sysmon = visible_slots.iter().any(|widget| widget.kind == "sysmon");
         if need_sysmon != self.subscribed_sysmon {
             self.subscribed_sysmon = need_sysmon;
             ctx.push_action(ShellAction::SetSysmonSubscriber {
@@ -246,8 +297,7 @@ impl BarExtension {
         }
 
         let mut desired_exec: BTreeMap<String, u64> = BTreeMap::new();
-        for slot in &visible_slots {
-            let rw = resolve_widget(ctx.state, slot);
+        for rw in visible_slots {
             if !rw.cfg.exec.trim().is_empty() && rw.cfg.exec_interval_secs >= 5 {
                 desired_exec.insert(rw.instance_id, rw.cfg.exec_interval_secs);
             }
@@ -335,44 +385,43 @@ impl BarExtension {
             .retain(|_, sp| sp.value > 0.01 || !sp.is_settled());
     }
 
+    fn is_visible(&self, bar: &EffectiveBar, state: &AppState) -> bool {
+        bar.style != LayoutPreset::Ghost
+            || self.ghost_should_show(state)
+            || !self.ghost_spring.is_settled()
+    }
+
     fn rebuild(&mut self, state: &AppState) {
         self.cached_specs.clear();
         if !has_win_menu_actions(&state.capabilities) {
             self.win_menu = None;
         }
         let bars = self.effective_bars(state);
-        if bars.is_empty() {
-            return;
-        }
-
-        if state.layout_preset == LayoutPreset::Ghost {
-            let hide_offset = -(state.config.bar.thickness as f32);
-            let show_now = self.ghost_should_show(state);
-            if !show_now
-                && self.ghost_spring.is_settled()
-                && self.ghost_spring.value <= hide_offset + 0.5
-            {
-                return;
+        if let Some(menu) = &self.win_menu {
+            if !bars.iter().any(|bar| bar.surface_id == menu.bar_id) {
+                self.win_menu = None;
             }
         }
-
         for bar in &bars {
+            if !self.is_visible(bar, state) {
+                continue;
+            }
             let Some(output) = state.outputs.get(&bar.output_name) else {
                 continue;
             };
             let ws_spring = self.ws_springs.get(&output.name).copied();
-            let menu_open_on_out = self
+            let menu_open_for_bar = self
                 .win_menu
                 .as_ref()
-                .is_some_and(|m| m.output_name == output.name);
+                .is_some_and(|m| m.bar_id == bar.surface_id);
             let layer = resolve_bar_layer(
                 bar.layer,
-                state.layout_preset == LayoutPreset::Ghost && self.ghost_peeking,
-                menu_open_on_out || state.cc_open,
+                bar.style == LayoutPreset::Ghost && self.ghost_peeking,
+                menu_open_for_bar || state.cc_open,
                 state.fullscreen_outputs.contains(&output.name)
                     && self.peeked_outputs.contains(&output.name),
             );
-            let mut spec = match state.layout_preset {
+            let mut spec = match bar.style {
                 LayoutPreset::Omarchy => {
                     build_bar_surface(state, output, bar, ws_spring, None, &self.peek_springs)
                 }
@@ -388,6 +437,10 @@ impl BarExtension {
                 ),
             };
             spec.layer = layer;
+            spec.hit_targets.push(HitTarget {
+                rect: Rect::new(0.0, 0.0, output.width as f32, output.height as f32),
+                id: BAR_BACKGROUND.into(),
+            });
             self.cached_specs.push(spec);
         }
 
@@ -407,8 +460,7 @@ impl BarExtension {
         let hit = spec
             .hit_targets
             .iter()
-            .rev()
-            .find(|t| t.rect.contains(x, y))
+            .find(|t| t.id != BAR_BACKGROUND && t.rect.contains(x, y))
             .map(|t| t.id.clone());
         let prev = self.hovered_targets.get(surface_id).cloned();
         if prev != hit {
@@ -440,6 +492,13 @@ impl KazeExtension for BarExtension {
             SystemEvent::OutputAdded(_)
             | SystemEvent::OutputUpdated(_)
             | SystemEvent::OutputRemoved { .. } => {
+                self.peeked_outputs
+                    .retain(|name| ctx.state.outputs.contains_key(name));
+                self.hovered_targets.retain(|id, _| {
+                    id.rsplit(':')
+                        .next()
+                        .is_some_and(|name| ctx.state.outputs.contains_key(name))
+                });
                 self.sync_springs(ctx.state, true);
                 self.rebuild(ctx.state);
                 self.sync_demand(ctx);
@@ -464,6 +523,9 @@ impl KazeExtension for BarExtension {
                 if ctx.state.layout_preset == LayoutPreset::Ghost && !self.ghost_spring.is_settled()
                 {
                     self.ghost_spring.step(*dt_secs);
+                    if self.ghost_spring.is_settled() {
+                        self.sync_demand(ctx);
+                    }
                     changed = true;
                 }
                 let prefix = format!("{surface_id}|");
@@ -520,6 +582,7 @@ impl KazeExtension for BarExtension {
                 }
             }
             SystemEvent::LayoutPresetChanged(_) => {
+                self.win_menu = None;
                 self.ghost_peeking = false;
                 ctx.push_action(ShellAction::CancelTimer {
                     id: GHOST_PEEK_TIMER_ID.to_string(),
@@ -560,8 +623,6 @@ impl KazeExtension for BarExtension {
             | SystemEvent::CaffeineChanged(_)
             | SystemEvent::ControlCenterChanged(_)
             | SystemEvent::TrayItemsChanged(_)
-            | SystemEvent::NotificationsCountChanged(_)
-            | SystemEvent::NotificationClearAll
             | SystemEvent::PowerProfileChanged(_)
             | SystemEvent::PrivacyChanged(_)
             | SystemEvent::KeyboardLayoutChanged { .. }
@@ -575,11 +636,14 @@ impl KazeExtension for BarExtension {
                 self.rebuild(ctx.state);
                 DirtyFlags::BAR
             }
-            SystemEvent::AudioSpectrum(_) => {
-                if !self.subscribed_spectrum {
-                    return DirtyFlags::NONE;
-                }
+            SystemEvent::AudioSpectrum(_) if self.spectrum_fps.is_some() => {
                 self.rebuild(ctx.state);
+                DirtyFlags::BAR
+            }
+            SystemEvent::NotificationsCountChanged(_) | SystemEvent::NotificationClearAll => {
+                self.sync_springs(ctx.state, false);
+                self.rebuild(ctx.state);
+                self.sync_demand(ctx);
                 DirtyFlags::BAR
             }
             SystemEvent::ConfigReloaded | SystemEvent::ThemeChanged(_) => {
@@ -592,12 +656,17 @@ impl KazeExtension for BarExtension {
             | SystemEvent::LockWorkerCommitted
             | SystemEvent::LockWorkerExited
             | SystemEvent::SessionUnlockRequested
-            | SystemEvent::PrepareForSleep(_) => {
+            | SystemEvent::PrepareForSleep(_)
+            | SystemEvent::OutputsPowerChanged => {
                 self.sync_demand(ctx);
                 DirtyFlags::NONE
             }
             SystemEvent::TimerFired { id } => {
-                if id == GHOST_PEEK_TIMER_ID {
+                if id == SECONDS_TIMER_ID && self.seconds_clock {
+                    Self::tick_seconds_clock(ctx);
+                    self.rebuild(ctx.state);
+                    DirtyFlags::BAR
+                } else if id == GHOST_PEEK_TIMER_ID {
                     let mut changed = false;
                     if self.ghost_peeking {
                         self.ghost_peeking = false;
@@ -640,6 +709,9 @@ impl KazeExtension for BarExtension {
                 button,
             } => {
                 if surface_id == "bar:winmenu" {
+                    if *button != PointerButton::Left {
+                        return DirtyFlags::NONE;
+                    }
                     match target_id.as_str() {
                         "winmenu:fullscreen" => {
                             ctx.push_action(ShellAction::Wm(WmAction::Fullscreen));
@@ -808,7 +880,12 @@ impl KazeExtension for BarExtension {
                 }
 
                 if *button == PointerButton::Middle {
-                    ctx.push_action(ShellAction::SettingsOpen(format!("widget:{target_id}")));
+                    let target = if target_id == BAR_BACKGROUND {
+                        "bar".into()
+                    } else {
+                        format!("widget:{target_id}")
+                    };
+                    ctx.push_action(ShellAction::SettingsOpen(target));
                     return DirtyFlags::NONE;
                 }
 
@@ -848,12 +925,15 @@ impl KazeExtension for BarExtension {
                                     self.win_menu = None;
                                 } else {
                                     let pos = self
-                                        .effective_bars(ctx.state)
-                                        .into_iter()
-                                        .find(|b| b.output_name == output_name)
-                                        .map_or(ctx.state.config.bar.position, |b| b.position);
+                                        .cached_specs
+                                        .iter()
+                                        .find(|spec| spec.id == *surface_id)
+                                        .map_or(ctx.state.config.bar.position, |spec| {
+                                            bar_position(spec.anchor)
+                                        });
                                     self.win_menu = Some(WinMenuState {
                                         output_name,
+                                        bar_id: surface_id.clone(),
                                         bar_position: pos,
                                         window_addr: w.address.clone(),
                                         floating: w.floating,
@@ -1029,14 +1109,29 @@ impl KazeExtension for BarExtension {
                 }
                 DirtyFlags::NONE
             }
-            SystemEvent::SurfaceClosed { surface_id } => {
-                if surface_id == "bar:winmenu" && self.win_menu.is_some() {
-                    self.win_menu = None;
-                    self.rebuild(ctx.state);
-                    DirtyFlags::BAR
-                } else {
-                    DirtyFlags::NONE
+            SystemEvent::KeyInput { surface_id, key }
+                if surface_id == "bar:winmenu" && key.pressed && key.keysym == 0xff1b =>
+            {
+                self.win_menu = None;
+                self.rebuild(ctx.state);
+                DirtyFlags::BAR
+            }
+            SystemEvent::SurfaceClosed { surface_id }
+            | SystemEvent::KeyboardFocusLost { surface_id }
+                if surface_id == "bar:winmenu" && self.win_menu.is_some() =>
+            {
+                self.win_menu = None;
+                self.rebuild(ctx.state);
+                DirtyFlags::BAR
+            }
+            SystemEvent::SurfaceClosed { surface_id } if surface_id.starts_with("bar:") => {
+                self.hovered_targets.remove(surface_id);
+                if let Some(out) = surface_id.rsplit(':').next() {
+                    self.peeked_outputs.remove(out);
                 }
+                self.sync_springs(ctx.state, true);
+                self.rebuild(ctx.state);
+                DirtyFlags::BAR
             }
             _ => DirtyFlags::NONE,
         }
@@ -1221,6 +1316,40 @@ impl KazeExtension for BarExtension {
     }
 }
 
+fn bar_position(anchor: Anchor) -> BarPosition {
+    if anchor.contains(Anchor::TOP) && !anchor.contains(Anchor::BOTTOM) {
+        BarPosition::Top
+    } else if anchor.contains(Anchor::BOTTOM) && !anchor.contains(Anchor::TOP) {
+        BarPosition::Bottom
+    } else if anchor.contains(Anchor::RIGHT) && !anchor.contains(Anchor::LEFT) {
+        BarPosition::Right
+    } else {
+        BarPosition::Left
+    }
+}
+
+fn implicit_bar_style(state: &AppState, has_monitor_override: bool) -> LayoutPreset {
+    let bar = &state.config.bar;
+    // Preset renderers supply their own composition only when using the stock slots.
+    if matches!(
+        state.layout_preset,
+        LayoutPreset::Island | LayoutPreset::Swiss
+    ) && (has_monitor_override
+        || bar.island_mode
+        || !bar.start_slots.is_empty()
+        || !bar.center_slots.is_empty()
+        || bar.end_slots.as_slice() != kaze_core::BarConfig::DEFAULT_END_SLOTS
+        || bar
+            .end_slots
+            .iter()
+            .any(|slot| state.config.widget.contains_key(slot)))
+    {
+        LayoutPreset::Omarchy
+    } else {
+        state.layout_preset
+    }
+}
+
 fn find_monitor_override<'a>(
     state: &'a AppState,
     output_name: &str,
@@ -1385,21 +1514,7 @@ fn push_widget_visual(
     icon_rect: Rect,
     label_rect: Option<Rect>,
     primary: Color,
-    secondary: Color,
 ) {
-    if let Some(vis_kind) = slot.visualizer {
-        render_visualizer(
-            commands,
-            slot_rect,
-            vis_kind,
-            &state_free_spectrum_placeholder(slot),
-            primary,
-            secondary,
-        );
-        let _ = (icon_rect, label_rect);
-        return;
-    }
-
     if let Some((w, h, ref rgba)) = slot.image {
         let side = icon_rect.w.min(icon_rect.h).max(14.0);
         let img_rect = Rect::new(
@@ -1486,15 +1601,6 @@ fn push_widget_visual(
             fill: primary,
         });
         let _ = badge;
-    }
-}
-
-fn state_free_spectrum_placeholder(slot: &WidgetVisual) -> Vec<u8> {
-    if let Some(ref raw) = slot.label {
-        // Widgets.rs puts bars fallback or we get actual spectrum in build_bar_surface.
-        raw.as_bytes().to_vec()
-    } else {
-        Vec::new()
     }
 }
 
@@ -1683,13 +1789,12 @@ fn build_bar_surface(
         }
     };
 
-    let exclusive_zone = if is_ghost || click_through_sections {
-        0
-    } else if bar.exclusive && !is_island_single {
-        bar.thickness as i32
-    } else {
-        0
-    };
+    let exclusive_zone =
+        if !is_ghost && !click_through_sections && bar.exclusive && !is_island_single {
+            bar.thickness as i32
+        } else {
+            -1
+        };
 
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();
@@ -1764,6 +1869,30 @@ fn build_bar_surface(
             });
             return;
         }
+        if let Some(label) = slot
+            .label
+            .as_deref()
+            .filter(|_| is_vertical && slot.kind == "clock")
+        {
+            let rows: Vec<_> = label.split(':').collect();
+            let row_h = (slot_rect.h / rows.len() as f32).min(16.0);
+            let top = slot_rect.y + (slot_rect.h - rows.len() as f32 * row_h) * 0.5;
+            for (i, text) in rows.into_iter().enumerate() {
+                cmds.push(PaintCmd::TabularText {
+                    rect: Rect::new(slot_rect.x, top + i as f32 * row_h, slot_rect.w, row_h),
+                    text: text.into(),
+                    color: slot.text_color,
+                    size: row_h.min(11.5),
+                    bold: false,
+                    align: TextAlign::Center,
+                });
+            }
+            hits.push(HitTarget {
+                rect: slot_rect,
+                id: slot.target_id.clone(),
+            });
+            return;
+        }
         let icon_zone_w = if label_w > 0.0 {
             slot_rect.h.max(24.0).min(slot_rect.w)
         } else {
@@ -1792,9 +1921,7 @@ fn build_bar_surface(
         } else {
             None
         };
-        push_widget_visual(
-            cmds, slot, slot_rect, icon_rect, label_rect, primary, secondary,
-        );
+        push_widget_visual(cmds, slot, slot_rect, icon_rect, label_rect, primary);
         hits.push(HitTarget {
             rect: slot_rect,
             id: slot.target_id.clone(),
@@ -1919,6 +2046,10 @@ fn build_bar_surface(
                 size: 13.0,
                 bold: false,
                 align: TextAlign::Center,
+            });
+            hit_targets.push(HitTarget {
+                rect: Rect::new(hh_rect.x, hh_rect.y, cell_w, 36.0),
+                id: "widget:clock".into(),
             });
         } else {
             let total_ch = center_slots.len() as f32 * cell_h
@@ -2065,6 +2196,10 @@ fn build_bar_surface(
                 size: 13.0,
                 bold: true,
                 align: TextAlign::Center,
+            });
+            hit_targets.push(HitTarget {
+                rect: clock_rect,
+                id: "widget:clock".into(),
             });
             clock_rect.x + clock_rect.w
         } else {
@@ -2294,15 +2429,7 @@ fn build_island_bar_surface(
             icon_w,
             icon_h,
         );
-        push_widget_visual(
-            &mut commands,
-            slot,
-            slot_rect,
-            icon_rect,
-            None,
-            primary,
-            secondary,
-        );
+        push_widget_visual(&mut commands, slot, slot_rect, icon_rect, None, primary);
         hit_targets.push(HitTarget {
             rect: slot_rect,
             id: slot.target_id.clone(),
@@ -2435,6 +2562,10 @@ fn build_swiss_bar_surface(
         bold: true,
         align: TextAlign::Center,
     });
+    hit_targets.push(HitTarget {
+        rect: clock_rect,
+        id: "widget:clock".into(),
+    });
 
     let mut tokens: Vec<(String, String, Color)> = Vec::new();
     if state.display_status.is_active() {
@@ -2541,7 +2672,7 @@ fn build_swiss_bar_surface(
         layer: Layer::Top,
         keyboard_interactivity: KeyboardMode::None,
         anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
-        exclusive_zone: bar_h as i32,
+        exclusive_zone: if bar.exclusive { bar_h as i32 } else { -1 },
         width: 0,
         height: bar_h,
         margin: EdgeInsets::default(),
@@ -2670,7 +2801,7 @@ fn build_win_menu_surface(
         namespace: "kaze-bar-menu".to_string(),
         output: Some(output.name.clone()),
         layer: Layer::Overlay,
-        keyboard_interactivity: KeyboardMode::None,
+        keyboard_interactivity: KeyboardMode::Exclusive,
         anchor,
         exclusive_zone: 0,
         width: w,
@@ -2705,7 +2836,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_hide_and_show_targets_exact_output_and_excludes_kaze_share() {
+    fn share_bar_is_flush_to_the_edge_and_stays_hidden_only_by_output_request() {
         let mut state = AppState::new(Config::default());
         state
             .outputs
@@ -2713,37 +2844,46 @@ mod tests {
         state
             .outputs
             .insert("HDMI-A-1".into(), virtual_out("HDMI-A-1"));
-        state
-            .outputs
-            .insert("kaze-share".into(), virtual_out("kaze-share"));
-
         let mut ext = BarExtension::new();
-        {
-            let mut ctx = ShellContext::new(&mut state);
-            ext.on_init(&mut ctx);
-        }
-        // kaze-share is excluded automatically.
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_init(&mut ctx);
         assert_eq!(ext.surfaces().len(), 2);
-        assert!(ext
-            .surfaces()
-            .iter()
-            .all(|s| s.namespace != "kaze-bar-kaze-share"));
-
-        {
-            let mut ctx = ShellContext::new(&mut state);
-            let res = ext.on_ipc("bar-hide", &["HDMI-A-1".into()], &mut ctx);
-            assert!(matches!(res, IpcResult::Handled { ok: true, .. }));
+        let share = virtual_out("kaze-share");
+        ctx.state.outputs.insert(share.name.clone(), share.clone());
+        ext.on_event(&SystemEvent::OutputAdded(share.clone()), &mut ctx);
+        assert_eq!(ext.surfaces().len(), 3);
+        for preset in LayoutPreset::ALL {
+            ctx.state.layout_preset = preset;
+            ext.on_event(&SystemEvent::LayoutPresetChanged(preset), &mut ctx);
+            let spec = ext
+                .surfaces()
+                .into_iter()
+                .find(|s| s.namespace == "kaze-bar-kaze-share")
+                .expect("share bar");
+            assert_eq!(spec.output.as_deref(), Some("kaze-share"));
+            assert_eq!(spec.margin, EdgeInsets::default());
+            assert_eq!(spec.exclusive_zone, -1);
+            assert!(spec.width == 0 || spec.height == 0);
         }
-        let specs = ext.surfaces();
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].namespace, "kaze-bar-Virtual-1");
-
-        {
-            let mut ctx = ShellContext::new(&mut state);
-            let res = ext.on_ipc("bar-show", &["HDMI-A-1".into()], &mut ctx);
-            assert!(matches!(res, IpcResult::Handled { ok: true, .. }));
-        }
+        ctx.state.layout_preset = LayoutPreset::Swiss;
+        ext.on_event(
+            &SystemEvent::LayoutPresetChanged(LayoutPreset::Swiss),
+            &mut ctx,
+        );
+        ext.on_ipc("bar-hide", std::slice::from_ref(&share.name), &mut ctx);
         assert_eq!(ext.surfaces().len(), 2);
+        ctx.state.outputs.remove(&share.name);
+        ext.on_event(
+            &SystemEvent::OutputRemoved {
+                name: share.name.clone(),
+            },
+            &mut ctx,
+        );
+        ctx.state.outputs.insert(share.name.clone(), share.clone());
+        ext.on_event(&SystemEvent::OutputAdded(share.clone()), &mut ctx);
+        assert_eq!(ext.surfaces().len(), 2);
+        ext.on_ipc("bar-show", &[share.name], &mut ctx);
+        assert_eq!(ext.surfaces().len(), 3);
     }
 
     #[test]
@@ -2817,6 +2957,16 @@ mod tests {
             ctx.actions,
             vec![ShellAction::SettingsOpen("widget:clock-utc".into())]
         );
+        ctx.actions.clear();
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: "bar:Virtual-1".into(),
+                target_id: BAR_BACKGROUND.into(),
+                button: PointerButton::Middle,
+            },
+            &mut ctx,
+        );
+        assert_eq!(ctx.actions, [ShellAction::SettingsOpen("bar".into())]);
     }
 
     #[test]
@@ -2838,7 +2988,18 @@ mod tests {
                 end_slots: vec!["notifications".into()],
                 ..BarInstanceConfig::default()
             },
+            BarInstanceConfig {
+                id: "left".into(),
+                position: BarPosition::Left,
+                ..BarInstanceConfig::default()
+            },
+            BarInstanceConfig {
+                id: "right".into(),
+                position: BarPosition::Right,
+                ..BarInstanceConfig::default()
+            },
         ];
+        cfg.layout.preset = LayoutPreset::Swiss;
         cfg.bar
             .keyboard_aliases
             .insert("bamboo".into(), "VI".into());
@@ -2862,7 +3023,16 @@ mod tests {
             ext.on_init(&mut ctx);
         }
         let specs = ext.surfaces();
-        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.len(), 4);
+        assert!(specs
+            .iter()
+            .any(|s| bar_position(s.anchor) == BarPosition::Bottom));
+        assert!(specs
+            .iter()
+            .any(|s| bar_position(s.anchor) == BarPosition::Left));
+        assert!(specs
+            .iter()
+            .any(|s| bar_position(s.anchor) == BarPosition::Right));
         let top = specs
             .iter()
             .find(|s| s.id == "bar:top-pills:DP-1")
@@ -2906,6 +3076,48 @@ mod tests {
             .find(|s| s.id == "bar:top-pills:DP-1")
             .expect("top bar overlay");
         assert_eq!(top_after.layer, Layer::Overlay);
+    }
+
+    #[test]
+    fn seconds_clock_only_schedules_while_visible_and_paints_tabular_labels() {
+        let mut state = AppState::new(Config::default());
+        state.config.bar.position = BarPosition::Top;
+        state.config.bar.center_slots = vec!["clock-home".into()];
+        state.config.widget.insert(
+            "clock-home".into(),
+            WidgetInstanceConfig {
+                widget_type: "clock".into(),
+                format: "%H:%M:%S".into(),
+                ..WidgetInstanceConfig::default()
+            },
+        );
+        state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+        let mut ext = BarExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_init(&mut ctx);
+        assert!(ctx.actions.iter().any(|action| matches!(action, ShellAction::ScheduleTimer { id, after_ms } if id == SECONDS_TIMER_ID && *after_ms <= 1015)));
+        assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd, PaintCmd::TabularText { text, .. } if text.matches(':').count() == 2)));
+        ctx.actions.clear();
+        ext.on_ipc("bar-hide", &["DP-1".into()], &mut ctx);
+        assert!(ctx.actions.contains(&ShellAction::CancelTimer {
+            id: SECONDS_TIMER_ID.into()
+        }));
+        ctx.actions.clear();
+        ext.on_event(
+            &SystemEvent::TimerFired {
+                id: SECONDS_TIMER_ID.into(),
+            },
+            &mut ctx,
+        );
+        assert!(ctx.actions.is_empty());
+        ctx.state
+            .config
+            .widget
+            .get_mut("clock-home")
+            .expect("clock")
+            .format = "%R".into();
+        ext.on_ipc("bar-show", &["DP-1".into()], &mut ctx);
+        assert!(!ext.seconds_clock && ctx.actions.is_empty());
     }
 
     #[test]
@@ -2982,6 +3194,29 @@ mod tests {
             .find(|s| s.id == "bar:winmenu")
             .expect("winmenu surface");
         assert_eq!(menu.hit_targets.len(), 4);
+        assert_eq!(
+            ext.cached_specs
+                .iter()
+                .find(|s| s.id == "bar:DP-1")
+                .expect("bar")
+                .layer,
+            Layer::Overlay
+        );
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_event(
+            &SystemEvent::KeyInput {
+                surface_id: menu.id,
+                key: kaze_core::KeyEvent {
+                    keysym: 0xff1b,
+                    utf8: None,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            },
+            &mut ctx,
+        );
+        assert_eq!(ext.surfaces().len(), 1);
+        assert_eq!(ext.surfaces()[0].layer, Layer::Top);
     }
 
     #[test]
@@ -3075,7 +3310,7 @@ mod tests {
         assert_eq!(specs[0].width, 460);
         assert_eq!(specs[0].height, 36);
         assert_eq!(specs[0].corner_radius, 18.0);
-        assert_eq!(specs[0].exclusive_zone, 0);
+        assert_eq!(specs[0].exclusive_zone, -1);
     }
 
     #[test]
@@ -3179,7 +3414,7 @@ mod tests {
             assert!(matches!(res, IpcResult::Handled { ok: true, .. }));
         }
         assert_eq!(ext.surfaces().len(), 1);
-        assert_eq!(ext.surfaces()[0].exclusive_zone, 0);
+        assert_eq!(ext.surfaces()[0].exclusive_zone, -1);
         assert!(ext.surfaces()[0].animating);
 
         for _ in 0..120 {

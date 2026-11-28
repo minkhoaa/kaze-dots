@@ -37,6 +37,7 @@ pub struct IslandExtension {
     expanded: bool,
     force_visible: bool,
     absorbed_osd: Option<OsdKind>,
+    last_lock_bits: Option<(bool, bool, bool)>,
     absorbed_notify: Option<NotificationItem>,
     width_spring: Spring,
     height_spring: Spring,
@@ -58,6 +59,7 @@ impl IslandExtension {
             expanded: false,
             force_visible: false,
             absorbed_osd: None,
+            last_lock_bits: None,
             absorbed_notify: None,
             width_spring: Spring::smooth(196.0),
             height_spring: Spring::smooth(34.0),
@@ -535,6 +537,18 @@ impl KazeExtension for IslandExtension {
     }
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
+        if let Some(kind) = event.osd_kind(&ctx.state.config.osd, &mut self.last_lock_bits) {
+            if ctx.state.island_absorbs_osd() && !ctx.state.session_locked {
+                self.absorbed_osd = Some(kind);
+                ctx.push_action(ShellAction::ScheduleTimer {
+                    id: TIMER_OSD_EXPIRE.to_string(),
+                    after_ms: ctx.state.config.osd.timeout_ms.max(400),
+                });
+                self.update_spring_targets(ctx.state, false);
+                self.rebuild(ctx.state);
+                return DirtyFlags::ISLAND | DirtyFlags::LAYOUT;
+            }
+        }
         match event {
             SystemEvent::FrameTick {
                 surface_id,
@@ -569,8 +583,20 @@ impl KazeExtension for IslandExtension {
                 if !ctx.state.island_always_visible() && !Self::has_live_activity(ctx.state) {
                     self.expanded = false;
                     self.force_visible = false;
-                    self.absorbed_osd = None;
-                    self.absorbed_notify = None;
+                }
+                if (!ctx.state.config.osd.enabled || !ctx.state.island_absorbs_osd())
+                    && self.absorbed_osd.take().is_some()
+                {
+                    ctx.push_action(ShellAction::CancelTimer {
+                        id: TIMER_OSD_EXPIRE.into(),
+                    });
+                }
+                if (!ctx.state.config.notifications.enabled || !ctx.state.island_absorbs_notify())
+                    && self.absorbed_notify.take().is_some()
+                {
+                    ctx.push_action(ShellAction::CancelTimer {
+                        id: TIMER_NOTIFY_EXPIRE.into(),
+                    });
                 }
                 self.sync_timers(ctx);
                 self.update_spring_targets(ctx.state, true);
@@ -602,33 +628,9 @@ impl KazeExtension for IslandExtension {
                 self.rebuild(ctx.state);
                 DirtyFlags::ISLAND | DirtyFlags::LAYOUT
             }
-            SystemEvent::AudioChanged {
-                trigger_osd: Some(kind),
-                ..
-            } if ctx.state.island_absorbs_osd() => {
-                self.absorbed_osd = Some(*kind);
-                ctx.push_action(ShellAction::ScheduleTimer {
-                    id: TIMER_OSD_EXPIRE.to_string(),
-                    after_ms: ctx.state.config.osd.timeout_ms.max(400),
-                });
-                self.update_spring_targets(ctx.state, false);
-                self.rebuild(ctx.state);
-                DirtyFlags::ISLAND | DirtyFlags::LAYOUT
-            }
-            SystemEvent::BacklightChanged {
-                trigger_osd: true, ..
-            } if ctx.state.island_absorbs_osd() => {
-                self.absorbed_osd = Some(OsdKind::Brightness);
-                ctx.push_action(ShellAction::ScheduleTimer {
-                    id: TIMER_OSD_EXPIRE.to_string(),
-                    after_ms: ctx.state.config.osd.timeout_ms.max(400),
-                });
-                self.update_spring_targets(ctx.state, false);
-                self.rebuild(ctx.state);
-                DirtyFlags::ISLAND | DirtyFlags::LAYOUT
-            }
             SystemEvent::NotificationReceived(item)
                 if ctx.state.island_absorbs_notify()
+                    && ctx.state.config.notifications.enabled
                     && !ctx.state.dnd
                     && item.urgency != NotificationUrgency::Critical =>
             {
@@ -1147,6 +1149,15 @@ fn build_island_surface(
         IslandMode::AbsorbedOsd => {
             let kind = absorbed_osd.unwrap_or(OsdKind::Volume);
             let (icon, pct, accent, label) = match kind {
+                OsdKind::Volume if !state.audio.available => {
+                    (IconKind::Volume, 0, error_col, "N/A".into())
+                }
+                OsdKind::Mic if state.audio.source_name.is_empty() => {
+                    (IconKind::MicMuted, 0, error_col, "N/A".into())
+                }
+                OsdKind::Brightness if !state.backlight.present => {
+                    (IconKind::Brightness, 0, error_col, "N/A".into())
+                }
                 OsdKind::Volume => {
                     if state.audio.muted {
                         (IconKind::VolumeMuted, 0u8, error_col, "MUTE".into())
@@ -1904,6 +1915,9 @@ mod tests {
             let dirty = ext.on_event(&SystemEvent::NotificationReceived(notif), &mut ctx);
             assert!(dirty.contains(DirtyFlags::ISLAND));
             assert_eq!(ext.visual_mode(ctx.state), IslandMode::AbsorbedNotify);
+            let dirty = ext.on_event(&SystemEvent::OsdRequested(OsdKind::Volume), &mut ctx);
+            assert!(dirty.contains(DirtyFlags::ISLAND));
+            assert_eq!(ext.visual_mode(ctx.state), IslandMode::AbsorbedOsd);
         }
     }
 }

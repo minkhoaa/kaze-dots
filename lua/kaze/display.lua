@@ -131,7 +131,7 @@ local function is_internal_name(name)
     return name:match("^eDP%-") ~= nil or name:match("^LVDS%-") ~= nil or name:match("^DSI%-") ~= nil
 end
 
-function M.pick_roles(monitors)
+function M.pick_roles(monitors, include_virtual)
     if type(monitors) ~= "table" or #monitors == 0 then
         return nil, {}, {}
     end
@@ -142,6 +142,14 @@ function M.pick_roles(monitors)
             virtuals[#virtuals + 1] = m
         else
             physical[#physical + 1] = m
+        end
+    end
+    if include_virtual then
+        -- Explicit sharing may use a nested or headless display, but never kaze-share as its source.
+        for _, m in ipairs(virtuals) do
+            if m.name ~= "kaze-share" then
+                physical[#physical + 1] = m
+            end
         end
     end
     if #physical == 0 then
@@ -346,9 +354,12 @@ function M.plan(mode, monitors, opts)
         return nil, "no monitors detected"
     end
     opts = opts or {}
-    local internal, externals, virtuals = M.pick_roles(monitors)
+    local internal, externals, virtuals = M.pick_roles(monitors, mode == "present")
+    if not internal and mode == "virtual-share" then
+        internal, externals, virtuals = M.pick_roles(monitors, true)
+    end
     if not internal then
-        return nil, "no physical monitors detected"
+        return nil, "no usable monitors detected"
     end
     local keep_kaze_share = has_kaze_share(virtuals)
 
@@ -700,7 +711,10 @@ function M.should_restore_dnd(state)
 end
 
 function M.plan_disconnect_recovery(removed_name, monitors, state)
-    if type(removed_name) ~= "string" or removed_name == "" or M.is_virtual_monitor(removed_name) then
+    state = type(state) == "table" and state or {}
+    local presenting = state.mode == "present"
+    if type(removed_name) ~= "string" or removed_name == "" or removed_name == "kaze-share"
+        or (M.is_virtual_monitor(removed_name) and not (presenting and state.external_monitor == removed_name)) then
         return {
             ignored = true,
             eval_cmds = {},
@@ -714,7 +728,6 @@ function M.plan_disconnect_recovery(removed_name, monitors, state)
         }
     end
 
-    state = type(state) == "table" and state or {}
     local remaining = {}
     local virtuals = {}
     local removed_id_str = nil
@@ -724,12 +737,13 @@ function M.plan_disconnect_recovery(removed_name, monitors, state)
         end
         if M.is_virtual_monitor(m.name, m) then
             virtuals[#virtuals + 1] = m
-        elseif m.name ~= removed_name then
+        end
+        if m.name ~= removed_name and (not M.is_virtual_monitor(m.name, m) or (presenting and m.name ~= "kaze-share")) then
             remaining[#remaining + 1] = m
         end
     end
 
-    local internal, externals = M.pick_roles(remaining)
+    local internal, externals = M.pick_roles(remaining, presenting)
     local any_enabled = false
     local ext_still_present = false
     for _, m in ipairs(remaining) do

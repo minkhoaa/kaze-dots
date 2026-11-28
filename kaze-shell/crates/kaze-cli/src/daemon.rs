@@ -16,8 +16,8 @@ use kaze_core::layout::{layout_state_path, load_persisted_preset, save_persisted
 use kaze_core::solar::evaluate_solar_now;
 use kaze_core::{
     resolve_keyboard_alias, AppState, ClockTime, Config, DirtyFlags, IpcResult, KazeExtension,
-    LayoutPreset, Locale, NotificationItem, NotificationUrgency, ResolvedPalette, SettingsStore,
-    ShellAction, ShellContext, SystemEvent,
+    LayoutPreset, Locale, NotificationItem, NotificationUrgency, OsdKind, ResolvedPalette,
+    SettingsStore, ShellAction, ShellContext, SystemEvent,
 };
 use kaze_ext_bar::BarExtension;
 use kaze_ext_canvas::CanvasExtension;
@@ -625,6 +625,8 @@ impl Daemon {
             | SystemEvent::PointerMotion { .. }
             | SystemEvent::PointerRelease { .. }
             | SystemEvent::WindowPreviewReady { .. }
+            | SystemEvent::OsdRequested(_)
+            | SystemEvent::OutputsPowerChanged
             | SystemEvent::ScreencopyReady { .. }
             | SystemEvent::ScreencopyFailed { .. } => {}
         }
@@ -765,29 +767,19 @@ impl Daemon {
                     self.cancel_named_timer(&id);
                 }
                 ShellAction::AudioStepVolume(delta) => {
-                    if let Some(ref sys) = self.sys {
-                        sys.send(SysCommand::AudioStepVolume(delta));
-                    }
+                    self.send_osd_command(SysCommand::AudioStepVolume(delta), OsdKind::Volume);
                 }
                 ShellAction::AudioSetVolume(pct) => {
-                    if let Some(ref sys) = self.sys {
-                        sys.send(SysCommand::AudioSetVolume(pct));
-                    }
+                    self.send_osd_command(SysCommand::AudioSetVolume(pct), OsdKind::Volume);
                 }
                 ShellAction::AudioToggleMute => {
-                    if let Some(ref sys) = self.sys {
-                        sys.send(SysCommand::AudioToggleMute);
-                    }
+                    self.send_osd_command(SysCommand::AudioToggleMute, OsdKind::Volume);
                 }
                 ShellAction::AudioToggleMicMute => {
-                    if let Some(ref sys) = self.sys {
-                        sys.send(SysCommand::AudioToggleMicMute);
-                    }
+                    self.send_osd_command(SysCommand::AudioToggleMicMute, OsdKind::Mic);
                 }
                 ShellAction::BacklightStep(delta) => {
-                    if let Some(ref sys) = self.sys {
-                        sys.send(SysCommand::BacklightStep(delta));
-                    }
+                    self.send_osd_command(SysCommand::BacklightStep(delta), OsdKind::Brightness);
                 }
                 ShellAction::BacklightSet(pct) => {
                     if let Some(ref sys) = self.sys {
@@ -1066,11 +1058,14 @@ impl Daemon {
                     let _ = self.wayland_conn.flush();
                 }
                 ShellAction::SetOutputsDpms(on) => {
-                    self.state.outputs_dpms_off = !on;
+                    let changed = std::mem::replace(&mut self.state.outputs_dpms_off, !on) == on;
                     if !self.ui.set_outputs_dpms(on) && self.wm.connected {
                         let _ = self.wm.backend.output_power(on);
                     }
                     let _ = self.wayland_conn.flush();
+                    if changed {
+                        self.dispatch_system_event(SystemEvent::OutputsPowerChanged);
+                    }
                 }
                 ShellAction::ReleaseSleepInhibitor => {
                     if let Some(ref sys) = self.sys {
@@ -1230,6 +1225,21 @@ impl Daemon {
         }
     }
 
+    fn send_osd_command(&mut self, command: SysCommand, kind: OsdKind) {
+        if let Some(sys) = &self.sys {
+            sys.send(command);
+        }
+        let available = match kind {
+            OsdKind::Volume => self.state.audio.available,
+            OsdKind::Mic => !self.state.audio.source_name.is_empty(),
+            OsdKind::Brightness => self.state.backlight.present,
+            _ => true,
+        };
+        if !available || self.sys.is_none() {
+            self.dispatch_system_event(SystemEvent::OsdRequested(kind));
+        }
+    }
+
     fn schedule_named_timer(&mut self, id: String, duration: Duration) {
         self.cancel_named_timer(&id);
         let timer = Timer::from_duration(duration);
@@ -1253,7 +1263,12 @@ impl Daemon {
 
     fn spawn_child(&mut self, program: &str, args: &[String]) {
         self.reap_children();
-        match Command::new(program)
+        let executable = if program == "kaze-shell" {
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from(program))
+        } else {
+            PathBuf::from(program)
+        };
+        match Command::new(executable)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2053,6 +2068,28 @@ impl Daemon {
                 self.execute_actions(vec![ShellAction::MediaCommand(action.clone())]);
                 IpcResponse::ok(format!("media {action}"))
             }
+            "osd-show" | "osd" => {
+                let kind = match req.args.as_slice() {
+                    [] => Some(OsdKind::Volume),
+                    [kind] => match kind.as_str() {
+                        "volume" => Some(OsdKind::Volume),
+                        "mic" => Some(OsdKind::Mic),
+                        "brightness" => Some(OsdKind::Brightness),
+                        "keyboard-layout" => Some(OsdKind::KeyboardLayout),
+                        "lock-keys" => Some(OsdKind::LockKeys),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    self.dispatch_system_event(SystemEvent::OsdRequested(kind));
+                    IpcResponse::ok("OSD requested")
+                } else {
+                    IpcResponse::err(
+                        "usage: osd-show [volume|mic|brightness|keyboard-layout|lock-keys]",
+                    )
+                }
+            }
             "dnd-status" => IpcResponse::ok(if self.state.dnd { "on" } else { "off" }),
             "dnd-on" => {
                 self.dispatch_system_event(SystemEvent::DndChanged(true));
@@ -2428,6 +2465,8 @@ impl Daemon {
                 data["workspaces"] = serde_json::json!(self.state.workspaces);
                 data["windows"] = serde_json::json!(self.state.windows.iter().take(48).map(|w| serde_json::json!({"address":w.address,"app_id":w.class,"workspace":w.workspace_id,"output":w.monitor})).collect::<Vec<_>>());
                 data["active_window_address"] = serde_json::json!(self.state.active_window_address);
+                data["widget_instances"] =
+                    serde_json::json!(self.state.config.widget.keys().collect::<Vec<_>>());
                 if let Some(obj) = data.as_object_mut() {
                     obj.insert(
                         "locale".into(),

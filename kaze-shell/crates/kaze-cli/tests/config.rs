@@ -4,6 +4,24 @@ use std::os::unix::fs::DirBuilderExt;
 use std::process::Command;
 
 #[test]
+fn switcher_help_is_discoverable_without_a_running_shell() -> io::Result<()> {
+    for args in [
+        &["--help"][..],
+        &["msg", "kaze-switcher", "--help"],
+        &["switcher", "--help"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_kaze-shell"))
+            .env_clear()
+            .args(args)
+            .output()?;
+        assert!(result.status.success());
+        let text = String::from_utf8_lossy(&result.stdout);
+        assert!(text.contains("switcher-open") && text.contains("carousel|compact|grid|icons"));
+    }
+    Ok(())
+}
+
+#[test]
 fn validate_selects_one_file_without_using_the_host_environment() -> io::Result<()> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_kaze-shell"));
     cmd.env_clear().args(["config", "validate"]);

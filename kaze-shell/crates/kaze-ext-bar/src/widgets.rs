@@ -1,6 +1,6 @@
 use kaze_core::{
-    find_desktop_app_for_class, resolve_keyboard_alias, AppState, Color, DisplayStatus, IconKind,
-    NetworkKind, PaintCmd, Rect, WidgetInstanceConfig, WindowGeometry,
+    find_desktop_app_for_class, resolve_keyboard_alias, AppState, ClockTime, Color, DisplayStatus,
+    IconKind, NetworkKind, PaintCmd, Rect, WidgetInstanceConfig, WindowGeometry,
 };
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,7 +37,6 @@ pub struct WidgetVisual {
     pub target_id: String,
     #[allow(dead_code)]
     pub instance_id: String,
-    #[allow(dead_code)]
     pub kind: String,
     pub icon: Option<IconKind>,
     pub image: Option<(u32, u32, Arc<[u8]>)>,
@@ -650,7 +649,7 @@ pub fn build_widget_visuals(
         }
         "custom_button" => {
             let mut w = make_base(
-                format!("custom:{}", resolved.instance_id),
+                format!("widget:{}", resolved.instance_id),
                 parse_icon_kind(&resolved.cfg.icon),
             );
             let dynamic = state
@@ -719,13 +718,19 @@ pub fn render_visualizer(
     }
     match kind {
         VisualizerKind::Bars => {
-            let n = spectrum.len().clamp(4, 16);
             let pad = 3.0;
             let gap = 1.5;
             let avail_w = (rect.w - pad * 2.0).max(4.0);
-            let bar_w = ((avail_w - gap * (n as f32 - 1.0)) / n as f32).max(1.5);
-            for (i, &val) in spectrum.iter().take(n).enumerate() {
-                let frac = f32::from(val) / 255.0;
+            let n = spectrum
+                .len()
+                .min(((avail_w + gap) / 3.0) as usize)
+                .clamp(1, 16);
+            let bar_w = (avail_w - gap * (n as f32 - 1.0)) / n as f32;
+            for i in 0..n {
+                let start = i * spectrum.len() / n;
+                let end = (i + 1) * spectrum.len() / n;
+                let frac =
+                    f32::from(spectrum[start..end].iter().copied().max().unwrap_or(0)) / 100.0;
                 let bh = (rect.h * 0.72 * frac).max(2.0);
                 let bx = rect.x + pad + i as f32 * (bar_w + gap);
                 let by = rect.y + rect.h - pad - bh;
@@ -743,7 +748,7 @@ pub fn render_visualizer(
             let mut pts = Vec::with_capacity(n);
             let cy = rect.y + rect.h * 0.5;
             for (i, &val) in spectrum.iter().take(n).enumerate() {
-                let frac = (f32::from(val) / 255.0) - 0.5;
+                let frac = (f32::from(val) / 100.0) - 0.5;
                 let px = rect.x + 3.0 + (i as f32 / (n - 1).max(1) as f32) * (rect.w - 6.0);
                 let py = cy - frac * rect.h * 0.75;
                 pts.push((px, py));
@@ -758,7 +763,7 @@ pub fn render_visualizer(
         }
         VisualizerKind::Rings => {
             let avg = spectrum.iter().map(|&v| f32::from(v)).sum::<f32>()
-                / (spectrum.len().max(1) as f32 * 255.0);
+                / (spectrum.len() as f32 * 100.0);
             let cx = rect.x + rect.w * 0.5;
             let cy = rect.y + rect.h * 0.5;
             let max_r = (rect.w.min(rect.h) * 0.44).max(3.0);
@@ -825,30 +830,61 @@ fn epoch_secs() -> u64 {
 
 fn format_clock(state: &AppState, timezone: &str, format: &str) -> String {
     let tz = timezone.trim();
-    let (h, m, s) = if tz.eq_ignore_ascii_case("utc") || tz == "+0" || tz == "Z" {
-        let secs = epoch_secs();
-        let sod = (secs % 86_400) as u32;
-        (
-            (sod / 3600) as u8,
-            ((sod % 3600) / 60) as u8,
-            (sod % 60) as u8,
-        )
-    } else if let Some(offset_mins) = parse_tz_offset_mins(tz) {
-        let secs = epoch_secs() as i64 + offset_mins * 60;
-        let sod = secs.rem_euclid(86_400) as u32;
-        (
-            (sod / 3600) as u8,
-            ((sod % 3600) / 60) as u8,
-            (sod % 60) as u8,
-        )
+    let offset = if tz.eq_ignore_ascii_case("utc") || tz == "Z" {
+        Some(0)
     } else {
-        (state.clock.hour, state.clock.minute, state.clock.second)
+        parse_tz_offset_mins(tz)
     };
-    if format.contains("%S") {
-        format!("{h:02}:{m:02}:{s:02}")
-    } else {
-        format!("{h:02}:{m:02}")
+    let mut time = state.clock;
+    if let Some(minutes) = offset {
+        let sod = (epoch_secs() as i64 + minutes * 60).rem_euclid(86_400);
+        time.hour = (sod / 3600) as u8;
+        time.minute = ((sod % 3600) / 60) as u8;
     }
+    format_clock_time(time, format)
+}
+
+pub fn clock_has_seconds(format: &str) -> bool {
+    let unescaped = format.replace("%%", "");
+    ["%S", "%T", "%r"]
+        .iter()
+        .any(|token| unescaped.contains(token))
+}
+
+fn format_clock_time(time: ClockTime, format: &str) -> String {
+    use std::fmt::Write;
+
+    let ClockTime {
+        hour: h,
+        minute: m,
+        second: s,
+    } = time;
+    if format.is_empty() {
+        return time.format_hh_mm();
+    }
+    let h12 = (h + 11) % 12 + 1;
+    let period = if h < 12 { "AM" } else { "PM" };
+    let mut result = String::new();
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            result.push(ch);
+            continue;
+        }
+        let _ = match chars.next() {
+            Some('H') => write!(result, "{h:02}"),
+            Some('I') => write!(result, "{h12:02}"),
+            Some('M') => write!(result, "{m:02}"),
+            Some('S') => write!(result, "{s:02}"),
+            Some('p') => write!(result, "{period}"),
+            Some('R') => write!(result, "{h:02}:{m:02}"),
+            Some('T') => write!(result, "{h:02}:{m:02}:{s:02}"),
+            Some('r') => write!(result, "{h12:02}:{m:02}:{s:02} {period}"),
+            Some('%') | None => write!(result, "%"),
+            Some(unknown) => write!(result, "%{unknown}"),
+        };
+    }
+    result
 }
 
 fn parse_tz_offset_mins(raw: &str) -> Option<i64> {
@@ -860,15 +896,10 @@ fn parse_tz_offset_mins(raw: &str) -> Option<i64> {
     } else {
         return None;
     };
-    let rest = &s[1..];
-    if let Some((hh, mm)) = rest.split_once(':') {
-        let h: i64 = hh.parse().ok()?;
-        let m: i64 = mm.parse().ok()?;
-        Some(sign * (h * 60 + m))
-    } else {
-        let h: i64 = rest.parse().ok()?;
-        Some(sign * h * 60)
-    }
+    let (hh, mm) = s[1..].split_once(':').unwrap_or((&s[1..], "0"));
+    let h = hh.parse::<u8>().ok()?;
+    let m = mm.parse::<u8>().ok()?;
+    (h < 24 && m < 60).then(|| sign * (i64::from(h) * 60 + i64::from(m)))
 }
 
 fn format_ymd_short(epoch_s: i64) -> String {
@@ -889,4 +920,46 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
     (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_visualizer_styles_use_spectrum_and_bars_stay_inside_a_narrow_widget() {
+        let rect = Rect::new(0.0, 0.0, 22.0, 30.0);
+        let mut paint = Vec::new();
+        let samples = [100; 20];
+        let primary = Color::rgba(255, 0, 0, 255);
+        for style in [
+            VisualizerKind::Bars,
+            VisualizerKind::Wave,
+            VisualizerKind::Rings,
+        ] {
+            paint.clear();
+            render_visualizer(&mut paint, rect, style, &samples, primary, primary);
+            match style {
+                VisualizerKind::Bars => assert!(paint.iter().all(|cmd| matches!(cmd, PaintCmd::RoundedRect { rect: bar, .. } if bar.x + bar.w <= rect.w && bar.h > 20.0))),
+                VisualizerKind::Wave => assert!(matches!(paint.as_slice(), [PaintCmd::Polyline { .. }])),
+                VisualizerKind::Rings => assert_eq!(paint.len(), 3),
+            }
+        }
+    }
+
+    #[test]
+    fn clock_formats_literals_and_seconds_without_ticking_for_escaped_tokens() {
+        let time = ClockTime {
+            hour: 17,
+            minute: 3,
+            second: 4,
+        };
+        assert_eq!(format_clock_time(time, "%I:%M:%S %p %%"), "05:03:04 PM %");
+        assert_eq!(format_clock_time(time, ""), "17:03");
+        assert!(clock_has_seconds("%T"));
+        assert!(clock_has_seconds("%%%S"));
+        assert!(!clock_has_seconds("%R %%S"));
+        assert_eq!(parse_tz_offset_mins("UTC-05:30"), Some(-330));
+        assert_eq!(parse_tz_offset_mins("+9223372036854775807"), None);
+    }
 }
