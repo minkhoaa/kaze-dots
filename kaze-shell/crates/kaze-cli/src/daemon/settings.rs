@@ -1,5 +1,6 @@
 use super::Daemon;
 use kaze_core::config::{SettingEdit, SettingsUndo};
+use kaze_core::plugin::{valid_id, Permission};
 use kaze_core::{AppState, Config, DirtyFlags, SettingsStore, ShellContext, SystemEvent};
 use std::path::PathBuf;
 
@@ -8,6 +9,7 @@ pub(super) struct SettingsJobs {
     undo: Option<SettingsUndo>,
     preview_section: Option<String>,
     doctor_active: bool,
+    tool_active: bool,
     thumbnails_active: bool,
     thumbnails_queued: Option<PathBuf>,
 }
@@ -196,5 +198,192 @@ impl Daemon {
         {
             self.load_settings_thumbnails(next);
         }
+    }
+
+    pub(super) fn run_settings_tool(&mut self, args: Vec<String>) {
+        let refresh_plugins = match validate_tool_args(&args) {
+            Ok(is_plugin) => is_plugin,
+            Err(err) => {
+                self.sync_settings_status(Some(err));
+                return;
+            }
+        };
+        if self.settings_jobs.tool_active {
+            return;
+        }
+        let sender = self.event_tx.clone();
+        match std::thread::Builder::new()
+            .name("kaze-settings-tool".into())
+            .spawn(move || {
+                let error = run_tool_command(&args).err();
+                let _ = sender.send(SystemEvent::SettingsToolDone {
+                    refresh_plugins,
+                    error,
+                });
+            }) {
+            Ok(_) => self.settings_jobs.tool_active = true,
+            Err(err) => self.sync_settings_status(Some(format!("tool spawn failed: {err}"))),
+        }
+    }
+
+    pub(super) fn finish_settings_tool(&mut self, refresh_plugins: bool, error: Option<String>) {
+        self.settings_jobs.tool_active = false;
+        let error = if error.is_none() && refresh_plugins {
+            self.refresh_plugins(None).err()
+        } else {
+            error
+        };
+        self.sync_settings_status(error);
+    }
+}
+
+pub(super) fn validate_tool_args(args: &[String]) -> Result<bool, String> {
+    let raw: Vec<&str> = args.iter().map(String::as_str).collect();
+    match raw.as_slice() {
+        ["greeter-sync"] => Ok(false),
+        ["plugin", "enable" | "disable" | "remove", id] if valid_id(id) => Ok(true),
+        ["plugin", "reload", id] if *id == "all" || valid_id(id) => Ok(true),
+        ["plugin", "enable", id, "--grant", perms]
+            if valid_id(id)
+                && !perms.is_empty()
+                && perms
+                    .split(',')
+                    .all(|perm| Permission::parse(perm).is_some()) =>
+        {
+            Ok(true)
+        }
+        _ => Err("disallowed settings tool command".into()),
+    }
+}
+
+fn run_tool_command(args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|err| format!("current_exe: {err}"))?;
+    let output = std::process::Command::new(exe)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|err| format!("spawn failed: {err}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(summarize_tool_failure(&output))
+    }
+}
+
+fn summarize_tool_failure(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty());
+    match line {
+        Some(msg) => truncate_chars(msg, 160),
+        None => match output.status.code() {
+            Some(code) => format!("command exited with status {code}"),
+            None => "command terminated by signal".into(),
+        },
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| (*s).into()).collect()
+    }
+
+    #[test]
+    fn validates_allowed_and_rejected_tool_commands() {
+        assert_eq!(validate_tool_args(&args(&["greeter-sync"])), Ok(false));
+        assert_eq!(
+            validate_tool_args(&args(&["plugin", "enable", "weather-mini"])),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_tool_args(&args(&["plugin", "disable", "weather-mini"])),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_tool_args(&args(&["plugin", "reload", "weather-mini"])),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_tool_args(&args(&["plugin", "reload", "all"])),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_tool_args(&args(&["plugin", "remove", "weather-mini"])),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_tool_args(&args(&[
+                "plugin",
+                "enable",
+                "weather-mini",
+                "--grant",
+                "http,ipc"
+            ])),
+            Ok(true)
+        );
+
+        for bad in [
+            args(&[]),
+            args(&["greeter-sync", "--target", "/tmp/evil"]),
+            args(&["plugin", "install", "/tmp/evil"]),
+            args(&["plugin", "list"]),
+            args(&["plugin", "enable", "../evil"]),
+            args(&["plugin", "remove", "BadUpper"]),
+            args(&["plugin", "remove", ""]),
+            args(&["plugin", "enable", "weather-mini", "--grant", ""]),
+            args(&["plugin", "enable", "weather-mini", "--grant", "http,"]),
+            args(&["plugin", "enable", "weather-mini", "--grant", "bogus"]),
+            args(&["daemon"]),
+        ] {
+            assert!(
+                validate_tool_args(&bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn summarizes_and_truncates_tool_failure_output() {
+        let out = std::process::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: b"stdout fallback\n".to_vec(),
+            stderr: b"\n  kaze-shell greeter-sync: permission denied on /var/cache/kaze-greeter\nsecond line\n".to_vec(),
+        };
+        assert_eq!(
+            summarize_tool_failure(&out),
+            "kaze-shell greeter-sync: permission denied on /var/cache/kaze-greeter"
+        );
+
+        let long_utf8 = "Lỗi ".repeat(60);
+        let truncated = truncate_chars(&long_utf8, 40);
+        assert_eq!(truncated.chars().count(), 40);
+        assert!(truncated.ends_with("..."));
+
+        let empty = std::process::Output {
+            status: std::process::ExitStatus::from_raw(2 << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            summarize_tool_failure(&empty),
+            "command exited with status 2"
+        );
     }
 }

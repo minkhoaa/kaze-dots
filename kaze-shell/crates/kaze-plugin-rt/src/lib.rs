@@ -71,6 +71,17 @@ pub fn start(
     Ok(tx)
 }
 
+pub fn snapshot_parked(
+    store: &PluginStore,
+    enabled: bool,
+    offline: bool,
+) -> Result<Option<Event>, String> {
+    if enabled && !store.grants()?.is_empty() {
+        return Ok(None);
+    }
+    refresh(store, &mut BTreeMap::new(), enabled, offline, None).map(Some)
+}
+
 struct Loaded {
     info: PluginInfo,
     fingerprint: [u8; 32],

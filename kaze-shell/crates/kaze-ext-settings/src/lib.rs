@@ -189,6 +189,16 @@ impl SettingsView {
         if self.pending.as_ref().is_some_and(|edit| edit.key != key) || !preview {
             self.flush(ctx);
         }
+        let value = match value {
+            Some(Value::String(text))
+                if text.is_empty()
+                    && (key.as_slice() == ["compositor", "backend"]
+                        || key.as_slice() == ["greeter", "avatar"]) =>
+            {
+                None
+            }
+            other => other,
+        };
         let edit = SettingEdit { key, value };
         if preview {
             ctx.push_action(ShellAction::SettingsPreview(edit.clone()));
@@ -361,13 +371,33 @@ impl SettingsView {
             .strip_prefix("settings:plugin:")
             .and_then(|target| target.split_once(':'))
         {
-            if matches!(verb, "enable" | "disable" | "reload")
-                && ctx.state.plugin_info.contains_key(plugin)
-            {
-                ctx.push_action(ShellAction::SpawnCommand {
-                    program: "kaze-shell".into(),
-                    args: vec!["plugin".into(), verb.into(), plugin.into()],
-                });
+            if let Some(info) = ctx.state.plugin_info.get(plugin) {
+                let args = match verb {
+                    "enable" | "disable" | "reload" | "remove" => {
+                        Some(vec!["plugin".into(), verb.into(), plugin.into()])
+                    }
+                    "grant" if !info.permissions.is_empty() => {
+                        let perms = info
+                            .permissions
+                            .iter()
+                            .copied()
+                            .map(perm_name)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        Some(vec![
+                            "plugin".into(),
+                            "enable".into(),
+                            plugin.into(),
+                            "--grant".into(),
+                            perms,
+                        ])
+                    }
+                    _ => None,
+                };
+                if let Some(args) = args {
+                    self.error = None;
+                    ctx.push_action(ShellAction::SettingsRunTool { args });
+                }
             }
         } else if let Some(index) = number(id, "settings:remove:") {
             if let Some(items) = &self.items {
@@ -418,10 +448,12 @@ impl SettingsView {
                     self.show_plugins = true;
                     self.scroll = 0;
                 }
-                "settings:greeter" => ctx.push_action(ShellAction::SpawnCommand {
-                    program: "kaze-shell".into(),
-                    args: vec!["greeter-sync".into()],
-                }),
+                "settings:greeter" => {
+                    self.error = None;
+                    ctx.push_action(ShellAction::SettingsRunTool {
+                        args: vec!["greeter-sync".into()],
+                    });
+                }
                 "settings:back" => {
                     self.items = None;
                     self.show_images = false;
@@ -638,6 +670,10 @@ impl KazeExtension for SettingsExtension {
             | SystemEvent::LocaleChanged(_)
             | SystemEvent::WallpaperReady { .. } => view.sync(ctx.state),
             SystemEvent::PluginsChanged => view.plugin_count = ctx.state.plugin_info.len(),
+            SystemEvent::CompositorConnectionChanged { .. }
+            | SystemEvent::CompositorSynced { .. }
+                if view.details => {}
+            SystemEvent::SettingsToolDone { .. } => return DirtyFlags::NONE,
             SystemEvent::CalendarUpdated(_) | SystemEvent::PowerProfileChanged(_) => {}
             SystemEvent::SettingsStatus {
                 warnings,
@@ -787,9 +823,53 @@ impl KazeExtension for SettingsExtension {
     }
 }
 
+pub(crate) fn perm_name(perm: kaze_core::plugin::Permission) -> &'static str {
+    use kaze_core::plugin::Permission;
+    match perm {
+        Permission::Ipc => "ipc",
+        Permission::Http => "http",
+        Permission::Exec => "exec",
+        Permission::FsState => "fs_state",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaze_core::compositor::CompositorKind;
+    use kaze_core::plugin::{Permission, PluginInfo, PluginStatus};
+    use kaze_core::{Config, PaintCmd, SettingsStore};
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    fn click(ext: &mut SettingsExtension, target_id: &str, ctx: &mut ShellContext) {
+        let hit = ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .find(|hit| hit.id == target_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing hit target {target_id}"));
+        ext.on_event(
+            &SystemEvent::PointerClickAt {
+                surface_id: SETTINGS_SURFACE.into(),
+                target_id: hit.id,
+                button: PointerButton::Left,
+                x: hit.rect.x + hit.rect.w * 0.5,
+                y: hit.rect.y + hit.rect.h * 0.5,
+            },
+            ctx,
+        );
+    }
+
+    fn rendered_texts(spec: &SurfaceSpec) -> Vec<String> {
+        spec.commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                PaintCmd::Text { text, .. } | PaintCmd::RichText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
 
     #[test]
     fn drag_previews_without_writing_until_the_final_timer() {
@@ -846,5 +926,268 @@ mod tests {
             .is_some_and(|radius| radius > 60.0));
         ext.close(&mut ctx);
         assert!(ext.surfaces().is_empty());
+    }
+
+    #[test]
+    fn compositor_backend_and_greeter_avatar_clear_to_none_and_validate() {
+        let mut ext = SettingsExtension::default();
+        let mut cfg = Config::default();
+        cfg.compositor.backend = Some(CompositorKind::Generic);
+        cfg.greeter.avatar = Some(PathBuf::from("/tmp/avatar.png"));
+        let mut state = AppState::new(cfg);
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.open("compositor", &mut ctx).expect("open compositor");
+            let view = ext.view.as_ref().expect("settings view");
+            assert_eq!(view.page, fields::PAGES.len() - 1);
+            assert!(view
+                .visible()
+                .any(|(_, f)| f.key == ["compositor", "backend"]));
+            let idx = view
+                .fields
+                .iter()
+                .position(|f| f.key == ["compositor", "backend"])
+                .expect("backend field");
+
+            ctx.actions.clear();
+            click(&mut ext, &format!("settings:field:{idx}"), &mut ctx);
+            assert_eq!(
+                ctx.actions,
+                vec![ShellAction::SettingsEdit(SettingEdit {
+                    key: vec!["compositor".into(), "backend".into()],
+                    value: None,
+                })]
+            );
+
+            ext.open("greeter", &mut ctx).expect("open greeter");
+            let view = ext.view.as_ref().expect("settings view");
+            assert_eq!(view.page, fields::PAGES.len() - 1);
+            assert!(view.visible().any(|(_, f)| f.key == ["greeter", "avatar"]));
+            let avatar_idx = view
+                .fields
+                .iter()
+                .position(|f| f.key == ["greeter", "avatar"])
+                .expect("avatar field");
+            click(&mut ext, &format!("settings:field:{avatar_idx}"), &mut ctx);
+            if let Some(view) = ext.view.as_mut() {
+                view.edit
+                    .as_mut()
+                    .expect("avatar editor")
+                    .input
+                    .set_text("");
+            }
+            ctx.actions.clear();
+            click(&mut ext, "settings:save", &mut ctx);
+            assert_eq!(
+                ctx.actions,
+                vec![ShellAction::SettingsEdit(SettingEdit {
+                    key: vec!["greeter".into(), "avatar".into()],
+                    value: None,
+                })]
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("kaze-ext-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let base_cfg = dir.join("config.toml");
+        let settings_cfg = dir.join("settings.toml");
+        fs::write(&base_cfg, "[bar]\nthickness = 42\n").expect("base config");
+
+        SettingsStore::edit(
+            &base_cfg,
+            &settings_cfg,
+            SettingEdit {
+                key: vec!["compositor".into(), "backend".into()],
+                value: Some(Value::String("niri".into())),
+            },
+        )
+        .expect("write backend=niri");
+        let layered = Config::load_layered(&base_cfg, Some(&settings_cfg)).expect("load niri");
+        assert_eq!(layered.compositor.backend, Some(CompositorKind::Niri));
+
+        SettingsStore::edit(
+            &base_cfg,
+            &settings_cfg,
+            SettingEdit {
+                key: vec!["compositor".into(), "backend".into()],
+                value: None,
+            },
+        )
+        .expect("reset backend to None");
+        let reset = Config::load_layered(&base_cfg, Some(&settings_cfg)).expect("load reset");
+        assert_eq!(reset.compositor.backend, None);
+        assert!(Config::validate_file(&settings_cfg).ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_renders_non_hyprland_compositors_and_capabilities() {
+        let mut ext = SettingsExtension::default();
+        let mut state = AppState::new(Default::default());
+        state.compositor = CompositorKind::Niri;
+        state.compositor_connected = true;
+        state.capabilities.workspaces = true;
+        state.capabilities.toplevels = true;
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.open("system", &mut ctx).expect("open system");
+            click(&mut ext, "settings:details", &mut ctx);
+        }
+        let texts = rendered_texts(&ext.surfaces()[0]);
+        assert!(texts.iter().any(|t| t == "Wayland · Niri IPC connected"));
+        assert!(texts
+            .iter()
+            .any(|t| t.contains("workspaces") && t.contains("toplevels")));
+
+        state.compositor_connected = false;
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(
+                &SystemEvent::CompositorConnectionChanged { connected: false },
+                &mut ctx,
+            );
+        }
+        let texts = rendered_texts(&ext.surfaces()[0]);
+        assert!(texts
+            .iter()
+            .any(|t| t == "Wayland · Niri (IPC disconnected)"));
+
+        state.compositor = CompositorKind::Labwc;
+        state.capabilities = Default::default();
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(
+                &SystemEvent::CompositorConnectionChanged { connected: false },
+                &mut ctx,
+            );
+        }
+        let texts = rendered_texts(&ext.surfaces()[0]);
+        assert!(texts.iter().any(|t| t == "Wayland · Labwc"));
+    }
+
+    #[test]
+    fn plugin_manager_and_greeter_sync_emit_tool_actions_and_show_permissions() {
+        let mut ext = SettingsExtension::default();
+        let mut state = AppState::new(Default::default());
+        state.plugin_info.insert(
+            "alpha".into(),
+            PluginInfo {
+                id: "alpha".into(),
+                version: "1.0.0".into(),
+                status: PluginStatus::Disabled,
+                permissions: BTreeSet::from([Permission::Ipc, Permission::Http]),
+                granted: BTreeSet::new(),
+            },
+        );
+        state.plugin_info.insert(
+            "beta".into(),
+            PluginInfo {
+                id: "beta".into(),
+                version: "2.0.0".into(),
+                status: PluginStatus::Running,
+                permissions: BTreeSet::from([Permission::Http]),
+                granted: BTreeSet::from([Permission::Http]),
+            },
+        );
+        state.plugin_info.insert(
+            "gamma".into(),
+            PluginInfo {
+                id: "gamma".into(),
+                version: "0.1.0".into(),
+                status: PluginStatus::Disabled,
+                permissions: BTreeSet::new(),
+                granted: BTreeSet::new(),
+            },
+        );
+
+        let mut ctx = ShellContext::new(&mut state);
+        ext.open("system", &mut ctx).expect("open system");
+        ctx.actions.clear();
+        click(&mut ext, "settings:greeter", &mut ctx);
+        assert_eq!(
+            ctx.actions,
+            vec![ShellAction::SettingsRunTool {
+                args: vec!["greeter-sync".into()],
+            }]
+        );
+
+        click(&mut ext, "settings:plugins", &mut ctx);
+        let spec = &ext.surfaces()[0];
+        let texts = rendered_texts(spec);
+        assert!(texts
+            .iter()
+            .any(|t| t.contains("perms: ipc (denied), http (denied)")));
+        assert!(texts.iter().any(|t| t.contains("perms: http (granted)")));
+
+        let hit_ids: Vec<&str> = spec.hit_targets.iter().map(|h| h.id.as_str()).collect();
+        assert!(hit_ids.contains(&"settings:plugin:grant:alpha"));
+        assert!(hit_ids.contains(&"settings:plugin:enable:alpha"));
+        assert!(hit_ids.contains(&"settings:plugin:reload:alpha"));
+        assert!(hit_ids.contains(&"settings:plugin:remove:alpha"));
+        assert!(!hit_ids.contains(&"settings:plugin:grant:beta"));
+        assert!(!hit_ids.contains(&"settings:plugin:grant:gamma"));
+
+        let mut alpha_buttons: Vec<_> = spec
+            .hit_targets
+            .iter()
+            .filter(|h| h.id.starts_with("settings:plugin:") && h.id.ends_with(":alpha"))
+            .collect();
+        alpha_buttons.sort_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
+        assert_eq!(alpha_buttons.len(), 4);
+        for pair in alpha_buttons.windows(2) {
+            assert!(pair[0].rect.x + pair[0].rect.w <= pair[1].rect.x);
+        }
+        assert!(alpha_buttons[3].rect.x + alpha_buttons[3].rect.w <= 980.0);
+
+        ctx.actions.clear();
+        click(&mut ext, "settings:plugin:grant:alpha", &mut ctx);
+        assert_eq!(
+            ctx.actions,
+            vec![ShellAction::SettingsRunTool {
+                args: vec![
+                    "plugin".into(),
+                    "enable".into(),
+                    "alpha".into(),
+                    "--grant".into(),
+                    "ipc,http".into(),
+                ],
+            }]
+        );
+
+        ctx.actions.clear();
+        click(&mut ext, "settings:plugin:remove:alpha", &mut ctx);
+        assert_eq!(
+            ctx.actions,
+            vec![ShellAction::SettingsRunTool {
+                args: vec!["plugin".into(), "remove".into(), "alpha".into()],
+            }]
+        );
+
+        ctx.actions.clear();
+        click(&mut ext, "settings:plugin:enable:gamma", &mut ctx);
+        assert_eq!(
+            ctx.actions,
+            vec![ShellAction::SettingsRunTool {
+                args: vec!["plugin".into(), "enable".into(), "gamma".into()],
+            }]
+        );
+
+        ext.on_event(
+            &SystemEvent::SettingsStatus {
+                warnings: Vec::new(),
+                error: Some("greeter-sync failed: permission denied".into()),
+                can_undo: false,
+                themes: Vec::new(),
+                templates: Vec::new(),
+            },
+            &mut ctx,
+        );
+        let texts = rendered_texts(&ext.surfaces()[0]);
+        assert!(texts
+            .iter()
+            .any(|t| t == "greeter-sync failed: permission denied"));
     }
 }

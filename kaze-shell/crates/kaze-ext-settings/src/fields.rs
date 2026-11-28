@@ -189,6 +189,10 @@ impl Field {
                 &["top", "right", "bottom", "left"]
             }
             ["bar", .., "layer"] => &["auto", "top", "overlay"],
+            ["compositor", "backend"] => &[
+                "", "hyprland", "niri", "sway", "scroll", "labwc", "mango", "dwl", "umbriel",
+                "generic",
+            ],
             _ => &[],
         }
     }
@@ -233,6 +237,8 @@ fn translated(key: &str) -> Option<Caption> {
         "preset" => ("Layout preset", "Bố cục có sẵn"),
         "mode" => ("Mode", "Chế độ"),
         "locale" => ("Language", "Ngôn ngữ"),
+        "backend" => ("Compositor backend", "Backend compositor"),
+        "avatar" => ("Greeter avatar", "Ảnh đại diện màn hình đăng nhập"),
         _ => return None,
     })
 }
@@ -300,9 +306,15 @@ pub(crate) fn fields(state: &AppState, focus: &[String]) -> Vec<Field> {
         ("wallpaper", &["path", "directory"]),
         ("theme", &["palettes_dir"]),
         ("capture", &["save_dir"]),
+        ("compositor", &["backend"]),
+        ("greeter", &["avatar"]),
     ];
     for &(section, keys) in defaults {
-        if let Some(sub) = table.get_mut(section).and_then(Value::as_table_mut) {
+        if let Some(sub) = table
+            .entry(section)
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+        {
             for key in keys {
                 sub.entry(*key)
                     .or_insert_with(|| Value::String(String::new()));
@@ -424,5 +436,42 @@ mod tests {
             .iter()
             .any(|field| field.matches("bo goc") && field.matches("rounding")));
         assert!(target("missing").is_err());
+    }
+
+    #[test]
+    fn includes_compositor_backend_and_greeter_avatar_when_unset() {
+        let state = AppState::new(Default::default());
+        let all = fields(&state, &[]);
+        let (system_page, comp_focus) = target("compositor").expect("compositor target");
+        let (greeter_page, greeter_focus) = target("greeter").expect("greeter target");
+        assert_eq!(system_page, PAGES.len() - 1);
+        assert_eq!(greeter_page, PAGES.len() - 1);
+        assert_eq!(comp_focus, ["compositor"]);
+        assert_eq!(greeter_focus, ["greeter"]);
+
+        let backend = all
+            .iter()
+            .find(|field| field.key == ["compositor", "backend"])
+            .expect("compositor.backend field");
+        assert_eq!(backend.page, system_page);
+        assert_eq!(backend.value, Value::String(String::new()));
+        assert_eq!(
+            backend.choices(),
+            &[
+                "", "hyprland", "niri", "sway", "scroll", "labwc", "mango", "dwl", "umbriel",
+                "generic"
+            ]
+        );
+        assert_eq!(backend.title(Locale::En), "Compositor backend");
+        assert_eq!(backend.title(Locale::Vi), "Backend compositor");
+
+        let avatar = all
+            .iter()
+            .find(|field| field.key == ["greeter", "avatar"])
+            .expect("greeter.avatar field");
+        assert_eq!(avatar.page, greeter_page);
+        assert_eq!(avatar.value, Value::String(String::new()));
+        assert_eq!(avatar.title(Locale::En), "Greeter avatar");
+        assert_eq!(avatar.title(Locale::Vi), "Ảnh đại diện màn hình đăng nhập");
     }
 }

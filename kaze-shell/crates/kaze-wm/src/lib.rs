@@ -143,7 +143,7 @@ pub fn backend(kind: Kind) -> Box<dyn CompositorBackend> {
             .then(|| path("SCROLLSOCK"))
             .flatten()
             .or_else(|| path("SWAYSOCK"))
-            .map(|path| Box::new(i3::I3 { path, kind }) as Box<dyn CompositorBackend>),
+            .map(|path| Box::new(i3::I3::new(path, kind)) as Box<dyn CompositorBackend>),
         Kind::Umbriel => path("UMBRIEL_SOCKET")
             .or_else(|| {
                 let runtime = path("XDG_RUNTIME_DIR")?;

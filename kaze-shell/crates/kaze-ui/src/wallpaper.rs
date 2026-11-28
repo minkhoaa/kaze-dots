@@ -21,6 +21,7 @@ smithay_client_toolkit::reexports::client::delegate_noop!(UiState: ignore WpView
 struct Frame {
     pool: SlotPool,
     buffer: Buffer,
+    size: (i32, i32),
     byte_len: usize,
 }
 
@@ -34,6 +35,7 @@ impl Frame {
         Some(Self {
             pool,
             buffer,
+            size: (width, height),
             byte_len: pixels.len(),
         })
     }
@@ -97,6 +99,7 @@ pub(crate) struct WallpaperSurface {
 struct OverviewSurface {
     viewport: WpViewport,
     layer: LayerSurface,
+    frame: Option<Frame>,
 }
 
 impl Drop for OverviewSurface {
@@ -269,9 +272,14 @@ impl UiState {
             return;
         };
         let viewport = viewporter.get_viewport(layer.wl_surface(), &self.qh, ());
-        self.wallpapers
-            .overviews
-            .insert(output.into(), OverviewSurface { viewport, layer });
+        self.wallpapers.overviews.insert(
+            output.into(),
+            OverviewSurface {
+                viewport,
+                layer,
+                frame: None,
+            },
+        );
     }
 
     fn wallpaper_layer(
@@ -325,7 +333,7 @@ impl UiState {
         if let Some((name, overview)) = self
             .wallpapers
             .overviews
-            .iter()
+            .iter_mut()
             .find(|(_, overview)| overview.layer.wl_surface().id() == *id)
         {
             let Some((wallpaper, pixels)) = self
@@ -343,8 +351,17 @@ impl UiState {
                 if h == 0 { wallpaper.size.1 } else { h as i32 },
             );
             let size = (width as i32, height as i32);
-            if let Some(frame) = Frame::new(&self.shm, size, pixels.pixels()) {
-                submit(&overview.layer, size, &frame.buffer, None);
+            if !overview
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.size == size)
+            {
+                overview.frame = Frame::new(&self.shm, size, pixels.pixels());
+            }
+            if let Some(frame) = overview.frame.as_ref() {
+                if !submit(&overview.layer, size, &frame.buffer, None) {
+                    overview.layer.wl_surface().commit();
+                }
             }
             return true;
         }

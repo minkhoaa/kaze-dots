@@ -190,11 +190,16 @@ impl UiState {
         Self::connect_mode(font_hint, false)
     }
 
-    pub fn connect_greeter(font_hint: &str) -> Result<(Connection, EventQueue<Self>, Self), String> {
+    pub fn connect_greeter(
+        font_hint: &str,
+    ) -> Result<(Connection, EventQueue<Self>, Self), String> {
         Self::connect_mode(font_hint, true)
     }
 
-    fn connect_mode(font_hint: &str, greeter: bool) -> Result<(Connection, EventQueue<Self>, Self), String> {
+    fn connect_mode(
+        font_hint: &str,
+        greeter: bool,
+    ) -> Result<(Connection, EventQueue<Self>, Self), String> {
         let conn = Connection::connect_to_env()
             .map_err(|e| format!("failed to connect to Wayland display: {e}"))?;
         let (globals, event_queue) = registry_queue_init::<Self>(&conn)
@@ -203,12 +208,21 @@ impl UiState {
 
         let compositor_state = CompositorState::bind(&globals, &qh)
             .map_err(|e| format!("wl_compositor unavailable: {e}"))?;
-        let layer_shell = if greeter { None } else {
-            Some(LayerShell::bind(&globals, &qh).map_err(|e| format!("zwlr_layer_shell_v1 unavailable: {e}"))?)
+        let layer_shell = if greeter {
+            None
+        } else {
+            Some(
+                LayerShell::bind(&globals, &qh)
+                    .map_err(|e| format!("zwlr_layer_shell_v1 unavailable: {e}"))?,
+            )
         };
         let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm unavailable: {e}"))?;
-        let text_input_manager = if greeter { None } else {
-            globals.bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ()).ok()
+        let text_input_manager = if greeter {
+            None
+        } else {
+            globals
+                .bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
+                .ok()
         };
         let idle_inhibit_manager = globals
             .bind::<ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, ())
@@ -216,7 +230,11 @@ impl UiState {
         let gamma_manager = globals
             .bind::<ZwlrGammaControlManagerV1, _, _>(&qh, 1..=1, ())
             .ok();
-        let data_control = if greeter { DataControlState::default() } else { DataControlState::bind_globals(&globals, &qh) };
+        let data_control = if greeter {
+            DataControlState::default()
+        } else {
+            DataControlState::bind_globals(&globals, &qh)
+        };
         let idle_power = IdlePowerState::bind_globals(&globals, &qh);
         let (screencopy, toplevel_capture, wm) = if greeter {
             Default::default()
@@ -290,7 +308,9 @@ impl UiState {
     }
 
     fn settings_renderer(&mut self) -> Option<&mut Renderer> {
-        let surface = self.surfaces.get_mut(kaze_core::surface::SETTINGS_SURFACE)?;
+        let surface = self
+            .surfaces
+            .get_mut(kaze_core::surface::SETTINGS_SURFACE)?;
         if let SurfaceRole::Window(_, renderer) = &mut surface.role {
             Some(renderer)
         } else {
@@ -468,7 +488,9 @@ impl UiState {
         } else {
             // In Ghost preset with 0 visible surfaces, bind a tiny 1x1 transparent anchor
             // strictly while Caffeine is enabled, and drop it immediately when disabled.
-            let Some(shell) = &self.layer_shell else { return false; };
+            let Some(shell) = &self.layer_shell else {
+                return false;
+            };
             let wl = self.compositor_state.create_surface(&self.qh);
             let layer = shell.create_layer_surface(
                 &self.qh,
@@ -666,13 +688,19 @@ impl UiState {
 
         let wl_surface = self.compositor_state.create_surface(&self.qh);
         let obj_id = wl_surface.id();
-        let role = if matches!(spec.id.as_str(), kaze_core::surface::SETTINGS_SURFACE | kaze_core::surface::GREETER_SURFACE) {
+        let role = if matches!(
+            spec.id.as_str(),
+            kaze_core::surface::SETTINGS_SURFACE | kaze_core::surface::GREETER_SURFACE
+        ) {
             let Some(window) = self.create_toplevel(wl_surface, &spec.id) else {
                 return;
             };
             SurfaceRole::Window(window, Box::new(self.renderer.for_settings()))
         } else {
-            let Some(shell) = &self.layer_shell else { wl_surface.destroy(); return; };
+            let Some(shell) = &self.layer_shell else {
+                wl_surface.destroy();
+                return;
+            };
             let layer = shell.create_layer_surface(
                 &self.qh,
                 wl_surface,
@@ -731,7 +759,11 @@ impl UiState {
             if self.pointer_surface.as_ref() == Some(&obj_id) {
                 self.pointer_surface = None;
             }
-            if self.pointer_drag.as_ref().is_some_and(|(surface, _)| surface == id) {
+            if self
+                .pointer_drag
+                .as_ref()
+                .is_some_and(|(surface, _)| surface == id)
+            {
                 self.pointer_drag = None;
             }
             if self.keyboard_surface.as_ref() == Some(&obj_id) {

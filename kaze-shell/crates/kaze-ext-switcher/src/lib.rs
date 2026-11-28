@@ -431,7 +431,11 @@ impl KazeExtension for SwitcherExtension {
             SystemEvent::SessionLockRequested | SystemEvent::LockWorkerCommitted => {
                 self.close_switcher()
             }
-            SystemEvent::ConfigReloaded | SystemEvent::ThemeChanged(_) | SystemEvent::CompositorSynced { .. } if self.open => {
+            SystemEvent::ConfigReloaded
+            | SystemEvent::ThemeChanged(_)
+            | SystemEvent::CompositorSynced { .. }
+                if self.open =>
+            {
                 self.rebuild(ctx.state);
                 DirtyFlags::SWITCHER | DirtyFlags::THEME
             }

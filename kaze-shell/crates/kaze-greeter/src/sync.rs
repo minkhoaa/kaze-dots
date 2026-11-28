@@ -245,3 +245,279 @@ pub fn verify(target: &Path) -> Result<(), String> {
         _ => Err("greeter bundle does not contain both public images".into()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaze_core::{LayoutPreset, Locale, PaletteColors, ThemeMode};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "kaze-greeter-sync-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create isolated temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_png(path: &Path, width: u32, height: u32, rgba: [u8; 4]) {
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(width, height, Rgba(rgba)));
+        img.save_with_format(path, ImageFormat::Png)
+            .expect("write fixture png");
+    }
+
+    fn sample_source(wallpaper: Option<PathBuf>, avatar: Option<PathBuf>) -> SyncSource {
+        SyncSource {
+            bundle: GreeterBundle::new(
+                "JetBrainsMono Nerd Font",
+                1.25,
+                LayoutPreset::Omarchy,
+                Locale::En,
+                &PaletteColors::default(),
+            ),
+            wallpaper,
+            avatar,
+        }
+    }
+
+    #[test]
+    fn export_allowlist_strips_secrets_and_enforces_public_permissions() {
+        let root = TempDir::new("allowlist");
+        let state = root.path().join("state");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .expect("create private state dir");
+
+        let wallpaper = state.join("wallpaper.png");
+        let avatar = state.join("avatar.png");
+        write_png(&wallpaper, 320, 180, [48, 92, 160, 255]);
+        write_png(&avatar, 256, 256, [220, 120, 72, 255]);
+
+        let secrets = [
+            ("master.key", "SECRET_MASTER_KEY_DO_NOT_LEAK"),
+            ("clipboard.db", "SECRET_CLIPBOARD_HISTORY_BYTES"),
+            ("notifications.json", "SECRET_NOTIFICATION_PAYLOAD"),
+            ("caldav.token", "SECRET_CALDAV_BEARER_TOKEN"),
+            ("oauth.json", "SECRET_OAUTH_REFRESH_TOKEN"),
+        ];
+        for (name, body) in secrets {
+            fs::write(state.join(name), body).expect("write secret fixture");
+        }
+
+        let dst = root.path().join("public");
+        export(
+            &dst,
+            sample_source(Some(wallpaper), Some(avatar)),
+            Some(ThemeMode::Dark),
+        )
+        .expect("export public bundle");
+        verify(&dst).expect("verify exported bundle");
+
+        let dst_meta = fs::symlink_metadata(&dst).expect("dst metadata");
+        assert!(dst_meta.is_dir() && !dst_meta.file_type().is_symlink());
+        assert_eq!(
+            dst_meta.mode() & 0o777,
+            0o755,
+            "public greeter cache directory must be 0755"
+        );
+
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&dst).expect("read exported dir") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).expect("entry metadata");
+            assert!(
+                meta.is_file() && !meta.file_type().is_symlink(),
+                "exported entry {} must be a regular file",
+                path.display()
+            );
+            assert_eq!(
+                meta.mode() & 0o777,
+                0o644,
+                "exported file {} must have 0644 permissions",
+                path.display()
+            );
+
+            let name = entry.file_name().into_string().expect("utf8 filename");
+            let allowed =
+                name == BUNDLE || is_asset(&name, "wallpaper") || is_asset(&name, "avatar");
+            assert!(allowed, "unexpected non-allowlisted file exported: {name}");
+
+            let raw = fs::read(&path).expect("read exported file");
+            for (secret_name, secret_body) in secrets {
+                assert_ne!(name, secret_name, "secret file leaked: {secret_name}");
+                assert!(
+                    !raw.windows(secret_name.len())
+                        .any(|w| w == secret_name.as_bytes()),
+                    "secret filename {secret_name} leaked in {name}"
+                );
+                assert!(
+                    !raw.windows(secret_body.len())
+                        .any(|w| w == secret_body.as_bytes()),
+                    "secret content of {secret_name} leaked in {name}"
+                );
+            }
+            names.push(name);
+        }
+
+        assert_eq!(
+            names.len(),
+            3,
+            "expected exactly bundle + wallpaper + avatar"
+        );
+        let manifest_raw = fs::read_to_string(dst.join(BUNDLE)).expect("read bundle");
+        let parsed: GreeterBundle = toml::from_str(&manifest_raw).expect("parse greeter bundle");
+        let exported_wall = parsed.wallpaper.expect("wallpaper asset name");
+        let exported_avatar = parsed.avatar.expect("avatar asset name");
+        assert!(is_asset(&exported_wall, "wallpaper"));
+        assert!(is_asset(&exported_avatar, "avatar"));
+
+        let avatar_img = image::open(dst.join(&exported_avatar)).expect("decode exported avatar");
+        assert!(avatar_img.width() <= 128 && avatar_img.height() <= 128);
+    }
+
+    #[test]
+    fn rejects_symlinks_in_sources_and_destination() {
+        let root = TempDir::new("symlink");
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).expect("create state dir");
+
+        let wallpaper = state.join("wallpaper.png");
+        let avatar = state.join("avatar.png");
+        let master_key = state.join("master.key");
+        write_png(&wallpaper, 64, 64, [20, 40, 60, 255]);
+        write_png(&avatar, 64, 64, [80, 100, 120, 255]);
+        fs::write(&master_key, "TOP_SECRET_MASTER_KEY").expect("write master.key");
+
+        let dst = root.path().join("public");
+
+        // 1. Reject symlinked wallpaper (pointing to /etc/passwd or even a valid PNG).
+        let wall_passwd = state.join("wall-passwd-link.png");
+        std::os::unix::fs::symlink("/etc/passwd", &wall_passwd).expect("symlink /etc/passwd");
+        assert!(export(
+            &dst,
+            sample_source(Some(wall_passwd), Some(avatar.clone())),
+            None
+        )
+        .is_err());
+
+        let wall_png_link = state.join("wall-png-link.png");
+        std::os::unix::fs::symlink(&wallpaper, &wall_png_link).expect("symlink wallpaper");
+        assert!(export(
+            &dst,
+            sample_source(Some(wall_png_link), Some(avatar.clone())),
+            None
+        )
+        .is_err());
+
+        // 2. Reject symlinked avatar (pointing to master.key or even a valid PNG).
+        let avatar_secret = state.join("avatar-secret-link.png");
+        std::os::unix::fs::symlink(&master_key, &avatar_secret).expect("symlink master.key");
+        assert!(export(
+            &dst,
+            sample_source(Some(wallpaper.clone()), Some(avatar_secret)),
+            None
+        )
+        .is_err());
+
+        let avatar_png_link = state.join("avatar-png-link.png");
+        std::os::unix::fs::symlink(&avatar, &avatar_png_link).expect("symlink avatar");
+        assert!(export(
+            &dst,
+            sample_source(Some(wallpaper.clone()), Some(avatar_png_link)),
+            None
+        )
+        .is_err());
+        assert!(
+            fs::read_dir(&dst).expect("read dst").next().is_none(),
+            "rejected symlink exports must not copy anything into dst"
+        );
+
+        // 3. Reject symlinked destination directory itself.
+        let real_dir = root.path().join("real-target");
+        DirBuilder::new()
+            .mode(0o755)
+            .create(&real_dir)
+            .expect("create real target");
+        let symlink_dst = root.path().join("dst-symlink");
+        std::os::unix::fs::symlink(&real_dir, &symlink_dst).expect("symlink dst");
+        assert!(export(
+            &symlink_dst,
+            sample_source(Some(wallpaper.clone()), Some(avatar.clone())),
+            None
+        )
+        .is_err());
+        assert!(verify(&symlink_dst).is_err());
+
+        // 4. Pre-placed symlink at dst/greeter.toml: verify rejects it, and export must never
+        // overwrite through the symlink (atomic rename replaces the link without touching victim).
+        let victim = root.path().join("victim.txt");
+        fs::write(&victim, "VICTIM_UNTOUCHED").expect("write victim");
+        let dst_bundle = dst.join(BUNDLE);
+        let _ = fs::remove_file(&dst_bundle);
+        std::os::unix::fs::symlink(&victim, &dst_bundle).expect("pre-place bundle symlink");
+        assert!(
+            verify(&dst).is_err(),
+            "verify must reject symlinked greeter.toml"
+        );
+        export(&dst, sample_source(Some(wallpaper), Some(avatar)), None)
+            .expect("atomic export replaces pre-placed symlink safely");
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim after export"),
+            "VICTIM_UNTOUCHED",
+            "export must not overwrite through pre-placed symlink"
+        );
+        assert!(
+            !fs::symlink_metadata(&dst_bundle)
+                .expect("bundle metadata")
+                .file_type()
+                .is_symlink(),
+            "greeter.toml must be a regular file after export"
+        );
+        verify(&dst).expect("verify succeeds on clean export");
+
+        // 5. Replacing an exported asset in dst with a symlink must fail verify.
+        let parsed: GreeterBundle =
+            toml::from_str(&fs::read_to_string(&dst_bundle).expect("read bundle"))
+                .expect("parse bundle");
+        let exported_wall = dst.join(parsed.wallpaper.expect("wallpaper name"));
+        fs::remove_file(&exported_wall).expect("remove exported wallpaper");
+        std::os::unix::fs::symlink(&master_key, &exported_wall)
+            .expect("replace wallpaper with symlink");
+        assert!(
+            verify(&dst).is_err(),
+            "verify must reject symlinked wallpaper asset"
+        );
+
+        // 6. Group/world writable target directory must be rejected by both export and verify.
+        let writable_dst = root.path().join("world-writable");
+        DirBuilder::new()
+            .mode(0o755)
+            .create(&writable_dst)
+            .expect("create writable dir");
+        fs::set_permissions(&writable_dst, fs::Permissions::from_mode(0o775)).expect("chmod 0775");
+        assert!(export(&writable_dst, sample_source(None, None), None).is_err());
+        assert!(verify(&writable_dst).is_err());
+    }
+}

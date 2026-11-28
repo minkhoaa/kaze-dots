@@ -541,9 +541,11 @@ test("rules: kaze-shell layer no_anim/blur, smart_gaps, and TUI drawer rules", f
     assert_true(#ws_rules >= 3, "smart_gaps + special workspace rules")
 
     local has_shell_no_anim, has_shell_blur = false, false
+    local shell_no_anim_rule = nil
     for _, l in ipairs(layers) do
         if l.name == "kaze-shell-no-anim" and l.no_anim == true then
             has_shell_no_anim = true
+            shell_no_anim_rule = l
         end
         if l.name == "kaze-shell-blur" and l.blur == true then
             has_shell_blur = true
@@ -551,6 +553,71 @@ test("rules: kaze-shell layer no_anim/blur, smart_gaps, and TUI drawer rules", f
     end
     assert_true(has_shell_no_anim, "kaze-shell-no-anim layer rule must be present")
     assert_true(has_shell_blur, "kaze-shell-blur layer rule must be present")
+    assert_true(
+        type(shell_no_anim_rule.match) == "table",
+        "kaze-shell-no-anim must declare match table"
+    )
+    assert_contains(
+        shell_no_anim_rule.match.namespace,
+        "kaze-overview-backdrop",
+        "kaze-overview-backdrop must be listed in kaze-shell-no-anim"
+    )
+
+    local settings_rule = by_name["kaze-settings"]
+    assert_true(settings_rule ~= nil, "kaze-settings window rule must be present")
+    assert_eq(settings_rule.match.class, "^kaze-settings$")
+    assert_eq(settings_rule.float, true, "kaze-settings must float")
+    assert_eq(settings_rule.center, true, "kaze-settings must center")
+    assert_eq(settings_rule.size, "980 680", "kaze-settings must use 980 680 size")
+end)
+
+test("kaze-doctor: reports compositor.detected, faulted plugins, and greeter-sync offline/headless", function()
+    with_stubs(function(_, stub, run)
+        stub("kaze-shell", [[
+case "${1:-}" in
+  doctor)
+    if [ "${TEST_GREETER_STATE:-ok}" = "warn" ]; then
+      printf '[WARN] greeter-sync: greeter bundle missing; run greeter-sync\n'
+    else
+      printf '[OK]   greeter-sync: public bundle ready\n'
+    fi
+    ;;
+  plugin)
+    if [ "${2:-}" = "list" ]; then
+      printf 'healthy-plug\t1.0.0\trunning\n'
+      printf 'broken-plug\t1.0.0\tfaulted\tboom\n'
+    fi
+    ;;
+  inspect)
+    printf '{"compositor":{"detected":"%s","socket_connected":true},"plugins":[{"id":"broken-plug","state":"faulted","reason":"boom"}]}\n' "${TEST_COMPOSITOR:-niri}"
+    ;;
+  config)
+    exit 0
+    ;;
+esac
+]])
+
+        local function capture_any(cmd)
+            local proc = assert(io.popen(cmd .. " 2>&1", "r"))
+            local out = proc:read("*a") or ""
+            proc:close()
+            return out
+        end
+
+        -- 1. Offline mode propagates greeter-sync WARN cleanly.
+        local warn_out = capture_any(run("kaze-doctor", "--offline --profile minimal", "TEST_GREETER_STATE=warn"))
+        assert_contains(warn_out, "[WARN] greeter-sync: greeter bundle missing; run greeter-sync\n")
+        assert_contains(warn_out, "[OK]   session: skipped live compositor/systemd/D-Bus checks (--offline)\n")
+
+        -- 2. Headless non-Hyprland session (empty HYPRLAND_INSTANCE_SIGNATURE) reports
+        -- greeter-sync OK, compositor.detected, and warns on faulted plugin without warning healthy plugins.
+        local out = capture_any(run("kaze-doctor", "--profile minimal", "TEST_GREETER_STATE=ok TEST_COMPOSITOR=niri"))
+        assert_contains(out, "[OK]   greeter-sync: public bundle ready\n")
+        assert_contains(out, "[OK]   compositor.detected: niri\n")
+        assert_contains(out, "[WARN] kaze-shell: broken-plug\t1.0.0\tfaulted\tboom\n")
+        assert_true(not out:find("[WARN] kaze-shell: healthy-plug", 1, true), "healthy plugin must not trigger WARN")
+        assert_contains(out, "[WARN] session: HYPRLAND_INSTANCE_SIGNATURE not set; skipped live session checks\n")
+    end)
 end)
 
 test("kaze.json: strict decode and deterministic encode", function()

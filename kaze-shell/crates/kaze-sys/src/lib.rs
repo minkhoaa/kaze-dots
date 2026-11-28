@@ -149,7 +149,11 @@ pub enum SysCommand {
         instance_id: String,
         command: String,
     },
-    PluginJob { id: String, ticket: u64, job: PluginJob },
+    PluginJob {
+        id: String,
+        ticket: u64,
+        job: PluginJob,
+    },
     CancelPluginJobs(Option<String>),
     Shutdown,
 }
@@ -594,7 +598,9 @@ fn run_sys_thread(
                         }
                     });
                 }
-                SysCommand::PluginJob { id, ticket, job } => plugin_jobs.submit(event_tx.clone(), id, ticket, job),
+                SysCommand::PluginJob { id, ticket, job } => {
+                    plugin_jobs.submit(event_tx.clone(), id, ticket, job)
+                }
                 SysCommand::CancelPluginJobs(id) => plugin_jobs.cancel(id.as_deref()),
                 SysCommand::Shutdown => break,
             }

@@ -521,8 +521,13 @@ impl Default for LauncherConfig {
             max_rows: 9,
             offset_y: 120,
             grid_mode: false,
-            providers: vec![LauncherProvider::Apps, LauncherProvider::Calculator,
-                LauncherProvider::Emoji, LauncherProvider::Panels, LauncherProvider::Wallpaper],
+            providers: vec![
+                LauncherProvider::Apps,
+                LauncherProvider::Calculator,
+                LauncherProvider::Emoji,
+                LauncherProvider::Panels,
+                LauncherProvider::Wallpaper,
+            ],
         }
     }
 }
@@ -1173,7 +1178,9 @@ pub struct PluginConfig {
 }
 
 impl Default for PluginConfig {
-    fn default() -> Self { Self { enabled: true } }
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

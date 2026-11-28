@@ -405,7 +405,10 @@ impl CanvasExtension {
         state: &AppState,
     ) -> Option<SurfaceSpec> {
         let items = self.matching_widgets(CanvasLayer::Desktop, mid, &out.name, is_primary);
-        let plugin_cards = state.plugin_ui.iter().filter_map(|(id, view)| Some((id, view.desktop.as_ref()?)))
+        let plugin_cards = state
+            .plugin_ui
+            .iter()
+            .filter_map(|(id, view)| Some((id, view.desktop.as_ref()?)))
             .take(if is_primary { 8 } else { 0 });
         if items.is_empty() && plugin_cards.clone().next().is_none() {
             return None;
@@ -453,13 +456,32 @@ impl CanvasExtension {
 
         let colors = state.palette.for_mode(state.theme_mode);
         for (i, (id, card)) in plugin_cards.enumerate() {
-            let rect = Rect::new((out.width - 280).max(10) as f32, 24.0 + i as f32 * 53.0, 240.0, 46.0);
-            commands.push(PaintCmd::RoundedRect { rect, radius: 10.0, fill: Some(colors.surface_container_color()),
-                stroke: Some(colors.outline_variant_color()), stroke_width: 1.0 });
-            commands.push(PaintCmd::RichText { rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
-                text: card.text.clone(), color: Color::from_hex_or(&card.color, colors.on_surface_color()),
-                size: 15.0, bold: false, align: TextAlign::Center, max_lines: 2 });
-            hit_targets.push(HitTarget { rect, id: format!("canvas:plugin:{id}") });
+            let rect = Rect::new(
+                (out.width - 280).max(10) as f32,
+                24.0 + i as f32 * 53.0,
+                240.0,
+                46.0,
+            );
+            commands.push(PaintCmd::RoundedRect {
+                rect,
+                radius: 10.0,
+                fill: Some(colors.surface_container_color()),
+                stroke: Some(colors.outline_variant_color()),
+                stroke_width: 1.0,
+            });
+            commands.push(PaintCmd::RichText {
+                rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
+                text: card.text.clone(),
+                color: Color::from_hex_or(&card.color, colors.on_surface_color()),
+                size: 15.0,
+                bold: false,
+                align: TextAlign::Center,
+                max_lines: 2,
+            });
+            hit_targets.push(HitTarget {
+                rect,
+                id: format!("canvas:plugin:{id}"),
+            });
             input_regions.push(rect);
         }
 
@@ -959,12 +981,20 @@ impl KazeExtension for CanvasExtension {
                 self.rebuild_and_sync(ctx);
                 DirtyFlags::CANVAS
             }
+            SystemEvent::PluginsChanged => {
+                let prev = self.cached_specs.clone();
+                self.rebuild_and_sync(ctx);
+                if self.cached_specs != prev {
+                    DirtyFlags::CANVAS
+                } else {
+                    DirtyFlags::NONE
+                }
+            }
             SystemEvent::OutputAdded(_)
             | SystemEvent::OutputUpdated(_)
             | SystemEvent::OutputRemoved { .. }
             | SystemEvent::CompositorSynced { .. }
             | SystemEvent::FocusedMonitorChanged { .. }
-            | SystemEvent::PluginsChanged
             | SystemEvent::ThemeChanged(_) => {
                 self.rebuild_and_sync(ctx);
                 DirtyFlags::CANVAS
@@ -1036,9 +1066,22 @@ impl KazeExtension for CanvasExtension {
             } if surface_id.starts_with(DESKTOP_ID_PREFIX) && *button == PointerButton::Left => {
                 let _ = (x, y);
                 if let Some(id) = target_id.strip_prefix("canvas:plugin:") {
-                    if let Some(card) = ctx.state.plugin_ui.get(id).and_then(|view| view.desktop.as_ref()) {
-                        let action = if card.action.is_empty() { "desktop_click".into() } else { card.action.clone() };
-                        ctx.push_action(ShellAction::PluginAction { id: id.into(), action, args: Vec::new() });
+                    if let Some(card) = ctx
+                        .state
+                        .plugin_ui
+                        .get(id)
+                        .and_then(|view| view.desktop.as_ref())
+                    {
+                        let action = if card.action.is_empty() {
+                            "desktop_click".into()
+                        } else {
+                            card.action.clone()
+                        };
+                        ctx.push_action(ShellAction::PluginAction {
+                            id: id.into(),
+                            action,
+                            args: Vec::new(),
+                        });
                     }
                 } else if let Some(wid) = target_id.strip_prefix("canvas:quick:") {
                     if let Some(w) = self.widgets.iter().find(|w| w.id == wid) {
@@ -1909,5 +1952,74 @@ mod tests {
         }
         assert_eq!(ext.surfaces().len(), 1);
         assert_eq!(ext.surfaces()[0].namespace, "kaze-canvas-DP-1");
+    }
+
+    #[test]
+    fn plugins_changed_skips_redraw_when_desktop_cards_are_unchanged() {
+        use kaze_core::plugin::{PluginCard, PluginUi};
+
+        let mut state = base_state();
+        let mut ext = CanvasExtension::new();
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_init(&mut ctx);
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::NONE
+            );
+        }
+
+        state.plugin_ui.insert(
+            "sample".into(),
+            PluginUi {
+                bar: Some(PluginCard {
+                    text: "bar-only".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::NONE
+            );
+        }
+
+        state.plugin_ui.insert(
+            "sample".into(),
+            PluginUi {
+                desktop: Some(PluginCard {
+                    text: "card-v1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::CANVAS
+            );
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::NONE
+            );
+        }
+
+        state.plugin_ui.clear();
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::CANVAS
+            );
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::NONE
+            );
+        }
     }
 }

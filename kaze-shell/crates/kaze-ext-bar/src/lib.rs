@@ -337,6 +337,9 @@ impl BarExtension {
 
     fn rebuild(&mut self, state: &AppState) {
         self.cached_specs.clear();
+        if !has_win_menu_actions(&state.capabilities) {
+            self.win_menu = None;
+        }
         let bars = self.effective_bars(state);
         if bars.is_empty() {
             return;
@@ -390,8 +393,9 @@ impl BarExtension {
 
         if let Some(ref menu) = self.win_menu {
             if let Some(output) = state.outputs.get(&menu.output_name) {
-                self.cached_specs
-                    .push(build_win_menu_surface(state, output, menu));
+                if let Some(spec) = build_win_menu_surface(state, output, menu) {
+                    self.cached_specs.push(spec);
+                }
             }
         }
     }
@@ -533,8 +537,17 @@ impl KazeExtension for BarExtension {
                 self.rebuild(ctx.state);
                 DirtyFlags::BAR
             }
+            SystemEvent::PluginsChanged => {
+                let prev = self.cached_specs.clone();
+                self.sync_springs(ctx.state, false);
+                self.rebuild(ctx.state);
+                if self.cached_specs != prev {
+                    DirtyFlags::BAR
+                } else {
+                    DirtyFlags::NONE
+                }
+            }
             SystemEvent::CompositorConnectionChanged { .. }
-            | SystemEvent::PluginsChanged
             | SystemEvent::ClockTick(_)
             | SystemEvent::NetworkChanged(_)
             | SystemEvent::BluetoothChanged(_)
@@ -639,7 +652,9 @@ impl KazeExtension for BarExtension {
                         }
                         "winmenu:close" => {
                             if let Some(ref m) = self.win_menu {
-                                ctx.push_action(ShellAction::Wm(WmAction::Close(m.window_addr.clone())));
+                                ctx.push_action(ShellAction::Wm(WmAction::Close(
+                                    m.window_addr.clone(),
+                                )));
                             }
                         }
                         _ => {}
@@ -660,12 +675,31 @@ impl KazeExtension for BarExtension {
 
                 if let Some(id) = target_id.strip_prefix("plugin:") {
                     match button {
-                        PointerButton::Middle => ctx.push_action(ShellAction::SettingsOpen("system".into())),
+                        PointerButton::Middle => {
+                            ctx.push_action(ShellAction::SettingsOpen("system".into()))
+                        }
                         PointerButton::Left | PointerButton::Right => {
-                            if let Some(card) = ctx.state.plugin_ui.get(id).and_then(|view| view.bar.as_ref()) {
-                                let action = if card.action.is_empty() { "bar_click".into() } else { card.action.clone() };
-                                let button = if *button == PointerButton::Left { "left" } else { "right" };
-                                ctx.push_action(ShellAction::PluginAction { id: id.into(), action, args: vec![button.into()] });
+                            if let Some(card) = ctx
+                                .state
+                                .plugin_ui
+                                .get(id)
+                                .and_then(|view| view.bar.as_ref())
+                            {
+                                let action = if card.action.is_empty() {
+                                    "bar_click".into()
+                                } else {
+                                    card.action.clone()
+                                };
+                                let button = if *button == PointerButton::Left {
+                                    "left"
+                                } else {
+                                    "right"
+                                };
+                                ctx.push_action(ShellAction::PluginAction {
+                                    id: id.into(),
+                                    action,
+                                    args: vec![button.into()],
+                                });
                             }
                         }
                     }
@@ -685,7 +719,9 @@ impl KazeExtension for BarExtension {
                 if let Some(addr) = target_id.strip_prefix("taskbar:win:") {
                     match button {
                         PointerButton::Left => {
-                            if ctx.state.capabilities.window_minimize && ctx.state.active_window_address.as_deref() == Some(addr) {
+                            if ctx.state.capabilities.window_minimize
+                                && ctx.state.active_window_address.as_deref() == Some(addr)
+                            {
                                 ctx.push_action(ShellAction::Wm(WmAction::Minimize(addr.into())));
                             } else {
                                 ctx.push_action(ShellAction::Wm(WmAction::Focus(addr.into())));
@@ -800,6 +836,13 @@ impl KazeExtension for BarExtension {
                     }
                     "active_window" => {
                         if *button == PointerButton::Right {
+                            if !has_win_menu_actions(&ctx.state.capabilities) {
+                                if self.win_menu.take().is_some() {
+                                    self.rebuild(ctx.state);
+                                    return DirtyFlags::BAR;
+                                }
+                                return DirtyFlags::NONE;
+                            }
                             if let Some(w) = ctx.state.active_window() {
                                 if self.win_menu.is_some() {
                                     self.win_menu = None;
@@ -964,14 +1007,25 @@ impl KazeExtension for BarExtension {
                 let mag = if modifiers.shift { 1 } else { 5 };
                 let step = if *delta_y < 0.0 { mag } else { -mag };
                 if let Some(id) = target_id.strip_prefix("plugin:") {
-                    ctx.push_action(ShellAction::PluginAction { id: id.into(), action: "bar_scroll".into(), args: vec![delta_y.to_string()] });
+                    ctx.push_action(ShellAction::PluginAction {
+                        id: id.into(),
+                        action: "bar_scroll".into(),
+                        args: vec![delta_y.to_string()],
+                    });
                 } else if target_id == "vol" {
                     ctx.push_action(ShellAction::AudioStepVolume(step));
                 } else if target_id == "brightness" {
                     ctx.push_action(ShellAction::BacklightStep(step));
                 } else if target_id.starts_with("ws:") {
-                    let output = surface_id.rsplit(':').next().unwrap_or_default().to_string();
-                    ctx.push_action(ShellAction::Wm(WmAction::CycleWorkspace { output, forward: *delta_y > 0.0 }));
+                    let output = surface_id
+                        .rsplit(':')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    ctx.push_action(ShellAction::Wm(WmAction::CycleWorkspace {
+                        output,
+                        forward: *delta_y > 0.0,
+                    }));
                 }
                 DirtyFlags::NONE
             }
@@ -1245,8 +1299,12 @@ fn resolve_bar_layer(
 fn collect_workspaces(state: &AppState, output_name: &str) -> Vec<(i32, bool, bool)> {
     let active_ws = state.active_workspace_for_output(output_name);
     if state.compositor != CompositorKind::Hyprland {
-        return state.workspaces.iter().filter(|ws| ws.monitor.is_empty() || ws.monitor == output_name)
-            .map(|ws| (ws.id, ws.id == active_ws, ws.windows > 0 || ws.urgent)).collect();
+        return state
+            .workspaces
+            .iter()
+            .filter(|ws| ws.monitor.is_empty() || ws.monitor == output_name)
+            .map(|ws| (ws.id, ws.id == active_ws, ws.windows > 0 || ws.urgent))
+            .collect();
     }
     let mut entries: BTreeMap<i32, bool> = BTreeMap::new();
     for id in 1..=(state.config.bar.persistent_workspaces as i32) {
@@ -1276,7 +1334,13 @@ fn collect_workspaces(state: &AppState, output_name: &str) -> Vec<(i32, bool, bo
 
 fn workspace_label(state: &AppState, id: i32) -> String {
     if state.compositor != CompositorKind::Hyprland {
-        if let Some(name) = state.workspaces.iter().find(|ws| ws.id == id).map(|ws| ws.name.as_str()).filter(|name| !name.is_empty()) {
+        if let Some(name) = state
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == id)
+            .map(|ws| ws.name.as_str())
+            .filter(|name| !name.is_empty())
+        {
             return name.chars().take(4).collect();
         }
     }
@@ -1297,9 +1361,17 @@ fn collect_slot_visuals(
 
 fn collect_end_slots(state: &AppState, bar: &EffectiveBar, output: &str) -> Vec<WidgetVisual> {
     let mut slots = collect_slot_visuals(state, &bar.end_slots, output);
-    for (id, _) in state.plugin_ui.iter().filter(|(_, view)| view.bar.is_some()).take(8) {
+    for (id, _) in state
+        .plugin_ui
+        .iter()
+        .filter(|(_, view)| view.bar.is_some())
+        .take(8)
+    {
         let slot = format!("plugin:{id}");
-        if ![&bar.start_slots, &bar.center_slots, &bar.end_slots].into_iter().any(|slots| slots.contains(&slot)) {
+        if ![&bar.start_slots, &bar.center_slots, &bar.end_slots]
+            .into_iter()
+            .any(|slots| slots.contains(&slot))
+        {
             slots.extend(build_widget_visuals(state, &slot, output));
         }
     }
@@ -2314,7 +2386,11 @@ fn build_swiss_bar_surface(
             });
             cur_x += 14.0;
         }
-        let label = if state.compositor == CompositorKind::Hyprland { format!("{ws_id:02}") } else { workspace_label(state, *ws_id) };
+        let label = if state.compositor == CompositorKind::Hyprland {
+            format!("{ws_id:02}")
+        } else {
+            workspace_label(state, *ws_id)
+        };
         let cell_w = 24.0f32;
         let rect = Rect::new(cur_x, 0.0, cell_w, bh - 1.0);
         let color = if *focused {
@@ -2482,11 +2558,15 @@ fn build_swiss_bar_surface(
     }
 }
 
+fn has_win_menu_actions(caps: &kaze_core::compositor::CompositorCapabilities) -> bool {
+    caps.window_fullscreen || caps.window_float || caps.window_pin || caps.window_close
+}
+
 fn build_win_menu_surface(
     state: &AppState,
     output: &OutputInfo,
     menu: &WinMenuState,
-) -> SurfaceSpec {
+) -> Option<SurfaceSpec> {
     let colors = state.palette.for_mode(state.theme_mode);
     let bg = colors.surface_color().with_opacity(0.96);
     let border = colors.outline_variant_color();
@@ -2516,7 +2596,13 @@ fn build_win_menu_surface(
         ),
         (caps.window_pin, "winmenu:pin", "Toggle Pin", primary),
         (caps.window_close, "winmenu:close", "Close Window", error),
-    ].into_iter().filter(|(supported, ..)| *supported).collect();
+    ]
+    .into_iter()
+    .filter(|(supported, ..)| *supported)
+    .collect();
+    if items.is_empty() {
+        return None;
+    }
     let row_h = 28.0f32;
     let h = 12 + (items.len() as u32) * 28;
     let mut commands = Vec::new();
@@ -2579,7 +2665,7 @@ fn build_win_menu_surface(
         ),
     };
 
-    SurfaceSpec {
+    Some(SurfaceSpec {
         id: "bar:winmenu".to_string(),
         namespace: "kaze-bar-menu".to_string(),
         output: Some(output.name.clone()),
@@ -2600,7 +2686,7 @@ fn build_win_menu_surface(
         input_regions: None,
         ime_cursor_rect: None,
         track_pointer_motion: false,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -2675,10 +2761,7 @@ mod tests {
             },
             &mut ctx,
         );
-        assert_eq!(
-            ctx.actions,
-            vec![ShellAction::Wm(WmAction::Workspace(3))]
-        );
+        assert_eq!(ctx.actions, vec![ShellAction::Wm(WmAction::Workspace(3))]);
 
         ctx.actions.clear();
         ext.on_event(
@@ -2863,6 +2946,10 @@ mod tests {
         cfg.bar.position = BarPosition::Top;
         cfg.bar.start_slots = vec!["active_window".into()];
         let mut state = AppState::new(cfg);
+        state.capabilities.window_fullscreen = true;
+        state.capabilities.window_float = true;
+        state.capabilities.window_pin = true;
+        state.capabilities.window_close = true;
         state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
         state.windows.push(WindowGeometry {
             address: "0xdead".into(),
@@ -2889,7 +2976,77 @@ mod tests {
                 &mut ctx,
             );
         }
-        assert!(ext.surfaces().iter().any(|s| s.id == "bar:winmenu"));
+        let menu = ext
+            .surfaces()
+            .into_iter()
+            .find(|s| s.id == "bar:winmenu")
+            .expect("winmenu surface");
+        assert_eq!(menu.hit_targets.len(), 4);
+    }
+
+    #[test]
+    fn active_window_right_click_skips_empty_menu_and_hides_when_capabilities_drop() {
+        let mut cfg = Config::default();
+        cfg.bar.position = BarPosition::Top;
+        cfg.bar.start_slots = vec!["active_window".into()];
+        let mut state = AppState::new(cfg);
+        state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+        state.windows.push(WindowGeometry {
+            address: "0xdead".into(),
+            title: "Editor".into(),
+            class: "foot".into(),
+            focused: true,
+            ..WindowGeometry::default()
+        });
+        state.active_window_address = Some("0xdead".into());
+
+        let mut ext = BarExtension::new();
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_init(&mut ctx);
+            ext.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: "bar:DP-1".into(),
+                    target_id: "active_window".into(),
+                    button: PointerButton::Right,
+                },
+                &mut ctx,
+            );
+        }
+        assert!(ext.win_menu.is_none());
+        assert!(!ext.surfaces().iter().any(|s| s.id == "bar:winmenu"));
+
+        state.capabilities.window_close = true;
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: "bar:DP-1".into(),
+                    target_id: "active_window".into(),
+                    button: PointerButton::Right,
+                },
+                &mut ctx,
+            );
+        }
+        let menu = ext
+            .surfaces()
+            .into_iter()
+            .find(|s| s.id == "bar:winmenu")
+            .expect("winmenu opens when one capability is supported");
+        assert_eq!(menu.hit_targets.len(), 1);
+        assert_eq!(menu.hit_targets[0].id, "winmenu:close");
+
+        // Runtime disconnect resets capabilities: bar:winmenu must not emit a 176x12 empty layer.
+        state.capabilities = Default::default();
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(
+                &SystemEvent::CompositorConnectionChanged { connected: false },
+                &mut ctx,
+            );
+        }
+        assert!(ext.win_menu.is_none());
+        assert!(!ext.surfaces().iter().any(|s| s.id == "bar:winmenu"));
     }
 
     #[test]
@@ -3164,5 +3321,73 @@ mod tests {
             .rect
             .w;
         assert!((final_w - collapsed_w).abs() < 1.0);
+    }
+
+    #[test]
+    fn plugins_changed_skips_redraw_when_bar_cards_are_unchanged() {
+        use kaze_core::plugin::{PluginCard, PluginUi};
+
+        let mut state = AppState::new(Config::default());
+        state
+            .outputs
+            .insert("Virtual-1".into(), virtual_out("Virtual-1"));
+        let mut ext = BarExtension::new();
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_init(&mut ctx);
+        }
+
+        state.plugin_ui.insert(
+            "sample".into(),
+            PluginUi {
+                desktop: Some(PluginCard {
+                    text: "desktop-only".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::NONE
+            );
+        }
+
+        state.plugin_ui.insert(
+            "sample".into(),
+            PluginUi {
+                bar: Some(PluginCard {
+                    text: "bar-v1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::BAR
+            );
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::NONE
+            );
+        }
+
+        state.plugin_ui.clear();
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::BAR
+            );
+            assert_eq!(
+                ext.on_event(&SystemEvent::PluginsChanged, &mut ctx),
+                DirtyFlags::NONE
+            );
+        }
     }
 }

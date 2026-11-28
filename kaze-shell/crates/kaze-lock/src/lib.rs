@@ -448,12 +448,24 @@ impl LockWorkerState {
             }
             flags.join("  •  ")
         };
-        paint_auth(&mut commands, AuthView {
-            width: lw, height: lh, corner_radius: 20.0, dx: shake_dx, clock: self.clock,
-            display_name, initials: &self.initials, avatar: self.avatar_premul.as_ref(),
-            input: &self.input, placeholder, message: &status_text, error: self.error_message.is_some(),
-            colors: &kaze_core::greeter::GreeterColors::default(),
-        });
+        paint_auth(
+            &mut commands,
+            AuthView {
+                width: lw,
+                height: lh,
+                corner_radius: 20.0,
+                dx: shake_dx,
+                clock: self.clock,
+                display_name,
+                initials: &self.initials,
+                avatar: self.avatar_premul.as_ref(),
+                input: &self.input,
+                placeholder,
+                message: &status_text,
+                error: self.error_message.is_some(),
+                colors: &kaze_core::greeter::GreeterColors::default(),
+            },
+        );
 
         SurfaceSpec {
             id: "lock:screen".into(),

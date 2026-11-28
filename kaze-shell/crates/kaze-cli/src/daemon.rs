@@ -4,13 +4,13 @@ mod settings;
 mod theming;
 mod wallpaper;
 
-use compositor::WmRuntime;
 use calloop::channel;
 use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
+use compositor::WmRuntime;
 use kaze_core::desktop::scan_applications;
 use kaze_core::layout::{layout_state_path, load_persisted_preset, save_persisted_preset};
 use kaze_core::solar::evaluate_solar_now;
@@ -298,6 +298,7 @@ impl Daemon {
                 }
             }
             SystemEvent::CompositorConnectionChanged { connected } => {
+                self.state.compositor_connected = *connected;
                 self.state.hypr_connected = *connected && self.state.compositor == WmKind::Hyprland;
             }
             SystemEvent::WaylandCompositorChanged => {
@@ -431,7 +432,9 @@ impl Daemon {
             }
             SystemEvent::OfflineModeChanged(offline) => {
                 self.state.offline_mode = *offline;
-                if *offline { self.cancel_plugin_jobs(None); }
+                if *offline {
+                    self.cancel_plugin_jobs(None);
+                }
                 let _ = self.plugin_command(PluginCommand::Offline(*offline));
                 self.sync_wave2_services();
             }
@@ -590,7 +593,16 @@ impl Daemon {
             }
             SystemEvent::SettingsThumbnails { .. } => self.finish_settings_thumbnails(),
             SystemEvent::SettingsDiagnostics(_) => self.finish_settings_doctor(),
-            SystemEvent::PluginJobDone { id, ticket, action, response } => self.plugin_job_done(id, *ticket, action, response),
+            SystemEvent::SettingsToolDone {
+                refresh_plugins,
+                error,
+            } => self.finish_settings_tool(*refresh_plugins, error.clone()),
+            SystemEvent::PluginJobDone {
+                id,
+                ticket,
+                action,
+                response,
+            } => self.plugin_job_done(id, *ticket, action, response),
             SystemEvent::PluginsChanged | SystemEvent::PluginMatches { .. } => {}
             SystemEvent::SettingsOpenRequested { .. }
             | SystemEvent::SurfaceResized { .. }
@@ -1016,9 +1028,14 @@ impl Daemon {
                 ShellAction::SettingsUndo => self.undo_settings(),
                 ShellAction::SettingsRefreshStatus => self.sync_settings_status(None),
                 ShellAction::SettingsDoctor => self.run_settings_doctor(),
+                ShellAction::SettingsRunTool { args } => self.run_settings_tool(args),
                 ShellAction::SettingsLoadThumbnails(path) => self.load_settings_thumbnails(path),
-                ShellAction::PluginAction { id, action, args } => { let _ = self.plugin_command(PluginCommand::Action { id, action, args }); }
-                ShellAction::PluginSearch { id, query } => { let _ = self.plugin_command(PluginCommand::Search { id, query }); }
+                ShellAction::PluginAction { id, action, args } => {
+                    let _ = self.plugin_command(PluginCommand::Action { id, action, args });
+                }
+                ShellAction::PluginSearch { id, query } => {
+                    let _ = self.plugin_command(PluginCommand::Search { id, query });
+                }
                 ShellAction::SettingsRunCommand { cmd, args } => {
                     if cmd == "overview-backdrop" {
                         self.set_overview_backdrop(!self.ui.overview_backdrop_enabled());
@@ -1657,10 +1674,14 @@ impl Daemon {
                 self.state.locale = new_locale;
                 self.state.effective_font_scale = new_font_scale;
                 if offline_changed {
-                    if offline { self.cancel_plugin_jobs(None); }
+                    if offline {
+                        self.cancel_plugin_jobs(None);
+                    }
                     let _ = self.plugin_command(PluginCommand::Offline(offline));
                 }
-                if plugin_mode_changed { self.schedule_plugin_refresh(); }
+                if plugin_mode_changed {
+                    self.schedule_plugin_refresh();
+                }
                 if layout_changed {
                     self.apply_layout_preset(self.state.config.layout.preset, false)?;
                 }
@@ -1843,8 +1864,13 @@ impl Daemon {
         }
 
         let resp = match req.cmd.as_str() {
-            "plugin" | "plugins-list" | "plugins-reload" | "plugins-refresh" => self.plugin_ipc(&req.cmd, &req.args),
-            "greeter-source" if req.args.is_empty() => IpcResponse::ok_data("public greeter inputs", serde_json::json!(kaze_greeter::SyncSource::from_state(&self.state))),
+            "plugin" | "plugins-list" | "plugins-reload" | "plugins-refresh" => {
+                self.plugin_ipc(&req.cmd, &req.args)
+            }
+            "greeter-source" if req.args.is_empty() => IpcResponse::ok_data(
+                "public greeter inputs",
+                serde_json::json!(kaze_greeter::SyncSource::from_state(&self.state)),
+            ),
             "ping" => IpcResponse::ok("pong"),
             "workspace-switch" | "window-focus" | "window-close" => {
                 let action = match req.args.as_slice() {
@@ -1852,8 +1878,9 @@ impl Daemon {
                         .parse::<i32>()
                         .ok()
                         .filter(|id| {
-                            *id > 0 && (self.state.compositor == WmKind::Hyprland
-                                || self.state.workspaces.iter().any(|ws| ws.id == *id))
+                            *id > 0
+                                && (self.state.compositor == WmKind::Hyprland
+                                    || self.state.workspaces.iter().any(|ws| ws.id == *id))
                         })
                         .map(WmAction::Workspace),
                     [address] if self.state.windows.iter().any(|w| w.address == *address) => {
@@ -1862,7 +1889,7 @@ impl Daemon {
                         } else {
                             WmAction::Close(address.clone())
                         })
-                    },
+                    }
                     _ => None,
                 };
                 match action.map(|action| self.perform_wm_action(action)) {
@@ -2391,7 +2418,8 @@ impl Daemon {
                 });
                 data["overview_backdrop"] = serde_json::json!(self.ui.overview_backdrop_enabled());
                 data["template_status"] = serde_json::json!(self.theme_jobs.statuses());
-                data["plugins"] = serde_json::json!(self.state.plugin_info.values().collect::<Vec<_>>());
+                data["plugins"] =
+                    serde_json::json!(self.state.plugin_info.values().collect::<Vec<_>>());
                 data["compositor"] = serde_json::json!({
                     "detected": self.state.compositor,
                     "socket_connected": self.wm.connected,
@@ -2651,7 +2679,12 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     let app_dirs = launcher_desktop::existing_watch_dirs();
     let (fs_tx, fs_rx) = channel::channel::<WatchNotice>();
     let watched_config_target: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
-    let plugin_store = PluginStore::from_env().and_then(|store| { store.prepare()?; Ok(store) }).ok();
+    let plugin_store = PluginStore::from_env()
+        .and_then(|store| {
+            store.prepare()?;
+            Ok(store)
+        })
+        .ok();
     let fs_watcher = start_shared_watcher(
         &config_path,
         settings_path.as_deref(),
@@ -2802,9 +2835,13 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         })
         .map_err(|e| format!("failed inserting theme channel: {e}"))?;
 
-    loop_handle.insert_source(plugin_rx, |event, _, daemon| {
-        if let channel::Event::Msg(result) = event { daemon.accept_plugin_event(result); }
-    }).map_err(|e| format!("failed inserting plugin channel: {e}"))?;
+    loop_handle
+        .insert_source(plugin_rx, |event, _, daemon| {
+            if let channel::Event::Msg(result) = event {
+                daemon.accept_plugin_event(result);
+            }
+        })
+        .map_err(|e| format!("failed inserting plugin channel: {e}"))?;
 
     // 1. Signals: clean shutdown on SIGTERM/SIGINT + child reaping on SIGCHLD (0 zombies).
     loop_handle
@@ -2893,7 +2930,9 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         daemon.dispatch_system_event(ev);
     }
     daemon.init_extensions();
-    if daemon.plugins.store.is_some() { let _ = daemon.refresh_plugins(None); }
+    if daemon.plugins.store.is_some() {
+        let _ = daemon.refresh_plugins(None);
+    }
     daemon.sync_solar_schedule(false);
     daemon.sync_wave2_services();
     daemon.connect_compositor();
@@ -2983,10 +3022,12 @@ fn start_shared_watcher(
                 if plugin_dir_owned.as_ref().is_some_and(|root| {
                     path.strip_prefix(root).is_ok_and(|path| {
                         let mut parts = path.components();
-                        parts.next().is_some_and(|first| !first.as_os_str().as_encoded_bytes().starts_with(b"."))
-                            && (path == Path::new("enabled.toml") || path.components().count() == 1
-                                || path.extension().is_some_and(|ext| ext == "luau")
-                                || path.file_name().is_some_and(|file| file == "plugin.toml"))
+                        parts.next().is_some_and(|first| {
+                            !first.as_os_str().as_encoded_bytes().starts_with(b".")
+                        }) && (path == Path::new("enabled.toml")
+                            || path.components().count() == 1
+                            || path.extension().is_some_and(|ext| ext == "luau")
+                            || path.file_name().is_some_and(|file| file == "plugin.toml"))
                     })
                 }) {
                     let _ = tx.send(WatchNotice::Plugins);
@@ -3022,6 +3063,8 @@ fn start_shared_watcher(
     for dir in app_dirs {
         let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
     }
-    if let Some(dir) = plugin_dir { let _ = watcher.watch(dir, RecursiveMode::Recursive); }
+    if let Some(dir) = plugin_dir {
+        let _ = watcher.watch(dir, RecursiveMode::Recursive);
+    }
     Some(watcher)
 }

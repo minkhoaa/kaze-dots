@@ -113,7 +113,9 @@ pub fn build_widget_visuals(
     };
 
     if let Some(id) = slot_id.strip_prefix("plugin:") {
-        let Some(card) = state.plugin_ui.get(id).and_then(|view| view.bar.as_ref()) else { return Vec::new(); };
+        let Some(card) = state.plugin_ui.get(id).and_then(|view| view.bar.as_ref()) else {
+            return Vec::new();
+        };
         let mut widget = make_base(slot_id.into(), parse_icon_kind(&card.icon));
         widget.label = Some(card.text.chars().take(28).collect());
         if let Some(color) = Color::from_hex(&card.color) {

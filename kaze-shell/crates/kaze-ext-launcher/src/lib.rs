@@ -259,15 +259,31 @@ impl LauncherExtension {
     fn refresh_plugin_query(&mut self, ctx: &mut ShellContext) {
         let input = self.effective_query();
         let query = if self.mode == LauncherMode::Apps {
-            let (prefix, query) = input.trim().split_once(char::is_whitespace).unwrap_or((input.trim(), ""));
-            ctx.state.plugin_ui.iter().find_map(|(id, view)| (view.prefix.as_deref() == Some(prefix))
-                .then(|| (id.clone(), query.trim().chars().take(256).collect::<String>())))
-        } else { None };
-        if self.plugin_query == query { return; }
+            let (prefix, query) = input
+                .trim()
+                .split_once(char::is_whitespace)
+                .unwrap_or((input.trim(), ""));
+            ctx.state.plugin_ui.iter().find_map(|(id, view)| {
+                (view.prefix.as_deref() == Some(prefix)).then(|| {
+                    (
+                        id.clone(),
+                        query.trim().chars().take(256).collect::<String>(),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        if self.plugin_query == query {
+            return;
+        }
         self.plugin_matches.clear();
         self.plugin_query = query;
         if let Some((id, query)) = &self.plugin_query {
-            ctx.push_action(ShellAction::PluginSearch { id: id.clone(), query: query.clone() });
+            ctx.push_action(ShellAction::PluginSearch {
+                id: id.clone(),
+                query: query.clone(),
+            });
         }
     }
 
@@ -297,11 +313,20 @@ impl LauncherExtension {
             LauncherMode::Apps => {
                 let enabled = |provider| state.config.launcher.providers.contains(&provider);
                 if let Some((id, _)) = &self.plugin_query {
-                    self.filtered.extend(self.plugin_matches.iter().map(|card| FilteredItem {
-                        kind: ItemKind::Plugin { id: id.clone(), action: card.action.clone() },
-                        title: card.text.clone(), subtitle: card.tooltip.clone(), score: 0,
-                    }));
-                } else if let Some(sub) = trimmed.strip_prefix("/emoji").filter(|_| enabled(LauncherProvider::Emoji)) {
+                    self.filtered
+                        .extend(self.plugin_matches.iter().map(|card| FilteredItem {
+                            kind: ItemKind::Plugin {
+                                id: id.clone(),
+                                action: card.action.clone(),
+                            },
+                            title: card.text.clone(),
+                            subtitle: card.tooltip.clone(),
+                            score: 0,
+                        }));
+                } else if let Some(sub) = trimmed
+                    .strip_prefix("/emoji")
+                    .filter(|_| enabled(LauncherProvider::Emoji))
+                {
                     for (entry, score) in search_emojis(sub.trim(), &self.recent_emojis) {
                         self.filtered.push(FilteredItem {
                             kind: ItemKind::Emoji(entry.glyph.to_string()),
@@ -310,7 +335,10 @@ impl LauncherExtension {
                             score,
                         });
                     }
-                } else if let Some(sub) = trimmed.strip_prefix("/pan").filter(|_| enabled(LauncherProvider::Panels)) {
+                } else if let Some(sub) = trimmed
+                    .strip_prefix("/pan")
+                    .filter(|_| enabled(LauncherProvider::Panels))
+                {
                     let sub_q = sub.trim();
                     for p in PANELS {
                         let title = match state.locale {
@@ -327,7 +355,10 @@ impl LauncherExtension {
                         }
                     }
                     self.filtered.sort_by_key(|a| std::cmp::Reverse(a.score));
-                } else if let Some(sub) = trimmed.strip_prefix("/wall").filter(|_| enabled(LauncherProvider::Wallpaper)) {
+                } else if let Some(sub) = trimmed
+                    .strip_prefix("/wall")
+                    .filter(|_| enabled(LauncherProvider::Wallpaper))
+                {
                     self.ensure_wallpapers_loaded(state);
                     let sub_q = sub.trim();
                     for wp in &self.wallpapers {
@@ -346,7 +377,8 @@ impl LauncherExtension {
                     }
                     self.filtered.sort_by_key(|a| std::cmp::Reverse(a.score));
                 } else {
-                    if enabled(LauncherProvider::Calculator) && looks_like_math_expression(trimmed) {
+                    if enabled(LauncherProvider::Calculator) && looks_like_math_expression(trimmed)
+                    {
                         let calc = evaluate_calculator(trimmed, state.offline_mode);
                         self.filtered.push(FilteredItem {
                             kind: ItemKind::Calc {
@@ -362,7 +394,10 @@ impl LauncherExtension {
                             score: 10_000,
                         });
                     }
-                    if enabled(LauncherProvider::Apps) && !trimmed.starts_with('=') && !trimmed.starts_with("/calc") {
+                    if enabled(LauncherProvider::Apps)
+                        && !trimmed.starts_with('=')
+                        && !trimmed.starts_with("/calc")
+                    {
                         for (index, app) in self.apps.iter().enumerate() {
                             if !self.category.matches_app(app) {
                                 continue;
@@ -542,7 +577,12 @@ impl LauncherExtension {
             }
             ItemKind::Plugin { id, action } => {
                 ctx.push_action(ShellAction::PluginAction {
-                    id, action: if action.is_empty() { "launcher_activate".into() } else { action },
+                    id,
+                    action: if action.is_empty() {
+                        "launcher_activate".into()
+                    } else {
+                        action
+                    },
                     args: vec![chosen.title],
                 });
                 self.close_cancel(ctx)
@@ -851,7 +891,13 @@ impl KazeExtension for LauncherExtension {
                 self.rebuild(ctx.state);
                 DirtyFlags::LAUNCHER
             }
-            SystemEvent::PluginMatches { id, query, items } if self.is_open() && self.plugin_query.as_ref().is_some_and(|(i, q)| id == i && query == q) => {
+            SystemEvent::PluginMatches { id, query, items }
+                if self.is_open()
+                    && self
+                        .plugin_query
+                        .as_ref()
+                        .is_some_and(|(i, q)| id == i && query == q) =>
+            {
                 self.plugin_matches.clone_from(items);
                 self.refilter(ctx.state);
                 self.rebuild(ctx.state);
@@ -889,7 +935,9 @@ impl KazeExtension for LauncherExtension {
                     return self.close_cancel(ctx);
                 }
                 if self.is_open() {
-                    if matches!(event, SystemEvent::ConfigReloaded) && matches!(self.mode, LauncherMode::Apps) {
+                    if matches!(event, SystemEvent::ConfigReloaded)
+                        && matches!(self.mode, LauncherMode::Apps)
+                    {
                         self.grid_mode = ctx.state.config.launcher.grid_mode;
                     }
                     self.refilter(ctx.state);

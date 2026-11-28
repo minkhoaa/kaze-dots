@@ -31,6 +31,7 @@ impl Niri {
 struct Ids {
     next: i32,
     by_wire: BTreeMap<u64, i32>,
+    workspaces: Vec<(u64, String, String)>,
 }
 
 impl CompositorBackend for Niri {
@@ -71,7 +72,7 @@ impl CompositorBackend for Niri {
         };
         request(&self.path, json!({"Action":action})).map(|_| true)
     }
-    fn perform(&self, action: &WmAction, _: &[WorkspaceState]) -> Result<bool, String> {
+    fn perform(&self, action: &WmAction, workspaces: &[WorkspaceState]) -> Result<bool, String> {
         let id = |address: &str| {
             address
                 .strip_prefix("niri:")
@@ -81,12 +82,50 @@ impl CompositorBackend for Niri {
         let action = match action {
             WmAction::Workspace(id) => {
                 let ids = self.ids.borrow();
-                let raw = ids
+                if let Some(raw) = ids
                     .by_wire
                     .iter()
-                    .find_map(|(raw, mapped)| (mapped == id).then_some(raw))
-                    .ok_or("unknown Niri workspace")?;
-                json!({"FocusWorkspace":{"reference":{"Id":raw}}})
+                    .find_map(|(raw, mapped)| (mapped == id).then_some(*raw))
+                {
+                    json!({"FocusWorkspace":{"reference":{"Id":raw}}})
+                } else {
+                    let ws = workspaces
+                        .iter()
+                        .find(|ws| ws.id == *id)
+                        .ok_or("unknown Niri workspace")?;
+                    if ws.name.is_empty() {
+                        return Err("unknown Niri workspace".into());
+                    }
+                    if ws.name.chars().any(char::is_control) {
+                        return Err("invalid workspace name".into());
+                    }
+                    let by_monitor = (!ws.monitor.is_empty())
+                        .then(|| {
+                            let mut matches = ids.workspaces.iter().filter(|(_, name, monitor)| {
+                                name == &ws.name && monitor == &ws.monitor
+                            });
+                            matches
+                                .next()
+                                .filter(|_| matches.next().is_none())
+                                .map(|(raw, _, _)| *raw)
+                        })
+                        .flatten();
+                    let by_name = || {
+                        let mut matches = ids
+                            .workspaces
+                            .iter()
+                            .filter(|(_, name, _)| name == &ws.name);
+                        matches
+                            .next()
+                            .filter(|_| matches.next().is_none())
+                            .map(|(raw, _, _)| *raw)
+                    };
+                    if let Some(raw) = by_monitor.or_else(by_name) {
+                        json!({"FocusWorkspace":{"reference":{"Id":raw}}})
+                    } else {
+                        json!({"FocusWorkspace":{"reference":{"Name":ws.name}}})
+                    }
+                }
             }
             WmAction::CycleWorkspace { forward: true, .. } => json!({"FocusWorkspaceDown":{}}),
             WmAction::CycleWorkspace { forward: false, .. } => json!({"FocusWorkspaceUp":{}}),
@@ -285,6 +324,7 @@ impl State {
     fn snapshot(&self, ids: &mut Ids) -> Snapshot {
         ids.by_wire
             .retain(|raw, _| self.workspaces.iter().any(|ws| *raw == ws.id));
+        ids.workspaces.clear();
         let mut snap = Snapshot::default();
         let mut ordered: Vec<_> = self.workspaces.iter().collect();
         ordered.sort_by_key(|ws| (ws.output.as_deref(), ws.idx));
@@ -294,12 +334,14 @@ impl State {
                 ids.next
             });
             let monitor = ws.output.as_deref().unwrap_or("");
+            let name = ws.name.clone().unwrap_or_else(|| ws.idx.to_string());
+            ids.workspaces.push((ws.id, name.clone(), monitor.into()));
             if ws.is_active {
                 active_workspace(&mut snap, id, monitor, ws.is_focused);
             }
             snap.workspaces.push(WorkspaceState {
                 id,
-                name: ws.name.clone().unwrap_or_else(|| ws.idx.to_string()),
+                name,
                 monitor: monitor.into(),
                 windows: self
                     .windows
@@ -347,6 +389,32 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    struct TempSock(PathBuf);
+
+    impl TempSock {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "kaze-wm-niri-test-{label}-{}-{n}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+    }
+
+    impl Drop for TempSock {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn live_focus_and_overview_derive_from_the_stream() {
         let mut state = State::default();
@@ -371,5 +439,87 @@ mod tests {
         assert_eq!(snapshot.focused_monitor.as_deref(), Some("DP-1"));
         assert_eq!(snapshot.active_window.as_deref(), Some("niri:42"));
         assert!(matches!(events.as_slice(), [Update::Overview(true)]));
+    }
+
+    #[test]
+    fn workspace_fallback_resolves_ext_workspace_ids_and_rejects_control_chars() {
+        let sock = TempSock::new("fallback");
+        let listener = UnixListener::bind(&sock.0).expect("bind mock niri socket");
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut conn, _) = listener.accept().expect("accept niri action");
+                let mut line = String::new();
+                BufReader::new(&conn)
+                    .read_line(&mut line)
+                    .expect("read niri request");
+                requests.push(serde_json::from_str::<Value>(&line).expect("valid JSON request"));
+                conn.write_all(br#"{"Ok":"Handled"}"#).expect("write ack");
+                conn.write_all(b"\n").expect("write newline");
+            }
+            requests
+        });
+
+        let niri = Niri::new(sock.0.clone());
+        // Case 1: ext-workspace-v1 ID before Niri stream has populated ids -> Name fallback.
+        let workspaces = vec![WorkspaceState {
+            id: 0x3000_0001,
+            name: "web".into(),
+            monitor: "DP-1".into(),
+            windows: 1,
+            urgent: false,
+        }];
+        assert!(niri
+            .perform(&WmAction::Workspace(0x3000_0001), &workspaces)
+            .expect("name fallback perform"));
+
+        // Case 2: Niri stream populated duplicate "1" across monitors -> (name, monitor) resolves Id.
+        let mut state = State::default();
+        let mut updates = Vec::new();
+        state.apply(
+            serde_json::from_str(
+                r#"{"WorkspacesChanged":{"workspaces":[{"id":1001,"idx":1,"output":"DP-1"},{"id":2002,"idx":1,"output":"HDMI-A-1"}]}}"#,
+            )
+            .expect("workspaces event"),
+            &mut updates,
+        );
+        state.snapshot(&mut niri.ids.borrow_mut());
+        let ext_workspaces = vec![WorkspaceState {
+            id: 0x3000_0001,
+            name: "1".into(),
+            monitor: "HDMI-A-1".into(),
+            windows: 0,
+            urgent: false,
+        }];
+        assert!(niri
+            .perform(&WmAction::Workspace(0x3000_0001), &ext_workspaces)
+            .expect("monitor+name id fallback perform"));
+
+        let recorded = server.join().expect("server thread");
+        assert_eq!(
+            recorded[0],
+            json!({"Action":{"FocusWorkspace":{"reference":{"Name":"web"}}}})
+        );
+        assert_eq!(
+            recorded[1],
+            json!({"Action":{"FocusWorkspace":{"reference":{"Id":2002}}}})
+        );
+
+        // Case 3: control characters in fallback workspace name and unknown IDs are rejected.
+        for bad_name in ["bad\nws", "bad\0ws", ""] {
+            let bad = vec![WorkspaceState {
+                id: 0x3000_0002,
+                name: bad_name.into(),
+                monitor: "DP-1".into(),
+                windows: 0,
+                urgent: false,
+            }];
+            assert!(niri
+                .perform(&WmAction::Workspace(0x3000_0002), &bad)
+                .is_err());
+        }
+        assert!(niri
+            .perform(&WmAction::Workspace(0x3000_9999), &ext_workspaces)
+            .is_err());
     }
 }

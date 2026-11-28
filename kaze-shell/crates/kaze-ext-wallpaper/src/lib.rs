@@ -281,7 +281,11 @@ fn wallpaper_source_exists(path: &Path) -> bool {
 
 pub fn load_public_image(path: &Path) -> Result<DynamicImage, String> {
     if let Some(color) = decode::solid_color(path)? {
-        return Ok(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(1, 1, image::Rgba([color.r, color.g, color.b, 255]))));
+        return Ok(DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([color.r, color.g, color.b, 255]),
+        )));
     }
     decode::decode(path)
 }

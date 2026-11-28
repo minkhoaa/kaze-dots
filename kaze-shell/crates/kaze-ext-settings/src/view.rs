@@ -667,24 +667,48 @@ impl SettingsView {
                     Loading => ("Loading".into(), "disable"),
                     Faulted { reason } => (format!("Faulted: {reason}"), "disable"),
                 };
-                ui.text(
-                    Rect::new(x, at, content_w - 185.0, 23.0),
-                    format!("{id} {}", plugin.version),
-                    ui.fg,
-                    14.0,
-                    true,
-                    TextAlign::Left,
-                );
-                ui.text(
-                    Rect::new(x, at + 22.0, content_w - 185.0, 24.0),
-                    status,
-                    ui.muted,
-                    11.0,
-                    false,
-                    TextAlign::Left,
-                );
+                let subtitle = if plugin.permissions.is_empty() {
+                    status
+                } else {
+                    let perms = plugin
+                        .permissions
+                        .iter()
+                        .map(|perm| {
+                            let state = if plugin.granted.contains(perm) {
+                                "granted"
+                            } else {
+                                "denied"
+                            };
+                            format!("{} ({state})", super::perm_name(*perm))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{status} · perms: {perms}")
+                };
+                let needs_grant = !plugin.permissions.is_subset(&plugin.granted);
+                let mut right = x + content_w;
+                let remove_w = 72.0;
+                right -= remove_w;
                 ui.button(
-                    Rect::new(x + content_w - 179.0, at, 87.0, 34.0),
+                    Rect::new(right, at, remove_w, 34.0),
+                    format!("settings:plugin:remove:{id}"),
+                    ui.translate(("Remove", "Gỡ bỏ")),
+                    false,
+                );
+                right -= 6.0;
+                let reload_w = 74.0;
+                right -= reload_w;
+                ui.button(
+                    Rect::new(right, at, reload_w, 34.0),
+                    format!("settings:plugin:reload:{id}"),
+                    ui.translate(("Reload", "Tải lại")),
+                    false,
+                );
+                right -= 6.0;
+                let toggle_w = 76.0;
+                right -= toggle_w;
+                ui.button(
+                    Rect::new(right, at, toggle_w, 34.0),
                     format!("settings:plugin:{verb}:{id}"),
                     if verb == "enable" {
                         ui.translate(("Enable", "Bật"))
@@ -693,11 +717,37 @@ impl SettingsView {
                     },
                     false,
                 );
-                ui.button(
-                    Rect::new(x + content_w - 85.0, at, 85.0, 34.0),
-                    format!("settings:plugin:reload:{id}"),
-                    ui.translate(("Reload", "Tải lại")),
+                if needs_grant {
+                    right -= 6.0;
+                    let (label, grant_w) = if verb == "enable" {
+                        (("Grant & Enable", "Cấp & Bật"), 132.0)
+                    } else {
+                        (("Grant", "Cấp quyền"), 82.0)
+                    };
+                    right -= grant_w;
+                    ui.button(
+                        Rect::new(right, at, grant_w, 34.0),
+                        format!("settings:plugin:grant:{id}"),
+                        ui.translate(label),
+                        true,
+                    );
+                }
+                let text_w = (right - x - 8.0).max(80.0);
+                ui.text(
+                    Rect::new(x, at, text_w, 23.0),
+                    format!("{id} {}", plugin.version),
+                    ui.fg,
+                    14.0,
+                    true,
+                    TextAlign::Left,
+                );
+                ui.text(
+                    Rect::new(x, at + 22.0, text_w, 24.0),
+                    subtitle,
+                    ui.muted,
+                    11.0,
                     false,
+                    TextAlign::Left,
                 );
             }
             if self.plugin_count == 0 {
@@ -711,20 +761,26 @@ impl SettingsView {
                 );
             }
         } else if self.details {
-            let status = if state.hypr_connected {
-                "Wayland · Hyprland IPC connected"
-            } else {
-                "Wayland"
-            };
+            let status = compositor_status(state);
             ui.text(
-                Rect::new(x, y, content_w, 36.0),
+                Rect::new(x, y, content_w, 22.0),
                 status,
                 ui.fg,
                 13.0,
                 true,
                 TextAlign::Left,
             );
-            y += 40.0;
+            let caps = compositor_capabilities(state, ui.locale);
+            ui.spec.commands.push(PaintCmd::RichText {
+                rect: Rect::new(x, y + 21.0, content_w, 28.0),
+                text: caps,
+                color: ui.muted,
+                size: 11.0,
+                bold: false,
+                align: TextAlign::Left,
+                max_lines: 2,
+            });
+            y += 52.0;
             if self.warnings.is_empty() && self.diagnostics.is_empty() {
                 ui.text(
                     Rect::new(x, y, content_w, 34.0),
@@ -738,13 +794,14 @@ impl SettingsView {
                     TextAlign::Left,
                 );
             }
+            let rem = ((bottom - y).max(0.0) / (row_h + 6.0)) as usize;
             for (index, (line, warn)) in self
                 .warnings
                 .iter()
                 .map(|line| (line, true))
                 .chain(self.diagnostics.iter().map(|line| (line, false)))
                 .skip(self.scroll)
-                .take(count.saturating_sub(1))
+                .take(rem)
                 .enumerate()
             {
                 let rect = Rect::new(x, y + index as f32 * (row_h + 6.0), content_w, row_h);
@@ -858,5 +915,63 @@ impl SettingsView {
             "settings:scroll",
         );
         self.spec = Some(ui.spec);
+    }
+}
+
+fn compositor_name(kind: kaze_core::compositor::CompositorKind) -> &'static str {
+    use kaze_core::compositor::CompositorKind::*;
+    match kind {
+        Hyprland => "Hyprland",
+        Niri => "Niri",
+        Sway => "Sway",
+        Scroll => "Scroll",
+        Labwc => "Labwc",
+        Mango => "Mango",
+        Dwl => "Dwl",
+        Umbriel => "Umbriel",
+        Generic => "Generic",
+    }
+}
+
+fn compositor_status(state: &AppState) -> String {
+    use kaze_core::compositor::CompositorKind::*;
+    let name = compositor_name(state.compositor);
+    if state.compositor_connected {
+        format!("Wayland · {name} IPC connected")
+    } else if matches!(state.compositor, Hyprland | Niri | Sway | Scroll | Umbriel) {
+        format!("Wayland · {name} (IPC disconnected)")
+    } else {
+        format!("Wayland · {name}")
+    }
+}
+
+fn compositor_capabilities(state: &AppState, locale: Locale) -> String {
+    let c = &state.capabilities;
+    let list: Vec<&str> = [
+        (c.workspaces, "workspaces"),
+        (c.toplevels, "toplevels"),
+        (c.window_focus, "window_focus"),
+        (c.window_close, "window_close"),
+        (c.window_minimize, "window_minimize"),
+        (c.window_fullscreen, "window_fullscreen"),
+        (c.window_float, "window_float"),
+        (c.window_pin, "window_pin"),
+        (c.window_preview, "window_preview"),
+        (c.session_exit, "session_exit"),
+        (c.dynamic_layout_rules, "dynamic_layout_rules"),
+        (c.overview_events, "overview_events"),
+        (c.output_management, "output_management"),
+    ]
+    .into_iter()
+    .filter_map(|(enabled, name)| enabled.then_some(name))
+    .collect();
+    let label = local(locale, ("Capabilities", "Khả năng"));
+    if list.is_empty() {
+        format!(
+            "{label}: {}",
+            local(locale, ("basic Wayland", "Wayland cơ bản"))
+        )
+    } else {
+        format!("{label}: {}", list.join(", "))
     }
 }

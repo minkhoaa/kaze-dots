@@ -1,5 +1,5 @@
 use super::Daemon;
-use kaze_core::plugin::{valid_id, PluginStatus};
+use kaze_core::plugin::{valid_id, PluginInfo, PluginStatus, PluginUi};
 use kaze_core::{ShellAction, SystemEvent};
 use kaze_ipc::IpcResponse;
 use kaze_plugin_rt::{Command, Effect, Event, PluginStore};
@@ -34,6 +34,12 @@ impl Plugins {
             ticket: 0,
         }
     }
+
+    fn queue_refresh(&mut self, reload: Option<String>) {
+        if reload.is_some() || self.pending_refresh.is_none() {
+            self.pending_refresh = Some(reload);
+        }
+    }
 }
 
 impl Daemon {
@@ -43,13 +49,21 @@ impl Daemon {
             .store
             .clone()
             .ok_or("plugin state directory unavailable")?;
+        self.cancel_named_timer(REFRESH);
         if self.plugins.refreshing {
-            if reload.is_some() || self.plugins.pending_refresh.is_none() {
-                self.plugins.pending_refresh = Some(reload);
-            }
+            self.plugins.queue_refresh(reload);
             return Ok(());
         }
+        let reload = reload.or_else(|| self.plugins.pending_refresh.take().flatten());
         if self.plugins.worker.is_none() {
+            if let Some(event) = kaze_plugin_rt::snapshot_parked(
+                &store,
+                self.state.config.plugins.enabled,
+                self.state.offline_mode,
+            )? {
+                self.accept_plugin_event(event);
+                return Ok(());
+            }
             self.plugins.worker = Some(kaze_plugin_rt::start(store, self.plugins.sender.clone())?);
         }
         let command = Command::Refresh {
@@ -67,7 +81,7 @@ impl Daemon {
                 Ok(())
             }
             Err(TrySendError::Full(Command::Refresh { reload, .. })) => {
-                self.plugins.pending_refresh = Some(reload);
+                self.plugins.queue_refresh(reload);
                 self.schedule_plugin_refresh();
                 Ok(())
             }
@@ -212,18 +226,15 @@ impl Daemon {
                 if parked {
                     self.plugins.worker = None;
                 }
-                if self.plugins.pending_refresh.is_some() {
-                    self.schedule_plugin_refresh();
-                }
                 for id in cleanup {
                     self.clean_plugin(&id);
                 }
-                self.state.plugin_ui = views;
-                let previous = std::mem::take(&mut self.state.plugin_info);
-                self.state.plugin_info = plugins
-                    .into_iter()
-                    .map(|plugin| (plugin.id.clone(), plugin))
-                    .collect();
+                let (previous, changed) = apply_snapshot_state(
+                    &mut self.state.plugin_ui,
+                    &mut self.state.plugin_info,
+                    views,
+                    plugins,
+                );
                 let failures: Vec<_> = self
                     .state
                     .plugin_info
@@ -242,7 +253,14 @@ impl Daemon {
                 for (id, effect) in effects {
                     self.effect(&id, effect);
                 }
-                self.dispatch_system_event(SystemEvent::PluginsChanged);
+                if changed {
+                    self.dispatch_system_event(SystemEvent::PluginsChanged);
+                }
+                if let Some(reload) = self.plugins.pending_refresh.take() {
+                    if let Err(error) = self.refresh_plugins(reload) {
+                        eprintln!("kaze-shell: plugins: {error}");
+                    }
+                }
             }
             Event::Updated {
                 info,
@@ -339,5 +357,79 @@ impl Daemon {
             },
             _ => IpcResponse::err("unknown plugin command"),
         }
+    }
+}
+
+fn apply_snapshot_state(
+    plugin_ui: &mut BTreeMap<String, PluginUi>,
+    plugin_info: &mut BTreeMap<String, PluginInfo>,
+    views: BTreeMap<String, PluginUi>,
+    plugins: Vec<PluginInfo>,
+) -> (BTreeMap<String, PluginInfo>, bool) {
+    let ui_changed = *plugin_ui != views;
+    *plugin_ui = views;
+    let next_info: BTreeMap<_, _> = plugins
+        .into_iter()
+        .map(|plugin| (plugin.id.clone(), plugin))
+        .collect();
+    let previous = std::mem::replace(plugin_info, next_info);
+    let info_changed = *plugin_info != previous;
+    (previous, ui_changed || info_changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaze_core::plugin::PluginCard;
+
+    #[test]
+    fn pending_refresh_preserves_reload_and_clears_on_take() {
+        let (tx, _rx) = calloop::channel::sync_channel(4);
+        let mut plugins = Plugins::new(None, tx);
+
+        plugins.queue_refresh(None);
+        assert_eq!(plugins.pending_refresh, Some(None));
+
+        // Explicit reload overrides queued plain refresh, and subsequent plain refresh keeps it.
+        plugins.queue_refresh(Some("loop".into()));
+        assert_eq!(plugins.pending_refresh, Some(Some("loop".into())));
+        plugins.queue_refresh(None);
+        assert_eq!(plugins.pending_refresh, Some(Some("loop".into())));
+
+        assert_eq!(plugins.pending_refresh.take(), Some(Some("loop".into())));
+        assert_eq!(plugins.pending_refresh, None);
+    }
+
+    #[test]
+    fn snapshot_only_reports_changes_when_ui_or_info_differs() {
+        let mut ui = BTreeMap::new();
+        let mut info = BTreeMap::new();
+        let sample_info = || PluginInfo {
+            id: "sample".into(),
+            version: "1.0".into(),
+            status: PluginStatus::Disabled,
+            permissions: BTreeSet::new(),
+            granted: BTreeSet::new(),
+        };
+        let sample_ui = || {
+            BTreeMap::from([(
+                "sample".into(),
+                PluginUi {
+                    bar: Some(PluginCard {
+                        text: "ok".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )])
+        };
+
+        assert!(!apply_snapshot_state(&mut ui, &mut info, BTreeMap::new(), Vec::new()).1);
+        assert!(apply_snapshot_state(&mut ui, &mut info, BTreeMap::new(), vec![sample_info()]).1);
+        assert!(!apply_snapshot_state(&mut ui, &mut info, BTreeMap::new(), vec![sample_info()]).1);
+        assert!(apply_snapshot_state(&mut ui, &mut info, sample_ui(), vec![sample_info()]).1);
+        assert!(!apply_snapshot_state(&mut ui, &mut info, sample_ui(), vec![sample_info()]).1);
+        assert!(apply_snapshot_state(&mut ui, &mut info, BTreeMap::new(), Vec::new()).1);
+        assert!(!apply_snapshot_state(&mut ui, &mut info, BTreeMap::new(), Vec::new()).1);
     }
 }

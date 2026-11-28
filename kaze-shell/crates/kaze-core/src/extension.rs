@@ -212,9 +212,22 @@ pub enum SystemEvent {
         templates: Vec<String>,
     },
     SettingsDiagnostics(Vec<String>),
+    SettingsToolDone {
+        refresh_plugins: bool,
+        error: Option<String>,
+    },
     PluginsChanged,
-    PluginMatches { id: String, query: String, items: Vec<PluginCard> },
-    PluginJobDone { id: String, ticket: u64, action: String, response: String },
+    PluginMatches {
+        id: String,
+        query: String,
+        items: Vec<PluginCard>,
+    },
+    PluginJobDone {
+        id: String,
+        ticket: u64,
+        action: String,
+        response: String,
+    },
     SettingsThumbnails {
         directory: PathBuf,
         images: Vec<(PathBuf, u32, u32, Arc<[u8]>)>,
@@ -520,10 +533,23 @@ pub enum ShellAction {
     SettingsUndo,
     SettingsRefreshStatus,
     SettingsDoctor,
+    SettingsRunTool {
+        args: Vec<String>,
+    },
     SettingsLoadThumbnails(PathBuf),
-    PluginAction { id: String, action: String, args: Vec<String> },
-    PluginSearch { id: String, query: String },
-    SettingsRunCommand { cmd: String, args: Vec<String> },
+    PluginAction {
+        id: String,
+        action: String,
+        args: Vec<String>,
+    },
+    PluginSearch {
+        id: String,
+        query: String,
+    },
+    SettingsRunCommand {
+        cmd: String,
+        args: Vec<String>,
+    },
     PersistSetting {
         key: String,
         value_toml: String,

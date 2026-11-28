@@ -912,7 +912,9 @@ fn activate_or_launch_dock_app(ctx: &mut ShellContext, app_id: &str) {
             }
             None => &entry.window_addrs[0],
         };
-        ctx.push_action(ShellAction::Wm(kaze_core::compositor::WmAction::Focus(next_addr.clone())));
+        ctx.push_action(ShellAction::Wm(kaze_core::compositor::WmAction::Focus(
+            next_addr.clone(),
+        )));
     } else if let Some(ref d) = entry.desktop {
         if let Some((program, args)) = d.build_command() {
             ctx.push_action(ShellAction::SpawnDetachedApp { program, args });
@@ -987,7 +989,9 @@ fn handle_menu_click(
         }
     } else if target_id == "dockmenu:close" {
         for addr in &menu.entry.window_addrs {
-            ctx.push_action(ShellAction::Wm(kaze_core::compositor::WmAction::Close(addr.clone())));
+            ctx.push_action(ShellAction::Wm(kaze_core::compositor::WmAction::Close(
+                addr.clone(),
+            )));
         }
     } else if let Some(act_id) = target_id.strip_prefix("dockmenu:act:") {
         if let Some(ref d) = menu.entry.desktop {
@@ -1471,9 +1475,9 @@ mod tests {
             ShellAction::PersistSetting { key, value_toml }
                 if key == "dock.pinned_apps" && value_toml == "[\"b.desktop\", \"a.desktop\"]"
         )));
-        assert!(!ctx.actions.iter().any(|a| matches!(
-            a,
-            ShellAction::SpawnDetachedApp { .. } | ShellAction::Wm(_)
-        )));
+        assert!(!ctx
+            .actions
+            .iter()
+            .any(|a| matches!(a, ShellAction::SpawnDetachedApp { .. } | ShellAction::Wm(_))));
     }
 }
