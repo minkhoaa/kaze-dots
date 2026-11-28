@@ -8,8 +8,9 @@ pub use auth_view::mask_password_bullets;
 use auth_view::{paint_auth, AuthView};
 
 use calloop::channel::{self, Sender as CalloopSender};
+use calloop::signals::{Signal, Signals};
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, LoopSignal};
+use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use fprintd::{spawn_fprintd_listener, FingerprintEvent};
 use image::imageops::FilterType;
@@ -30,7 +31,9 @@ use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{
     wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
 };
-use smithay_client_toolkit::reexports::client::{Connection, EventQueue, Proxy, QueueHandle};
+use smithay_client_toolkit::reexports::client::{
+    delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{
     KeyEvent as SctkKeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers,
@@ -48,17 +51,29 @@ use smithay_client_toolkit::{
     delegate_seat, delegate_session_lock, delegate_shm,
 };
 use std::collections::HashMap;
-use std::os::unix::io::RawFd;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
 use zeroize::Zeroizing;
 
-#[derive(Debug, Clone)]
+pub const LOCK_COMMITTED: &[u8] = b"LOCKED_FRAME_COMMITTED\n";
+const SHAKE_DURATION_MS: u32 = 480;
+const SCALE_DENOMINATOR: u32 = 120;
+
+#[derive(Debug)]
 pub struct LockWorkerConfig {
-    pub ipc_fd: Option<RawFd>,
+    pub ipc: Option<UnixStream>,
     pub pam_service: String,
     pub fprintd: bool,
     pub grace_secs: u64,
@@ -80,7 +95,7 @@ pub struct LockWorkerConfig {
 impl Default for LockWorkerConfig {
     fn default() -> Self {
         Self {
-            ipc_fd: None,
+            ipc: None,
             pam_service: "kaze-shell".to_string(),
             fprintd: true,
             grace_secs: 0,
@@ -107,6 +122,7 @@ pub enum LockAsyncMsg {
 }
 
 struct LockOutputSurface {
+    fractional: Option<FractionalSurface>,
     lock_surface: SessionLockSurface,
     pool: SlotPool,
     logical_w: u32,
@@ -114,6 +130,51 @@ struct LockOutputSurface {
     scale: i32,
     configured: bool,
     dirty: bool,
+    frame_pending: bool,
+    shake: Option<Shake>,
+}
+
+struct FractionalSurface {
+    viewport: WpViewport,
+    scale: WpFractionalScaleV1,
+    preferred: Option<u32>,
+}
+
+impl Drop for FractionalSurface {
+    fn drop(&mut self) {
+        self.scale.destroy();
+        self.viewport.destroy();
+    }
+}
+
+fn scaled_size((w, h): (u32, u32), scale: u32) -> (u32, u32) {
+    // The lock configure is already upright and output-local. Only the buffer is scaled.
+    let denom = u64::from(SCALE_DENOMINATOR);
+    let dimension = |n| {
+        ((u64::from(n) * u64::from(scale) + denom / 2) / denom).clamp(1, u64::from(u32::MAX)) as u32
+    };
+    (dimension(w), dimension(h))
+}
+
+#[derive(Default)]
+struct Shake {
+    elapsed_ms: u32,
+    last_frame_ms: Option<u32>,
+}
+
+impl Shake {
+    fn advance(&mut self, time_ms: u32) -> bool {
+        let elapsed = self
+            .last_frame_ms
+            .replace(time_ms)
+            .map_or(16, |last| time_ms.wrapping_sub(last));
+        self.elapsed_ms += elapsed.clamp(1, 33);
+        self.elapsed_ms < SHAKE_DURATION_MS
+    }
+
+    fn offset(&self) -> f32 {
+        compute_shake_offset(self.elapsed_ms as f32 / 1000.0)
+    }
 }
 
 #[derive(Clone)]
@@ -124,10 +185,13 @@ struct CachedWallpaper {
 }
 
 pub fn compute_shake_offset(elapsed_secs: f32) -> f32 {
-    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 || elapsed_secs >= 0.45 {
+    if !elapsed_secs.is_finite()
+        || elapsed_secs <= 0.0
+        || elapsed_secs >= SHAKE_DURATION_MS as f32 / 1000.0
+    {
         return 0.0;
     }
-    (elapsed_secs * 46.0).sin() * (-elapsed_secs * 8.0).exp() * 14.0
+    (elapsed_secs * 42.0).sin() * (-elapsed_secs * 9.0).exp() * 26.0
 }
 
 pub fn is_within_grace(locked_at: Instant, now: Instant, grace_secs: u64) -> bool {
@@ -266,19 +330,19 @@ pub fn load_circular_avatar(path: &Path, size: u32) -> Option<Arc<[u8]>> {
     Some(Arc::<[u8]>::from(raw))
 }
 
-fn handle_media_keysym(keysym: u32) -> bool {
-    let (prog, args): (&str, &[&str]) = match keysym {
-        0x1008_ff14 => ("playerctl", &["play-pause"]),
-        0x1008_ff15 => ("playerctl", &["stop"]),
-        0x1008_ff16 => ("playerctl", &["previous"]),
-        0x1008_ff17 => ("playerctl", &["next"]),
-        0x1008_ff11 => ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"]),
-        0x1008_ff12 => ("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]),
-        0x1008_ff13 => ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]),
-        _ => return false,
-    };
-    let _ = Command::new(prog).args(args).spawn();
-    true
+fn media_command(keysym: Keysym) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match keysym {
+        Keysym::XF86_AudioPlay => ("playerctl", &["play-pause"]),
+        Keysym::XF86_AudioPause => ("playerctl", &["pause"]),
+        Keysym::XF86_AudioStop => ("playerctl", &["stop"]),
+        Keysym::XF86_AudioPrev => ("playerctl", &["previous"]),
+        Keysym::XF86_AudioNext => ("playerctl", &["next"]),
+        Keysym::XF86_AudioLowerVolume => ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"]),
+        Keysym::XF86_AudioMute => ("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]),
+        Keysym::XF86_AudioRaiseVolume => ("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]),
+        Keysym::XF86_AudioMicMute => ("wpctl", &["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]),
+        _ => return None,
+    })
 }
 
 struct LockWorkerState {
@@ -295,13 +359,16 @@ struct LockWorkerState {
     shm: Shm,
     session_lock_state: SessionLockState,
     session_lock: Option<SessionLock>,
-    locked: bool,
-    locked_at: Instant,
-    ipc_notified: bool,
+    fractional_globals: Option<(WpFractionalScaleManagerV1, WpViewporter)>,
+    locked_at: Option<Instant>,
+    unlock_pending: bool,
     outputs: HashMap<ObjectId, wl_output::WlOutput>,
     lock_surfaces: HashMap<ObjectId, LockOutputSurface>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    keyboard_focus: Option<ObjectId>,
     pointer: Option<wl_pointer::WlPointer>,
+    pointer_pos: Option<(f64, f64)>,
+    media_children: Vec<Child>,
     caps_lock: bool,
     layout_idx: u32,
     modifiers: KeyModifiers,
@@ -309,33 +376,21 @@ struct LockWorkerState {
     keybinds: InputKeybindsConfig,
     authenticating: bool,
     error_message: Option<String>,
-    shake_started: Option<Instant>,
-    shake_timer_armed: bool,
     clock: ClockTime,
     canvas_cache: ImageCache,
     canvas_state: AppState,
     renderer: Renderer,
     async_tx: CalloopSender<LockAsyncMsg>,
     cancel_fprintd: Arc<AtomicBool>,
-    loop_signal: LoopSignal,
-    should_unlock: bool,
+    finished: bool,
 }
 
 impl LockWorkerState {
-    fn notify_ipc_committed(&mut self) {
-        if self.ipc_notified {
-            return;
-        }
-        self.ipc_notified = true;
-        if let Some(fd) = self.cfg.ipc_fd {
-            let msg = b"LOCKED_FRAME_COMMITTED\n";
-            // SAFETY: writing a small notification line; `SIGPIPE` is set to `SIG_IGN` and errors are ignored.
-            unsafe {
-                let _ = libc::write(fd, msg.as_ptr().cast(), msg.len());
-                libc::close(fd);
-            }
-            self.cfg.ipc_fd = None;
-        }
+    fn in_grace(&self) -> bool {
+        !self.finished
+            && self
+                .locked_at
+                .is_some_and(|at| is_within_grace(at, Instant::now(), self.cfg.grace_secs))
     }
 
     fn ensure_surfaces(&mut self, qh: &QueueHandle<Self>) {
@@ -346,22 +401,39 @@ impl LockWorkerState {
             if self.lock_surfaces.contains_key(oid) {
                 continue;
             }
+            let Ok(pool) = SlotPool::new(4, &self.shm) else {
+                eprintln!("kaze-lock: could not allocate a lock surface pool");
+                continue;
+            };
             let surface = self.compositor_state.create_surface(qh);
+            let fractional = self
+                .fractional_globals
+                .as_ref()
+                .map(|(manager, viewporter)| FractionalSurface {
+                    scale: manager.get_fractional_scale(&surface, qh, oid.clone()),
+                    viewport: viewporter.get_viewport(&surface, qh, ()),
+                    preferred: None,
+                });
             let lock_surface = lock.create_lock_surface(surface, wl_output, qh);
-            if let Ok(pool) = SlotPool::new(1920 * 1080 * 4, &self.shm) {
-                self.lock_surfaces.insert(
-                    oid.clone(),
-                    LockOutputSurface {
-                        lock_surface,
-                        pool,
-                        logical_w: 1920,
-                        logical_h: 1080,
-                        scale: 1,
-                        configured: false,
-                        dirty: true,
-                    },
-                );
-            }
+            let scale = self
+                .output_state
+                .info(wl_output)
+                .map_or(1, |info| info.scale_factor.max(1));
+            self.lock_surfaces.insert(
+                oid.clone(),
+                LockOutputSurface {
+                    fractional,
+                    lock_surface,
+                    pool,
+                    logical_w: 0,
+                    logical_h: 0,
+                    scale,
+                    configured: false,
+                    dirty: true,
+                    frame_pending: false,
+                    shake: None,
+                },
+            );
         }
     }
 
@@ -373,17 +445,15 @@ impl LockWorkerState {
 
     fn build_spec(
         &mut self,
-        logical_w: u32,
-        logical_h: u32,
-        scale: i32,
+        (logical_w, logical_h): (u32, u32),
+        (px_w, px_h): (u32, u32),
         monitor_id: &str,
         output_name: &str,
         is_primary: bool,
+        shake_dx: f32,
     ) -> SurfaceSpec {
         let lw = logical_w as f32;
         let lh = logical_h as f32;
-        let px_w = logical_w.saturating_mul(scale.max(1) as u32);
-        let px_h = logical_h.saturating_mul(scale.max(1) as u32);
         let mut commands = Vec::new();
 
         if let Some(ref base) = self.wallpaper_base {
@@ -417,11 +487,6 @@ impl LockWorkerState {
             );
             commands.extend(widget_cmds);
         }
-
-        let shake_dx = self
-            .shake_started
-            .map(|t| compute_shake_offset(t.elapsed().as_secs_f32()))
-            .unwrap_or(0.0);
 
         let display_name = if self.cfg.real_name.trim().is_empty() {
             &self.cfg.username
@@ -491,14 +556,14 @@ impl LockWorkerState {
         }
     }
 
-    fn redraw_dirty(&mut self, conn: &Connection) {
+    fn redraw_dirty(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
         let keys: Vec<(ObjectId, String, String, bool)> = self
             .outputs
             .iter()
             .enumerate()
             .filter_map(|(idx, (oid, wl_out))| {
                 let s = self.lock_surfaces.get(oid)?;
-                if !(s.configured && s.dirty) {
+                if !(s.configured && s.dirty && !s.frame_pending) {
                     return None;
                 }
                 let info = self.output_state.info(wl_out);
@@ -516,45 +581,67 @@ impl LockWorkerState {
         if keys.is_empty() {
             return;
         }
-        let mut any_committed = false;
         for (oid, mid, out_name, is_primary) in keys {
-            let Some((lw, lh, scale)) = self
-                .lock_surfaces
-                .get(&oid)
-                .map(|s| (s.logical_w, s.logical_h, s.scale))
+            let Some(s) = self.lock_surfaces.get(&oid) else {
+                continue;
+            };
+            let logical_size = (s.logical_w, s.logical_h);
+            let preferred = s.fractional.as_ref().and_then(|f| f.preferred);
+            let scale =
+                preferred.unwrap_or_else(|| (s.scale as u32).saturating_mul(SCALE_DENOMINATOR));
+            let pixels = scaled_size(logical_size, scale);
+            let (Ok(width), Ok(height)) = (i32::try_from(pixels.0), i32::try_from(pixels.1)) else {
+                continue;
+            };
+            let Some(stride) = width
+                .checked_mul(4)
+                .filter(|stride| stride.checked_mul(height).is_some())
             else {
                 continue;
             };
-            let spec = self.build_spec(lw, lh, scale, &mid, &out_name, is_primary);
-            let px_w = (lw.max(1)).saturating_mul(scale.max(1) as u32);
-            let px_h = (lh.max(1)).saturating_mul(scale.max(1) as u32);
-            let stride = (px_w * 4) as i32;
+            let dx = s.shake.as_ref().map_or(0.0, Shake::offset);
+            let spec = self.build_spec(logical_size, pixels, &mid, &out_name, is_primary, dx);
             let Some(s) = self.lock_surfaces.get_mut(&oid) else {
                 continue;
             };
             let Ok((buf, canvas)) =
                 s.pool
-                    .create_buffer(px_w as i32, px_h as i32, stride, wl_shm::Format::Argb8888)
+                    .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
             else {
+                eprintln!("kaze-lock: could not allocate buffer for {out_name} ({width}x{height})");
                 continue;
             };
-            self.renderer.render_spec(&spec, lw, lh, scale, canvas);
+            self.renderer.render_spec_scaled(
+                &spec,
+                pixels,
+                scale as f32 / SCALE_DENOMINATOR as f32,
+                canvas,
+            );
             let wl_surf = s.lock_surface.wl_surface();
-            wl_surf.set_buffer_scale(scale.max(1));
-            let _ = buf.attach_to(wl_surf);
-            wl_surf.damage_buffer(0, 0, px_w as i32, px_h as i32);
+            if let Some(fractional) = &s.fractional {
+                fractional
+                    .viewport
+                    .set_destination(s.logical_w as i32, s.logical_h as i32);
+            }
+            // Keep the buffer upright; the compositor applies its output transform.
+            wl_surf.set_buffer_scale(if s.fractional.is_some() { 1 } else { s.scale });
+            if let Err(err) = buf.attach_to(wl_surf) {
+                eprintln!("kaze-lock: could not attach buffer for {out_name}: {err}");
+                continue;
+            }
+            wl_surf.damage_buffer(0, 0, width, height);
+            if s.shake.is_some() {
+                wl_surf.frame(qh, wl_surf.clone());
+                s.frame_pending = true;
+            }
             wl_surf.commit();
             s.dirty = false;
-            any_committed = true;
         }
         let _ = conn.flush();
-        if any_committed && self.locked {
-            self.notify_ipc_committed();
-        }
     }
 
     fn submit_password(&mut self) {
-        if self.authenticating || self.input.text.is_empty() {
+        if self.authenticating || self.unlock_pending || self.input.text.is_empty() {
             return;
         }
         self.authenticating = true;
@@ -566,22 +653,28 @@ impl LockWorkerState {
         let service = self.cfg.pam_service.clone();
         let username = self.cfg.username.clone();
         let tx = self.async_tx.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("kaze-pam".to_string())
             .spawn(move || {
                 let outcome = authenticate(&service, &username, pw);
                 let _ = tx.send(LockAsyncMsg::PamResult(outcome));
-            });
+            })
+        {
+            self.authenticating = false;
+            self.error_message = Some(format!("Unable to start PAM: {err}"));
+        }
     }
 
     fn trigger_unlock(&mut self) {
         self.cancel_fprintd.store(true, Ordering::Relaxed);
         self.input.clear();
-        self.should_unlock = true;
-        if let Some(ref lock) = self.session_lock {
-            lock.unlock();
+        self.unlock_pending = true;
+        if self.locked_at.is_some() && !self.finished {
+            if let Some(lock) = self.session_lock.take() {
+                lock.unlock();
+            }
+            self.finished = true;
         }
-        self.loop_signal.stop();
     }
 }
 
@@ -601,7 +694,6 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
     let mut event_loop: EventLoop<'static, LockWorkerState> =
         EventLoop::try_new().map_err(|e| format!("failed creating event loop: {e}"))?;
     let loop_handle = event_loop.handle();
-    let loop_signal = event_loop.get_signal();
 
     let compositor_state =
         CompositorState::bind(&globals, &qh).map_err(|e| format!("no wl_compositor: {e}"))?;
@@ -609,6 +701,10 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
     let output_state = OutputState::new(&globals, &qh);
     let seat_state = SeatState::new(&globals, &qh);
     let session_lock_state = SessionLockState::new(&globals, &qh);
+    let fractional_globals = globals
+        .bind(&qh, 1..=1, ())
+        .ok()
+        .zip(globals.bind(&qh, 1..=1, ()).ok());
 
     let bg_color = Color::from_hex(&cfg.background_color).unwrap_or(Color::rgba(31, 31, 40, 255));
     let wallpaper_base = cfg
@@ -644,13 +740,16 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         shm,
         session_lock_state,
         session_lock: None,
-        locked: false,
-        locked_at: Instant::now(),
-        ipc_notified: false,
+        fractional_globals,
+        locked_at: None,
+        unlock_pending: false,
         outputs: HashMap::new(),
         lock_surfaces: HashMap::new(),
         keyboard: None,
+        keyboard_focus: None,
         pointer: None,
+        pointer_pos: None,
+        media_children: Vec::new(),
         caps_lock: false,
         layout_idx: 0,
         modifiers: KeyModifiers::default(),
@@ -658,16 +757,13 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         keybinds: InputKeybindsConfig::default(),
         authenticating: false,
         error_message: None,
-        shake_started: None,
-        shake_timer_armed: false,
         clock,
         canvas_cache: ImageCache::default(),
         canvas_state: AppState::new(Config::default()),
         renderer,
         async_tx: async_tx.clone(),
         cancel_fprintd: Arc::clone(&cancel_fprintd),
-        loop_signal,
-        should_unlock: false,
+        finished: false,
     };
 
     // Discover initial outputs and seats before locking.
@@ -675,24 +771,7 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         .roundtrip(&mut state)
         .map_err(|e| format!("initial Wayland roundtrip failed: {e}"))?;
 
-    let lock = state
-        .session_lock_state
-        .lock(&qh)
-        .map_err(|e| format!("ext-session-lock-v1 unavailable: {e}"))?;
-    state.session_lock = Some(lock);
-    state.ensure_surfaces(&qh);
-    let _ = conn.flush();
-
-    if state.cfg.fprintd {
-        let fp_tx = async_tx;
-        spawn_fprintd_listener(
-            state.cfg.username.clone(),
-            Arc::clone(&cancel_fprintd),
-            move |ev| {
-                let _ = fp_tx.send(LockAsyncMsg::Fingerprint(ev));
-            },
-        );
-    }
+    let signals = Signals::new(&[Signal::SIGCHLD]).map_err(|e| e.to_string())?;
 
     // Minute clock tick timer (0Hz idle polling between minute boundaries).
     loop_handle
@@ -704,10 +783,16 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         })
         .map_err(|e| format!("failed clock timer: {e}"))?;
 
-    // Async PAM + fprintd channel
-    let loop_handle_for_async = loop_handle.clone();
     loop_handle
-        .insert_source(async_rx, move |ev, _, st| match ev {
+        .insert_source(signals, |_, _, st| {
+            st.media_children
+                .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        })
+        .map_err(|e| format!("failed child reaper: {e}"))?;
+
+    // Async PAM + fprintd channel
+    loop_handle
+        .insert_source(async_rx, |ev, _, st| match ev {
             channel::Event::Msg(LockAsyncMsg::PamResult(PamOutcome::Authenticated))
             | channel::Event::Msg(LockAsyncMsg::Fingerprint(FingerprintEvent::Matched)) => {
                 st.authenticating = false;
@@ -717,26 +802,9 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
                 st.authenticating = false;
                 st.input.clear();
                 st.error_message = Some(msg);
-                st.shake_started = Some(Instant::now());
-                st.mark_all_dirty();
-                if !st.shake_timer_armed {
-                    st.shake_timer_armed = true;
-                    let _ = loop_handle_for_async.insert_source(
-                        Timer::from_duration(Duration::from_millis(16)),
-                        |_, _, state| {
-                            let active = state
-                                .shake_started
-                                .is_some_and(|t| t.elapsed().as_secs_f32() < 0.45);
-                            state.mark_all_dirty();
-                            if active {
-                                TimeoutAction::ToDuration(Duration::from_millis(16))
-                            } else {
-                                state.shake_started = None;
-                                state.shake_timer_armed = false;
-                                TimeoutAction::Drop
-                            }
-                        },
-                    );
+                for surface in st.lock_surfaces.values_mut() {
+                    surface.shake = Some(Shake::default());
+                    surface.dirty = true;
                 }
             }
             channel::Event::Msg(LockAsyncMsg::Fingerprint(FingerprintEvent::NoMatch)) => {
@@ -755,15 +823,45 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         })
         .map_err(|e| format!("failed wayland source: {e}"))?;
 
-    while !state.should_unlock {
+    let lock = state
+        .session_lock_state
+        .lock(&qh)
+        .map_err(|e| format!("ext-session-lock-v1 unavailable: {e}"))?;
+    state.session_lock = Some(lock);
+    // Do not wait for xdg-output metadata before covering the advertised outputs.
+    state
+        .outputs
+        .extend(state.output_state.outputs().map(|out| (out.id(), out)));
+    state.ensure_surfaces(&qh);
+    let _ = conn.flush();
+
+    if state.cfg.fprintd {
+        spawn_fprintd_listener(
+            state.cfg.username.clone(),
+            Arc::clone(&cancel_fprintd),
+            move |ev| {
+                let _ = async_tx.send(LockAsyncMsg::Fingerprint(ev));
+            },
+        );
+    }
+
+    while !state.finished {
         event_loop
             .dispatch(None, &mut state)
             .map_err(|e| format!("event loop error: {e}"))?;
-        state.redraw_dirty(&conn);
+        if !state.finished {
+            state.redraw_dirty(&conn, &qh);
+        }
     }
 
     cancel_fprintd.store(true, Ordering::Relaxed);
-    let _ = conn.roundtrip();
+    if state.unlock_pending {
+        conn.roundtrip()
+            .map_err(|e| format!("compositor did not confirm the unlock request: {e}"))?;
+    }
+    if state.locked_at.is_none() {
+        return Err("compositor refused the session lock".into());
+    }
     Ok(())
 }
 
@@ -784,9 +882,11 @@ impl CompositorHandler for LockWorkerState {
     ) {
         let factor = new_factor.max(1);
         for s in self.lock_surfaces.values_mut() {
-            if s.lock_surface.wl_surface().id() == surface.id() && s.scale != factor {
+            if s.lock_surface.wl_surface() == surface && s.scale != factor {
                 s.scale = factor;
-                s.dirty = true;
+                if s.fractional.as_ref().and_then(|f| f.preferred).is_none() {
+                    s.dirty = true;
+                }
             }
         }
     }
@@ -804,9 +904,20 @@ impl CompositorHandler for LockWorkerState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _time: u32,
+        surface: &wl_surface::WlSurface,
+        time: u32,
     ) {
+        if let Some(s) = self
+            .lock_surfaces
+            .values_mut()
+            .find(|s| s.lock_surface.wl_surface() == surface)
+        {
+            s.frame_pending = false;
+            if let Some(mut shake) = s.shake.take() {
+                s.shake = shake.advance(time).then_some(shake);
+                s.dirty = true;
+            }
+        }
     }
 
     fn surface_enter(
@@ -839,8 +950,9 @@ impl OutputHandler for LockWorkerState {
         qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        self.outputs.insert(output.id(), output);
+        self.outputs.insert(output.id(), output.clone());
         if self.session_lock.is_some() {
+            self.update_output(conn, qh, output);
             self.ensure_surfaces(qh);
             let _ = conn.flush();
         }
@@ -850,8 +962,19 @@ impl OutputHandler for LockWorkerState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _output: wl_output::WlOutput,
+        output: wl_output::WlOutput,
     ) {
+        if let Some((s, info)) = self
+            .lock_surfaces
+            .get_mut(&output.id())
+            .zip(self.output_state.info(&output))
+        {
+            let scale = info.scale_factor.max(1);
+            if s.scale != scale {
+                s.scale = scale;
+                s.dirty = true;
+            }
+        }
     }
 
     fn output_destroyed(
@@ -862,7 +985,13 @@ impl OutputHandler for LockWorkerState {
     ) {
         let id = output.id();
         self.outputs.remove(&id);
-        self.lock_surfaces.remove(&id);
+        if let Some(s) = self.lock_surfaces.remove(&id) {
+            let wl_id = s.lock_surface.wl_surface().id();
+            if self.keyboard_focus.as_ref() == Some(&wl_id) {
+                self.keyboard_focus = None;
+            }
+            self.pointer_pos = None;
+        }
     }
 }
 
@@ -902,22 +1031,40 @@ impl SeatHandler for LockWorkerState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _seat: wl_seat::WlSeat,
+        seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if capability == Capability::Keyboard {
+        if capability == Capability::Keyboard
+            && self.keyboard.as_ref().is_some_and(|kb| {
+                kb.data::<smithay_client_toolkit::seat::keyboard::KeyboardData<Self>>()
+                    .is_some_and(|data| data.seat() == &seat)
+            })
+        {
             if let Some(kb) = self.keyboard.take() {
-                kb.release();
+                if kb.version() >= 3 {
+                    kb.release();
+                }
             }
+            self.keyboard_focus = None;
         }
-        if capability == Capability::Pointer {
+        if capability == Capability::Pointer
+            && self.pointer.as_ref().is_some_and(|pt| {
+                pt.data::<smithay_client_toolkit::seat::pointer::PointerData>()
+                    .is_some_and(|data| data.seat() == &seat)
+            })
+        {
             if let Some(pt) = self.pointer.take() {
-                pt.release();
+                if pt.version() >= 3 {
+                    pt.release();
+                }
             }
+            self.pointer_pos = None;
         }
     }
 
-    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    fn remove_seat(&mut self, conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.remove_capability(conn, qh, seat.clone(), Capability::Keyboard);
+        self.remove_capability(conn, qh, seat, Capability::Pointer);
     }
 }
 
@@ -927,11 +1074,16 @@ impl KeyboardHandler for LockWorkerState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _keyboard: &wl_keyboard::WlKeyboard,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _serial: u32,
         _raw: &[u32],
         _keysyms: &[Keysym],
     ) {
+        self.keyboard_focus = self
+            .lock_surfaces
+            .values()
+            .any(|s| s.lock_surface.wl_surface() == surface)
+            .then(|| surface.id());
     }
 
     fn leave(
@@ -939,9 +1091,13 @@ impl KeyboardHandler for LockWorkerState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _keyboard: &wl_keyboard::WlKeyboard,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _serial: u32,
     ) {
+        if self.keyboard_focus.as_ref() == Some(&surface.id()) {
+            self.keyboard_focus = None;
+            self.modifiers = KeyModifiers::default();
+        }
     }
 
     fn press_key(
@@ -952,11 +1108,28 @@ impl KeyboardHandler for LockWorkerState {
         _serial: u32,
         event: SctkKeyEvent,
     ) {
-        if self.locked && is_within_grace(self.locked_at, Instant::now(), self.cfg.grace_secs) {
+        if self.keyboard_focus.is_none() || self.unlock_pending || self.finished {
+            return;
+        }
+        if let Some((program, args)) = media_command(event.keysym) {
+            if self.cfg.media_keys {
+                if let Ok(child) = Command::new(program)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    self.media_children.push(child);
+                }
+            }
+            return;
+        }
+        if self.in_grace() {
             self.trigger_unlock();
             return;
         }
-        if self.cfg.media_keys && handle_media_keysym(event.keysym.raw()) {
+        if self.authenticating {
             return;
         }
         let key = KeyEvent {
@@ -1029,6 +1202,23 @@ impl KeyboardHandler for LockWorkerState {
     }
 }
 
+fn pointer_dismisses_grace(
+    last: &mut Option<(f64, f64)>,
+    kind: &PointerEventKind,
+    pos: (f64, f64),
+) -> bool {
+    match kind {
+        PointerEventKind::Enter { .. } => {
+            *last = Some(pos);
+            false
+        }
+        // A compositor may emit a synthetic motion at the current position when mapping.
+        PointerEventKind::Motion { .. } => last.replace(pos).is_some_and(|old| old != pos),
+        PointerEventKind::Press { .. } => true,
+        _ => false,
+    }
+}
+
 impl PointerHandler for LockWorkerState {
     fn pointer_frame(
         &mut self,
@@ -1037,62 +1227,82 @@ impl PointerHandler for LockWorkerState {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        if self.locked
-            && events.iter().any(|e| {
-                matches!(
-                    e.kind,
-                    PointerEventKind::Motion { .. } | PointerEventKind::Press { .. }
-                )
-            })
-            && is_within_grace(self.locked_at, Instant::now(), self.cfg.grace_secs)
-        {
-            self.trigger_unlock();
+        for event in events {
+            if pointer_dismisses_grace(&mut self.pointer_pos, &event.kind, event.position)
+                && self.in_grace()
+            {
+                self.trigger_unlock();
+                break;
+            }
         }
     }
 }
 
 impl SessionLockHandler for LockWorkerState {
-    fn locked(&mut self, conn: &Connection, qh: &QueueHandle<Self>, session_lock: SessionLock) {
-        if self.session_lock.as_ref().is_none() {
-            self.session_lock = Some(session_lock);
+    fn locked(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _session_lock: SessionLock) {
+        self.locked_at = Some(Instant::now());
+        if let Some(ipc) = &mut self.cfg.ipc {
+            // Keep the socket open until the worker exits; a commit is not a lifecycle event.
+            let _ = ipc.write_all(LOCK_COMMITTED);
         }
-        self.locked = true;
-        self.locked_at = Instant::now();
-        self.ensure_surfaces(qh);
-        let _ = conn.flush();
+        if self.unlock_pending {
+            self.trigger_unlock();
+        }
     }
 
-    fn finished(
-        &mut self,
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _session_lock: SessionLock,
-    ) {
-        self.should_unlock = true;
-        self.loop_signal.stop();
+    fn finished(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, session_lock: SessionLock) {
+        if session_lock.is_locked() {
+            session_lock.unlock();
+        }
+        self.session_lock = None;
+        self.finished = true;
     }
 
     fn configure(
         &mut self,
-        conn: &Connection,
+        _conn: &Connection,
         _qh: &QueueHandle<Self>,
         surface: SessionLockSurface,
         configure: SessionLockSurfaceConfigure,
         _serial: u32,
     ) {
-        let w = configure.new_size.0.max(1);
-        let h = configure.new_size.1.max(1);
+        let (w, h) = configure.new_size;
         for s in self.lock_surfaces.values_mut() {
-            if s.lock_surface.wl_surface().id() == surface.wl_surface().id() {
+            if s.lock_surface.wl_surface() == surface.wl_surface() {
                 s.logical_w = w;
                 s.logical_h = h;
-                s.configured = true;
+                s.configured = w > 0 && h > 0;
                 s.dirty = true;
             }
         }
-        self.redraw_dirty(conn);
     }
 }
+
+impl Dispatch<WpFractionalScaleV1, ObjectId> for LockWorkerState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        oid: &ObjectId,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            if let Some(surface) = state.lock_surfaces.get_mut(oid) {
+                if let Some(fractional) = &mut surface.fractional {
+                    if scale > 0 && fractional.preferred != Some(scale) {
+                        fractional.preferred = Some(scale);
+                        surface.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+delegate_noop!(LockWorkerState: ignore WpFractionalScaleManagerV1);
+delegate_noop!(LockWorkerState: ignore WpViewporter);
+delegate_noop!(LockWorkerState: ignore WpViewport);
 
 delegate_compositor!(LockWorkerState);
 delegate_output!(LockWorkerState);
@@ -1115,19 +1325,67 @@ mod tests {
     }
 
     #[test]
-    fn shake_offset_peaks_then_decays_to_exact_zero() {
-        assert_eq!(compute_shake_offset(0.0), 0.0);
-        assert!(compute_shake_offset(0.03).abs() > 2.0);
-        assert_eq!(compute_shake_offset(0.45), 0.0);
-        assert_eq!(compute_shake_offset(1.0), 0.0);
+    fn shake_has_multiple_visible_frames_then_stops_at_exact_rest() {
+        let mut shake = Shake::default();
+        assert_eq!(shake.offset(), 0.0);
+        // A delayed first callback still starts the animation rather than skipping it.
+        assert!(shake.advance(500));
+        let first = shake.offset();
+        assert!(first > 5.0);
+        assert!(shake.advance(516));
+        assert!(shake.offset() > first + 2.0);
+        assert!(shake.advance(600));
+        assert!(shake.advance(633));
+        assert!(shake.offset() < -5.0);
+        for time in (649..).step_by(16).take(40) {
+            if !shake.advance(time) {
+                break;
+            }
+        }
+        assert!(shake.elapsed_ms >= SHAKE_DURATION_MS);
+        assert_eq!(shake.offset(), 0.0);
+    }
+
+    #[test]
+    fn fractional_pixels_use_upright_lock_configure_without_screen_offsets() {
+        assert_eq!(scaled_size((864, 1536), 150), (1080, 1920));
+        assert_eq!(scaled_size((865, 1537), 150), (1081, 1921));
+        assert_eq!(scaled_size((864, 1536), 240), (1728, 3072));
+    }
+
+    #[test]
+    fn lock_media_keys_use_mpris_commands_without_typing_into_pam() {
+        assert_eq!(
+            media_command(Keysym::XF86_AudioPlay),
+            Some(("playerctl", &["play-pause"][..]))
+        );
+        assert_eq!(
+            media_command(Keysym::XF86_AudioPause),
+            Some(("playerctl", &["pause"][..]))
+        );
+        assert!(media_command(Keysym::Return).is_none());
     }
 
     #[test]
     fn grace_period_respects_expiry() {
         let start = Instant::now();
         assert!(!is_within_grace(start, start, 0));
-        assert!(is_within_grace(start, start + Duration::from_secs(2), 5));
-        assert!(!is_within_grace(start, start + Duration::from_secs(5), 5));
+        let mut last = None;
+        assert!(!pointer_dismisses_grace(
+            &mut last,
+            &PointerEventKind::Enter { serial: 1 },
+            (5.0, 5.0)
+        ));
+        let motion = PointerEventKind::Motion { time: 2 };
+        assert!(!pointer_dismisses_grace(&mut last, &motion, (5.0, 5.0)));
+        assert!(
+            pointer_dismisses_grace(&mut last, &motion, (6.0, 5.0))
+                && is_within_grace(start, start + Duration::from_secs(2), 5)
+        );
+        assert!(
+            !(pointer_dismisses_grace(&mut last, &motion, (7.0, 5.0))
+                && is_within_grace(start, start + Duration::from_secs(5), 5))
+        );
     }
 
     #[test]

@@ -703,20 +703,32 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: kaze-shell lock-worker [--ipc-fd FD] [--pam-service SVC] [--grace-secs N] [--no-fprintd] [--no-blur] [--bg HEX] [--wallpaper PATH] [--username USER] [--real-name NAME] [--avatar PATH] [--font FONT] [--font-scale SCALE] [--high-contrast] [--locale CODE]"
+                    "Usage: kaze-shell lock-worker [--ipc-fd FD] [--pam-service SVC] [--grace-secs N] [--no-fprintd] [--no-media-keys] [--no-blur] [--bg HEX] [--wallpaper PATH] [--username USER] [--real-name NAME] [--avatar PATH] [--font FONT] [--font-scale SCALE] [--high-contrast] [--locale CODE]"
                 );
                 return ExitCode::SUCCESS;
             }
-            "--ipc-fd" => match next_val(i, "--ipc-fd") {
-                Ok(v) => match v.parse::<i32>() {
-                    Ok(fd) => cfg.ipc_fd = Some(fd),
-                    Err(_) => {
-                        eprintln!("kaze-shell lock-worker: invalid --ipc-fd '{v}'");
-                        return ExitCode::from(2);
-                    }
-                },
-                Err(code) => return code,
-            },
+            "--ipc-fd" => {
+                use std::os::fd::{FromRawFd, OwnedFd};
+                use std::os::unix::net::UnixStream;
+
+                let fd = next_val(i, "--ipc-fd")
+                    .ok()
+                    .and_then(|v| v.parse::<i32>().ok());
+                let Some(fd) = fd.filter(|&fd| fd > 2 && cfg.ipc.is_none()) else {
+                    eprintln!("kaze-shell lock-worker: invalid --ipc-fd");
+                    return ExitCode::from(2);
+                };
+                // SAFETY: the daemon passes an inherited socket exclusively owned by the worker.
+                cfg.ipc = unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    (flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == 0)
+                        .then(|| UnixStream::from(OwnedFd::from_raw_fd(fd)))
+                };
+                if cfg.ipc.is_none() {
+                    eprintln!("kaze-shell lock-worker: --ipc-fd is not open");
+                    return ExitCode::from(2);
+                }
+            }
             "--pam-service" => match next_val(i, "--pam-service") {
                 Ok(v) => cfg.pam_service = v,
                 Err(code) => return code,
@@ -767,6 +779,11 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
             },
             "--no-fprintd" => {
                 cfg.fprintd = false;
+                i += 1;
+                continue;
+            }
+            "--no-media-keys" => {
+                cfg.media_keys = false;
                 i += 1;
                 continue;
             }

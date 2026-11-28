@@ -39,26 +39,24 @@ impl IdleExtension {
     }
 
     fn desired_stages(state: &AppState) -> Vec<(String, u64)> {
-        if !state.config.idle.enabled {
+        let idle = &state.config.idle;
+        if !idle.enabled || Self::is_inhibited(state) {
             return Vec::new();
         }
         let prof = Self::active_profile(state);
-        let mut stages = Vec::new();
-        if prof.dim_timeout_secs > 0 {
-            stages.push(("dim".into(), prof.dim_timeout_secs * 1000));
-        }
-        if prof.lock_timeout_secs > 0 {
-            stages.push(("lock".into(), prof.lock_timeout_secs * 1000));
-        }
-        if prof.dpms_timeout_secs > 0 {
-            stages.push(("dpms".into(), prof.dpms_timeout_secs * 1000));
-        }
-        if prof.suspend_timeout_secs > 0 {
-            stages.push(("suspend".into(), prof.suspend_timeout_secs * 1000));
-        }
+        let mut stages: Vec<_> = [
+            ("dim", prof.dim_timeout_secs),
+            ("lock", idle.lock_secs.unwrap_or(prof.lock_timeout_secs)),
+            ("dpms", prof.dpms_timeout_secs),
+            ("suspend", prof.suspend_timeout_secs),
+        ]
+        .into_iter()
+        .filter(|(_, secs)| *secs > 0)
+        .map(|(id, secs)| (id.into(), secs.saturating_mul(1000)))
+        .collect();
         for (idx, c) in prof.custom_stages.iter().enumerate() {
             if c.timeout_secs > 0 && !c.on_timeout.trim().is_empty() {
-                stages.push((format!("custom:{idx}"), c.timeout_secs * 1000));
+                stages.push((format!("custom:{idx}"), c.timeout_secs.saturating_mul(1000)));
             }
         }
         stages
@@ -77,19 +75,25 @@ impl IdleExtension {
     fn sync_stages(&mut self, ctx: &mut ShellContext) {
         let next = Self::desired_stages(ctx.state);
         if next != self.configured_stages {
+            self.restore_after_resume(ctx);
             self.configured_stages = next.clone();
             ctx.push_action(ShellAction::ConfigureIdleTimeouts(next));
         }
     }
 
     fn is_inhibited(state: &AppState) -> bool {
-        if state.caffeine_enabled {
-            return true;
-        }
-        if state.config.idle.inhibit_on_audio && state.audio.streams.iter().any(|s| !s.muted) {
-            return true;
-        }
-        false
+        state.caffeine_enabled
+            || (state.config.idle.inhibit_on_fullscreen
+                && !state.fullscreen_outputs.is_empty()
+                && state.windows.iter().any(|w| {
+                    w.fullscreen
+                        && (state.active_window_address.as_deref() == Some(w.address.as_str())
+                            || w.focused
+                            || (!w.monitor.is_empty()
+                                && w.workspace_id == state.active_workspace_for_output(&w.monitor)))
+                }))
+            || (state.config.idle.inhibit_on_audio
+                && state.audio.streams.iter().any(|s| !s.corked && !s.muted))
     }
 
     fn restore_after_resume(&mut self, ctx: &mut ShellContext) {
@@ -139,12 +143,17 @@ impl KazeExtension for IdleExtension {
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         match event {
-            SystemEvent::ConfigReloaded | SystemEvent::BatteryChanged(_) => {
+            SystemEvent::ConfigReloaded
+            | SystemEvent::BatteryChanged(_)
+            | SystemEvent::CaffeineChanged(_)
+            | SystemEvent::AudioChanged { .. }
+            | SystemEvent::WindowsUpdated { .. }
+            | SystemEvent::CompositorSynced { .. } => {
                 self.sync_stages(ctx);
                 DirtyFlags::NONE
             }
             SystemEvent::IdleTimeout { id } => {
-                if !ctx.state.config.idle.enabled || Self::is_inhibited(ctx.state) {
+                if !self.configured_stages.iter().any(|(stage, _)| stage == id) {
                     return DirtyFlags::NONE;
                 }
                 let prof = Self::active_profile(ctx.state).clone();
@@ -269,7 +278,73 @@ impl KazeExtension for IdleExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kaze_core::{BacklightState, Config};
+    use kaze_core::{AudioStreamInfo, BacklightState, Config, WindowGeometry};
+
+    #[test]
+    fn idle_lock_rearms_only_after_the_last_inhibitor_releases() {
+        let mut cfg = Config::default();
+        cfg.idle.lock_secs = Some(2);
+        cfg.idle.inhibit_on_audio = true;
+        let mut state = AppState::new(cfg);
+        state.caffeine_enabled = true;
+        state.fullscreen_outputs.insert("DP-1".into());
+        state.windows.push(WindowGeometry {
+            monitor: "DP-1".into(),
+            fullscreen: true,
+            focused: true,
+            ..Default::default()
+        });
+        state.audio.streams.push(AudioStreamInfo {
+            volume_pct: 100,
+            ..Default::default()
+        });
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = IdleExtension::new();
+        ext.on_init(&mut ctx);
+        let lock = SystemEvent::IdleTimeout { id: "lock".into() };
+        ext.on_event(&lock, &mut ctx);
+        assert!(ctx.actions.is_empty());
+
+        ctx.state.caffeine_enabled = false;
+        ext.on_event(&SystemEvent::CaffeineChanged(false), &mut ctx);
+        ctx.state.windows.clear();
+        ctx.state.fullscreen_outputs.clear();
+        ext.on_event(
+            &SystemEvent::WindowsUpdated {
+                windows: vec![],
+                active_address: None,
+                fullscreen_outputs: vec![],
+            },
+            &mut ctx,
+        );
+        assert!(ctx.actions.is_empty());
+
+        ctx.state.audio.streams[0].corked = true;
+        ext.on_event(
+            &SystemEvent::AudioChanged {
+                state: ctx.state.audio.clone(),
+                trigger_osd: None,
+            },
+            &mut ctx,
+        );
+        assert!(
+            matches!(ctx.actions.as_slice(), [ShellAction::ConfigureIdleTimeouts(stages)]
+            if stages.contains(&("lock".into(), 2000)))
+        );
+        ext.on_event(&lock, &mut ctx);
+        assert!(ctx.actions.contains(&ShellAction::LockSession));
+
+        ctx.actions.clear();
+        ctx.state.caffeine_enabled = true;
+        ext.on_event(&SystemEvent::CaffeineChanged(true), &mut ctx);
+        assert_eq!(
+            ctx.actions,
+            [ShellAction::ConfigureIdleTimeouts(Vec::new())]
+        );
+        ctx.actions.clear();
+        ext.on_event(&lock, &mut ctx);
+        assert!(ctx.actions.is_empty());
+    }
 
     #[test]
     fn dim_and_resume_restores_exact_pre_dim_brightness_from_80_to_15_to_80() {

@@ -8,7 +8,6 @@ use kaze_core::{
 };
 use std::collections::VecDeque;
 use unicode_segmentation::UnicodeSegmentation;
-use zeroize::Zeroize;
 
 const SURFACE_ID: &str = "polkit:modal";
 const NAMESPACE: &str = "kaze-polkit";
@@ -74,19 +73,11 @@ impl PolkitExtension {
         }
     }
 
-    fn current_user(sess: &PolkitSessionState, fallback_user: &str) -> String {
+    fn current_user(sess: &PolkitSessionState) -> Option<&str> {
         sess.request
             .identities
             .get(sess.selected_identity)
-            .cloned()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                if fallback_user.trim().is_empty() {
-                    "root".to_string()
-                } else {
-                    fallback_user.to_string()
-                }
-            })
+            .map(String::as_str)
     }
 
     fn submit(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
@@ -96,18 +87,19 @@ impl PolkitExtension {
         if sess.submitting {
             return DirtyFlags::NONE;
         }
+        let Some(user) = Self::current_user(sess).map(str::to_owned) else {
+            return DirtyFlags::NONE;
+        };
         sess.submitting = true;
         sess.error = None;
         let cookie = sess.request.cookie.clone();
-        let user = Self::current_user(sess, &ctx.state.user_account.username);
-        let mut pw = std::mem::take(&mut self.input.text);
+        let password = std::mem::take(&mut self.input.text);
         self.input.clear();
         ctx.push_action(ShellAction::PolkitSubmitPassword {
             cookie,
             user,
-            password: std::mem::take(&mut pw),
+            password,
         });
-        pw.zeroize();
         self.rebuild(ctx.state);
         DirtyFlags::POLKIT
     }
@@ -116,23 +108,30 @@ impl PolkitExtension {
         let Some(sess) = self.active.take() else {
             return DirtyFlags::NONE;
         };
-        self.input.clear();
         ctx.push_action(ShellAction::PolkitCancel {
             cookie: sess.request.cookie,
         });
-        let next = self.queue.pop_front();
-        if let Some(req) = next {
-            self.active = Some(PolkitSessionState {
-                selected_identity: 0,
-                prompt: t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).to_string(),
-                echo: false,
-                error: None,
-                submitting: false,
-                request: req,
-            });
-        }
+        self.activate_next(ctx.state.locale);
         self.rebuild(ctx.state);
         DirtyFlags::POLKIT | DirtyFlags::LAYOUT
+    }
+
+    fn next_identity(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
+        if let Some(sess) = self
+            .active
+            .as_mut()
+            .filter(|s| !s.submitting && s.request.identities.len() > 1)
+        {
+            sess.selected_identity = (sess.selected_identity + 1) % sess.request.identities.len();
+            sess.prompt = t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).into();
+            sess.echo = false;
+            sess.error = None;
+            self.input.clear();
+            self.rebuild(ctx.state);
+            DirtyFlags::POLKIT
+        } else {
+            DirtyFlags::NONE
+        }
     }
 
     fn rebuild(&mut self, state: &kaze_core::AppState) {
@@ -183,7 +182,7 @@ impl PolkitExtension {
             max_lines: 2,
         });
 
-        let user = Self::current_user(sess, &state.user_account.username);
+        let user = Self::current_user(sess).unwrap_or_default();
         let id_label = if sess.request.identities.len() > 1 {
             format!("{user}  ▾  ({})", sess.request.action_id)
         } else {
@@ -346,6 +345,9 @@ impl KazeExtension for PolkitExtension {
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         match event {
             SystemEvent::PolkitBegin(req) => {
+                if req.identities.is_empty() {
+                    return DirtyFlags::NONE;
+                }
                 if let Some(ref cur) = self.active {
                     if cur.request.cookie != req.cookie
                         && !self.queue.iter().any(|q| q.cookie == req.cookie)
@@ -380,7 +382,11 @@ impl KazeExtension for PolkitExtension {
             } => {
                 if let Some(ref mut a) = self.active {
                     if &a.request.cookie == cookie {
-                        a.prompt = prompt.clone();
+                        a.prompt = if prompt.is_empty() {
+                            t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).into()
+                        } else {
+                            prompt.clone()
+                        };
                         a.echo = *echo;
                         a.submitting = false;
                         self.rebuild(ctx.state);
@@ -392,10 +398,10 @@ impl KazeExtension for PolkitExtension {
             SystemEvent::PolkitError { cookie, message } => {
                 if let Some(ref mut a) = self.active {
                     if &a.request.cookie == cookie {
-                        a.error = Some(message.clone());
-                        a.submitting = false;
-                        self.input.clear();
-                        self.rebuild(ctx.state);
+                        if !message.trim().is_empty() {
+                            a.error = Some(message.clone());
+                            self.rebuild(ctx.state);
+                        }
                         return DirtyFlags::POLKIT;
                     }
                 }
@@ -412,6 +418,8 @@ impl KazeExtension for PolkitExtension {
                         }
                         // Wrong password or helper error: keep modal open for retry with clear error.
                         a.submitting = false;
+                        a.echo = false;
+                        a.prompt = t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).into();
                         if a.error.is_none() {
                             a.error =
                                 Some(t(ctx.state.locale, I18nKey::LockWrongPassword).to_string());
@@ -426,15 +434,14 @@ impl KazeExtension for PolkitExtension {
             SystemEvent::KeyInput { surface_id, key }
                 if surface_id == SURFACE_ID && key.pressed =>
             {
+                if key.keysym == 0xff1b {
+                    // Escape can always cancel an in-flight conversation.
+                    return self.cancel_active(ctx);
+                }
                 if key.keysym == KEY_TAB {
-                    if let Some(ref mut sess) = self.active {
-                        if sess.request.identities.len() > 1 {
-                            sess.selected_identity =
-                                (sess.selected_identity + 1) % sess.request.identities.len();
-                            self.rebuild(ctx.state);
-                            return DirtyFlags::POLKIT;
-                        }
-                    }
+                    return self.next_identity(ctx);
+                }
+                if self.active.as_ref().is_none_or(|s| s.submitting) {
                     return DirtyFlags::NONE;
                 }
                 match self.input.handle_key(key, &ctx.state.config.input.keybinds) {
@@ -457,17 +464,7 @@ impl KazeExtension for PolkitExtension {
             } if surface_id == SURFACE_ID => match target_id.as_str() {
                 "polkit:cancel" => self.cancel_active(ctx),
                 "polkit:auth" => self.submit(ctx),
-                "polkit:identity" => {
-                    if let Some(ref mut sess) = self.active {
-                        if sess.request.identities.len() > 1 {
-                            sess.selected_identity =
-                                (sess.selected_identity + 1) % sess.request.identities.len();
-                            self.rebuild(ctx.state);
-                            return DirtyFlags::POLKIT;
-                        }
-                    }
-                    DirtyFlags::NONE
-                }
+                "polkit:identity" => self.next_identity(ctx),
                 _ => DirtyFlags::NONE,
             },
             SystemEvent::SurfaceClosed { surface_id } if surface_id == SURFACE_ID => {
@@ -596,6 +593,10 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(ext.active_cookie(), Some("c1"));
-        assert!(ext.active.as_ref().and_then(|a| a.error.as_ref()).is_some());
+        let expected = t(ctx.state.locale, I18nKey::LockWrongPassword);
+        assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd,
+            PaintCmd::RichText { text, .. } if text == expected
+        )));
+        assert!(ext.input.text.is_empty());
     }
 }

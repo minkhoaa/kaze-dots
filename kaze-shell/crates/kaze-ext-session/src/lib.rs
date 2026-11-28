@@ -8,6 +8,7 @@ use kaze_core::{
 
 const SURFACE_ID: &str = "session:main";
 const NAMESPACE: &str = "kaze-session-menu";
+const POWER_REFRESH_TIMER: &str = "session:refresh-power";
 
 const KEY_ESCAPE: u32 = 0xff1b;
 const KEY_RETURN: u32 = 0xff0d;
@@ -91,7 +92,7 @@ impl SessionActionKind {
 
 pub struct SessionMenuExtension {
     open: bool,
-    selected: usize,
+    selected: SessionActionKind,
     pending_confirm: Option<SessionActionKind>,
     cached_spec: Option<SurfaceSpec>,
 }
@@ -106,7 +107,7 @@ impl SessionMenuExtension {
     pub fn new() -> Self {
         Self {
             open: false,
-            selected: 0,
+            selected: SessionActionKind::Lock,
             pending_confirm: None,
             cached_spec: None,
         }
@@ -120,25 +121,38 @@ impl SessionMenuExtension {
             .collect()
     }
 
-    fn open_menu(&mut self, state: &AppState) -> DirtyFlags {
+    fn open_menu(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
         self.open = true;
-        self.selected = 0;
+        self.selected = SessionActionKind::Lock;
         self.pending_confirm = None;
-        self.rebuild(state);
+        self.refresh_power(ctx);
+        self.rebuild(ctx.state);
         DirtyFlags::SESSION | DirtyFlags::LAYOUT
     }
 
-    fn close_menu(&mut self) -> DirtyFlags {
+    fn close_menu(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
         if !self.open {
             return DirtyFlags::NONE;
         }
         self.open = false;
         self.pending_confirm = None;
         self.cached_spec = None;
+        ctx.push_action(ShellAction::CancelTimer {
+            id: POWER_REFRESH_TIMER.into(),
+        });
         DirtyFlags::SESSION | DirtyFlags::LAYOUT
     }
 
+    fn refresh_power(&self, ctx: &mut ShellContext) {
+        ctx.push_action(ShellAction::RefreshPowerCapabilities);
+        ctx.push_action(ShellAction::ScheduleTimer {
+            id: POWER_REFRESH_TIMER.into(),
+            after_ms: 1000,
+        });
+    }
+
     fn trigger_action(&mut self, action: SessionActionKind, ctx: &mut ShellContext) -> DirtyFlags {
+        self.selected = action;
         if ctx.state.config.session.confirm
             && action != SessionActionKind::Lock
             && self.pending_confirm != Some(action)
@@ -148,7 +162,7 @@ impl SessionMenuExtension {
             return DirtyFlags::SESSION;
         }
 
-        self.close_menu();
+        self.close_menu(ctx);
         match action {
             SessionActionKind::Lock => ctx.push_action(ShellAction::LockSession),
             SessionActionKind::Suspend => {
@@ -221,43 +235,38 @@ impl SessionMenuExtension {
             return DirtyFlags::NONE;
         }
         let actions = Self::visible_actions(ctx.state);
-        if actions.is_empty() {
-            return self.close_menu();
-        }
+        let index = actions
+            .iter()
+            .position(|&a| a == self.selected)
+            .unwrap_or(0);
         if key.keysym == KEY_ESCAPE {
             if self.pending_confirm.is_some() {
                 self.pending_confirm = None;
                 self.rebuild(ctx.state);
                 return DirtyFlags::SESSION;
             }
-            return self.close_menu();
+            return self.close_menu(ctx);
         }
         if matches!(key.keysym, KEY_RETURN | KEY_KP_ENTER) {
-            let act = actions[self.selected.min(actions.len() - 1)];
-            return self.trigger_action(act, ctx);
+            return self.trigger_action(actions[index], ctx);
         }
-        if matches!(key.keysym, KEY_DOWN | KEY_RIGHT) {
-            self.selected = (self.selected + 1) % actions.len();
+        let step = match key.keysym {
+            KEY_DOWN | KEY_RIGHT => Some(1),
+            KEY_UP | KEY_LEFT => Some(actions.len() - 1),
+            _ => None,
+        };
+        if let Some(step) = step {
+            self.selected = actions[(index + step) % actions.len()];
             self.pending_confirm = None;
             self.rebuild(ctx.state);
             return DirtyFlags::SESSION;
         }
-        if matches!(key.keysym, KEY_UP | KEY_LEFT) {
-            self.selected = (self.selected + actions.len() - 1) % actions.len();
-            self.pending_confirm = None;
-            self.rebuild(ctx.state);
-            return DirtyFlags::SESSION;
-        }
-        if let Some(ref utf8) = key.utf8 {
-            if let Some(ch) = utf8.chars().next().map(|c| c.to_ascii_lowercase()) {
-                if let Some((idx, &act)) = actions
-                    .iter()
-                    .enumerate()
-                    .find(|(_, a)| a.shortcut_char() == ch)
-                {
-                    self.selected = idx;
-                    return self.trigger_action(act, ctx);
-                }
+        if let Some(ch) = key.utf8.as_deref().and_then(|s| s.chars().next()) {
+            if let Some(act) = actions
+                .into_iter()
+                .find(|a| a.shortcut_char() == ch.to_ascii_lowercase())
+            {
+                return self.trigger_action(act, ctx);
             }
         }
         DirtyFlags::NONE
@@ -294,7 +303,7 @@ impl KazeExtension for SessionMenuExtension {
                 button,
             } if surface_id == SURFACE_ID => {
                 if *button == PointerButton::Right {
-                    return self.close_menu();
+                    return self.close_menu(ctx);
                 }
                 if *button == PointerButton::Left {
                     if let Some(act_id) = target_id.strip_prefix("session:act:") {
@@ -312,10 +321,21 @@ impl KazeExtension for SessionMenuExtension {
             | SystemEvent::KeyboardFocusLost { surface_id }
                 if surface_id == SURFACE_ID =>
             {
-                self.close_menu()
+                self.close_menu(ctx)
             }
-            SystemEvent::PowerCapabilitiesChanged(_)
-            | SystemEvent::LocaleChanged(_)
+            SystemEvent::TimerFired { id } if self.open && id == POWER_REFRESH_TIMER => {
+                self.refresh_power(ctx);
+                DirtyFlags::NONE
+            }
+            SystemEvent::PowerCapabilitiesChanged(_) if self.open => {
+                if !self.selected.is_supported(ctx.state) {
+                    self.selected = SessionActionKind::Lock;
+                }
+                self.pending_confirm = self.pending_confirm.filter(|a| a.is_supported(ctx.state));
+                self.rebuild(ctx.state);
+                DirtyFlags::SESSION | DirtyFlags::LAYOUT
+            }
+            SystemEvent::LocaleChanged(_)
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::ConfigReloaded => {
                 if self.open {
@@ -333,9 +353,9 @@ impl KazeExtension for SessionMenuExtension {
         match cmd {
             "session-menu-toggle" => {
                 let dirty = if self.open {
-                    self.close_menu()
+                    self.close_menu(ctx)
                 } else {
-                    self.open_menu(ctx.state)
+                    self.open_menu(ctx)
                 };
                 IpcResult::Handled {
                     ok: true,
@@ -354,7 +374,7 @@ impl KazeExtension for SessionMenuExtension {
 
 fn build_session_surface(
     state: &AppState,
-    selected: usize,
+    selected: SessionActionKind,
     pending_confirm: Option<SessionActionKind>,
 ) -> SurfaceSpec {
     let actions = SessionMenuExtension::visible_actions(state);
@@ -395,7 +415,7 @@ fn build_session_surface(
         let ry = border_w + header_h + idx as f32 * row_h;
         let rect = Rect::new(pad, ry, w as f32 - pad * 2.0, row_h - 4.0);
         let is_confirm = pending_confirm == Some(*act);
-        let is_sel = idx == selected.min(actions.len().saturating_sub(1));
+        let is_sel = *act == selected;
 
         commands.push(PaintCmd::RoundedRect {
             rect,
@@ -496,6 +516,7 @@ mod tests {
         let mut ctx = ShellContext::new(&mut state);
         ext.on_ipc("session-menu-toggle", &[], &mut ctx);
         assert_eq!(ext.surfaces().len(), 1);
+        ctx.actions.clear();
 
         // Two-step confirmation for Logout ('e' -> armed, 'e' -> executes `uwsm stop`)
         let key_e = SystemEvent::KeyInput {
@@ -509,11 +530,48 @@ mod tests {
         };
         ext.on_event(&key_e, &mut ctx);
         assert!(ctx.actions.is_empty());
-        ext.on_event(&key_e, &mut ctx);
+
+        ctx.state.power_capabilities.can_hibernate = true;
+        ext.on_event(
+            &SystemEvent::PowerCapabilitiesChanged(ctx.state.power_capabilities.clone()),
+            &mut ctx,
+        );
+        let surface = ext.surfaces().pop().expect("power menu");
+        assert!(surface
+            .hit_targets
+            .iter()
+            .any(|target| target.id == "session:act:hibernate"));
+        assert!(surface
+            .hit_targets
+            .windows(2)
+            .all(|rows| rows[0].rect.y < rows[1].rect.y));
+        assert_eq!(ext.pending_confirm, Some(SessionActionKind::Logout));
+        assert_eq!(ext.selected, SessionActionKind::Logout);
+        let enter = SystemEvent::KeyInput {
+            surface_id: SURFACE_ID.into(),
+            key: KeyEvent {
+                keysym: KEY_RETURN,
+                utf8: None,
+                modifiers: KeyModifiers::default(),
+                pressed: true,
+            },
+        };
+        ext.on_event(&enter, &mut ctx);
         assert!(ctx.actions.contains(&ShellAction::SpawnCommand {
             program: "uwsm".into(),
             args: vec!["stop".into()],
         }));
         assert!(ext.surfaces().is_empty());
+        assert!(ctx.actions.contains(&ShellAction::CancelTimer {
+            id: POWER_REFRESH_TIMER.into()
+        }));
+        ctx.actions.clear();
+        ext.on_event(
+            &SystemEvent::TimerFired {
+                id: POWER_REFRESH_TIMER.into(),
+            },
+            &mut ctx,
+        );
+        assert!(ctx.actions.is_empty());
     }
 }

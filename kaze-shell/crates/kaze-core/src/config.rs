@@ -1070,6 +1070,8 @@ pub struct IdleConfig {
     pub lock_before_sleep: bool,
     pub inhibit_on_fullscreen: bool,
     pub inhibit_on_audio: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_secs: Option<u64>,
     pub behavior: IdleBehaviorConfig,
 }
 
@@ -1080,6 +1082,7 @@ impl Default for IdleConfig {
             lock_before_sleep: true,
             inhibit_on_fullscreen: true,
             inhibit_on_audio: false,
+            lock_secs: None,
             behavior: IdleBehaviorConfig::default(),
         }
     }
@@ -1900,6 +1903,7 @@ fn is_optional_config_key(full: &str) -> bool {
             | "wallpaper.directory"
             | "capture.save_dir"
             | "compositor.backend"
+            | "idle.lock_secs"
             | "greeter.avatar"
             | "hooks.started"
             | "hooks.stopping"
@@ -1920,6 +1924,14 @@ fn is_optional_config_key(full: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_lock_secs_is_an_optional_override_for_both_profiles() {
+        let cfg: Config = toml::from_str("[idle]\nlock_secs = 0").expect("idle config");
+        assert_eq!(cfg.idle.lock_secs, Some(0));
+        assert_eq!(cfg.idle.behavior, IdleBehaviorConfig::default());
+        assert_eq!(Config::default().idle.lock_secs, None);
+    }
 
     #[test]
     fn default_config_matches_omarchy_vertical_rail() {

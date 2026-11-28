@@ -28,7 +28,7 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::client::backend::ObjectId;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::{
-    wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
+    wl_callback, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
 };
 use smithay_client_toolkit::reexports::client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
@@ -554,6 +554,29 @@ impl UiState {
         true
     }
 
+    pub fn release_keyboard_layers_for_lock(&mut self, conn: &Connection) -> bool {
+        let ids: Vec<_> = self
+            .surfaces
+            .iter()
+            .filter(|(_, surface)| {
+                matches!(surface.role, SurfaceRole::Layer(_))
+                    && surface.spec.keyboard_interactivity != KeyboardMode::None
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        for id in ids {
+            self.remove_surface(&id);
+            self.pending_events
+                .push(SystemEvent::SurfaceClosed { surface_id: id });
+        }
+        // The worker uses another connection; these releases must reach the compositor first.
+        conn.display().sync(&self.qh, ());
+        true
+    }
+
     pub fn active_namespaces(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .surfaces
@@ -970,12 +993,28 @@ impl UiState {
     }
 
     fn emit_key(&mut self, event: SctkKeyEvent, pressed: bool) {
-        let Some(ref obj_id) = self.keyboard_surface else {
+        let surface_id = self
+            .keyboard_surface
+            .as_ref()
+            .and_then(|id| self.surface_key_by_obj.get(id));
+        // A focus handoff must not lose Escape; never route credential input without enter.
+        let surface_id = if pressed && event.keysym == Keysym::Escape {
+            self.surfaces
+                .get("polkit:modal")
+                .map(|s| &s.spec.id)
+                .or(surface_id)
+        } else {
+            surface_id
+        };
+        let Some(surface_id) = surface_id.cloned() else {
             return;
         };
-        let Some(surface_id) = self.surface_key_by_obj.get(obj_id).cloned() else {
-            return;
-        };
+        if pressed && surface_id == "polkit:modal" && event.keysym == Keysym::Escape {
+            // Keep buffered keystrokes for this cookie from reaching the next queued prompt.
+            self.pending_events.retain(|pending| {
+                !matches!(pending, SystemEvent::KeyInput { surface_id: id, .. } if *id == surface_id)
+            });
+        }
         self.pending_events.push(SystemEvent::KeyInput {
             surface_id,
             key: CoreKeyEvent {
@@ -1379,7 +1418,12 @@ impl SeatHandler for UiState {
         }
     }
 
-    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    fn remove_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.idle_power.remove_seat(&seat) {
+            if let Some(next) = self.seat_state.seats().find(|candidate| *candidate != seat) {
+                self.idle_power.on_seat(&next, qh);
+            }
+        }
         if let Some(ti) = self.text_input.take() {
             ti.destroy();
         }
@@ -1705,6 +1749,19 @@ fn apply_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, temp_k: u32) {
     if file.write_all(&bytes).is_ok() {
         let _ = file.flush();
         control.set_gamma(file.as_fd());
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for UiState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_callback::WlCallback,
+        _event: wl_callback::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state.pending_events.push(SystemEvent::LockInputReleased);
     }
 }
 

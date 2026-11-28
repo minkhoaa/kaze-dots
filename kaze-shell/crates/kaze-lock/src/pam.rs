@@ -216,21 +216,18 @@ unsafe fn free_responses(responses: *mut PamResponse, allocated: usize) {
 pub fn authenticate(
     preferred_service: &str,
     username: &str,
-    mut password: Zeroizing<String>,
+    password: Zeroizing<String>,
 ) -> PamOutcome {
     let service = resolve_pam_service(preferred_service, default_pam_service_exists);
     let outcome = authenticate_with_service(&service, username, &password);
-    let final_outcome = match outcome {
+    match outcome {
         Err(rc) if (rc == PAM_SERVICE_ERR || rc == PAM_OPEN_ERR) && service != "login" => {
             authenticate_with_service("login", username, &password)
                 .unwrap_or_else(|e| PamOutcome::Failed(format!("Authentication error ({e})")))
         }
         Err(rc) => PamOutcome::Failed(format!("Authentication error ({rc})")),
         Ok(res) => res,
-    };
-    *password = String::new();
-    drop(password);
-    final_outcome
+    }
 }
 
 fn authenticate_with_service(

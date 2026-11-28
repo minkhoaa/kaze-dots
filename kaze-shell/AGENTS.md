@@ -17,6 +17,13 @@
 - Keep framing independent of command behavior. Test wire changes at both ends with a private socket.
 - Have [extensions](crates/kaze-core/src/extension.rs) return surface specs and dirty flags and request actions;
   let the daemon execute actions and the UI own Wayland objects. Keep layout tests display-free.
+- The idle extension removes Wayland idle notifications while inhibited and rearms them on release.
+  If present, `idle.lock_secs` overrides both AC and battery lock stages (`0` disables the lock stage).
+- Before launching the independent lock worker, release the shell's keyboard layers on the compositor.
+  The worker reports `ext_session_lock_v1.locked`; the daemon tracks worker exit separately via `SIGCHLD`.
+- Power capabilities are refreshed off the UI loop only at startup and while the session menu is open.
+  Polkit completes requests only after the trusted PAM helper confirms success; cancel only that request's
+  socket or owned child. Audio reconnects via EOF, bounded backoff and shared filesystem notifications.
 
 ## Rendering and lifetime
 

@@ -1,7 +1,8 @@
 use calloop::channel::Sender as CalloopSender;
 use futures_util::StreamExt;
 use kaze_core::{PowerCapabilities, SystemEvent};
-use std::process::Command;
+use std::time::Duration;
+use tokio::process::Command;
 use tokio::sync::mpsc;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath};
 use zbus::{Connection, Proxy};
@@ -102,34 +103,24 @@ pub async fn acquire_sleep_delay_inhibit(conn: &Connection) -> Option<OwnedFd> {
         .ok()
 }
 
-pub async fn query_power_capabilities(conn: &Connection) -> PowerCapabilities {
-    let uwsm_active = std::env::var_os("UWSM_FINALIZE_VARNAMES").is_some()
-        || Command::new("uwsm")
-            .args(["check", "is-active"])
-            .output()
-            .is_ok_and(|o| o.status.success());
+fn can_power_action(response: &str) -> bool {
+    matches!(response, "yes" | "challenge")
+}
 
-    let Ok(proxy) = Proxy::new(conn, LOGIND_DEST, LOGIND_PATH, LOGIND_IFACE).await else {
-        return PowerCapabilities {
-            uwsm_active,
-            ..PowerCapabilities::default()
-        };
+async fn query_power_capabilities(proxy: &Proxy<'_>, uwsm_active: bool) -> PowerCapabilities {
+    let check = |method: &'static str| async move {
+        proxy
+            .call::<_, _, String>(method, &())
+            .await
+            .is_ok_and(|s| can_power_action(&s))
     };
-
-    let check = |method: &'static str| {
-        let p = proxy.clone();
-        async move {
-            p.call::<_, _, String>(method, &())
-                .await
-                .is_ok_and(|s| s == "yes" || s == "challenge")
-        }
-    };
-
-    let can_suspend = check("CanSuspend").await;
-    let can_hibernate = check("CanHibernate").await;
-    let can_reboot = check("CanReboot").await;
-    let can_poweroff = check("CanPowerOff").await;
-    let can_reboot_to_uefi = check("CanRebootToFirmwareSetup").await;
+    let (can_suspend, can_hibernate, can_reboot, can_poweroff, can_reboot_to_uefi) = tokio::join!(
+        check("CanSuspend"),
+        check("CanHibernate"),
+        check("CanReboot"),
+        check("CanPowerOff"),
+        check("CanRebootToFirmwareSetup"),
+    );
 
     PowerCapabilities {
         can_suspend,
@@ -141,17 +132,31 @@ pub async fn query_power_capabilities(conn: &Connection) -> PowerCapabilities {
     }
 }
 
+pub enum LogindCommand {
+    ReleaseSleepInhibitor,
+    RefreshPowerCapabilities,
+}
+
 pub async fn run_logind_task(
     conn: Connection,
     event_tx: CalloopSender<SystemEvent>,
-    mut release_rx: mpsc::UnboundedReceiver<()>,
+    mut cmds: mpsc::UnboundedReceiver<LogindCommand>,
 ) {
-    let caps = query_power_capabilities(&conn).await;
-    let _ = event_tx.send(SystemEvent::PowerCapabilitiesChanged(caps));
-
     let Ok(mgr) = Proxy::new(&conn, LOGIND_DEST, LOGIND_PATH, LOGIND_IFACE).await else {
         return;
     };
+    let uwsm_active = std::env::var_os("UWSM_FINALIZE_VARNAMES").is_some()
+        || tokio::time::timeout(
+            Duration::from_secs(1),
+            Command::new("uwsm")
+                .args(["check", "is-active"])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok_and(|o| o.status.success()));
+    let mut caps = None;
+    let mut refresh = true;
 
     let mut sleep_fd = acquire_sleep_delay_inhibit(&conn).await;
     let mut sleep_stream = mgr.receive_signal("PrepareForSleep").await.ok();
@@ -174,8 +179,19 @@ pub async fn run_logind_task(
 
     loop {
         tokio::select! {
-            _ = release_rx.recv() => {
-                sleep_fd = None;
+            cmd = cmds.recv() => match cmd {
+                Some(LogindCommand::ReleaseSleepInhibitor) => sleep_fd = None,
+                Some(LogindCommand::RefreshPowerCapabilities) => refresh = true,
+                None => break,
+            },
+            next = tokio::time::timeout(Duration::from_secs(1), query_power_capabilities(&mgr, uwsm_active)), if refresh => {
+                refresh = false;
+                if let Ok(next) = next {
+                    if caps.as_ref() != Some(&next) {
+                        let _ = event_tx.send(SystemEvent::PowerCapabilitiesChanged(next.clone()));
+                        caps = Some(next);
+                    }
+                }
             }
             ev = async {
                 match sleep_stream.as_mut() {
@@ -222,9 +238,13 @@ pub async fn run_power_action(conn: Connection, action: &str) {
         return;
     };
     if action == "reboot-uefi" {
-        let _ = proxy
+        if let Err(err) = proxy
             .call::<_, _, ()>("SetRebootToFirmwareSetup", &(true,))
-            .await;
+            .await
+        {
+            eprintln!("kaze-sys: logind SetRebootToFirmwareSetup failed: {err}");
+            return;
+        }
     }
     let method = match action {
         "suspend" => "Suspend",
@@ -233,7 +253,19 @@ pub async fn run_power_action(conn: Connection, action: &str) {
         "poweroff" | "shutdown" => "PowerOff",
         _ => return,
     };
-    if let Err(err) = proxy.call::<_, _, ()>(method, &(false,)).await {
+    if let Err(err) = proxy.call::<_, _, ()>(method, &(true,)).await {
         eprintln!("kaze-sys: logind {method} failed: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn login1_only_offers_supported_or_authorizable_actions() {
+        assert!(can_power_action("yes"));
+        assert!(can_power_action("challenge"));
+        assert!(!can_power_action("no"));
+        assert!(!can_power_action("na"));
     }
 }
