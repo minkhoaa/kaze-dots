@@ -47,6 +47,12 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             local env = string.format("HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_STATE_HOME=%s", q(home), q(cfg), q(data), q(state))
             local installer = q(repo_dir .. "/scripts/install.sh")
 
+            local def_out, def_ok = read_all(env .. " " .. installer .. " --dry-run 2>&1")
+            assert_true(def_ok, "default --dry-run exit 0")
+            assert_contains(def_out, "Kaze profile: full\n", "defaults profile to full")
+            assert_contains(def_out, "Display manager: kaze\n", "defaults display manager to kaze")
+            assert_contains(def_out, "AUR helper: yay-bin\n", "defaults AUR helper to yay-bin")
+
             local min_out, min_ok = read_all(env .. " " .. installer .. " --profile minimal --dry-run 2>&1")
             assert_true(min_ok, "minimal --dry-run exit 0")
             assert_contains(min_out, "  hyprland\n", "minimal includes hyprland")
@@ -59,9 +65,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             assert_contains(min_out, "  zsh-autosuggestions\n", "minimal includes zsh-autosuggestions")
             assert_contains(min_out, "  zsh-syntax-highlighting\n", "minimal includes zsh-syntax-highlighting")
             assert_contains(min_out, "sudo pacman -Syu --needed", "uses pacman -Syu")
-            assert_contains(min_out, "Display manager: greetd\n", "defaults display manager to greetd")
+            assert_contains(min_out, "Display manager: kaze\n", "defaults display manager to kaze")
             assert_contains(min_out, "AUR helper: yay-bin\n", "defaults AUR helper to yay-bin")
-            assert_contains(min_out, "greetd greetd-tuigreet base-devel git", "default dry-run includes greetd-tuigreet + AUR prereqs")
+            assert_contains(min_out, "greetd base-devel git", "default dry-run includes greetd + AUR prereqs")
             assert_contains(min_out, "0 AUR", "zero AUR at core")
 
             local function has_word(text, word)
@@ -184,9 +190,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             end
             assert_eq(fs.read_file(prof_file), "full\n")
             assert_eq(fs.read_file(cfg .. "/kaze/style"), "dynamic-island\n")
+            assert_eq(fs.read_file(tmp .. "/state/kaze/layout-state.toml"), 'preset = "island"\n')
             assert_true(fs.file_exists(cfg .. "/hypr/kaze-style.lua"), "install creates hypr/kaze-style.lua")
             assert_true(fs.file_exists(cfg .. "/gtk-3.0/kaze-style.css"), "install creates gtk-3.0/kaze-style.css")
-            assert_contains(assert(fs.read_file(cfg .. "/noctalia/config.toml")), "polkit_agent = true\n")
             assert_contains(assert(fs.read_file(cfg .. "/noctalia/config.toml")), 'id = "island"\n')
 
             local backup_dir = assert(fs.read_file(cfg .. "/kaze/last-backup")):gsub("\n$", "")
@@ -229,8 +235,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             local st_out, st_ok = read_all(env .. " " .. installer .. " --profile full --style dynamic-island --skip-packages --yes 2>&1")
             assert_true(st_ok, "install.sh --style dynamic-island failed: " .. st_out)
             assert_eq(fs.read_file(cfg .. "/kaze/style"), "dynamic-island\n")
+            assert_eq(fs.read_file(tmp .. "/state/kaze/layout-state.toml"), 'preset = "island"\n')
             local st_cfg = assert(fs.read_file(cfg .. "/noctalia/config.toml"))
-            assert_contains(st_cfg, "polkit_agent = true\n")
             assert_contains(st_cfg, 'id = "island"\n')
             assert_contains(st_cfg, 'position = "top_right"\n')
             assert_contains(st_cfg, "offset_y = 12\n")

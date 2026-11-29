@@ -24,13 +24,14 @@ if (( EUID == 0 )); then
 fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROFILE="minimal"
+PROFILE="full"
 PROFILE_EXPLICIT=false
 STYLE="dynamic-island"
 STYLE_EXPLICIT=false
 DRY_RUN=false
 SKIP_PACKAGES=false
 SKIP_PACKAGES_EXPLICIT=false
+REBUILD_SHELL=false
 AUTO_YES=false
 REBOOT="auto"
 SET_ZSH="auto"
@@ -53,19 +54,21 @@ usage() {
     cat <<EOF
 Usage: $0 [OPTIONS]
 
-Installs official Arch Linux [core]/[extra] packages for the chosen Kaze + Noctalia profile
-(zero AUR dependencies at core), applies symlinks and default Noctalia/Foot configs via
-scripts/apply.sh, configures system services, and records the active profile and visual style
-under ~/.config/kaze without overwriting existing hypr/user.lua.
+Installs official Arch Linux [core]/[extra] packages for the chosen Kaze + kaze-shell profile
+(zero AUR dependencies at core), builds the native Rust kaze-shell release binary if needed,
+applies symlinks and default kaze-shell/Foot configs via scripts/apply.sh, configures system
+services and Display Manager, and records the active profile and visual style under
+~/.config/kaze without overwriting existing hypr/user.lua.
 
 Options:
-  --profile <minimal|full>      Select installation profile (default: minimal)
+  --profile <minimal|full>      Select installation profile (default: full)
   --style <preset>              Select visual preset (default: dynamic-island)
                                   Angular: omarchy-rail, swiss-grid, corner-hud, ghost-zero
                                   Dynamic: dynamic-island, hardware-notch, glass-studio, floating-rail
                                   Retro:   tui-hacker, retro-90s, cinema-frame
-  --dm <none|greetd|ly>          Official display manager (default: greetd; none = TTY1)
+  --dm <none|kaze|ly|greetd>    Official display manager (default: kaze; none = TTY1)
   --aur <none|yay-bin|paru-bin> AUR helper built after core install (default: yay-bin)
+  --rebuild-shell               Force rebuilding kaze-shell release binary from source
   --system-setup                Enable systemd/audio/group/font setup explicitly
   --skip-system-setup           Skip systemd/audio/group/font setup
   --no-hybrid-gpu               Do not seed drm_devices / prefer_mesa_egl in new user.lua
@@ -117,7 +120,7 @@ while (( $# > 0 )); do
             ;;
         --dm)
             if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
-                echo "install.sh: --dm requires an argument (none, noctalia, ly, or greetd)" >&2
+                echo "install.sh: --dm requires an argument (none, kaze, ly, or greetd)" >&2
                 exit 2
             fi
             DM_CHOICE="$2"
@@ -127,6 +130,10 @@ while (( $# > 0 )); do
         --dm=*)
             DM_CHOICE="${1#--dm=}"
             DM_EXPLICIT=true
+            shift
+            ;;
+        --rebuild-shell)
+            REBUILD_SHELL=true
             shift
             ;;
         --aur)
@@ -229,13 +236,13 @@ case "$PROFILE" in
 esac
 
 if [[ "$DM_EXPLICIT" == true && "$DM_CHOICE" == "auto" ]]; then
-    echo "install.sh: invalid --dm '$DM_CHOICE' (expected: none, noctalia, ly, or greetd)" >&2
+    echo "install.sh: invalid --dm '$DM_CHOICE' (expected: none, kaze, ly, or greetd)" >&2
     exit 2
 fi
 case "$DM_CHOICE" in
-    auto|none|noctalia|ly|greetd) ;;
+    auto|none|kaze|ly|greetd) ;;
     *)
-        echo "install.sh: invalid --dm '$DM_CHOICE' (expected: none, noctalia, ly, or greetd)" >&2
+        echo "install.sh: invalid --dm '$DM_CHOICE' (expected: none, kaze, ly, or greetd)" >&2
         exit 2
         ;;
 esac
@@ -275,17 +282,41 @@ source "$REPO_DIR/scripts/install-tui.sh"
 PACKAGES=()
 ADDON_PACKAGES=()
 ALL_PACMAN_PACKAGES=()
+NEED_SHELL_BUILD=false
 
 compute_pacman_packages() {
     get_packages_for_profile "$PROFILE"
     ADDON_PACKAGES=()
-    if [[ "$DM_CHOICE" == "ly" ]]; then
+    if [[ "$DM_CHOICE" == "kaze" ]]; then
+        ADDON_PACKAGES+=("${PKG_DM_KAZE[@]}")
+    elif [[ "$DM_CHOICE" == "ly" ]]; then
         ADDON_PACKAGES+=("${PKG_DM_LY[@]}")
-    elif [[ "$DM_CHOICE" == "greetd" || "$DM_CHOICE" == "noctalia" ]]; then
+    elif [[ "$DM_CHOICE" == "greetd" ]]; then
         ADDON_PACKAGES+=("${PKG_DM_GREETD[@]}")
     fi
     if [[ "$AUR_HELPER" != "none" ]]; then
         ADDON_PACKAGES+=("${PKG_AUR_PREREQS[@]}")
+    fi
+    NEED_SHELL_BUILD=false
+    if kaze_shell_needs_build "$REPO_DIR" "$REBUILD_SHELL"; then
+        if [[ "$SKIP_PACKAGES" == false || "$REBUILD_SHELL" == true ]] || \
+           { [[ ! -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]] && command -v cargo >/dev/null 2>&1; }; then
+            NEED_SHELL_BUILD=true
+        fi
+    fi
+    if [[ "$SKIP_PACKAGES" == false && "$NEED_SHELL_BUILD" == true ]]; then
+        # Avoid Arch rust <-> rustup conflict when cargo/rustup is already present.
+        if ! command -v cargo >/dev/null 2>&1 && ! { command -v pacman >/dev/null 2>&1 && pacman -Qq rustup >/dev/null 2>&1; }; then
+            ADDON_PACKAGES+=(rust)
+        fi
+        if [[ "$AUR_HELPER" == "none" ]]; then
+            if ! command -v g++ >/dev/null 2>&1; then
+                ADDON_PACKAGES+=(gcc)
+            fi
+            if ! command -v pkg-config >/dev/null 2>&1; then
+                ADDON_PACKAGES+=(pkgconf)
+            fi
+        fi
     fi
     ALL_PACMAN_PACKAGES=("${PACKAGES[@]}" "${ADDON_PACKAGES[@]}")
 }
@@ -314,7 +345,7 @@ resolve_effective_defaults() {
         if [[ "$SKIP_PACKAGES" == true ]]; then
             DM_CHOICE="none"
         else
-            DM_CHOICE="greetd"
+            DM_CHOICE="kaze"
         fi
     fi
     if [[ "$AUR_HELPER" == "auto" ]]; then
@@ -331,9 +362,11 @@ resolve_effective_defaults() {
 
 DATA_HOME=$(realpath -ms -- "${XDG_DATA_HOME:-$HOME/.local/share}")
 CONFIG_HOME=$(realpath -ms -- "${XDG_CONFIG_HOME:-$HOME/.config}")
+STATE_HOME=$(realpath -ms -- "${XDG_STATE_HOME:-$HOME/.local/state}")
 BIN_HOME="$HOME/.local/bin"
 PROFILE_FILE="$CONFIG_HOME/kaze/profile"
 STYLE_FILE="$CONFIG_HOME/kaze/style"
+LAYOUT_STATE_FILE="$STATE_HOME/kaze/layout-state.toml"
 LAST_BACKUP="$CONFIG_HOME/kaze/last-backup"
 LOG_FILE=""
 if [[ "$NO_LOG" == false ]]; then
@@ -379,6 +412,11 @@ if [[ "$DRY_RUN" == true ]]; then
         echo "Pacman command: sudo pacman -Syu ${PACMAN_FLAGS[*]} ${ALL_PACMAN_PACKAGES[*]}"
     fi
     echo "System setup: $SYSTEM_SETUP"
+    if [[ "$NEED_SHELL_BUILD" == true ]]; then
+        echo "Shell build: cargo build --release --locked (in $REPO_DIR/kaze-shell)"
+    else
+        echo "Shell build: reuse pre-built $REPO_DIR/kaze-shell/target/release/kaze-shell"
+    fi
     echo "Display manager: $DM_CHOICE"
     echo "AUR helper: $AUR_HELPER"
     if [[ "$SNAPSHOT" == "false" ]]; then
@@ -517,6 +555,7 @@ fi
 
 TOTAL_STEPS=3 # Preflight + Deploy + Doctor
 [[ "$SKIP_PACKAGES" == false ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
+[[ "$NEED_SHELL_BUILD" == true ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$SYSTEM_SETUP" == "true" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$DM_CHOICE" != "none" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$AUR_HELPER" != "none" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
@@ -582,7 +621,7 @@ fi
 
 if (( ${#CONFLICT_SOFT[@]} > 0 )); then
     log_warn "Soft runtime conflict(s) installed: ${CONFLICT_SOFT[*]}"
-    log_info "Noctalia/Hyprland already provide portals & notifications; consider: sudo pacman -Rns ${CONFLICT_SOFT[*]}"
+    log_info "kaze-shell/Hyprland already provide portals & notifications; consider: sudo pacman -Rns ${CONFLICT_SOFT[*]}"
 fi
 
 if [[ "$SNAPSHOT" == "true" && "$SNAPPER_AVAILABLE" != true ]]; then
@@ -627,7 +666,15 @@ if [[ "$SKIP_PACKAGES" == false ]]; then
     log_ok "Packages installed cleanly"
 fi
 
-# Step 3: System Setup (NetworkManager, Bluetooth, PipeWire, video group, fc-cache)
+# Step 3: Build native Rust kaze-shell release binary if missing or outdated
+if [[ "$NEED_SHELL_BUILD" == true ]]; then
+    echo ""
+    log_step "$STEP_NUM" "$TOTAL_STEPS" "Building native Rust kaze-shell release binary"
+    STEP_NUM=$(( STEP_NUM + 1 ))
+    kaze_build_shell "$REPO_DIR"
+fi
+
+# Step 4: System Setup (NetworkManager, Bluetooth, PipeWire, video group, fc-cache)
 if [[ "$SYSTEM_SETUP" == "true" ]]; then
     echo ""
     log_step "$STEP_NUM" "$TOTAL_STEPS" "Configuring system services, audio & font cache"
@@ -635,15 +682,7 @@ if [[ "$SYSTEM_SETUP" == "true" ]]; then
     kaze_run_system_setup "$TARGET_USER"
 fi
 
-# Step 4: Optional Display Manager (noctalia / ly / greetd)
-if [[ "$DM_CHOICE" != "none" ]]; then
-    echo ""
-    log_step "$STEP_NUM" "$TOTAL_STEPS" "Configuring Display Manager ($DM_CHOICE)"
-    STEP_NUM=$(( STEP_NUM + 1 ))
-    kaze_setup_display_manager "$DM_CHOICE" "$TARGET_USER"
-fi
-
-# Step 5: Apply dotfiles, profile, visual style, polkit, hybrid GPU seed & backup manifest
+# Step 5: Apply dotfiles, profile, visual style, shell layout preset, hybrid GPU seed & backup manifest
 echo ""
 log_step "$STEP_NUM" "$TOTAL_STEPS" "Backing up & deploying kaze-dots configs"
 STEP_NUM=$(( STEP_NUM + 1 ))
@@ -665,6 +704,13 @@ PREINSTALL_STYLE_CONTENT=""
 if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$STYLE_FILE" ]] || [[ -L "$STYLE_FILE" ]]; }; then
     HAD_PREINSTALL_STYLE=true
     PREINSTALL_STYLE_CONTENT="$(cat -- "$STYLE_FILE")"
+fi
+
+HAD_PREINSTALL_LAYOUT_STATE=false
+PREINSTALL_LAYOUT_STATE_CONTENT=""
+if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$LAYOUT_STATE_FILE" ]] || [[ -L "$LAYOUT_STATE_FILE" ]]; }; then
+    HAD_PREINSTALL_LAYOUT_STATE=true
+    PREINSTALL_LAYOUT_STATE_CONTENT="$(cat -- "$LAYOUT_STATE_FILE")"
 fi
 
 HYPR_STYLE_FILE="$CONFIG_HOME/hypr/kaze-style.lua"
@@ -696,9 +742,9 @@ fi
 mkdir -p -- "$(dirname -- "$PROFILE_FILE")"
 printf '%s\n' "$PROFILE" > "$PROFILE_FILE"
 
-if [[ "$PROFILE" == "full" ]] && [[ -f "$CONFIG_HOME/noctalia/config.toml" ]]; then
-    sed -i 's/^polkit_agent = false$/polkit_agent = true/' "$CONFIG_HOME/noctalia/config.toml"
-fi
+SHELL_PRESET="$(kaze_style_to_shell_preset "$STYLE")"
+mkdir -p -- "$(dirname -- "$LAYOUT_STATE_FILE")"
+printf 'preset = "%s"\n' "$SHELL_PRESET" > "$LAYOUT_STATE_FILE"
 
 KAZE_DOTS_DIR="$REPO_DIR" KAZE_STYLE_QUIET=1 "$BIN_HOME/kaze-style" --no-reload "$STYLE" >/dev/null
 
@@ -730,18 +776,27 @@ record_state_file() {
 
 record_state_file "$PROFILE_FILE" "$HAD_PREINSTALL_PROFILE" "$PREINSTALL_PROFILE_CONTENT"
 record_state_file "$STYLE_FILE" "$HAD_PREINSTALL_STYLE" "$PREINSTALL_STYLE_CONTENT"
+record_state_file "$LAYOUT_STATE_FILE" "$HAD_PREINSTALL_LAYOUT_STATE" "$PREINSTALL_LAYOUT_STATE_CONTENT"
 record_state_file "$HYPR_STYLE_FILE" "$HAD_PREINSTALL_HYPR_STYLE" "$PREINSTALL_HYPR_STYLE_CONTENT"
 record_state_file "$GTK_STYLE_FILE" "$HAD_PREINSTALL_GTK_STYLE" "$PREINSTALL_GTK_STYLE_CONTENT"
 if [[ -f "$THEME_BACKUP_FILE" ]] || [[ "$HAD_PREINSTALL_THEME_BACKUP" == true ]]; then
     record_state_file "$THEME_BACKUP_FILE" "$HAD_PREINSTALL_THEME_BACKUP" "$PREINSTALL_THEME_BACKUP_CONTENT"
 fi
-log_ok "Profile '${PROFILE}' and style '${STYLE}' recorded under $CONFIG_HOME/kaze"
+log_ok "Profile '${PROFILE}' and style '${STYLE}' (kaze-shell preset '${SHELL_PRESET}') recorded under $CONFIG_HOME/kaze"
 
 HYBRID_GPU_SEEDED=false
 if [[ "$HAD_PREINSTALL_USER_LUA" == false && "$GPU_MODE" == "hybrid-laptop" && "$AUTO_HYBRID_GPU" == true ]]; then
     if kaze_seed_hybrid_gpu_user_lua "$CONFIG_HOME/hypr/user.lua"; then
         HYBRID_GPU_SEEDED=true
     fi
+fi
+
+# Step 6: Optional Display Manager (kaze / ly / greetd) — runs after deploy so kaze-shell & config are ready
+if [[ "$DM_CHOICE" != "none" ]]; then
+    echo ""
+    log_step "$STEP_NUM" "$TOTAL_STEPS" "Configuring Display Manager ($DM_CHOICE)"
+    STEP_NUM=$(( STEP_NUM + 1 ))
+    kaze_setup_display_manager "$DM_CHOICE" "$TARGET_USER" "$REPO_DIR/kaze-shell/target/release/kaze-shell" "$CONFIG_HOME"
 fi
 
 # Step 6: Default login shell
@@ -796,7 +851,7 @@ log_step "$STEP_NUM" "$TOTAL_STEPS" "Running post-install verification (kaze-doc
 DOCTOR_OUT=""
 DOCTOR_RC=0
 if [[ -x "$BIN_HOME/kaze-doctor" ]]; then
-    DOCTOR_OUT="$("$BIN_HOME/kaze-doctor" --offline --profile "$PROFILE" 2>&1)" || DOCTOR_RC=$?
+    DOCTOR_OUT="$(PATH="$PATH:$BIN_HOME" "$BIN_HOME/kaze-doctor" --offline --profile "$PROFILE" 2>&1)" || DOCTOR_RC=$?
     printf '%s\n' "$DOCTOR_OUT"
     if (( DOCTOR_RC == 0 )); then
         log_ok "kaze-doctor --offline passed"

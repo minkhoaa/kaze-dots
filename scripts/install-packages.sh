@@ -34,7 +34,7 @@ while (( $# > 0 )); do
             ;;
         -h|--help)
             echo "Usage: $0 [--profile minimal|full] [--dry-run] [--yes]"
-            echo "Installs official Arch Linux [core]/[extra] packages required by kaze-dots + Noctalia (zero AUR dependencies)."
+            echo "Installs official Arch Linux [core]/[extra] packages required by kaze-dots + kaze-shell (zero AUR dependencies)."
             exit 0
             ;;
         *)

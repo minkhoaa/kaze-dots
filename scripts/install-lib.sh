@@ -32,6 +32,9 @@ KAZE_ENABLED_DM_UNIT=""
 KAZE_DISABLED_GETTY=false
 KAZE_GREETD_CONFIG_PATH=""
 KAZE_GREETD_BACKUP=""
+KAZE_GREETD_HYPR_CONFIG_INSTALLED=""
+KAZE_GREETER_BIN_INSTALLED=""
+KAZE_GREETER_CACHE_INSTALLED=""
 KAZE_ADDED_VIDEO_GROUP=false
 KAZE_PREV_SHELL=""
 
@@ -504,9 +507,63 @@ kaze_detect_existing_dm() {
     fi
 }
 
+kaze_style_to_shell_preset() {
+    case "${1:-dynamic-island}" in
+        omarchy-rail|tui-hacker|floating-rail) printf 'omarchy\n' ;;
+        swiss-grid|retro-90s|cinema-frame|corner-hud) printf 'swiss\n' ;;
+        ghost-zero) printf 'ghost\n' ;;
+        *) printf 'island\n' ;;
+    esac
+}
+
+kaze_shell_needs_build() {
+    local repo_dir="$1"
+    local force_rebuild="${2:-false}"
+    if [[ "${KAZE_SHELL_SKIP_BUILD:-0}" == "1" ]]; then
+        return 1
+    fi
+    if [[ ! -f "$repo_dir/kaze-shell/Cargo.toml" ]]; then
+        return 1
+    fi
+    if [[ "$force_rebuild" == true || "${KAZE_SHELL_FORCE_BUILD:-0}" == "1" ]]; then
+        return 0
+    fi
+    local bin="$repo_dir/kaze-shell/target/release/kaze-shell"
+    if [[ ! -x "$bin" ]]; then
+        return 0
+    fi
+    local newer=""
+    newer="$(find "$repo_dir/kaze-shell" -path "$repo_dir/kaze-shell/target" -prune -o \
+        -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
+        -newer "$bin" -print -quit 2>/dev/null || true)"
+    [[ -n "$newer" ]]
+}
+
+kaze_build_shell() {
+    local repo_dir="$1"
+    if [[ ! -f "$repo_dir/kaze-shell/Cargo.toml" ]]; then
+        _kaze_msg_warn "kaze-shell workspace missing at $repo_dir/kaze-shell"
+        return 1
+    fi
+    if ! command -v cargo >/dev/null 2>&1; then
+        _kaze_msg_warn "cargo not found in PATH; install rust or rustup to build kaze-shell"
+        return 1
+    fi
+    if (cd -- "$repo_dir/kaze-shell" && cargo build --release --offline --locked >/dev/null 2>&1); then
+        _kaze_msg_ok "Built kaze-shell release binary (offline --locked)"
+    else
+        _kaze_msg_info "Building kaze-shell release binary from source (cargo build --release --locked)..."
+        (cd -- "$repo_dir/kaze-shell" && cargo build --release --locked)
+        _kaze_msg_ok "Built kaze-shell release binary"
+    fi
+    [[ -x "$repo_dir/kaze-shell/target/release/kaze-shell" ]]
+}
+
 kaze_setup_display_manager() {
     local dm_choice="${1:-none}"
     local target_user="${2:-${USER:-}}"
+    local shell_bin="${3:-}"
+    local config_home="${4:-${XDG_CONFIG_HOME:-$HOME/.config}}"
     if [[ "$dm_choice" == "none" ]]; then
         return 0
     fi
@@ -521,12 +578,12 @@ kaze_setup_display_manager() {
             _kaze_msg_ok "Display Manager '$EXISTING_DM' is already enabled"
             return 0
         fi
-        if [[ ("$dm_choice" == "greetd" || "$dm_choice" == "noctalia") && "$EXISTING_DM" == "greetd.service" ]]; then
+        if [[ ("$dm_choice" == "greetd" || "$dm_choice" == "kaze") && "$EXISTING_DM" == "greetd.service" ]]; then
             _kaze_msg_ok "Display Manager 'greetd.service' is already enabled; preserving existing config"
             return 0
         fi
-        if [[ "$dm_choice" == "noctalia" ]]; then
-            _kaze_msg_warn "Existing Display Manager detected ($EXISTING_DM); refusing to overwrite with noctalia-greeter (greetd)."
+        if [[ "$dm_choice" == "kaze" ]]; then
+            _kaze_msg_warn "Existing Display Manager detected ($EXISTING_DM); refusing to overwrite with kaze-greeter (greetd)."
             _kaze_msg_info "To switch manually later: sudo systemctl disable $EXISTING_DM && sudo systemctl enable greetd.service"
             return 0
         fi
@@ -543,84 +600,46 @@ kaze_setup_display_manager() {
     fi
 
     case "$dm_choice" in
-        noctalia)
+        kaze)
             if ! _kaze_unit_exists "greetd.service"; then
-                _kaze_msg_warn "greetd.service unit not found; skipping noctalia-greeter configuration and enable"
+                _kaze_msg_warn "greetd.service unit not found; skipping kaze-greeter configuration and enable"
                 return 0
             fi
-            local greeter_dir="${KAZE_NOCTALIA_GREETER_DIR:-/var/lib/noctalia-greeter}"
-            local greeter_setup="${KAZE_NOCTALIA_GREETER_SETUP:-/usr/share/noctalia-greeter/setup_greeter_system.sh}"
-            if [[ -x "$greeter_setup" ]]; then
-                sudo "$greeter_setup" >/dev/null || _kaze_msg_warn "noctalia-greeter setup_greeter_system.sh returned non-zero; continuing"
-            fi
-            sudo mkdir -p -- "$greeter_dir"
-
-            local greeter_toml="$greeter_dir/greeter.toml"
-            if [[ ! -f "$greeter_toml" ]] || ! grep -Eq '^[[:space:]]*\[[a-zA-Z]' "$greeter_toml" 2>/dev/null; then
-                local tmp_gt
-                tmp_gt="$(mktemp "${TMPDIR:-/tmp}/kaze-greeter.XXXXXX")"
-                cat > "$tmp_gt" <<'EOF'
-# Kaze defaults for noctalia-greeter (declarative; UI and Sync never overwrite this)
-[session]
-default = "Hyprland"
-
-[cursor]
-theme = "Adwaita"
-size = 24
-
-[pointer]
-accel_profile = "flat"
-
-[clock]
-enabled = true
-time_format = "%H:%M"
-date_format = "%A, %d %B"
-EOF
-                sudo install -m 0644 -- "$tmp_gt" "$greeter_toml"
-                rm -f -- "$tmp_gt"
+            if [[ -z "$shell_bin" ]]; then
+                if [[ -n "${REPO_DIR:-}" && -x "${REPO_DIR}/kaze-shell/target/release/kaze-shell" ]]; then
+                    shell_bin="${REPO_DIR}/kaze-shell/target/release/kaze-shell"
+                elif [[ -x "$HOME/.local/bin/kaze-shell" ]]; then
+                    shell_bin="$HOME/.local/bin/kaze-shell"
+                else
+                    shell_bin="$(command -v kaze-shell 2>/dev/null || true)"
+                fi
             fi
 
-            local greeter_wall="/usr/share/noctalia/assets/noctalia-wallpaper.png"
-            local wall_src="${REPO_DIR:-}/assets/wallpapers/05-kanagawa.jpg"
-            if [[ -n "${REPO_DIR:-}" && -f "$wall_src" ]]; then
-                greeter_wall="$greeter_dir/wallpaper.jpg"
-                sudo install -m 0644 -- "$wall_src" "$greeter_wall"
+            local greeter_bin="${KAZE_GREETER_BIN:-/usr/local/bin/kaze-shell}"
+            if [[ -n "$shell_bin" && -x "$shell_bin" ]]; then
+                sudo install -Dm 0755 -- "$shell_bin" "$greeter_bin"
+                KAZE_GREETER_BIN_INSTALLED="$greeter_bin"
+            else
+                _kaze_msg_warn "kaze-shell binary not found; greeter will expect $greeter_bin"
             fi
 
-            local sync_toml="$greeter_dir/sync.toml"
-            if [[ ! -f "$sync_toml" ]] || ! grep -Eq '^\[appearance\.wallpaper\]' "$sync_toml" 2>/dev/null; then
-                local tmp_st
-                tmp_st="$(mktemp "${TMPDIR:-/tmp}/kaze-sync.XXXXXX")"
-                cat > "$tmp_st" <<EOF
-# Seeded Kaze appearance (Kanagawa + bundled 4K wallpaper; freely updated by UI & Noctalia Sync)
-[appearance]
-scheme = "Kanagawa"
-theme_mode = "dark"
-font_family = "JetBrainsMono Nerd Font"
-corner_radius_scale = 1.0
-
-[appearance.wallpaper]
-path = "${greeter_wall}"
-blur = 0.25
-tint = 0.15
-
-[session]
-last = "Hyprland"
-EOF
-                sudo install -m 0644 -- "$tmp_st" "$sync_toml"
-                rm -f -- "$tmp_st"
+            local cache_dir="${KAZE_GREETER_CACHE_DIR:-/var/cache/kaze-greeter}"
+            local shell_cfg="$config_home/kaze-shell/config.toml"
+            # Owned by the installing user (0755) so both initial export and later Settings -> Sync Greeter work without sudo.
+            sudo install -d -m 0755 -- "$cache_dir"
+            if [[ ! -O "$cache_dir" ]]; then
+                sudo chown -- "$(id -u):$(id -g)" "$cache_dir"
             fi
-
-            if [[ -z "${KAZE_NOCTALIA_GREETER_DIR:-}" ]] && id greeter >/dev/null 2>&1; then
-                local chown_targets=("$greeter_toml" "$sync_toml")
-                [[ -f "$greeter_dir/wallpaper.jpg" ]] && chown_targets+=("$greeter_dir/wallpaper.jpg")
-                sudo chown greeter:greeter -- "${chown_targets[@]}" 2>/dev/null || true
-            fi
-            if [[ -z "${KAZE_NOCTALIA_GREETER_DIR:-}" && -n "$target_user" ]] && command -v noctalia-greeter >/dev/null 2>&1; then
-                sudo noctalia-greeter passwordless-sync enable "$target_user" >/dev/null 2>&1 || true
+            KAZE_GREETER_CACHE_INSTALLED="$cache_dir"
+            if [[ -n "$shell_bin" && -x "$shell_bin" && -f "$shell_cfg" ]]; then
+                # Clear XDG_RUNTIME_DIR so greeter-sync reads deployed config + layout-state.toml offline without touching any live daemon socket.
+                if ! XDG_RUNTIME_DIR="" XDG_CONFIG_HOME="$config_home" "$shell_bin" greeter-sync --target "$cache_dir" >/dev/null 2>&1; then
+                    _kaze_msg_warn "kaze-shell greeter-sync returned non-zero; greeter will use built-in Kanagawa defaults"
+                fi
             fi
 
             local greetd_cfg="${KAZE_GREETD_CONFIG:-/etc/greetd/config.toml}"
+            local greetd_hypr_cfg="${KAZE_GREETD_HYPR_CONFIG:-$(dirname -- "$greetd_cfg")/kaze-greeter-hypr.lua}"
             KAZE_GREETD_CONFIG_PATH="$greetd_cfg"
             if [[ -e "$greetd_cfg" || -L "$greetd_cfg" ]]; then
                 local bak_path
@@ -629,11 +648,48 @@ EOF
                 KAZE_GREETD_BACKUP="$bak_path"
                 _kaze_msg_info "Backed up existing $greetd_cfg -> $bak_path"
             fi
-            local greeter_cmd="/usr/bin/noctalia-greeter-session --session Hyprland"
+
+            local tmp_hypr cursor_lua="" greeter_cmd=""
+            tmp_hypr="$(mktemp "${TMPDIR:-/tmp}/kaze-greetd-hypr.XXXXXX")"
             if [[ "${GPU_MODE:-unknown}" == "vm" ]]; then
-                # VirGL hardware cursor planes can flip vertically under wlroots in QEMU GTK GL.
-                greeter_cmd="env WLR_NO_HARDWARE_CURSORS=1 ${greeter_cmd}"
+                cursor_lua=$'    cursor = {\n        no_hardware_cursors = 1,\n    },\n'
             fi
+            printf -v greeter_cmd '%q greeter --cache %q; hyprctl dispatch exit' "$greeter_bin" "$cache_dir"
+            cat > "$tmp_hypr" <<EOF
+-- Kaze native greeter Hyprland session (managed by kaze-dots install.sh)
+hl.monitor({
+    output = "",
+    mode = "preferred",
+    position = "auto",
+    scale = 1,
+})
+
+hl.config({
+    misc = {
+        disable_hyprland_logo = true,
+        force_default_wallpaper = 0,
+    },
+    animations = {
+        enabled = false,
+    },
+    input = {
+        kb_layout = "us",
+    },
+    ecosystem = {
+        no_update_news = true,
+        no_donation_nag = true,
+    },
+${cursor_lua}})
+
+hl.on("hyprland.start", function()
+    hl.exec_cmd([==[${greeter_cmd}]==])
+end)
+EOF
+            sudo mkdir -p -- "$(dirname -- "$greetd_hypr_cfg")"
+            sudo install -m 0644 -- "$tmp_hypr" "$greetd_hypr_cfg"
+            rm -f -- "$tmp_hypr"
+            KAZE_GREETD_HYPR_CONFIG_INSTALLED="$greetd_hypr_cfg"
+
             local tmp_cfg
             tmp_cfg="$(mktemp "${TMPDIR:-/tmp}/kaze-greetd.XXXXXX")"
             cat > "$tmp_cfg" <<EOF
@@ -641,7 +697,7 @@ EOF
 vt = 1
 
 [default_session]
-command = "${greeter_cmd}"
+command = "start-hyprland -- -c ${greetd_hypr_cfg}"
 user = "greeter"
 EOF
             sudo mkdir -p -- "$(dirname -- "$greetd_cfg")"
@@ -651,7 +707,7 @@ EOF
                 sudo systemctl enable greetd.service
                 KAZE_ENABLED_DM_UNIT="greetd.service"
             fi
-            _kaze_msg_ok "Configured $greetd_cfg and enabled greetd.service (noctalia-greeter, Kanagawa)"
+            _kaze_msg_ok "Configured $greetd_cfg and enabled greetd.service (kaze-greeter, Kanagawa)"
             ;;
         ly)
             if _kaze_unit_exists "ly@.service"; then
@@ -816,6 +872,8 @@ kaze_write_system_changes_manifest() {
     local has_changes=false
     if [[ "$has_added_pkgs" == true || -n "$KAZE_SNAPSHOT_PRE_NUM" || -n "$KAZE_PREV_SHELL" ||
           -n "$KAZE_ENABLED_DM_UNIT" || "$KAZE_DISABLED_GETTY" == true || -n "$KAZE_GREETD_BACKUP" ||
+          -n "$KAZE_GREETD_HYPR_CONFIG_INSTALLED" || -n "$KAZE_GREETER_BIN_INSTALLED" ||
+          -n "$KAZE_GREETER_CACHE_INSTALLED" ||
           "$KAZE_ADDED_VIDEO_GROUP" == true || ${#KAZE_ENABLED_SYS_UNITS[@]} -gt 0 ]]; then
         has_changes=true
     fi
@@ -837,6 +895,9 @@ kaze_write_system_changes_manifest() {
         printf 'DISABLED_GETTY=%q\n' "$KAZE_DISABLED_GETTY"
         printf 'GREETD_CONFIG=%q\n' "$KAZE_GREETD_CONFIG_PATH"
         printf 'GREETD_BACKUP=%q\n' "$KAZE_GREETD_BACKUP"
+        printf 'GREETD_HYPR_CONFIG=%q\n' "$KAZE_GREETD_HYPR_CONFIG_INSTALLED"
+        printf 'GREETER_BIN=%q\n' "$KAZE_GREETER_BIN_INSTALLED"
+        printf 'GREETER_CACHE=%q\n' "$KAZE_GREETER_CACHE_INSTALLED"
         printf 'ADDED_VIDEO_GROUP=%q\n' "$KAZE_ADDED_VIDEO_GROUP"
     } > "$env_file"
 }

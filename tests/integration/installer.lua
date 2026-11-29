@@ -351,8 +351,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         local arch_release = etc_dir .. "/arch-release"
         local sys_drm = opts.missing_drm and (root .. "/no_such_drm") or (root .. "/sys_drm")
         local greetd_cfg = etc_dir .. "/greetd/config.toml"
-        local greeter_dir = root .. "/var/lib/noctalia-greeter"
-        local greeter_setup = root .. "/no-such-greeter-setup.sh"
+        local greetd_hypr_cfg = etc_dir .. "/greetd/kaze-greeter-hypr.lua"
+        local greeter_bin = root .. "/usr/local/bin/kaze-shell"
+        local greeter_cache = root .. "/var/cache/kaze-greeter"
         local systemd_etc = etc_dir .. "/systemd/system"
         local aur_base = opts.aur_base_url or ("https://mock-aur.invalid")
         local tmpdir = root .. "/tmp"
@@ -1013,8 +1014,9 @@ exit "$RC"
             arch_release = arch_release,
             sys_drm = sys_drm,
             greetd_cfg = greetd_cfg,
-            greeter_dir = greeter_dir,
-            greeter_setup = greeter_setup,
+            greetd_hypr_cfg = greetd_hypr_cfg,
+            greeter_bin = greeter_bin,
+            greeter_cache = greeter_cache,
             systemd_etc = systemd_etc,
             aur_base = aur_base,
             tmpdir = tmpdir,
@@ -1045,8 +1047,9 @@ exit "$RC"
                 KAZE_ARCH_RELEASE_FILE = self.arch_release,
                 KAZE_SYS_DRM_DIR = self.sys_drm,
                 KAZE_GREETD_CONFIG = self.greetd_cfg,
-                KAZE_NOCTALIA_GREETER_DIR = self.greeter_dir,
-                KAZE_NOCTALIA_GREETER_SETUP = self.greeter_setup,
+                KAZE_GREETD_HYPR_CONFIG = self.greetd_hypr_cfg,
+                KAZE_GREETER_BIN = self.greeter_bin,
+                KAZE_GREETER_CACHE_DIR = self.greeter_cache,
                 KAZE_SYSTEMD_ETC_DIR = self.systemd_etc,
                 KAZE_AUR_BASE_URL = self.aur_base,
                 TMPDIR = self.tmpdir,
@@ -1434,14 +1437,13 @@ exit 0
                     local expected_def = {}
                     for i = 1, #expected do expected_def[#expected_def + 1] = expected[i] end
                     expected_def[#expected_def + 1] = "greetd"
-                    expected_def[#expected_def + 1] = "greetd-tuigreet"
                     expected_def[#expected_def + 1] = "base-devel"
                     expected_def[#expected_def + 1] = "git"
                     assert_pkg_set_eq(p1, expected, "install-packages " .. prof)
                     assert_pkg_set_eq(p2, expected, "install.sh --dm none --aur none " .. prof)
                     assert_eq(#p1, #p2, "exact count parity for " .. prof)
-                    assert_pkg_set_eq(p_def, expected_def, "install.sh default includes greetd + greetd-tuigreet + base-devel + git for " .. prof)
-                    assert_contains(r_ins_def.combined, "Display manager: greetd", "default DM is greetd for " .. prof)
+                    assert_pkg_set_eq(p_def, expected_def, "install.sh default includes greetd + base-devel + git for " .. prof)
+                    assert_contains(r_ins_def.combined, "Display manager: kaze", "default DM is kaze for " .. prof)
                     assert_contains(r_ins_def.combined, "AUR helper: yay-bin", "default AUR helper is yay-bin for " .. prof)
                 end
             end)
@@ -1591,7 +1593,7 @@ exit 0
             with_sandbox({ skip_xdg_mkdir = true }, function(sb)
                 local before = sb:xdg_snapshot()
                 local profiles = { "minimal", "full" }
-                local dms = { "none", "ly", "greetd" }
+                local dms = { "none", "kaze", "ly", "greetd" }
                 local aurs = { "none", "yay-bin", "paru-bin" }
 
                 for _, prof in ipairs(profiles) do
@@ -1614,9 +1616,8 @@ exit 0
 
                             local expected = {}
                             for i = 1, #base_pkgs do expected[#expected + 1] = base_pkgs[i] end
-                            if dm == "noctalia" then
+                            if dm == "kaze" then
                                 expected[#expected + 1] = "greetd"
-                                expected[#expected + 1] = "noctalia-greeter"
                             elseif dm == "ly" then
                                 expected[#expected + 1] = "ly"
                             elseif dm == "greetd" then
@@ -1665,7 +1666,7 @@ exit 0
                 assert_true(not sb:calls():find("CHSH", 1, true), "SET_ZSH remains false under --skip-packages")
             end)
 
-            -- Default Arch live run (no --skip-packages): SYSTEM_SETUP=true, SET_ZSH=true, DM=greetd, AND AUR=yay-bin
+            -- Default Arch live run (no --skip-packages): PROFILE=full, SYSTEM_SETUP=true, SET_ZSH=true, DM=kaze, AND AUR=yay-bin
             with_sandbox({
                 login_shell = "/usr/bin/bash",
                 units_exist = { "greetd.service", "NetworkManager.service", "bluetooth.service" },
@@ -1674,21 +1675,50 @@ exit 0
                 assert_eq(r.rc, 0, "default Arch live run exit 0: " .. r.combined)
                 assert_contains(sb:calls(), "PACMAN -Syu", "default Arch runs pacman -Syu")
                 assert_contains(sb:calls(), "SYSTEMCTL enable NetworkManager.service", "default Arch enables system setup")
-                assert_contains(sb:calls(), "SYSTEMCTL enable greetd.service", "default Arch enables greetd.service for tuigreet")
+                assert_contains(sb:calls(), "SYSTEMCTL enable greetd.service", "default Arch enables greetd.service for kaze-greeter")
                 assert_contains(sb:calls(), "CHSH", "default Arch switches login shell to zsh")
                 assert_contains(sb:calls(), "yay-bin.git", "default Arch clones yay-bin AUR helper")
                 assert_contains(sb:calls(), "MAKEPKG -si --needed --noconfirm", "default Arch builds yay-bin via makepkg")
-                assert_contains(read_file(sb.greetd_cfg) or "", "tuigreet --time --remember", "writes tuigreet greetd config")
+                assert_eq(read_file(sb.xdg_config .. "/kaze/profile"), "full\n", "default Arch records full profile")
+                assert_contains(read_file(sb.greetd_cfg) or "", "start-hyprland -- -c " .. sb.greetd_hypr_cfg, "writes kaze-greeter Hyprland greetd config")
+                assert_contains(read_file(sb.greetd_hypr_cfg) or "", sb.greeter_bin .. " greeter --cache " .. sb.greeter_cache, "writes kaze-greeter hyprland session command")
+                assert_true(path_exists(sb.greeter_bin), "installs kaze-shell binary for greeter user")
+                assert_true(path_exists(sb.greeter_cache .. "/greeter.toml"), "exports public greeter.toml cache")
             end)
 
-            -- VM GPU mode adds WLR_NO_HARDWARE_CURSORS=1 automatically to noctalia-greeter command
+            -- Fresh machine without cargo adds rust + gcc + pkgconf when shell build is forced; rustup suppresses rust
+            with_sandbox({ skip_xdg_mkdir = true }, function(sb)
+                local r_build = sb:run({ INSTALL_SH, "--dm", "none", "--aur", "none", "--rebuild-shell", "--dry-run" })
+                assert_eq(r_build.rc, 0, "--rebuild-shell dry-run exit 0: " .. r_build.combined)
+                assert_contains(r_build.combined, "Shell build: cargo build --release --locked", "plans cargo build")
+                local pkgs_build = extract_pacman_pkgs_from_text(r_build.combined)
+                local expected_build = {}
+                for i = 1, #FULL_PKGS do expected_build[#expected_build + 1] = FULL_PKGS[i] end
+                expected_build[#expected_build + 1] = "rust"
+                expected_build[#expected_build + 1] = "gcc"
+                expected_build[#expected_build + 1] = "pkgconf"
+                assert_pkg_set_eq(pkgs_build, expected_build, "fresh shell build adds rust, gcc, pkgconf when missing from PATH")
+            end)
+
+            with_sandbox({ skip_xdg_mkdir = true, installed_pkgs = { "rustup" } }, function(sb)
+                local r_rustup = sb:run({ INSTALL_SH, "--dm", "none", "--aur", "none", "--rebuild-shell", "--dry-run" })
+                assert_eq(r_rustup.rc, 0, "rustup --rebuild-shell dry-run exit 0: " .. r_rustup.combined)
+                local pkgs_rustup = extract_pacman_pkgs_from_text(r_rustup.combined)
+                local has_rust = false
+                for _, p in ipairs(pkgs_rustup) do
+                    if p == "rust" then has_rust = true end
+                end
+                assert_true(not has_rust, "rustup installed MUST NOT request conflicting 'rust' package")
+            end)
+
+            -- VM GPU mode adds cursor.no_hardware_cursors = 1 automatically to kaze-greeter Hyprland Lua config
             with_sandbox({
                 drm_cards = { { name = "card0", vendor = "0x1af4" } },
                 units_exist = { "greetd.service" },
             }, function(sb)
-                local r = sb:run({ INSTALL_SH, "--skip-packages", "--dm", "noctalia", "--yes", "--no-log" })
-                assert_eq(r.rc, 0, "noctalia DM on VM GPU exit 0: " .. r.combined)
-                assert_contains(read_file(sb.greetd_cfg) or "", "WLR_NO_HARDWARE_CURSORS=1", "VM mode sets WLR_NO_HARDWARE_CURSORS=1")
+                local r = sb:run({ INSTALL_SH, "--skip-packages", "--dm", "kaze", "--yes", "--no-log" })
+                assert_eq(r.rc, 0, "kaze DM on VM GPU exit 0: " .. r.combined)
+                assert_contains(read_file(sb.greetd_hypr_cfg) or "", "no_hardware_cursors = 1", "VM mode sets no_hardware_cursors = 1")
             end)
 
             -- Already using zsh -> idempotent (no chsh call); --no-zsh skips chsh
@@ -2609,10 +2639,10 @@ exit 0
 
         test("bb.dm.competing_dm_guard_matrix", function()
             local guard_cases = {
-                { dm = "noctalia", unit = "sddm.service", state = "enabled" },
-                { dm = "noctalia", unit = "gdm.service", state = "enabled" },
-                { dm = "noctalia", unit = "lightdm.service", state = "active" },
-                { dm = "noctalia", unit = "ly@tty1.service", state = "enabled" },
+                { dm = "kaze", unit = "sddm.service", state = "enabled" },
+                { dm = "kaze", unit = "gdm.service", state = "enabled" },
+                { dm = "kaze", unit = "lightdm.service", state = "active" },
+                { dm = "kaze", unit = "ly@tty1.service", state = "enabled" },
                 { dm = "ly", unit = "gdm.service", state = "enabled" },
                 { dm = "ly", unit = "gdm.service", state = "active" },
                 { dm = "ly", unit = "sddm.service", state = "enabled" },
@@ -2776,6 +2806,34 @@ exit 0
             end)
         end)
 
+        test("bb.dm.kaze_greeter_state_machine", function()
+            with_sandbox({
+                units_exist = { "greetd.service" },
+                greetd_existing_content = "# OLD GREETD\n",
+            }, function(sb)
+                local r = sb:run({
+                    INSTALL_SH, "--skip-packages", "--skip-system-setup", "--no-zsh", "--no-log", "--yes", "--dm", "kaze",
+                })
+                assert_eq(r.rc, 0, "kaze DM fresh exit 0: " .. r.combined)
+                assert_contains(read_file(sb.greetd_cfg) or "", "start-hyprland -- -c " .. sb.greetd_hypr_cfg, "greetd invokes Hyprland greeter session")
+                assert_contains(read_file(sb.greetd_hypr_cfg) or "", sb.greeter_bin .. " greeter --cache " .. sb.greeter_cache, "hyprland greeter launches kaze-shell greeter")
+                assert_true(os.execute("luac -p " .. sh_quote(sb.greetd_hypr_cfg) .. " >/dev/null 2>&1"), "generated kaze-greeter-hypr.lua is valid Lua syntax")
+                assert_true(path_exists(sb.greeter_bin), "installed greeter binary")
+                assert_true(path_exists(sb.greeter_cache .. "/greeter.toml"), "synced public greeter.toml")
+                assert_contains(sb:calls(), "SYSTEMCTL enable greetd.service", "enables greetd.service")
+
+                local backup_dir = trim(read_file(sb.xdg_config .. "/kaze/last-backup") or "")
+                assert_true(backup_dir ~= "", "recorded backup dir")
+                local rb = sb:run({ backup_dir .. "/rollback.sh", "--yes", "--system" })
+                assert_eq(rb.rc, 0, "rollback --system exit 0: " .. rb.combined)
+                assert_eq(read_file(sb.greetd_cfg), "# OLD GREETD\n", "rollback --system restores greetd backup")
+                assert_true(not path_exists(sb.greetd_hypr_cfg), "rollback --system removes greeter hypr config")
+                assert_true(not path_exists(sb.greeter_bin), "rollback --system removes greeter binary")
+                assert_true(not path_exists(sb.greeter_cache), "rollback --system removes greeter cache")
+                assert_contains(sb:calls(), "SYSTEMCTL disable greetd.service", "rollback --system disables greetd.service")
+            end)
+        end)
+
         -- =====================================================================
         -- DOMAIN 8: Opt-In AUR Helper (--aur none|yay-bin|paru-bin)
         -- =====================================================================
@@ -2920,9 +2978,9 @@ exit 0
                 local r = sb:run({ INSTALL_SH, "--skip-packages", "--yes", "--no-log" })
                 assert_eq(r.rc, 0, "--no-log exit 0")
                 local found = trim(capture_sh(
-                    "find " .. sh_quote(sb.xdg_state .. "/kaze") .. " -mindepth 1 2>/dev/null || true"
+                    "find " .. sh_quote(sb.xdg_state .. "/kaze") .. " -maxdepth 1 -type f -name 'install-*.log' 2>/dev/null || true"
                 ))
-                assert_eq(found, "", "--no-log writes ZERO files under $XDG_STATE_HOME/kaze")
+                assert_eq(found, "", "--no-log writes ZERO install-*.log files under $XDG_STATE_HOME/kaze")
             end)
         end)
 

@@ -18,7 +18,12 @@
 - Source [packages.sh](packages.sh) from both installers. Keep core dependencies in official Arch repos;
   install optional AUR helpers separately so their failure cannot block core deployment.
   The minimal font set includes the Noto CJK collection for on-demand native text rendering.
-- Apply links an already-built release shell if present; it is not a Rust build step.
+- [bootstrap.sh](bootstrap.sh) defaults to branch `kaze-shell` and hands off to [install.sh](install.sh).
+  [install.sh](install.sh) defaults to `--profile full` and `--dm kaze` (native `kaze-shell greeter` via `greetd`
+  + minimal Hyprland config + public `greeter-sync` cache), builds `kaze-shell` automatically when missing or
+  outdated (only requesting `rust` when `cargo`/`rustup` is absent), and records system-level greeter artifacts
+  in `system-changes.env` for `rollback.sh --system`.
+- [apply.sh](apply.sh) links an already-built release shell if present; it is not a Rust build step.
 - Put session dependencies in [kaze-session.target](../config/systemd/user/kaze-session.target).
   Preserve `DefaultDependencies=no`: wanted services start **after** the target, not before it.
 - Follow [kaze-shell.service](../config/systemd/user/kaze-shell.service) for session-bound services:

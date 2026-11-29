@@ -19,10 +19,12 @@ MINIMAL_PACKAGES=(
     "${PKG_MIN_FONTS[@]}"
 )
 
-# Optional official Arch [extra] display managers.
+# Optional official Arch [extra] display managers and build prerequisites.
+PKG_DM_KAZE=(greetd)
 PKG_DM_LY=(ly)
 PKG_DM_GREETD=(greetd greetd-tuigreet)
 PKG_AUR_PREREQS=(base-devel git)
+PKG_SHELL_BUILD=(rust gcc pkgconf)
 
 PKG_FULL_CAPTURE=(wf-recorder ffmpeg wl-mirror)
 PKG_FULL_APPS=(thunar adw-gtk-theme papirus-icon-theme xdg-user-dirs yazi imv zathura zathura-pdf-poppler)

@@ -361,10 +361,10 @@ tui_render_header() {
         else
             frame_center "K  A  Z  E" "${C_BOLD}${C_CYAN}"
         fi
-        frame_center "Hyprland 0.57 + Noctalia v5.x ${G_BULLET} Arch [extra] (0 AUR)" "${C_MUTED}"
+        frame_center "Hyprland 0.57 + kaze-shell (Rust) ${G_BULLET} Arch [extra] (0 AUR)" "${C_MUTED}"
         frame_line ""
     else
-        frame_center "KAZE ${G_BULLET} Hyprland 0.57 + Noctalia v5.x (0 AUR)" "${C_BOLD}${C_CYAN}"
+        frame_center "KAZE ${G_BULLET} Hyprland 0.57 + kaze-shell (0 AUR)" "${C_BOLD}${C_CYAN}"
     fi
 
     local labels=("1 Profile" "2 Style" "3 Options" "4 Review" "5 Install")
@@ -491,23 +491,23 @@ draw_screen_profile() {
     local desc_max=$(( TUI_BOX_W - 6 ))
     if [[ "$PROFILE" == "minimal" ]]; then
         local bg="$C_BG_SEL"
-        local h_plain="${G_BAR} ${G_DOT_ON} Minimal    ${min_count} pkgs ${G_BULLET} 0 AUR   [Recommended]"
+        local h_plain="${G_BAR} ${G_DOT_ON} Minimal    ${min_count} pkgs ${G_BULLET} 0 AUR"
         tui_clip "$h_plain" "$TUI_BOX_W"
         local hc="$REPLY"
-        local fmt="${C_ACTIVE_BORDER}${bg}${G_BAR} ${C_CYAN}${bg}${G_DOT_ON} ${C_BOLD}${C_FG}${bg}Minimal    ${C_CYAN}${bg}${min_count} pkgs ${G_BULLET} 0 AUR   ${C_GREEN}${bg}[Recommended]${C_RESET}"
+        local fmt="${C_ACTIVE_BORDER}${bg}${G_BAR} ${C_CYAN}${bg}${G_DOT_ON} ${C_BOLD}${C_FG}${bg}Minimal    ${C_CYAN}${bg}${min_count} pkgs ${G_BULLET} 0 AUR${C_RESET}"
         if (( ${#hc} < ${#h_plain} )); then fmt="${C_BOLD}${C_CYAN}${bg}${hc}${C_RESET}"; fi
         tui_box_row "${#hc}" "$fmt" "$bg"
-        tui_clip "Hyprland 0.57 + Noctalia v5.x + Foot + Zsh" "$desc_max"
+        tui_clip "Hyprland 0.57 + kaze-shell (Rust) + Foot + Zsh" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_ACTIVE_BORDER}${bg}${G_BAR}     ${C_FG}${bg}${REPLY}${C_RESET}" "$bg"
-        tui_clip "Budget: <=100 MiB idle PSS, 2 resident daemons" "$desc_max"
+        tui_clip "Budget: <=25 MiB idle PSS, 2 resident daemons" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_ACTIVE_BORDER}${bg}${G_BAR}     ${C_MUTED}${bg}${REPLY}${C_RESET}" "$bg"
     else
-        local h_plain="  ${G_DOT_OFF} Minimal    ${min_count} pkgs ${G_BULLET} 0 AUR   [Recommended]"
+        local h_plain="  ${G_DOT_OFF} Minimal    ${min_count} pkgs ${G_BULLET} 0 AUR"
         tui_clip "$h_plain" "$TUI_BOX_W"
         tui_box_row "${#REPLY}" "${C_FG}${REPLY}${C_RESET}"
-        tui_clip "Hyprland 0.57 + Noctalia v5.x + Foot + Zsh" "$desc_max"
+        tui_clip "Hyprland 0.57 + kaze-shell (Rust) + Foot + Zsh" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_MUTED}      ${REPLY}${C_RESET}"
-        tui_clip "Budget: <=100 MiB idle PSS, 2 resident daemons" "$desc_max"
+        tui_clip "Budget: <=25 MiB idle PSS, 2 resident daemons" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_MUTED}      ${REPLY}${C_RESET}"
     fi
 
@@ -516,23 +516,23 @@ draw_screen_profile() {
     # Card 2: Full
     if [[ "$PROFILE" == "full" ]]; then
         local bg="$C_BG_SEL"
-        local h_plain="${G_BAR} ${G_DOT_ON} Full       ${full_count} pkgs ${G_BULLET} 0 AUR"
+        local h_plain="${G_BAR} ${G_DOT_ON} Full       ${full_count} pkgs ${G_BULLET} 0 AUR   [Recommended]"
         tui_clip "$h_plain" "$TUI_BOX_W"
         local hc="$REPLY"
-        local fmt="${C_ACTIVE_BORDER}${bg}${G_BAR} ${C_PURPLE}${bg}${G_DOT_ON} ${C_BOLD}${C_FG}${bg}Full       ${C_PURPLE}${bg}${full_count} pkgs ${G_BULLET} 0 AUR${C_RESET}"
+        local fmt="${C_ACTIVE_BORDER}${bg}${G_BAR} ${C_PURPLE}${bg}${G_DOT_ON} ${C_BOLD}${C_FG}${bg}Full       ${C_PURPLE}${bg}${full_count} pkgs ${G_BULLET} 0 AUR   ${C_GREEN}${bg}[Recommended]${C_RESET}"
         if (( ${#hc} < ${#h_plain} )); then fmt="${C_BOLD}${C_PURPLE}${bg}${hc}${C_RESET}"; fi
         tui_box_row "${#hc}" "$fmt" "$bg"
-        tui_clip "+ wf-recorder, hyprpicker, wl-mirror, thunar, imv, zathura" "$desc_max"
+        tui_clip "+ wf-recorder, wl-mirror, thunar, yazi, imv, zathura" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_ACTIVE_BORDER}${bg}${G_BAR}     ${C_FG}${bg}${REPLY}${C_RESET}" "$bg"
-        tui_clip "+ fcitx5-bamboo, keyring, polkit_agent, starship & CLI" "$desc_max"
+        tui_clip "+ fcitx5-bamboo, keyring, starship & modern CLI" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_ACTIVE_BORDER}${bg}${G_BAR}     ${C_MUTED}${bg}${REPLY}${C_RESET}" "$bg"
     else
-        local h_plain="  ${G_DOT_OFF} Full       ${full_count} pkgs ${G_BULLET} 0 AUR"
+        local h_plain="  ${G_DOT_OFF} Full       ${full_count} pkgs ${G_BULLET} 0 AUR   [Recommended]"
         tui_clip "$h_plain" "$TUI_BOX_W"
         tui_box_row "${#REPLY}" "${C_FG}${REPLY}${C_RESET}"
-        tui_clip "+ wf-recorder, hyprpicker, wl-mirror, thunar, imv, zathura" "$desc_max"
+        tui_clip "+ wf-recorder, wl-mirror, thunar, yazi, imv, zathura" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_MUTED}      ${REPLY}${C_RESET}"
-        tui_clip "+ fcitx5-bamboo, keyring, polkit_agent, starship & CLI" "$desc_max"
+        tui_clip "+ fcitx5-bamboo, keyring, starship & modern CLI" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_MUTED}      ${REPLY}${C_RESET}"
     fi
 
@@ -866,7 +866,7 @@ draw_screen_options() {
             dm)
                 local dm_label="None (TTY1)" dm_col="$C_MUTED"
                 case "$DM_CHOICE" in
-                    noctalia) dm_label="noctalia-greeter";  dm_col="$C_CYAN" ;;
+                    kaze)     dm_label="kaze-greeter";      dm_col="$C_CYAN" ;;
                     ly)       dm_label="ly";                dm_col="$C_CYAN" ;;
                     greetd)   dm_label="greetd + tuigreet"; dm_col="$C_CYAN" ;;
                 esac
@@ -954,7 +954,7 @@ draw_screen_review() {
 
     local dm_desc="None (TTY1 auto-start via ~/.zprofile)"
     case "$DM_CHOICE" in
-        noctalia) dm_desc="noctalia-greeter (greetd, Kanagawa)" ;;
+        kaze)     dm_desc="kaze-greeter (greetd + Hyprland, Kanagawa)" ;;
         ly)       dm_desc="ly (ly@tty1.service)" ;;
         greetd)   dm_desc="greetd + tuigreet (/etc/greetd/config.toml)" ;;
     esac
@@ -1007,7 +1007,7 @@ draw_screen_review() {
     local chk_max=$(( TUI_BOX_W - 2 ))
     tui_clip "Automatic backup & reversible rollback.sh before replacing" "$chk_max"
     tui_box_row "$(( 2 + ${#REPLY} ))" "${C_GREEN}${G_CHECK} ${C_FG}${REPLY}${C_RESET}"
-    tui_clip "Preserves hypr/user.lua, zsh/user.zsh & Noctalia GUI edits" "$chk_max"
+    tui_clip "Preserves hypr/user.lua, zsh/user.zsh & kaze-shell GUI edits" "$chk_max"
     tui_box_row "$(( 2 + ${#REPLY} ))" "${C_GREEN}${G_CHECK} ${C_FG}${REPLY}${C_RESET}"
     if (( TERM_ROWS > 25 )); then
         tui_box_empty
@@ -1098,8 +1098,8 @@ build_pkg_modal_lines() {
     if [[ "$DM_CHOICE" != "none" || "$AUR_HELPER" != "none" ]]; then
         PKG_MODAL_LINES+=("  Optional Add-ons")
         PKG_MODAL_STYLES+=("HDR")
-        if [[ "$DM_CHOICE" == "noctalia" ]]; then
-            add_pkg_group "Display Mgr" "$C_CYAN" "${PKG_DM_NOCTALIA[@]}"
+        if [[ "$DM_CHOICE" == "kaze" ]]; then
+            add_pkg_group "Display Mgr" "$C_CYAN" "${PKG_DM_KAZE[@]}"
         elif [[ "$DM_CHOICE" == "ly" ]]; then
             add_pkg_group "Display Mgr" "$C_CYAN" "${PKG_DM_LY[@]}"
         elif [[ "$DM_CHOICE" == "greetd" ]]; then
@@ -1315,8 +1315,8 @@ run_tui_wizard() {
                             elif [[ "$key" == "RIGHT" ]]; then
                                 DM_EXPLICIT=true
                                 case "$DM_CHOICE" in
-                                    none)     DM_CHOICE="noctalia" ;;
-                                    noctalia) DM_CHOICE="ly" ;;
+                                    none)     DM_CHOICE="kaze" ;;
+                                    kaze)     DM_CHOICE="ly" ;;
                                     ly)       DM_CHOICE="greetd" ;;
                                     greetd)   DM_CHOICE="none" ;;
                                 esac
@@ -1325,8 +1325,8 @@ run_tui_wizard() {
                                 case "$DM_CHOICE" in
                                     none)     DM_CHOICE="greetd" ;;
                                     greetd)   DM_CHOICE="ly" ;;
-                                    ly)       DM_CHOICE="noctalia" ;;
-                                    noctalia) DM_CHOICE="none" ;;
+                                    ly)       DM_CHOICE="kaze" ;;
+                                    kaze)     DM_CHOICE="none" ;;
                                 esac
                             fi
                         elif [[ "$cur_key" == "aur" ]]; then
@@ -1377,7 +1377,7 @@ run_tui_wizard() {
                                         SKIP_PACKAGES=false
                                         [[ "$SYSTEM_SETUP_EXPLICIT" == false ]] && SYSTEM_SETUP="true"
                                         [[ "$SET_ZSH_EXPLICIT" == false ]] && SET_ZSH="true"
-                                        [[ "$DM_EXPLICIT" == false ]] && DM_CHOICE="noctalia"
+                                        [[ "$DM_EXPLICIT" == false ]] && DM_CHOICE="kaze"
                                         [[ "$AUR_EXPLICIT" == false ]] && AUR_HELPER="yay-bin"
                                     fi
                                 else
@@ -1421,8 +1421,8 @@ run_tui_wizard() {
                                 else
                                     DM_EXPLICIT=true
                                     case "$DM_CHOICE" in
-                                        none)     DM_CHOICE="noctalia" ;;
-                                        noctalia) DM_CHOICE="ly" ;;
+                                        none)     DM_CHOICE="kaze" ;;
+                                        kaze)     DM_CHOICE="ly" ;;
                                         ly)       DM_CHOICE="greetd" ;;
                                         greetd)   DM_CHOICE="none" ;;
                                     esac
@@ -1558,7 +1558,7 @@ log_exec_header() {
         (( ${#ADDON_PACKAGES[@]} > 0 )) && hdr_pkgs+=" + ${#ADDON_PACKAGES[@]} add-on"
         local hdr_aur="0 AUR"
         [[ "$AUR_HELPER" != "none" ]] && hdr_aur="0 AUR core + opt-in ${AUR_HELPER}"
-        printf '%sHyprland 0.57 + Noctalia v5.x %s profile=%s (%s pkgs, %s)%s\n\n' \
+        printf '%sHyprland 0.57 + kaze-shell (Rust) %s profile=%s (%s pkgs, %s)%s\n\n' \
             "$C_MUTED" "$G_BULLET" "$PROFILE" "$hdr_pkgs" "$hdr_aur" "$C_RESET"
     fi
 }

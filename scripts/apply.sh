@@ -33,7 +33,7 @@ for arg in "$@"; do
             ;;
         -h|--help)
             echo "Usage: $0 [--yes]"
-            echo "Backs up existing configs, writes a reversible rollback.sh, symlinks Hyprland/Foot/Zsh/Starship/App/MIME/systemd/CLI files, and seeds editable Noctalia config."
+            echo "Backs up existing configs, writes a reversible rollback.sh, symlinks Hyprland/Foot/Zsh/Starship/App/MIME/systemd/CLI files, and seeds editable kaze-shell config."
             exit 0
             ;;
         *)
@@ -44,7 +44,7 @@ for arg in "$@"; do
 done
 
 if [ "$AUTO_YES" = false ]; then
-    read -r -p "Apply kaze-dots symlinks and seed default Noctalia config in $HOME? [y/N] " reply
+    read -r -p "Apply kaze-dots symlinks and seed default kaze-shell config in $HOME? [y/N] " reply
     case "$reply" in
         [yY]|[yY][eE][sS]) ;;
         *)
@@ -442,6 +442,18 @@ if [ -f "$BACKUP_DIR/system-changes.env" ]; then
         if [ -n "${GREETD_BACKUP:-}" ] && [ -n "${GREETD_CONFIG:-}" ] && [ -e "$GREETD_BACKUP" ]; then
             sudo cp -a -- "$GREETD_BACKUP" "$GREETD_CONFIG"
             echo "Restored $GREETD_CONFIG from $GREETD_BACKUP"
+        fi
+        if [ -n "${GREETD_HYPR_CONFIG:-}" ] && [ -f "$GREETD_HYPR_CONFIG" ]; then
+            sudo rm -f -- "$GREETD_HYPR_CONFIG"
+            echo "Removed greeter compositor config: $GREETD_HYPR_CONFIG"
+        fi
+        if [ -n "${GREETER_BIN:-}" ] && [ -f "$GREETER_BIN" ]; then
+            sudo rm -f -- "$GREETER_BIN"
+            echo "Removed greeter shell binary: $GREETER_BIN"
+        fi
+        if [ -n "${GREETER_CACHE:-}" ] && [ -d "$GREETER_CACHE" ]; then
+            sudo rm -rf -- "$GREETER_CACHE"
+            echo "Removed greeter asset cache: $GREETER_CACHE"
         fi
         if [ -n "${ENABLED_SYS_UNITS:-}" ] && command -v systemctl >/dev/null 2>&1; then
             for u in $ENABLED_SYS_UNITS; do
