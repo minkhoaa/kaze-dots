@@ -226,6 +226,7 @@ pub struct ScreencopyFrameTag {
     pub logical_w: u32,
     pub logical_h: u32,
     pub transform: OutputTransform,
+    upright_mode: Option<(u32, u32)>,
 }
 
 impl ScreencopyFrameTag {
@@ -240,17 +241,19 @@ impl ScreencopyFrameTag {
             .unwrap_or(wl_transform);
         let transform = OutputTransform::from_wl(transform);
         let mut logical = (output.width.max(1) as u32, output.height.max(1) as u32);
-        let mode = native
-            .filter(|monitor| monitor.width > 0 && monitor.height > 0)
-            .map(|monitor| (monitor.width, monitor.height))
-            .or(wl_mode);
-        if let Some((w, h)) = mode {
-            let (w, h) = if transform.swaps_axes() {
-                (h, w)
-            } else {
-                (w, h)
-            };
-            // Use fresh Hyprland mode/scale even if xdg-output still has the old geometry.
+        // wl_output.mode is in panel pixels, independent of the output transform.
+        let upright_mode = wl_mode
+            .or_else(|| native.map(|monitor| (monitor.width, monitor.height)))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| {
+                if transform.swaps_axes() {
+                    (h as u32, w as u32)
+                } else {
+                    (w as u32, h as u32)
+                }
+            });
+        if let Some((w, h)) = upright_mode {
+            // Use fresh Hyprland scale even if xdg-output still has the old geometry.
             if native.is_some() || w.cmp(&h) != logical.0.cmp(&logical.1) {
                 let scale = native
                     .map_or(output.scale as f32, |monitor| monitor.scale)
@@ -269,15 +272,15 @@ impl ScreencopyFrameTag {
             logical_w: logical.0,
             logical_h: logical.1,
             transform,
+            upright_mode,
         }
     }
 
     fn buffer_transform(&self, width: u32, height: u32) -> OutputTransform {
-        // Some compositors export quarter-turned frames upright. Otherwise screencopy
-        // gives buffer coordinates, including when a transform does not swap axes.
+        // Only a non-square, exact mode match can identify an already-upright quarter turn.
         if self.transform.swaps_axes()
             && width != height
-            && width.cmp(&height) == self.logical_w.cmp(&self.logical_h)
+            && self.upright_mode == Some((width, height))
         {
             OutputTransform::Normal
         } else {
@@ -668,6 +671,57 @@ mod tests {
     }
 
     #[test]
+    fn screencopy_does_not_request_cursor_compositing() -> std::io::Result<()> {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use wayland_client::protocol::wl_registry::WlRegistry;
+
+        struct TestState;
+        wayland_client::delegate_noop!(TestState: ignore WlRegistry);
+        wayland_client::delegate_noop!(TestState: ignore WlOutput);
+
+        let (client, mut server) = UnixStream::pair()?;
+        server.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+        let conn = Connection::from_socket(client).map_err(std::io::Error::other)?;
+        let test_queue = conn.new_event_queue::<TestState>();
+        let ui_queue = conn.new_event_queue::<UiState>();
+        let registry = conn.display().get_registry(&test_queue.handle(), ());
+        let output = registry.bind::<WlOutput, _, _>(1, 1, &test_queue.handle(), ());
+        let manager = registry.bind::<ZwlrScreencopyManagerV1, _, _>(2, 3, &ui_queue.handle(), ());
+        let sender = manager.id().protocol_id();
+        let mut capture = ScreencopyState {
+            manager: Some(manager),
+            ..Default::default()
+        };
+        let info = OutputInfo::new("Virtual-1", 1920, 1080, 1);
+        let tag =
+            ScreencopyFrameTag::new(1, &info, (WlTransform::Normal, Some((1920, 1080))), None);
+        capture
+            .capture_outputs(1, std::iter::once((tag, &output)), &ui_queue.handle())
+            .map_err(std::io::Error::other)?;
+        conn.flush().map_err(std::io::Error::other)?;
+
+        // Skip get_registry and the two binds, then check the real capture_output request.
+        for _ in 0..4 {
+            let mut header = [0; 8];
+            server.read_exact(&mut header)?;
+            let object = u32::from_ne_bytes(header[..4].try_into().expect("object id"));
+            let opcode = u16::from_ne_bytes(header[4..6].try_into().expect("opcode"));
+            let size = u16::from_ne_bytes(header[6..].try_into().expect("size"));
+            let mut body = vec![0; usize::from(size) - header.len()];
+            server.read_exact(&mut body)?;
+            if object == sender {
+                assert_eq!(opcode, 0);
+                assert_eq!(body.len(), 12);
+                assert_eq!(body[4..8], 0i32.to_ne_bytes()); // overlay_cursor
+                assert_eq!(body[8..], output.id().protocol_id().to_ne_bytes());
+                return Ok(());
+            }
+        }
+        Err(std::io::Error::other("no screencopy request sent"))
+    }
+
+    #[test]
     fn decodes_hyprland_ten_bit_shm() {
         let signal = 1023u32 | (512 << 10) | (4 << 20);
         let (_, _, rgba) = normalize_screencopy_buffer(
@@ -720,11 +774,31 @@ mod tests {
     }
 
     #[test]
+    fn wayland_quarter_turns_use_live_geometry_and_exact_panel_dimensions() {
+        let output = OutputInfo::new("Virtual-1", 1080, 1920, 1);
+        for wl_transform in [
+            WlTransform::_90,
+            WlTransform::_270,
+            WlTransform::Flipped90,
+            WlTransform::Flipped270,
+        ] {
+            let tag = ScreencopyFrameTag::new(1, &output, (wl_transform, Some((1920, 1080))), None);
+            assert_eq!(
+                tag.buffer_transform(1920, 1080),
+                OutputTransform::from_wl(wl_transform)
+            );
+            assert_eq!(tag.buffer_transform(1080, 1920), OutputTransform::Normal);
+        }
+    }
+
+    #[test]
     fn rotates_native_hyprland_pixels_even_with_stale_wayland_geometry() {
-        let landscape = OutputInfo::new("Virtual-1", 1920, 1080, 1);
+        let mut landscape = OutputInfo::new("Virtual-1", 1920, 1080, 1);
+        landscape.x = -864;
         let native = MonitorState {
-            width: 1920,
-            height: 1080,
+            // Do not let a native snapshot in transformed coordinates replace the panel mode.
+            width: 1080,
+            height: 1920,
             scale: 1.25,
             transform: Some(1),
             ..Default::default()
@@ -735,8 +809,10 @@ mod tests {
             (WlTransform::Normal, Some((1920, 1080))),
             Some(&native),
         );
+        assert_eq!((tag.logical_x, tag.logical_y), (-864, 0));
         assert_eq!((tag.logical_w, tag.logical_h), (864, 1536));
         assert_eq!(tag.buffer_transform(1080, 1920), OutputTransform::Normal);
+        assert_eq!(tag.buffer_transform(864, 1536), OutputTransform::Rot90);
 
         let mut raw = vec![0; 1920 * 1080 * 4];
         let top_right = (1920 * 1080 - 1) * 4; // YInvert puts this at the top-right.

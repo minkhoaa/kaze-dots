@@ -848,6 +848,31 @@ mod tests {
     }
 
     #[test]
+    fn stitches_two_1080p_outputs_to_3840_by_1080_excluding_share() {
+        let frame = |name: &str, x, color: [u8; 4]| CapturedOutputFrame {
+            output_name: name.into(),
+            logical_x: x,
+            logical_y: 0,
+            logical_w: 1920,
+            logical_h: 1080,
+            pixel_w: 1920,
+            pixel_h: 1080,
+            rgba: color.repeat(1920 * 1080).into(),
+        };
+        let left = [230, 25, 25, 255];
+        let right = [10, 20, 30, 255];
+        let canvas = AnnotationCanvas::from_outputs(&[
+            frame("Virtual-1", 0, right),
+            frame("Virtual-2", -1920, left),
+            frame("kaze-share", 1920, [255; 4]),
+        ])
+        .expect("stitched frames");
+        assert_eq!((canvas.width, canvas.height), (3840, 1080));
+        assert_eq!(&canvas.rgba[(1919 * 4)..(1920 * 4)], &left);
+        assert_eq!(&canvas.rgba[(1920 * 4)..(1921 * 4)], &right);
+    }
+
+    #[test]
     fn destructive_blur_mutates_interior_and_preserves_exterior() {
         let mut rgba = vec![0u8; 40 * 40 * 4];
         for y in 0..40 {

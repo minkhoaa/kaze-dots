@@ -905,6 +905,7 @@ fn run_capture_cmd(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Some((option, rest)) if option == "--annotate" => run_annotate_cmd(rest),
+        None => run_msg_cmd(&["capture".into(), "region".into()]),
         _ => {
             let mut request = vec!["capture".into()];
             request.extend_from_slice(args);

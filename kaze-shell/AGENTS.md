@@ -56,10 +56,11 @@
 - On close or output removal, stop its frame clock, clear input references and drop the surface and pool.
   Check retained PSS after repeated popup or hotplug cycles, not just after the first draw.
 - [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.
-  Normalize SHM row order and output transform at the UI capture boundary. Prefer Hyprland's current
-  native mode and scale, and use frame dimensions to recognize already-upright quarter turns.
+  Normalize SHM row order and transform at the UI boundary. Use the panel mode to recognize exact
+  already-upright quarter turns; use fresh Hyprland transform and scale when available.
   Full capture stitches physical outputs only; annotation edits source pixels, not layer coordinates.
-  The color picker maps only after screencopy completes and samples its frozen desktop, not its loupe.
+  Screencopy never requests cursor compositing. On Hyprland the picker first hides the software cursor
+  on a transparent layer, then maps the visible picker and samples the frozen frame, not its loupe.
 
 ## Bars, overlays and input
 
