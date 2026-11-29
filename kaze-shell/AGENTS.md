@@ -54,9 +54,10 @@
 - On close or output removal, stop its frame clock, clear input references and drop the surface and pool.
   Check retained PSS after repeated popup or hotplug cycles, not just after the first draw.
 - [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.
-  Prefer Hyprland's current native mode and transform at capture time; use frame dimensions to avoid
-  double-rotating already-upright exports. Full capture stitches physical outputs only;
-  annotation edits source pixels, not layer coordinates.
+  Normalize SHM row order and output transform at the UI capture boundary. Prefer Hyprland's current
+  native mode and scale, and use frame dimensions to recognize already-upright quarter turns.
+  Full capture stitches physical outputs only; annotation edits source pixels, not layer coordinates.
+  The color picker maps only after screencopy completes and samples its frozen desktop, not its loupe.
 
 ## Bars, overlays and input
 
@@ -67,8 +68,9 @@
   Top after its popover closes. Reflow stretched bars to the compositor-configured length before
   painting or hit testing. Middle-click a bar or widget to open Settings.
   Even the stock Swiss text bar renders individual tray items, with separate SNI click targets.
-- Canvas edit fits the compositor-configured logical layer size, takes exclusive keyboard input and
-  saves through the Layer 2 settings transaction before dropping the edit layers on Return or Done.
+- Canvas edit fits the compositor-configured logical layer size and takes exclusive keyboard input.
+  Return or Done unmaps the edit layers and saves through the Layer 2 settings transaction;
+  Escape, lock or sleep discard uncommitted changes.
 - `kaze-share` keeps a flush, non-exclusive bar unless hidden with `bar-hide kaze-share`.
   Do not attach wallpaper, Island, dock or corner surfaces to that output; shell capture still excludes it.
 - Align visible `%S`, `%T` and `%r` clocks to second boundaries; otherwise use the shared minute clock.

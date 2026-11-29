@@ -386,7 +386,6 @@ impl UiState {
         request_id: u64,
         output: Option<&str>,
         native_monitors: &[kaze_core::MonitorState],
-        already_upright: bool,
     ) -> Result<(), String> {
         let targets = self.outputs_by_obj.values().filter_map(|tracked| {
             let parsed = tracked.info.as_ref()?;
@@ -404,7 +403,6 @@ impl UiState {
                     parsed,
                     (wl_info.transform, wl_mode.map(|mode| mode.dimensions)),
                     native,
-                    already_upright,
                 ),
                 &tracked.wl_output,
             ))

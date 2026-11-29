@@ -226,7 +226,6 @@ pub struct ScreencopyFrameTag {
     pub logical_w: u32,
     pub logical_h: u32,
     pub transform: OutputTransform,
-    pub already_upright: bool,
 }
 
 impl ScreencopyFrameTag {
@@ -235,7 +234,6 @@ impl ScreencopyFrameTag {
         output: &OutputInfo,
         (wl_transform, wl_mode): (WlTransform, Option<(i32, i32)>),
         native: Option<&MonitorState>,
-        already_upright: bool,
     ) -> Self {
         let transform = native
             .and_then(|monitor| WlTransform::try_from(monitor.transform?).ok())
@@ -252,8 +250,8 @@ impl ScreencopyFrameTag {
             } else {
                 (w, h)
             };
-            // wl_output/xdg-output can still describe the old orientation after a mode switch.
-            if w.cmp(&h) != logical.0.cmp(&logical.1) {
+            // Use fresh Hyprland mode/scale even if xdg-output still has the old geometry.
+            if native.is_some() || w.cmp(&h) != logical.0.cmp(&logical.1) {
                 let scale = native
                     .map_or(output.scale as f32, |monitor| monitor.scale)
                     .max(0.1);
@@ -271,17 +269,20 @@ impl ScreencopyFrameTag {
             logical_w: logical.0,
             logical_h: logical.1,
             transform,
-            already_upright,
         }
     }
 
     fn buffer_transform(&self, width: u32, height: u32) -> OutputTransform {
-        capture_transform(
-            self.transform,
-            self.already_upright,
-            (width, height),
-            (self.logical_w, self.logical_h),
-        )
+        // Some compositors export quarter-turned frames upright. Otherwise screencopy
+        // gives buffer coordinates, including when a transform does not swap axes.
+        if self.transform.swaps_axes()
+            && width != height
+            && width.cmp(&height) == self.logical_w.cmp(&self.logical_h)
+        {
+            OutputTransform::Normal
+        } else {
+            self.transform
+        }
     }
 }
 
@@ -519,26 +520,6 @@ impl ScreencopyState {
     }
 }
 
-fn capture_transform(
-    output: OutputTransform,
-    already_upright: bool,
-    pixels: (u32, u32),
-    logical: (u32, u32),
-) -> OutputTransform {
-    // Quarter turns can also be distinguished by aspect ratio across protocol implementations.
-    if output.swaps_axes() && pixels.0 != pixels.1 && logical.0 != logical.1 {
-        if (pixels.0 > pixels.1) == (logical.0 > logical.1) {
-            OutputTransform::Normal
-        } else {
-            output
-        }
-    } else if already_upright {
-        OutputTransform::Normal
-    } else {
-        output
-    }
-}
-
 fn try_send_copy(
     active: &mut ActiveFrame,
     shm: &Shm,
@@ -725,22 +706,17 @@ mod tests {
     }
 
     #[test]
-    fn applies_a_quarter_turn_only_to_native_orientation_buffers() {
-        let portrait = (4, 8);
-        let rotate = OutputTransform::Rot90;
-        assert_eq!(
-            capture_transform(rotate, true, (8, 16), portrait),
-            OutputTransform::Normal
-        );
-        assert_eq!(capture_transform(rotate, false, (16, 8), portrait), rotate);
-        assert_eq!(
-            capture_transform(rotate, false, (8, 16), portrait),
-            OutputTransform::Normal
-        );
-        assert_eq!(
-            capture_transform(OutputTransform::Rot180, true, (8, 16), portrait),
-            OutputTransform::Normal
-        );
+    fn applies_non_swapping_transforms_and_falls_back_to_wayland_mode() {
+        let output = OutputInfo::new("Virtual-1", 1920, 1080, 1);
+        for (wl, expected) in [
+            (WlTransform::_180, OutputTransform::Rot180),
+            (WlTransform::Flipped, OutputTransform::Flipped),
+            (WlTransform::Flipped180, OutputTransform::Flipped180),
+            (WlTransform::_270, OutputTransform::Rot270),
+        ] {
+            let tag = ScreencopyFrameTag::new(1, &output, (wl, Some((1920, 1080))), None);
+            assert_eq!(tag.buffer_transform(1920, 1080), expected);
+        }
     }
 
     #[test]
@@ -749,7 +725,7 @@ mod tests {
         let native = MonitorState {
             width: 1920,
             height: 1080,
-            scale: 1.0,
+            scale: 1.25,
             transform: Some(1),
             ..Default::default()
         };
@@ -758,9 +734,8 @@ mod tests {
             &landscape,
             (WlTransform::Normal, Some((1920, 1080))),
             Some(&native),
-            true,
         );
-        assert_eq!((tag.logical_w, tag.logical_h), (1080, 1920));
+        assert_eq!((tag.logical_w, tag.logical_h), (864, 1536));
         assert_eq!(tag.buffer_transform(1080, 1920), OutputTransform::Normal);
 
         let mut raw = vec![0; 1920 * 1080 * 4];
