@@ -478,7 +478,10 @@ fn run_sys_thread(
                     let _ = weather_cmd_tx.send(weather::WeatherCmd::RefreshNow);
                 }
                 SysCommand::ConfigureCalendar { cfg, offline_mode } => {
-                    let _ = cal_cmd_tx.send(calendar::CalendarCmd::Configure { cfg, offline_mode });
+                    let _ = cal_cmd_tx.send(calendar::CalendarCmd::Configure {
+                        cfg: Box::new(cfg),
+                        offline_mode,
+                    });
                 }
                 SysCommand::CalendarSyncNow => {
                     let _ = cal_cmd_tx.send(calendar::CalendarCmd::SyncNow);

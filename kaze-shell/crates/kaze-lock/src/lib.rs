@@ -69,8 +69,8 @@ use wayland_protocols::wp::viewporter::client::{
 use zeroize::Zeroizing;
 
 pub const LOCK_COMMITTED: &[u8] = b"LOCKED_FRAME_COMMITTED\n";
-const SHAKE_DURATION: Duration = Duration::from_millis(360);
-const SHAKE_TICK: Duration = Duration::from_millis(20);
+const SHAKE_DURATION: Duration = Duration::from_millis(400);
+const SHAKE_TICK: Duration = Duration::from_millis(16);
 const SCALE_DENOMINATOR: u32 = 120;
 
 #[derive(Debug)]
@@ -125,9 +125,17 @@ impl Default for LockWorkerConfig {
 }
 
 enum LockAsyncMsg {
+    PamRejected,
     PamResult(PamOutcome),
     Fingerprint(FingerprintEvent),
     Assets(Option<RgbaImage>, Option<(u32, Arc<[u8]>)>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasswordAttempt {
+    Idle,
+    Authenticating,
+    Rejected { retry: bool },
 }
 
 struct LockOutputSurface {
@@ -223,7 +231,11 @@ pub fn compute_shake_offset(elapsed_secs: f32) -> f32 {
     {
         return 0.0;
     }
-    (elapsed_secs * std::f32::consts::TAU / 0.16).cos() * (-elapsed_secs * 5.0).exp() * 24.0
+    (elapsed_secs * std::f32::consts::TAU / 0.15).cos()
+        * (-elapsed_secs * 4.5).exp()
+        * 32.0
+        * (1.0 - elapsed_secs / SHAKE_DURATION.as_secs_f32()).min(0.2)
+        / 0.2
 }
 
 pub fn is_within_grace(locked_at: Instant, now: Instant, grace_secs: u64) -> bool {
@@ -411,7 +423,7 @@ struct LockWorkerState {
     layout_idx: u32,
     input: TextInputState,
     keybinds: InputKeybindsConfig,
-    authenticating: bool,
+    password_attempt: PasswordAttempt,
     error_message: Option<String>,
     clock: ClockTime,
     canvas_cache: ImageCache,
@@ -532,26 +544,22 @@ impl LockWorkerState {
         } else {
             &self.cfg.real_name
         };
-        let placeholder = if self.authenticating {
+        let placeholder = if self.password_attempt == PasswordAttempt::Authenticating {
             t(self.cfg.locale, I18nKey::LockUnlocking)
         } else {
             t(self.cfg.locale, I18nKey::LockPasswordPlaceholder)
         };
-        let status_text = if let Some(ref err) = self.error_message {
-            err.clone()
-        } else {
-            let mut flags = Vec::new();
-            if self.caps_lock {
-                flags.push(t(self.cfg.locale, I18nKey::PolkitCapsLock).to_string());
-            }
-            if self.layout_idx > 0 {
-                flags.push(format!("Layout #{}", self.layout_idx + 1));
-            }
-            if self.cfg.fprintd {
-                flags.push("PAM / Fingerprint".to_string());
-            }
-            flags.join("  •  ")
-        };
+        let mut flags = self.error_message.iter().cloned().collect::<Vec<_>>();
+        if self.caps_lock {
+            flags.push(t(self.cfg.locale, I18nKey::PolkitCapsLock).to_string());
+        }
+        if self.layout_idx > 0 {
+            flags.push(format!("Layout #{}", self.layout_idx + 1));
+        }
+        if self.cfg.fprintd && self.error_message.is_none() {
+            flags.push("PAM / Fingerprint".to_string());
+        }
+        let status_text = flags.join("  •  ");
         paint_auth(
             &mut commands,
             AuthView {
@@ -699,11 +707,35 @@ impl LockWorkerState {
         TimeoutAction::ToInstant((now + SHAKE_TICK).min(started + SHAKE_DURATION))
     }
 
+    fn show_rejection(&mut self, msg: String, handle: &calloop::LoopHandle<'static, Self>) {
+        self.input.clear();
+        self.error_message = Some(msg);
+        let started = Instant::now();
+        self.shake_started = Some(started);
+        self.mark_all_dirty();
+        // Session-lock surfaces do not reliably receive frame callbacks.
+        if handle
+            .insert_source(Timer::from_duration(SHAKE_TICK), move |_, _, st| {
+                st.advance_shake(started, Instant::now())
+            })
+            .is_err()
+        {
+            self.shake_started = None;
+        }
+    }
+
     fn submit_password(&mut self) {
-        if self.authenticating || self.unlock_pending || self.input.text.is_empty() {
+        if self.unlock_pending || self.input.text.is_empty() {
             return;
         }
-        self.authenticating = true;
+        match self.password_attempt {
+            PasswordAttempt::Idle => self.password_attempt = PasswordAttempt::Authenticating,
+            PasswordAttempt::Authenticating => return,
+            PasswordAttempt::Rejected { .. } => {
+                self.password_attempt = PasswordAttempt::Rejected { retry: true };
+                return;
+            }
+        }
         self.error_message = None;
         let pw = Zeroizing::new(std::mem::take(&mut self.input.text));
         self.input.clear();
@@ -715,11 +747,13 @@ impl LockWorkerState {
         if let Err(err) = std::thread::Builder::new()
             .name("kaze-pam".to_string())
             .spawn(move || {
-                let outcome = authenticate(&service, &username, pw);
+                let outcome = authenticate(&service, &username, pw, &|| {
+                    let _ = tx.send(LockAsyncMsg::PamRejected);
+                });
                 let _ = tx.send(LockAsyncMsg::PamResult(outcome));
             })
         {
-            self.authenticating = false;
+            self.password_attempt = PasswordAttempt::Idle;
             self.error_message = Some(format!("Unable to start PAM: {err}"));
         }
     }
@@ -809,7 +843,7 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         layout_idx: 0,
         input: TextInputState::new(true),
         keybinds: InputKeybindsConfig::default(),
-        authenticating: false,
+        password_attempt: PasswordAttempt::Idle,
         error_message: None,
         clock,
         canvas_cache: ImageCache::default(),
@@ -850,24 +884,21 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         .insert_source(async_rx, move |ev, _, st| match ev {
             channel::Event::Msg(LockAsyncMsg::PamResult(PamOutcome::Authenticated))
             | channel::Event::Msg(LockAsyncMsg::Fingerprint(FingerprintEvent::Matched)) => {
-                st.authenticating = false;
+                st.password_attempt = PasswordAttempt::Idle;
                 st.trigger_unlock();
             }
+            channel::Event::Msg(LockAsyncMsg::PamRejected) => {
+                st.password_attempt = PasswordAttempt::Rejected { retry: false };
+                st.show_rejection(
+                    t(st.cfg.locale, I18nKey::LockWrongPassword).into(),
+                    &shake_loop,
+                );
+            }
             channel::Event::Msg(LockAsyncMsg::PamResult(PamOutcome::Failed(msg))) => {
-                st.authenticating = false;
-                st.input.clear();
-                st.error_message = Some(msg);
-                let started = Instant::now();
-                st.shake_started = Some(started);
-                st.mark_all_dirty();
-                // Session-lock surfaces do not reliably receive frame callbacks.
-                if shake_loop
-                    .insert_source(Timer::from_duration(SHAKE_TICK), move |_, _, st| {
-                        st.advance_shake(started, Instant::now())
-                    })
-                    .is_err()
-                {
-                    st.shake_started = None;
+                match std::mem::replace(&mut st.password_attempt, PasswordAttempt::Idle) {
+                    PasswordAttempt::Rejected { retry: true } => st.submit_password(),
+                    PasswordAttempt::Rejected { retry: false } => {}
+                    _ => st.show_rejection(msg, &shake_loop),
                 }
             }
             channel::Event::Msg(LockAsyncMsg::Assets(wallpaper, avatar)) => {
@@ -1206,7 +1237,10 @@ impl KeyboardHandler for LockWorkerState {
             self.trigger_unlock();
             return;
         }
-        if self.authenticating {
+        if matches!(
+            self.password_attempt,
+            PasswordAttempt::Authenticating | PasswordAttempt::Rejected { retry: true }
+        ) {
             return;
         }
         let key = KeyEvent {
@@ -1218,7 +1252,7 @@ impl KeyboardHandler for LockWorkerState {
         match self.input.handle_key(&key, &self.keybinds) {
             TextInputOutcome::Submit => self.submit_password(),
             TextInputOutcome::Cancel => {
-                if !self.authenticating && !self.input.text.is_empty() {
+                if !self.input.text.is_empty() {
                     self.input.clear();
                     self.error_message = None;
                     self.mark_all_dirty();
@@ -1441,16 +1475,16 @@ mod tests {
             )
             .x
         };
-        let samples = [0, 45, 90, 135, 180, 225].map(card_x);
+        let samples = [0, 40, 80, 120, 160, 200, 240, 280, 320, 360].map(card_x);
         assert!(
             samples
                 .windows(2)
                 .filter(|pair| (pair[1] - pair[0]).abs() >= 3.0)
                 .count()
-                >= 3
+                >= 4
         );
-        assert!((samples[0] - card_x(600)).abs() >= 18.0);
-        assert_eq!(card_x(360), card_x(600));
+        assert!((samples[0] - card_x(600)).abs() >= 16.0);
+        assert_eq!(card_x(400), card_x(600));
     }
 
     #[test]

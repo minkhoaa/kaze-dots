@@ -454,6 +454,9 @@ impl Default for ScreenTimeConfig {
 pub struct CalendarConfig {
     pub enabled: bool,
     pub caldav_urls: Vec<String>,
+    pub ca_cert: Option<String>,
+    pub client_cert: Option<String>,
+    pub client_key: Option<String>,
     pub caldav_client_cert: String,
     pub caldav_client_key: String,
     pub ics_urls: Vec<String>,
@@ -468,6 +471,9 @@ impl Default for CalendarConfig {
         Self {
             enabled: false,
             caldav_urls: Vec::new(),
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
             caldav_client_cert: String::new(),
             caldav_client_key: String::new(),
             ics_urls: Vec::new(),
@@ -2056,6 +2062,9 @@ fn is_optional_config_key(full: &str) -> bool {
             | "compositor.backend"
             | "idle.lock_secs"
             | "greeter.avatar"
+            | "calendar.ca_cert"
+            | "calendar.client_cert"
+            | "calendar.client_key"
             | "hooks.started"
             | "hooks.stopping"
             | "hooks.wallpaper_changed"

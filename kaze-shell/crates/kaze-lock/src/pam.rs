@@ -42,6 +42,7 @@ const PAM_OPEN_ERR: c_int = 1;
 const PAM_SERVICE_ERR: c_int = 3;
 const PAM_BUF_ERR: c_int = 5;
 const PAM_CONV_ERR: c_int = 19;
+const PAM_FAIL_DELAY: c_int = 10;
 
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 const PAM_PROMPT_ECHO_ON: c_int = 2;
@@ -57,6 +58,7 @@ unsafe extern "C" {
         pamh: *mut *mut PamHandle,
     ) -> c_int;
     fn pam_end(pamh: *mut PamHandle, pam_status: c_int) -> c_int;
+    fn pam_set_item(pamh: *mut PamHandle, item: c_int, value: *const c_void) -> c_int;
     fn pam_authenticate(pamh: *mut PamHandle, flags: c_uint) -> c_int;
     fn pam_acct_mgmt(pamh: *mut PamHandle, flags: c_uint) -> c_int;
     fn pam_strerror(pamh: *mut PamHandle, errnum: c_int) -> *const c_char;
@@ -112,6 +114,20 @@ pub fn current_username() -> String {
 struct ConvState<'a> {
     password: &'a Zeroizing<String>,
     error_message: Option<String>,
+    rejected: Option<&'a dyn Fn()>,
+}
+
+unsafe extern "C" fn pam_failure_delay(status: c_int, usec: c_uint, data: *mut c_void) {
+    if status != PAM_SUCCESS && usec != 0 {
+        // SAFETY: PAM passes back the live conversation's appdata pointer.
+        if let Some(rejected) =
+            unsafe { data.cast::<ConvState<'_>>().as_ref() }.and_then(|state| state.rejected)
+        {
+            rejected();
+        }
+        // Show feedback now, but keep PAM's randomized rate limit before another attempt.
+        std::thread::sleep(std::time::Duration::from_micros(u64::from(usec)));
+    }
 }
 
 unsafe extern "C" fn pam_conversation(
@@ -218,12 +234,13 @@ pub fn authenticate(
     preferred_service: &str,
     username: &str,
     password: Zeroizing<String>,
+    rejected: &dyn Fn(),
 ) -> PamOutcome {
     let service = resolve_pam_service(preferred_service, default_pam_service_exists);
-    let outcome = authenticate_with_service(&service, username, &password);
+    let outcome = authenticate_with_service(&service, username, &password, Some(rejected));
     match outcome {
         Err(rc) if (rc == PAM_SERVICE_ERR || rc == PAM_OPEN_ERR) && service != "login" => {
-            authenticate_with_service("login", username, &password)
+            authenticate_with_service("login", username, &password, Some(rejected))
                 .unwrap_or_else(|e| PamOutcome::Failed(format!("Authentication error ({e})")))
         }
         Err(rc) => PamOutcome::Failed(format!("Authentication error ({rc})")),
@@ -235,6 +252,7 @@ fn authenticate_with_service(
     service: &str,
     username: &str,
     password: &Zeroizing<String>,
+    rejected: Option<&dyn Fn()>,
 ) -> Result<PamOutcome, c_int> {
     let c_service = CString::new(service).map_err(|_| PAM_SERVICE_ERR)?;
     let c_user = CString::new(username).map_err(|_| PAM_CONV_ERR)?;
@@ -242,6 +260,7 @@ fn authenticate_with_service(
     let mut conv_state = ConvState {
         password,
         error_message: None,
+        rejected,
     };
     let conv = PamConv {
         conv: Some(pam_conversation),
@@ -261,6 +280,10 @@ fn authenticate_with_service(
         return Err(start_rc);
     }
 
+    if rejected.is_some() {
+        // SAFETY: Linux-PAM expects the delay callback itself as the item value.
+        unsafe { pam_set_item(pamh, PAM_FAIL_DELAY, pam_failure_delay as *const c_void) };
+    }
     // SAFETY: `pamh` is valid until `pam_end`.
     let auth_rc = unsafe { pam_authenticate(pamh, 0) };
     let final_rc = if auth_rc == PAM_SUCCESS {
@@ -325,7 +348,7 @@ pub fn run_private_polkit_pam_worker(user: &str) -> bool {
     let success = read_polkit_password(io::stdin().lock()).is_some_and(|password| {
         default_pam_service_exists("polkit-1")
             && matches!(
-                authenticate_with_service("polkit-1", user, &password),
+                authenticate_with_service("polkit-1", user, &password, None),
                 Ok(PamOutcome::Authenticated)
             )
     });
@@ -337,6 +360,24 @@ pub fn run_private_polkit_pam_worker(user: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_pam_rejection_notifies_the_lock_but_success_does_not() {
+        let notified = std::cell::Cell::new(false);
+        let reject = || notified.set(true);
+        let mut state = ConvState {
+            password: &Zeroizing::new(String::new()),
+            error_message: None,
+            rejected: Some(&reject),
+        };
+        let data = (&mut state as *mut ConvState<'_>).cast();
+        // SAFETY: the test supplies the same live conversation data as PAM.
+        unsafe { pam_failure_delay(PAM_SUCCESS, 1, data) };
+        assert!(!notified.get());
+        // SAFETY: same as above.
+        unsafe { pam_failure_delay(PAM_CONV_ERR, 1, data) };
+        assert!(notified.get());
+    }
 
     #[test]
     fn polkit_pam_worker_requires_a_bounded_complete_password_line() {

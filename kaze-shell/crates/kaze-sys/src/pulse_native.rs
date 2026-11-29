@@ -5,6 +5,7 @@ use std::env;
 use std::f32::consts::PI;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -941,6 +942,7 @@ const FIRST_RETRY: Duration = Duration::from_millis(250);
 async fn wait_to_reconnect(
     cmds: &mut mpsc::UnboundedReceiver<AudioCmd>,
     delay: &mut Option<Duration>,
+    recovering: bool,
     spectrum: &mut SpectrumMonitor,
     events: &CalloopSender<SystemEvent>,
 ) -> bool {
@@ -957,7 +959,14 @@ async fn wait_to_reconnect(
     loop {
         tokio::select! {
             _ = &mut retry => {
-                *delay = wait.map(|d| d * 2).filter(|&d| d <= Duration::from_secs(4));
+                *delay = wait.and_then(|d| {
+                    let next = d * 2;
+                    if recovering {
+                        Some(next.min(Duration::from_secs(1)))
+                    } else {
+                        (next <= Duration::from_secs(4)).then_some(next)
+                    }
+                });
                 return true;
             }
             cmd = cmds.recv() => match cmd {
@@ -976,6 +985,10 @@ async fn wait_to_reconnect(
     }
 }
 
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
 async fn observe_audio(
     socket: &Path,
     event_tx: CalloopSender<SystemEvent>,
@@ -987,6 +1000,7 @@ async fn observe_audio(
     // A change during reconnect may already be in the first usable snapshot.
     let mut last_volume = None;
     loop {
+        let listener = socket_identity(socket);
         let connection = tokio::time::timeout(REQUEST_TIMEOUT, async {
             let mut conn = PulseConn::connect_at(socket).await?;
             let initial = conn.fetch_state().await?;
@@ -1040,9 +1054,8 @@ async fn observe_audio(
                             continue;
                         }
                         if let AudioCmd::SocketChanged { core } = cmd {
-                            if core {
-                                // pipewire-pulse may keep its listener and clients while its
-                                // underlying PipeWire graph is replaced. Re-subscribe anyway.
+                            // Re-subscribe on a new graph or Pulse listener, even without EOF.
+                            if core || socket_identity(socket) != listener {
                                 retry = Some(FIRST_RETRY);
                                 break;
                             }
@@ -1109,11 +1122,19 @@ async fn observe_audio(
                 state: AudioState::default(),
                 trigger_osd: None,
             });
-            if connected_at.elapsed() >= Duration::from_secs(4) {
+            if retry.is_none() || connected_at.elapsed() >= Duration::from_secs(4) {
                 retry = Some(FIRST_RETRY);
             }
         }
-        if !wait_to_reconnect(&mut cmd_rx, &mut retry, &mut spectrum, &event_tx).await {
+        if !wait_to_reconnect(
+            &mut cmd_rx,
+            &mut retry,
+            last_volume.is_some(),
+            &mut spectrum,
+            &event_tx,
+        )
+        .await
+        {
             return;
         }
     }

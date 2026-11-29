@@ -5,6 +5,7 @@ use kaze_core::{PolkitRequest, SystemEvent};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::io;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -279,10 +280,24 @@ struct PrivateAuthority {
     executable: PathBuf,
 }
 
-fn private_bus_allowed(address: Option<&str>, uid: u32, owner_uid: u32) -> bool {
-    uid != 0
-        && owner_uid == uid
-        && address.is_some_and(|addr| addr.starts_with("unix:") && !addr.contains(';'))
+fn private_bus_allowed(address: &str, uid: u32, owner_uid: u32) -> bool {
+    if uid == 0 || !address.starts_with("unix:") || address.contains(';') {
+        return false;
+    }
+    if owner_uid == uid {
+        return true;
+    }
+    // A root test authority can join a user's private bus. The real system bus
+    // socket is not owned by the agent's UID, even through a symlink.
+    owner_uid == 0
+        && address.strip_prefix("unix:path=").is_some_and(|address| {
+            let (path, options) = address.split_once(',').unwrap_or((address, ""));
+            (options.is_empty() || (options.starts_with("guid=") && !options.contains(',')))
+                && Path::new(path).is_absolute()
+                && !path.contains('%')
+                && std::fs::metadata(path)
+                    .is_ok_and(|socket| socket.file_type().is_socket() && socket.uid() == uid)
+        })
 }
 
 impl PrivateAuthority {
@@ -295,7 +310,7 @@ impl PrivateAuthority {
             .get_connection_unix_user(owner.clone().into())
             .await
             .ok()?;
-        if !private_bus_allowed(Some(&address), uid, owner_uid) {
+        if !private_bus_allowed(&address, uid, owner_uid) {
             return None;
         }
         Some(Self {
@@ -428,6 +443,20 @@ impl ActiveHelper {
         Ok(())
     }
 
+    async fn finish(mut self) -> bool {
+        drop(self.input);
+        let Some(ref mut child) = self.child else {
+            return true;
+        };
+        match tokio::time::timeout(HELPER_IO_TIMEOUT, child.wait()).await {
+            Ok(Ok(status)) => status.success(),
+            _ => {
+                let _ = child.kill().await;
+                false
+            }
+        }
+    }
+
     async fn stop(mut self) {
         // Closing both halves cancels a socket-activated conversation; it is not our process.
         drop(self.input);
@@ -479,8 +508,8 @@ pub async fn run_polkit_task(
     let _ = event_tx.send(SystemEvent::PolkitBusOwned(registered));
     if registered {
         // System helpers sanitize the environment (or run under systemd) and answer on
-        // the real system bus. Only an explicitly selected same-UID authority can use
-        // our unprivileged PAM worker and receive a response directly on its private bus.
+        // the real system bus. An explicitly selected private authority receives
+        // our unprivileged, same-user PAM response directly on its own bus.
         let private = match authority.get() {
             Some(owner) => {
                 tokio::time::timeout(HELPER_IO_TIMEOUT, PrivateAuthority::resolve(&conn, owner))
@@ -698,7 +727,8 @@ async fn run_polkit_coordinator(
                     continue;
                 };
                 let cookie = entry.request.cookie.clone();
-                let helper_succeeded = line == HelperLine::Success;
+                let terminal = matches!(line, HelperLine::Success | HelperLine::Failure);
+                let mut helper_succeeded = line == HelperLine::Success;
                 match line {
                     HelperLine::Prompt { msg, echo } => {
                         let Some(h) = &mut helper else {
@@ -725,7 +755,13 @@ async fn run_polkit_coordinator(
                     HelperLine::Info(_) => continue,
                     HelperLine::Success | HelperLine::Failure | HelperLine::Unknown => {}
                 }
-                stop_helper(&mut helper).await;
+                if terminal {
+                    if let Some(h) = helper.take() {
+                        helper_succeeded &= h.finish().await;
+                    }
+                } else {
+                    stop_helper(&mut helper).await;
+                }
                 let success = helper_succeeded
                     && match &backend {
                         // System helpers send the privileged response before printing SUCCESS.
@@ -790,19 +826,11 @@ mod tests {
 
     #[test]
     fn private_bus_mode_never_handles_the_system_or_root_authority() {
-        assert!(private_bus_allowed(
-            Some("unix:path=/tmp/test-bus"),
-            1000,
-            1000
-        ));
-        assert!(!private_bus_allowed(None, 1000, 1000));
-        assert!(!private_bus_allowed(
-            Some("unix:path=/tmp/test-bus"),
-            1000,
-            0
-        ));
-        assert!(!private_bus_allowed(Some("unix:path=/tmp/test-bus"), 0, 0));
-        assert!(!private_bus_allowed(Some("tcp:host=other"), 1000, 1000));
+        assert!(private_bus_allowed("unix:path=/tmp/test-bus", 1000, 1000));
+        assert!(!private_bus_allowed("", 1000, 1000));
+        assert!(!private_bus_allowed("unix:path=/tmp/test-bus", 1000, 0));
+        assert!(!private_bus_allowed("unix:path=/tmp/test-bus", 0, 0));
+        assert!(!private_bus_allowed("tcp:host=other", 1000, 1000));
     }
 
     struct TestAuthority(mpsc::UnboundedSender<(u32, String, u32)>);
@@ -838,7 +866,13 @@ mod tests {
 [ "$1" = polkit-pam-worker ] || exit 1
 printf 'PAM_PROMPT_ECHO_OFF Password:\n'
 IFS= read -r password || exit 1
-if [ "$password" = correct ]; then printf 'SUCCESS\n'; else printf 'FAILURE\n'; fi
+if [ "$password" = correct ]; then
+    printf 'SUCCESS\n'
+    printf 'finished\n' > "$0.finished"
+else
+    printf 'FAILURE\n'
+    exit 1
+fi
 "#,
         )
         .expect("PAM helper protocol fixture");
@@ -858,6 +892,12 @@ if [ "$password" = correct ]; then printf 'SUCCESS\n'; else printf 'FAILURE\n'; 
             .expect("bus ready")
             .expect("read address");
         let address = address.trim();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if uid != 0 {
+            assert!(private_bus_allowed(address, uid, 0));
+            assert!(!private_bus_allowed(address, uid, uid.wrapping_add(1)));
+        }
         let (response_tx, mut responses) = mpsc::unbounded_channel();
         let authority = zbus::connection::Builder::address(address)
             .expect("address")
@@ -893,8 +933,6 @@ if [ "$password" = correct ]; then printf 'SUCCESS\n'; else printf 'FAILURE\n'; 
             )
             .await
             .expect("export agent");
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
         let user = resolve_uid_username(uid).expect("current account");
         let handle = tokio::spawn(run_polkit_coordinator(
             HelperBackend::Private(PrivateAuthority {
@@ -956,6 +994,11 @@ if [ "$password" = correct ]; then printf 'SUCCESS\n'; else printf 'FAILURE\n'; 
                 .expect("response")
                 .expect("authority called"),
             (uid, "first".into(), uid)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("pam-worker.finished"))
+                .expect("helper exited normally"),
+            "finished\n"
         );
         tokio::time::timeout(Duration::from_secs(3), first)
             .await

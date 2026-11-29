@@ -27,16 +27,19 @@
 - Power capabilities are refreshed off the UI loop only at startup and while the session menu is open.
   Polkit queues requests in the service coordinator; cancel only that request's socket or owned child.
   The system authority receives its response from the privileged helper. An explicit local
-  `DBUS_SYSTEM_BUS_ADDRESS` with a same-UID non-root authority uses a short-lived PAM worker for
-  that UID only, and sends Response2 on that bus after PAM succeeds. Requests with no usable identity
-  can be cancelled in the modal, but never start a helper. The protocol test uses a private `dbus-daemon`
-  and a simulated PAM worker. Audio reconnects via EOF, bounded backoff and shared socket notifications,
-  including replacement of the PipeWire core behind a live Pulse listener. Keep the last known volume
+  `DBUS_SYSTEM_BUS_ADDRESS` with a same-UID non-root authority (or a root authority on the agent's
+  own Unix bus socket) uses a short-lived PAM worker for the agent's UID only, and sends Response2
+  on that bus after PAM succeeds and the worker exits. Requests with no usable identity can be
+  cancelled in the modal, but never start a helper. The protocol test uses a private `dbus-daemon`
+  and a simulated PAM worker. Audio reconnects via connection errors, bounded backoff and shared
+  socket notifications; a recovered native PipeWire registry also triggers a fresh Pulse subscription.
+  Keep the last known volume
   for the same sink across reconnects so a change in the first recovered snapshot can trigger the OSD.
 - [Weather](crates/kaze-sys/src/weather.rs) and [calendar](crates/kaze-sys/src/calendar.rs) use the
   existing system-service runtime. Calendar source lists enable it unless `[calendar].enabled` is
-  explicitly false. `reload` and opening the Calendar tab refresh configured sources without replacing
-  in-flight requests. Offline mode cancels remote jobs but keeps vdir updates on the shared filesystem
+  explicitly false. Optional `ca_cert`, `client_cert` and `client_key` configure verified TLS for
+  HTTPS feeds without caching credentials or forwarding the client identity via redirects.
+  `reload` and opening the Calendar tab refresh configured sources without replacing in-flight requests. Offline mode cancels remote jobs but keeps vdir updates on the shared filesystem
   watcher and a single next-reminder timer feeding the internal notification center. [Screen Time](crates/kaze-sys/src/screentime.rs) measures
   monotonic focus deltas; take snapshots on events or `inspect`, not a polling timer.
 
@@ -46,7 +49,8 @@
 - Keep a `SlotPool` per managed surface in the [UI backend](crates/kaze-ui/src/lib.rs).
   Keep layout and hit testing in logical coordinates; scale buffer dimensions and damage in pixels.
 - Draw configured, dirty surfaces. Drive animation with frame callbacks and stop requesting frames at rest.
-  The lock shake uses a bounded timer because compositors can withhold session-lock frame callbacks.
+  The lock shake starts on PAM rejection, before any PAM retry delay has elapsed, and uses a bounded
+  timer because compositors can withhold session-lock frame callbacks.
 - On close or output removal, stop its frame clock, clear input references and drop the surface and pool.
   Check retained PSS after repeated popup or hotplug cycles, not just after the first draw.
 - [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.
