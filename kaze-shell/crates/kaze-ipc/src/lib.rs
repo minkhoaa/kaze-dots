@@ -91,6 +91,9 @@ impl IpcResponder {
 }
 
 pub fn default_socket_path() -> Result<PathBuf, String> {
+    if let Some(path) = env::var_os("KAZE_SOCK").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
+    }
     let runtime = env::var("XDG_RUNTIME_DIR")
         .ok()
         .filter(|v| !v.is_empty())
@@ -106,9 +109,12 @@ pub struct IpcServer {
 impl IpcServer {
     pub fn bind(path: PathBuf) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
+            let existed = parent.exists();
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed creating IPC dir {}: {e}", parent.display()))?;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            if !existed {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
 
         if path.exists() {

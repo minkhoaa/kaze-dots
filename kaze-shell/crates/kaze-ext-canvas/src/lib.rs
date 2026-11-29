@@ -340,6 +340,9 @@ impl CanvasExtension {
     }
 
     fn set_edit_mode(&mut self, open: bool, ctx: &mut ShellContext) {
+        if open && ctx.state.session_locked {
+            return;
+        }
         if self.edit_mode == open {
             return;
         }
@@ -1835,6 +1838,8 @@ mod tests {
         ext.on_ipc("canvas-edit-open", &[], &mut ctx);
         ctx.state.session_locked = true;
         ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
+        ext.on_ipc("canvas-edit-toggle", &[], &mut ctx);
+        assert!(!ext.is_edit_mode());
         ctx.state.session_locked = false;
         ext.on_event(&SystemEvent::LockWorkerExited, &mut ctx);
         assert!(ext.surfaces().is_empty());

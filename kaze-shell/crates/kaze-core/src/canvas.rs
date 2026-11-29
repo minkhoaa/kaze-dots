@@ -145,7 +145,7 @@ pub struct CanvasWidget {
     pub opacity: f32,
     pub title: String,
     pub text: String,
-    #[serde(alias = "image_path")]
+    #[serde(alias = "image_path", alias = "image")]
     pub path: Option<PathBuf>,
     pub command: Option<String>,
     pub color: Option<String>,
@@ -307,6 +307,19 @@ impl<T: Clone> Default for UndoStack<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_path_aliases_decode() {
+        for field in ["path", "image_path", "image"] {
+            let widget: CanvasWidget =
+                toml::from_str(&format!("kind = \"sticker\"\n{field} = \"/tmp/red.png\""))
+                    .expect("widget");
+            assert_eq!(
+                widget.path.as_deref(),
+                Some(std::path::Path::new("/tmp/red.png"))
+            );
+        }
+    }
 
     #[test]
     fn widget_normalization_enforces_min_bounds_and_monitor_matching() {

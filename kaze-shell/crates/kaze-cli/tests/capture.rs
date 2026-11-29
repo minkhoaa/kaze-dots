@@ -12,11 +12,13 @@ fn capture_helper_and_annotate_send_paths_to_the_private_socket() -> io::Result<
     let binary = env!("CARGO_BIN_EXE_kaze-shell");
     std::os::unix::fs::symlink(binary, dir.join("kaze-shell"))?;
     let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../bin/kaze-capture");
-    let server = IpcServer::bind(dir.join("kaze/shell.sock")).map_err(io::Error::other)?;
+    let socket = dir.join("custom.sock");
+    let server = IpcServer::bind(socket.clone()).map_err(io::Error::other)?;
 
     for mut cmd in [Command::new(binary), Command::new(helper)] {
         cmd.current_dir(&dir)
             .env("XDG_RUNTIME_DIR", &dir)
+            .env("KAZE_SOCK", &socket)
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
             .stdout(Stdio::piped());
         if cmd.get_program() == binary {
