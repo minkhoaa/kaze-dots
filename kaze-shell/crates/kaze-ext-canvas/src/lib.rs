@@ -238,7 +238,9 @@ impl CanvasExtension {
         for w in &mut self.widgets {
             w.normalize();
         }
-        ctx.push_action(ShellAction::PersistCanvasWidgets(self.widgets.clone()));
+        if !self.edit_mode {
+            ctx.push_action(ShellAction::PersistCanvasWidgets(self.widgets.clone()));
+        }
     }
 
     fn add_widget_on_primary(&mut self, kind: CanvasWidgetKind, ctx: &mut ShellContext) {
@@ -372,21 +374,31 @@ impl CanvasExtension {
         true
     }
 
-    fn set_edit_mode(&mut self, open: bool, ctx: &mut ShellContext) {
-        if open && ctx.state.session_locked {
+    fn begin_edit(&mut self, ctx: &mut ShellContext) {
+        self.edit_mode = true;
+        self.rebuild_and_sync(ctx);
+    }
+
+    fn end_edit(&mut self, save: bool, ctx: &mut ShellContext) {
+        if !self.edit_mode {
             return;
         }
-        if self.edit_mode == open {
-            return;
-        }
-        self.edit_mode = open;
-        if !open {
-            // Drop the keyboard layer before a pending drag's settings transaction.
-            ctx.push_action(ShellAction::SyncSurfaces);
+        if save {
             self.finish_drag(ctx);
-            self.guides.clear();
-            self.edit_sizes.clear();
-            self.modifiers = KeyModifiers::default();
+        } else {
+            self.drag = None;
+            self.undo = UndoStack::new(CANVAS_UNDO_CAP);
+            self.sync_from_config(ctx.state);
+        }
+        self.edit_mode = false;
+        self.selected_ids.clear();
+        self.guides.clear();
+        self.edit_sizes.clear();
+        self.modifiers = KeyModifiers::default();
+        // Drop the keyboard layer before the settings transaction.
+        ctx.push_action(ShellAction::SyncSurfaces);
+        if save && self.widgets != ctx.state.config.canvas.widgets {
+            self.persist_widgets(ctx);
         }
         self.rebuild_and_sync(ctx);
     }
@@ -943,7 +955,7 @@ impl CanvasExtension {
     fn handle_toolbar_click(&mut self, id: &str, ctx: &mut ShellContext) -> DirtyFlags {
         match id {
             "edit:tb:done" => {
-                self.set_edit_mode(false, ctx);
+                self.end_edit(true, ctx);
                 return DirtyFlags::CANVAS;
             }
             "edit:tb:layer" => {
@@ -1069,7 +1081,7 @@ impl KazeExtension for CanvasExtension {
             SystemEvent::SurfaceClosed { surface_id }
                 if self.edit_mode && surface_id.starts_with(EDIT_ID_PREFIX) =>
             {
-                self.set_edit_mode(false, ctx);
+                self.end_edit(false, ctx);
                 DirtyFlags::CANVAS
             }
             SystemEvent::OutputAdded(_)
@@ -1080,8 +1092,12 @@ impl KazeExtension for CanvasExtension {
                 self.rebuild_and_sync(ctx);
                 DirtyFlags::CANVAS
             }
-            SystemEvent::LockWorkerCommitted if self.edit_mode => {
-                self.set_edit_mode(false, ctx);
+            SystemEvent::PrepareForSleep(true)
+            | SystemEvent::SessionLockRequested
+            | SystemEvent::LockWorkerCommitted
+                if self.edit_mode =>
+            {
+                self.end_edit(false, ctx);
                 DirtyFlags::CANVAS | DirtyFlags::LAYOUT
             }
             SystemEvent::LockWorkerCommitted
@@ -1312,7 +1328,7 @@ impl KazeExtension for CanvasExtension {
                     return DirtyFlags::NONE;
                 }
                 if matches!(key.keysym, KEY_ESCAPE | KEY_ENTER | KEY_KP_ENTER) {
-                    self.set_edit_mode(false, ctx);
+                    self.end_edit(key.keysym != KEY_ESCAPE, ctx);
                     return DirtyFlags::CANVAS;
                 }
                 if key.keysym == KEY_DELETE || key.keysym == KEY_BACKSPACE {
@@ -1389,8 +1405,11 @@ impl KazeExtension for CanvasExtension {
                 }
             }
             "canvas-edit" | "canvas-edit-toggle" => {
-                let next = !self.edit_mode;
-                self.set_edit_mode(next, ctx);
+                if self.edit_mode {
+                    self.end_edit(true, ctx);
+                } else {
+                    self.begin_edit(ctx);
+                }
                 IpcResult::Handled {
                     ok: true,
                     message: if self.edit_mode {
@@ -1407,7 +1426,7 @@ impl KazeExtension for CanvasExtension {
                         self.active_layer = layer;
                     }
                 }
-                self.set_edit_mode(true, ctx);
+                self.begin_edit(ctx);
                 IpcResult::Handled {
                     ok: true,
                     message: "canvas edit mode opened".into(),
@@ -1415,7 +1434,7 @@ impl KazeExtension for CanvasExtension {
                 }
             }
             "canvas-edit-close" => {
-                self.set_edit_mode(false, ctx);
+                self.end_edit(true, ctx);
                 IpcResult::Handled {
                     ok: true,
                     message: "canvas edit mode closed".into(),
@@ -1909,20 +1928,23 @@ mod tests {
     #[test]
     fn return_keypad_enter_and_top_right_done_save_and_remove_edit_layers() {
         let id = "canvas:edit:DP-1";
+        let dir = std::env::temp_dir().join(format!("kaze-canvas-done-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("test directory");
+        let base = dir.join("config.toml");
+        let settings = dir.join("settings.toml");
+        let original = "# user settings\n[canvas]\nenabled = true\n[[canvas.widgets]] # note\nid = 'note'\nx = 80 # position\ny = 128\n";
         for key in [Some(KEY_ENTER), Some(KEY_KP_ENTER), None] {
+            std::fs::write(&settings, original).expect("test settings");
             let mut state = base_state();
-            state.config.canvas.widgets.push(CanvasWidget {
-                id: "note".into(),
-                x: 80.0,
-                y: 128.0,
-                ..Default::default()
-            });
+            state.config = Config::load_layered(&base, Some(&settings)).expect("load settings");
             let mut ctx = ShellContext::new(&mut state);
             let mut ext = CanvasExtension::new();
             ext.on_init(&mut ctx);
             ext.on_ipc("canvas-edit-open", &[], &mut ctx);
             let spec = &ext.surfaces()[0];
             assert_eq!(spec.keyboard_interactivity, KeyboardMode::Exclusive);
+            assert_eq!(spec.layer, Layer::Overlay);
+            assert!(spec.namespace.contains("edit"));
             assert_eq!((spec.width, spec.height), (0, 0));
             ext.selected_ids.insert("note".into());
             for (keysym, ctrl, shift) in [
@@ -2009,12 +2031,24 @@ mod tests {
             assert_eq!(ext.on_event(&event, &mut ctx), DirtyFlags::CANVAS);
             assert!(!ext.is_edit_mode());
             assert_eq!(ext.surfaces().len(), 1); // The desktop widget layer remains.
-            assert!(!ext.surfaces()[0].id.starts_with(EDIT_ID_PREFIX));
-            assert!(matches!(ctx.actions.as_slice(), [
-                ShellAction::SyncSurfaces,
-                ShellAction::PersistCanvasWidgets(widgets)
-            ] if widgets[0].x == 160.0));
+            assert!(!ext.surfaces()[0].namespace.contains("edit"));
+            assert_eq!(ext.surfaces()[0].layer, Layer::Bottom);
+            let [ShellAction::SyncSurfaces, ShellAction::PersistCanvasWidgets(widgets)] =
+                ctx.actions.as_slice()
+            else {
+                panic!("closing must unmap before persisting");
+            };
+            assert_eq!(widgets[0].x, 160.0);
+            kaze_core::config::SettingsStore::set_canvas_widgets(&base, &settings, widgets)
+                .expect("save layout");
+            let reloaded = Config::load_layered(&base, Some(&settings)).expect("reload layout");
+            assert_eq!(&reloaded.canvas.widgets, widgets);
+            let text = std::fs::read_to_string(&settings).expect("saved settings");
+            for comment in ["# user settings", "# note", "# position"] {
+                assert!(text.contains(comment));
+            }
         }
+        std::fs::remove_dir_all(dir).expect("remove test directory");
     }
 
     #[test]
@@ -2024,6 +2058,9 @@ mod tests {
         let mut ext = CanvasExtension::new();
         ext.on_init(&mut ctx);
         ext.on_ipc("canvas-edit-open", &[], &mut ctx);
+        ext.on_event(&SystemEvent::PrepareForSleep(true), &mut ctx);
+        assert!(!ext.is_edit_mode());
+        assert!(ext.surfaces().is_empty());
         ctx.state.session_locked = true;
         ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
         assert!(matches!(
@@ -2033,6 +2070,7 @@ mod tests {
         assert!(!ext.is_edit_mode());
         ctx.state.session_locked = false;
         ext.on_event(&SystemEvent::LockWorkerExited, &mut ctx);
+        ext.on_event(&SystemEvent::PrepareForSleep(false), &mut ctx);
         assert!(ext.surfaces().is_empty());
         for _ in 0..10 {
             ext.on_ipc("canvas-edit", &[], &mut ctx);
@@ -2055,7 +2093,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_mode_lasso_resize_rotate_snap_and_35_step_undo_redo_persist() {
+    fn edit_mode_lasso_resize_rotate_snap_and_35_step_undo_redo_cancel() {
         let mut state = base_state();
         let mut ext = CanvasExtension::new();
         {
@@ -2218,13 +2256,13 @@ mod tests {
                 &mut ctx,
             );
             assert!(!ext.is_edit_mode());
-            assert!(ctx
+            assert_eq!(ext.widgets(), ctx.state.config.canvas.widgets);
+            assert!(!ctx
                 .actions
                 .iter()
-                .any(|a| matches!(a, ShellAction::PersistCanvasWidgets(ws) if ws.len() == 2)));
+                .any(|a| matches!(a, ShellAction::PersistCanvasWidgets(_))));
         }
-        assert_eq!(ext.surfaces().len(), 1);
-        assert_eq!(ext.surfaces()[0].namespace, "kaze-canvas-DP-1");
+        assert!(ext.surfaces().is_empty());
     }
 
     #[test]

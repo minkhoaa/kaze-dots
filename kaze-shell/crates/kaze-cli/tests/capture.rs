@@ -11,22 +11,36 @@ fn capture_helper_and_annotate_send_paths_to_the_private_socket() -> io::Result<
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let binary = env!("CARGO_BIN_EXE_kaze-shell");
     std::os::unix::fs::symlink(binary, dir.join("kaze-shell"))?;
-    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../bin/kaze-capture");
-    let socket = dir.join("custom.sock");
-    let server = IpcServer::bind(socket.clone()).map_err(io::Error::other)?;
+    let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+    let helper = dir.join("kaze-capture");
+    std::os::unix::fs::symlink(format!("{repo}/bin/kaze-capture"), &helper)?;
+    let data = dir.join("data");
+    fs::create_dir_all(data.join("kaze-dots"))?;
+    std::os::unix::fs::symlink(format!("{repo}/lua"), data.join("kaze-dots/lua"))?;
+    let server = IpcServer::bind(dir.join("kaze/shell.sock")).map_err(io::Error::other)?;
 
-    for mut cmd in [Command::new(binary), Command::new(helper)] {
+    for (mut cmd, args) in [
+        (
+            Command::new(binary),
+            &[
+                "annotate",
+                "photo's source.png",
+                "--output",
+                "edited photo.png",
+            ][..],
+        ),
+        (
+            Command::new(&helper),
+            &["--annotate", "photo's source.png"][..],
+        ),
+    ] {
         cmd.current_dir(&dir)
             .env("XDG_RUNTIME_DIR", &dir)
-            .env("KAZE_SOCK", &socket)
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
-            .stdout(Stdio::piped());
-        if cmd.get_program() == binary {
-            cmd.arg("annotate");
-        } else {
-            cmd.arg("--annotate");
-        }
-        cmd.args(["photo's source.png", "--output", "edited photo.png"]);
+            .env("XDG_DATA_HOME", &data)
+            .env_remove("KAZE_SOCK")
+            .env("PATH", "/usr/bin:/bin")
+            .stdout(Stdio::piped())
+            .args(args);
         let child = cmd.spawn()?;
         let mut request = None;
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -40,15 +54,18 @@ fn capture_helper_and_annotate_send_paths_to_the_private_socket() -> io::Result<
         let output = child.wait_with_output()?;
         assert!(output.status.success());
         assert_eq!(output.stdout, b"opened\n");
+        let mut expected = vec![dir.join("photo's source.png").display().to_string()];
+        if args.len() == 4 {
+            expected.extend([
+                "--output".into(),
+                dir.join("edited photo.png").display().to_string(),
+            ]);
+        }
         assert_eq!(
             request,
             Some(IpcRequest {
                 cmd: "annotate".into(),
-                args: vec![
-                    dir.join("photo's source.png").display().to_string(),
-                    "--output".into(),
-                    dir.join("edited photo.png").display().to_string(),
-                ],
+                args: expected
             })
         );
     }

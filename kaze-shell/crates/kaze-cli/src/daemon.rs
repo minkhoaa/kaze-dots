@@ -16,12 +16,12 @@ use kaze_core::layout::{layout_state_path, load_persisted_preset, save_persisted
 use kaze_core::solar::evaluate_solar_now;
 use kaze_core::{
     resolve_keyboard_alias, AppState, ClockTime, Config, DirtyFlags, IpcResult, KazeExtension,
-    LayoutPreset, Locale, MonitorState, NotificationItem, NotificationUrgency, OsdKind,
-    ResolvedPalette, SettingsStore, ShellAction, ShellContext, SystemEvent,
+    LayoutPreset, Locale, NotificationItem, NotificationUrgency, OsdKind, ResolvedPalette,
+    SettingsStore, ShellAction, ShellContext, SystemEvent,
 };
 use kaze_ext_bar::BarExtension;
 use kaze_ext_canvas::CanvasExtension;
-use kaze_ext_capture::{orient_hyprland_frame, CaptureExtension};
+use kaze_ext_capture::CaptureExtension;
 use kaze_ext_cc::ControlCenterExtension;
 use kaze_ext_clipboard::{default_clipboard_store_path, ClipboardExtension};
 use kaze_ext_corners::CornersExtension;
@@ -121,7 +121,6 @@ struct Daemon {
     wallpaper_jobs: WallpaperJobs,
     wallpaper_tx: channel::Sender<WallpaperResult>,
     pending_capture_reply: Option<IpcResponder>,
-    capture_modes: Option<(u64, Vec<MonitorState>)>,
     sys: Option<SysHandle>,
     fs_watcher: Option<SharedWatcher>,
     watched_symlink_dir: Option<PathBuf>,
@@ -402,22 +401,9 @@ impl Daemon {
             }
             SystemEvent::ScreencopyReady {
                 request_id,
-                mut frames,
+                frames,
                 mut windows,
             } => {
-                if self
-                    .capture_modes
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == request_id)
-                {
-                    if let Some((_, modes)) = self.capture_modes.take() {
-                        for frame in &mut frames {
-                            if let Some(mode) = modes.iter().find(|m| m.name == frame.output_name) {
-                                orient_hyprland_frame(frame, mode);
-                            }
-                        }
-                    }
-                }
                 if windows.is_empty() {
                     windows = self
                         .wm
@@ -432,16 +418,6 @@ impl Daemon {
                     frames,
                     windows,
                 }
-            }
-            failure @ SystemEvent::ScreencopyFailed { request_id, .. } => {
-                if self
-                    .capture_modes
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == request_id)
-                {
-                    self.capture_modes = None;
-                }
-                failure
             }
             other => other,
         };
@@ -716,7 +692,11 @@ impl Daemon {
                 }
                 return;
             }
-            SystemEvent::PrepareForSleep(_)
+            SystemEvent::PrepareForSleep(true) => {
+                self.ui.cancel_screencopy();
+                self.cancel_named_timer(CAPTURE_TIMEOUT);
+            }
+            SystemEvent::PrepareForSleep(false)
             | SystemEvent::SessionLockRequested
             | SystemEvent::PolkitBegin(_)
             | SystemEvent::PolkitCancel { .. }
@@ -1360,36 +1340,11 @@ impl Daemon {
                     self.sync_ui_surfaces(DirtyFlags::CAPTURE);
                     // Compare the actual frame against the current physical mode, not the
                     // potentially stale logical layer size from wl_output/xdg-output.
-                    let mut monitors = self.wm.backend.capture_monitors().unwrap_or_default();
-                    let upright = self.wm.backend.kind() == WmKind::Hyprland;
-                    self.capture_modes = if upright {
-                        let turns = monitors
-                            .iter_mut()
-                            .filter_map(|m| {
-                                if !m.disabled
-                                    && m.width > 0
-                                    && m.height > 0
-                                    && matches!(m.transform, Some(1 | 3))
-                                {
-                                    let mode = m.clone();
-                                    // UI still unpacks SHM and Y-invert; apply this turn only once.
-                                    m.transform = Some(0);
-                                    Some(mode)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        Some((request_id, turns))
-                    } else {
-                        None
-                    };
-                    if let Err(err) = self.ui.request_screencopy(
-                        request_id,
-                        output.as_deref(),
-                        &monitors,
-                        upright,
-                    ) {
+                    let monitors = self.wm.backend.capture_monitors().unwrap_or_default();
+                    if let Err(err) =
+                        self.ui
+                            .request_screencopy(request_id, output.as_deref(), &monitors)
+                    {
                         if let Some(resp) = self.pending_capture_reply.take() {
                             resp.send(&IpcResponse::err(err.clone()));
                         }
@@ -1665,6 +1620,13 @@ impl Daemon {
         self.lock_spawn_pending = true;
         self.lock_hook_depth = self.hook_depth;
         self.ui.release_keyboard_layers_for_lock(&self.wayland_conn);
+        self.cancel_named_timer(CAPTURE_TIMEOUT);
+        if let Some(request_id) = self.ui.cancel_screencopy() {
+            self.dispatch_system_event(SystemEvent::ScreencopyFailed {
+                request_id,
+                error: "session locking".into(),
+            });
+        }
         let _ = self.wayland_conn.flush();
     }
 
@@ -2135,10 +2097,24 @@ impl Daemon {
         });
     }
 
-    fn dispatch_ipc(&mut self, req: IpcRequest, responder: IpcResponder) {
+    fn dispatch_ipc(&mut self, mut req: IpcRequest, responder: IpcResponder) {
+        if req.cmd == "capture"
+            && req
+                .args
+                .first()
+                .is_some_and(|arg| matches!(arg.as_str(), "annotate" | "--annotate"))
+        {
+            req.args.remove(0);
+            req.cmd = "annotate".into();
+        }
         if matches!(
             req.cmd.as_str(),
-            "canvas-edit" | "canvas-edit-toggle" | "canvas-edit-open" | "annotate"
+            "canvas-edit"
+                | "canvas-edit-toggle"
+                | "canvas-edit-open"
+                | "annotate"
+                | "capture"
+                | "color-picker"
         ) {
             if self.active_lock_pid.is_some() {
                 self.reap_children();
@@ -3018,7 +2994,6 @@ impl Daemon {
                     }
                     if req.cmd == "annotate" {
                         self.ui.cancel_screencopy();
-                        self.capture_modes = None;
                         self.cancel_named_timer(CAPTURE_TIMEOUT);
                     }
                 }
@@ -3357,7 +3332,6 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         wallpaper_jobs: WallpaperJobs::default(),
         wallpaper_tx,
         pending_capture_reply: None,
-        capture_modes: None,
         sys: sys_handle,
         fs_watcher,
         watched_symlink_dir: None,
