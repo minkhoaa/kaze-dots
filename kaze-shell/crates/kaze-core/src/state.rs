@@ -808,6 +808,7 @@ pub struct AppState {
     pub sysmon_subscribers: BTreeSet<String>,
     pub session_locked: bool,
     pub outputs_dpms_off: bool,
+    pub preparing_for_sleep: bool,
 }
 
 impl AppState {
@@ -909,6 +910,7 @@ impl AppState {
             sysmon_subscribers: BTreeSet::new(),
             session_locked: false,
             outputs_dpms_off: false,
+            preparing_for_sleep: false,
         }
     }
 

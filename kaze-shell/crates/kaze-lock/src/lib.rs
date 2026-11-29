@@ -978,6 +978,10 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
     if state.unlock_pending {
         conn.roundtrip()
             .map_err(|e| format!("compositor did not confirm the unlock request: {e}"))?;
+        // Signal the daemon before teardown even if a scope wrapper still owns an fd.
+        if let Some(ipc) = &state.cfg.ipc {
+            let _ = ipc.shutdown(std::net::Shutdown::Write);
+        }
     }
     if state.locked_at.is_none() {
         return Err("compositor refused the session lock".into());

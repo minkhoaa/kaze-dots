@@ -133,6 +133,8 @@ struct Daemon {
     pre_lock_dnd: Option<bool>,
     lock_pipe_token: Option<RegistrationToken>,
     lock_hook_depth: u32,
+    resume_waiting_for_unlock: bool,
+    pending_resume_canvas: Option<(IpcRequest, IpcResponder)>,
     hook_depth: u32,
     screentime: ScreenTimeTracker,
     screentime_idle: bool,
@@ -141,7 +143,15 @@ struct Daemon {
 }
 
 const CAPTURE_TIMEOUT: &str = "capture:screencopy-timeout";
+const RESUME_CANVAS_TIMEOUT: &str = "canvas:resume-timeout";
 const CALENDAR_REMINDER: &str = "cal:reminder";
+
+fn opens_canvas(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "canvas-edit" | "canvas-edit-toggle" | "canvas-edit-open"
+    )
+}
 
 fn calendar_reminder_delay(fire: u64, now: SystemTime) -> Duration {
     (std::time::UNIX_EPOCH + Duration::from_secs(fire))
@@ -702,11 +712,18 @@ impl Daemon {
                 return;
             }
             SystemEvent::PrepareForSleep(true) => {
+                self.state.preparing_for_sleep = true;
+                self.resume_waiting_for_unlock = false;
+                self.cancel_resume_canvas("session preparing for sleep");
                 self.ui.cancel_screencopy();
                 self.cancel_named_timer(CAPTURE_TIMEOUT);
             }
-            SystemEvent::PrepareForSleep(false)
-            | SystemEvent::SessionLockRequested
+            SystemEvent::PrepareForSleep(false) => {
+                self.state.preparing_for_sleep = false;
+                self.resume_waiting_for_unlock =
+                    self.lock_spawn_pending || self.active_lock_pid.is_some();
+            }
+            SystemEvent::SessionLockRequested
             | SystemEvent::PolkitBegin(_)
             | SystemEvent::PolkitCancel { .. }
             | SystemEvent::PolkitPrompt { .. }
@@ -841,6 +858,9 @@ impl Daemon {
         }
         match &event {
             SystemEvent::TimerFired { id } => {
+                if id == RESUME_CANVAS_TIMEOUT {
+                    self.cancel_resume_canvas("session lock or sleep active");
+                }
                 if id == CAPTURE_TIMEOUT {
                     if let Some(request_id) = self.ui.cancel_screencopy() {
                         let _ = self.wayland_conn.flush();
@@ -934,6 +954,36 @@ impl Daemon {
             self.dispatch_system_event(SystemEvent::NotificationsCountChanged(
                 self.state.unread_notifications,
             ));
+        }
+        if matches!(event, SystemEvent::NotificationClearAll) {
+            self.ui.trim_render_memory();
+        }
+        if matches!(
+            event,
+            SystemEvent::PrepareForSleep(false) | SystemEvent::LockWorkerExited
+        ) {
+            self.finish_resume_canvas();
+        }
+    }
+
+    fn finish_resume_canvas(&mut self) {
+        if self.state.preparing_for_sleep
+            || self.lock_spawn_pending
+            || self.active_lock_pid.is_some()
+        {
+            return;
+        }
+        self.resume_waiting_for_unlock = false;
+        if let Some((req, responder)) = self.pending_resume_canvas.take() {
+            self.cancel_named_timer(RESUME_CANVAS_TIMEOUT);
+            self.handle_ipc(req, responder);
+        }
+    }
+
+    fn cancel_resume_canvas(&mut self, reason: &str) {
+        if let Some((_, responder)) = self.pending_resume_canvas.take() {
+            self.cancel_named_timer(RESUME_CANVAS_TIMEOUT);
+            responder.send(&IpcResponse::err(reason));
         }
     }
 
@@ -1645,6 +1695,7 @@ impl Daemon {
                 eprintln!("kaze-shell: failed spawning lock-worker: {err}");
                 self.lock_hook_depth = 0;
                 self.sync_ui_surfaces(DirtyFlags::LAYOUT);
+                self.finish_resume_canvas();
             }
         }
     }
@@ -1922,10 +1973,10 @@ impl Daemon {
     }
 
     fn invoke_extension_ipc(&mut self, cmd: &str, args: &[String]) {
-        if matches!(
-            cmd,
-            "canvas-edit" | "canvas-edit-toggle" | "canvas-edit-open"
-        ) && (self.lock_spawn_pending || self.active_lock_pid.is_some())
+        if opens_canvas(cmd)
+            && (self.state.preparing_for_sleep
+                || self.lock_spawn_pending
+                || self.active_lock_pid.is_some())
         {
             return;
         }
@@ -2118,20 +2169,25 @@ impl Daemon {
             req.args.remove(0);
             req.cmd = "annotate".into();
         }
-        if matches!(
-            req.cmd.as_str(),
-            "canvas-edit"
-                | "canvas-edit-toggle"
-                | "canvas-edit-open"
-                | "annotate"
-                | "capture"
-                | "color-picker"
-        ) {
+        let canvas = opens_canvas(&req.cmd);
+        if req.cmd == "canvas-edit-close" || canvas {
+            self.cancel_resume_canvas("canvas edit superseded");
+        }
+        if canvas || matches!(req.cmd.as_str(), "annotate" | "capture" | "color-picker") {
             if self.active_lock_pid.is_some() {
                 self.reap_children();
             }
-            if self.lock_spawn_pending || self.active_lock_pid.is_some() {
-                responder.send(&IpcResponse::err("session lock active"));
+            if self.state.preparing_for_sleep
+                || self.lock_spawn_pending
+                || self.active_lock_pid.is_some()
+            {
+                if canvas && (self.state.preparing_for_sleep || self.resume_waiting_for_unlock) {
+                    // IPC, logind and the worker's unlock fence can become ready in any order.
+                    self.pending_resume_canvas = Some((req, responder));
+                    self.schedule_named_timer(RESUME_CANVAS_TIMEOUT.into(), Duration::from_secs(1));
+                } else {
+                    responder.send(&IpcResponse::err("session lock or sleep active"));
+                }
                 return;
             }
         }
@@ -2505,7 +2561,6 @@ impl Daemon {
             }
             "notify-clear" => {
                 self.dispatch_system_event(SystemEvent::NotificationClearAll);
-                kaze_core::trim_glibc_heap();
                 IpcResponse::ok("cleared")
             }
             "nightlight-status" => IpcResponse::ok(if self.state.nightlight_enabled {
@@ -3356,6 +3411,8 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         pre_lock_dnd: None,
         lock_pipe_token: None,
         lock_hook_depth: 0,
+        resume_waiting_for_unlock: false,
+        pending_resume_canvas: None,
         hook_depth: kaze_sys::hooks::inherited_depth(),
         screentime,
         screentime_idle: false,

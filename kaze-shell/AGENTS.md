@@ -23,7 +23,9 @@
   If present, `idle.lock_secs` overrides both AC and battery lock stages (`0` disables the lock stage).
 - Before launching the independent lock worker, release the shell's keyboard layers on the compositor.
   Launch the worker in its own transient scope under systemd so the daemon unit cannot reap it.
-  The worker reports `ext_session_lock_v1.locked`; the daemon tracks worker exit separately via `SIGCHLD`.
+  The worker reports `ext_session_lock_v1.locked` and closes its control stream for writing after
+  the compositor's unlock roundtrip. `SIGCHLD` is the exit fallback. Canvas edit IPC racing resume
+  waits at most one second for both resume and unlock; a new sleep or explicit close cancels the request.
 - Power capabilities are refreshed off the UI loop only at startup and while the session menu is open.
   Polkit queues requests in the service coordinator; cancel only that request's socket or owned child.
   The system authority receives its response from the privileged helper. An explicit local
@@ -55,12 +57,16 @@
 - Draw configured, dirty surfaces. Drive animation with frame callbacks and stop requesting frames at rest.
   The lock shake starts on PAM rejection, before any PAM retry delay has elapsed, and uses a bounded
   timer because compositors can withhold session-lock frame callbacks.
-- On close or output removal, stop its frame clock, clear input references and drop the surface and pool.
-  Check retained PSS after repeated popup or hotplug cycles, not just after the first draw.
+- Paint directly into the SHM slot and convert to Wayland channel order in place. On close or output
+  removal, stop the frame clock, clear input references, drop the surface and pool, and trim renderer
+  scratch and free glibc pages. Keep font mappings reusable. Check retained PSS after repeated popup
+  or hotplug cycles, not just after the first draw.
 - [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.
   Normalize SHM row order and transform at the UI boundary. Use the panel mode to recognize exact
   already-upright quarter turns; use fresh Hyprland transform and scale when available.
   Full capture stitches physical outputs only; annotation edits source pixels, not layer coordinates.
+  Region capture reuses opaque frozen pixels for its preview and drops both on cancellation; cancelled
+  in-flight batches release their SHM buffers before trimming.
   Screencopy never requests cursor compositing. On Hyprland the picker first hides the software cursor
   on a transparent layer, then maps the visible picker and samples the frozen frame, not its loupe.
 

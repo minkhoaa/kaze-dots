@@ -1,7 +1,7 @@
 #![deny(clippy::unwrap_used)]
 
 use crate::UiState;
-use kaze_core::{CapturedOutputFrame, MonitorState, OutputInfo, SystemEvent};
+use kaze_core::{trim_glibc_heap, CapturedOutputFrame, MonitorState, OutputInfo, SystemEvent};
 use memmap2::MmapMut;
 use smithay_client_toolkit::reexports::client::backend::ObjectId;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
@@ -402,8 +402,13 @@ impl ScreencopyState {
     }
 
     pub fn cancel_capture(&mut self) -> Option<u64> {
+        if self.batches.is_empty() && self.in_flight.is_empty() {
+            return None;
+        }
         self.in_flight.clear();
-        self.batches.drain().next().map(|(id, _)| id)
+        let id = self.batches.drain().next().map(|(id, _)| id);
+        trim_glibc_heap();
+        id
     }
 
     pub fn capture_outputs<'a>(
@@ -661,6 +666,33 @@ impl Dispatch<ZwlrScreencopyFrameV1, u64> for UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_drops_pixels_from_a_partially_complete_batch() {
+        let rgba: Arc<[u8]> = vec![255; 1920 * 1080 * 4].into();
+        let pixels = Arc::downgrade(&rgba);
+        let mut copy = ScreencopyState::default();
+        copy.batches.insert(
+            7,
+            PendingBatch {
+                expected: 2,
+                error: None,
+                frames: vec![CapturedOutputFrame {
+                    output_name: "DP-1".into(),
+                    logical_x: 0,
+                    logical_y: 0,
+                    logical_w: 1920,
+                    logical_h: 1080,
+                    pixel_w: 1920,
+                    pixel_h: 1080,
+                    rgba,
+                }],
+            },
+        );
+        assert_eq!(copy.cancel_capture(), Some(7));
+        assert!(pixels.upgrade().is_none());
+        assert_eq!(copy.cancel_capture(), None);
+    }
 
     fn encode_pixel(fmt: CapturePixelFormat, r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
         match fmt {

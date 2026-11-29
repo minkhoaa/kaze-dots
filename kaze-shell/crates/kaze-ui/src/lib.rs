@@ -793,9 +793,13 @@ impl UiState {
             }
             // Drop the shell role, wl_surface and its SHM pool together.
             drop(surface);
-            self.renderer.trim_caches();
-            trim_glibc_heap();
+            self.trim_render_memory();
         }
+    }
+
+    pub fn trim_render_memory(&mut self) {
+        self.renderer.trim_caches();
+        trim_glibc_heap();
     }
 
     fn remove_surfaces_for_output(&mut self, output_name: &str) {
@@ -812,8 +816,7 @@ impl UiState {
         for id in matching {
             self.remove_surface(&id);
         }
-        self.renderer.trim_caches();
-        trim_glibc_heap();
+        self.trim_render_memory();
     }
 
     fn draw_surface(&mut self, id: &str) {

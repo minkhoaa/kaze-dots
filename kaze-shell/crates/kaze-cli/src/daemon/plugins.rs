@@ -227,9 +227,7 @@ impl Daemon {
                 parked,
             } => {
                 self.plugins.refreshing = false;
-                if parked {
-                    self.plugins.worker = None;
-                }
+                let worker_stopped = parked && self.plugins.worker.take().is_some();
                 let reloaded = !cleanup.is_empty();
                 for id in cleanup {
                     self.clean_plugin(&id);
@@ -252,6 +250,10 @@ impl Daemon {
                             .then(|| (info.id.clone(), reason.clone()))
                     })
                     .collect();
+                drop(previous);
+                if reloaded || worker_stopped {
+                    kaze_core::trim_glibc_heap();
+                }
                 for (id, reason) in failures {
                     self.warn_plugin(id, reason);
                 }

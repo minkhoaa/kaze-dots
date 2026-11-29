@@ -126,8 +126,13 @@ fn worker(store: PluginStore, sender: SyncSender<Event>, commands: Receiver<Comm
                 offline = value;
                 let event = refresh(&store, &mut plugins, enabled, offline, reload.as_deref())
                     .unwrap_or_else(Event::Error);
-                let parked = matches!(event, Event::Snapshot { parked: true, .. });
-                if sender.send(event).is_err() || parked {
+                if matches!(event, Event::Snapshot { parked: true, .. }) {
+                    drop(plugins);
+                    kaze_core::trim_glibc_heap();
+                    let _ = sender.send(event);
+                    return;
+                }
+                if sender.send(event).is_err() {
                     return;
                 }
             }

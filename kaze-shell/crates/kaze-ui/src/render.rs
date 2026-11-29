@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use tiny_skia::{
     BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path,
-    PathBuilder, Pixmap, PixmapPaint, Rect as SkiaRect, Stroke, Transform,
+    PathBuilder, Pixmap, PixmapMut, PixmapPaint, Rect as SkiaRect, Stroke, Transform,
 };
 
 const KAPPA: f32 = 0.552_284_8;
@@ -131,7 +131,7 @@ impl RichTextEngine {
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,
-        pixmap: &mut Pixmap,
+        pixmap: &mut PixmapMut<'_>,
         rect: Rect,
         text: &str,
         color: Color,
@@ -287,7 +287,7 @@ impl RichTextEngine {
     #[allow(clippy::too_many_arguments)]
     fn draw_text_input(
         &mut self,
-        pixmap: &mut Pixmap,
+        pixmap: &mut PixmapMut<'_>,
         rect: Rect,
         text: &str,
         preedit: &str,
@@ -654,12 +654,15 @@ impl Renderer {
         renderer
     }
 
-    /// Drops transient glyph/shaping caches after surface destruction so bursty workloads
-    /// (hotplug, 30x notifications, launcher cycles) return heap pages back to the OS.
+    /// Release raster/shaping scratch but keep the loaded fonts for the next surface.
     pub fn trim_caches(&mut self) {
-        if self.glyph_cache.len() > 64 {
-            self.glyph_cache.clear();
-            self.glyph_cache.shrink_to_fit();
+        let mask_bytes = self
+            .glyph_cache
+            .values()
+            .map(|g| g.alpha.capacity())
+            .sum::<usize>();
+        if self.glyph_cache.len() > 64 || mask_bytes > 64 * 1024 {
+            self.glyph_cache = HashMap::new();
         }
         if let Some(ref mut rt) = self.rich_text {
             rt.swash_cache = SwashCache::new();
@@ -704,7 +707,13 @@ impl Renderer {
         s: f32,
         out_argb8888: &mut [u8],
     ) {
-        let Some(mut pixmap) = Pixmap::new(px_w, px_h) else {
+        // Paint into the caller's buffer instead of retaining a second full-size raster.
+        let len = u64::from(px_w) * u64::from(px_h);
+        let pixels = usize::try_from(len).ok().and_then(|n| n.checked_mul(4));
+        let Some(mut pixmap) = pixels
+            .and_then(|n| out_argb8888.get_mut(..n))
+            .and_then(|dst| PixmapMut::from_bytes(dst, px_w, px_h))
+        else {
             out_argb8888.fill(0);
             return;
         };
@@ -770,19 +779,12 @@ impl Renderer {
         self.render_commands(&mut pixmap, &spec.commands, s);
 
         // Convert tiny-skia premultiplied RGBA -> Wayland ARGB8888 (little-endian BGRA).
-        let src = pixmap.data();
-        let len = src.len().min(out_argb8888.len());
-        let (dst_chunks, _) = out_argb8888[..len].as_chunks_mut::<4>();
-        let (src_chunks, _) = src[..len].as_chunks::<4>();
-        for (dst_px, src_px) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
-            dst_px[0] = src_px[2];
-            dst_px[1] = src_px[1];
-            dst_px[2] = src_px[0];
-            dst_px[3] = src_px[3];
+        for px in pixmap.data_mut().as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
         }
     }
 
-    fn render_commands(&mut self, pixmap: &mut Pixmap, commands: &[PaintCmd], s: f32) {
+    fn render_commands(&mut self, pixmap: &mut PixmapMut<'_>, commands: &[PaintCmd], s: f32) {
         for cmd in commands {
             match cmd {
                 PaintCmd::RoundedRect {
@@ -1130,7 +1132,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_transformed_group(
         &mut self,
-        parent: &mut Pixmap,
+        parent: &mut PixmapMut<'_>,
         rect: Rect,
         rotation_deg: f32,
         flip_x: bool,
@@ -1155,7 +1157,7 @@ impl Renderer {
             return;
         };
         local.fill(SkiaColor::TRANSPARENT);
-        self.render_commands(&mut local, children, s);
+        self.render_commands(&mut local.as_mut(), children, s);
 
         let cx = (rect.x + rect.w * 0.5) * s;
         let cy = (rect.y + rect.h * 0.5) * s;
@@ -1181,7 +1183,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_text(
         &mut self,
-        pixmap: &mut Pixmap,
+        pixmap: &mut PixmapMut<'_>,
         rect: Rect,
         text: &str,
         color: Color,
@@ -1482,7 +1484,7 @@ fn notch_pill_path(x: f32, y: f32, w: f32, h: f32, br: f32, fr: f32) -> Option<P
 }
 
 fn draw_icon(
-    pixmap: &mut Pixmap,
+    pixmap: &mut PixmapMut<'_>,
     kind: IconKind,
     rect: Rect,
     color: Color,
@@ -2368,7 +2370,7 @@ fn draw_icon(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_styled_premul_image(
-    pixmap: &mut Pixmap,
+    pixmap: &mut PixmapMut<'_>,
     rect: Rect,
     src_w: u32,
     src_h: u32,
@@ -2476,7 +2478,7 @@ fn draw_styled_premul_image(
     pixmap.draw_pixmap(0, 0, src_pm.as_ref(), &paint, transform, None);
 }
 
-fn draw_concave_corner(pixmap: &mut Pixmap, corner: CornerPos, r: f32, color: Color) {
+fn draw_concave_corner(pixmap: &mut PixmapMut<'_>, corner: CornerPos, r: f32, color: Color) {
     if !r.is_finite() || r <= 0.5 || color.a == 0 {
         return;
     }
@@ -2526,7 +2528,7 @@ fn draw_concave_corner(pixmap: &mut Pixmap, corner: CornerPos, r: f32, color: Co
 }
 
 fn draw_polyline(
-    pixmap: &mut Pixmap,
+    pixmap: &mut PixmapMut<'_>,
     points: &[(f32, f32)],
     color: Color,
     width: f32,
@@ -2577,7 +2579,7 @@ fn draw_polyline(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_arc(
-    pixmap: &mut Pixmap,
+    pixmap: &mut PixmapMut<'_>,
     cx: f32,
     cy: f32,
     radius: f32,
@@ -2618,7 +2620,7 @@ fn draw_arc(
 }
 
 fn draw_premul_rgba_image(
-    pixmap: &mut Pixmap,
+    pixmap: &mut PixmapMut<'_>,
     rect: Rect,
     src_w: u32,
     src_h: u32,
@@ -2724,7 +2726,7 @@ fn load_system_font(hint: &str, bold: bool) -> Option<MmappedFont> {
 
 /// Minimal 3x5 pixel fallback font for digits and `:` if no system TTF font exists.
 fn draw_bitmap_fallback_text(
-    pixmap: &mut Pixmap,
+    pixmap: &mut PixmapMut<'_>,
     rect: Rect,
     text: &str,
     color: Color,
@@ -2799,6 +2801,19 @@ mod tests {
             ime_cursor_rect: None,
             track_pointer_motion: false,
         }
+    }
+
+    #[test]
+    fn reused_shm_canvas_is_cleared_and_written_in_bgra_order() {
+        let mut renderer = Renderer::new("sans-serif");
+        let mut spec = make_spec(Vec::new());
+        let mut pixels = [255; 8];
+        spec.background = Color::rgba(255, 0, 0, 128);
+        renderer.render_spec(&spec, 2, 1, 1, &mut pixels);
+        assert_eq!(pixels, [0, 0, 128, 128, 0, 0, 128, 128]);
+        spec.background = Color::TRANSPARENT;
+        renderer.render_spec(&spec, 2, 1, 1, &mut pixels);
+        assert_eq!(pixels, [0; 8]);
     }
 
     #[test]

@@ -104,6 +104,8 @@ kaze-greeter = { path = "crates/kaze-greeter" }
 debug = "line-tables-only"
 
 [profile.release]
+# Keep rarely used overlay and plugin code from inflating the post-interaction working set.
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true

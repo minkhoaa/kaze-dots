@@ -172,7 +172,8 @@ impl CanvasExtension {
     }
 
     fn sync_sysmon_subscription(&mut self, ctx: &mut ShellContext) {
-        let want = !ctx.state.outputs_dpms_off
+        let want = !ctx.state.preparing_for_sleep
+            && !ctx.state.outputs_dpms_off
             && !ctx.state.session_locked
             && (ctx.state.config.canvas.enabled || self.edit_mode)
             && self.has_visible_widget(ctx.state, CanvasWidgetKind::requires_sysmon);
@@ -186,7 +187,7 @@ impl CanvasExtension {
     }
 
     fn hidden_desktops(state: &AppState) -> BTreeSet<String> {
-        if state.outputs_dpms_off || state.session_locked {
+        if state.preparing_for_sleep || state.outputs_dpms_off || state.session_locked {
             return state.outputs.keys().cloned().collect();
         }
         state
@@ -401,6 +402,7 @@ impl CanvasExtension {
         }
         if save {
             self.finish_drag(ctx);
+            self.cache = ImageCache::default();
         } else {
             self.drag = None;
             self.undo = UndoStack::new(CANVAS_UNDO_CAP);
@@ -1061,9 +1063,6 @@ impl KazeExtension for CanvasExtension {
     }
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
-        if let SystemEvent::PrepareForSleep(sleeping) = event {
-            ctx.state.outputs_dpms_off = *sleeping;
-        }
         match event {
             SystemEvent::ConfigReloaded => {
                 self.sync_from_config(ctx.state);
@@ -1412,7 +1411,7 @@ impl KazeExtension for CanvasExtension {
     fn on_ipc(&mut self, cmd: &str, args: &[String], ctx: &mut ShellContext) -> IpcResult {
         match cmd {
             "canvas-edit" | "canvas-edit-toggle" | "canvas-edit-open"
-                if ctx.state.session_locked =>
+                if ctx.state.session_locked || ctx.state.preparing_for_sleep =>
             {
                 IpcResult::Handled {
                     ok: false,
@@ -2085,7 +2084,7 @@ mod tests {
         let mut ctx = ShellContext::new(&mut state);
         let mut ext = CanvasExtension::new();
         ext.on_init(&mut ctx);
-        ext.on_ipc("canvas-edit-open", &[], &mut ctx);
+        ctx.state.preparing_for_sleep = true;
         ext.on_event(&SystemEvent::PrepareForSleep(true), &mut ctx);
         assert!(!ext.is_edit_mode());
         assert!(ext.surfaces().is_empty());
@@ -2098,7 +2097,32 @@ mod tests {
         assert!(!ext.is_edit_mode());
         ctx.state.session_locked = false;
         ext.on_event(&SystemEvent::LockWorkerExited, &mut ctx);
+        assert!(matches!(
+            ext.on_ipc("canvas-edit", &[], &mut ctx),
+            IpcResult::Handled { ok: false, .. }
+        ));
+        ctx.state.preparing_for_sleep = false;
         ext.on_event(&SystemEvent::PrepareForSleep(false), &mut ctx);
+        assert!(matches!(
+            ext.on_ipc("canvas-edit", &[], &mut ctx),
+            IpcResult::Handled { ok: true, .. }
+        ));
+        assert_eq!(ext.surfaces()[0].namespace, "kaze-canvas-edit-DP-1");
+
+        ctx.state.preparing_for_sleep = true;
+        ext.on_event(&SystemEvent::PrepareForSleep(true), &mut ctx);
+        assert!(!ext.is_edit_mode());
+        assert!(ext.surfaces().is_empty());
+        ctx.state.session_locked = true;
+        ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
+        ctx.state.preparing_for_sleep = false;
+        ext.on_event(&SystemEvent::PrepareForSleep(false), &mut ctx);
+        assert!(matches!(
+            ext.on_ipc("canvas-edit", &[], &mut ctx),
+            IpcResult::Handled { ok: false, .. }
+        ));
+        ctx.state.session_locked = false;
+        ext.on_event(&SystemEvent::LockWorkerExited, &mut ctx);
         assert!(ext.surfaces().is_empty());
         for _ in 0..10 {
             ext.on_ipc("canvas-edit", &[], &mut ctx);

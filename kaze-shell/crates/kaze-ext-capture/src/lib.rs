@@ -52,6 +52,7 @@ enum ActiveCaptureUi {
     None,
     Region {
         frames: Vec<CapturedOutputFrame>,
+        previews: Vec<Arc<[u8]>>,
         windows: Vec<WindowGeometry>,
         geom_only: bool,
         window_snap: bool,
@@ -467,6 +468,7 @@ impl CaptureExtension {
             ActiveCaptureUi::None => {}
             ActiveCaptureUi::Region {
                 frames,
+                previews,
                 geom_only: _,
                 window_snap,
                 drag_start,
@@ -475,6 +477,13 @@ impl CaptureExtension {
                 ..
             } => {
                 let Some(frame) = Self::focused_frame(frames, state, None) else {
+                    return;
+                };
+                let Some((_, preview)) = frames
+                    .iter()
+                    .zip(previews)
+                    .find(|(candidate, _)| std::ptr::eq(*candidate, frame))
+                else {
                     return;
                 };
                 let w = frame.logical_w.max(1);
@@ -486,7 +495,7 @@ impl CaptureExtension {
                     rect: Rect::new(0.0, 0.0, lw, lh),
                     width: frame.pixel_w,
                     height: frame.pixel_h,
-                    rgba_premul: rgba_to_premul_arc(&frame.rgba),
+                    rgba_premul: Arc::clone(preview),
                 });
                 commands.push(PaintCmd::RoundedRect {
                     rect: Rect::new(0.0, 0.0, lw, lh),
@@ -568,14 +577,28 @@ impl CaptureExtension {
                     align: TextAlign::Left,
                 });
 
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(0.0, 14.0, lw, 26.0),
-                    text: t(state.locale, I18nKey::CaptureHint).to_string(),
-                    color: fg,
-                    size: 13.0,
-                    bold: true,
-                    align: TextAlign::Center,
-                    max_lines: 1,
+                let hint = t(state.locale, I18nKey::CaptureHint).to_string();
+                let rect = Rect::new(0.0, 14.0, lw, 26.0);
+                commands.push(if state.locale == kaze_core::Locale::En {
+                    // A fixed Latin hint does not need the fallback font/shaping engine.
+                    PaintCmd::Text {
+                        rect,
+                        text: hint,
+                        color: fg,
+                        size: 13.0,
+                        bold: true,
+                        align: TextAlign::Center,
+                    }
+                } else {
+                    PaintCmd::RichText {
+                        rect,
+                        text: hint,
+                        color: fg,
+                        size: 13.0,
+                        bold: true,
+                        align: TextAlign::Center,
+                        max_lines: 1,
+                    }
                 });
 
                 self.cached_specs.push(SurfaceSpec {
@@ -898,6 +921,14 @@ fn picker_surface(output: &str) -> SurfaceSpec {
     }
 }
 
+fn capture_preview(frame: &CapturedOutputFrame) -> Arc<[u8]> {
+    if frame.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
+        Arc::clone(&frame.rgba)
+    } else {
+        rgba_to_premul_arc(&frame.rgba)
+    }
+}
+
 fn rgba_to_premul_arc(rgba: &[u8]) -> Arc<[u8]> {
     let mut out = rgba.to_vec();
     for px in out.as_chunks_mut::<4>().0 {
@@ -950,28 +981,20 @@ impl KazeExtension for CaptureExtension {
                             });
                         self.finish_capture(canvas, save_only, None, ctx)
                     }
-                    PendingCaptureMode::Region { geom_only } => {
+                    PendingCaptureMode::Region { .. } | PendingCaptureMode::Window => {
+                        let window_snap = matches!(mode, PendingCaptureMode::Window);
                         self.ui = ActiveCaptureUi::Region {
                             frames: frames.clone(),
+                            previews: frames.iter().map(capture_preview).collect(),
                             windows: windows.clone(),
-                            geom_only,
-                            window_snap: false,
+                            geom_only: matches!(
+                                mode,
+                                PendingCaptureMode::Region { geom_only: true }
+                            ),
+                            window_snap,
                             drag_start: None,
                             cursor: (0.0, 0.0),
-                            hover_window: None,
-                        };
-                        self.rebuild(ctx.state);
-                        DirtyFlags::CAPTURE | DirtyFlags::LAYOUT
-                    }
-                    PendingCaptureMode::Window => {
-                        self.ui = ActiveCaptureUi::Region {
-                            frames: frames.clone(),
-                            windows: windows.clone(),
-                            geom_only: false,
-                            window_snap: true,
-                            drag_start: None,
-                            cursor: (0.0, 0.0),
-                            hover_window: windows.first().cloned(),
+                            hover_window: windows.first().filter(|_| window_snap).cloned(),
                         };
                         self.rebuild(ctx.state);
                         DirtyFlags::CAPTURE | DirtyFlags::LAYOUT
@@ -979,16 +1002,7 @@ impl KazeExtension for CaptureExtension {
                     PendingCaptureMode::ColorPicker { format, .. } => {
                         // The exclusive layer changes focus. Display the same pre-focus
                         // pixels we sample, rather than the live desktop beneath it.
-                        let previews = frames
-                            .iter()
-                            .map(|frame| {
-                                if frame.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
-                                    Arc::clone(&frame.rgba)
-                                } else {
-                                    rgba_to_premul_arc(&frame.rgba)
-                                }
-                            })
-                            .collect();
+                        let previews = frames.iter().map(capture_preview).collect();
                         self.ui = ActiveCaptureUi::ColorPicker {
                             frames: frames.clone(),
                             previews,
@@ -1860,6 +1874,72 @@ mod tests {
                 ShellAction::RequestScreencopy { .. }
             ]
         ));
+    }
+
+    #[test]
+    fn region_escape_releases_frozen_pixels_and_preview() {
+        let mut state = AppState::new(Config::default());
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = CaptureExtension::new();
+        for alpha in [255, 128] {
+            ext.on_ipc("capture", &["region".into()], &mut ctx);
+            let Some((request_id, _)) = ext.pending_req else {
+                panic!("region capture must request pixels");
+            };
+            let rgba: Arc<[u8]> = [192, 16, 8, alpha].repeat(1920 * 1080).into();
+            let pixels = Arc::downgrade(&rgba);
+            ext.on_event(
+                &SystemEvent::ScreencopyReady {
+                    request_id,
+                    frames: vec![CapturedOutputFrame {
+                        output_name: "Virtual-1".into(),
+                        logical_x: 0,
+                        logical_y: 0,
+                        logical_w: 1920,
+                        logical_h: 1080,
+                        pixel_w: 1920,
+                        pixel_h: 1080,
+                        rgba,
+                    }],
+                    windows: Vec::new(),
+                },
+                &mut ctx,
+            );
+            let preview = {
+                let [spec] = ext.surfaces().try_into().expect("one region surface");
+                let PaintCmd::Image { rgba_premul, .. } = &spec.commands[0] else {
+                    panic!("region shows the frozen pixels");
+                };
+                let preview = Arc::downgrade(rgba_premul);
+                assert_eq!(preview.ptr_eq(&pixels), alpha == 255);
+                preview
+            };
+            ext.on_event(
+                &SystemEvent::PointerMotion {
+                    surface_id: SURFACE_REGION.into(),
+                    x: 52.0,
+                    y: 40.0,
+                },
+                &mut ctx,
+            );
+            assert!(preview.upgrade().is_some(), "redraw must reuse the preview");
+            let dirty = ext.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: SURFACE_REGION.into(),
+                    key: KeyEvent {
+                        keysym: KEY_ESCAPE,
+                        utf8: None,
+                        modifiers: Default::default(),
+                        pressed: true,
+                    },
+                },
+                &mut ctx,
+            );
+            assert!(dirty.contains(DirtyFlags::CAPTURE | DirtyFlags::LAYOUT));
+            assert!(ext.surfaces().is_empty());
+            assert!(pixels.upgrade().is_none());
+            assert!(preview.upgrade().is_none());
+        }
     }
 
     #[test]
