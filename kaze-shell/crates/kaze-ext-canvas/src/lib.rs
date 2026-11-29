@@ -105,6 +105,7 @@ pub struct CanvasExtension {
     edit_mode: bool,
     active_layer: CanvasLayer,
     selected_ids: BTreeSet<String>,
+    copied_widgets: Vec<CanvasWidget>,
     undo: UndoStack<Vec<CanvasWidget>>,
     drag: Option<DragMode>,
     modifiers: KeyModifiers,
@@ -112,6 +113,7 @@ pub struct CanvasExtension {
     edit_sizes: HashMap<String, (u32, u32)>,
     cache: ImageCache,
     cached_specs: Vec<SurfaceSpec>,
+    hidden_desktops: BTreeSet<String>,
     sysmon_subscribed: bool,
     next_seq: u64,
 }
@@ -129,6 +131,7 @@ impl CanvasExtension {
             edit_mode: false,
             active_layer: CanvasLayer::Desktop,
             selected_ids: BTreeSet::new(),
+            copied_widgets: Vec::new(),
             undo: UndoStack::new(CANVAS_UNDO_CAP),
             drag: None,
             modifiers: KeyModifiers::default(),
@@ -136,6 +139,7 @@ impl CanvasExtension {
             edit_sizes: HashMap::new(),
             cache: ImageCache::default(),
             cached_specs: Vec::new(),
+            hidden_desktops: BTreeSet::new(),
             sysmon_subscribed: false,
             next_seq: 1,
         }
@@ -171,7 +175,7 @@ impl CanvasExtension {
         let want = !ctx.state.outputs_dpms_off
             && !ctx.state.session_locked
             && (ctx.state.config.canvas.enabled || self.edit_mode)
-            && self.any_visible_sysmon(ctx.state);
+            && self.has_visible_widget(ctx.state, CanvasWidgetKind::requires_sysmon);
         if want != self.sysmon_subscribed {
             self.sysmon_subscribed = want;
             ctx.push_action(ShellAction::SetSysmonSubscriber {
@@ -181,10 +185,32 @@ impl CanvasExtension {
         }
     }
 
-    fn any_visible_sysmon(&self, state: &AppState) -> bool {
+    fn hidden_desktops(state: &AppState) -> BTreeSet<String> {
+        if state.outputs_dpms_off || state.session_locked {
+            return state.outputs.keys().cloned().collect();
+        }
+        state
+            .windows
+            .iter()
+            .filter(|w| w.fullscreen && !w.monitor.is_empty())
+            .filter(|w| {
+                let active = state.active_workspace_for_output(&w.monitor);
+                active <= 0 || w.workspace_id <= 0 || w.workspace_id == active
+            })
+            .map(|w| w.monitor.clone())
+            .collect()
+    }
+
+    fn has_visible_widget(
+        &self,
+        state: &AppState,
+        kind: impl Fn(CanvasWidgetKind) -> bool,
+    ) -> bool {
         let primary = primary_output_name(state);
         for out in state.outputs.values() {
-            if state.is_output_excluded(&out.name) {
+            if state.is_output_excluded(&out.name)
+                || (!self.edit_mode && self.hidden_desktops.contains(&out.name))
+            {
                 continue;
             }
             let mid = state.monitor_id(&out.name);
@@ -195,9 +221,7 @@ impl CanvasExtension {
                 CanvasLayer::Desktop
             };
             if self.widgets.iter().any(|w| {
-                w.kind.requires_sysmon()
-                    && w.layer == layer
-                    && w.matches_output(&mid, &out.name, is_primary)
+                kind(w.kind) && w.layer == layer && w.matches_output(&mid, &out.name, is_primary)
             }) {
                 return true;
             }
@@ -273,20 +297,27 @@ impl CanvasExtension {
         self.rebuild_and_sync(ctx);
     }
 
-    fn duplicate_selected(&mut self, ctx: &mut ShellContext) {
-        if self.selected_ids.is_empty() {
-            return;
-        }
-        let snapshot = self.widgets.clone();
-        let to_clone: Vec<CanvasWidget> = self
-            .widgets
+    fn selected_widgets(&self) -> Vec<CanvasWidget> {
+        self.widgets
             .iter()
             .filter(|w| self.selected_ids.contains(&w.id))
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    fn duplicate_selected(&mut self, ctx: &mut ShellContext) {
+        self.paste_widgets(self.selected_widgets(), ctx);
+    }
+
+    fn paste_widgets(&mut self, widgets: Vec<CanvasWidget>, ctx: &mut ShellContext) {
+        if widgets.is_empty() {
+            return;
+        }
+        let snapshot = self.widgets.clone();
         self.selected_ids.clear();
-        for (next_z, mut w) in (self.max_z() + 1..).zip(to_clone) {
+        for (next_z, mut w) in (self.max_z() + 1..).zip(widgets) {
             w.id = self.next_widget_id(w.kind);
+            w.layer = self.active_layer;
             w.x += 24.0;
             w.y += 24.0;
             w.z_index = next_z;
@@ -350,6 +381,8 @@ impl CanvasExtension {
         }
         self.edit_mode = open;
         if !open {
+            // Drop the keyboard layer before a pending drag's settings transaction.
+            ctx.push_action(ShellAction::SyncSurfaces);
             self.finish_drag(ctx);
             self.guides.clear();
             self.edit_sizes.clear();
@@ -366,8 +399,10 @@ impl CanvasExtension {
     fn rebuild_surfaces(&mut self, state: &AppState) {
         self.cached_specs.clear();
         if !state.config.canvas.enabled && !self.edit_mode {
+            self.hidden_desktops.clear();
             return;
         }
+        self.hidden_desktops = Self::hidden_desktops(state);
         let primary = primary_output_name(state);
         let mut ordered: Vec<&OutputInfo> = state.outputs.values().collect();
         ordered.sort_by(|a, b| a.name.cmp(&b.name));
@@ -381,8 +416,10 @@ impl CanvasExtension {
             if self.edit_mode {
                 let spec = self.build_edit_surface(out, &mid, is_primary, state);
                 self.cached_specs.push(spec);
-            } else if let Some(spec) = self.build_desktop_surface(out, &mid, is_primary, state) {
-                self.cached_specs.push(spec);
+            } else if !self.hidden_desktops.contains(&out.name) {
+                if let Some(spec) = self.build_desktop_surface(out, &mid, is_primary, state) {
+                    self.cached_specs.push(spec);
+                }
             }
         }
     }
@@ -996,6 +1033,9 @@ impl KazeExtension for CanvasExtension {
     }
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
+        if let SystemEvent::PrepareForSleep(sleeping) = event {
+            ctx.state.outputs_dpms_off = *sleeping;
+        }
         match event {
             SystemEvent::ConfigReloaded => {
                 self.sync_from_config(ctx.state);
@@ -1040,31 +1080,29 @@ impl KazeExtension for CanvasExtension {
                 self.rebuild_and_sync(ctx);
                 DirtyFlags::CANVAS
             }
-            SystemEvent::LockWorkerCommitted => {
+            SystemEvent::LockWorkerCommitted if self.edit_mode => {
+                self.set_edit_mode(false, ctx);
+                DirtyFlags::CANVAS | DirtyFlags::LAYOUT
+            }
+            SystemEvent::LockWorkerCommitted
+            | SystemEvent::LockWorkerExited
+            | SystemEvent::OutputsPowerChanged
+            | SystemEvent::PrepareForSleep(_)
+            | SystemEvent::WindowsUpdated { .. }
+            | SystemEvent::WorkspaceChanged { .. } => {
                 if self.edit_mode {
-                    self.set_edit_mode(false, ctx);
-                    DirtyFlags::CANVAS | DirtyFlags::LAYOUT
-                } else {
                     self.sync_sysmon_subscription(ctx);
-                    DirtyFlags::NONE
+                } else if ctx.state.config.canvas.enabled
+                    && self.hidden_desktops != Self::hidden_desktops(ctx.state)
+                {
+                    self.rebuild_and_sync(ctx);
+                    return DirtyFlags::LAYOUT;
                 }
-            }
-            SystemEvent::LockWorkerExited => {
-                self.sync_sysmon_subscription(ctx);
-                DirtyFlags::NONE
-            }
-            SystemEvent::PrepareForSleep(sleeping) => {
-                ctx.state.outputs_dpms_off = *sleeping;
-                self.sync_sysmon_subscription(ctx);
                 DirtyFlags::NONE
             }
             SystemEvent::ClockTick(_) => {
-                if self.edit_mode
-                    || (!self.cached_specs.is_empty()
-                        && self
-                            .widgets
-                            .iter()
-                            .any(|w| w.kind == CanvasWidgetKind::Clock))
+                if !self.cached_specs.is_empty()
+                    && self.has_visible_widget(ctx.state, |kind| kind == CanvasWidgetKind::Clock)
                 {
                     self.rebuild_surfaces(ctx.state);
                     DirtyFlags::CANVAS
@@ -1281,42 +1319,34 @@ impl KazeExtension for CanvasExtension {
                     self.delete_selected(ctx);
                     return DirtyFlags::CANVAS;
                 }
+                let ascii = u8::try_from(key.keysym).unwrap_or(0).to_ascii_lowercase();
                 if key.modifiers.ctrl {
-                    if let Some(ch) = key.utf8.as_deref() {
-                        let lower = ch.to_ascii_lowercase();
-                        if lower == "z" {
-                            if key.modifiers.shift {
-                                self.redo_step(ctx);
-                            } else {
-                                self.undo_step(ctx);
-                            }
-                            return DirtyFlags::CANVAS;
-                        }
-                        if lower == "y" {
-                            self.redo_step(ctx);
-                            return DirtyFlags::CANVAS;
-                        }
-                        if lower == "d" {
-                            self.duplicate_selected(ctx);
-                            return DirtyFlags::CANVAS;
-                        }
-                    }
-                    if key.keysym == b'z' as u32 || key.keysym == b'Z' as u32 {
-                        if key.modifiers.shift {
-                            self.redo_step(ctx);
-                        } else {
+                    match ascii {
+                        b'z' if !key.modifiers.shift => {
                             self.undo_step(ctx);
                         }
-                        return DirtyFlags::CANVAS;
+                        b'z' | b'y' => {
+                            self.redo_step(ctx);
+                        }
+                        b'd' => self.duplicate_selected(ctx),
+                        b'c' => {
+                            self.copied_widgets = self.selected_widgets();
+                            return DirtyFlags::NONE;
+                        }
+                        b'v' => self.paste_widgets(self.copied_widgets.clone(), ctx),
+                        _ => return DirtyFlags::NONE,
                     }
-                    if key.keysym == b'y' as u32 || key.keysym == b'Y' as u32 {
-                        self.redo_step(ctx);
-                        return DirtyFlags::CANVAS;
-                    }
-                    if key.keysym == b'd' as u32 || key.keysym == b'D' as u32 {
-                        self.duplicate_selected(ctx);
-                        return DirtyFlags::CANVAS;
-                    }
+                    return DirtyFlags::CANVAS;
+                }
+                if ascii == b'f' {
+                    self.transform_selected(ctx, |w, _, _| {
+                        if key.modifiers.shift {
+                            w.flip_y = !w.flip_y;
+                        } else {
+                            w.flip_x = !w.flip_x;
+                        }
+                    });
+                    return DirtyFlags::CANVAS;
                 }
                 let step = if key.modifiers.shift {
                     1.0
@@ -1349,7 +1379,16 @@ impl KazeExtension for CanvasExtension {
 
     fn on_ipc(&mut self, cmd: &str, args: &[String], ctx: &mut ShellContext) -> IpcResult {
         match cmd {
-            "canvas-edit-toggle" => {
+            "canvas-edit" | "canvas-edit-toggle" | "canvas-edit-open"
+                if ctx.state.session_locked =>
+            {
+                IpcResult::Handled {
+                    ok: false,
+                    message: "session lock active".into(),
+                    dirty: DirtyFlags::NONE,
+                }
+            }
+            "canvas-edit" | "canvas-edit-toggle" => {
                 let next = !self.edit_mode;
                 self.set_edit_mode(next, ctx);
                 IpcResult::Handled {
@@ -1822,8 +1861,27 @@ mod tests {
 
         {
             let mut ctx = ShellContext::new(&mut state);
-            ctx.state.session_locked = true;
-            ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
+            let fullscreen = kaze_core::WindowGeometry {
+                fullscreen: true,
+                monitor: "DP-1".into(),
+                workspace_id: 1,
+                ..Default::default()
+            };
+            ctx.state.windows = vec![fullscreen.clone()];
+            ext.on_event(
+                &SystemEvent::WindowsUpdated {
+                    windows: vec![fullscreen],
+                    active_address: None,
+                    fullscreen_outputs: vec!["DP-1".into()],
+                },
+                &mut ctx,
+            );
+            assert!(ext.surfaces().is_empty());
+            let clock = kaze_core::ClockTime::now_and_duration_to_next_minute().0;
+            assert_eq!(
+                ext.on_event(&SystemEvent::ClockTick(clock), &mut ctx),
+                DirtyFlags::NONE
+            );
             assert!(ctx.actions.iter().any(|a| matches!(
                 a,
                 ShellAction::SetSysmonSubscriber {
@@ -1831,6 +1889,20 @@ mod tests {
                     active: false
                 } if owner == "canvas"
             )));
+            ctx.actions.clear();
+            ctx.state.monitors[0].active_workspace_id = 2;
+            ext.on_event(
+                &SystemEvent::WorkspaceChanged {
+                    id: 2,
+                    name: "2".into(),
+                },
+                &mut ctx,
+            );
+            assert_eq!(ext.surfaces().len(), 1);
+            assert!(matches!(
+                ctx.actions.as_slice(),
+                [ShellAction::SetSysmonSubscriber { active: true, .. }]
+            ));
         }
     }
 
@@ -1852,6 +1924,34 @@ mod tests {
             let spec = &ext.surfaces()[0];
             assert_eq!(spec.keyboard_interactivity, KeyboardMode::Exclusive);
             assert_eq!((spec.width, spec.height), (0, 0));
+            ext.selected_ids.insert("note".into());
+            for (keysym, ctrl, shift) in [
+                (b'f', false, false),
+                (b'F', false, true),
+                (b'c', true, false),
+                (b'v', true, false),
+                (b'z', true, false),
+                (b'Z', true, true),
+            ] {
+                ext.on_event(
+                    &SystemEvent::KeyInput {
+                        surface_id: id.into(),
+                        key: KeyEvent {
+                            keysym: keysym.into(),
+                            utf8: None,
+                            modifiers: KeyModifiers {
+                                ctrl,
+                                shift,
+                                ..Default::default()
+                            },
+                            pressed: true,
+                        },
+                    },
+                    &mut ctx,
+                );
+            }
+            assert_eq!(ext.widgets().len(), 2);
+            assert!(ext.widgets().iter().all(|w| w.flip_x && w.flip_y));
             ext.on_event(
                 &SystemEvent::SurfaceResized {
                     surface_id: id.into(),
@@ -1890,7 +1990,7 @@ mod tests {
                     },
                 }
             } else {
-                let (x, y) = (640.0 - 40.0, 30.0);
+                let (x, y) = (640.0 - 56.0, 28.0);
                 let spec = &ext.surfaces()[0];
                 let hit = spec
                     .hit_targets
@@ -1910,9 +2010,10 @@ mod tests {
             assert!(!ext.is_edit_mode());
             assert_eq!(ext.surfaces().len(), 1); // The desktop widget layer remains.
             assert!(!ext.surfaces()[0].id.starts_with(EDIT_ID_PREFIX));
-            assert!(ctx.actions.iter().any(|action| matches!(action,
-                ShellAction::PersistCanvasWidgets(widgets) if widgets[0].x == 160.0
-            )));
+            assert!(matches!(ctx.actions.as_slice(), [
+                ShellAction::SyncSurfaces,
+                ShellAction::PersistCanvasWidgets(widgets)
+            ] if widgets[0].x == 160.0));
         }
     }
 
@@ -1925,13 +2026,32 @@ mod tests {
         ext.on_ipc("canvas-edit-open", &[], &mut ctx);
         ctx.state.session_locked = true;
         ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
-        ext.on_ipc("canvas-edit-toggle", &[], &mut ctx);
+        assert!(matches!(
+            ext.on_ipc("canvas-edit-toggle", &[], &mut ctx),
+            IpcResult::Handled { ok: false, .. }
+        ));
         assert!(!ext.is_edit_mode());
         ctx.state.session_locked = false;
         ext.on_event(&SystemEvent::LockWorkerExited, &mut ctx);
         assert!(ext.surfaces().is_empty());
-        ext.on_ipc("canvas-edit-toggle", &[], &mut ctx);
-        assert!(ext.is_edit_mode());
+        for _ in 0..10 {
+            ext.on_ipc("canvas-edit", &[], &mut ctx);
+            assert!(ext.is_edit_mode());
+            let surface_id = ext.surfaces()[0].id.clone();
+            ext.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id,
+                    key: KeyEvent {
+                        keysym: KEY_ESCAPE,
+                        utf8: None,
+                        modifiers: Default::default(),
+                        pressed: true,
+                    },
+                },
+                &mut ctx,
+            );
+            assert!(ext.surfaces().is_empty());
+        }
     }
 
     #[test]
