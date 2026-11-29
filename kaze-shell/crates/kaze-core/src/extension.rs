@@ -375,8 +375,10 @@ impl SystemEvent {
             Self::BacklightChanged {
                 trigger_osd: true, ..
             } => Some(OsdKind::Brightness),
-            Self::KeyboardLayoutChanged { raw_name, .. }
-                if config.show_keyboard_layout && !raw_name.trim().is_empty() =>
+            Self::KeyboardLayoutChanged { raw_name, source }
+                if config.show_keyboard_layout
+                    && source != "compositor-initial"
+                    && !raw_name.trim().is_empty() =>
             {
                 Some(OsdKind::KeyboardLayout)
             }

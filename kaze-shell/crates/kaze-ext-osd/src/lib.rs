@@ -400,6 +400,47 @@ mod tests {
     }
 
     #[test]
+    fn compositor_layout_switch_shows_an_ephemeral_centered_osd() {
+        let mut state = AppState::new(Config::default());
+        state.config.osd.position = "center".into();
+        let mut ext = OsdExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_event(
+            &SystemEvent::KeyboardLayoutChanged {
+                raw_name: "English (US)".into(),
+                source: "compositor-initial".into(),
+            },
+            &mut ctx,
+        );
+        assert!(ext.surfaces().is_empty());
+        assert!(ctx.actions.is_empty());
+        ctx.state.keyboard.layout_raw = "German".into();
+        ctx.state.keyboard.layout_label = "DE".into();
+        ext.on_event(
+            &SystemEvent::KeyboardLayoutChanged {
+                raw_name: "German".into(),
+                source: "compositor".into(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(ext.surfaces()[0].anchor, Anchor::empty());
+        assert!(ext.surfaces()[0]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::RichText { text, .. } if text == "DE · German")));
+        assert!(
+            matches!(ctx.actions.as_slice(), [ShellAction::ScheduleTimer { id, .. }] if id == OSD_TIMER_ID)
+        );
+        ext.on_event(
+            &SystemEvent::TimerFired {
+                id: OSD_TIMER_ID.into(),
+            },
+            &mut ctx,
+        );
+        assert!(ext.surfaces().is_empty());
+    }
+
+    #[test]
     fn osd_center_keyboard_layout_and_lock_keys_work() {
         let mut cfg = Config::default();
         cfg.osd.position = "center".into();

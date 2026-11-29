@@ -702,10 +702,12 @@ pub fn render_visualizer(
     rect: Rect,
     kind: VisualizerKind,
     spectrum: &[u8],
+    phase: f32,
     primary: Color,
     secondary: Color,
 ) {
-    if spectrum.is_empty() {
+    let peak = spectrum.iter().copied().max().unwrap_or(0);
+    if peak == 0 {
         commands.push(PaintCmd::Line {
             x1: rect.x + 4.0,
             y1: rect.y + rect.h * 0.5,
@@ -716,6 +718,7 @@ pub fn render_visualizer(
         });
         return;
     }
+    let energy = (f32::from(peak) / 100.0).sqrt();
     match kind {
         VisualizerKind::Bars => {
             let pad = 3.0;
@@ -731,7 +734,8 @@ pub fn render_visualizer(
                 let end = (i + 1) * spectrum.len() / n;
                 let frac =
                     f32::from(spectrum[start..end].iter().copied().max().unwrap_or(0)) / 100.0;
-                let bh = (rect.h * 0.72 * frac).max(2.0);
+                let pulse = 0.78 + 0.22 * (phase + i as f32 * 0.65).sin();
+                let bh = 2.0 + rect.h * 0.68 * frac.sqrt() * pulse;
                 let bx = rect.x + pad + i as f32 * (bar_w + gap);
                 let by = rect.y + rect.h - pad - bh;
                 commands.push(PaintCmd::RoundedRect {
@@ -744,14 +748,15 @@ pub fn render_visualizer(
             }
         }
         VisualizerKind::Wave => {
-            let n = spectrum.len().clamp(4, 20);
+            let n = 20;
             let mut pts = Vec::with_capacity(n);
             let cy = rect.y + rect.h * 0.5;
-            for (i, &val) in spectrum.iter().take(n).enumerate() {
-                let frac = (f32::from(val) / 100.0) - 0.5;
-                let px = rect.x + 3.0 + (i as f32 / (n - 1).max(1) as f32) * (rect.w - 6.0);
-                let py = cy - frac * rect.h * 0.75;
-                pts.push((px, py));
+            for i in 0..n {
+                let level = f32::from(spectrum[i * spectrum.len() / n]) / 100.0;
+                let x = i as f32 / (n - 1) as f32;
+                let amplitude = rect.h * (0.23 * energy + 0.16 * level.sqrt());
+                let py = cy - (x * 12.0 - phase).sin() * amplitude;
+                pts.push((rect.x + 3.0 + x * (rect.w - 6.0), py));
             }
             commands.push(PaintCmd::Polyline {
                 points: pts,
@@ -762,13 +767,12 @@ pub fn render_visualizer(
             });
         }
         VisualizerKind::Rings => {
-            let avg = spectrum.iter().map(|&v| f32::from(v)).sum::<f32>()
-                / (spectrum.len() as f32 * 100.0);
             let cx = rect.x + rect.w * 0.5;
             let cy = rect.y + rect.h * 0.5;
             let max_r = (rect.w.min(rect.h) * 0.44).max(3.0);
             for (idx, mult) in [0.45f32, 0.72, 1.0].iter().enumerate() {
-                let r = (max_r * mult * (0.45 + avg * 0.55)).max(2.0);
+                let pulse = 0.68 + 0.32 * (phase - idx as f32 * 0.4).sin();
+                let r = (max_r * mult * (0.48 + energy * pulse * 0.52)).max(2.0);
                 commands.push(PaintCmd::Arc {
                     cx,
                     cy,
@@ -938,9 +942,18 @@ mod tests {
             VisualizerKind::Rings,
         ] {
             paint.clear();
-            render_visualizer(&mut paint, rect, style, &samples, primary, primary);
+            render_visualizer(&mut paint, rect, style, &samples, 0.0, primary, primary);
+            let mut next = Vec::new();
+            render_visualizer(&mut next, rect, style, &samples, 1.0, primary, primary);
+            assert_ne!(paint, next, "steady audio drives every style");
+            let silent = |phase| {
+                let mut paint = Vec::new();
+                render_visualizer(&mut paint, rect, style, &[0; 20], phase, primary, primary);
+                paint
+            };
+            assert_eq!(silent(0.0), silent(1.0));
             match style {
-                VisualizerKind::Bars => assert!(paint.iter().all(|cmd| matches!(cmd, PaintCmd::RoundedRect { rect: bar, .. } if bar.x + bar.w <= rect.w && bar.h > 20.0))),
+                VisualizerKind::Bars => assert!(paint.iter().all(|cmd| matches!(cmd, PaintCmd::RoundedRect { rect: bar, .. } if bar.x + bar.w <= rect.w && bar.y >= rect.y && bar.h > 12.0))),
                 VisualizerKind::Wave => assert!(matches!(paint.as_slice(), [PaintCmd::Polyline { .. }])),
                 VisualizerKind::Rings => assert_eq!(paint.len(), 3),
             }

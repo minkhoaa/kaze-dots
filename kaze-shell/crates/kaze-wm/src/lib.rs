@@ -30,6 +30,7 @@ pub enum Update {
     Snapshot(Box<Snapshot>),
     Resync,
     Windows,
+    WindowGeometrySettling,
     Workspace(i32, String),
     FocusedMonitor(String, Option<i32>),
     KeyboardLayout(String),

@@ -801,18 +801,22 @@ impl KazeExtension for IslandExtension {
     }
 }
 
-/// Selects the primary non-virtual, non-presenting output for Dynamic Island.
-/// Guarantees `kaze-share` and outputs actively running `present` never show an Island overlay.
+/// Keep normal Island overlays off the presentation output, but show recording there.
+/// Never attach an Island to the virtual share output.
 fn select_primary_output(state: &AppState) -> Option<String> {
     let presenting_output = state
         .display_activity
         .as_ref()
-        .filter(|d| d.mode == "present")
+        .filter(|d| matches!(d.mode.as_str(), "present" | "live"))
         .and_then(|d| d.output.as_deref());
+    let recording = state.record_activity.as_ref().is_some_and(|r| r.active);
 
     let is_eligible = |name: &str| -> bool {
         if name == "kaze-share" {
             return false;
+        }
+        if recording {
+            return true;
         }
         if presenting_output == Some(name) {
             return false;
@@ -1322,53 +1326,6 @@ fn build_island_surface(
                 bold: true,
                 align: TextAlign::Left,
             });
-            if state.media.active {
-                // Centered transport pills aligned to the Collapsed top strip so long titles
-                // below get full width and controls stay anchored cleanly during morphs.
-                let btn_size = 20.0f32;
-                let btn_gap = 8.0f32;
-                let group_w = btn_size * 3.0 + btn_gap * 2.0;
-                let bx0 = (surf_w as f32 - group_w) * 0.5;
-                let by = y + 1.0;
-                let play_kind = if state.media.status == MediaPlayback::Playing {
-                    IconKind::Pause
-                } else {
-                    IconKind::Play
-                };
-                for (idx, (id, kind)) in [
-                    ("island:media:prev", IconKind::Prev),
-                    ("island:media:play", play_kind),
-                    ("island:media:next", IconKind::Next),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let r = Rect::new(
-                        bx0 + idx as f32 * (btn_size + btn_gap),
-                        by,
-                        btn_size,
-                        btn_size,
-                    );
-                    commands.push(PaintCmd::RoundedRect {
-                        rect: r,
-                        radius: btn_size * 0.5,
-                        fill: Some(if idx == 1 { primary } else { surface_container }),
-                        stroke: None,
-                        stroke_width: 0.0,
-                    });
-                    commands.push(PaintCmd::Icon {
-                        rect: Rect::new(r.x + 4.5, r.y + 4.5, 11.0, 11.0),
-                        kind: *kind,
-                        color: if idx == 1 { on_primary } else { on_surface },
-                        stroke_width: 1.5,
-                        level: None,
-                    });
-                    hit_targets.push(HitTarget {
-                        rect: r,
-                        id: (*id).to_string(),
-                    });
-                }
-            }
             let collapse_rect = Rect::new(content_x + content_w - 22.0, y, 22.0, 22.0);
             commands.push(PaintCmd::RoundedRect {
                 rect: collapse_rect,
@@ -1529,7 +1486,7 @@ fn build_island_surface(
                 }
 
                 // Progress bar interpolated via `position + rate * elapsed`
-                let prog_y = y + 46.0;
+                let prog_y = y + 40.0;
                 commands.push(PaintCmd::RoundedRect {
                     rect: Rect::new(content_x, prog_y, content_w, 5.0),
                     radius: 2.5,
@@ -1549,7 +1506,48 @@ fn build_island_surface(
                         });
                     }
                 }
-                y += 62.0;
+                // Transport sits below progress, centered at stable coordinates during the morph.
+                let by = y + 50.0;
+                let play_kind = if state.media.status == MediaPlayback::Playing {
+                    IconKind::Pause
+                } else {
+                    IconKind::Play
+                };
+                if by + 24.0 <= pill_h {
+                    for (i, (id, kind)) in [
+                        ("island:media:prev", IconKind::Prev),
+                        ("island:media:play", play_kind),
+                        ("island:media:next", IconKind::Next),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let r = Rect::new(
+                            surf_w as f32 * 0.5 - 12.0 + (i as f32 - 1.0) * 32.0,
+                            by,
+                            24.0,
+                            24.0,
+                        );
+                        commands.push(PaintCmd::RoundedRect {
+                            rect: r,
+                            radius: 12.0,
+                            fill: Some(if i == 1 { primary } else { surface_container }),
+                            stroke: None,
+                            stroke_width: 0.0,
+                        });
+                        commands.push(PaintCmd::Icon {
+                            rect: Rect::new(r.x + 5.0, r.y + 5.0, 14.0, 14.0),
+                            kind,
+                            color: if i == 1 { on_primary } else { on_surface },
+                            stroke_width: 1.5,
+                            level: None,
+                        });
+                        hit_targets.push(HitTarget {
+                            rect: r,
+                            id: id.into(),
+                        });
+                    }
+                }
             }
 
             if !IslandExtension::has_live_activity(state) {
@@ -1700,10 +1698,70 @@ mod tests {
     }
 
     #[test]
+    fn recording_overrides_presentation_exclusion_until_cleared() {
+        let mut state = state_with_outputs();
+        state.focused_monitor = Some("kaze-share".into());
+        state.hidden_bars.insert("Virtual-1".into());
+        let mut ext = IslandExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_ipc(
+            "island-activity",
+            &[
+                "display".into(),
+                r#"{"mode":"present","output":"Virtual-1"}"#.into(),
+            ],
+            &mut ctx,
+        );
+        assert!(ext.surfaces().is_empty());
+        ext.on_ipc(
+            "island-activity",
+            &["record".into(), r#"{"label":"REC","active":true}"#.into()],
+            &mut ctx,
+        );
+        assert_eq!(ext.surfaces()[0].output.as_deref(), Some("Virtual-1"));
+        assert!(ext.surfaces()[0]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::Text { text, .. } if text == "REC")));
+        assert!(ext.record_timer_armed);
+        ctx.state
+            .record_activity
+            .as_mut()
+            .expect("recording")
+            .started_at = now_epoch_secs().saturating_sub(61);
+        ctx.actions.clear();
+        ext.on_event(
+            &SystemEvent::TimerFired {
+                id: TIMER_RECORD_TICK.into(),
+            },
+            &mut ctx,
+        );
+        assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd,
+            PaintCmd::Text { text, .. } if text.starts_with("01:")
+        )));
+        assert!(
+            matches!(ctx.actions.as_slice(), [ShellAction::ScheduleTimer { id, after_ms: 1000 }] if id == TIMER_RECORD_TICK)
+        );
+        ext.on_ipc("island-clear", &["record".into()], &mut ctx);
+        assert!(!ext.record_timer_armed);
+        assert!(ext.surfaces().is_empty());
+    }
+
+    #[test]
     fn expanded_transport_icon_hits_play_pause_at_each_morph_size() {
         let mut state = state_with_outputs();
         state.media.active = true;
         let mut ext = IslandExtension::new();
+        ext.on_ipc(
+            "island-activity",
+            &[
+                "media".into(),
+                r#"{"title":"Activity title","compact":true}"#.into(),
+            ],
+            &mut ShellContext::new(&mut state),
+        );
+        ext.on_ipc("island-toggle", &[], &mut ShellContext::new(&mut state));
+        assert!(state.island_expanded);
         let mut previous_geometry = None;
         for (status, icon) in [
             (MediaPlayback::Playing, IconKind::Pause),
@@ -1748,6 +1806,9 @@ mod tests {
                     .find(|t| t.rect.contains(x, y))
                     .expect("button hit");
                 assert_eq!(target.id, "island:media:play");
+                assert!(spec.commands.iter().any(|cmd| matches!(cmd,
+                    PaintCmd::RoundedRect { rect, .. } if rect.h == 5.0 && rect.y + rect.h < target.rect.y
+                )));
                 let mut ctx = ShellContext::new(&mut state);
                 ext.on_event(
                     &SystemEvent::PointerClick {

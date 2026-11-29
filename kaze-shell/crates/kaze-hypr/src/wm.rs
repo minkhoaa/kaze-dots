@@ -142,6 +142,7 @@ impl EventStream for HyprEventStream {
         let mut updates = Vec::new();
         let mut full = false;
         let mut windows = false;
+        let mut settling = false;
         for event in events {
             full |= event.requires_full_resync();
             match event {
@@ -161,6 +162,7 @@ impl EventStream for HyprEventStream {
                     monitor,
                     workspace_name,
                 } => updates.push(Update::FocusedMonitor(monitor, workspace_name.parse().ok())),
+                HyprEvent::WindowSettling => settling = true,
                 HyprEvent::WindowChanged
                 | HyprEvent::WindowGeometryChanged
                 | HyprEvent::Fullscreen { .. }
@@ -189,6 +191,9 @@ impl EventStream for HyprEventStream {
         } else if windows {
             updates.push(Update::Windows);
         }
+        if settling {
+            updates.push(Update::WindowGeometrySettling);
+        }
         Ok(Some(updates))
     }
 }
@@ -209,19 +214,24 @@ mod tests {
         let (mut writer, _) = listener.accept()?;
         writer.write_all(b"activelayout>>keyboard,\nactivelayout>>keyboard, English (US, intl.) \ncustom>>kaze-lock-keys\nchangefloatingmode>>abc,1\n")?;
         assert!(matches!(EventStream::read_events(&mut stream)?.as_deref(),
-            Some([Update::Resync, Update::KeyboardLayout(name), Update::LockKeysChanged])
-            if name == "English (US, intl.)"));
+            Some([Update::Resync, Update::KeyboardLayout(blank), Update::KeyboardLayout(name), Update::LockKeysChanged, Update::WindowGeometrySettling])
+            if blank.is_empty() && name == "English (US, intl.)"));
         writer.write_all(b"resizewindow>>abc\nactivewindowv2>>abc\nfullscreen>>1\n")?;
         assert!(matches!(
             EventStream::read_events(&mut stream)?.as_deref(),
             Some([Update::Windows])
+        ));
+        writer.write_all(b"openwindow>>abc,1,example,title\nchangefloatingmode>>abc,1\n")?;
+        assert!(matches!(
+            EventStream::read_events(&mut stream)?.as_deref(),
+            Some([Update::Resync, Update::WindowGeometrySettling])
         ));
         std::fs::remove_file(path)?;
         Ok(())
     }
 
     #[test]
-    fn lock_key_snapshot_reads_the_main_keyboard() -> io::Result<()> {
+    fn layout_and_lock_key_snapshots_read_the_main_keyboard() -> io::Result<()> {
         let path =
             std::env::temp_dir().join(format!("kaze-hypr-devices-{}.sock", std::process::id()));
         let listener = UnixListener::bind(&path)?;
@@ -230,13 +240,17 @@ mod tests {
             event_sock: path.clone(),
         });
         let server = std::thread::spawn(move || -> io::Result<()> {
-            let (mut stream, _) = listener.accept()?;
-            let mut request = String::new();
-            stream.read_to_string(&mut request)?;
-            assert_eq!(request, "j/devices");
-            stream.write_all(br#"{"keyboards":[{"capsLock":false,"numLock":true},{"main":true,"capsLock":1,"numLock":false}]}"#)
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept()?;
+                let mut request = String::new();
+                stream.read_to_string(&mut request)?;
+                assert_eq!(request, "j/devices");
+                stream.write_all(br#"{"keyboards":[{"capsLock":false,"numLock":true,"active_keymap":"English (US)"},{"main":true,"capsLock":1,"numLock":false,"active_keymap":" German "}]}"#)?;
+            }
+            Ok(())
         });
         assert_eq!(client.lock_keys(), Some((true, false)));
+        assert_eq!(client.keyboard_layout().as_deref(), Some("German"));
         server.join().expect("mock socket server")?;
         std::fs::remove_file(path)?;
         Ok(())

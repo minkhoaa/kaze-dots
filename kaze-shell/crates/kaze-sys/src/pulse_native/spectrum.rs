@@ -18,15 +18,38 @@ const SAMPLE_COUNT: usize = 256;
 #[derive(Default)]
 pub(super) struct SpectrumMonitor {
     sink: Option<String>,
+    native_playback: bool,
+    pulse_playback: bool,
     fps: Option<u32>,
     task: Option<JoinHandle<()>>,
 }
 
 impl SpectrumMonitor {
-    pub(super) fn set_sink(&mut self, sink: Option<&str>, events: &Sender<SystemEvent>) {
-        let sink = sink.filter(|sink| !sink.is_empty());
-        if self.sink.as_deref() != sink {
+    pub(super) fn set_sink(
+        &mut self,
+        state: Option<&kaze_core::AudioState>,
+        events: &Sender<SystemEvent>,
+    ) {
+        let sink = state
+            .map(|state| state.sink_name.as_str())
+            .filter(|name| !name.is_empty());
+        let was_playing = self.playing();
+        self.pulse_playback =
+            state.is_some_and(|state| state.streams.iter().any(|stream| !stream.corked));
+        if self.sink.as_deref() != sink || was_playing != self.playing() {
             self.sink = sink.map(str::to_owned);
+            self.restart(events);
+        }
+    }
+
+    fn playing(&self) -> bool {
+        self.native_playback || self.pulse_playback
+    }
+
+    pub(super) fn set_native_playback(&mut self, active: bool, events: &Sender<SystemEvent>) {
+        let was_playing = self.playing();
+        self.native_playback = active;
+        if was_playing != self.playing() {
             self.restart(events);
         }
     }
@@ -44,7 +67,7 @@ impl SpectrumMonitor {
             task.abort();
             let _ = events.send(SystemEvent::AudioSpectrum(Vec::new()));
         }
-        if let (Some(sink), Some(fps)) = (&self.sink, self.fps) {
+        if let (Some(sink), Some(fps), true) = (&self.sink, self.fps, self.playing()) {
             let source = format!("{sink}.monitor");
             let events = events.clone();
             self.task = Some(tokio::spawn(async move {
@@ -160,12 +183,13 @@ async fn read_spectrum(
     events: &Sender<SystemEvent>,
 ) -> io::Result<()> {
     let period = Duration::from_secs_f64(1.0 / f64::from(fps));
-    let mut last_emit = Instant::now() - period;
-    let mut last_bars = Vec::new();
+    let mut next_emit = Instant::now();
+    let mut had_signal = false;
+    let mut window = [0; SAMPLE_COUNT * 2];
+    let mut buffered = 0;
     let mut samples = [0; SAMPLE_COUNT];
     loop {
         let (ch, payload) = conn.read_frame(256 * 1024).await?;
-        let len = payload.len();
         if ch == PA_INVALID_INDEX {
             let mut r = TagReader::new(&payload);
             let opcode = r.read_u32();
@@ -175,31 +199,49 @@ async fn read_spectrum(
                     return Ok(());
                 }
                 if opcode == Some(RECORD_STREAM_SUSPENDED) && r.read_bool() == Some(true) {
-                    last_bars.clear();
-                    let _ = events.send(SystemEvent::AudioSpectrum(Vec::new()));
+                    buffered = 0;
+                    if std::mem::take(&mut had_signal) {
+                        let _ = events.send(SystemEvent::AudioSpectrum(Vec::new()));
+                    }
                 }
             }
             continue;
         }
-        if ch != channel || len < SAMPLE_COUNT * 2 || last_emit.elapsed() < period {
+        if ch != channel || !payload.len().is_multiple_of(2) {
             continue;
         }
-        let recent = &payload[len - SAMPLE_COUNT * 2..];
-        for (sample, bytes) in samples.iter_mut().zip(recent.as_chunks::<2>().0) {
-            *sample = i16::from_le_bytes(*bytes);
+        // A PipeWire quantum may hold less than one FFT window, even with a larger fragsize.
+        let n = payload.len().min(window.len());
+        window.copy_within(n.., 0);
+        let offset = window.len() - n;
+        window[offset..].copy_from_slice(&payload[payload.len() - n..]);
+        buffered = (buffered + n).min(window.len());
+        let now = Instant::now();
+        if buffered < window.len() || now < next_emit {
+            continue;
         }
-        let bars = if samples.iter().all(|&sample| sample == 0) {
-            Vec::new()
+        // Keep cadence when the audio quantum is just shorter than our frame period.
+        next_emit = if now - next_emit >= period {
+            now + period
         } else {
-            compute_spectrum_bars(&samples, 20)
+            next_emit + period
         };
-        if bars != last_bars {
-            last_bars.clone_from(&bars);
-            if events.send(SystemEvent::AudioSpectrum(bars)).is_err() {
-                return Ok(());
+        let mut bars = Vec::new();
+        if window.iter().any(|&byte| byte != 0) {
+            for (sample, bytes) in samples.iter_mut().zip(window.as_chunks::<2>().0) {
+                *sample = i16::from_le_bytes(*bytes);
+            }
+            bars = compute_spectrum_bars(&samples, 20);
+            if bars.iter().all(|&level| level == 0) {
+                bars.clear();
             }
         }
-        last_emit = Instant::now();
+        let signal = !bars.is_empty();
+        // A steady note has a stable spectrum but still drives presentation frames.
+        if (signal || had_signal) && events.send(SystemEvent::AudioSpectrum(bars)).is_err() {
+            return Ok(());
+        }
+        had_signal = signal;
     }
 }
 
@@ -217,7 +259,8 @@ mod tests {
         let (events, received) = calloop::channel::channel();
         let samples: Vec<u8> = (0..SAMPLE_COUNT)
             .flat_map(|i| {
-                let sample = if i % 16 < 8 { 16_000_i16 } else { -16_000_i16 };
+                let phase = std::f32::consts::TAU * 440.0 * i as f32 / SAMPLE_RATE as f32;
+                let sample = (phase.sin() * 16_000.0) as i16;
                 sample.to_le_bytes()
             })
             .collect();
@@ -228,24 +271,38 @@ mod tests {
             kill.put_u32(PA_INVALID_INDEX);
             kill.put_u32(7);
             let kill = kill.finish();
-            for (channel, payload) in [
-                (6u32, silence.as_slice()),
-                (7, samples.as_slice()),
-                (PA_INVALID_INDEX, kill.as_slice()),
+            for (channel, payload, delay) in [
+                (6u32, silence.as_slice(), false),
+                (7, &samples[..256], false),
+                (7, &samples[256..], true),
+                (7, samples.as_slice(), true),
+                (7, silence.as_slice(), true),
+                (7, silence.as_slice(), false),
+                (PA_INVALID_INDEX, kill.as_slice(), false),
             ] {
                 let mut header = [0u8; 20];
                 header[..4].copy_from_slice(&(payload.len() as u32).to_be_bytes());
                 header[4..8].copy_from_slice(&channel.to_be_bytes());
                 server.write_all(&header).await?;
                 server.write_all(payload).await?;
+                if delay {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
             }
             io::Result::Ok(())
         };
-        let (read, sent) = tokio::join!(read_spectrum(conn, 7, 30, &events), send);
+        let (read, sent) = tokio::join!(read_spectrum(conn, 7, 60, &events), send);
         read?;
         sent?;
+        let Ok(SystemEvent::AudioSpectrum(first)) = received.try_recv() else {
+            panic!("short fragments must form a spectrum window");
+        };
+        assert!(first.iter().any(|&level| level > 0));
         assert!(
-            matches!(received.try_recv(), Ok(SystemEvent::AudioSpectrum(bars)) if bars.iter().any(|&level| level > 0))
+            matches!(received.try_recv(), Ok(SystemEvent::AudioSpectrum(bars)) if bars == first)
+        );
+        assert!(
+            matches!(received.try_recv(), Ok(SystemEvent::AudioSpectrum(bars)) if bars.is_empty())
         );
         assert!(received.try_recv().is_err());
         assert_eq!(server.read(&mut [0u8]).await?, 0);
@@ -256,25 +313,33 @@ mod tests {
     async fn unsubscribing_terminates_an_idle_record_socket() -> io::Result<()> {
         use tokio::io::AsyncReadExt;
 
-        let (stream, mut server) = UnixStream::pair()?;
-        let (events, received) = calloop::channel::channel();
-        let monitor_events = events.clone();
-        let mut monitor = SpectrumMonitor {
-            sink: Some("sink".into()),
-            fps: Some(30),
-            task: Some(tokio::spawn(async move {
-                let _ = read_spectrum(PulseConn::new(stream), 7, 30, &monitor_events).await;
-            })),
-        };
-        monitor.set_demand(0, 30, &events);
-        assert!(monitor.task.is_none());
-        assert!(
-            matches!(received.try_recv(), Ok(SystemEvent::AudioSpectrum(bars)) if bars.is_empty())
-        );
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), server.read(&mut [0])).await??,
-            0
-        );
+        for hide in [false, true] {
+            let (stream, mut server) = UnixStream::pair()?;
+            let (events, received) = calloop::channel::channel();
+            let monitor_events = events.clone();
+            let mut monitor = SpectrumMonitor {
+                sink: Some("sink".into()),
+                fps: Some(30),
+                native_playback: true,
+                pulse_playback: false,
+                task: Some(tokio::spawn(async move {
+                    let _ = read_spectrum(PulseConn::new(stream), 7, 30, &monitor_events).await;
+                })),
+            };
+            if hide {
+                monitor.set_demand(0, 30, &events);
+            } else {
+                monitor.set_native_playback(false, &events);
+            }
+            assert!(monitor.task.is_none());
+            assert!(
+                matches!(received.try_recv(), Ok(SystemEvent::AudioSpectrum(bars)) if bars.is_empty())
+            );
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), server.read(&mut [0])).await??,
+                0
+            );
+        }
         Ok(())
     }
 

@@ -79,6 +79,7 @@ pub enum AudioCmd {
     SetStreamMute { index: u32, muted: bool },
     SocketChanged { core: bool },
     SetSpectrumSubscribers { count: usize, fps: u32 },
+    SpectrumNativePlayback(bool),
 }
 
 #[derive(Default)]
@@ -967,6 +968,7 @@ async fn wait_to_reconnect(
                 Some(AudioCmd::SetSpectrumSubscribers { count, fps }) => {
                     spectrum.set_demand(count, fps, events);
                 }
+                Some(AudioCmd::SpectrumNativePlayback(active)) => spectrum.set_native_playback(active, events),
                 Some(_) => {}, // Never replay stale device commands after reconnect.
                 None => return false,
             }
@@ -993,7 +995,7 @@ async fn observe_audio(
         .await;
         if let Ok(Ok((mut conn, (state, mut sink_channels, mic_apps)))) = connection {
             let connected_at = tokio::time::Instant::now();
-            spectrum.set_sink(Some(&state.sink_name), &event_tx);
+            spectrum.set_sink(Some(&state), &event_tx);
             let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
             let _ = event_tx.send(SystemEvent::AudioChanged {
                 state: state.clone(),
@@ -1017,7 +1019,7 @@ async fn observe_audio(
                         let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
                         sink_channels = ch;
                         let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
-                        spectrum.set_sink(Some(&st.sink_name), &event_tx);
+                        spectrum.set_sink(Some(&st), &event_tx);
                         if last_state != st {
                             let trigger = volume_osd(&mut last_volume, &st)
                                 .or_else(|| mic_osd(&last_state, &st));
@@ -1031,6 +1033,10 @@ async fn observe_audio(
                         let Some(cmd) = cmd else { return };
                         if let AudioCmd::SetSpectrumSubscribers { count, fps } = cmd {
                             spectrum.set_demand(count, fps, &event_tx);
+                            continue;
+                        }
+                        if let AudioCmd::SpectrumNativePlayback(active) = cmd {
+                            spectrum.set_native_playback(active, &event_tx);
                             continue;
                         }
                         if let AudioCmd::SocketChanged { core } = cmd {
@@ -1081,7 +1087,7 @@ async fn observe_audio(
                         let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
                         sink_channels = ch;
                         let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
-                        spectrum.set_sink(Some(&st.sink_name), &event_tx);
+                        spectrum.set_sink(Some(&st), &event_tx);
                         // Shell commands have their own explicit OSD policy.
                         let _ = volume_osd(&mut last_volume, &st);
                         let trigger = match cmd {

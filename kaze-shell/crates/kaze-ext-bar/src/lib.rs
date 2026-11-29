@@ -20,7 +20,6 @@ const GHOST_PEEK_MS: u64 = 2500;
 const EXEC_TIMER_PREFIX: &str = "bar:exec:";
 const SECONDS_TIMER_ID: &str = "bar:clock-seconds";
 const BAR_BACKGROUND: &str = "bar:background";
-const BAR_POPOVER_EDGE: &str = "bar:popover-edge";
 
 #[derive(Debug, Clone)]
 struct WinMenuState {
@@ -62,6 +61,7 @@ struct EffectiveBar {
 /// Settings jump, and 30+ built-in widgets across all 4 layout presets.
 pub struct BarExtension {
     cached_specs: Vec<SurfaceSpec>,
+    configured_lengths: HashMap<String, (BarPosition, u32)>,
     ws_springs: HashMap<String, Spring>,
     peek_springs: HashMap<String, Spring>,
     hovered_targets: HashMap<String, String>,
@@ -86,6 +86,7 @@ impl BarExtension {
     pub fn new() -> Self {
         Self {
             cached_specs: Vec::new(),
+            configured_lengths: HashMap::new(),
             ws_springs: HashMap::new(),
             peek_springs: HashMap::new(),
             hovered_targets: HashMap::new(),
@@ -412,6 +413,8 @@ impl BarExtension {
             self.win_menu = None;
         }
         let bars = self.effective_bars(state);
+        self.configured_lengths
+            .retain(|id, _| bars.iter().any(|bar| &bar.surface_id == id));
         if let Some(menu) = &self.win_menu {
             if !bars.iter().any(|bar| bar.surface_id == menu.bar_id) {
                 self.win_menu = None;
@@ -436,10 +439,22 @@ impl BarExtension {
                 state.fullscreen_outputs.contains(&output.name)
                     && self.peeked_outputs.contains(&output.name),
             );
+            // The compositor can shorten a stretched bar around other exclusive layers.
+            let length = self
+                .configured_lengths
+                .get(&bar.surface_id)
+                .filter(|(edge, _)| *edge == bar.position)
+                .map(|&(_, length)| length);
             let mut spec = match bar.style {
-                LayoutPreset::Omarchy => {
-                    build_bar_surface(state, output, bar, ws_spring, None, &self.peek_springs)
-                }
+                LayoutPreset::Omarchy => build_bar_surface(
+                    state,
+                    output,
+                    bar,
+                    ws_spring,
+                    None,
+                    &self.peek_springs,
+                    length,
+                ),
                 LayoutPreset::Island => build_island_bar_surface(state, output, bar),
                 LayoutPreset::Swiss => build_swiss_bar_surface(state, output, bar),
                 LayoutPreset::Ghost => build_bar_surface(
@@ -449,24 +464,10 @@ impl BarExtension {
                     ws_spring,
                     Some(&self.ghost_spring),
                     &self.peek_springs,
+                    length,
                 ),
             };
             spec.layer = layer;
-            if !state.config.bar.bars.is_empty()
-                && bar.layer == BarLayerMode::Auto
-                && matches!(bar.position, BarPosition::Top | BarPosition::Bottom)
-            {
-                let width = if spec.width == 0 {
-                    (output.width - spec.margin.left - spec.margin.right).max(0) as f32
-                } else {
-                    spec.width as f32
-                };
-                let edge = width.min(32.0);
-                spec.hit_targets.push(HitTarget {
-                    rect: Rect::new(width - edge, 0.0, edge, spec.height as f32),
-                    id: BAR_POPOVER_EDGE.into(),
-                });
-            }
             spec.hit_targets.push(HitTarget {
                 rect: Rect::new(0.0, 0.0, output.width as f32, output.height as f32),
                 id: BAR_BACKGROUND.into(),
@@ -571,6 +572,19 @@ impl KazeExtension for BarExtension {
                 } else {
                     DirtyFlags::NONE
                 }
+            }
+            SystemEvent::SurfaceResized {
+                surface_id,
+                width,
+                height,
+            } if surface_id.starts_with("bar:") => {
+                if let Some(spec) = self.cached_specs.iter().find(|spec| &spec.id == surface_id) {
+                    let length = if spec.width == 0 { *width } else { *height };
+                    self.configured_lengths
+                        .insert(surface_id.clone(), (bar_position(spec.anchor), length));
+                }
+                self.rebuild(ctx.state);
+                DirtyFlags::BAR
             }
             SystemEvent::PointerEnter { surface_id, x, y }
             | SystemEvent::PointerMotion { surface_id, x, y } => {
@@ -925,8 +939,7 @@ impl KazeExtension for BarExtension {
                 }
 
                 if *button == PointerButton::Middle {
-                    let target = if matches!(target_id.as_str(), BAR_BACKGROUND | BAR_POPOVER_EDGE)
-                    {
+                    let target = if target_id == BAR_BACKGROUND {
                         "bar".into()
                     } else {
                         format!("widget:{target_id}")
@@ -936,7 +949,7 @@ impl KazeExtension for BarExtension {
                 }
 
                 match target_id.as_str() {
-                    "cc" | BAR_POPOVER_EDGE => {
+                    "cc" => {
                         if *button == PointerButton::Left {
                             ctx.push_action(ShellAction::ToggleControlCenter);
                         }
@@ -1698,6 +1711,7 @@ fn build_bar_surface(
     ws_spring: Option<Spring>,
     ghost_spring: Option<&Spring>,
     peek_springs: &HashMap<String, Spring>,
+    configured_length: Option<u32>,
 ) -> SurfaceSpec {
     let colors = state.palette.for_mode(state.theme_mode);
     let is_ghost = ghost_spring.is_some();
@@ -1731,7 +1745,8 @@ fn build_bar_surface(
                     h,
                 )
             } else {
-                let lh = (output.height - bar.margin_ends * 2).max(200) as u32;
+                let lh = configured_length
+                    .unwrap_or_else(|| (output.height - bar.margin_ends * 2).max(200) as u32);
                 (
                     Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
                     bar.thickness,
@@ -1766,7 +1781,8 @@ fn build_bar_surface(
                     h,
                 )
             } else {
-                let lh = (output.height - bar.margin_ends * 2).max(200) as u32;
+                let lh = configured_length
+                    .unwrap_or_else(|| (output.height - bar.margin_ends * 2).max(200) as u32);
                 (
                     Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
                     bar.thickness,
@@ -1797,7 +1813,8 @@ fn build_bar_surface(
                     bar.thickness,
                 )
             } else {
-                let lw = (output.width - bar.margin_ends * 2).max(320) as u32;
+                let lw = configured_length
+                    .unwrap_or_else(|| (output.width - bar.margin_ends * 2).max(320) as u32);
                 (
                     Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
                     0,
@@ -1828,7 +1845,8 @@ fn build_bar_surface(
                     bar.thickness,
                 )
             } else {
-                let lw = (output.width - bar.margin_ends * 2).max(320) as u32;
+                let lw = configured_length
+                    .unwrap_or_else(|| (output.width - bar.margin_ends * 2).max(320) as u32);
                 (
                     Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
                     0,
@@ -1917,6 +1935,7 @@ fn build_bar_surface(
                 slot_rect,
                 vis_kind,
                 &state.audio_spectrum,
+                state.audio_spectrum_phase,
                 primary,
                 secondary,
             );
@@ -3121,6 +3140,34 @@ mod tests {
             Some("widget:clock-local"),
         );
         let mut ctx = ShellContext::new(&mut state);
+        let narrowed_width = x as u32 - 76;
+        ext.on_event(
+            &SystemEvent::SurfaceResized {
+                surface_id: top.id.clone(),
+                width: narrowed_width,
+                height: top.height,
+            },
+            &mut ctx,
+        );
+        let resized = ext.surfaces();
+        let top = resized
+            .iter()
+            .find(|spec| spec.id == top.id)
+            .expect("resized top bar");
+        let x = narrowed_width as f32 - 24.0;
+        assert!(top
+            .input_regions
+            .as_ref()
+            .expect("pills mode")
+            .iter()
+            .any(|r| r.contains(x, y)));
+        assert_eq!(
+            top.hit_targets
+                .iter()
+                .find(|hit| hit.rect.contains(x, y))
+                .map(|hit| hit.id.as_str()),
+            Some("widget:clock-local")
+        );
         for (bar, target, expected) in [
             ("bar:top-pills:DP-1", "cc", ShellAction::ToggleControlCenter),
             (
@@ -3155,13 +3202,7 @@ mod tests {
         for (open, expected) in [(true, Layer::Overlay), (false, Layer::Top)] {
             ctx.state.cc_open = open;
             ext.on_event(&SystemEvent::ControlCenterChanged(open), &mut ctx);
-            assert_eq!(
-                ext.surfaces()
-                    .iter()
-                    .find(|s| s.id == top.id)
-                    .map(|s| s.layer),
-                Some(expected)
-            );
+            assert!(ext.surfaces().iter().all(|s| s.layer == expected));
         }
         for (open, expected) in [(true, Layer::Overlay), (false, Layer::Top)] {
             state.tray_menu_open = open;

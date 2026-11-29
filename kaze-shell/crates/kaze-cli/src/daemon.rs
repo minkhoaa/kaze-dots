@@ -561,7 +561,11 @@ impl Daemon {
                     );
                 }
             }
-            SystemEvent::NativePlaybackActive(_) => {}
+            SystemEvent::NativePlaybackActive(active) => {
+                if let Some(sys) = &self.sys {
+                    sys.send(SysCommand::SpectrumNativePlayback(*active));
+                }
+            }
             SystemEvent::AudioChanged { state, .. } => {
                 self.state.audio = state.clone();
             }
@@ -678,6 +682,11 @@ impl Daemon {
             }
             SystemEvent::AudioSpectrum(bars) => {
                 self.state.audio_spectrum = bars.clone();
+                self.state.audio_spectrum_phase = if bars.is_empty() {
+                    0.0
+                } else {
+                    (self.state.audio_spectrum_phase + 0.52) % std::f32::consts::TAU
+                };
             }
             SystemEvent::PowerCapabilitiesChanged(caps) => {
                 self.state.power_capabilities = caps.clone();
@@ -875,7 +884,12 @@ impl Daemon {
             SystemEvent::WindowsUpdated { .. } => self.sync_wallpaper_slideshow(),
             _ => {}
         }
-        if matches!(&event, SystemEvent::TimerFired { id } if id == "kaze:solar") {
+        if matches!(&event, SystemEvent::TimerFired { id } if compositor::DOCK_SETTLE_TIMERS.iter().any(|(timer, _)| id == timer))
+        {
+            if self.wm.connected && self.dock_tracks_overlap() {
+                self.refresh_window_geometry();
+            }
+        } else if matches!(&event, SystemEvent::TimerFired { id } if id == "kaze:solar") {
             self.state.nightlight_manual_override = false;
             self.sync_solar_schedule(true);
         } else if matches!(&event, SystemEvent::TimerFired { id } if id == CALENDAR_REMINDER) {

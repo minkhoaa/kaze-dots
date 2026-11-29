@@ -236,6 +236,7 @@ impl HyprClient {
         let keyboard = self.main_keyboard()?;
         keyboard["active_keymap"]
             .as_str()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     }
@@ -444,6 +445,7 @@ pub enum HyprEvent {
         name: String,
     },
     WindowChanged,
+    WindowSettling,
     WindowGeometryChanged,
     ActiveWindow {
         class: String,
@@ -529,8 +531,8 @@ impl HyprEvent {
                 let name = data.split(',').nth(1).unwrap_or(data).to_string();
                 Self::MonitorRemoved { name }
             }
-            "openwindow" | "closewindow" | "movewindow" | "movewindowv2" | "windowtitlev2"
-            | "changefloatingmode" => Self::WindowChanged,
+            "openwindow" | "changefloatingmode" => Self::WindowSettling,
+            "closewindow" | "movewindow" | "movewindowv2" | "windowtitlev2" => Self::WindowChanged,
             "resizewindow" | "windowgeometry" => Self::WindowGeometryChanged,
             "activewindow" => {
                 let (class, title) = data.split_once(',').unwrap_or((data, ""));
@@ -555,13 +557,9 @@ impl HyprEvent {
             },
             "activelayout" => {
                 let (keyboard, layout) = data.split_once(',')?;
-                let layout = layout.trim();
-                if layout.is_empty() {
-                    return None;
-                }
                 Self::ActiveLayout {
                     keyboard: keyboard.trim().to_string(),
-                    layout: layout.to_string(),
+                    layout: layout.trim().to_string(),
                 }
             }
             "configreloaded" => Self::ConfigReloaded,
@@ -592,6 +590,7 @@ impl HyprEvent {
                 | Self::MonitorAdded { .. }
                 | Self::MonitorRemoved { .. }
                 | Self::WindowChanged
+                | Self::WindowSettling
                 | Self::ConfigReloaded
         )
     }

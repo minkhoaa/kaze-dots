@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 const DWELL_PREFIX: &str = "corners:dwell:";
-const SENSOR_SIZE: u32 = 8;
+const SENSOR_SIZE: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CornerDescriptor {
@@ -388,7 +388,7 @@ mod tests {
     fn hot_corner_dwell_cancel_cooldown_and_fullscreen_suppression() {
         let mut cfg = Config::default();
         cfg.corners.hot_enabled = true;
-        cfg.corners.top_left.ipc = "launcher-toggle".into();
+        cfg.corners.top_left.command = "echo 1 >> /tmp/corner".into();
         cfg.corners.top_left.dwell_ms = 200;
         cfg.corners.top_left.cooldown_ms = 1000;
         cfg.corners.top_left.disable_in_fullscreen = true;
@@ -403,9 +403,12 @@ mod tests {
             ext.on_init(&mut ctx);
         }
         assert_eq!(ext.surfaces().len(), 1);
+        let sensor = &ext.surfaces()[0];
+        assert_eq!(sensor.layer, Layer::Overlay);
+        assert_eq!(sensor.anchor, Anchor::TOP | Anchor::LEFT);
+        assert!(sensor.input_regions.as_ref().expect("sensor input")[0].contains(0.0, 0.0));
         assert_eq!(
-            ext.surfaces()[0].exclusive_zone,
-            -1,
+            sensor.exclusive_zone, -1,
             "sensor must reach the physical edge"
         );
 
@@ -415,8 +418,8 @@ mod tests {
             ext.on_event(
                 &SystemEvent::PointerEnter {
                     surface_id: "corners:hot:tl:DP-1".into(),
-                    x: 1.0,
-                    y: 1.0,
+                    x: 0.0,
+                    y: 0.0,
                 },
                 &mut ctx,
             );
@@ -454,8 +457,8 @@ mod tests {
         ext.on_event(
             &SystemEvent::PointerEnter {
                 surface_id: "corners:hot:tl:DP-1".into(),
-                x: 6.0,
-                y: 6.0,
+                x: 3.0,
+                y: 3.0,
             },
             &mut ctx,
         );
@@ -498,8 +501,8 @@ mod tests {
             assert_eq!(
                 ctx.actions,
                 vec![ShellAction::SpawnCommand {
-                    program: "kaze-shell".into(),
-                    args: vec!["msg".into(), "launcher-toggle".into()],
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "echo 1 >> /tmp/corner".into()],
                 }]
             );
             ctx.actions.clear();

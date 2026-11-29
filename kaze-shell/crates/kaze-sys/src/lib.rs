@@ -53,6 +53,7 @@ pub enum SysCommand {
         index: u32,
         muted: bool,
     },
+    SpectrumNativePlayback(bool),
     AudioSetSpectrumSubscribers {
         count: usize,
         fps: u32,
@@ -367,6 +368,10 @@ fn run_sys_thread(
                 SysCommand::AudioSetStreamMute { index, muted } => {
                     let _ =
                         audio_cmd_tx.send(pulse_native::AudioCmd::SetStreamMute { index, muted });
+                }
+                SysCommand::SpectrumNativePlayback(active) => {
+                    let _ =
+                        audio_cmd_tx.send(pulse_native::AudioCmd::SpectrumNativePlayback(active));
                 }
                 SysCommand::AudioSetSpectrumSubscribers { count, fps } => {
                     let _ = audio_cmd_tx

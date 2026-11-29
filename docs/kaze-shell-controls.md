@@ -38,9 +38,11 @@ isn't always visible, or `false` for standalone OSDs. If omitted, absorption fol
 Island preset or `island.enabled`. Keyboard layout OSDs follow `osd.position`.
 
 Hot corners accept `[corners]` or `[hot_corners]`. For example, `top_left = "cc-toggle"`
-sets an IPC action, with the section's `dwell_ms` used unless overridden on that corner.
-Use a corner table with `command` for a shell command. `[screen_corners]` with `enabled`
-and `radius` controls the separate click-through corner masks.
+sets an IPC action. The section's `dwell_ms`, `cooldown_ms`, and `disable_on_fullscreen`
+provide defaults for each corner. Use a corner table with `command` for a shell command;
+a string containing shell operators, such as `echo 1 >> /tmp/corner`, also runs through
+`sh`. `[screen_corners]` with `enabled` and `radius` controls the separate click-through
+corner masks.
 
 ## Session hooks
 

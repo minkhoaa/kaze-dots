@@ -2,9 +2,13 @@ use super::Daemon;
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{Interest, Mode, PostAction};
-use kaze_core::{MonitorState, SystemEvent, WindowGeometry};
+use kaze_core::{DockHideMode, MonitorState, SystemEvent, WindowGeometry};
 use kaze_hypr::{HyprClient, ReconnectBackoff};
 use kaze_wm::{Capabilities, CompositorBackend, Kind, Snapshot, Update, WmAction};
+use std::time::Duration;
+
+pub(super) const DOCK_SETTLE_TIMERS: [(&str, u64); 2] =
+    [("wm:dock-settle-start", 150), ("wm:dock-settle-end", 400)];
 
 pub(super) struct WmRuntime {
     pub backend: Box<dyn CompositorBackend>,
@@ -75,7 +79,7 @@ impl Daemon {
                     connected: true,
                 });
                 self.refresh_compositor();
-                self.sync_wm_keyboard();
+                self.sync_wm_keyboard(true);
                 self.process_wm_updates(initial);
             }
             Err(_) => self.schedule_compositor_reconnect(),
@@ -85,6 +89,9 @@ impl Daemon {
     fn compositor_disconnected(&mut self) {
         self.wm.connected = false;
         self.wm.native = None;
+        for (id, _) in DOCK_SETTLE_TIMERS {
+            self.cancel_named_timer(id);
+        }
         if self.wm.backend.capabilities().overview_events {
             self.set_overview_backdrop(false);
         }
@@ -121,9 +128,11 @@ impl Daemon {
         self.sync_compositor();
     }
 
-    fn sync_wm_keyboard(&mut self) {
+    fn sync_wm_keyboard(&mut self, initial: bool) {
         if let Some(raw) = self.wm.backend.keyboard_layout() {
-            self.wm_keyboard(raw, false);
+            if self.state.keyboard.layout_raw != raw {
+                self.wm_keyboard(raw, initial);
+            }
         }
         self.sync_wm_lock_keys();
     }
@@ -141,21 +150,45 @@ impl Daemon {
         }
     }
 
-    fn wm_keyboard(&mut self, raw_name: String, explicit: bool) {
-        // A switch on another keyboard may report the layout already shown by the bar.
-        if explicit || self.state.keyboard.layout_raw != raw_name {
-            self.dispatch_system_event(SystemEvent::KeyboardLayoutChanged {
-                raw_name,
-                source: "compositor".into(),
-            });
+    fn wm_keyboard(&mut self, raw_name: String, initial: bool) {
+        self.dispatch_system_event(SystemEvent::KeyboardLayoutChanged {
+            raw_name,
+            source: if initial {
+                "compositor-initial"
+            } else {
+                "compositor"
+            }
+            .into(),
+        });
+    }
+
+    pub(super) fn refresh_window_geometry(&mut self) {
+        if self.wm.native.is_none() {
+            self.refresh_compositor();
+        } else if let Ok(Some(windows)) = self.wm.backend.windows(&self.state.monitors) {
+            if let Some(native) = &mut self.wm.native {
+                native.active_window = self.wm.backend.active_window();
+                native.windows = windows;
+            }
+            self.sync_compositor();
         }
+    }
+
+    pub(super) fn dock_tracks_overlap(&self) -> bool {
+        let dock = &self.state.config.dock;
+        dock.enabled
+            && (matches!(
+                dock.hide_mode,
+                DockHideMode::DodgeActive | DockHideMode::DodgeAny
+            ) || (dock.smart_auto_hide && dock.hide_mode == DockHideMode::Never))
     }
 
     fn process_wm_updates(&mut self, updates: Vec<Update>) {
         let mut resync = false;
         let mut windows = false;
         let mut config = false;
-        let mut layout_event = false;
+        let mut settling = false;
+        let mut layout_event = None;
         for update in updates {
             match update {
                 Update::Snapshot(snapshot) => {
@@ -164,7 +197,9 @@ impl Daemon {
                 }
                 Update::Resync => resync = true,
                 Update::Windows => windows = true,
+                Update::WindowGeometrySettling => settling = true,
                 Update::Workspace(id, name) => {
+                    windows |= self.wm.backend.kind() == Kind::Hyprland;
                     if let Some(native) = &mut self.wm.native {
                         native.active_workspace_id = id;
                         if let Some(monitor) =
@@ -194,8 +229,10 @@ impl Daemon {
                     });
                 }
                 Update::KeyboardLayout(raw) => {
-                    layout_event = true;
-                    self.wm_keyboard(raw, true);
+                    // Virtual keyboards can report an empty name alongside the real layout.
+                    if !raw.is_empty() || layout_event.is_none() {
+                        layout_event = Some(raw);
+                    }
                 }
                 Update::LockKeysChanged => self.sync_wm_lock_keys(),
                 Update::Overview(open) => self.set_overview_backdrop(open),
@@ -207,21 +244,25 @@ impl Daemon {
                 Update::ConfigReloaded => config = true,
             }
         }
-        if resync || (windows && self.wm.native.is_none()) {
+        let layout_event_seen = layout_event.is_some();
+        if let Some(raw) = layout_event.filter(|raw| !raw.is_empty()) {
+            // An explicit switch may come from a keyboard other than the one in the snapshot.
+            self.wm_keyboard(raw, false);
+        } else if config || layout_event_seen {
+            self.sync_wm_keyboard(false);
+        }
+        if resync {
             self.refresh_compositor();
         } else if windows {
-            if let Ok(Some(windows)) = self.wm.backend.windows(&self.state.monitors) {
-                if let Some(native) = &mut self.wm.native {
-                    native.active_window = self.wm.backend.active_window();
-                    native.windows = windows;
-                }
-                self.sync_compositor();
+            self.refresh_window_geometry();
+        }
+        if settling && self.dock_tracks_overlap() {
+            // Geometry IPC can arrive after socket2 reported open/float, without its own event.
+            for (id, ms) in DOCK_SETTLE_TIMERS {
+                self.schedule_named_timer(id.into(), Duration::from_millis(ms));
             }
         }
         if config {
-            if !layout_event {
-                self.sync_wm_keyboard();
-            }
             let colors = self.state.palette.for_mode(self.state.theme_mode);
             self.wm.backend.theme_borders(colors);
             if self.state.layout_preset != kaze_core::LayoutPreset::Omarchy

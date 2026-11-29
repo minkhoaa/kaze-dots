@@ -1372,7 +1372,10 @@ impl LayerShellHandler for UiState {
             (managed.logical_width, managed.logical_height) = configure.new_size;
             managed.configured = true;
             managed.dirty = true;
-            if changed && id.starts_with(kaze_core::surface::CANVAS_EDIT_PREFIX) {
+            let stretched_bar =
+                id.starts_with("bar:") && (managed.spec.width == 0 || managed.spec.height == 0);
+            if changed && (stretched_bar || id.starts_with(kaze_core::surface::CANVAS_EDIT_PREFIX))
+            {
                 self.pending_events.push(SystemEvent::SurfaceResized {
                     surface_id: id,
                     width: layer_extent(managed.spec.width, managed.logical_width),

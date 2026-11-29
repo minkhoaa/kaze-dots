@@ -1510,14 +1510,30 @@ fn normalize_corners(table: &mut toml::Table) {
             None => {}
         }
     }
-    let dwell = corners.remove("dwell_ms");
+    let defaults: Vec<_> = [
+        ("dwell_ms", "dwell_ms"),
+        ("cooldown_ms", "cooldown_ms"),
+        ("disable_on_fullscreen", "disable_in_fullscreen"),
+    ]
+    .into_iter()
+    .filter_map(|(key, field)| corners.remove(key).map(|value| (field, value)))
+    .collect();
     let mut has_action = false;
     for key in ["top_left", "top_right", "bottom_left", "bottom_right"] {
-        if let Some(toml::Value::String(ipc)) = corners.get_mut(key) {
-            let ipc = std::mem::take(ipc);
+        if let Some(toml::Value::String(action)) = corners.get_mut(key) {
+            let action = std::mem::take(action);
+            let (command, ipc) = if action.contains(['>', '<', '|', '&', ';', '\n']) {
+                (action, String::new())
+            } else {
+                (String::new(), action)
+            };
             corners.insert(
                 key.into(),
-                toml::Table::from_iter([("ipc".into(), ipc.into())]).into(),
+                toml::Table::from_iter([
+                    ("command".into(), command.into()),
+                    ("ipc".into(), ipc.into()),
+                ])
+                .into(),
             );
         }
         if let Some(fields) = corners.get_mut(key).and_then(toml::Value::as_table_mut) {
@@ -1528,13 +1544,15 @@ fn normalize_corners(table: &mut toml::Table) {
             }
             has_action |= fields.contains_key("ipc") || fields.contains_key("command");
         }
-        if let Some(dwell) = &dwell {
+        if !defaults.is_empty() {
             if let Some(fields) = corners
                 .entry(key)
                 .or_insert_with(|| toml::Table::new().into())
                 .as_table_mut()
             {
-                fields.entry("dwell_ms").or_insert_with(|| dwell.clone());
+                for (field, value) in &defaults {
+                    fields.entry(*field).or_insert_with(|| value.clone());
+                }
             }
         }
     }
@@ -2130,8 +2148,11 @@ mod tests {
                 r#"
 [hot_corners]
 dwell_ms = 275
+cooldown_ms = 1500
+disable_on_fullscreen = true
 top_left = "cc-toggle"
-bottom_right = { action = "launcher-toggle", dwell_ms = 400 }
+bottom_left = "echo 1 >> /tmp/corner"
+bottom_right = { action = "launcher-toggle", dwell_ms = 400, disable_in_fullscreen = false }
 [screen_corners]
 enabled = true
 radius = 14
@@ -2144,6 +2165,11 @@ radius = 14
         assert_eq!(cfg.screen_corners_radius, 14.0);
         assert_eq!(cfg.top_left.ipc, "cc-toggle");
         assert_eq!(cfg.top_left.dwell_ms, 275);
+        assert_eq!(cfg.bottom_left.command, "echo 1 >> /tmp/corner");
+        assert!(cfg.bottom_left.ipc.is_empty());
+        assert_eq!(cfg.bottom_left.cooldown_ms, 1500);
+        assert!(cfg.bottom_left.disable_in_fullscreen);
+        assert!(!cfg.bottom_right.disable_in_fullscreen);
         assert_eq!(cfg.bottom_right.ipc, "launcher-toggle");
         assert_eq!(cfg.bottom_right.dwell_ms, 400);
         assert!(cfg.top_right.ipc.is_empty());
