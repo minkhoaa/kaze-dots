@@ -151,7 +151,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             fs.write_atomic(cfg .. "/kaze-shell/config.toml", "# pre-existing user kaze-shell\n")
 
             local env = string.format(
-                "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_STATE_HOME=%s XDG_RUNTIME_DIR=%s HYPRLAND_INSTANCE_SIGNATURE='' WAYLAND_DISPLAY=''",
+                "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_STATE_HOME=%s XDG_RUNTIME_DIR=%s HYPRLAND_INSTANCE_SIGNATURE='' WAYLAND_DISPLAY='' KAZE_SHELL_SKIP_BUILD=1",
                 q(home), q(cfg), q(data), q(cache), q(tmp .. "/state"), q(runtime)
             )
             local installer = q(repo_dir .. "/scripts/install.sh")
@@ -301,7 +301,7 @@ exit 0
             assert_contains(min_out, "[OK]   binaries (minimal):")
 
             local sys_env = string.format(
-                "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_STATE_HOME=%s XDG_RUNTIME_DIR=%s HYPRLAND_INSTANCE_SIGNATURE='' WAYLAND_DISPLAY=''",
+                "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_STATE_HOME=%s XDG_RUNTIME_DIR=%s HYPRLAND_INSTANCE_SIGNATURE='' WAYLAND_DISPLAY='' KAZE_SHELL_SKIP_BUILD=1",
                 q(home), q(cfg), q(data), q(cache), q(tmp .. "/state"), q(runtime)
             )
             assert_true(os.execute(sys_env .. " " .. q(repo_dir .. "/scripts/install.sh") .. " --profile minimal --skip-packages --yes >/dev/null 2>&1"))
@@ -1933,7 +1933,7 @@ elif [ "$1" = "-j" ] && [ "$2" = "activewindow" ]; then printf '{}\n'; fi
             fs.mkdir_p(home)
             fs.mkdir_p(runtime)
             local base_env = string.format(
-                "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_STATE_HOME=%s XDG_RUNTIME_DIR=%s HYPRLAND_INSTANCE_SIGNATURE='' WAYLAND_DISPLAY=''",
+                "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_STATE_HOME=%s XDG_RUNTIME_DIR=%s HYPRLAND_INSTANCE_SIGNATURE='' WAYLAND_DISPLAY='' KAZE_SHELL_SKIP_BUILD=1",
                 q(home), q(cfg), q(data), q(cache), q(state), q(runtime)
             )
             local installer = q(repo_dir .. "/scripts/install.sh")

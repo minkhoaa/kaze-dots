@@ -605,7 +605,7 @@ kaze_setup_display_manager() {
                 _kaze_msg_warn "greetd.service unit not found; skipping kaze-greeter configuration and enable"
                 return 0
             fi
-            if [[ -z "$shell_bin" ]]; then
+            if [[ -z "$shell_bin" || ! -x "$shell_bin" ]]; then
                 if [[ -n "${REPO_DIR:-}" && -x "${REPO_DIR}/kaze-shell/target/release/kaze-shell" ]]; then
                     shell_bin="${REPO_DIR}/kaze-shell/target/release/kaze-shell"
                 elif [[ -x "$HOME/.local/bin/kaze-shell" ]]; then
