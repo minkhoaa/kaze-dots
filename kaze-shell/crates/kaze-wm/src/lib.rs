@@ -55,6 +55,10 @@ pub trait CompositorBackend {
     fn snapshot(&self) -> Result<Option<Snapshot>, String> {
         Ok(None)
     }
+    /// Read current native output modes for a capture, where advertised.
+    fn capture_monitors(&self) -> Result<Vec<MonitorState>, String> {
+        Ok(Vec::new())
+    }
     fn windows(&self, _monitors: &[MonitorState]) -> Result<Option<Vec<WindowGeometry>>, String> {
         Ok(None)
     }

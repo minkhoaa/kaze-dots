@@ -131,7 +131,8 @@ retention_days = 14
 # ignore_apps = ["org.example.App"] # Case-insensitive compositor app IDs.
 
 [calendar]
-enabled = false
+# A non-empty source list enables calendar sync unless explicitly disabled.
+# enabled = false
 sync_interval_mins = 15
 # vdir_paths = ["~/.local/share/calendars/personal"] # Read locally even when offline.
 # ics_urls = []

@@ -260,6 +260,76 @@ mod tests {
     }
 
     #[test]
+    fn layer_two_calendar_source_lists_and_offline_override() {
+        let dir = std::env::temp_dir().join(format!("kaze-calendar-config-{}", std::process::id()));
+        fs::create_dir(&dir).expect("private test directory");
+        let base = dir.join("config.toml");
+        let overlay = dir.join("settings.toml");
+        fs::write(
+            &base,
+            "[network]\noffline_mode = true\n[calendar]\nsync_interval_mins = 15\n",
+        )
+        .expect("base config");
+        let sources = "offline_mode = false\n[calendar]\n\
+            vdir_paths = ['~/calendar']\nics_urls = ['http://localhost/events.ics']\n\
+            caldav_urls = ['http://localhost/dav/']\n";
+        fs::write(&overlay, sources).expect("layer two sources");
+        let cfg = Config::load_layered(&base, Some(&overlay)).expect("load layers");
+        assert!(cfg.calendar.enabled);
+        assert_eq!(cfg.calendar.sync_interval_mins, 15);
+        assert!(!cfg.network.offline_mode);
+        assert_eq!(cfg.calendar.vdir_paths, ["~/calendar"]);
+        assert_eq!(cfg.calendar.ics_urls, ["http://localhost/events.ics"]);
+        assert_eq!(cfg.calendar.caldav_urls, ["http://localhost/dav/"]);
+        fs::write(&overlay, format!("{sources}enabled = false\n")).expect("explicit disable");
+        assert!(
+            !Config::load_layered(&base, Some(&overlay))
+                .expect("load layers")
+                .calendar
+                .enabled
+        );
+        fs::remove_dir_all(dir).expect("test cleanup");
+    }
+
+    #[test]
+    fn canvas_save_preserves_settings_comments_and_base_config() {
+        let dir = std::env::temp_dir().join(format!("kaze-canvas-save-{}", std::process::id()));
+        fs::create_dir(&dir).expect("private test directory");
+        let base = dir.join("config.toml");
+        let overlay = dir.join("settings.toml");
+        let base_text = "[canvas]\nenabled = true\n";
+        fs::write(&base, base_text).expect("base config");
+        fs::write(&overlay, "# my settings\n[canvas]\n# widgets on the desktop\n[[canvas.widgets]] # widget one\nid = 'note'\nx = 12 # old position\n")
+            .expect("layer two comments");
+        let mut cfg = Config::load_layered(&base, Some(&overlay)).expect("load widgets");
+        cfg.canvas.widgets[0].x = 48.0;
+        SettingsStore::set_canvas_widgets(&base, &overlay, &cfg.canvas.widgets)
+            .expect("save widgets");
+        assert_eq!(
+            Config::load_layered(&base, Some(&overlay))
+                .expect("valid saved config")
+                .canvas
+                .widgets[0]
+                .x,
+            48.0
+        );
+        let saved = fs::read_to_string(&overlay).expect("saved settings");
+        for comment in [
+            "# my settings",
+            "# widgets on the desktop",
+            "# widget one",
+            "# old position",
+        ] {
+            assert_eq!(saved.matches(comment).count(), 1, "{saved}");
+        }
+        assert_eq!(
+            fs::read_to_string(&base).expect("base unchanged"),
+            base_text
+        );
+        fs::remove_dir_all(dir).expect("test cleanup");
+    }
+
+    #[test]
     fn validates_only_the_overlay_preserves_comments_and_undoes_only_its_key() {
         let dir = std::env::temp_dir().join(format!("kaze-settings-{}", std::process::id()));
         fs::create_dir(&dir).expect("test isolation directory");

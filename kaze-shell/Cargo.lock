@@ -957,7 +957,6 @@ dependencies = [
  "image",
  "kaze-core",
  "libc",
- "notify",
  "serde",
  "serde_json",
  "tokio",

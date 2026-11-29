@@ -382,6 +382,7 @@ impl UiState {
         &mut self,
         request_id: u64,
         output: Option<&str>,
+        native_monitors: &[kaze_core::MonitorState],
         already_upright: bool,
     ) -> Result<(), String> {
         let targets = self.outputs_by_obj.values().filter_map(|tracked| {
@@ -389,23 +390,19 @@ impl UiState {
             if output.is_some_and(|name| parsed.name != name) {
                 return None;
             }
-            let transform = self
-                .output_state
-                .info(&tracked.wl_output)
-                .map_or(OutputTransform::Normal, |info| {
-                    OutputTransform::from_wl(info.transform)
-                });
+            let wl_info = self.output_state.info(&tracked.wl_output)?;
+            let wl_mode = wl_info.modes.iter().find(|mode| mode.current);
+            let native = native_monitors
+                .iter()
+                .find(|monitor| monitor.name == parsed.name && !monitor.disabled);
             Some((
-                ScreencopyFrameTag {
+                ScreencopyFrameTag::new(
                     request_id,
-                    output_name: parsed.name.clone(),
-                    logical_x: parsed.x,
-                    logical_y: parsed.y,
-                    logical_w: parsed.width.max(1) as u32,
-                    logical_h: parsed.height.max(1) as u32,
-                    transform,
+                    parsed,
+                    (wl_info.transform, wl_mode.map(|mode| mode.dimensions)),
+                    native,
                     already_upright,
-                },
+                ),
                 &tracked.wl_output,
             ))
         });
@@ -1369,10 +1366,19 @@ impl LayerShellHandler for UiState {
             } else {
                 managed.spec.height.max(1)
             };
+            let changed = (managed.logical_width, managed.logical_height) != (new_w, new_h);
             managed.logical_width = new_w;
             managed.logical_height = new_h;
             managed.configured = true;
             managed.dirty = true;
+            if changed && id.starts_with(kaze_core::surface::CANVAS_EDIT_PREFIX) {
+                self.pending_events.push(SystemEvent::SurfaceResized {
+                    surface_id: id,
+                    width: new_w,
+                    height: new_h,
+                });
+                return; // Re-layout paint and hit regions before drawing the configured size.
+            }
             !managed.frame_in_flight
         } else {
             false
@@ -1466,6 +1472,14 @@ impl SeatHandler for UiState {
     }
 }
 
+fn focus_entry_key(surface_id: &str, held: &[Keysym]) -> Option<Keysym> {
+    held.iter().copied().find(|key| {
+        *key == Keysym::Escape
+            || (surface_id.starts_with(kaze_core::surface::CANVAS_EDIT_PREFIX)
+                && matches!(*key, Keysym::Return | Keysym::KP_Enter))
+    })
+}
+
 impl KeyboardHandler for UiState {
     fn enter(
         &mut self,
@@ -1485,19 +1499,20 @@ impl KeyboardHandler for UiState {
             self.enable_ime();
             let _ = conn.flush();
         }
-        // If Escape was pressed in the brief window before the compositor sent wl_keyboard.enter,
-        // Wayland delivers it in `enter.keysyms` rather than a separate press_key event.
-        if accepts_kb && keysyms.contains(&Keysym::Escape) {
+        // A key already held when the layer gains focus arrives only in wl_keyboard.enter.
+        if accepts_kb {
             if let Some(surface_id) = self.surface_key_by_obj.get(&obj_id).cloned() {
-                self.pending_events.push(SystemEvent::KeyInput {
-                    surface_id,
-                    key: CoreKeyEvent {
-                        keysym: Keysym::Escape.raw(),
-                        utf8: None,
-                        modifiers: self.modifiers,
-                        pressed: true,
-                    },
-                });
+                if let Some(keysym) = focus_entry_key(&surface_id, keysyms) {
+                    self.pending_events.push(SystemEvent::KeyInput {
+                        surface_id,
+                        key: CoreKeyEvent {
+                            keysym: keysym.raw(),
+                            utf8: None,
+                            modifiers: self.modifiers,
+                            pressed: true,
+                        },
+                    });
+                }
             }
         }
     }
@@ -1676,7 +1691,8 @@ impl PointerHandler for UiState {
                                         || target.id.contains(":canvas")
                                         || target.id.starts_with("dock:item:")
                                         || target.id.starts_with("canvas:")
-                                        || (surface_id.starts_with("canvas:edit:")
+                                        || (surface_id
+                                            .starts_with(kaze_core::surface::CANVAS_EDIT_PREFIX)
                                             && !target.id.starts_with("edit:tb:"))
                                         || target.id.starts_with("settings:reorder:"))
                                 {
@@ -1984,6 +2000,18 @@ delegate_registry!(UiState);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_can_close_with_enter_held_during_wayland_keyboard_focus() {
+        for key in [Keysym::Return, Keysym::KP_Enter] {
+            assert_eq!(focus_entry_key("canvas:edit:DP-1", &[key]), Some(key));
+            assert_eq!(focus_entry_key("launcher", &[key]), None);
+        }
+        assert_eq!(
+            focus_entry_key("launcher", &[Keysym::Escape]),
+            Some(Keysym::Escape)
+        );
+    }
 
     #[test]
     fn nested_hit_targets_win_before_the_card_or_bar_background() {

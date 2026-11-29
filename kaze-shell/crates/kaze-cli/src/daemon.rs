@@ -68,6 +68,26 @@ enum WatchNotice {
     AudioSocket,
     Applications,
     Plugins,
+    Calendar,
+}
+
+#[derive(Default)]
+struct WatchTargets {
+    config_symlink: Mutex<Option<PathBuf>>,
+    calendars: Mutex<HashSet<PathBuf>>,
+}
+
+struct SharedWatcher {
+    watcher: RecommendedWatcher,
+    fixed: HashSet<PathBuf>,
+}
+
+impl SharedWatcher {
+    fn watch_fixed(&mut self, dir: &Path, mode: RecursiveMode) -> notify::Result<()> {
+        self.watcher.watch(dir, mode)?;
+        self.fixed.insert(dir.to_path_buf());
+        Ok(())
+    }
 }
 
 struct Daemon {
@@ -96,9 +116,10 @@ struct Daemon {
     wallpaper_tx: channel::Sender<WallpaperResult>,
     pending_capture_reply: Option<IpcResponder>,
     sys: Option<SysHandle>,
-    fs_watcher: Option<RecommendedWatcher>,
+    fs_watcher: Option<SharedWatcher>,
     watched_symlink_dir: Option<PathBuf>,
-    watched_config_target: Arc<Mutex<Option<PathBuf>>>,
+    watch_targets: Arc<WatchTargets>,
+    calendar_watch_dirs: HashSet<PathBuf>,
     children: Vec<Child>,
     active_lock_pid: Option<u32>,
     lock_spawn_pending: bool,
@@ -109,12 +130,73 @@ struct Daemon {
     hook_depth: u32,
     screentime: ScreenTimeTracker,
     screentime_idle: bool,
-    next_cal_reminder: Option<u64>,
     fired_cal_reminders: HashSet<ReminderKey>,
     next_internal_notification_id: u32,
 }
 
 const CAPTURE_TIMEOUT: &str = "capture:screencopy-timeout";
+const CALENDAR_REMINDER: &str = "cal:reminder";
+
+fn calendar_reminder_delay(fire: u64, now: SystemTime) -> Duration {
+    (std::time::UNIX_EPOCH + Duration::from_secs(fire))
+        .duration_since(now)
+        .unwrap_or_default()
+}
+
+fn due_calendar_notifications(
+    state: &AppState,
+    now: u64,
+    fired: &mut HashSet<ReminderKey>,
+) -> Vec<ShellAction> {
+    let mut actions = Vec::new();
+    if !state.config.calendar.enabled {
+        return actions;
+    }
+    let lead = state.config.calendar.reminder_lead_mins;
+    while let Some(rem) = next_reminder_fire(&state.calendar, now, lead, fired)
+        .filter(|rem| rem.fire_epoch_secs <= now)
+    {
+        fired.insert(rem.key);
+        let remaining = rem.start_epoch_secs.saturating_sub(now as i64);
+        actions.push(ShellAction::SendNotification {
+            app_name: "kaze-calendar".into(),
+            summary: rem.title,
+            transient: false,
+            body: match remaining {
+                ..=0 => "Calendar reminder".into(),
+                1..=59 => format!("Starts in {remaining}s"),
+                _ => format!("Starts in {}m", remaining / 60),
+            },
+        });
+    }
+    actions
+}
+
+fn internal_notification(
+    next_id: &mut u32,
+    app_name: String,
+    summary: String,
+    body: String,
+    transient: bool,
+) -> SystemEvent {
+    let id = 0x8000_0000 | *next_id;
+    *next_id = (id.wrapping_add(1)) & 0x7fff_ffff;
+    SystemEvent::NotificationReceived(NotificationItem {
+        id,
+        app_name,
+        summary,
+        body,
+        app_icon: String::new(),
+        urgency: NotificationUrgency::Normal,
+        actions: Vec::new(),
+        expire_timeout_ms: 3000,
+        resident: false,
+        transient,
+        sync_tag: None,
+        timestamp_epoch_secs: epoch_secs_now(),
+        progress_value: None,
+    })
+}
 
 fn epoch_secs_now() -> u64 {
     std::time::SystemTime::now()
@@ -129,6 +211,7 @@ impl Daemon {
         self.screentime
             .configure(&self.state.config.screentime, now);
         self.state.screentime = self.screentime.snapshot(now);
+        self.sync_calendar_watches();
         if let Some(ref sys) = self.sys {
             sys.send(SysCommand::ConfigureWeather {
                 cfg: self.state.config.weather.clone(),
@@ -141,6 +224,57 @@ impl Daemon {
         }
     }
 
+    fn sync_calendar_watches(&mut self) {
+        let Some(watcher) = &mut self.fs_watcher else {
+            return;
+        };
+        let cfg = &self.state.config.calendar;
+        let mut dirs = HashSet::new();
+        let mut targets = HashSet::new();
+        if cfg.enabled {
+            for path in cfg
+                .vdir_paths
+                .iter()
+                .map(|raw| kaze_sys::calendar::vdir_path(raw))
+            {
+                let Ok(path) = std::path::absolute(path) else {
+                    continue;
+                };
+                if path.is_dir() {
+                    dirs.insert(path.clone());
+                }
+                // Watch replacement of a vdir or creation of a missing path component too.
+                if let Some(parent) = path.ancestors().skip(1).find(|p| p.is_dir()) {
+                    dirs.insert(parent.to_path_buf());
+                }
+                targets.insert(path);
+            }
+        }
+        if let Ok(mut paths) = self.watch_targets.calendars.lock() {
+            *paths = targets;
+        }
+        for dir in self.calendar_watch_dirs.difference(&dirs) {
+            if !watcher.fixed.contains(dir) && self.watched_symlink_dir.as_ref() != Some(dir) {
+                let _ = watcher.watcher.unwatch(dir);
+            }
+        }
+        dirs.retain(|dir| {
+            watcher.fixed.contains(dir)
+                || self.watched_symlink_dir.as_ref() == Some(dir)
+                || watcher
+                    .watcher
+                    .watch(dir, RecursiveMode::NonRecursive)
+                    .is_ok()
+        });
+        self.calendar_watch_dirs = dirs;
+    }
+
+    fn calendar_sync_now(&self) {
+        if let Some(sys) = &self.sys {
+            sys.send(SysCommand::CalendarSyncNow);
+        }
+    }
+
     fn arm_next_calendar_reminder(&mut self) {
         let now = epoch_secs_now();
         let lead = self.state.config.calendar.reminder_lead_mins;
@@ -150,19 +284,12 @@ impl Daemon {
             if let Some(rem) =
                 next_reminder_fire(&self.state.calendar, now, lead, &self.fired_cal_reminders)
             {
-                if self.next_cal_reminder != Some(rem.fire_epoch_secs) {
-                    self.next_cal_reminder = Some(rem.fire_epoch_secs);
-                    let deadline = std::time::UNIX_EPOCH + Duration::from_secs(rem.fire_epoch_secs);
-                    let wait = deadline
-                        .duration_since(SystemTime::now())
-                        .unwrap_or_default();
-                    self.schedule_named_timer("cal:reminder".to_string(), wait);
-                }
+                let wait = calendar_reminder_delay(rem.fire_epoch_secs, SystemTime::now());
+                self.schedule_named_timer(CALENDAR_REMINDER.into(), wait);
                 return;
             }
         }
-        self.next_cal_reminder = None;
-        self.cancel_named_timer("cal:reminder");
+        self.cancel_named_timer(CALENDAR_REMINDER);
     }
 
     fn fire_hook(
@@ -700,29 +827,13 @@ impl Daemon {
         if matches!(&event, SystemEvent::TimerFired { id } if id == "kaze:solar") {
             self.state.nightlight_manual_override = false;
             self.sync_solar_schedule(true);
-        } else if matches!(&event, SystemEvent::TimerFired { id } if id == "cal:reminder") {
-            self.next_cal_reminder = None;
-            let now = epoch_secs_now();
-            let lead = self.state.config.calendar.reminder_lead_mins;
-            if self.state.config.calendar.enabled {
-                while let Some(rem) =
-                    next_reminder_fire(&self.state.calendar, now, lead, &self.fired_cal_reminders)
-                        .filter(|rem| rem.fire_epoch_secs <= now)
-                {
-                    self.fired_cal_reminders.insert(rem.key);
-                    let remaining = rem.start_epoch_secs.saturating_sub(now as i64);
-                    self.execute_actions(vec![ShellAction::SendNotification {
-                        app_name: "kaze-calendar".into(),
-                        summary: rem.title,
-                        transient: false,
-                        body: match remaining {
-                            ..=0 => "Calendar reminder".into(),
-                            1..=59 => format!("Starts in {remaining}s"),
-                            _ => format!("Starts in {}m", remaining / 60),
-                        },
-                    }]);
-                }
-            }
+        } else if matches!(&event, SystemEvent::TimerFired { id } if id == CALENDAR_REMINDER) {
+            let actions = due_calendar_notifications(
+                &self.state,
+                epoch_secs_now(),
+                &mut self.fired_cal_reminders,
+            );
+            self.execute_actions(actions);
             self.arm_next_calendar_reminder();
         }
         if self.state.cc_open && matches!(&event, SystemEvent::ClockTick(_)) {
@@ -1199,12 +1310,15 @@ impl Daemon {
                 ShellAction::RequestScreencopy { request_id, output } => {
                     // Commit capture-layer teardown before asking for new pixels.
                     self.sync_ui_surfaces(DirtyFlags::CAPTURE);
-                    // Hyprland's screencopy export scene is already in logical orientation.
+                    // Read Hyprland's current mode at capture time: output events may lag a rotation.
+                    let monitors = self.wm.backend.capture_monitors().unwrap_or_default();
                     let upright = self.state.compositor == WmKind::Hyprland;
-                    if let Err(err) =
-                        self.ui
-                            .request_screencopy(request_id, output.as_deref(), upright)
-                    {
+                    if let Err(err) = self.ui.request_screencopy(
+                        request_id,
+                        output.as_deref(),
+                        &monitors,
+                        upright,
+                    ) {
                         if let Some(resp) = self.pending_capture_reply.take() {
                             resp.send(&IpcResponse::err(err.clone()));
                         }
@@ -1231,25 +1345,14 @@ impl Daemon {
                     body,
                     transient,
                 } => {
-                    let id = 0x8000_0000 | self.next_internal_notification_id;
-                    self.next_internal_notification_id = (id.wrapping_add(1)) & 0x7fff_ffff;
-                    self.dispatch_system_event(SystemEvent::NotificationReceived(
-                        NotificationItem {
-                            id,
-                            app_name,
-                            summary,
-                            body,
-                            app_icon: String::new(),
-                            urgency: NotificationUrgency::Normal,
-                            actions: Vec::new(),
-                            expire_timeout_ms: 3000,
-                            resident: false,
-                            transient,
-                            sync_tag: None,
-                            timestamp_epoch_secs: epoch_secs_now(),
-                            progress_value: None,
-                        },
-                    ));
+                    let event = internal_notification(
+                        &mut self.next_internal_notification_id,
+                        app_name,
+                        summary,
+                        body,
+                        transient,
+                    );
+                    self.dispatch_system_event(event);
                 }
                 ShellAction::RequestWindowPreviews {
                     request_id,
@@ -1326,11 +1429,7 @@ impl Daemon {
                     let st = self.screentime.reset(Instant::now());
                     self.dispatch_system_event(SystemEvent::ScreenTimeUpdated(st));
                 }
-                ShellAction::CalendarSyncNow => {
-                    if let Some(ref sys) = self.sys {
-                        sys.send(SysCommand::CalendarSyncNow);
-                    }
-                }
+                ShellAction::CalendarSyncNow => self.calendar_sync_now(),
             }
         }
     }
@@ -2193,7 +2292,11 @@ impl Daemon {
                 }
             }
             "reload" => match self.reload_config() {
-                Ok(()) => IpcResponse::ok("reloaded"),
+                Ok(()) => {
+                    self.sync_calendar_watches();
+                    self.calendar_sync_now();
+                    IpcResponse::ok("reloaded")
+                }
                 Err(err) => IpcResponse::err(err),
             },
             "layout-set" => {
@@ -2842,17 +2945,27 @@ impl Daemon {
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .filter(|dir| config_parent.as_ref() != Some(dir));
 
-        if let Ok(mut guard) = self.watched_config_target.lock() {
+        if let Ok(mut guard) = self.watch_targets.config_symlink.lock() {
             *guard = new_target;
         }
 
         if self.watched_symlink_dir != new_dir {
             if let Some(ref mut watcher) = self.fs_watcher {
                 if let Some(old_dir) = self.watched_symlink_dir.take() {
-                    let _ = watcher.unwatch(&old_dir);
+                    if !watcher.fixed.contains(&old_dir)
+                        && !self.calendar_watch_dirs.contains(&old_dir)
+                    {
+                        let _ = watcher.watcher.unwatch(&old_dir);
+                    }
                 }
                 if let Some(ref dir) = new_dir {
-                    if watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
+                    if watcher.fixed.contains(dir)
+                        || self.calendar_watch_dirs.contains(dir)
+                        || watcher
+                            .watcher
+                            .watch(dir, RecursiveMode::NonRecursive)
+                            .is_ok()
+                    {
                         self.watched_symlink_dir = Some(dir.clone());
                     }
                 }
@@ -2954,7 +3067,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     let backlight_dir = backlight::discover_device();
     let app_dirs = launcher_desktop::existing_watch_dirs();
     let (fs_tx, fs_rx) = channel::channel::<WatchNotice>();
-    let watched_config_target: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let watch_targets = Arc::new(WatchTargets::default());
     let plugin_store = PluginStore::from_env()
         .and_then(|store| {
             store.prepare()?;
@@ -2968,7 +3081,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         &app_dirs,
         plugin_store.as_ref().map(PluginStore::root),
         fs_tx,
-        Arc::clone(&watched_config_target),
+        Arc::clone(&watch_targets),
     );
 
     // Single background `tokio` current_thread runtime for D-Bus + native pipewire-pulse (1 thread).
@@ -3086,7 +3199,8 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         sys: sys_handle,
         fs_watcher,
         watched_symlink_dir: None,
-        watched_config_target,
+        watch_targets,
+        calendar_watch_dirs: HashSet::new(),
         children: Vec::new(),
         active_lock_pid: None,
         lock_spawn_pending: false,
@@ -3097,7 +3211,6 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         hook_depth: kaze_sys::hooks::inherited_depth(),
         screentime,
         screentime_idle: false,
-        next_cal_reminder: None,
         fired_cal_reminders: HashSet::new(),
         next_internal_notification_id: 0,
     };
@@ -3182,7 +3295,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
                             .zip(kaze_sys::pulse_native::pulse_socket_path())
                         {
                             if let Some(dir) = socket.parent().filter(|d| d.is_dir()) {
-                                let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
+                                let _ = watcher.watch_fixed(dir, RecursiveMode::NonRecursive);
                             }
                         }
                         if let Some(sys) = &daemon.sys {
@@ -3190,6 +3303,12 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
                         }
                     }
                     WatchNotice::Plugins => daemon.schedule_plugin_refresh(),
+                    WatchNotice::Calendar => {
+                        daemon.sync_calendar_watches();
+                        if let Some(sys) = &daemon.sys {
+                            sys.send(SysCommand::CalendarLocalChanged);
+                        }
+                    }
                     WatchNotice::Applications => {
                         daemon.dispatch_system_event(SystemEvent::ApplicationsChanged);
                     }
@@ -3252,8 +3371,8 @@ fn start_shared_watcher(
     app_dirs: &[PathBuf],
     plugin_dir: Option<&Path>,
     tx: channel::Sender<WatchNotice>,
-    watched_config_target: Arc<Mutex<Option<PathBuf>>>,
-) -> Option<RecommendedWatcher> {
+    targets: Arc<WatchTargets>,
+) -> Option<SharedWatcher> {
     let config_parent = config_path.parent().map(Path::to_path_buf);
     if let Some(ref parent) = config_parent {
         let _ = fs::create_dir_all(parent);
@@ -3289,7 +3408,18 @@ fn start_shared_watcher(
             if !relevant_kind {
                 return;
             }
-            let symlink_target = watched_config_target.lock().ok().and_then(|g| g.clone());
+            if targets.calendars.lock().is_ok_and(|dirs| {
+                ev.paths.iter().any(|path| {
+                    dirs.iter().any(|dir| {
+                        dir.starts_with(path)
+                            || (path.parent() == Some(dir.as_path())
+                                && path.extension().is_some_and(|ext| ext == "ics"))
+                    })
+                })
+            }) {
+                let _ = tx.send(WatchNotice::Calendar);
+            }
+            let symlink_target = targets.config_symlink.lock().ok().and_then(|g| g.clone());
             for path in &ev.paths {
                 if audio_socket
                     .as_deref()
@@ -3346,41 +3476,109 @@ fn start_shared_watcher(
                 }
             }
         }) {
-            Ok(w) => w,
+            Ok(watcher) => SharedWatcher {
+                watcher,
+                fixed: HashSet::new(),
+            },
             Err(err) => {
                 eprintln!("kaze-shell: failed initializing shared notify watcher: {err}");
                 return None;
             }
         };
-
     if let Some(ref parent) = config_parent {
-        if let Err(err) = watcher.watch(parent, RecursiveMode::NonRecursive) {
+        if let Err(err) = watcher.watch_fixed(parent, RecursiveMode::NonRecursive) {
             eprintln!("kaze-shell: failed watching {}: {err}", parent.display());
         }
     }
     if let Some(ref sp) = settings_parent {
         if config_parent.as_ref() != Some(sp) {
-            if let Err(err) = watcher.watch(sp, RecursiveMode::NonRecursive) {
+            if let Err(err) = watcher.watch_fixed(sp, RecursiveMode::NonRecursive) {
                 eprintln!("kaze-shell: failed watching {}: {err}", sp.display());
             }
         }
     }
     if let Some(bl_dir) = backlight_dir {
-        let _ = watcher.watch(bl_dir, RecursiveMode::NonRecursive);
+        let _ = watcher.watch_fixed(bl_dir, RecursiveMode::NonRecursive);
     }
     if let Some(dir) = audio_path.as_deref().and_then(Path::parent) {
         if let Some(runtime) = dir.parent() {
-            let _ = watcher.watch(runtime, RecursiveMode::NonRecursive);
+            let _ = watcher.watch_fixed(runtime, RecursiveMode::NonRecursive);
         }
         if dir.is_dir() {
-            let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
+            let _ = watcher.watch_fixed(dir, RecursiveMode::NonRecursive);
         }
     }
     for dir in app_dirs {
-        let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
+        let _ = watcher.watch_fixed(dir, RecursiveMode::NonRecursive);
     }
     if let Some(dir) = plugin_dir {
-        let _ = watcher.watch(dir, RecursiveMode::Recursive);
+        let _ = watcher.watch_fixed(dir, RecursiveMode::Recursive);
     }
     Some(watcher)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaze_sys::calendar::load_vdir_events;
+
+    #[test]
+    fn offline_zero_minute_display_alarm_arms_one_shot_and_reaches_notification_history() {
+        let dir =
+            std::env::temp_dir().join(format!("kaze-offline-reminder-{}", std::process::id()));
+        fs::create_dir(&dir).expect("private vdir");
+        let config = Config::parse_toml(&format!(
+            "offline_mode = true\n[calendar]\nvdir_paths = [{:?}]\n",
+            dir.display().to_string(),
+        ))
+        .expect("calendar config");
+        let mut state = AppState::new(config);
+        assert!(state.offline_mode);
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meeting\r\nSUMMARY:Standup\r\n\
+            DTSTART:20300608T101500Z\r\nBEGIN:VALARM\r\nTRIGGER:-PT0M\r\nACTION:DISPLAY\r\n\
+            END:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        fs::write(dir.join("meeting.ics"), ics).expect("local ICS");
+        state.calendar.events = load_vdir_events(&dir, "vdir:0", 10).expect("read calendar");
+        let fire = u64::try_from(state.calendar.events[0].start_epoch_secs).expect("future date");
+        assert_eq!(state.calendar.events[0].alarm_epoch_secs, Some(fire as i64));
+        let mut fired = HashSet::new();
+        assert!(due_calendar_notifications(&state, fire - 1, &mut fired).is_empty());
+        let next = next_reminder_fire(&state.calendar, fire - 1, 10, &fired).expect("one alarm");
+        assert_eq!(next.fire_epoch_secs, fire);
+
+        let mut event_loop = EventLoop::<AppState>::try_new().expect("headless calloop loop");
+        let mut center = NotifyExtension::new();
+        let mut next_id = 0;
+        let clock = std::time::UNIX_EPOCH + Duration::from_millis(fire * 1000 - 5);
+        let delay = calendar_reminder_delay(next.fire_epoch_secs, clock);
+        assert_eq!(delay, Duration::from_millis(5));
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(delay), move |_, _, state| {
+                for action in due_calendar_notifications(state, fire, &mut fired) {
+                    let ShellAction::SendNotification {
+                        app_name,
+                        summary,
+                        body,
+                        transient,
+                    } = action
+                    else {
+                        panic!("calendar reminders only enqueue notifications");
+                    };
+                    let event =
+                        internal_notification(&mut next_id, app_name, summary, body, transient);
+                    center.on_event(&event, &mut ShellContext::new(state));
+                }
+                assert!(next_reminder_fire(&state.calendar, fire, 10, &fired).is_none());
+                TimeoutAction::Drop
+            })
+            .expect("register one shot");
+        event_loop
+            .dispatch(Duration::from_secs(1), &mut state)
+            .expect("fire one shot");
+        assert_eq!(state.notification_history.len(), 1);
+        assert_eq!(state.notification_history[0].summary, "Standup");
+        assert_eq!(state.notification_history[0].app_name, "kaze-calendar");
+        fs::remove_dir_all(dir).expect("test cleanup");
+    }
 }

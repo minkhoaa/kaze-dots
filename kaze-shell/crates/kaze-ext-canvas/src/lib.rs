@@ -2,6 +2,7 @@
 
 pub mod render;
 
+use kaze_core::surface::CANVAS_EDIT_PREFIX as EDIT_ID_PREFIX;
 use kaze_core::{
     snap_rotation_15, Anchor, AppState, CanvasLayer, CanvasWidget, CanvasWidgetKind, Color,
     DirtyFlags, EdgeInsets, HitTarget, IpcResult, KazeExtension, KeyModifiers, KeyboardMode, Layer,
@@ -13,7 +14,6 @@ use std::collections::{BTreeSet, HashMap};
 pub use render::{render_lockscreen_widgets, render_widget_group, CanvasPalette, ImageCache};
 
 const DESKTOP_ID_PREFIX: &str = "canvas:desktop:";
-const EDIT_ID_PREFIX: &str = "canvas:edit:";
 const SYSMON_OWNER: &str = "canvas";
 const SMART_SNAP_THRESHOLD: f32 = 6.0;
 const KEY_ESCAPE: u32 = 0xff1b;
@@ -109,6 +109,7 @@ pub struct CanvasExtension {
     drag: Option<DragMode>,
     modifiers: KeyModifiers,
     guides: HashMap<String, Vec<GuideLine>>,
+    edit_sizes: HashMap<String, (u32, u32)>,
     cache: ImageCache,
     cached_specs: Vec<SurfaceSpec>,
     sysmon_subscribed: bool,
@@ -132,6 +133,7 @@ impl CanvasExtension {
             drag: None,
             modifiers: KeyModifiers::default(),
             guides: HashMap::new(),
+            edit_sizes: HashMap::new(),
             cache: ImageCache::default(),
             cached_specs: Vec::new(),
             sysmon_subscribed: false,
@@ -350,6 +352,8 @@ impl CanvasExtension {
         if !open {
             self.finish_drag(ctx);
             self.guides.clear();
+            self.edit_sizes.clear();
+            self.modifiers = KeyModifiers::default();
         }
         self.rebuild_and_sync(ctx);
     }
@@ -522,8 +526,12 @@ impl CanvasExtension {
         state: &AppState,
     ) -> SurfaceSpec {
         let pal = CanvasPalette::from_state(state);
-        let ow = out.width.max(320) as f32;
-        let oh = out.height.max(240) as f32;
+        let (width, height) = self
+            .edit_sizes
+            .get(&out.name)
+            .copied()
+            .unwrap_or((out.width.max(1) as u32, out.height.max(1) as u32));
+        let (ow, oh) = (width as f32, height as f32);
         let mut commands = Vec::new();
         let mut hit_targets = Vec::new();
 
@@ -685,8 +693,9 @@ impl CanvasExtension {
             keyboard_interactivity: KeyboardMode::Exclusive,
             anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
             exclusive_zone: -1,
-            width: out.width.max(1) as u32,
-            height: out.height.max(1) as u32,
+            // Let the compositor size the layer in logical coordinates even during a mode switch.
+            width: 0,
+            height: 0,
             margin: EdgeInsets::default(),
             corner_radius: 0.0,
             background: Color::TRANSPARENT,
@@ -708,10 +717,16 @@ impl CanvasExtension {
             1.0
         };
         let smart = state.config.canvas.smart_guides;
-        let out_size = state
-            .outputs
+        let out_size = self
+            .edit_sizes
             .get(output)
-            .map(|o| (o.width as f32, o.height as f32))
+            .map(|&(w, h)| (w as f32, h as f32))
+            .or_else(|| {
+                state
+                    .outputs
+                    .get(output)
+                    .map(|o| (o.width as f32, o.height as f32))
+            })
             .unwrap_or((1920.0, 1080.0));
         let mid = state.monitor_id(output);
         let is_primary = primary_output_name(state).as_deref() == Some(output);
@@ -996,9 +1011,29 @@ impl KazeExtension for CanvasExtension {
                     DirtyFlags::NONE
                 }
             }
+            SystemEvent::OutputRemoved { name } => {
+                self.edit_sizes.remove(name);
+                self.rebuild_and_sync(ctx);
+                DirtyFlags::CANVAS
+            }
+            SystemEvent::SurfaceResized {
+                surface_id,
+                width,
+                height,
+            } if self.edit_mode && surface_id.starts_with(EDIT_ID_PREFIX) => {
+                self.edit_sizes
+                    .insert(surface_id[EDIT_ID_PREFIX.len()..].into(), (*width, *height));
+                self.rebuild_surfaces(ctx.state);
+                DirtyFlags::CANVAS
+            }
+            SystemEvent::SurfaceClosed { surface_id }
+                if self.edit_mode && surface_id.starts_with(EDIT_ID_PREFIX) =>
+            {
+                self.set_edit_mode(false, ctx);
+                DirtyFlags::CANVAS
+            }
             SystemEvent::OutputAdded(_)
             | SystemEvent::OutputUpdated(_)
-            | SystemEvent::OutputRemoved { .. }
             | SystemEvent::CompositorSynced { .. }
             | SystemEvent::FocusedMonitorChanged { .. }
             | SystemEvent::ThemeChanged(_) => {
@@ -1124,7 +1159,10 @@ impl KazeExtension for CanvasExtension {
                 button,
                 x,
                 y,
-            } if surface_id.starts_with(EDIT_ID_PREFIX) && *button == PointerButton::Left => {
+            } if self.edit_mode
+                && surface_id.starts_with(EDIT_ID_PREFIX)
+                && *button == PointerButton::Left =>
+            {
                 let output = surface_id
                     .strip_prefix(EDIT_ID_PREFIX)
                     .unwrap_or("")
@@ -1228,7 +1266,9 @@ impl KazeExtension for CanvasExtension {
                     DirtyFlags::NONE
                 }
             }
-            SystemEvent::KeyInput { surface_id, key } if surface_id.starts_with(EDIT_ID_PREFIX) => {
+            SystemEvent::KeyInput { surface_id, key }
+                if self.edit_mode && surface_id.starts_with(EDIT_ID_PREFIX) =>
+            {
                 self.modifiers = key.modifiers;
                 if !key.pressed {
                     return DirtyFlags::NONE;
@@ -1515,7 +1555,7 @@ fn render_edit_toolbar(
         ("edit:tb:del", "Del".into(), has_sel),
         ("edit:tb:done", "Done".into(), true),
     ];
-    let btn_w = 68.0f32;
+    let btn_w = (screen_w - 32.0).clamp(1.0, 68.0);
     let gap = 6.0f32;
     let max_fit = ((screen_w - 32.0) / (btn_w + gap)).floor().max(1.0) as usize;
     if items.len() > max_fit {
@@ -1524,7 +1564,7 @@ fn render_edit_toolbar(
         items.extend(done);
     }
     let bar_w = (items.len() as f32) * (btn_w + gap) + 14.0;
-    let bar_x = ((screen_w - bar_w) * 0.5).max(8.0);
+    let bar_x = (screen_w - bar_w - 8.0).max(0.0);
     let bar_y = 10.0f32;
     commands.push(PaintCmd::RoundedRect {
         rect: Rect::new(bar_x, bar_y, bar_w, 38.0),
@@ -1720,6 +1760,7 @@ mod tests {
             width: 1920,
             height: 1080,
             scale: 1.0,
+            transform: None,
             focused: true,
             disabled: false,
             active_workspace_id: 1,
@@ -1794,47 +1835,93 @@ mod tests {
     }
 
     #[test]
-    fn enter_and_done_close_canvas_edit_on_small_outputs() {
+    fn return_keypad_enter_and_top_right_done_save_and_remove_edit_layers() {
+        let id = "canvas:edit:DP-1";
+        for key in [Some(KEY_ENTER), Some(KEY_KP_ENTER), None] {
+            let mut state = base_state();
+            state.config.canvas.widgets.push(CanvasWidget {
+                id: "note".into(),
+                x: 80.0,
+                y: 128.0,
+                ..Default::default()
+            });
+            let mut ctx = ShellContext::new(&mut state);
+            let mut ext = CanvasExtension::new();
+            ext.on_init(&mut ctx);
+            ext.on_ipc("canvas-edit-open", &[], &mut ctx);
+            let spec = &ext.surfaces()[0];
+            assert_eq!(spec.keyboard_interactivity, KeyboardMode::Exclusive);
+            assert_eq!((spec.width, spec.height), (0, 0));
+            ext.on_event(
+                &SystemEvent::SurfaceResized {
+                    surface_id: id.into(),
+                    width: 640,
+                    height: 1080,
+                },
+                &mut ctx,
+            );
+            ext.on_event(
+                &SystemEvent::PointerClickAt {
+                    surface_id: id.into(),
+                    target_id: "edit:widget:note".into(),
+                    button: PointerButton::Left,
+                    x: 90.0,
+                    y: 140.0,
+                },
+                &mut ctx,
+            );
+            ext.on_event(
+                &SystemEvent::PointerMotion {
+                    surface_id: id.into(),
+                    x: 170.0,
+                    y: 140.0,
+                },
+                &mut ctx,
+            );
+            ctx.actions.clear();
+            let event = if let Some(keysym) = key {
+                SystemEvent::KeyInput {
+                    surface_id: id.into(),
+                    key: KeyEvent {
+                        keysym,
+                        utf8: None,
+                        modifiers: Default::default(),
+                        pressed: true,
+                    },
+                }
+            } else {
+                let (x, y) = (640.0 - 40.0, 30.0);
+                let spec = &ext.surfaces()[0];
+                let hit = spec
+                    .hit_targets
+                    .iter()
+                    .find(|hit| hit.rect.contains(x, y))
+                    .expect("top-right control");
+                assert_eq!(hit.id, "edit:tb:done");
+                SystemEvent::PointerClickAt {
+                    surface_id: id.into(),
+                    target_id: hit.id.clone(),
+                    button: PointerButton::Left,
+                    x,
+                    y,
+                }
+            };
+            assert_eq!(ext.on_event(&event, &mut ctx), DirtyFlags::CANVAS);
+            assert!(!ext.is_edit_mode());
+            assert_eq!(ext.surfaces().len(), 1); // The desktop widget layer remains.
+            assert!(!ext.surfaces()[0].id.starts_with(EDIT_ID_PREFIX));
+            assert!(ctx.actions.iter().any(|action| matches!(action,
+                ShellAction::PersistCanvasWidgets(widgets) if widgets[0].x == 160.0
+            )));
+        }
+    }
+
+    #[test]
+    fn lock_closes_edit_mode_until_the_session_unlocks() {
         let mut state = base_state();
-        state.outputs.get_mut("DP-1").expect("test output").width = 640;
         let mut ctx = ShellContext::new(&mut state);
         let mut ext = CanvasExtension::new();
         ext.on_init(&mut ctx);
-        ext.on_ipc("canvas-edit-open", &[], &mut ctx);
-        ext.on_event(
-            &SystemEvent::KeyInput {
-                surface_id: "canvas:edit:DP-1".into(),
-                key: KeyEvent {
-                    keysym: KEY_ENTER,
-                    utf8: None,
-                    modifiers: Default::default(),
-                    pressed: true,
-                },
-            },
-            &mut ctx,
-        );
-        assert!(ext.surfaces().is_empty());
-
-        ext.on_ipc("canvas-edit-open", &[], &mut ctx);
-        let done = ext.surfaces()[0]
-            .hit_targets
-            .iter()
-            .find(|target| target.id == "edit:tb:done")
-            .expect("Done stays visible")
-            .clone();
-        ext.on_event(
-            &SystemEvent::PointerClickAt {
-                surface_id: "canvas:edit:DP-1".into(),
-                target_id: done.id,
-                button: PointerButton::Left,
-                x: done.rect.x + 1.0,
-                y: done.rect.y + 1.0,
-            },
-            &mut ctx,
-        );
-        assert!(ext.surfaces().is_empty());
-        assert!(!ext.is_edit_mode());
-
         ext.on_ipc("canvas-edit-open", &[], &mut ctx);
         ctx.state.session_locked = true;
         ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);

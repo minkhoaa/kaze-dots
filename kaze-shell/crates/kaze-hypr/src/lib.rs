@@ -84,6 +84,7 @@ struct RawMonitor {
     width: i32,
     height: i32,
     scale: f32,
+    transform: Option<u32>,
     focused: bool,
     disabled: bool,
     #[serde(rename = "activeWorkspace")]
@@ -268,21 +269,8 @@ pub fn format_layout_geometry_batch(geom: &HyprGeometrySpec) -> String {
     )
 }
 
-pub fn parse_snapshot(
-    monitors_json: &str,
-    workspaces_json: &str,
-    active_ws_json: &str,
-) -> Result<HyprSnapshot, HyprError> {
-    let raw_monitors: Vec<RawMonitor> = serde_json::from_str(monitors_json)?;
-    let raw_workspaces: Vec<RawWorkspace> = serde_json::from_str(workspaces_json)?;
-    let active_ref: RawWorkspaceRef = serde_json::from_str(active_ws_json).unwrap_or_default();
-
-    let focused_monitor = raw_monitors
-        .iter()
-        .find(|m| m.focused && !m.name.is_empty())
-        .map(|m| m.name.clone());
-
-    let monitors: Vec<MonitorState> = raw_monitors
+fn parse_monitors(raw: &str) -> Result<Vec<MonitorState>, HyprError> {
+    Ok(serde_json::from_str::<Vec<RawMonitor>>(raw)?
         .into_iter()
         .map(|m| MonitorState {
             id: m.id,
@@ -293,11 +281,27 @@ pub fn parse_snapshot(
             width: m.width,
             height: m.height,
             scale: if m.scale > 0.0 { m.scale } else { 1.0 },
+            transform: m.transform.filter(|&transform| transform <= 7),
             focused: m.focused,
             disabled: m.disabled,
             active_workspace_id: m.active_workspace.id,
         })
-        .collect();
+        .collect())
+}
+
+pub fn parse_snapshot(
+    monitors_json: &str,
+    workspaces_json: &str,
+    active_ws_json: &str,
+) -> Result<HyprSnapshot, HyprError> {
+    let monitors = parse_monitors(monitors_json)?;
+    let raw_workspaces: Vec<RawWorkspace> = serde_json::from_str(workspaces_json)?;
+    let active_ref: RawWorkspaceRef = serde_json::from_str(active_ws_json).unwrap_or_default();
+
+    let focused_monitor = monitors
+        .iter()
+        .find(|m| m.focused && !m.name.is_empty())
+        .map(|m| m.name.clone());
 
     let mut workspaces: Vec<WorkspaceState> = raw_workspaces
         .into_iter()
@@ -690,7 +694,7 @@ mod tests {
 
     #[test]
     fn parses_loose_json_with_unknown_and_missing_fields() {
-        let monitors = r#"[{"id":0,"name":"Virtual-1","width":1920,"height":1080,"focused":true,"activeWorkspace":{"id":2,"name":"2"},"futureField":{"nested":[1,2,3]}}]"#;
+        let monitors = r#"[{"id":0,"name":"Virtual-1","width":1920,"height":1080,"transform":1,"focused":true,"activeWorkspace":{"id":2,"name":"2"},"futureField":{"nested":[1,2,3]}}]"#;
         let workspaces = r#"[{"id":1,"name":"1","monitor":"Virtual-1","windows":2,"brandNewFlag":true},{"id":2,"name":"2","monitor":"Virtual-1"}]"#;
         let active = r#"{"id":2,"name":"2","unknown":42}"#;
 
@@ -698,6 +702,7 @@ mod tests {
         assert_eq!(snap.monitors.len(), 1);
         assert_eq!(snap.monitors[0].name, "Virtual-1");
         assert_eq!(snap.monitors[0].scale, 1.0);
+        assert_eq!(snap.monitors[0].transform, Some(1));
         assert_eq!(snap.active_workspace_id, 2);
         assert_eq!(snap.workspaces.len(), 2);
         assert_eq!(snap.workspaces[1].windows, 0);
