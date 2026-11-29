@@ -159,6 +159,7 @@ pub async fn run_logind_task(
     let mut refresh = true;
 
     let mut sleep_fd = acquire_sleep_delay_inhibit(&conn).await;
+    let mut preparing_for_sleep = false;
     let mut sleep_stream = mgr.receive_signal("PrepareForSleep").await.ok();
 
     let session_path = resolve_active_session(&conn).await.map(|(_, p)| p);
@@ -180,7 +181,9 @@ pub async fn run_logind_task(
     loop {
         tokio::select! {
             cmd = cmds.recv() => match cmd {
-                Some(LogindCommand::ReleaseSleepInhibitor) => sleep_fd = None,
+                // A late acknowledgement must not drop the inhibitor rearmed on resume.
+                Some(LogindCommand::ReleaseSleepInhibitor) if preparing_for_sleep => sleep_fd = None,
+                Some(LogindCommand::ReleaseSleepInhibitor) => {},
                 Some(LogindCommand::RefreshPowerCapabilities) => refresh = true,
                 None => break,
             },
@@ -201,6 +204,7 @@ pub async fn run_logind_task(
             } => {
                 if let Some(msg) = ev {
                     if let Ok((sleeping,)) = msg.body().deserialize::<(bool,)>() {
+                        preparing_for_sleep = sleeping;
                         let _ = event_tx.send(SystemEvent::PrepareForSleep(sleeping));
                         if !sleeping && sleep_fd.is_none() {
                             sleep_fd = acquire_sleep_delay_inhibit(&conn).await;

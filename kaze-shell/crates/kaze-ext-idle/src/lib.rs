@@ -234,17 +234,22 @@ impl KazeExtension for IdleExtension {
                         new: None,
                         value: None,
                     });
-                    ctx.push_action(ShellAction::LockSession);
                     ctx.push_action(ShellAction::ScheduleTimer {
                         id: TIMER_SLEEP_LOCK_FAILSAFE.into(),
                         after_ms: 3000,
                     });
+                    ctx.push_action(ShellAction::LockSession);
                 } else {
                     ctx.push_action(ShellAction::ReleaseSleepInhibitor);
                 }
                 DirtyFlags::NONE
             }
             SystemEvent::PrepareForSleep(false) => {
+                if std::mem::take(&mut self.waiting_sleep_lock) {
+                    ctx.push_action(ShellAction::CancelTimer {
+                        id: TIMER_SLEEP_LOCK_FAILSAFE.into(),
+                    });
+                }
                 self.restore_after_resume(ctx);
                 DirtyFlags::NONE
             }
@@ -404,5 +409,24 @@ mod tests {
         ctx.actions.clear();
         ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
         assert!(ctx.actions.contains(&ShellAction::ReleaseSleepInhibitor));
+
+        ext.on_event(&SystemEvent::LockWorkerExited, &mut ctx);
+        ext.on_event(&SystemEvent::PrepareForSleep(false), &mut ctx);
+        ctx.actions.clear();
+        ext.on_event(&SystemEvent::PrepareForSleep(true), &mut ctx);
+        assert!(ctx.actions.contains(&ShellAction::LockSession));
+        assert!(!ctx.actions.contains(&ShellAction::ReleaseSleepInhibitor));
+        ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
+        assert!(ctx.actions.contains(&ShellAction::ReleaseSleepInhibitor));
+
+        // A resume before lock commit cancels the old failsafe, not the next inhibitor.
+        ext.on_event(&SystemEvent::PrepareForSleep(true), &mut ctx);
+        ctx.actions.clear();
+        ext.on_event(&SystemEvent::PrepareForSleep(false), &mut ctx);
+        assert!(ctx.actions.contains(&ShellAction::CancelTimer {
+            id: TIMER_SLEEP_LOCK_FAILSAFE.into(),
+        }));
+        ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
+        assert!(!ctx.actions.contains(&ShellAction::ReleaseSleepInhibitor));
     }
 }
