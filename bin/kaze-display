@@ -57,7 +57,7 @@ Commands:
   external [--no-confirm]    External monitor only (15s auto-revert unless --no-confirm)
   internal                   Laptop monitor only (disable external screen)
   auto                       Reset physical monitors to auto
-  present [ws_id]            Present workspace on external monitor (hides bar, sets DND)
+  present [ws_id]            Present on an external or sole output (hides bar, sets DND)
   toggle-control             Control presented HDMI workspace or kaze-share on laptop
   toggle-virtual-control     Control kaze-share directly (fullscreen wl-mirror + focus)
   stop-present               Stop presentation and restore bar/DND
@@ -631,13 +631,14 @@ end
 
 local function enable_managed_dnd(state)
     local cur = shell_dnd_status()
-    if cur == "off" and os.execute("kaze-shell msg dnd-on >/dev/null 2>&1") then
-        state.dnd_managed = true
-        state.dnd_was_active = false
-    elseif cur == "on" and not state.dnd_managed then
-        state.dnd_managed = true
-        state.dnd_was_active = true
+    if cur ~= "on" and (cur ~= "off" or not os.execute("kaze-shell msg dnd-on >/dev/null 2>&1")) then
+        return false
     end
+    if not state.dnd_managed then
+        state.dnd_managed = true
+        state.dnd_was_active = (cur == "on")
+    end
+    return true
 end
 
 local function restore_dnd_if_managed(state)
@@ -1435,15 +1436,19 @@ if not internal and sharing then
     internal, externals = display.pick_roles(monitors, true)
 end
 local primary_phys = display.pick_primary_enabled(internal, externals)
+local targets = externals
+if presenting and display.can_present_in_place(monitors, internal) then
+    targets = { internal }
+end
 local target_ext = nil
 if type(target_override) == "string" and target_override ~= "" then
-    target_ext = find_monitor_by_name(externals, target_override)
+    target_ext = find_monitor_by_name(targets, target_override)
     if not target_ext and presenting then
         io.stderr:write("kaze-display: external monitor not found: " .. target_override .. "\n")
         os.exit(1)
     end
 end
-target_ext = target_ext or externals[1]
+target_ext = target_ext or targets[1]
 
 local function run_present(ws_arg, ext_mon)
     if not ext_mon then
@@ -1473,6 +1478,21 @@ local function run_present(ws_arg, ext_mon)
         existing_ws = get_workspaces_and_clients()
     end
 
+    local was_mirror = (state.mode == "mirror" or state.control_on_laptop == true)
+    local woke_disabled_output = (ext_mon.disabled == true) or (internal ~= nil and internal.disabled == true)
+    local plan, err = display.plan("present", monitors, {
+        target = ext_mon.name,
+        was_mirror = was_mirror,
+    })
+    if not plan then
+        io.stderr:write("kaze-display: " .. tostring(err) .. "\n")
+        os.exit(1)
+    end
+    local had_dnd = state.dnd_managed
+    if not enable_managed_dnd(state) then
+        io.stderr:write("kaze-display: could not enable DND; presentation not started\n")
+        os.exit(1)
+    end
     if state.mirror_pid then
         stop_verified_pid(state.mirror_pid, "wl-mirror")
         state.mirror_pid = nil
@@ -1485,19 +1505,14 @@ local function run_present(ws_arg, ext_mon)
         state.preview_pid = nil
         state.preview_target = nil
     end
-    local was_mirror = (state.mode == "mirror" or state.control_on_laptop == true)
-    local woke_disabled_output = (ext_mon.disabled == true) or (internal ~= nil and internal.disabled == true)
     state.control_on_laptop = nil
     state.saved_laptop_workspace = nil
-    local plan, err = display.plan("present", monitors, {
-        target = ext_mon.name,
-        was_mirror = was_mirror,
-    })
-    if not plan then
-        io.stderr:write("kaze-display: " .. tostring(err) .. "\n")
-        os.exit(1)
-    end
-    if not apply_plan(plan, state, internal or primary_phys, "present", monitors) then
+    if ext_mon == internal then
+        ensure_dpms_awake(monitors)
+    elseif not apply_plan(plan, state, internal or primary_phys, "present", monitors) then
+        if not had_dnd then
+            restore_dnd_if_managed(state)
+        end
         os.exit(1)
     end
     if woke_disabled_output then
@@ -1521,7 +1536,6 @@ local function run_present(ws_arg, ext_mon)
         state.virtual_workspace = replacement_ws
     end
     hide_bar_on(state, ext_mon.name)
-    enable_managed_dnd(state)
     set_edge_to_edge_workspace(ws_id, "kaze-present-edge", ext_mon.name)
     move_workspace_to_monitor(ws_id, ext_mon.name, internal or primary_phys, existing_ws)
     state.mode = "present"
@@ -1622,7 +1636,7 @@ local function run_toggle_control()
         os.exit(1)
     end
     local ext_mon = (state.external_monitor and find_monitor_by_name(externals, state.external_monitor)) or target_ext
-    if not ext_mon or not internal then
+    if not ext_mon or not internal or ext_mon == internal then
         io.stderr:write("kaze-display: external and internal monitors are required\n")
         notify("Control toggle skipped", "External monitor not connected", "normal")
         os.exit(1)
@@ -1744,7 +1758,7 @@ local function run_stop_present(is_mirror_stop)
     restore_dnd_if_managed(state)
     state.present_workspace = nil
     if state.mode == "present" or state.mode == "mirror" or state.mode == "mirror-scaled" then
-        state.mode = (ext_mon ~= nil) and "extend-right" or (state.virtual_monitor and "virtual-share" or nil)
+        state.mode = (ext_mon ~= nil and ext_mon ~= internal) and "extend-right" or (state.virtual_monitor and "virtual-share" or nil)
     end
     save_state(state)
     refresh_present_indicator(state)

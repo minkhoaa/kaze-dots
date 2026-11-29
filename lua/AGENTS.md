@@ -21,9 +21,9 @@
   screencopy in the Wayland shell, not another screenshot process.
 - Publish display and recorder changes when they occur (e.g. `kaze-shell msg display-status idle`), not from a watcher.
   Restore presentation bars on the recorded outputs; do not change the `kaze-share` bar's visibility.
-  Take DND ownership only after reading its prior state; undo DND only if the display operation enabled it.
-  A manual presentation can target headless outputs other than `kaze-share`; don't open an automatic
-  hotplug menu for them.
+  Acquire DND before presenting; keep its original state across workspace changes and only release DND the display operation owns.
+  A manual presentation can use a sole output in place or target a headless output other than
+  `kaze-share`; don't open an automatic hotplug menu for headless outputs.
 - Keep session ownership checks in [kaze.session](kaze/session.lua): a stale compositor must not stop
   another session's target or clear its activation environment. Lock via `kaze-shell msg lock` before the logind fallback.
 

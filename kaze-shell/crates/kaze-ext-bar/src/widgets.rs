@@ -673,7 +673,7 @@ pub fn build_widget_visuals(
             }
             vec![w]
         }
-        "cc" => {
+        "cc" | "control-center" | "control_center" => {
             let active = state.cc_open || state.caffeine_enabled || state.nightlight_enabled;
             let dot = if state.caffeine_enabled {
                 Some(secondary)

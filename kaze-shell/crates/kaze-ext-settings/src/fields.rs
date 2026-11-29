@@ -324,6 +324,11 @@ pub(crate) fn fields(state: &AppState, focus: &[String]) -> Vec<Field> {
     if let Some(layout) = table.get_mut("layout").and_then(Value::as_table_mut) {
         layout.insert("preset".into(), state.layout_preset.as_str().into());
     }
+    if let Some(island) = table.get_mut("island").and_then(Value::as_table_mut) {
+        island
+            .entry("absorb_osd")
+            .or_insert_with(|| state.island_always_visible().into());
+    }
     if let Some(theme) = table.get_mut("theme").and_then(Value::as_table_mut) {
         theme.insert("mode".into(), state.theme_mode.as_str().into());
     }

@@ -597,7 +597,8 @@ pub struct IslandConfig {
     pub style: IslandStyle,
     pub corner_radius: f32,
     pub margin_top: i32,
-    pub absorb_osd: bool,
+    /// `None` follows Island visibility; explicit `true` can raise Island just for an OSD.
+    pub absorb_osd: Option<bool>,
     pub absorb_notify: bool,
     pub auto_collapse_ms: u64,
 }
@@ -609,7 +610,7 @@ impl Default for IslandConfig {
             style: IslandStyle::Floating,
             corner_radius: 20.0,
             margin_top: 8,
-            absorb_osd: true,
+            absorb_osd: None,
             absorb_notify: true,
             auto_collapse_ms: 4500,
         }
@@ -1911,6 +1912,7 @@ fn is_optional_config_key(full: &str) -> bool {
             | "wallpaper.path"
             | "wallpaper.directory"
             | "capture.save_dir"
+            | "island.absorb_osd"
             | "compositor.backend"
             | "idle.lock_secs"
             | "greeter.avatar"
@@ -2000,6 +2002,23 @@ mod tests {
         );
         assert!(Config::validate_file(&settings).warnings.is_empty());
         fs::remove_dir_all(dir).expect("test cleanup");
+    }
+
+    #[test]
+    fn explicit_island_osd_absorption_works_in_both_config_layers() {
+        let dir = std::env::temp_dir().join(format!("kaze-island-config-{}", std::process::id()));
+        fs::create_dir(&dir).expect("isolated settings");
+        let base = dir.join("config.toml");
+        let settings = dir.join("settings.toml");
+        std::fs::write(&base, "[island]\nabsorb_osd = true\n").expect("base config");
+        let cfg = Config::load_layered(&base, None).expect("config");
+        assert_eq!(cfg.island.absorb_osd, Some(true));
+        assert!(Config::validate_file(&base).warnings.is_empty());
+        fs::write(&base, "[island]\nabsorb_osd = false\n").expect("disabled in base config");
+        fs::write(&settings, "[island]\nabsorb_osd = true\n").expect("settings override");
+        let cfg = Config::load_layered(&base, Some(&settings)).expect("layered config");
+        assert_eq!(cfg.island.absorb_osd, Some(true));
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[test]

@@ -47,7 +47,7 @@ enabled = false
 style = "floating"
 corner_radius = 20.0
 margin_top = 8
-absorb_osd = true
+# absorb_osd = true # Default: absorb while Island is enabled or in the Island preset.
 absorb_notify = true
 auto_collapse_ms = 4500
 

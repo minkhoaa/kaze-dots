@@ -33,7 +33,7 @@ impl OsdExtension {
 
     fn show(&mut self, kind: OsdKind, ctx: &mut ShellContext) -> DirtyFlags {
         if !ctx.state.config.osd.enabled
-            || ctx.state.island_absorbs_osd()
+            || ctx.state.island_absorbs_osd(kind)
             || ctx.state.session_locked
         {
             return self.hide(ctx);
@@ -78,7 +78,7 @@ impl KazeExtension for OsdExtension {
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::LayoutPresetChanged(_) => {
                 if let Some(kind) = self.active_kind {
-                    if ctx.state.config.osd.enabled && !ctx.state.island_absorbs_osd() {
+                    if ctx.state.config.osd.enabled && !ctx.state.island_absorbs_osd(kind) {
                         self.cached_spec = Some(build_osd_surface(ctx.state, kind));
                         return DirtyFlags::OSD | DirtyFlags::THEME;
                     }
@@ -350,17 +350,18 @@ mod tests {
     }
 
     #[test]
-    fn island_absorption_clears_standalone_osd_and_handles_keyboard_too() {
+    fn explicit_island_absorption_clears_standalone_volume_but_not_keyboard_layout() {
         let mut ext = OsdExtension::new();
         let mut state = AppState::new(Config::default());
         let mut ctx = ShellContext::new(&mut state);
         ext.on_event(&SystemEvent::OsdRequested(OsdKind::Volume), &mut ctx);
         assert_eq!(ext.surfaces().len(), 1);
-        ctx.state.config.island.enabled = true;
-        ctx.state.config.island.absorb_osd = true;
-        ctx.state.config.island.absorb_notify = true;
+        ctx.state.config.island.absorb_osd = Some(true);
         ctx.state.config.osd.position = "center".into();
         ext.on_event(&SystemEvent::ConfigReloaded, &mut ctx);
+        assert!(ext.surfaces().is_empty());
+        ext.on_event(&SystemEvent::OsdRequested(OsdKind::Brightness), &mut ctx);
+        assert!(ext.surfaces().is_empty());
         ext.on_event(
             &SystemEvent::KeyboardLayoutChanged {
                 raw_name: "English".into(),
@@ -368,8 +369,8 @@ mod tests {
             },
             &mut ctx,
         );
-        assert!(ext.surfaces().is_empty());
-        ctx.state.config.island.absorb_osd = false;
+        assert_eq!(ext.surfaces()[0].anchor, Anchor::empty());
+        ctx.state.config.island.absorb_osd = Some(false);
         ext.on_event(&SystemEvent::OsdRequested(OsdKind::Volume), &mut ctx);
         assert_eq!(ext.surfaces()[0].anchor, Anchor::empty());
     }

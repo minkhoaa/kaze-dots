@@ -241,10 +241,13 @@ impl HyprClient {
 
     pub fn active_lock_keys(&self) -> Option<(bool, bool)> {
         let keyboard = self.main_keyboard()?;
-        Some((
-            keyboard["capsLock"].as_bool()?,
-            keyboard["numLock"].as_bool()?,
-        ))
+        let enabled = |key: &str| {
+            let value = &keyboard[key];
+            value
+                .as_bool()
+                .or_else(|| value.as_u64().map(|bit| bit != 0))
+        };
+        Some((enabled("capsLock")?, enabled("numLock")?))
     }
 
     pub fn connect_event_stream(&self) -> Result<HyprEventStream, HyprError> {
@@ -517,9 +520,8 @@ impl HyprEvent {
                 let name = data.split(',').nth(1).unwrap_or(data).to_string();
                 Self::MonitorRemoved { name }
             }
-            "openwindow" | "closewindow" | "movewindow" | "movewindowv2" | "windowtitlev2" => {
-                Self::WindowChanged
-            }
+            "openwindow" | "closewindow" | "movewindow" | "movewindowv2" | "windowtitlev2"
+            | "changefloatingmode" => Self::WindowChanged,
             "activewindow" => {
                 let (class, title) = data.split_once(',').unwrap_or((data, ""));
                 Self::ActiveWindow {
@@ -542,7 +544,11 @@ impl HyprEvent {
                 active: data.trim() == "1",
             },
             "activelayout" => {
-                let (keyboard, layout) = data.split_once(',').unwrap_or((data, ""));
+                let (keyboard, layout) = data.split_once(',')?;
+                let layout = layout.trim();
+                if layout.is_empty() {
+                    return None;
+                }
                 Self::ActiveLayout {
                     keyboard: keyboard.to_string(),
                     layout: layout.to_string(),

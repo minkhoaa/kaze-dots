@@ -119,6 +119,8 @@ struct TrackedOutput {
 
 struct ManagedSurface {
     spec: SurfaceSpec,
+    presented_hits: Vec<HitTarget>,
+    layer_geometry_dirty: bool,
     role: SurfaceRole,
     pool: SlotPool,
     configured: bool,
@@ -653,8 +655,8 @@ impl UiState {
                 }
 
                 if geom_changed {
-                    let layer_geom_changed = existing.spec.layer != spec.layer
-                        || existing.spec.keyboard_interactivity != spec.keyboard_interactivity
+                    let layer_geom_changed = existing.spec.keyboard_interactivity
+                        != spec.keyboard_interactivity
                         || existing.spec.anchor != spec.anchor
                         || existing.spec.exclusive_zone != spec.exclusive_zone
                         || existing.spec.width != spec.width
@@ -662,30 +664,12 @@ impl UiState {
                         || existing.spec.margin != spec.margin;
                     let input_changed = existing.spec.input_regions != spec.input_regions;
                     if let SurfaceRole::Layer(layer) = &existing.role {
-                        if layer_geom_changed {
-                            if layer_changed {
-                                layer.set_layer(to_wlr_layer(spec.layer));
-                            }
-                            apply_layer_geometry(layer, &spec);
-                            // After the initial configure, client-sized dimensions can resize
-                            // even when the compositor does not send another configure.
-                            if spec.width != 0 && spec.width != existing.spec.width {
-                                existing.logical_width = spec.width;
-                            }
-                            if spec.height != 0 && spec.height != existing.spec.height {
-                                existing.logical_height = spec.height;
-                            }
-                        }
-                        if input_changed {
-                            apply_input_regions(
-                                &self.compositor_state,
-                                layer.wl_surface(),
-                                spec.input_regions.as_deref(),
-                            );
-                        }
-                        if layer_geom_changed || input_changed {
+                        if layer_changed {
+                            // Elevate even if a covered layer is still waiting for a frame.
+                            layer.set_layer(to_wlr_layer(spec.layer));
                             layer.commit();
                         }
+                        existing.layer_geometry_dirty |= layer_geom_changed || input_changed;
                     }
                     existing.spec = spec;
                     existing.dirty = true;
@@ -786,6 +770,8 @@ impl UiState {
                 logical_width: spec.width,
                 logical_height: spec.height,
                 spec,
+                presented_hits: Vec::new(),
+                layer_geometry_dirty: false,
                 role,
                 pool,
                 configured: false,
@@ -855,8 +841,15 @@ impl UiState {
             return;
         }
 
-        let logical_w = surface.logical_width.max(1);
-        let logical_h = surface.logical_height.max(1);
+        let (logical_w, logical_h) = match surface.role {
+            SurfaceRole::Layer(_) => (
+                layer_extent(surface.spec.width, surface.logical_width),
+                layer_extent(surface.spec.height, surface.logical_height),
+            ),
+            SurfaceRole::Window(..) => {
+                (surface.logical_width.max(1), surface.logical_height.max(1))
+            }
+        };
         let scale = surface.scale.max(1);
         let px_w = logical_w.saturating_mul(scale as u32);
         let px_h = logical_h.saturating_mul(scale as u32);
@@ -882,6 +875,21 @@ impl UiState {
         if let Err(err) = buffer.attach_to(wl_surface) {
             eprintln!("kaze-ui: buffer attach failed for {id}: {err}");
             return;
+        }
+        // During a morph, geometry, input region and hit targets must describe the same buffer.
+        if surface.layer_geometry_dirty {
+            if let SurfaceRole::Layer(layer) = &surface.role {
+                apply_layer_geometry(layer, &surface.spec);
+                apply_input_regions(
+                    &self.compositor_state,
+                    wl_surface,
+                    surface.spec.input_regions.as_deref(),
+                );
+            }
+            surface.layer_geometry_dirty = false;
+        }
+        if surface.presented_hits != surface.spec.hit_targets {
+            surface.presented_hits.clone_from(&surface.spec.hit_targets);
         }
         wl_surface.damage_buffer(0, 0, px_w as i32, px_h as i32);
         wl_surface.frame(&self.qh, wl_surface.clone());
@@ -1117,6 +1125,14 @@ fn apply_input_regions(
 
 fn hit_target_at(targets: &[HitTarget], x: f32, y: f32) -> Option<&HitTarget> {
     targets.iter().find(|target| target.rect.contains(x, y))
+}
+
+fn layer_extent(requested: u32, configured: u32) -> u32 {
+    if requested == 0 {
+        configured.max(1)
+    } else {
+        requested
+    }
 }
 
 fn can_set_layer(layer: &LayerSurface) -> bool {
@@ -1359,18 +1375,8 @@ impl LayerShellHandler for UiState {
             return;
         };
         let should_draw = if let Some(managed) = self.surfaces.get_mut(&id) {
-            let new_w = if configure.new_size.0 > 0 {
-                configure.new_size.0
-            } else {
-                managed.spec.width.max(1)
-            };
-            let new_h = if configure.new_size.1 > 0 {
-                configure.new_size.1
-            } else {
-                managed.spec.height.max(1)
-            };
-            managed.logical_width = new_w;
-            managed.logical_height = new_h;
+            managed.logical_width = configure.new_size.0;
+            managed.logical_height = configure.new_size.1;
             managed.configured = true;
             managed.dirty = true;
             !managed.frame_in_flight
@@ -1670,7 +1676,7 @@ impl PointerHandler for UiState {
                     let surf_obj = event.surface.id();
                     if let Some(surface_id) = self.surface_key_by_obj.get(&surf_obj) {
                         if let Some(managed) = self.surfaces.get(surface_id) {
-                            if let Some(target) = hit_target_at(&managed.spec.hit_targets, px, py) {
+                            if let Some(target) = hit_target_at(&managed.presented_hits, px, py) {
                                 if btn == PointerButton::Left
                                     && (target.id.contains(":slider:")
                                         || target.id.contains(":canvas")
@@ -1712,7 +1718,7 @@ impl PointerHandler for UiState {
                     let surf_obj = event.surface.id();
                     if let Some(surface_id) = self.surface_key_by_obj.get(&surf_obj) {
                         if let Some(managed) = self.surfaces.get(surface_id) {
-                            if let Some(target) = hit_target_at(&managed.spec.hit_targets, px, py) {
+                            if let Some(target) = hit_target_at(&managed.presented_hits, px, py) {
                                 self.pending_events.push(SystemEvent::PointerScroll {
                                     surface_id: surface_id.clone(),
                                     target_id: target.id.clone(),
@@ -1984,6 +1990,13 @@ delegate_registry!(UiState);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_sizes_follow_client_layout_unless_the_axis_is_stretched() {
+        assert_eq!(layer_extent(420, 600), 420); // queued configure for the old animation canvas
+        assert_eq!(layer_extent(0, 1920), 1920);
+        assert_eq!(layer_extent(0, 0), 1);
+    }
 
     #[test]
     fn nested_hit_targets_win_before_the_card_or_bar_background() {
