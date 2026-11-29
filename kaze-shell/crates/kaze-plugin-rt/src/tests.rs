@@ -96,6 +96,53 @@ fn source(code: &str) -> Source {
 }
 
 #[test]
+fn reload_reads_edited_provider_even_when_its_view_is_unchanged() {
+    let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TestDir::new("reload-provider");
+    let input = dir.path().join("source");
+    fs::create_dir(&input).expect("source directory");
+    fs::write(input.join("plugin.toml"), MANIFEST).expect("manifest");
+    fs::write(
+        input.join("entry.luau"),
+        "return {launcher_provider=function(q) return {{text='old'}} end}",
+    )
+    .expect("source");
+    let store = PluginStore::at(dir.path().join("installed"));
+    store
+        .install(&input.to_string_lossy(), None)
+        .expect("install");
+    store
+        .set_enabled("sample", true, Some(BTreeSet::from([Permission::Http])))
+        .expect("enable");
+    let mut plugins = BTreeMap::new();
+    refresh(&store, &mut plugins, true, false, None).expect("initial refresh");
+    let search = |plugins: &BTreeMap<String, Loaded>| {
+        plugins["sample"]
+            .vm
+            .as_ref()
+            .expect("running")
+            .search("", false)
+            .unwrap_or_else(|e| panic!("{}", e.reason))
+            .0[0]
+            .text
+            .clone()
+    };
+    assert_eq!(search(&plugins), "old");
+    fs::write(
+        store.root().join("sample/entry.luau"),
+        "return {launcher_provider=function(q) return {{text='new'}} end}",
+    )
+    .expect("edit installed source");
+    let Event::Snapshot { cleanup, .. } =
+        refresh(&store, &mut plugins, true, false, Some("sample")).expect("reload")
+    else {
+        panic!("snapshot")
+    };
+    assert_eq!(cleanup, ["sample"]);
+    assert_eq!(search(&plugins), "new");
+}
+
+#[test]
 fn limits_and_denials_terminate_without_affecting_other_vms() {
     let store = PluginStore::at(PathBuf::from("/unused"));
     for (code, grants, offline, reason) in [

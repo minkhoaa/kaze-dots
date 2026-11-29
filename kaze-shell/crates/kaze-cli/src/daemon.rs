@@ -1929,6 +1929,7 @@ impl Daemon {
                     self.dispatch_system_event(SystemEvent::LocaleChanged(new_locale));
                 }
                 self.dispatch_system_event(SystemEvent::ConfigReloaded);
+                self.sync_ui_surfaces(DirtyFlags::ALL);
                 self.sync_solar_schedule(false);
                 self.sync_wave2_services();
                 Ok(())

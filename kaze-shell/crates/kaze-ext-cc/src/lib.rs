@@ -579,6 +579,7 @@ impl KazeExtension for ControlCenterExtension {
             | SystemEvent::SysmonUpdated(_)
             | SystemEvent::WeatherUpdated(_)
             | SystemEvent::CalendarUpdated(_)
+            | SystemEvent::UserAccountChanged(_)
             | SystemEvent::LayoutPresetChanged(_)
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::LocaleChanged(_)
@@ -788,13 +789,32 @@ fn build_cc_surface(
 
     let mut y = border_w + 12.0;
     let loc = state.locale;
+    let avatar_rect = Rect::new(x0, y, 18.0, 18.0);
+    if let Some((width, height, pixels)) = &state.user_account.avatar {
+        commands.push(PaintCmd::Image {
+            rect: avatar_rect,
+            width: *width,
+            height: *height,
+            rgba_premul: pixels.clone(),
+        });
+    } else {
+        commands.push(PaintCmd::RichText {
+            rect: avatar_rect,
+            text: state.user_account.initials.clone(),
+            color: pal.on_surface,
+            size: 10.0,
+            bold: true,
+            align: TextAlign::Center,
+            max_lines: 1,
+        });
+    }
     let header_left = format!(
         "{} · {}",
         t(loc, I18nKey::ControlCenterTitle),
         active_tab.id_str().to_uppercase()
     );
     commands.push(PaintCmd::RichText {
-        rect: Rect::new(x0, y, inner_w - 86.0, 18.0),
+        rect: Rect::new(x0 + 24.0, y, inner_w - 110.0, 18.0),
         text: header_left,
         color: pal.muted,
         size: 10.5,
@@ -931,6 +951,26 @@ mod tests {
     use kaze_core::{
         AudioStreamInfo, Config, KeyEvent, KeyModifiers, NotificationItem, NotificationUrgency,
     };
+
+    #[test]
+    fn account_refresh_rebuilds_avatar_and_initials() {
+        let mut state = AppState::new(Config::default());
+        let mut ext = ControlCenterExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_ipc("cc-open", &[], &mut ctx);
+        ctx.state.user_account.avatar = Some((1, 1, vec![0, 0, 255, 255].into()));
+        let event = SystemEvent::UserAccountChanged(ctx.state.user_account.clone());
+        assert!(!ext.on_event(&event, &mut ctx).is_empty());
+        assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd, PaintCmd::Image { rgba_premul, .. } if rgba_premul.as_ref() == [0, 0, 255, 255])));
+        ctx.state.user_account.avatar = None;
+        ctx.state.user_account.initials = "AB".into();
+        let event = SystemEvent::UserAccountChanged(ctx.state.user_account.clone());
+        ext.on_event(&event, &mut ctx);
+        assert!(ext.surfaces()[0]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::RichText { text, .. } if text == "AB")));
+    }
 
     #[test]
     fn cc_open_screen_selects_screen_time_and_releases_sysmon() {

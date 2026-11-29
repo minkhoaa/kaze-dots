@@ -871,6 +871,7 @@ impl KazeExtension for LauncherExtension {
                 self.close_cancel(ctx)
             }
             SystemEvent::PluginsChanged if self.is_open() => {
+                self.plugin_query = None;
                 self.refresh_plugin_query(ctx);
                 self.refilter(ctx.state);
                 self.rebuild(ctx.state);
@@ -1501,6 +1502,27 @@ fn build_launcher_surface(
 mod tests {
     use super::*;
     use kaze_core::{Config, KeyModifiers};
+
+    #[test]
+    fn plugin_refresh_reissues_the_current_query() {
+        let mut state = AppState::new(Config::default());
+        state.plugin_ui.insert(
+            "sample".into(),
+            kaze_core::plugin::PluginUi {
+                prefix: Some("/sample".into()),
+                ..Default::default()
+            },
+        );
+        let mut ext = LauncherExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.open_apps("/sample query", &mut ctx);
+        ctx.actions.clear();
+        ext.on_event(&SystemEvent::PluginsChanged, &mut ctx);
+        assert!(ctx.actions.contains(&ShellAction::PluginSearch {
+            id: "sample".into(),
+            query: "query".into()
+        }));
+    }
 
     const KEY_RETURN: u32 = 0xff0d;
     const KEY_BACKSPACE: u32 = 0xff08;
