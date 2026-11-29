@@ -77,7 +77,7 @@ pub enum AudioCmd {
     SetDefaultSource(String),
     SetStreamVolume { index: u32, pct: u8 },
     SetStreamMute { index: u32, muted: bool },
-    SocketChanged,
+    SocketChanged { core: bool },
     SetSpectrumSubscribers { count: usize, fps: u32 },
 }
 
@@ -942,7 +942,7 @@ async fn wait_to_reconnect(
                 return true;
             }
             cmd = cmds.recv() => match cmd {
-                Some(AudioCmd::SocketChanged) => {
+                Some(AudioCmd::SocketChanged { .. }) => {
                     *delay = Some(FIRST_RETRY);
                     return true;
                 }
@@ -971,118 +971,121 @@ async fn observe_audio(
             Ok::<_, io::Error>((conn, initial))
         })
         .await;
-        match connection {
-            Ok(Ok((mut conn, (state, mut sink_channels, mic_apps)))) => {
-                retry = Some(FIRST_RETRY);
-                spectrum.set_sink(Some(&state.sink_name), &event_tx);
-                let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
-                let _ = event_tx.send(SystemEvent::AudioChanged {
-                    state: state.clone(),
-                    trigger_osd: None,
-                });
-                let mut last_state = state;
+        if let Ok(Ok((mut conn, (state, mut sink_channels, mic_apps)))) = connection {
+            let connected_at = tokio::time::Instant::now();
+            spectrum.set_sink(Some(&state.sink_name), &event_tx);
+            let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
+            let _ = event_tx.send(SystemEvent::AudioChanged {
+                state: state.clone(),
+                trigger_osd: None,
+            });
+            let mut last_state = state;
 
-                loop {
-                    let state_changed = conn.state_changed;
-                    tokio::select! {
-                        event = async {
-                            if state_changed { Ok(true) } else {
-                                conn.read_packet().await.map(|data| TagReader::new(&data).read_u32() == Some(PA_COMMAND_SUBSCRIBE_EVENT))
-                            }
-                        } => {
-                            match event {
-                                Ok(false) => continue,
-                                Err(_) => break,
-                                Ok(true) => conn.state_changed = false,
-                            }
-                            let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
-                            sink_channels = ch;
-                            let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
-                            spectrum.set_sink(Some(&st.sink_name), &event_tx);
-                            if last_state != st {
-                                let trigger = compute_osd_trigger(&last_state, &st);
-                                let _ = event_tx.send(SystemEvent::AudioChanged {
-                                    state: st.clone(), trigger_osd: trigger,
-                                });
-                                last_state = st;
-                            }
+            loop {
+                let state_changed = conn.state_changed;
+                tokio::select! {
+                    event = async {
+                        if state_changed { Ok(true) } else {
+                            conn.read_packet().await.map(|data| TagReader::new(&data).read_u32() == Some(PA_COMMAND_SUBSCRIBE_EVENT))
                         }
-                        cmd = cmd_rx.recv() => {
-                            let Some(cmd) = cmd else { return };
-                            if let AudioCmd::SetSpectrumSubscribers { count, fps } = cmd {
-                                spectrum.set_demand(count, fps, &event_tx);
-                                continue;
-                            }
-                            if matches!(cmd, AudioCmd::SocketChanged) {
-                                continue;
-                            }
-                            let cur = &last_state;
-                            let res = tokio::time::timeout(REQUEST_TIMEOUT, async { match cmd {
-                                    AudioCmd::StepVolume(delta) if !cur.sink_name.is_empty() => {
-                                        let next_pct = (i32::from(cur.volume_pct) + delta)
-                                            .clamp(0, i32::from(PA_VOLUME_MAX_PCT)) as u8;
-                                        let cvol = vec![pct_to_pa_volume(next_pct); sink_channels.max(1)];
-                                        conn.set_sink_volume(&cur.sink_name, &cvol).await
-                                    }
-                                    AudioCmd::SetVolume(pct) if !cur.sink_name.is_empty() => {
-                                        let clamped = pct.min(PA_VOLUME_MAX_PCT);
-                                        let cvol = vec![pct_to_pa_volume(clamped); sink_channels.max(1)];
-                                        conn.set_sink_volume(&cur.sink_name, &cvol).await
-                                    }
-                                    AudioCmd::ToggleMute if !cur.sink_name.is_empty() => {
-                                        conn.set_sink_mute(&cur.sink_name, !cur.muted).await
-                                    }
-                                    AudioCmd::ToggleMicMute if !cur.source_name.is_empty() => {
-                                        conn.set_source_mute(&cur.source_name, !cur.mic_muted).await
-                                    }
-                                    AudioCmd::SetDefaultSink(ref name) => {
-                                        conn.set_default_sink(name).await
-                                    }
-                                    AudioCmd::SetDefaultSource(ref name) => {
-                                        conn.set_default_source(name).await
-                                    }
-                                    AudioCmd::SetStreamVolume { index, pct } => {
-                                        conn.set_sink_input_volume(index, pct.min(PA_VOLUME_MAX_PCT)).await
-                                    }
-                                    AudioCmd::SetStreamMute { index, muted } => {
-                                        conn.set_sink_input_mute(index, muted).await
-                                    }
-                                    _ => Ok(()),
-                            } }).await;
-                            if !matches!(res, Ok(Ok(()))) {
-                                break;
-                            }
-                            let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
-                            sink_channels = ch;
-                            let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
-                            spectrum.set_sink(Some(&st.sink_name), &event_tx);
-                            let trigger = match cmd {
-                                AudioCmd::StepVolume(_) | AudioCmd::SetVolume(_) | AudioCmd::ToggleMute if st.available => Some(OsdKind::Volume),
-                                AudioCmd::ToggleMicMute if !st.source_name.is_empty() => Some(OsdKind::Mic),
-                                _ => None,
-                            };
+                    } => {
+                        match event {
+                            Ok(false) => continue,
+                            Err(_) => break,
+                            Ok(true) => conn.state_changed = false,
+                        }
+                        let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
+                        sink_channels = ch;
+                        let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
+                        spectrum.set_sink(Some(&st.sink_name), &event_tx);
+                        if last_state != st {
+                            let trigger = compute_osd_trigger(&last_state, &st);
                             let _ = event_tx.send(SystemEvent::AudioChanged {
-                                state: st.clone(),
-                                trigger_osd: trigger,
+                                state: st.clone(), trigger_osd: trigger,
                             });
                             last_state = st;
                         }
                     }
+                    cmd = cmd_rx.recv() => {
+                        let Some(cmd) = cmd else { return };
+                        if let AudioCmd::SetSpectrumSubscribers { count, fps } = cmd {
+                            spectrum.set_demand(count, fps, &event_tx);
+                            continue;
+                        }
+                        if let AudioCmd::SocketChanged { core } = cmd {
+                            if core {
+                                // pipewire-pulse may keep its listener and clients while its
+                                // underlying PipeWire graph is replaced. Re-subscribe anyway.
+                                retry = Some(FIRST_RETRY);
+                                break;
+                            }
+                            continue;
+                        }
+                        let cur = &last_state;
+                        let res = tokio::time::timeout(REQUEST_TIMEOUT, async { match cmd {
+                                AudioCmd::StepVolume(delta) if !cur.sink_name.is_empty() => {
+                                    let next_pct = (i32::from(cur.volume_pct) + delta)
+                                        .clamp(0, i32::from(PA_VOLUME_MAX_PCT)) as u8;
+                                    let cvol = vec![pct_to_pa_volume(next_pct); sink_channels.max(1)];
+                                    conn.set_sink_volume(&cur.sink_name, &cvol).await
+                                }
+                                AudioCmd::SetVolume(pct) if !cur.sink_name.is_empty() => {
+                                    let clamped = pct.min(PA_VOLUME_MAX_PCT);
+                                    let cvol = vec![pct_to_pa_volume(clamped); sink_channels.max(1)];
+                                    conn.set_sink_volume(&cur.sink_name, &cvol).await
+                                }
+                                AudioCmd::ToggleMute if !cur.sink_name.is_empty() => {
+                                    conn.set_sink_mute(&cur.sink_name, !cur.muted).await
+                                }
+                                AudioCmd::ToggleMicMute if !cur.source_name.is_empty() => {
+                                    conn.set_source_mute(&cur.source_name, !cur.mic_muted).await
+                                }
+                                AudioCmd::SetDefaultSink(ref name) => {
+                                    conn.set_default_sink(name).await
+                                }
+                                AudioCmd::SetDefaultSource(ref name) => {
+                                    conn.set_default_source(name).await
+                                }
+                                AudioCmd::SetStreamVolume { index, pct } => {
+                                    conn.set_sink_input_volume(index, pct.min(PA_VOLUME_MAX_PCT)).await
+                                }
+                                AudioCmd::SetStreamMute { index, muted } => {
+                                    conn.set_sink_input_mute(index, muted).await
+                                }
+                                _ => Ok(()),
+                        } }).await;
+                        if !matches!(res, Ok(Ok(()))) {
+                            break;
+                        }
+                        let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
+                        sink_channels = ch;
+                        let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
+                        spectrum.set_sink(Some(&st.sink_name), &event_tx);
+                        let trigger = match cmd {
+                            AudioCmd::StepVolume(_) | AudioCmd::SetVolume(_) | AudioCmd::ToggleMute if st.available => Some(OsdKind::Volume),
+                            AudioCmd::ToggleMicMute if !st.source_name.is_empty() => Some(OsdKind::Mic),
+                            _ => None,
+                        };
+                        let _ = event_tx.send(SystemEvent::AudioChanged {
+                            state: st.clone(),
+                            trigger_osd: trigger,
+                        });
+                        last_state = st;
+                    }
                 }
-                spectrum.set_sink(None, &event_tx);
-                let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(Vec::new()));
-                let _ = event_tx.send(SystemEvent::AudioChanged {
-                    state: AudioState::default(),
-                    trigger_osd: None,
-                });
-                // The listening socket may have stayed alive through the server restart.
-                continue;
             }
-            _ => {
-                if !wait_to_reconnect(&mut cmd_rx, &mut retry, &mut spectrum, &event_tx).await {
-                    return;
-                }
+            spectrum.set_sink(None, &event_tx);
+            let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(Vec::new()));
+            let _ = event_tx.send(SystemEvent::AudioChanged {
+                state: AudioState::default(),
+                trigger_osd: None,
+            });
+            if connected_at.elapsed() >= Duration::from_secs(4) {
+                retry = Some(FIRST_RETRY);
             }
+        }
+        if !wait_to_reconnect(&mut cmd_rx, &mut retry, &mut spectrum, &event_tx).await {
+            return;
         }
     }
 }
@@ -1303,9 +1306,7 @@ mod tests {
         assert!(!audio_event(&ev_rx).await.0.available);
 
         let restarted = UnixListener::bind(&socket).expect("bind replacement server");
-        cmd_tx
-            .send(AudioCmd::SocketChanged)
-            .expect("watcher notification");
+        // EOF alone must reconnect, even if no filesystem notification reaches us.
         let (stream, _) = tokio::time::timeout(Duration::from_secs(3), restarted.accept())
             .await
             .expect("reconnect")
@@ -1319,6 +1320,27 @@ mod tests {
         changes.send(64).expect("change sink volume");
         let (next, osd) = audio_event(&ev_rx).await;
         assert_eq!((next.volume_pct, osd), (64, Some(OsdKind::Volume)));
+
+        // PipeWire core restarts can leave the pulse listener and client socket alive.
+        cmd_tx
+            .send(AudioCmd::SocketChanged { core: true })
+            .expect("core replacement");
+        assert!(!audio_event(&ev_rx).await.0.available);
+        server.await.expect("old subscription is closed");
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(3), restarted.accept())
+            .await
+            .expect("reconnect without EOF")
+            .expect("same listener accepts");
+        let (changes, rx) = mpsc::unbounded_channel();
+        let (sub_tx, sub_rx) = oneshot::channel();
+        let server = tokio::spawn(serve_test_sink(stream, 64, rx, sub_tx));
+        sub_rx.await.expect("subscribe again");
+        assert_eq!(audio_event(&ev_rx).await.1, None);
+        changes
+            .send(75)
+            .expect("change sink volume after core restart");
+        let (next, osd) = audio_event(&ev_rx).await;
+        assert_eq!((next.volume_pct, osd), (75, Some(OsdKind::Volume)));
 
         drop(cmd_tx);
         task.await.expect("audio task shutdown");

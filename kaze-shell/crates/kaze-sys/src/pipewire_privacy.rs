@@ -1,8 +1,9 @@
+use crate::pulse_native::AudioCmd;
 use calloop::channel::Sender as CalloopSender;
 use kaze_core::{PrivacyState, SystemEvent};
 use std::collections::{BTreeSet, HashMap};
 use std::env;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::PathBuf;
@@ -15,10 +16,17 @@ const PW_REGISTRY_ID: u32 = 2;
 const PW_CORE_METHOD_HELLO: u8 = 1;
 const PW_CORE_METHOD_PONG: u8 = 3;
 const PW_CORE_METHOD_GET_REGISTRY: u8 = 5;
+const PW_CORE_METHOD_DESTROY: u8 = 7;
 
 const PW_CORE_EVENT_PING: u8 = 2;
+const PW_CORE_EVENT_REMOVE_ID: u8 = 4;
+const PW_REGISTRY_METHOD_BIND: u8 = 1;
 const PW_REGISTRY_EVENT_GLOBAL: u8 = 0;
 const PW_REGISTRY_EVENT_GLOBAL_REMOVE: u8 = 1;
+const PW_NODE_EVENT_INFO: u8 = 0;
+const PW_NODE_CHANGE_MASK_STATE: i64 = 1 << 2;
+const PW_NODE_STATE_RUNNING: i32 = 3;
+const NODE_INTERFACE: &str = "PipeWire:Interface:Node";
 
 const SPA_TYPE_NONE: u32 = 1;
 const SPA_TYPE_BOOL: u32 = 2;
@@ -81,6 +89,16 @@ fn pod_int(v: i32) -> Vec<u8> {
     out.extend_from_slice(&SPA_TYPE_INT.to_le_bytes());
     out.extend_from_slice(&v.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+fn pod_string(s: &str) -> Vec<u8> {
+    let len = s.len() + 1;
+    let mut out = Vec::with_capacity(8 + align8(len));
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.extend_from_slice(&SPA_TYPE_STRING.to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    out.resize(8 + align8(len), 0);
     out
 }
 
@@ -157,21 +175,21 @@ struct TrackedNode {
 #[derive(Default)]
 struct PipewireNodeTracker {
     nodes: HashMap<u32, TrackedNode>,
+    playback: HashMap<u32, (u32, bool)>, // registry ID -> (bound client ID, running)
 }
 
 impl PipewireNodeTracker {
-    fn handle_global(&mut self, pod: &PodVal) -> bool {
+    fn handle_global(&mut self, pod: &PodVal) -> Option<(u32, i32)> {
         let PodVal::Struct(fields) = pod else {
-            return false;
+            return None;
         };
-        let Some(PodVal::Int(id)) = fields.first() else {
-            return false;
+        let [PodVal::Int(id), _, PodVal::String(iface), PodVal::Int(version), ..] =
+            fields.as_slice()
+        else {
+            return None;
         };
-        let Some(PodVal::String(iface)) = fields.get(2) else {
-            return false;
-        };
-        if iface != "PipeWire:Interface:Node" {
-            return false;
+        if iface != NODE_INTERFACE {
+            return None;
         }
         // Props dict encoded as Struct([Int(n_items), String(k), String(v), ...]) in protocol-native.
         let mut media_class = String::new();
@@ -201,19 +219,58 @@ impl PipewireNodeTracker {
                     node_name,
                 },
             );
-            return true;
+            return Some((uid, *version));
         }
-        false
+        None
     }
 
-    fn handle_remove(&mut self, pod: &PodVal) -> bool {
+    fn bind_playback(&mut self, global: u32, version: i32, id: u32, seq: u32) -> Option<Vec<u8>> {
+        if self.nodes.get(&global)?.media_class != "Stream/Output/Audio"
+            || self.playback.contains_key(&global)
+        {
+            return None;
+        }
+        self.playback.insert(global, (id, false));
+        let pod = build_pod_struct(&[
+            pod_int(global as i32),
+            pod_string(NODE_INTERFACE),
+            pod_int(version.min(3)),
+            pod_int(id as i32),
+        ]);
+        Some(build_pw_message(
+            PW_REGISTRY_ID,
+            PW_REGISTRY_METHOD_BIND,
+            seq,
+            &pod,
+        ))
+    }
+
+    fn handle_remove(&mut self, pod: &PodVal) -> Option<u32> {
         let PodVal::Struct(fields) = pod else {
-            return false;
+            return None;
         };
         let Some(PodVal::Int(id)) = fields.first() else {
-            return false;
+            return None;
         };
-        self.nodes.remove(&(*id as u32)).is_some()
+        let id = *id as u32;
+        self.nodes.remove(&id);
+        self.playback.remove(&id).map(|(bound, _)| bound)
+    }
+
+    fn handle_playback_info(&mut self, id: u32, pod: &PodVal) {
+        let PodVal::Struct(fields) = pod else { return };
+        let [_, _, _, PodVal::Long(mask), _, _, PodVal::Int(state), ..] = fields.as_slice() else {
+            return;
+        };
+        if mask & PW_NODE_CHANGE_MASK_STATE != 0 {
+            if let Some((_, active)) = self.playback.values_mut().find(|(bound, _)| *bound == id) {
+                *active = *state == PW_NODE_STATE_RUNNING;
+            }
+        }
+    }
+
+    fn playback_active(&self) -> bool {
+        self.playback.values().any(|(_, running)| *running)
     }
 
     fn compute_privacy(&self, hypr_screencast: bool, pulse_mic_apps: &[String]) -> PrivacyState {
@@ -272,7 +329,7 @@ fn is_self_app(name: &str) -> bool {
     lower.contains("kaze-shell") || lower.contains("kaze-spectrum")
 }
 
-fn pipewire_socket_path() -> Option<PathBuf> {
+pub fn pipewire_socket_path() -> Option<PathBuf> {
     let rt = env::var("XDG_RUNTIME_DIR").ok()?;
     if rt.is_empty() {
         return None;
@@ -331,136 +388,227 @@ fn recv_with_fd_drain(fd: libc::c_int, buf: &mut [u8]) -> io::Result<usize> {
 pub enum PrivacyUpdate {
     HyprScreencast(bool),
     PulseMicApps(Vec<String>),
+    SocketChanged,
+}
+
+#[derive(Default)]
+struct Observation {
+    tracker: PipewireNodeTracker,
+    hypr_screencast: bool,
+    pulse_mic_apps: Vec<String>,
+    last_privacy: PrivacyState,
+    last_playback: bool,
+}
+
+impl Observation {
+    fn publish(&mut self, tx: &CalloopSender<SystemEvent>) {
+        let privacy = self
+            .tracker
+            .compute_privacy(self.hypr_screencast, &self.pulse_mic_apps);
+        if privacy != self.last_privacy {
+            self.last_privacy = privacy.clone();
+            let _ = tx.send(SystemEvent::PrivacyChanged(privacy));
+        }
+        let playback = self.tracker.playback_active();
+        if playback != self.last_playback {
+            self.last_playback = playback;
+            let _ = tx.send(SystemEvent::NativePlaybackActive(playback));
+        }
+    }
+
+    fn update(&mut self, update: PrivacyUpdate, tx: &CalloopSender<SystemEvent>) {
+        match update {
+            PrivacyUpdate::HyprScreencast(active) => self.hypr_screencast = active,
+            PrivacyUpdate::PulseMicApps(apps) => self.pulse_mic_apps = apps,
+            PrivacyUpdate::SocketChanged => return,
+        }
+        self.publish(tx);
+    }
+}
+
+fn register_pipewire_socket(stream: tokio::net::UnixStream) -> io::Result<AsyncFd<StdUnixStream>> {
+    let stream = stream.into_std()?;
+    // SAFETY: AsyncFd owns the non-blocking socket, which is never closed or replaced separately.
+    Ok(unsafe { AsyncFd::register(stream) }?)
+}
+
+async fn send(fd: &AsyncFd<StdUnixStream>, mut bytes: &[u8]) -> io::Result<()> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !bytes.is_empty() {
+            if let Ok(n) = fd.writable().await?.try_io(|fd| fd.get_ref().write(bytes)) {
+                let n = n?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                bytes = &bytes[n..];
+            }
+        }
+        Ok(())
+    })
+    .await?
+}
+
+async fn observe_pipewire(
+    fd: AsyncFd<StdUnixStream>,
+    observation: &mut Observation,
+    tx: &CalloopSender<SystemEvent>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<PrivacyUpdate>,
+) -> io::Result<()> {
+    send(&fd, &build_hello_packet(1)).await?;
+    send(&fd, &build_get_registry_packet(2, PW_REGISTRY_ID)).await?;
+    let mut seq = 3u32;
+    let mut next_id = PW_REGISTRY_ID + 1;
+    let mut free_ids = Vec::new();
+    let mut received = Vec::with_capacity(16_384);
+    let mut tmp = [0u8; 8192];
+    loop {
+        tokio::select! {
+            upd = rx.recv() => {
+                let Some(update) = upd else { return Ok(()) };
+                observation.update(update, tx);
+            }
+            ready = fd.readable() => {
+                let Ok(n) = ready?.try_io(|fd| recv_with_fd_drain(fd.as_raw_fd(), &mut tmp)) else {
+                    continue;
+                };
+                let n = n?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                received.extend_from_slice(&tmp[..n]);
+            }
+        }
+
+        while received.len() >= 16 {
+            let id = u32::from_le_bytes(received[..4].try_into().expect("object id"));
+            let op_size = u32::from_le_bytes(received[4..8].try_into().expect("opcode and size"));
+            let end = 16 + (op_size & 0x00ff_ffff) as usize;
+            if received.len() < end {
+                break;
+            }
+            let frame = parse_pod(&received[16..end]);
+            received.drain(..end);
+            let Some((pod, _)) = frame else { continue };
+            let opcode = (op_size >> 24) as u8;
+            let tracker = &mut observation.tracker;
+            let packet = match (id, opcode) {
+                (PW_CORE_ID, PW_CORE_EVENT_PING) => match pod {
+                    PodVal::Struct(fields) => match fields.as_slice() {
+                        [PodVal::Int(id), PodVal::Int(ping_seq), ..] => {
+                            Some(build_pong_packet(seq, *id, *ping_seq))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                (PW_CORE_ID, PW_CORE_EVENT_REMOVE_ID) => {
+                    if let PodVal::Struct(fields) = pod {
+                        if let [PodVal::Int(id)] = fields.as_slice() {
+                            let id = *id as u32;
+                            if (PW_REGISTRY_ID + 1..next_id).contains(&id)
+                                && !free_ids.contains(&id)
+                            {
+                                tracker.playback.retain(|_, (bound, _)| *bound != id);
+                                free_ids.push(id);
+                            }
+                        }
+                    }
+                    None
+                }
+                (PW_REGISTRY_ID, PW_REGISTRY_EVENT_GLOBAL) => {
+                    tracker.handle_global(&pod).and_then(|(global, version)| {
+                        let id = free_ids.last().copied().unwrap_or(next_id);
+                        let packet = tracker.bind_playback(global, version, id, seq)?;
+                        if free_ids.pop().is_none() {
+                            next_id += 1;
+                        }
+                        Some(packet)
+                    })
+                }
+                (PW_REGISTRY_ID, PW_REGISTRY_EVENT_GLOBAL_REMOVE) => {
+                    tracker.handle_remove(&pod).map(|bound| {
+                        let payload = build_pod_struct(&[pod_int(bound as i32)]);
+                        build_pw_message(PW_CORE_ID, PW_CORE_METHOD_DESTROY, seq, &payload)
+                    })
+                }
+                (id, PW_NODE_EVENT_INFO) if id > PW_REGISTRY_ID => {
+                    tracker.handle_playback_info(id, &pod);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(packet) = packet {
+                send(&fd, &packet).await?;
+                seq = seq.wrapping_add(1);
+            }
+        }
+        observation.publish(tx);
+    }
 }
 
 pub async fn run_privacy_task(
     event_tx: CalloopSender<SystemEvent>,
+    audio_cmd: tokio::sync::mpsc::UnboundedSender<AudioCmd>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<PrivacyUpdate>,
 ) {
-    let mut tracker = PipewireNodeTracker::default();
-    let mut hypr_screencast = false;
-    let mut pulse_mic_apps: Vec<String> = Vec::new();
-    let mut last_state = PrivacyState::default();
-
+    let path = pipewire_socket_path();
+    let mut observation = Observation::default();
+    let mut retry = Some(Duration::from_millis(250));
     loop {
-        let Some(sock) = pipewire_socket_path() else {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        };
-        let Ok(std_stream) = StdUnixStream::connect(&sock) else {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
-                upd = rx.recv() => {
-                    let Some(u) = upd else { return; };
-                    match u {
-                        PrivacyUpdate::HyprScreencast(v) => hypr_screencast = v,
-                        PrivacyUpdate::PulseMicApps(v) => pulse_mic_apps = v,
-                    }
-                    let st = tracker.compute_privacy(hypr_screencast, &pulse_mic_apps);
-                    if st != last_state {
-                        let _ = event_tx.send(SystemEvent::PrivacyChanged(st.clone()));
-                        last_state = st;
-                    }
-                    continue;
-                }
-            }
-        };
-        if std_stream.set_nonblocking(true).is_err() {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        }
-        // SAFETY: `std_stream` stays owned exclusively by `async_fd`.
-        let Ok(async_fd) = (unsafe { AsyncFd::register(std_stream) }) else {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            continue;
-        };
-
-        let mut seq = 1u32;
-        let hello = build_hello_packet(seq);
-        seq += 1;
-        let reg = build_get_registry_packet(seq, PW_REGISTRY_ID);
-        seq += 1;
-        {
-            use std::io::Write;
-            let _ = async_fd.get_ref().write_all(&hello);
-            let _ = async_fd.get_ref().write_all(&reg);
-        }
-
-        let mut rx_buf = Vec::<u8>::with_capacity(16_384);
-        let mut tmp = [0u8; 8192];
-
-        loop {
-            let mut changed = false;
-            let mut disconnected = false;
-            tokio::select! {
-                upd = rx.recv() => {
-                    let Some(u) = upd else { return; };
-                    match u {
-                        PrivacyUpdate::HyprScreencast(v) => hypr_screencast = v,
-                        PrivacyUpdate::PulseMicApps(v) => pulse_mic_apps = v,
-                    }
-                    changed = true;
-                }
-                guard_res = async_fd.readable() => {
-                    let Ok(mut guard) = guard_res else { break; };
-                    match guard.try_io(|inner| recv_with_fd_drain(inner.as_raw_fd(), &mut tmp)) {
-                        Ok(Ok(0)) => disconnected = true,
-                        Ok(Ok(n)) => rx_buf.extend_from_slice(&tmp[..n]),
-                        Ok(Err(_)) => disconnected = true,
-                        Err(_would_block) => continue,
-                    }
-                }
-            }
-
-            while rx_buf.len() >= 16 {
-                let id = u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]);
-                let op_sz = u32::from_le_bytes([rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]]);
-                let opcode = (op_sz >> 24) as u8;
-                let size = (op_sz & 0x00ff_ffff) as usize;
-                let msg_end = 16 + size;
-                if rx_buf.len() < msg_end {
-                    break;
-                }
-                let payload = rx_buf[16..msg_end].to_vec();
-                rx_buf.drain(..msg_end);
-
-                if let Some((pod, _)) = parse_pod(&payload) {
-                    if id == PW_CORE_ID && opcode == PW_CORE_EVENT_PING {
-                        if let PodVal::Struct(fields) = pod {
-                            if let (Some(PodVal::Int(pid)), Some(PodVal::Int(pseq))) =
-                                (fields.first(), fields.get(1))
-                            {
-                                use std::io::Write;
-                                let pong = build_pong_packet(seq, *pid, *pseq);
-                                seq = seq.wrapping_add(1);
-                                let _ = async_fd.get_ref().write_all(&pong);
-                            }
+        if let Some(path) = &path {
+            let connection = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::UnixStream::connect(path),
+            )
+            .await;
+            if let Ok(Ok(stream)) = connection {
+                if let Ok(fd) = register_pipewire_socket(stream) {
+                    let connected_at = tokio::time::Instant::now();
+                    match observe_pipewire(fd, &mut observation, &event_tx, &mut rx).await {
+                        Ok(()) => return,
+                        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                            // A socket-activated core can restart without changing its listener inode.
+                            let _ = audio_cmd.send(AudioCmd::SocketChanged { core: true });
                         }
-                    } else if id == PW_REGISTRY_ID && opcode == PW_REGISTRY_EVENT_GLOBAL {
-                        if tracker.handle_global(&pod) {
-                            changed = true;
-                        }
-                    } else if id == PW_REGISTRY_ID
-                        && opcode == PW_REGISTRY_EVENT_GLOBAL_REMOVE
-                        && tracker.handle_remove(&pod)
-                    {
-                        changed = true;
+                        Err(_) => {}
+                    }
+                    observation.tracker = PipewireNodeTracker::default();
+                    observation.publish(&event_tx);
+                    // EOF triggers a bounded retry sequence, even if the socket inode survives.
+                    if connected_at.elapsed() >= Duration::from_secs(4) {
+                        retry = Some(Duration::from_millis(250));
                     }
                 }
             }
-
-            if changed {
-                let st = tracker.compute_privacy(hypr_screencast, &pulse_mic_apps);
-                if st != last_state {
-                    let _ = event_tx.send(SystemEvent::PrivacyChanged(st.clone()));
-                    last_state = st;
-                }
-            }
-            if disconnected {
-                tracker.nodes.clear();
-                break;
-            }
         }
+        let sleep = async {
+            match retry.filter(|_| path.is_some()) {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => std::future::pending().await,
+            }
+        };
+        let socket_changed = tokio::select! {
+            _ = sleep => false,
+            changed = async {
+                while let Some(update) = rx.recv().await {
+                    if matches!(update, PrivacyUpdate::SocketChanged) {
+                        return true;
+                    }
+                    observation.update(update, &event_tx);
+                }
+                false
+            } => {
+                if rx.is_closed() { return; }
+                changed
+            }
+        };
+        retry = if socket_changed {
+            Some(Duration::from_millis(250))
+        } else {
+            retry
+                .map(|delay| delay * 2)
+                .filter(|delay| *delay <= Duration::from_secs(4))
+        };
     }
 }
 
@@ -468,17 +616,125 @@ pub async fn run_privacy_task(
 mod tests {
     use super::*;
 
-    fn pod_string(s: &str) -> Vec<u8> {
-        let mut body = s.as_bytes().to_vec();
-        body.push(0);
-        let mut out = Vec::with_capacity(8 + align8(body.len()));
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&SPA_TYPE_STRING.to_le_bytes());
-        out.extend_from_slice(&body);
-        while out.len() % 8 != 0 {
-            out.push(0);
+    #[tokio::test]
+    async fn native_playback_tracks_running_idle_and_removed_nodes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+
+        async fn next_packet(stream: &mut UnixStream) -> (u32, u8, Vec<u8>) {
+            let mut header = [0; 16];
+            stream.read_exact(&mut header).await.expect("frame header");
+            let id = u32::from_le_bytes(header[..4].try_into().expect("object ID"));
+            let op_size = u32::from_le_bytes(header[4..8].try_into().expect("opcode and size"));
+            let mut body = vec![0; (op_size & 0x00ff_ffff) as usize];
+            stream.read_exact(&mut body).await.expect("frame body");
+            (id, (op_size >> 24) as u8, body)
         }
-        out
+
+        async fn playback(events: &calloop::channel::Channel<SystemEvent>) -> bool {
+            loop {
+                if let Ok(SystemEvent::NativePlaybackActive(active)) = events.try_recv() {
+                    return active;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        let (client, mut server) = UnixStream::pair().expect("native socket pair");
+        let fd = register_pipewire_socket(client).expect("socket readiness");
+        let (tx, events) = calloop::channel::channel();
+        let (_updates, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watcher = tokio::spawn(async move {
+            observe_pipewire(fd, &mut Observation::default(), &tx, &mut rx).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(next_packet(&mut server).await.1, PW_CORE_METHOD_HELLO);
+            assert_eq!(
+                next_packet(&mut server).await.1,
+                PW_CORE_METHOD_GET_REGISTRY
+            );
+            let props = build_pod_struct(&[
+                pod_int(1),
+                pod_string("media.class"),
+                pod_string("Stream/Output/Audio"),
+            ]);
+            let global = build_pod_struct(&[
+                pod_int(42),
+                pod_int(0),
+                pod_string(NODE_INTERFACE),
+                pod_int(3),
+                props,
+            ]);
+            server
+                .write_all(&build_pw_message(
+                    PW_REGISTRY_ID,
+                    PW_REGISTRY_EVENT_GLOBAL,
+                    0,
+                    &global,
+                ))
+                .await
+                .expect("native playback node");
+            let (obj, op, body) = next_packet(&mut server).await;
+            assert_eq!((obj, op), (PW_REGISTRY_ID, PW_REGISTRY_METHOD_BIND));
+            assert_eq!(
+                parse_pod(&body).map(|(pod, _)| pod),
+                Some(PodVal::Struct(vec![
+                    PodVal::Int(42),
+                    PodVal::String(NODE_INTERFACE.into()),
+                    PodVal::Int(3),
+                    PodVal::Int(3)
+                ]))
+            );
+            assert!(events.try_recv().is_err()); // Existence of a node is not activity.
+
+            let mut mask = Vec::new();
+            mask.extend_from_slice(&8u32.to_le_bytes());
+            mask.extend_from_slice(&SPA_TYPE_LONG.to_le_bytes());
+            mask.extend_from_slice(&PW_NODE_CHANGE_MASK_STATE.to_le_bytes());
+            for (state, expected) in [
+                (PW_NODE_STATE_RUNNING, true),
+                (2, false),
+                (PW_NODE_STATE_RUNNING, true),
+            ] {
+                let info = build_pod_struct(&[
+                    pod_int(42),
+                    pod_int(0),
+                    pod_int(2),
+                    mask.clone(),
+                    pod_int(0),
+                    pod_int(2),
+                    pod_int(state),
+                ]);
+                server
+                    .write_all(&build_pw_message(3, PW_NODE_EVENT_INFO, 0, &info))
+                    .await
+                    .expect("node state");
+                assert_eq!(playback(&events).await, expected);
+            }
+            let remove = build_pod_struct(&[pod_int(42)]);
+            server
+                .write_all(&build_pw_message(
+                    PW_REGISTRY_ID,
+                    PW_REGISTRY_EVENT_GLOBAL_REMOVE,
+                    0,
+                    &remove,
+                ))
+                .await
+                .expect("node removed");
+            assert_eq!(next_packet(&mut server).await.1, PW_CORE_METHOD_DESTROY);
+            assert!(!playback(&events).await);
+        })
+        .await
+        .expect("native playback transitions");
+        drop(server);
+        assert_eq!(
+            watcher
+                .await
+                .expect("observer exits")
+                .expect_err("EOF")
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]
@@ -501,7 +757,8 @@ mod tests {
         ]);
         let (pod, _) = parse_pod(&global).expect("parse pod");
         let mut tracker = PipewireNodeTracker::default();
-        assert!(tracker.handle_global(&pod));
+        assert_eq!(tracker.handle_global(&pod), Some((42, 3)));
+        assert!(tracker.bind_playback(42, 3, 3, 3).is_none());
 
         // Ensure `kaze-shell` monitor/capture streams are excluded from privacy alerts.
         let self_props = build_pod_struct(&[

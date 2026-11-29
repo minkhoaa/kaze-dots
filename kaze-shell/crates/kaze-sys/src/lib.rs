@@ -40,7 +40,9 @@ pub enum SysCommand {
     AudioSetVolume(u8),
     AudioToggleMute,
     AudioToggleMicMute,
-    AudioSocketChanged,
+    AudioSocketChanged {
+        core: bool,
+    },
     AudioSetDefaultSink(String),
     AudioSetDefaultSource(String),
     AudioSetStreamVolume {
@@ -266,6 +268,7 @@ fn run_sys_thread(
         });
         let privacy_task = tokio::spawn(pipewire_privacy::run_privacy_task(
             event_tx.clone(),
+            audio_cmd_tx.clone(),
             privacy_rx,
         ));
         let ddc_task = tokio::spawn(ddc::run_ddc_task(ddc_cmd_rx));
@@ -345,8 +348,11 @@ fn run_sys_thread(
                 SysCommand::AudioToggleMicMute => {
                     let _ = audio_cmd_tx.send(pulse_native::AudioCmd::ToggleMicMute);
                 }
-                SysCommand::AudioSocketChanged => {
-                    let _ = audio_cmd_tx.send(pulse_native::AudioCmd::SocketChanged);
+                SysCommand::AudioSocketChanged { core } => {
+                    let _ = audio_cmd_tx.send(pulse_native::AudioCmd::SocketChanged { core });
+                    if core {
+                        let _ = privacy_tx.send(pipewire_privacy::PrivacyUpdate::SocketChanged);
+                    }
                 }
                 SysCommand::AudioSetDefaultSink(name) => {
                     let _ = audio_cmd_tx.send(pulse_native::AudioCmd::SetDefaultSink(name));

@@ -240,11 +240,6 @@ impl SessionMenuExtension {
             .position(|&a| a == self.selected)
             .unwrap_or(0);
         if key.keysym == KEY_ESCAPE {
-            if self.pending_confirm.is_some() {
-                self.pending_confirm = None;
-                self.rebuild(ctx.state);
-                return DirtyFlags::SESSION;
-            }
             return self.close_menu(ctx);
         }
         if matches!(key.keysym, KEY_RETURN | KEY_KP_ENTER) {
@@ -496,6 +491,45 @@ fn build_session_surface(
 mod tests {
     use super::*;
     use kaze_core::{Config, KeyModifiers, PowerCapabilities};
+
+    #[test]
+    fn escape_closes_both_menu_steps_without_activating_poweroff() {
+        let mut state = AppState::new(Config::default());
+        state.power_capabilities.can_poweroff = true;
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = SessionMenuExtension::new();
+        let key = |keysym, utf8| SystemEvent::KeyInput {
+            surface_id: SURFACE_ID.into(),
+            key: KeyEvent {
+                keysym,
+                utf8,
+                modifiers: KeyModifiers::default(),
+                pressed: true,
+            },
+        };
+        for confirm in [false, true] {
+            ext.on_ipc("session-menu-toggle", &[], &mut ctx);
+            assert_eq!(
+                ext.surfaces()[0].keyboard_interactivity,
+                KeyboardMode::Exclusive
+            );
+            ctx.actions.clear();
+            if confirm {
+                // Shortcut and confirmation must not execute in a single keypress.
+                ext.on_event(&key(u32::from('p'), Some("p".into())), &mut ctx);
+                assert_eq!(ext.pending_confirm, Some(SessionActionKind::Shutdown));
+            }
+            ext.on_event(&key(KEY_ESCAPE, None), &mut ctx);
+            assert!(ext.surfaces().is_empty());
+            assert!(ext.pending_confirm.is_none());
+            assert_eq!(
+                ctx.actions,
+                [ShellAction::CancelTimer {
+                    id: POWER_REFRESH_TIMER.into()
+                }]
+            );
+        }
+    }
 
     #[test]
     fn hides_unsupported_hibernate_and_uefi_and_uses_uwsm_logout() {

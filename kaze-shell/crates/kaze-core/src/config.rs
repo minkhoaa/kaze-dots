@@ -1101,7 +1101,7 @@ impl Default for IdleConfig {
             enabled: true,
             lock_before_sleep: true,
             inhibit_on_fullscreen: true,
-            inhibit_on_audio: false,
+            inhibit_on_audio: true,
             lock_secs: None,
             behavior: IdleBehaviorConfig::default(),
         }
