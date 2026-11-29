@@ -1,7 +1,7 @@
 #![deny(clippy::unwrap_used)]
 
 use kaze_core::{
-    Anchor, AppState, Color, DirtyFlags, EdgeInsets, HitTarget, IpcResult, KazeExtension,
+    Anchor, AppState, Color, DirtyFlags, EdgeInsets, HitTarget, IconKind, IpcResult, KazeExtension,
     KeyboardMode, Layer, NotificationItem, NotificationUrgency, PaintCmd, PointerButton, Rect,
     ShellAction, ShellContext, SurfaceSpec, SystemEvent, TextAlign,
 };
@@ -406,6 +406,15 @@ impl NotifyExtension {
             }
         }
 
+        if let Some(id_str) = target_id.strip_prefix("notify:dismiss:") {
+            let Ok(id) = id_str.parse::<u32>() else {
+                return DirtyFlags::NONE;
+            };
+            if button == PointerButton::Left {
+                return self.dismiss_by_id(id, REASON_DISMISSED, true, ctx);
+            }
+            return DirtyFlags::NONE;
+        }
         if let Some(id_str) = target_id.strip_prefix("notify:card:") {
             let Ok(id) = id_str.parse::<u32>() else {
                 return DirtyFlags::NONE;
@@ -637,7 +646,11 @@ fn build_notify_surface(
     let bar = &state.config.bar;
     let colors = state.palette.for_mode(state.theme_mode);
 
-    let bg = colors.surface_color().with_opacity(bar.background_opacity);
+    let bg = colors.surface_color().with_opacity(
+        state
+            .layout_preset
+            .overlay_bg_opacity(bar.background_opacity),
+    );
     let primary = colors.primary_color();
     // Urgency is a semantic signal, not a wallpaper-derived pastel accent.
     let error_col = Color::rgba(230, 25, 25, 255);
@@ -683,9 +696,7 @@ fn build_notify_surface(
 
     let card_w = cfg.width.clamp(220, 640) as f32;
     let gap = cfg.gap.max(0) as f32;
-    let border_w = bar
-        .border_width
-        .max(state.layout_preset.overlay_border_width());
+    let border_w = state.layout_preset.overlay_border_width();
     let radius = bar
         .corner_radius
         .max(state.layout_preset.overlay_corner_radius());
@@ -697,12 +708,16 @@ fn build_notify_surface(
     let accent_w = 3.0f32;
     let pad_left = border_w + accent_w + 10.0;
     let pad_right = border_w + 12.0;
-    let pad_top = border_w + 8.0;
+    let pad_top = border_w + 9.0;
     let pad_bottom = border_w + 10.0;
-    let content_w = (card_w - pad_left - pad_right).max(120.0);
+    let icon_sz = 24.0f32;
+    let icon_gap = 10.0f32;
+    let text_x = pad_left + icon_sz + icon_gap;
+    let close_sz = 18.0f32;
+    let content_w = (card_w - text_x - pad_right).max(120.0);
 
-    let mut commands = Vec::with_capacity(display_items.len() * 6);
-    let mut hit_targets = Vec::with_capacity(display_items.len() * 2);
+    let mut commands = Vec::with_capacity(display_items.len() * 10);
+    let mut hit_targets = Vec::with_capacity(display_items.len() * 3);
     let mut input_regions = Vec::with_capacity(display_items.len());
     let mut cur_y = 0.0f32;
 
@@ -713,21 +728,23 @@ fn build_notify_surface(
 
         let (card_border, accent_col) = match item.urgency {
             NotificationUrgency::Low => (outline_variant, muted),
-            NotificationUrgency::Normal => (primary, primary),
+            NotificationUrgency::Normal => (outline_variant, primary),
             NotificationUrgency::Critical => (error_col, error_col),
         };
 
         let show_meta = !item.app_name.is_empty()
             || item.urgency == NotificationUrgency::Critical
             || group_info.is_some();
-        let meta_h = if show_meta { 17.0f32 } else { 0.0 };
+        let meta_h = 17.0f32;
 
         let summary_text = if item.summary.trim().is_empty() {
             item.app_name.as_str()
         } else {
             item.summary.as_str()
         };
-        let summary_lines = estimate_lines(summary_text, content_w, 13.5, 2).max(1);
+        let header_w = (content_w - close_sz - 6.0).max(80.0);
+        let summary_w = if show_meta { content_w } else { header_w };
+        let summary_lines = estimate_lines(summary_text, summary_w, 13.5, 2).max(1);
         let summary_h = (summary_lines as f32 * 20.0) + 2.0;
 
         let body_lines = estimate_lines(item.body.trim(), content_w, 12.0, 4);
@@ -749,28 +766,25 @@ fn build_notify_surface(
             30.0
         };
 
-        let bar_frac: Option<f32> = if cfg.show_progress_bar {
-            if let Some(val) = item.progress_value {
-                Some(f32::from(val.min(100)) / 100.0)
-            } else if let Some(tb) = timers.get(&item.id) {
+        let timeout_frac: Option<f32> = if cfg.show_progress_bar {
+            timers.get(&item.id).and_then(|tb| {
                 let rem = if hovered_id == Some(item.id) {
                     tb.remaining_ms
                 } else {
                     let elapsed = now.saturating_duration_since(tb.started_at).as_millis() as u64;
                     tb.remaining_ms.saturating_sub(elapsed)
                 };
-                if tb.total_ms > 0 {
-                    Some((rem as f32 / tb.total_ms as f32).clamp(0.0, 1.0))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+                (tb.total_ms > 0).then(|| (rem as f32 / tb.total_ms as f32).clamp(0.0, 1.0))
+            })
         } else {
             None
         };
-        let prog_h = if bar_frac.is_some() { 5.0 } else { 0.0 };
+        let value_pct = if cfg.show_progress_bar {
+            item.progress_value.map(|v| v.min(100))
+        } else {
+            None
+        };
+        let prog_h = if value_pct.is_some() { 14.0 } else { 0.0 };
 
         let mut inner_h = summary_h + prog_h;
         if show_meta {
@@ -783,7 +797,9 @@ fn build_notify_surface(
             inner_h += 6.0 + actions_h;
         }
 
-        let card_h = (pad_top + inner_h + pad_bottom).ceil();
+        let card_h = (pad_top + inner_h + pad_bottom)
+            .ceil()
+            .max(pad_top + icon_sz + pad_bottom);
         let card_rect = Rect::new(0.0, cur_y, card_w, card_h);
         input_regions.push(card_rect);
 
@@ -808,6 +824,67 @@ fn build_notify_surface(
             stroke_width: 0.0,
         });
 
+        // Thin 2px timeout countdown bar along the top edge, separate from real progress_value.
+        if let Some(frac) = timeout_frac {
+            let track_x = border_w + accent_w;
+            let track_w = (card_w - track_x - border_w).max(20.0);
+            let track_y = cur_y + border_w;
+            commands.push(PaintCmd::RoundedRect {
+                rect: Rect::new(track_x, track_y, track_w, 2.0),
+                radius: 0.0,
+                fill: Some(surface_container),
+                stroke: None,
+                stroke_width: 0.0,
+            });
+            let fw = (track_w * frac).round();
+            if fw >= 1.0 {
+                commands.push(PaintCmd::RoundedRect {
+                    rect: Rect::new(track_x, track_y, fw, 2.0),
+                    radius: 0.0,
+                    fill: Some(accent_col.with_opacity(0.7)),
+                    stroke: None,
+                    stroke_width: 0.0,
+                });
+            }
+        }
+
+        let icon_rect = Rect::new(pad_left, cur_y + pad_top + 2.0, icon_sz, icon_sz);
+        if item.app_icon.trim().is_empty() {
+            commands.push(PaintCmd::Icon {
+                rect: icon_rect,
+                kind: IconKind::Bell,
+                color: accent_col,
+                stroke_width: 1.6,
+                level: None,
+            });
+        } else {
+            commands.push(PaintCmd::theme_icon(
+                icon_rect,
+                item.app_icon.trim(),
+                accent_col,
+                Some(IconKind::Bell),
+            ));
+        }
+
+        let close_rect = Rect::new(
+            card_w - pad_right - close_sz,
+            cur_y + pad_top - 1.0,
+            close_sz,
+            close_sz,
+        );
+        commands.push(PaintCmd::Icon {
+            rect: Rect::new(
+                close_rect.x + 4.0,
+                close_rect.y + 4.0,
+                close_sz - 8.0,
+                close_sz - 8.0,
+            ),
+            kind: IconKind::Close,
+            color: muted,
+            stroke_width: 1.5,
+            level: None,
+        });
+
         let mut row_y = cur_y + pad_top;
 
         if show_meta {
@@ -821,9 +898,9 @@ fn build_notify_surface(
             } else {
                 item.app_name.as_str()
             };
-            let app_w = (content_w - badge_w - if badge_w > 0.0 { 6.0 } else { 0.0 }).max(40.0);
+            let app_w = (header_w - badge_w - if badge_w > 0.0 { 6.0 } else { 0.0 }).max(40.0);
             commands.push(PaintCmd::RichText {
-                rect: Rect::new(pad_left, row_y, app_w, meta_h),
+                rect: Rect::new(text_x, row_y, app_w, meta_h),
                 text: app_label.to_string(),
                 color: if item.urgency == NotificationUrgency::Critical {
                     error_col
@@ -835,8 +912,9 @@ fn build_notify_surface(
                 align: TextAlign::Left,
                 max_lines: 1,
             });
+            let badge_x = close_rect.x - 6.0 - badge_w;
             if item.urgency == NotificationUrgency::Critical {
-                let badge_rect = Rect::new(pad_left + content_w - badge_w, row_y, badge_w, 15.0);
+                let badge_rect = Rect::new(badge_x, row_y, badge_w, 15.0);
                 commands.push(PaintCmd::RoundedRect {
                     rect: badge_rect,
                     radius: inner_r,
@@ -853,7 +931,7 @@ fn build_notify_surface(
                     align: TextAlign::Center,
                 });
             } else if let Some((count, expanded)) = group_info {
-                let badge_rect = Rect::new(pad_left + content_w - badge_w, row_y, badge_w, 15.0);
+                let badge_rect = Rect::new(badge_x, row_y, badge_w, 15.0);
                 commands.push(PaintCmd::RoundedRect {
                     rect: badge_rect,
                     radius: inner_r,
@@ -884,7 +962,7 @@ fn build_notify_surface(
         }
 
         commands.push(PaintCmd::RichText {
-            rect: Rect::new(pad_left, row_y, content_w, summary_h),
+            rect: Rect::new(text_x, row_y, summary_w, summary_h),
             text: summary_text.to_string(),
             color: on_surface,
             size: 13.5,
@@ -897,7 +975,7 @@ fn build_notify_surface(
         if body_h > 0.0 {
             row_y += 4.0;
             commands.push(PaintCmd::RichText {
-                rect: Rect::new(pad_left, row_y, content_w, body_h),
+                rect: Rect::new(text_x, row_y, content_w, body_h),
                 text: item.body.trim().to_string(),
                 color: muted,
                 size: 12.0,
@@ -908,6 +986,39 @@ fn build_notify_surface(
             row_y += body_h;
         }
 
+        if let Some(pct) = value_pct {
+            row_y += 3.0;
+            let pct_w = 34.0f32;
+            let track_w = (content_w - pct_w - 6.0).max(40.0);
+            let track_rect = Rect::new(text_x, row_y + 4.0, track_w, 4.0);
+            commands.push(PaintCmd::RoundedRect {
+                rect: track_rect,
+                radius: 2.0,
+                fill: Some(surface_container),
+                stroke: None,
+                stroke_width: 0.0,
+            });
+            let fw = (track_w * (f32::from(pct) / 100.0)).round();
+            if fw >= 1.0 {
+                commands.push(PaintCmd::RoundedRect {
+                    rect: Rect::new(track_rect.x, track_rect.y, fw, 4.0),
+                    radius: 2.0,
+                    fill: Some(accent_col),
+                    stroke: None,
+                    stroke_width: 0.0,
+                });
+            }
+            commands.push(PaintCmd::TabularText {
+                rect: Rect::new(text_x + track_w + 4.0, row_y - 1.0, pct_w, 14.0),
+                text: format!("{pct}%"),
+                color: muted,
+                size: 10.0,
+                bold: true,
+                align: TextAlign::Right,
+            });
+            row_y += 11.0;
+        }
+
         if !visible_actions.is_empty() {
             row_y += 6.0;
             let btn_gap = 6.0f32;
@@ -915,7 +1026,7 @@ fn build_notify_surface(
             let btn_w = ((content_w - btn_gap * (count - 1.0)) / count).max(48.0);
             let btn_h = 24.0f32;
             for (btn_idx, act) in visible_actions.iter().enumerate() {
-                let bx = pad_left + btn_idx as f32 * (btn_w + btn_gap);
+                let bx = text_x + btn_idx as f32 * (btn_w + btn_gap);
                 let btn_rect = Rect::new(bx, row_y, btn_w, btn_h);
                 commands.push(PaintCmd::RoundedRect {
                     rect: btn_rect,
@@ -940,27 +1051,10 @@ fn build_notify_surface(
             }
         }
 
-        if let Some(frac) = bar_frac {
-            let track_rect = Rect::new(pad_left, cur_y + card_h - pad_bottom + 2.0, content_w, 3.0);
-            commands.push(PaintCmd::RoundedRect {
-                rect: track_rect,
-                radius: 1.5,
-                fill: Some(surface_container),
-                stroke: None,
-                stroke_width: 0.0,
-            });
-            let fw = (content_w * frac).round();
-            if fw >= 1.0 {
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(track_rect.x, track_rect.y, fw, 3.0),
-                    radius: 1.5,
-                    fill: Some(accent_col),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-            }
-        }
-
+        hit_targets.push(HitTarget {
+            rect: close_rect,
+            id: format!("notify:dismiss:{}", item.id),
+        });
         if matches!(group_info, Some((_, false))) {
             hit_targets.push(HitTarget {
                 rect: card_rect,
@@ -1378,5 +1472,44 @@ mod tests {
                     if id == "notify:expire:3" && *after_ms <= 3800 && *after_ms >= 3700
             )));
         }
+    }
+
+    #[test]
+    fn renders_icon_close_button_and_splits_timeout_from_progress_value() {
+        let mut state = AppState::new(Config::default());
+        state.config.notifications.show_progress_bar = true;
+        let mut ext = NotifyExtension::new();
+        let mut n = sample_notif(42, NotificationUrgency::Normal, "Downloading");
+        n.app_icon = "firefox".into();
+        n.progress_value = Some(65);
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(&SystemEvent::NotificationReceived(n), &mut ctx);
+        }
+        let spec = ext.surfaces().pop().expect("notify surface");
+        assert!(spec
+            .commands
+            .iter()
+            .any(|c| matches!(c, PaintCmd::ThemeIcon { name, .. } if name == "firefox")));
+        assert!(spec.commands.iter().any(|c| matches!(
+            c,
+            PaintCmd::Icon {
+                kind: IconKind::Close,
+                ..
+            }
+        )));
+        assert!(spec
+            .commands
+            .iter()
+            .any(|c| matches!(c, PaintCmd::TabularText { text, .. } if text == "65%")));
+        assert!(spec.hit_targets.iter().any(|h| h.id == "notify:dismiss:42"));
+
+        let mut ctx = ShellContext::new(&mut state);
+        ext.handle_click("notify:dismiss:42", PointerButton::Left, &mut ctx);
+        assert!(ext.surfaces().is_empty());
+        assert!(ctx.actions.contains(&ShellAction::NotifyClosed {
+            id: 42,
+            reason: REASON_DISMISSED,
+        }));
     }
 }

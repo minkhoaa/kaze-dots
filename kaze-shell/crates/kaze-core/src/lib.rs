@@ -36,7 +36,8 @@ pub use config::{
 pub use crypto::{check_network_allowed, EncryptedRecordStore, MasterKey};
 pub use dconf_read::read_gnome_text_scaling_factor;
 pub use desktop::{
-    find_desktop_app_for_class, resolve_icon_path, scan_applications, DesktopAction, DesktopApp,
+    find_desktop_app_for_class, resolve_icon_path, resolve_icon_path_with_theme, scan_applications,
+    system_icon_kind, DesktopAction, DesktopApp,
 };
 pub use extension::{
     CapturedOutputFrame, DirtyFlags, ImeEvent, IpcResult, KazeExtension, KeyEvent, KeyModifiers,

@@ -31,6 +31,7 @@ pub struct ControlCenterExtension {
     open: bool,
     output: Option<String>,
     active_tab: CcTab,
+    calendar_month_offset: i32,
     plugin_panel: Option<String>,
     pending_power_confirm: Option<String>,
     wifi_prompt_ssid: Option<String>,
@@ -52,6 +53,7 @@ impl ControlCenterExtension {
             open: false,
             output: None,
             active_tab: CcTab::Home,
+            calendar_month_offset: 0,
             plugin_panel: None,
             pending_power_confirm: None,
             wifi_prompt_ssid: None,
@@ -97,6 +99,7 @@ impl ControlCenterExtension {
         ctx.state.cc_open = open;
         if !open {
             self.output = None;
+            self.calendar_month_offset = 0;
             self.pending_power_confirm = None;
             self.wifi_prompt_ssid = None;
             self.wifi_password.clear();
@@ -146,6 +149,7 @@ impl ControlCenterExtension {
         let mut spec = build_cc_surface(
             state,
             self.active_tab,
+            self.calendar_month_offset,
             self.pending_power_confirm.as_deref(),
             self.wifi_prompt_ssid.as_deref(),
             &self.wifi_password,
@@ -313,6 +317,22 @@ impl ControlCenterExtension {
             }
             return DirtyFlags::NONE;
         }
+        if let Some(idx_str) = target_id.strip_prefix("cc:audio:sink:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if let Some(sink) = ctx.state.audio.sinks.get(idx) {
+                    ctx.push_action(ShellAction::AudioSetDefaultSink(sink.name.clone()));
+                }
+            }
+            return DirtyFlags::NONE;
+        }
+        if let Some(idx_str) = target_id.strip_prefix("cc:audio:source:") {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if let Some(src) = ctx.state.audio.sources.get(idx) {
+                    ctx.push_action(ShellAction::AudioSetDefaultSource(src.name.clone()));
+                }
+            }
+            return DirtyFlags::NONE;
+        }
 
         match target_id {
             "cc:toggle:wifi" => {
@@ -352,6 +372,10 @@ impl ControlCenterExtension {
             }
             "cc:mute" => {
                 ctx.push_action(ShellAction::AudioToggleMute);
+                DirtyFlags::NONE
+            }
+            "cc:audio:mic_mute" => {
+                ctx.push_action(ShellAction::AudioToggleMicMute);
                 DirtyFlags::NONE
             }
             "cc:op:layout" => {
@@ -399,6 +423,21 @@ impl ControlCenterExtension {
             "cc:cal:sync" => {
                 ctx.push_action(ShellAction::CalendarSyncNow);
                 DirtyFlags::NONE
+            }
+            "cc:cal:prev" => {
+                self.calendar_month_offset = self.calendar_month_offset.saturating_sub(1);
+                self.rebuild(ctx.state);
+                DirtyFlags::CC
+            }
+            "cc:cal:next" => {
+                self.calendar_month_offset = self.calendar_month_offset.saturating_add(1);
+                self.rebuild(ctx.state);
+                DirtyFlags::CC
+            }
+            "cc:cal:today" => {
+                self.calendar_month_offset = 0;
+                self.rebuild(ctx.state);
+                DirtyFlags::CC
             }
             "cc:notif:clear" => {
                 ctx.push_action(ShellAction::ClearNotifications);
@@ -787,37 +826,36 @@ fn append_plugin_row(
 fn build_cc_surface(
     state: &AppState,
     active_tab: CcTab,
+    calendar_month_offset: i32,
     pending_power: Option<&str>,
     wifi_prompt_ssid: Option<&str>,
     wifi_input: &TextInputState,
 ) -> SurfaceSpec {
     let colors = state.palette.for_mode(state.theme_mode);
-    let bg = colors
-        .surface_color()
-        .with_opacity(state.config.bar.background_opacity.max(0.94));
+    let bg = colors.surface_color().with_opacity(
+        state
+            .layout_preset
+            .overlay_bg_opacity(state.config.bar.background_opacity),
+    );
     let pal = PaletteTheme::from_state(state);
     let radius = state
         .config
         .bar
         .corner_radius
         .max(state.layout_preset.overlay_corner_radius());
-    let border_w = state
-        .config
-        .bar
-        .border_width
-        .max(state.layout_preset.overlay_border_width());
+    let border_w = state.layout_preset.overlay_border_width();
 
     let total_w = surface_width(state);
     let sb_w = tabs::sidebar_width(state);
     let x0 = sb_w + PAD_X;
     let inner_w = (total_w - x0 - PAD_X).max(220.0);
 
-    let mut commands = Vec::with_capacity(80);
-    let mut hit_targets = Vec::with_capacity(32);
+    let mut commands = Vec::with_capacity(96);
+    let mut hit_targets = Vec::with_capacity(40);
 
     let mut y = border_w + 12.0;
     let loc = state.locale;
-    let avatar_rect = Rect::new(x0, y, 18.0, 18.0);
+    let avatar_rect = Rect::new(x0, y, 20.0, 20.0);
     if let Some((width, height, pixels)) = &state.user_account.avatar {
         commands.push(PaintCmd::Image {
             rect: avatar_rect,
@@ -826,10 +864,16 @@ fn build_cc_surface(
             rgba_premul: pixels.clone(),
         });
     } else {
+        commands.push(PaintCmd::Circle {
+            cx: avatar_rect.x + 10.0,
+            cy: avatar_rect.y + 10.0,
+            radius: 10.0,
+            fill: pal.primary,
+        });
         commands.push(PaintCmd::RichText {
             rect: avatar_rect,
             text: state.user_account.initials.clone(),
-            color: pal.on_surface,
+            color: pal.on_primary,
             size: 10.0,
             bold: true,
             align: TextAlign::Center,
@@ -842,7 +886,7 @@ fn build_cc_surface(
         active_tab.id_str().to_uppercase()
     );
     commands.push(PaintCmd::RichText {
-        rect: Rect::new(x0 + 24.0, y, inner_w - 110.0, 18.0),
+        rect: Rect::new(x0 + 26.0, y + 1.0, inner_w - 112.0, 18.0),
         text: header_left,
         color: pal.muted,
         size: 10.5,
@@ -904,9 +948,14 @@ fn build_cc_surface(
         CcTab::ScreenTime => {
             render_screentime_tab(&mut commands, &mut hit_targets, state, &pal, x0, inner_w, y)
         }
-        CcTab::Calendar => {
-            render_calendar_tab(&mut commands, &mut hit_targets, state, &pal, x0, inner_w, y)
-        }
+        CcTab::Calendar => render_calendar_tab(
+            &mut commands,
+            &mut hit_targets,
+            state,
+            &pal,
+            calendar_month_offset,
+            Rect::new(x0, y, inner_w, 0.0),
+        ),
         CcTab::Notifications => render_notif_list(
             &mut commands,
             &mut hit_targets,
@@ -962,7 +1011,7 @@ fn build_cc_surface(
         margin,
         corner_radius: radius,
         background: bg,
-        border_color: pal.primary,
+        border_color: pal.outline_variant,
         border_width: border_w,
         commands,
         hit_targets,
@@ -1302,6 +1351,56 @@ mod tests {
             assert!(ctx
                 .actions
                 .contains(&ShellAction::AudioSetStreamVolume { index: 7, pct: 25 }));
+
+            // Output & Input device switching works cleanly
+            ctx.state.audio.sinks.push(kaze_core::AudioDeviceInfo {
+                index: 1,
+                name: "alsa_out_1".into(),
+                description: "Speakers".into(),
+                volume_pct: 70,
+                muted: false,
+                is_default: false,
+            });
+            ctx.state.audio.sources.push(kaze_core::AudioDeviceInfo {
+                index: 2,
+                name: "alsa_in_1".into(),
+                description: "Built-in Mic".into(),
+                volume_pct: 80,
+                muted: false,
+                is_default: true,
+            });
+            ext.rebuild(ctx.state);
+            let audio_spec = &ext.surfaces()[0];
+            assert!(audio_spec
+                .hit_targets
+                .iter()
+                .any(|h| h.id == "cc:audio:sink:0"));
+            assert!(audio_spec
+                .hit_targets
+                .iter()
+                .any(|h| h.id == "cc:audio:source:0"));
+            assert!(audio_spec
+                .hit_targets
+                .iter()
+                .any(|h| h.id == "cc:audio:mic_mute"));
+            ext.handle_click("cc:audio:sink:0", PointerButton::Left, &mut ctx);
+            assert!(ctx
+                .actions
+                .contains(&ShellAction::AudioSetDefaultSink("alsa_out_1".into())));
+
+            // Calendar tab renders Mon..Sun grid and `< >` month navigation
+            ext.on_ipc("cc-open", &["calendar".into()], &mut ctx);
+            let cal_spec = &ext.surfaces()[0];
+            assert!(cal_spec
+                .commands
+                .iter()
+                .any(|c| matches!(c, PaintCmd::Text { text, .. } if text == "Mon")));
+            assert!(cal_spec.hit_targets.iter().any(|h| h.id == "cc:cal:prev"));
+            assert!(cal_spec.hit_targets.iter().any(|h| h.id == "cc:cal:next"));
+            ext.handle_click("cc:cal:next", PointerButton::Left, &mut ctx);
+            assert_eq!(ext.calendar_month_offset, 1);
+            ext.handle_click("cc:cal:today", PointerButton::Left, &mut ctx);
+            assert_eq!(ext.calendar_month_offset, 0);
         }
     }
 }

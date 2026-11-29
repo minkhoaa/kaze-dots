@@ -166,8 +166,13 @@ pub enum IconKind {
     Sliders,
     Lock,
     Suspend,
+    Hibernate,
+    Logout,
     Reboot,
+    Uefi,
     PowerOff,
+    FileText,
+    Photo,
     Settings,
     Layout,
     Calendar,
@@ -277,6 +282,17 @@ pub enum PaintCmd {
         stroke_width: f32,
         level: Option<u8>,
     },
+    /// Raster or SVG desktop/theme icon resolved and decoded lazily by `kaze-ui`.
+    /// Cached only while visible; evicted in `trim_render_memory()` for zero T0 overhead.
+    ThemeIcon {
+        rect: Rect,
+        name: String,
+        fallback_color: Color,
+        fallback_kind: Option<IconKind>,
+        saturation: f32,
+        colorize: Option<Color>,
+        shadow: bool,
+    },
     /// Premultiplied RGBA raster image (SNI tray icons, thumbnails).
     Image {
         rect: Rect,
@@ -346,6 +362,25 @@ pub enum PaintCmd {
         placeholder_color: Color,
         size: f32,
     },
+}
+
+impl PaintCmd {
+    pub fn theme_icon(
+        rect: Rect,
+        name: impl Into<String>,
+        fallback_color: Color,
+        fallback_kind: Option<IconKind>,
+    ) -> Self {
+        Self::ThemeIcon {
+            rect,
+            name: name.into(),
+            fallback_color,
+            fallback_kind,
+            saturation: 1.0,
+            colorize: None,
+            shadow: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

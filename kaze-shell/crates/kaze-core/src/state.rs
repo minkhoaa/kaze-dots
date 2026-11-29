@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::config::Config;
+use crate::config::{BarPosition, Config};
 use crate::dconf_read::read_gnome_text_scaling_factor;
 use crate::desktop::DesktopApp;
 use crate::extension::WindowGeometry;
@@ -687,6 +687,27 @@ impl ClockTime {
     pub fn format_hh_mm(&self) -> String {
         format!("{:02}:{:02}", self.hour, self.minute)
     }
+
+    pub fn local_ymd() -> (i32, u32, u32) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as libc::time_t;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+        // SAFETY: `localtime_r` writes into our stack-allocated `tm`.
+        let ptr = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) };
+        if ptr.is_null() {
+            (1970, 1, 1)
+        } else {
+            // SAFETY: `ptr` is non-null, so `tm` is initialized.
+            let tm = unsafe { tm.assume_init() };
+            (
+                1900 + tm.tm_year,
+                (tm.tm_mon + 1).clamp(1, 12) as u32,
+                tm.tm_mday.clamp(1, 31) as u32,
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -970,12 +991,65 @@ impl AppState {
             .unwrap_or(self.active_workspace_id)
     }
 
+    pub fn top_bar_occupies_center(&self) -> bool {
+        if !self.config.bar.enabled
+            || self.hide_all_bars
+            || self.session_locked
+            || self.outputs_dpms_off
+        {
+            return false;
+        }
+        let bar = &self.config.bar;
+        if !bar.bars.is_empty() {
+            return bar
+                .bars
+                .iter()
+                .any(|b| b.enabled && b.position == BarPosition::Top && !b.island_mode);
+        }
+        let custom_slots = bar.island_mode
+            || !bar.start_slots.is_empty()
+            || !bar.center_slots.is_empty()
+            || self.config.widget.contains_key("clock")
+            || bar.end_slots.as_slice() != crate::BarConfig::DEFAULT_END_SLOTS
+            || bar
+                .end_slots
+                .iter()
+                .any(|s| self.config.widget.contains_key(s));
+        let mon_top = bar
+            .monitors
+            .values()
+            .any(|m| m.enabled != Some(false) && m.position == Some(BarPosition::Top));
+        let mon_non_top = bar
+            .monitors
+            .values()
+            .any(|m| m.enabled != Some(false) && m.position.is_some_and(|p| p != BarPosition::Top));
+        match self.layout_preset {
+            LayoutPreset::Swiss => {
+                mon_top
+                    || (!mon_non_top
+                        && matches!(bar.position, BarPosition::Left | BarPosition::Top))
+            }
+            LayoutPreset::Omarchy => mon_top || bar.position == BarPosition::Top,
+            LayoutPreset::Island => {
+                (custom_slots || !bar.monitors.is_empty())
+                    && (mon_top || bar.position == BarPosition::Top)
+            }
+            LayoutPreset::Ghost => false,
+        }
+    }
+
+    pub fn island_blocked_by_top_bar(&self) -> bool {
+        !self.config.island.enabled && self.top_bar_occupies_center()
+    }
+
     pub fn island_always_visible(&self) -> bool {
-        self.layout_preset == LayoutPreset::Island || self.config.island.enabled
+        (self.layout_preset == LayoutPreset::Island || self.config.island.enabled)
+            && !self.island_blocked_by_top_bar()
     }
 
     pub fn island_absorbs_osd(&self, kind: crate::OsdKind) -> bool {
-        kind != crate::OsdKind::KeyboardLayout
+        !self.island_blocked_by_top_bar()
+            && kind != crate::OsdKind::KeyboardLayout
             && self
                 .config
                 .island
@@ -984,7 +1058,8 @@ impl AppState {
     }
 
     pub fn island_absorbs_notify(&self) -> bool {
-        !self.config.notifications.group_by_app
+        !self.island_blocked_by_top_bar()
+            && !self.config.notifications.group_by_app
             && self
                 .config
                 .island

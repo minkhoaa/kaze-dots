@@ -297,7 +297,9 @@ enabled = true
         if ctx.visual.pixel_diff_ratio(p_clean, p_warn) < 0.002:
             raise AssertionError("Template Warning Banner did not appear vs normal Settings view")
 
-        diff_box = find_diff_bbox(p_clean, p_warn, threshold=10)
+        # Exclude rounded-corner backdrop margin so async OOTB wallpaper settle never masks banner diff_box.
+        interior_box = (24, 56, max(100, box[2] - 48), max(100, box[3] - 80))
+        diff_box = find_diff_bbox(p_clean, p_warn, box=interior_box, threshold=10)
         if not diff_box:
             raise AssertionError("Could not locate Template Warning Banner diff box")
         # Retry button sits on the right side of the warning banner near the top of the diff region

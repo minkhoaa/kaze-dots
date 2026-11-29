@@ -173,7 +173,8 @@ impl Daemon {
         self.settings_jobs.thumbnails_active = std::thread::Builder::new()
             .name("kaze-thumbnails".into())
             .spawn(move || {
-                let images = kaze_ext_wallpaper::list_wallpapers(&path)
+                let expanded = kaze_ext_wallpaper::expand_tilde_path(&path);
+                let images = kaze_ext_wallpaper::list_wallpapers(&expanded)
                     .into_iter()
                     .take(32)
                     .filter_map(|file| {

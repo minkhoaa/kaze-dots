@@ -82,9 +82,13 @@ impl IslandExtension {
         if state.island_always_visible() {
             return true;
         }
-        self.force_visible
-            || self.expanded
-            || self.absorbed_osd.is_some()
+        if self.force_visible || self.expanded {
+            return true;
+        }
+        if state.island_blocked_by_top_bar() {
+            return false;
+        }
+        self.absorbed_osd.is_some()
             || self.absorbed_notify.is_some()
             || Self::has_live_activity(state)
     }
@@ -881,9 +885,14 @@ fn build_island_surface(
     absorbed_notify: Option<&NotificationItem>,
 ) -> SurfaceSpec {
     let colors = state.palette.for_mode(state.theme_mode);
-    let bg = colors
-        .surface_color()
-        .with_opacity(state.config.bar.background_opacity.max(0.95));
+    let is_notch = state.config.island.style == IslandStyle::Notch;
+    let bg = colors.surface_color().with_opacity(if is_notch {
+        1.0
+    } else {
+        state
+            .layout_preset
+            .overlay_bg_opacity(state.config.bar.background_opacity)
+    });
     let border_col = colors.outline_variant_color();
     let primary = colors.primary_color();
     let on_primary = colors.on_primary_color();
@@ -895,7 +904,6 @@ fn build_island_surface(
     let surface_container = colors.surface_container_color();
     let surface_variant = colors.surface_variant_color();
 
-    let is_notch = state.config.island.style == IslandStyle::Notch;
     let ear_extra = if is_notch { NOTCH_FLARE * 2.0 } else { 0.0 };
     let pill_w = (cur_w + ear_extra).clamp(160.0, ANIM_CANVAS_W as f32);
     let pill_h = cur_h.clamp(32.0, ANIM_CANVAS_H as f32);
@@ -925,8 +933,8 @@ fn build_island_surface(
             bottom_radius: cur_r,
             flare_radius: NOTCH_FLARE,
             fill: bg,
-            stroke: Some(border_col),
-            stroke_width: 1.5,
+            stroke: None,
+            stroke_width: 0.0,
         });
     } else {
         commands.push(PaintCmd::RoundedRect {
@@ -934,7 +942,7 @@ fn build_island_surface(
             radius: cur_r,
             fill: Some(bg),
             stroke: Some(border_col),
-            stroke_width: 1.5,
+            stroke_width: state.layout_preset.overlay_border_width(),
         });
     }
 
@@ -2101,5 +2109,39 @@ mod tests {
             assert!(dirty.contains(DirtyFlags::ISLAND));
             assert_eq!(ext.visual_mode(ctx.state), IslandMode::AbsorbedOsd);
         }
+    }
+
+    #[test]
+    fn suppresses_auto_island_overlap_when_top_bar_occupies_center() {
+        let mut st = state_with_outputs();
+        st.layout_preset = kaze_core::LayoutPreset::Omarchy;
+        st.config.island.enabled = false;
+        st.config.bar.position = kaze_core::BarPosition::Top;
+        st.media = MediaState {
+            active: true,
+            player: "mpv".into(),
+            title: "Track".into(),
+            artist: "Artist".into(),
+            status: MediaPlayback::Playing,
+            ..MediaState::default()
+        };
+        let mut ext = IslandExtension::new();
+        {
+            let mut ctx = ShellContext::new(&mut st);
+            ext.on_init(&mut ctx);
+        }
+        assert!(
+            ext.surfaces().is_empty(),
+            "island must not auto-overlap Top bar when island.enabled == false"
+        );
+        // Switching to Swiss top strip also blocks auto-overlap.
+        st.layout_preset = kaze_core::LayoutPreset::Swiss;
+        st.config.bar.position = kaze_core::BarPosition::Left;
+        let preset = st.layout_preset;
+        {
+            let mut ctx = ShellContext::new(&mut st);
+            ext.on_event(&SystemEvent::LayoutPresetChanged(preset), &mut ctx);
+        }
+        assert!(ext.surfaces().is_empty());
     }
 }

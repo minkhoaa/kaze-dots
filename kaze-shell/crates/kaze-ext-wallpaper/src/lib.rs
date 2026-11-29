@@ -8,6 +8,7 @@ use kaze_core::{
     AppState, Color, DirtyFlags, IpcResult, KazeExtension, ShellAction, ShellContext, SurfaceSpec,
     SystemEvent,
 };
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,8 +25,9 @@ pub use transition::TransitionRenderer;
 
 /// Requests worker decoding and tracks the outputs that received wallpaper frames.
 pub struct WallpaperExtension {
-    loaded_outputs: Vec<String>,
+    loaded_outputs: HashMap<String, (u32, u32, PathBuf, WallpaperFillMode)>,
     last_cycle_attempt: Option<PathBuf>,
+    cleared_explicitly: bool,
 }
 
 impl Default for WallpaperExtension {
@@ -37,8 +39,9 @@ impl Default for WallpaperExtension {
 impl WallpaperExtension {
     pub fn new() -> Self {
         Self {
-            loaded_outputs: Vec::new(),
+            loaded_outputs: HashMap::new(),
             last_cycle_attempt: None,
+            cleared_explicitly: false,
         }
     }
 
@@ -73,11 +76,14 @@ impl KazeExtension for WallpaperExtension {
         if !ctx.state.config.wallpaper.enabled {
             return;
         }
-        if let Some(path) = ctx.state.config.wallpaper.path.clone() {
-            if wallpaper_source_exists(&path) {
-                let extract = ctx.state.config.wallpaper.dynamic_palette;
-                self.request_load(path, extract, ctx);
-            }
+        if let Some(path) = resolve_initial_wallpaper_path(&ctx.state.config.wallpaper) {
+            let extract = ctx
+                .state
+                .config
+                .theme
+                .palette
+                .eq_ignore_ascii_case("dynamic");
+            self.request_load(path, extract, ctx);
         }
     }
 
@@ -91,24 +97,40 @@ impl KazeExtension for WallpaperExtension {
                 {
                     return DirtyFlags::NONE;
                 }
-                let active_path = ctx
-                    .state
-                    .wallpaper_path
-                    .clone()
-                    .or_else(|| ctx.state.config.wallpaper.path.clone());
+                let active_path = ctx.state.wallpaper_path.clone().or_else(|| {
+                    (!self.cleared_explicitly)
+                        .then(|| resolve_initial_wallpaper_path(&ctx.state.config.wallpaper))
+                        .flatten()
+                });
                 if let Some(path) = active_path.filter(|path| wallpaper_source_exists(path)) {
+                    let w = info.width as u32;
+                    let h = info.height as u32;
+                    let fill_mode = ctx.state.config.wallpaper.fill_mode;
+                    if matches!(event, SystemEvent::OutputUpdated(_))
+                        && self
+                            .loaded_outputs
+                            .get(&info.name)
+                            .is_some_and(|(lw, lh, lp, lfm)| {
+                                *lw == w && *lh == h && lp == &path && *lfm == fill_mode
+                            })
+                    {
+                        return DirtyFlags::NONE;
+                    }
                     let extract_palette = self.loaded_outputs.is_empty()
-                        && ctx.state.config.wallpaper.dynamic_palette;
-                    if ctx.state.config.wallpaper.fill_mode == WallpaperFillMode::Span {
+                        && (ctx.state.wallpaper_path.is_some()
+                            && ctx.state.config.wallpaper.dynamic_palette
+                            || ctx
+                                .state
+                                .config
+                                .theme
+                                .palette
+                                .eq_ignore_ascii_case("dynamic"));
+                    if fill_mode == WallpaperFillMode::Span {
                         self.request_load(path, extract_palette, ctx);
                     } else {
                         ctx.push_action(ShellAction::RequestWallpaperLoad {
                             path,
-                            outputs: vec![(
-                                info.name.clone(),
-                                info.width as u32,
-                                info.height as u32,
-                            )],
+                            outputs: vec![(info.name.clone(), w, h)],
                             extract_palette,
                         });
                     }
@@ -116,7 +138,7 @@ impl KazeExtension for WallpaperExtension {
                 DirtyFlags::NONE
             }
             SystemEvent::OutputRemoved { name } => {
-                self.loaded_outputs.retain(|o| o != name);
+                self.loaded_outputs.remove(name);
                 if name != "kaze-share"
                     && ctx.state.config.wallpaper.enabled
                     && ctx.state.config.wallpaper.fill_mode == WallpaperFillMode::Span
@@ -127,14 +149,18 @@ impl KazeExtension for WallpaperExtension {
                 }
                 DirtyFlags::NONE
             }
-            SystemEvent::WallpaperReady { buffers, .. } => {
+            SystemEvent::WallpaperReady { path, buffers, .. } => {
                 self.last_cycle_attempt = None;
-                for (out, _, _, _) in buffers {
-                    if !self.loaded_outputs.contains(out) {
-                        self.loaded_outputs.push(out.clone());
-                    }
+                let fill_mode = ctx.state.config.wallpaper.fill_mode;
+                for (out, w, h, _) in buffers {
+                    self.loaded_outputs
+                        .insert(out.clone(), (*w, *h, path.clone(), fill_mode));
                 }
                 DirtyFlags::WALLPAPER
+            }
+            SystemEvent::ConfigReloaded if !ctx.state.config.wallpaper.enabled => {
+                self.loaded_outputs.clear();
+                DirtyFlags::NONE
             }
             _ => DirtyFlags::NONE,
         }
@@ -158,6 +184,7 @@ impl KazeExtension for WallpaperExtension {
                         dirty: DirtyFlags::NONE,
                     };
                 }
+                self.cleared_explicitly = false;
                 let outputs = Self::collect_target_outputs(ctx.state);
                 if outputs.is_empty() {
                     ctx.state.wallpaper_path = Some(path.clone());
@@ -179,13 +206,7 @@ impl KazeExtension for WallpaperExtension {
                 }
             }
             "wallpaper-next" => {
-                let dir = ctx
-                    .state
-                    .config
-                    .wallpaper
-                    .directory
-                    .clone()
-                    .or_else(default_wallpaper_dir);
+                let dir = resolve_wallpaper_dir(&ctx.state.config.wallpaper);
                 let Some(dir) = dir else {
                     return IpcResult::Handled {
                         ok: false,
@@ -214,6 +235,7 @@ impl KazeExtension for WallpaperExtension {
                     None => 0,
                 };
                 let next_path = files[next_idx].clone();
+                self.cleared_explicitly = false;
                 self.last_cycle_attempt = Some(next_path.clone());
                 self.request_load(
                     next_path.clone(),
@@ -235,6 +257,7 @@ impl KazeExtension for WallpaperExtension {
                         value: None,
                     });
                 }
+                self.cleared_explicitly = true;
                 self.loaded_outputs.clear();
                 self.last_cycle_attempt = None;
                 ctx.push_action(ShellAction::ClearWallpaper);
@@ -269,12 +292,57 @@ impl KazeExtension for WallpaperExtension {
 }
 
 pub fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        if let Some(home) = env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    }
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Some(home) = env::var_os("HOME") {
             return PathBuf::from(home).join(rest);
         }
     }
     PathBuf::from(raw)
+}
+
+pub fn expand_tilde_path(path: &Path) -> PathBuf {
+    path.to_str()
+        .map(expand_tilde)
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+pub fn resolve_wallpaper_dir(cfg: &kaze_core::WallpaperConfig) -> Option<PathBuf> {
+    if let Some(ref dir) = cfg.directory {
+        return Some(expand_tilde_path(dir));
+    }
+    default_wallpaper_dir()
+}
+
+/// Resolves the initial OOTB wallpaper path, honoring `config.wallpaper.path` (with `~/`)
+/// or safely falling back to `05-kanagawa.jpg` / first image in the wallpaper directory.
+pub fn resolve_initial_wallpaper_path(cfg: &kaze_core::WallpaperConfig) -> Option<PathBuf> {
+    if let Some(ref configured) = cfg.path {
+        let expanded = expand_tilde_path(configured);
+        if wallpaper_source_exists(&expanded) {
+            return Some(expanded);
+        }
+    }
+    let dir = resolve_wallpaper_dir(cfg)
+        .filter(|d| d.is_dir())
+        .or_else(|| {
+            [
+                Path::new("/usr/share/wallpapers/kaze"),
+                Path::new("/usr/share/wallpapers"),
+            ]
+            .into_iter()
+            .map(Path::to_path_buf)
+            .find(|d| d.is_dir())
+        })?;
+    let kanagawa = dir.join("05-kanagawa.jpg");
+    if kanagawa.is_file() {
+        return Some(kanagawa);
+    }
+    list_wallpapers(&dir).into_iter().next()
 }
 
 /// Validate the source before scheduling the worker, preserving the current frame on error.
@@ -580,6 +648,77 @@ mod tests {
             assert!(ctx.actions.is_empty());
         }
         assert_eq!(state.wallpaper_path.as_ref(), Some(&good));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_wallpaper_falls_back_to_kanagawa_or_first_image_and_preserves_kanagawa_palette() {
+        let dir = std::env::temp_dir().join(format!("kaze-wp-init-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let first = dir.join("01-other.png");
+        let kanagawa = dir.join("05-kanagawa.jpg");
+        sample_gradient_image().save(&first).expect("save first");
+        sample_gradient_image()
+            .save(&kanagawa)
+            .expect("save kanagawa");
+
+        let mut cfg = Config::default();
+        cfg.theme.palette = "Kanagawa".into();
+        cfg.wallpaper.directory = Some(dir.clone());
+        cfg.wallpaper.path = None;
+        assert_eq!(
+            resolve_initial_wallpaper_path(&cfg.wallpaper),
+            Some(kanagawa.clone())
+        );
+
+        let mut state = AppState::new(cfg);
+        state.outputs.insert(
+            "Virtual-1".into(),
+            OutputInfo {
+                name: "Virtual-1".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                ..OutputInfo::default()
+            },
+        );
+        let mut ext = WallpaperExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_init(&mut ctx);
+        assert_eq!(
+            ctx.actions,
+            vec![ShellAction::RequestWallpaperLoad {
+                path: kanagawa.clone(),
+                outputs: vec![("Virtual-1".into(), 1920, 1080)],
+                extract_palette: false,
+            }]
+        );
+
+        let mut ready_ctx = ShellContext::new(&mut state);
+        ext.on_event(
+            &SystemEvent::WallpaperReady {
+                path: kanagawa.clone(),
+                palette: None,
+                buffers: vec![("Virtual-1".into(), 1920, 1080, Vec::new())],
+            },
+            &mut ready_ctx,
+        );
+        let unchanged = OutputInfo {
+            name: "Virtual-1".into(),
+            width: 1920,
+            height: 1080,
+            scale: 1,
+            ..OutputInfo::default()
+        };
+        let mut upd_ctx = ShellContext::new(&mut state);
+        ext.on_event(&SystemEvent::OutputUpdated(unchanged), &mut upd_ctx);
+        assert!(
+            upd_ctx.actions.is_empty(),
+            "unchanged OutputUpdated must not re-decode 4K wallpaper: {:?}",
+            upd_ctx.actions
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

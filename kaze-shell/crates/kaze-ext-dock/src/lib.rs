@@ -1,19 +1,16 @@
 #![deny(clippy::unwrap_used)]
 
 use kaze_core::{
-    find_desktop_app_for_class, resolve_icon_path, Anchor, AppState, BarPosition, Color,
-    DesktopApp, DirtyFlags, DockHideMode, EdgeInsets, HitTarget, IpcResult, KazeExtension,
-    KeyboardMode, Layer, OutputInfo, PaintCmd, PointerButton, Rect, ShellAction, ShellContext,
-    Spring, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
+    find_desktop_app_for_class, Anchor, AppState, BarPosition, Color, DesktopApp, DirtyFlags,
+    DockHideMode, EdgeInsets, HitTarget, IpcResult, KazeExtension, KeyboardMode, Layer, OutputInfo,
+    PaintCmd, PointerButton, Rect, ShellAction, ShellContext, Spring, SurfaceSpec, SystemEvent,
+    TextAlign, WindowGeometry,
 };
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
 
 const DOCK_REVEAL_TIMER_PREFIX: &str = "dock:reveal:";
 const DOCK_HIDE_TIMER_PREFIX: &str = "dock:hide:";
 const DOCK_TRIGGER_PREFIX: &str = "dock:trigger:";
-
-type CachedIcon = (u32, u32, Arc<[u8]>);
 
 #[derive(Debug, Clone)]
 struct DockEntry {
@@ -45,7 +42,6 @@ struct DragState {
 /// context menu, and smart auto-hide (`dodge_active` / `dodge_any`) with reveal delay.
 pub struct DockExtension {
     cached_specs: Vec<SurfaceSpec>,
-    icon_cache: HashMap<String, Option<CachedIcon>>,
     pointer_axis: HashMap<String, f32>,
     mag_springs: HashMap<String, Spring>,
     revealed_outputs: BTreeSet<String>,
@@ -65,7 +61,6 @@ impl DockExtension {
     pub fn new() -> Self {
         Self {
             cached_specs: Vec::new(),
-            icon_cache: HashMap::new(),
             pointer_axis: HashMap::new(),
             mag_springs: HashMap::new(),
             revealed_outputs: BTreeSet::new(),
@@ -159,41 +154,6 @@ impl DockExtension {
         self.menu = None;
     }
 
-    fn load_icon(&mut self, icon_name: &str) -> Option<CachedIcon> {
-        let key = icon_name.trim();
-        if key.is_empty() {
-            return None;
-        }
-        if let Some(cached) = self.icon_cache.get(key) {
-            return cached.clone();
-        }
-        let decoded = resolve_icon_path(key).and_then(|path| {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if ext == "svg" {
-                return None;
-            }
-            let img = image::open(&path).ok()?.into_rgba8();
-            let (w, h) = img.dimensions();
-            if w == 0 || h == 0 {
-                return None;
-            }
-            let mut raw = img.into_raw();
-            for px in raw.as_chunks_mut::<4>().0 {
-                let a = u16::from(px[3]);
-                px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
-                px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
-                px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
-            }
-            Some((w, h, Arc::<[u8]>::from(raw)))
-        });
-        self.icon_cache.insert(key.to_string(), decoded.clone());
-        decoded
-    }
-
     fn rebuild(&mut self, state: &AppState) {
         self.cached_specs.clear();
         if !state.config.dock.enabled || self.manually_hidden || state.session_locked {
@@ -241,7 +201,7 @@ impl DockExtension {
     }
 
     fn build_dock_surface(
-        &mut self,
+        &self,
         state: &AppState,
         output: &OutputInfo,
         entries: &[DockEntry],
@@ -250,7 +210,11 @@ impl DockExtension {
     ) -> SurfaceSpec {
         let dock = &state.config.dock;
         let colors = state.palette.for_mode(state.theme_mode);
-        let bg = colors.surface_color().with_opacity(dock.background_opacity);
+        let bg = colors.surface_color().with_opacity(
+            state
+                .layout_preset
+                .overlay_bg_opacity(dock.background_opacity),
+        );
         let border = colors.outline_variant_color();
         let primary = colors.primary_color();
         let secondary = colors.secondary_color();
@@ -358,21 +322,21 @@ impl DockExtension {
                 ),
             };
 
-            let icon_img = entry.desktop.as_ref().and_then(|d| self.load_icon(&d.icon));
+            let icon_name = entry
+                .desktop
+                .as_ref()
+                .map(|d| d.icon.trim())
+                .filter(|s| !s.is_empty());
 
-            if let Some((w, h, rgba)) = icon_img {
-                commands.push(PaintCmd::StyledImage {
+            if let Some(icon_name) = icon_name {
+                commands.push(PaintCmd::ThemeIcon {
                     rect: item_rect,
-                    width: w,
-                    height: h,
-                    rgba_premul: rgba,
+                    name: icon_name.to_string(),
+                    fallback_color: on_surface,
+                    fallback_kind: None,
                     saturation,
                     colorize,
                     shadow: dock.icon_shadow,
-                    opacity: 1.0,
-                    rotation_deg: 0.0,
-                    flip_x: false,
-                    flip_y: false,
                 });
             } else {
                 commands.push(PaintCmd::RoundedRect {
@@ -501,7 +465,6 @@ impl KazeExtension for DockExtension {
                 } else if matches!(event, SystemEvent::ConfigReloaded) {
                     self.reset_hover(ctx);
                 }
-                self.icon_cache.clear();
                 self.sync_springs(ctx.state, true);
                 self.rebuild(ctx.state);
                 DirtyFlags::DOCK | DirtyFlags::LAYOUT

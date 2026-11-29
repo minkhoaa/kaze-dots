@@ -158,7 +158,11 @@ fn build_osd_surface(state: &AppState, kind: OsdKind) -> SurfaceSpec {
     let bar = &state.config.bar;
     let colors = state.palette.for_mode(state.theme_mode);
 
-    let bg = colors.surface_color().with_opacity(bar.background_opacity);
+    let bg = colors.surface_color().with_opacity(
+        state
+            .layout_preset
+            .overlay_bg_opacity(bar.background_opacity),
+    );
     let border_color = colors.outline_variant_color();
     let primary = colors.primary_color();
     let error_col = colors.error_color();

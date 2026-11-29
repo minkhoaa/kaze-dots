@@ -86,6 +86,8 @@ right_click_cmd = ["kaze-display", "toggle-window-share"]
 
 [wallpaper]
 enabled = true
+path = "~/Pictures/Wallpapers/05-kanagawa.jpg"
+directory = "~/Pictures/Wallpapers"
 dynamic_palette = true
 fill_mode = "fill"
 transition = "fade"

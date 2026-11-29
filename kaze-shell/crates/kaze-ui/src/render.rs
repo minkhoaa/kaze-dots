@@ -3,12 +3,16 @@ use cosmic_text::{
     fontdb, Align as CosmicAlign, Attrs, Buffer as CosmicBuffer, Family, FontSystem, Metrics,
     Shaping, SwashCache, SwashContent, Weight, Wrap,
 };
-use kaze_core::{Color, CornerPos, IconKind, PaintCmd, Rect, SurfaceSpec, TextAlign};
+use kaze_core::{
+    resolve_icon_path, system_icon_kind, Color, CornerPos, IconKind, PaintCmd, Rect, SurfaceSpec,
+    TextAlign,
+};
 use memmap2::Mmap;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use tiny_skia::{
     BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path,
     PathBuilder, Pixmap, PixmapMut, PixmapPaint, Rect as SkiaRect, Stroke, Transform,
@@ -16,6 +20,14 @@ use tiny_skia::{
 
 const KAPPA: f32 = 0.552_284_8;
 const ARCH_CJK_FONT: &str = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc";
+const ARCH_NOTO_REGULAR: &str = "/usr/share/fonts/noto/NotoSans-Regular.ttf";
+const ARCH_NOTO_BOLD: &str = "/usr/share/fonts/noto/NotoSans-Bold.ttf";
+const ARCH_JETBRAINS_REGULAR: &str = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf";
+const ARCH_JETBRAINS_BOLD: &str = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf";
+const ARCH_EMOJI_FONT: &str = "/usr/share/fonts/noto/NotoColorEmoji.ttf";
+const ARCH_ARABIC_FONT: &str = "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf";
+const ARCH_HEBREW_FONT: &str = "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf";
+const ARCH_DEJAVU_REGULAR: &str = "/usr/share/fonts/TTF/DejaVuSans.ttf";
 
 fn contains_cjk(text: &str) -> bool {
     text.chars().any(|ch| {
@@ -24,6 +36,73 @@ fn contains_cjk(text: &str) -> bool {
                 | 0xf900..=0xfaff | 0xff00..=0xffef | 0x1b000..=0x1b16f | 0x20000..=0x323af
         )
     })
+}
+
+fn contains_emoji(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x200D | 0x20E3 | 0x2190..=0x2BFF | 0xFE00..=0xFE0F | 0x1F000..=0x1FAFF
+        )
+    })
+}
+
+fn contains_rtl(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x0590..=0x05FF
+                | 0x0600..=0x06FF
+                | 0x0750..=0x077F
+                | 0x08A0..=0x08FF
+                | 0xFB1D..=0xFDFF
+                | 0xFE70..=0xFEFF
+        )
+    })
+}
+
+fn resolve_static_or_fc(static_path: &str, query: &str) -> Option<PathBuf> {
+    let p = FsPath::new(static_path);
+    if p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    resolve_font_path(query)
+}
+
+fn resolve_rich_base_font_paths(font_hint: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            paths.push(p);
+        }
+    };
+
+    if let Some(p) = resolve_static_or_fc(ARCH_NOTO_REGULAR, "Noto Sans") {
+        push(p);
+    }
+    if let Some(p) = resolve_static_or_fc(ARCH_NOTO_BOLD, "Noto Sans:weight=bold") {
+        push(p);
+    }
+    if let Some(p) = resolve_static_or_fc(ARCH_JETBRAINS_REGULAR, "JetBrainsMono Nerd Font") {
+        push(p);
+    }
+    if FsPath::new(ARCH_JETBRAINS_BOLD).is_file() {
+        push(PathBuf::from(ARCH_JETBRAINS_BOLD));
+    }
+    let hint_trimmed = font_hint.trim();
+    if !hint_trimmed.is_empty()
+        && !hint_trimmed.eq_ignore_ascii_case("Noto Sans")
+        && !hint_trimmed.eq_ignore_ascii_case("JetBrainsMono Nerd Font")
+    {
+        if let Some(p) = resolve_font_path(hint_trimmed) {
+            push(p);
+        }
+    }
+    if paths.is_empty() && FsPath::new(ARCH_DEJAVU_REGULAR).is_file() {
+        paths.push(PathBuf::from(ARCH_DEJAVU_REGULAR));
+    }
+    paths
 }
 
 /// Read-only memory-mapped TTF/OTF font: zero eager outline unpacking and shared
@@ -61,48 +140,16 @@ struct RichTextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
     cjk_checked: bool,
+    emoji_checked: bool,
+    rtl_checked: bool,
 }
 
 impl RichTextEngine {
-    fn new(font_hint: &str) -> Self {
+    fn from_paths(font_hint: &str, base_paths: &[PathBuf]) -> Self {
         let mut db = fontdb::Database::new();
-        let mut seen = HashSet::new();
-
-        let queries = [
-            "Noto Sans",
-            "Noto Sans:weight=bold",
-            font_hint,
-            "JetBrainsMono Nerd Font",
-            "Noto Color Emoji",
-            "Noto Sans Arabic",
-            "Noto Sans Hebrew",
-        ];
-
-        for query in queries {
-            if let Some(path) = resolve_font_path(query) {
-                if seen.insert(path.clone()) {
-                    let _ = db.load_font_file(&path);
-                }
-            }
+        for path in base_paths {
+            let _ = db.load_font_file(path);
         }
-
-        // Static Arch fallback paths if `fc-match` is unavailable (e.g. minimal sandbox).
-        for static_path in [
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
-            "/usr/share/fonts/noto/NotoColorEmoji.ttf",
-            "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
-            "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        ] {
-            let p = PathBuf::from(static_path);
-            if p.exists() && seen.insert(p.clone()) {
-                let _ = db.load_font_file(&p);
-            }
-        }
-
         db.set_sans_serif_family("Noto Sans");
         db.set_monospace_family(font_hint);
 
@@ -110,7 +157,15 @@ impl RichTextEngine {
             font_system: FontSystem::new_with_locale_and_db("en-US".to_string(), db),
             swash_cache: SwashCache::new(),
             cjk_checked: false,
+            emoji_checked: false,
+            rtl_checked: false,
         }
+    }
+
+    fn ensure_scripts(&mut self, text: &str) {
+        self.ensure_cjk(text);
+        self.ensure_emoji(text);
+        self.ensure_rtl(text);
     }
 
     fn ensure_cjk(&mut self, text: &str) {
@@ -119,12 +174,33 @@ impl RichTextEngine {
         }
         self.cjk_checked = true;
         // Map the collection only on demand; never scan or load CJK fonts for idle Latin UI.
-        let path = std::path::Path::new(ARCH_CJK_FONT);
+        if let Some(path) = resolve_static_or_fc(ARCH_CJK_FONT, "Noto Sans CJK SC:charset=4e00") {
+            let _ = self.font_system.db_mut().load_font_file(path);
+        }
+    }
+
+    fn ensure_emoji(&mut self, text: &str) {
+        if self.emoji_checked || !contains_emoji(text) {
+            return;
+        }
+        self.emoji_checked = true;
+        // Avoid reading the 11 MiB NotoColorEmoji.ttf during plain ASCII/Latin popup opens.
+        if let Some(path) = resolve_static_or_fc(ARCH_EMOJI_FONT, "Noto Color Emoji") {
+            let _ = self.font_system.db_mut().load_font_file(path);
+        }
+    }
+
+    fn ensure_rtl(&mut self, text: &str) {
+        if self.rtl_checked || !contains_rtl(text) {
+            return;
+        }
+        self.rtl_checked = true;
         let db = self.font_system.db_mut();
-        if db.load_font_file(path).is_err() {
-            if let Some(path) = resolve_font_path("Noto Sans CJK SC:charset=4e00") {
-                let _ = db.load_font_file(path);
-            }
+        if let Some(path) = resolve_static_or_fc(ARCH_ARABIC_FONT, "Noto Sans Arabic") {
+            let _ = db.load_font_file(path);
+        }
+        if let Some(path) = resolve_static_or_fc(ARCH_HEBREW_FONT, "Noto Sans Hebrew") {
+            let _ = db.load_font_file(path);
         }
     }
 
@@ -146,7 +222,7 @@ impl RichTextEngine {
         let rw = (rect.w * scale).max(1.0);
         let rh = (rect.h * scale).max(1.0);
         let line_height = (px_size * 1.32).max(px_size + 2.0);
-        self.ensure_cjk(text);
+        self.ensure_scripts(text);
 
         let mut buffer =
             CosmicBuffer::new(&mut self.font_system, Metrics::new(px_size, line_height));
@@ -417,7 +493,7 @@ impl RichTextEngine {
             }
         }
 
-        self.ensure_cjk(&display);
+        self.ensure_scripts(&display);
         let mut buffer =
             CosmicBuffer::new(&mut self.font_system, Metrics::new(px_size, line_height));
         buffer.set_wrap(Wrap::None);
@@ -618,11 +694,23 @@ fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+type DecodedBitmap = (u32, u32, Arc<[u8]>);
+
+struct CachedThemeIcon {
+    bitmap: Option<DecodedBitmap>,
+    last_use: u64,
+}
+
+const THEME_ICON_CACHE_CAP: usize = 48;
+
 pub struct Renderer {
     font_hint: String,
     regular_font: Option<MmappedFont>,
     bold_font: Option<MmappedFont>,
     glyph_cache: HashMap<(bool, char, u16), CachedGlyph>,
+    theme_icon_cache: HashMap<(String, u32), CachedThemeIcon>,
+    theme_icon_use_seq: u64,
+    rich_base_fonts: Option<Vec<PathBuf>>,
     rich_text: Option<RichTextEngine>,
     font_scale: f32,
     high_contrast: bool,
@@ -637,10 +725,22 @@ impl Renderer {
             regular_font,
             bold_font,
             glyph_cache: HashMap::new(),
+            theme_icon_cache: HashMap::new(),
+            theme_icon_use_seq: 0,
+            rich_base_fonts: None,
             rich_text: None,
             font_scale: 1.0,
             high_contrast: false,
         }
+    }
+
+    fn rich_text_engine(&mut self) -> &mut RichTextEngine {
+        let hint = &self.font_hint;
+        let paths = self
+            .rich_base_fonts
+            .get_or_insert_with(|| resolve_rich_base_font_paths(hint));
+        self.rich_text
+            .get_or_insert_with(|| RichTextEngine::from_paths(hint, paths))
     }
 
     pub fn set_accessibility(&mut self, font_scale: f32, high_contrast: bool) -> bool {
@@ -655,14 +755,18 @@ impl Renderer {
         self.rich_text.is_some()
     }
 
+    pub fn theme_icon_cache_len(&self) -> usize {
+        self.theme_icon_cache.len()
+    }
+
     pub(crate) fn for_settings(&self) -> Self {
         let mut renderer = Self::new(&self.font_hint);
         renderer.set_accessibility(self.font_scale, self.high_contrast);
         renderer
     }
 
-    /// Release raster/shaping scratch but keep the loaded fonts for the next surface.
-    pub fn trim_caches(&mut self, drop_rich_text: bool) {
+    /// Release raster/shaping scratch and any theme icons not referenced by active surfaces.
+    pub fn trim_caches(&mut self, drop_rich_text: bool, active_theme_icons: &HashSet<String>) {
         let mask_bytes = self
             .glyph_cache
             .values()
@@ -670,6 +774,13 @@ impl Renderer {
             .sum::<usize>();
         if self.glyph_cache.len() > 64 || mask_bytes > 64 * 1024 {
             self.glyph_cache = HashMap::new();
+        }
+        if active_theme_icons.is_empty() {
+            self.theme_icon_cache = HashMap::new();
+            self.theme_icon_use_seq = 0;
+        } else {
+            self.theme_icon_cache
+                .retain(|(name, _), _| active_theme_icons.contains(name));
         }
         if drop_rich_text {
             self.rich_text = None;
@@ -686,6 +797,7 @@ impl Renderer {
         self.regular_font = load_system_font(font_hint, false);
         self.bold_font = load_system_font(font_hint, true);
         self.glyph_cache.clear();
+        self.rich_base_fonts = None;
         self.rich_text = None;
     }
 
@@ -965,6 +1077,27 @@ impl Renderer {
                 } => {
                     draw_icon(pixmap, *kind, *rect, *color, *stroke_width, *level, s);
                 }
+                PaintCmd::ThemeIcon {
+                    rect,
+                    name,
+                    fallback_color,
+                    fallback_kind,
+                    saturation,
+                    colorize,
+                    shadow,
+                } => {
+                    self.draw_theme_icon(
+                        pixmap,
+                        *rect,
+                        name,
+                        *fallback_color,
+                        *fallback_kind,
+                        *saturation,
+                        *colorize,
+                        *shadow,
+                        s,
+                    );
+                }
                 PaintCmd::Image {
                     rect,
                     width,
@@ -1089,10 +1222,7 @@ impl Renderer {
                 } => {
                     let eff_size = (*size * self.font_scale * s)
                         .clamp(6.0 * s, (rect.h * s * 0.92).max(6.0 * s));
-                    let hint = self.font_hint.clone();
-                    let engine = self
-                        .rich_text
-                        .get_or_insert_with(|| RichTextEngine::new(&hint));
+                    let engine = self.rich_text_engine();
                     engine.draw(
                         pixmap, *rect, text, *color, eff_size, *bold, *align, *max_lines, s,
                     );
@@ -1113,10 +1243,7 @@ impl Renderer {
                 } => {
                     let eff_size = (*size * self.font_scale * s)
                         .clamp(6.0 * s, (rect.h * s * 0.92).max(6.0 * s));
-                    let hint = self.font_hint.clone();
-                    let engine = self
-                        .rich_text
-                        .get_or_insert_with(|| RichTextEngine::new(&hint));
+                    let engine = self.rich_text_engine();
                     engine.draw_text_input(
                         pixmap,
                         *rect,
@@ -1136,6 +1263,128 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_theme_icon(
+        &mut self,
+        pixmap: &mut PixmapMut<'_>,
+        rect: Rect,
+        name: &str,
+        fallback_color: Color,
+        fallback_kind: Option<IconKind>,
+        saturation: f32,
+        colorize: Option<Color>,
+        shadow: bool,
+        s: f32,
+    ) {
+        if rect.w <= 0.5 || rect.h <= 0.5 {
+            return;
+        }
+        let key = name.trim();
+        if let Some(kind) = (!key.is_empty()).then(|| system_icon_kind(key)).flatten() {
+            draw_icon(pixmap, kind, rect, fallback_color, 1.5, None, s);
+            return;
+        }
+        let target_px = snap_icon_px(rect.w.max(rect.h), s);
+        if let Some((iw, ih, rgba)) = self.load_theme_icon_bitmap(key, target_px) {
+            let fit = aspect_fit_rect(rect, iw, ih);
+            if saturation < 0.999 || colorize.is_some() || shadow {
+                draw_styled_premul_image(
+                    pixmap, fit, iw, ih, &rgba, saturation, colorize, shadow, 1.0, 0.0, false,
+                    false, s,
+                );
+            } else {
+                draw_premul_rgba_image(pixmap, fit, iw, ih, &rgba, s);
+            }
+            return;
+        }
+
+        if let Some(kind) = fallback_kind {
+            draw_icon(pixmap, kind, rect, fallback_color, 1.5, None, s);
+            return;
+        }
+
+        let rx = rect.x * s;
+        let ry = rect.y * s;
+        let rw = rect.w * s;
+        let rh = rect.h * s;
+        let rr = (rw.min(rh) * 0.24).clamp(2.0 * s, 10.0 * s);
+        if let Some(path) = rounded_rect_path(rx, ry, rw, rh, rr) {
+            let mut fill_p = Paint::default();
+            fill_p.set_color(to_skia_color(fallback_color.with_opacity(0.16)));
+            fill_p.anti_alias = true;
+            pixmap.fill_path(
+                &path,
+                &fill_p,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            let mut stroke_p = Paint::default();
+            stroke_p.set_color(to_skia_color(fallback_color.with_opacity(0.55)));
+            stroke_p.anti_alias = true;
+            let st = Stroke {
+                width: (1.0 * s).max(1.0),
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &stroke_p, &st, Transform::identity(), None);
+        }
+        let ch = key
+            .rsplit('/')
+            .next()
+            .unwrap_or(key)
+            .chars()
+            .find(|c| c.is_ascii_alphanumeric())
+            .unwrap_or('A')
+            .to_ascii_uppercase();
+        let text_sz = (rect.w.min(rect.h) * 0.46 * s).clamp(8.0 * s, 22.0 * s);
+        let mut buf = [0u8; 4];
+        let label = ch.encode_utf8(&mut buf);
+        self.draw_text(
+            pixmap,
+            rect,
+            label,
+            fallback_color,
+            text_sz,
+            true,
+            TextAlign::Center,
+            false,
+            s,
+        );
+    }
+
+    fn load_theme_icon_bitmap(&mut self, key: &str, target_px: u32) -> Option<DecodedBitmap> {
+        if key.is_empty() {
+            return None;
+        }
+        let cache_key = (key.to_string(), target_px);
+        if let Some(entry) = self.theme_icon_cache.get_mut(&cache_key) {
+            self.theme_icon_use_seq = self.theme_icon_use_seq.saturating_add(1);
+            entry.last_use = self.theme_icon_use_seq;
+            return entry.bitmap.clone();
+        }
+        let decoded = resolve_icon_path(key).and_then(|path| decode_icon_file(&path, target_px));
+        if self.theme_icon_cache.len() >= THEME_ICON_CACHE_CAP {
+            if let Some(oldest_key) = self
+                .theme_icon_cache
+                .iter()
+                .min_by_key(|(_, v)| v.last_use)
+                .map(|(k, _)| k.clone())
+            {
+                self.theme_icon_cache.remove(&oldest_key);
+            }
+        }
+        self.theme_icon_use_seq = self.theme_icon_use_seq.saturating_add(1);
+        let seq = self.theme_icon_use_seq;
+        self.theme_icon_cache.insert(
+            cache_key,
+            CachedThemeIcon {
+                bitmap: decoded.clone(),
+                last_use: seq,
+            },
+        );
+        decoded
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1208,9 +1457,7 @@ impl Renderer {
         let rh = rect.h * scale;
 
         if contains_cjk(text) {
-            let engine = self
-                .rich_text
-                .get_or_insert_with(|| RichTextEngine::new(&self.font_hint));
+            let engine = self.rich_text_engine();
             engine.draw(pixmap, rect, text, color, px_size, bold, align, 1, scale);
             return;
         }
@@ -1957,6 +2204,45 @@ fn draw_icon(
                 pixmap.stroke_path(&z, &paint, &round_stroke, Transform::identity(), None);
             }
         }
+        IconKind::Hibernate => {
+            let cx = x + w * 0.50;
+            let cy = y + h * 0.50;
+            let r = w.min(h) * 0.38;
+            let mut pb = PathBuilder::new();
+            for i in 0..3 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_3;
+                let (sa, ca) = angle.sin_cos();
+                pb.move_to(cx - ca * r, cy - sa * r);
+                pb.line_to(cx + ca * r, cy + sa * r);
+            }
+            if let Some(axes) = pb.finish() {
+                pixmap.stroke_path(&axes, &paint, &round_stroke, Transform::identity(), None);
+            }
+            if let Some(core) = PathBuilder::from_circle(cx, cy, w.min(h) * 0.13) {
+                pixmap.fill_path(
+                    &core,
+                    &paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+        IconKind::Logout => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(x + w * 0.52, y + h * 0.16);
+            pb.line_to(x + w * 0.20, y + h * 0.16);
+            pb.line_to(x + w * 0.20, y + h * 0.84);
+            pb.line_to(x + w * 0.52, y + h * 0.84);
+            pb.move_to(x + w * 0.40, y + h * 0.50);
+            pb.line_to(x + w * 0.84, y + h * 0.50);
+            pb.move_to(x + w * 0.68, y + h * 0.34);
+            pb.line_to(x + w * 0.84, y + h * 0.50);
+            pb.line_to(x + w * 0.68, y + h * 0.66);
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &paint, &round_stroke, Transform::identity(), None);
+            }
+        }
         IconKind::Reboot => {
             let cx = x + w * 0.50;
             let cy = y + h * 0.50;
@@ -1974,6 +2260,70 @@ fn draw_icon(
             );
             if let Some(arc) = pb.finish() {
                 pixmap.stroke_path(&arc, &paint, &round_stroke, Transform::identity(), None);
+            }
+            let mut tip = PathBuilder::new();
+            tip.move_to(cx + r * 0.55, cy - r * 0.62);
+            tip.line_to(cx + r * 0.88, cy - r * 0.42);
+            tip.line_to(cx + r * 0.88, cy - r * 0.78);
+            if let Some(arr) = tip.finish() {
+                pixmap.stroke_path(&arr, &paint, &round_stroke, Transform::identity(), None);
+            }
+        }
+        IconKind::Uefi => {
+            if let Some(chip) =
+                rounded_rect_path(x + w * 0.22, y + h * 0.22, w * 0.56, h * 0.56, 1.5 * s)
+            {
+                pixmap.stroke_path(&chip, &paint, &round_stroke, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(x + w * 0.36, y + h * 0.40);
+            pb.line_to(x + w * 0.50, y + h * 0.50);
+            pb.line_to(x + w * 0.36, y + h * 0.60);
+            pb.move_to(x + w * 0.54, y + h * 0.60);
+            pb.line_to(x + w * 0.66, y + h * 0.60);
+            for p in [0.38f32, 0.62] {
+                pb.move_to(x + w * p, y + h * 0.08);
+                pb.line_to(x + w * p, y + h * 0.20);
+                pb.move_to(x + w * p, y + h * 0.80);
+                pb.line_to(x + w * p, y + h * 0.92);
+            }
+            if let Some(p) = pb.finish() {
+                pixmap.stroke_path(&p, &paint, &round_stroke, Transform::identity(), None);
+            }
+        }
+        IconKind::FileText => {
+            if let Some(doc) =
+                rounded_rect_path(x + w * 0.20, y + h * 0.12, w * 0.60, h * 0.76, 1.4 * s)
+            {
+                pixmap.stroke_path(&doc, &paint, &round_stroke, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            for row in [0.34f32, 0.52, 0.70] {
+                pb.move_to(x + w * 0.34, y + h * row);
+                pb.line_to(x + w * 0.66, y + h * row);
+            }
+            if let Some(lines) = pb.finish() {
+                pixmap.stroke_path(&lines, &paint, &round_stroke, Transform::identity(), None);
+            }
+        }
+        IconKind::Photo => {
+            if let Some(frame) =
+                rounded_rect_path(x + w * 0.14, y + h * 0.18, w * 0.72, h * 0.64, 1.5 * s)
+            {
+                pixmap.stroke_path(&frame, &paint, &round_stroke, Transform::identity(), None);
+            }
+            if let Some(sun) = PathBuilder::from_circle(x + w * 0.34, y + h * 0.38, w.min(h) * 0.08)
+            {
+                pixmap.fill_path(&sun, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(x + w * 0.20, y + h * 0.72);
+            pb.line_to(x + w * 0.44, y + h * 0.50);
+            pb.line_to(x + w * 0.58, y + h * 0.64);
+            pb.line_to(x + w * 0.70, y + h * 0.48);
+            pb.line_to(x + w * 0.80, y + h * 0.72);
+            if let Some(hills) = pb.finish() {
+                pixmap.stroke_path(&hills, &paint, &round_stroke, Transform::identity(), None);
             }
         }
         IconKind::PowerOff => {
@@ -2416,16 +2766,17 @@ fn draw_styled_premul_image(
             let mut g = (f32::from(px[1]) / af).clamp(0.0, 255.0);
             let mut b = (f32::from(px[2]) / af).clamp(0.0, 255.0);
             let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            if sat < 0.999 {
-                r = lum + (r - lum) * sat;
-                g = lum + (g - lum) * sat;
-                b = lum + (b - lum) * sat;
-            }
             if let Some(tint) = colorize {
                 let lnorm = 0.22 + 0.78 * (lum / 255.0);
                 r = f32::from(tint.r) * lnorm;
                 g = f32::from(tint.g) * lnorm;
                 b = f32::from(tint.b) * lnorm;
+            }
+            if sat < 0.999 {
+                let out_lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                r = out_lum + (r - out_lum) * sat;
+                g = out_lum + (g - out_lum) * sat;
+                b = out_lum + (b - out_lum) * sat;
             }
             px[0] = (r * af).round().clamp(0.0, 255.0) as u8;
             px[1] = (g * af).round().clamp(0.0, 255.0) as u8;
@@ -2679,6 +3030,82 @@ fn draw_premul_rgba_image(
     }
 }
 
+fn snap_icon_px(logical_max: f32, scale: f32) -> u32 {
+    let target = (logical_max * scale).round() as u32;
+    for bucket in [24, 36, 48, 64, 96, 128] {
+        if target <= bucket {
+            return bucket;
+        }
+    }
+    128
+}
+
+fn aspect_fit_rect(rect: Rect, src_w: u32, src_h: u32) -> Rect {
+    if src_w == 0 || src_h == 0 || rect.w <= 0.5 || rect.h <= 0.5 {
+        return rect;
+    }
+    let src_aspect = src_w as f32 / src_h as f32;
+    let dst_aspect = rect.w / rect.h;
+    if (src_aspect - dst_aspect).abs() < 0.02 {
+        rect
+    } else if src_aspect > dst_aspect {
+        let fh = (rect.w / src_aspect).max(1.0);
+        Rect::new(rect.x, rect.y + (rect.h - fh) * 0.5, rect.w, fh)
+    } else {
+        let fw = (rect.h * src_aspect).max(1.0);
+        Rect::new(rect.x + (rect.w - fw) * 0.5, rect.y, fw, rect.h)
+    }
+}
+
+fn decode_icon_file(path: &FsPath, target_px: u32) -> Option<DecodedBitmap> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ext == "svg" {
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.len() > 2 * 1024 * 1024 {
+            return None;
+        }
+        let data = std::fs::read(path).ok()?;
+        let opt = resvg::usvg::Options::default();
+        let tree = resvg::usvg::Tree::from_data(&data, &opt).ok()?;
+        let size = tree.size();
+        let sw = size.width().max(1.0);
+        let sh = size.height().max(1.0);
+        let scale = (target_px as f32 / sw.max(sh)).clamp(0.05, 8.0);
+        let out_w = (sw * scale).round().clamp(1.0, 256.0) as u32;
+        let out_h = (sh * scale).round().clamp(1.0, 256.0) as u32;
+        let mut pm = Pixmap::new(out_w, out_h)?;
+        let sx = out_w as f32 / sw;
+        let sy = out_h as f32 / sh;
+        resvg::render(&tree, Transform::from_scale(sx, sy), &mut pm.as_mut());
+        return Some((out_w, out_h, Arc::<[u8]>::from(pm.take())));
+    }
+
+    let img = image::open(path).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let rgba_img = if w > 128 || h > 128 {
+        img.resize(128, 128, image::imageops::FilterType::Triangle)
+            .into_rgba8()
+    } else {
+        img.into_rgba8()
+    };
+    let (rw, rh) = rgba_img.dimensions();
+    let mut raw = rgba_img.into_raw();
+    for px in raw.as_chunks_mut::<4>().0 {
+        let a = u16::from(px[3]);
+        px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+        px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+        px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+    }
+    Some((rw, rh, Arc::<[u8]>::from(raw)))
+}
+
 fn resolve_font_path(query: &str) -> Option<PathBuf> {
     let out = Command::new("fc-match")
         .args(["-f", "%{file}", query])
@@ -2863,8 +3290,70 @@ mod tests {
             .filter(|px| px[0] != 0x28 || px[1] != 0x1f || px[2] != 0x1f)
             .count();
         assert!(fg_pixels > 50, "expected shaped Vietnamese/Emoji pixels");
-        renderer.trim_caches(true);
+        renderer.trim_caches(true, &HashSet::new());
         assert!(!renderer.has_rich_text_engine());
+    }
+
+    #[test]
+    fn theme_icon_decodes_svg_via_resvg_lazily_and_clears_on_trim() {
+        let dir = std::env::temp_dir().join(format!("kaze-ui-svg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let svg_path = dir.join("sample.svg");
+        std::fs::write(
+            &svg_path,
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><circle cx='12' cy='12' r='10' fill='#ff3322'/></svg>",
+        )
+        .expect("write svg");
+
+        let mut renderer = Renderer::new("sans-serif");
+        assert_eq!(renderer.theme_icon_cache_len(), 0);
+        let mut spec = make_spec(vec![PaintCmd::theme_icon(
+            Rect::new(10.0, 10.0, 28.0, 28.0),
+            svg_path.to_string_lossy().into_owned(),
+            Color::rgba(255, 255, 255, 255),
+            None,
+        )]);
+        spec.background = Color::TRANSPARENT;
+        spec.border_width = 0.0;
+        let mut buf = vec![0u8; 240 * 60 * 4];
+        renderer.render_spec(&spec, 240, 60, 1, &mut buf);
+        assert_eq!(renderer.theme_icon_cache_len(), 1);
+
+        // Center (24, 24) in BGRA must show red fill from SVG.
+        let idx = (24 * 240 + 24) * 4;
+        assert!(
+            buf[idx + 2] > 200 && buf[idx] < 60,
+            "expected SVG red fill, got {:?}",
+            &buf[idx..idx + 4]
+        );
+
+        renderer.trim_caches(true, &HashSet::new());
+        assert_eq!(renderer.theme_icon_cache_len(), 0);
+
+        // Zero saturation must produce neutral grayscale even when app_icon_colorize is active.
+        let mut gray_spec = make_spec(vec![PaintCmd::ThemeIcon {
+            rect: Rect::new(10.0, 10.0, 28.0, 28.0),
+            name: svg_path.to_string_lossy().into_owned(),
+            fallback_color: Color::rgba(255, 255, 255, 255),
+            fallback_kind: None,
+            saturation: 0.0,
+            colorize: Some(Color::rgba(64, 140, 240, 255)),
+            shadow: false,
+        }]);
+        gray_spec.background = Color::TRANSPARENT;
+        gray_spec.border_width = 0.0;
+        let mut gray_buf = vec![0u8; 240 * 60 * 4];
+        renderer.render_spec(&gray_spec, 240, 60, 1, &mut gray_buf);
+        let gpx = &gray_buf[idx..idx + 4];
+        let max_diff = gpx[0].abs_diff(gpx[1]).max(gpx[1].abs_diff(gpx[2]));
+        assert!(
+            max_diff <= 2,
+            "expected neutral grayscale when saturation=0.0, got {gpx:?}"
+        );
+
+        renderer.trim_caches(true, &HashSet::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3127,5 +3616,48 @@ mod tests {
             (pwd_y - 30.0).abs() <= 4.0,
             "expected password bullets vertically centered near y=30, got {pwd_y}"
         );
+    }
+
+    #[test]
+    fn rich_text_defers_emoji_and_rtl_until_needed_and_reuses_base_font_paths() {
+        let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
+        let ascii_spec = make_spec(vec![PaintCmd::RichText {
+            rect: Rect::new(4.0, 4.0, 180.0, 28.0),
+            text: "dmenu item Việt".into(),
+            color: Color::rgba(255, 255, 255, 255),
+            size: 13.0,
+            bold: false,
+            align: TextAlign::Left,
+            max_lines: 1,
+        }]);
+        let mut buf = vec![0u8; 240 * 60 * 4];
+        renderer.render_spec(&ascii_spec, 240, 60, 1, &mut buf);
+        assert!(renderer.rich_base_fonts.is_some());
+        let rt = renderer.rich_text.as_ref().expect("rich text initialized");
+        assert!(!rt.emoji_checked);
+        assert!(!rt.rtl_checked);
+        assert!(!rt.cjk_checked);
+
+        // Dropping rich_text on popup close keeps cached base font paths so reopen avoids fc-match.
+        renderer.trim_caches(true, &HashSet::new());
+        assert!(renderer.rich_text.is_none());
+        assert!(renderer.rich_base_fonts.is_some());
+
+        let intl_spec = make_spec(vec![PaintCmd::RichText {
+            rect: Rect::new(4.0, 4.0, 180.0, 28.0),
+            text: "مرحبا 🚀".into(),
+            color: Color::rgba(255, 255, 255, 255),
+            size: 13.0,
+            bold: false,
+            align: TextAlign::Left,
+            max_lines: 1,
+        }]);
+        renderer.render_spec(&intl_spec, 240, 60, 1, &mut buf);
+        let rt2 = renderer
+            .rich_text
+            .as_ref()
+            .expect("rich text reinitialized");
+        assert!(rt2.emoji_checked);
+        assert!(rt2.rtl_checked);
     }
 }

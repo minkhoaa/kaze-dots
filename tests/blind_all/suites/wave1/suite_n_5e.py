@@ -379,9 +379,9 @@ def _case_n06(ctx: SuiteContext) -> None:
 
         if ctx.visual.pixel_diff_ratio(p_no, p_yes, box=box2) < 0.0005 and lay2["w"] == lay["w"] and lay2["h"] == lay["h"]:
             raise AssertionError("Session menu did not change when CanHibernate switched no -> yes")
-        # Vertical list geometry check: Session Menu is a vertical list with [L][S][H][E][R][U][P] shortcuts
-        if lay2["h"] <= lay2["w"]:
-            raise AssertionError(f"Expected vertical Session Menu layout (h > w), got {lay2['w']}x{lay2['h']}")
+        # Horizontal card grid geometry check: Session Menu is a horizontal card grid with [L][S][H][E][R][U][P] shortcuts
+        if lay2["w"] <= lay2["h"]:
+            raise AssertionError(f"Expected horizontal Session Menu layout (w > h), got {lay2['w']}x{lay2['h']}")
 
         # Shortcut [P] (PowerOff) -> enters step-2 confirm without immediate PowerOff
         p_pre = tmp_cap(ctx, "n06_pre_p")

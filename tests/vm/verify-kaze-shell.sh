@@ -237,6 +237,15 @@ wait_shell_count() {
     return 1
 }
 
+assert_single_bar() {
+    python3 -c '
+import json, sys
+s = json.loads(sys.argv[1])
+sc, wc = int(s["surface_count"]), int(s["wallpaper_count"])
+assert sc - wc == 1, f"expected 1 bar surface, got surface_count={sc} wallpaper_count={wc}"
+' "$1"
+}
+
 # --- Gate 2: Standalone Diagnostics & Security Boundary ---
 for removed in noctalia hyprlock hypridle cliphist grim slurp hyprpicker hyprsunset brightnessctl; do
     ! command -v "$removed" >/dev/null 2>&1
@@ -311,7 +320,7 @@ wait_layer_absent "kaze-cc"
 sleep 5
 post_anim=$(kaze-shell inspect)
 echo "$post_anim" | grep -Fq '"animating_surfaces": 0'
-echo "$post_anim" | grep -Fq '"surface_count": 1'
+assert_single_bar "$post_anim"
 anim_pss_end=$(read_pss_kib "$initial_pid")
 anim_pss_delta=$(( anim_pss_end - anim_pss_start ))
 printf '    animation cycle PSS: start=%s KiB end=%s KiB (delta=%+d KiB)\n' "$anim_pss_start" "$anim_pss_end" "$anim_pss_delta"
@@ -763,7 +772,7 @@ test "$(kaze-shell msg ping)" = "pong"
 wait_layer_present "kaze-bar-Virtual-1"
 wait_layer_absent "kaze-bar-kaze-share"
 status_json=$(kaze-shell inspect)
-echo "$status_json" | grep -Fq '"surface_count": 1'
+assert_single_bar "$status_json"
 echo "$status_json" | grep -Fq '"hypr_connected": true'
 test -z "$(hyprctl configerrors)"
 
@@ -867,9 +876,12 @@ for _ in {1..40}; do
 done
 
 kaze-shell msg config-set dock.enabled true >/dev/null
+wait_layer_present "kaze-edge-trigger-Virtual-1"
+kaze-shell msg config-set dock.hide_mode never >/dev/null
 wait_layer_present "kaze-dock-Virtual-1"
 kaze-shell msg dock-toggle >/dev/null
 wait_layer_absent "kaze-dock-Virtual-1"
+kaze-shell msg config-unset dock.hide_mode >/dev/null
 kaze-shell msg config-unset dock.enabled >/dev/null
 
 kaze-shell msg switcher-open next >/dev/null
@@ -912,7 +924,7 @@ if (( memfd_w2_end > memfd_w2_base + 2 )); then
     exit 1
 fi
 test -z "$(hyprctl configerrors)"
-echo "$w2_inspect" | grep -Fq '"surface_count": 1'
+assert_single_bar "$w2_inspect"
 kaze-doctor
 echo "    [PASS] Gate 8: Wave 2 smoke & dormant/zero-leak checks PASS"
 GUEST

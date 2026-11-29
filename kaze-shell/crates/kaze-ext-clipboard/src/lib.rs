@@ -3,7 +3,7 @@
 use kaze_core::crypto::{default_master_key_path, EncryptedRecordStore, MasterKey};
 use kaze_core::layout::xdg_state_home;
 use kaze_core::{
-    t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, ImeEvent, IpcResult,
+    t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IconKind, ImeEvent, IpcResult,
     KazeExtension, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction, ShellContext,
     SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
 };
@@ -449,6 +449,31 @@ impl KazeExtension for ClipboardExtension {
                     return self.close_overlay();
                 }
                 if *button == PointerButton::Left {
+                    if target_id == "clip:preview:copy" {
+                        if let Some(&entry_idx) = self.filtered.get(self.selected) {
+                            self.select_by_index(entry_idx, ctx);
+                            return self.close_overlay();
+                        }
+                        return DirtyFlags::NONE;
+                    }
+                    if target_id == "clip:preview:pin" {
+                        if let Some(&entry_idx) = self.filtered.get(self.selected) {
+                            self.toggle_pin_index(entry_idx);
+                            self.refilter(ctx.state.config.launcher.max_rows);
+                            self.rebuild(ctx.state);
+                            return DirtyFlags::CLIPBOARD;
+                        }
+                        return DirtyFlags::NONE;
+                    }
+                    if target_id == "clip:preview:delete" {
+                        if let Some(&entry_idx) = self.filtered.get(self.selected) {
+                            self.delete_index(entry_idx);
+                            self.refilter(ctx.state.config.launcher.max_rows);
+                            self.rebuild(ctx.state);
+                            return DirtyFlags::CLIPBOARD;
+                        }
+                        return DirtyFlags::NONE;
+                    }
                     if let Some(idx_str) = target_id.strip_prefix("clip:pin:") {
                         if let Ok(vis) = idx_str.parse::<usize>() {
                             if let Some(&entry_idx) = self.filtered.get(vis) {
@@ -802,9 +827,15 @@ fn build_clipboard_surface(
     let colors = state.palette.for_mode(state.theme_mode);
     let loc = state.locale;
 
-    let bg = colors.surface_color().with_opacity(bar.background_opacity);
+    let bg = colors.surface_color().with_opacity(
+        state
+            .layout_preset
+            .overlay_bg_opacity(bar.background_opacity),
+    );
     let primary = colors.primary_color();
+    let on_primary = colors.on_primary_color();
     let tertiary = colors.tertiary_color();
+    let error = colors.error_color();
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
     let outline_variant = colors.outline_variant_color();
@@ -812,20 +843,22 @@ fn build_clipboard_surface(
     let surface_variant = colors.surface_variant_color();
     let selection_color = colors.secondary_color().with_opacity(0.35);
 
-    let border_w = bar.border_width.max(2.0);
-    let w = cfg.width.clamp(420, 960) as f32;
+    let border_w = state.layout_preset.overlay_border_width();
+    let w = cfg.width.max(720).clamp(640, 960) as f32;
     let pad_x = border_w + 14.0;
     let input_h = 44.0f32;
     let divider_h = 1.0f32;
     let row_h = 48.0f32;
     let visible_rows = filtered.len().clamp(1, cfg.max_rows.max(1));
     let list_pad_y = 6.0f32;
+    let content_h =
+        (visible_rows as f32 * row_h).max(if filtered.is_empty() { row_h } else { 268.0 });
     let total_h =
-        (border_w * 2.0 + input_h + divider_h + list_pad_y * 2.0 + visible_rows as f32 * row_h)
-            .ceil() as u32;
+        (border_w * 2.0 + input_h + divider_h + list_pad_y * 2.0 + content_h).ceil() as u32;
+    let list_w = ((w - border_w * 2.0) * 0.47).clamp(280.0, 380.0);
 
-    let mut commands = Vec::with_capacity(visible_rows * 5 + 8);
-    let mut hit_targets = Vec::with_capacity(visible_rows * 2);
+    let mut commands = Vec::with_capacity(visible_rows * 6 + 24);
+    let mut hit_targets = Vec::with_capacity(visible_rows * 2 + 6);
 
     commands.push(PaintCmd::RoundedRect {
         rect: Rect::new(border_w, border_w, w - border_w * 2.0, input_h),
@@ -901,12 +934,14 @@ fn build_clipboard_surface(
             max_lines: 1,
         });
     } else {
+        let pane_x = border_w + 4.0;
+        let left_inner_w = (list_w - 8.0).max(220.0);
         let end = (scroll_offset + visible_rows).min(filtered.len());
         for (vis_idx, &entry_idx) in filtered[scroll_offset..end].iter().enumerate() {
             let entry = &entries[entry_idx];
             let list_pos = scroll_offset + vis_idx;
             let ry = list_y + vis_idx as f32 * row_h;
-            let row_rect = Rect::new(border_w + 4.0, ry, w - border_w * 2.0 - 8.0, row_h - 3.0);
+            let row_rect = Rect::new(pane_x, ry, left_inner_w, row_h - 3.0);
             let is_sel = list_pos == selected;
 
             if is_sel {
@@ -926,25 +961,38 @@ fn build_clipboard_surface(
                 });
             }
 
-            let mut text_x = row_rect.x + 12.0;
+            let mut text_x = row_rect.x + 10.0;
             if let Some((tw, th, ref rgba)) = entry.thumb_rgba {
-                let thumb_box = 36.0f32;
+                let thumb_box = 32.0f32;
                 commands.push(PaintCmd::Image {
                     rect: Rect::new(text_x, ry + (row_h - thumb_box) * 0.5, thumb_box, thumb_box),
                     width: tw,
                     height: th,
                     rgba_premul: Arc::clone(rgba),
                 });
-                text_x += thumb_box + 10.0;
+                text_x += thumb_box + 8.0;
+            } else {
+                commands.push(PaintCmd::Icon {
+                    rect: Rect::new(text_x, ry + (row_h - 18.0) * 0.5, 18.0, 18.0),
+                    kind: if entry.is_image {
+                        IconKind::Photo
+                    } else {
+                        IconKind::FileText
+                    },
+                    color: if is_sel { primary } else { muted },
+                    stroke_width: 1.5,
+                    level: None,
+                });
+                text_x += 26.0;
             }
 
-            let pin_w = if entry.pinned { 74.0 } else { 28.0 };
-            let text_w = (row_rect.x + row_rect.w - text_x - pin_w - 8.0).max(80.0);
+            let pin_w = if entry.pinned { 54.0 } else { 26.0 };
+            let text_w = (row_rect.x + row_rect.w - text_x - pin_w - 8.0).max(72.0);
             commands.push(PaintCmd::RichText {
                 rect: Rect::new(text_x, ry + 5.0, text_w, 20.0),
                 text: entry.preview_text.clone(),
                 color: on_surface,
-                size: 12.5,
+                size: 12.0,
                 bold: is_sel,
                 align: TextAlign::Left,
                 max_lines: 1,
@@ -953,7 +1001,7 @@ fn build_clipboard_surface(
                 rect: Rect::new(text_x, ry + 26.0, text_w, 14.0),
                 text: format!("#{} · {}", entry.id, entry.mime),
                 color: muted,
-                size: 10.0,
+                size: 9.5,
                 bold: false,
                 align: TextAlign::Left,
             });
@@ -972,7 +1020,7 @@ fn build_clipboard_surface(
                     "PIN".to_string()
                 },
                 color: if entry.pinned { tertiary } else { muted },
-                size: 10.5,
+                size: 10.0,
                 bold: entry.pinned,
                 align: TextAlign::Right,
             });
@@ -985,6 +1033,139 @@ fn build_clipboard_surface(
                 id: format!("clip:row:{list_pos}"),
             });
         }
+
+        // Right Split Preview Pane
+        let split_x = border_w + list_w + 4.0;
+        commands.push(PaintCmd::Line {
+            x1: split_x,
+            y1: div_y + 1.0,
+            x2: split_x,
+            y2: total_h as f32 - border_w,
+            color: outline_variant,
+            width: 1.0,
+        });
+        let prev_x = split_x + 12.0;
+        let prev_w = (w - border_w - 14.0 - prev_x).max(160.0);
+        let prev_y = list_y;
+        let prev_h = (content_h - 6.0).max(200.0);
+        if let Some(&sel_idx) = filtered.get(selected) {
+            let entry = &entries[sel_idx];
+            let btn_h = 24.0f32;
+            let btn_gap = 8.0f32;
+            let btns = [
+                ("clip:preview:copy", "Copy", primary, on_primary),
+                (
+                    "clip:preview:pin",
+                    if entry.pinned { "Unpin" } else { "Pin" },
+                    if entry.pinned {
+                        tertiary
+                    } else {
+                        surface_variant
+                    },
+                    if entry.pinned { on_primary } else { on_surface },
+                ),
+                (
+                    "clip:preview:delete",
+                    "Delete",
+                    error.with_opacity(0.18),
+                    error,
+                ),
+            ];
+            let btn_w = ((prev_w - btn_gap * 2.0) / 3.0).max(52.0);
+            for (bi, (id, lbl, fill_c, txt_c)) in btns.into_iter().enumerate() {
+                let bx = prev_x + bi as f32 * (btn_w + btn_gap);
+                let brect = Rect::new(bx, prev_y, btn_w, btn_h);
+                commands.push(PaintCmd::RoundedRect {
+                    rect: brect,
+                    radius: 5.0,
+                    fill: Some(fill_c),
+                    stroke: Some(if id == "clip:preview:delete" {
+                        error.with_opacity(0.6)
+                    } else {
+                        outline_variant
+                    }),
+                    stroke_width: 0.8,
+                });
+                commands.push(PaintCmd::Text {
+                    rect: brect,
+                    text: lbl.into(),
+                    color: txt_c,
+                    size: 11.0,
+                    bold: true,
+                    align: TextAlign::Center,
+                });
+                hit_targets.push(HitTarget {
+                    rect: brect,
+                    id: id.into(),
+                });
+            }
+
+            let meta_y = prev_y + btn_h + 8.0;
+            commands.push(PaintCmd::Text {
+                rect: Rect::new(prev_x, meta_y, prev_w, 16.0),
+                text: format!(
+                    "#{} · {} · {} B{}",
+                    entry.id,
+                    entry.mime,
+                    entry.payload.len(),
+                    if entry.pinned { " · Pinned" } else { "" }
+                ),
+                color: muted,
+                size: 10.0,
+                bold: true,
+                align: TextAlign::Left,
+            });
+
+            let box_y = meta_y + 20.0;
+            let box_h = (prev_y + prev_h - box_y).max(120.0);
+            let box_rect = Rect::new(prev_x, box_y, prev_w, box_h);
+            commands.push(PaintCmd::RoundedRect {
+                rect: box_rect,
+                radius: 6.0,
+                fill: Some(surface_container),
+                stroke: Some(outline_variant),
+                stroke_width: 1.0,
+            });
+            if let Some((tw, th, ref rgba)) = entry.thumb_rgba {
+                let pad_img = 10.0f32;
+                let max_w = (prev_w - pad_img * 2.0).max(40.0);
+                let max_h = (box_h - pad_img * 2.0).max(40.0);
+                let aspect = tw as f32 / th.max(1) as f32;
+                let (dw, dh) = if max_w / max_h > aspect {
+                    (max_h * aspect, max_h)
+                } else {
+                    (max_w, max_w / aspect.max(0.01))
+                };
+                commands.push(PaintCmd::Image {
+                    rect: Rect::new(
+                        box_rect.x + (box_rect.w - dw) * 0.5,
+                        box_rect.y + (box_rect.h - dh) * 0.5,
+                        dw,
+                        dh,
+                    ),
+                    width: tw,
+                    height: th,
+                    rgba_premul: Arc::clone(rgba),
+                });
+            } else {
+                let raw = String::from_utf8_lossy(&entry.payload);
+                let full_preview: String = raw.chars().take(800).collect();
+                commands.push(PaintCmd::RichText {
+                    rect: Rect::new(
+                        box_rect.x + 10.0,
+                        box_rect.y + 8.0,
+                        (box_rect.w - 20.0).max(60.0),
+                        (box_rect.h - 16.0).max(40.0),
+                    ),
+                    text: full_preview,
+                    color: on_surface,
+                    size: 11.5,
+                    bold: false,
+                    align: TextAlign::Left,
+                    max_lines: 10,
+                });
+            }
+        }
     }
 
     SurfaceSpec {
@@ -995,7 +1176,7 @@ fn build_clipboard_surface(
         keyboard_interactivity: KeyboardMode::Exclusive,
         anchor: Anchor::TOP,
         exclusive_zone: 0,
-        width: cfg.width.clamp(420, 960),
+        width: w as u32,
         height: total_h,
         margin: EdgeInsets {
             top: cfg.offset_y,
@@ -1005,7 +1186,7 @@ fn build_clipboard_surface(
             .corner_radius
             .max(state.layout_preset.overlay_corner_radius()),
         background: bg,
-        border_color: primary,
+        border_color: outline_variant,
         border_width: border_w,
         commands,
         hit_targets,
@@ -1068,10 +1249,23 @@ mod tests {
         ext.on_ipc("clipboard-toggle", &[], &mut ctx);
         let specs = ext.surfaces();
         assert_eq!(specs.len(), 1);
+        assert!(specs[0].width >= 720);
         assert!(specs[0]
             .commands
             .iter()
             .any(|c| matches!(c, PaintCmd::Image { .. })));
+        assert!(specs[0]
+            .hit_targets
+            .iter()
+            .any(|h| h.id == "clip:preview:copy"));
+        assert!(specs[0]
+            .hit_targets
+            .iter()
+            .any(|h| h.id == "clip:preview:pin"));
+        assert!(specs[0]
+            .hit_targets
+            .iter()
+            .any(|h| h.id == "clip:preview:delete"));
     }
 
     #[test]

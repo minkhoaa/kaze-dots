@@ -103,7 +103,18 @@ impl LayoutPreset {
     pub const fn overlay_border_width(self) -> f32 {
         match self {
             Self::Swiss => 1.0,
-            Self::Omarchy | Self::Island | Self::Ghost => 2.0,
+            Self::Omarchy | Self::Island | Self::Ghost => 1.5,
+        }
+    }
+
+    /// Effective overlay/popup opacity: solid contrast (`>= 0.96`) when the active
+    /// preset disables compositor blur, or preserved translucency when blur is active.
+    pub fn overlay_bg_opacity(self, configured: f32) -> f32 {
+        let clamped = configured.clamp(0.1, 1.0);
+        if self.hypr_geometry().blur_enabled {
+            clamped.min(0.92)
+        } else {
+            clamped.max(0.96)
         }
     }
 }
@@ -194,6 +205,16 @@ mod tests {
         assert_eq!((sw.gaps_in, sw.gaps_out, sw.rounding), (6, 12, 0));
         let gh = LayoutPreset::Ghost.hypr_geometry();
         assert_eq!((gh.gaps_in, gh.gaps_out, gh.rounding), (0, 0, 0));
+
+        assert_eq!(LayoutPreset::Swiss.overlay_border_width(), 1.0);
+        assert_eq!(LayoutPreset::Omarchy.overlay_border_width(), 1.5);
+        assert_eq!(LayoutPreset::Island.overlay_border_width(), 1.5);
+        assert_eq!(LayoutPreset::Ghost.overlay_border_width(), 1.5);
+        assert!(LayoutPreset::Omarchy.overlay_bg_opacity(0.88) >= 0.96);
+        assert!(LayoutPreset::Swiss.overlay_bg_opacity(0.85) >= 0.96);
+        assert!(LayoutPreset::Ghost.overlay_bg_opacity(0.90) >= 0.96);
+        assert!((LayoutPreset::Island.overlay_bg_opacity(0.88) - 0.88).abs() < 1e-4);
+        assert!((LayoutPreset::Island.overlay_bg_opacity(0.94) - 0.92).abs() < 1e-4);
     }
 
     #[test]

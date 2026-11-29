@@ -1,6 +1,7 @@
 use kaze_core::{
-    find_desktop_app_for_class, resolve_keyboard_alias, AppState, ClockTime, Color, DisplayStatus,
-    IconKind, NetworkKind, PaintCmd, Rect, WidgetInstanceConfig, WindowGeometry,
+    find_desktop_app_for_class, resolve_icon_path, resolve_keyboard_alias, system_icon_kind,
+    AppState, ClockTime, Color, DisplayStatus, IconKind, NetworkKind, PaintCmd, Rect,
+    WidgetInstanceConfig, WindowGeometry,
 };
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,6 +41,7 @@ pub struct WidgetVisual {
     pub kind: String,
     pub icon: Option<IconKind>,
     pub image: Option<(u32, u32, Arc<[u8]>)>,
+    pub theme_icon: Option<String>,
     pub monogram: Option<String>,
     pub label: Option<String>,
     pub tabular: bool,
@@ -95,6 +97,7 @@ pub fn build_widget_visuals(
         kind: resolved.kind.clone(),
         icon,
         image: None,
+        theme_icon: None,
         monogram: None,
         label: None,
         tabular: false,
@@ -329,7 +332,23 @@ pub fn build_widget_visuals(
                     .as_ref()
                     .filter(|_| item.icon_width > 0 && item.icon_height > 0)
                     .map(|buf| (item.icon_width, item.icon_height, Arc::clone(buf)));
-                let monogram = if image.is_none() {
+                let fast_icon = image
+                    .is_none()
+                    .then(|| {
+                        system_icon_kind(&item.icon_name).or_else(|| system_icon_kind(&item.id))
+                    })
+                    .flatten();
+                let theme_icon = (image.is_none() && fast_icon.is_none())
+                    .then(|| {
+                        let name = item.icon_name.trim();
+                        if !name.is_empty() && resolve_icon_path(name).is_some() {
+                            Some(name.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten();
+                let monogram = if image.is_none() && fast_icon.is_none() && theme_icon.is_none() {
                     let ch = item
                         .title
                         .chars()
@@ -341,8 +360,9 @@ pub fn build_widget_visuals(
                 } else {
                     None
                 };
-                let mut w = make_base(format!("tray:item:{idx}"), None);
+                let mut w = make_base(format!("tray:item:{idx}"), fast_icon);
                 w.image = image;
+                w.theme_icon = theme_icon;
                 w.monogram = monogram;
                 w
             })

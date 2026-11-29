@@ -12,12 +12,14 @@ use frecency::FrecencyStore;
 use kaze_core::config::LauncherProvider;
 use kaze_core::text_input::matches_binding;
 use kaze_core::{
-    t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, ImeEvent, IpcResult,
+    t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IconKind, ImeEvent, IpcResult,
     KazeExtension, KeyEvent, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction,
     ShellContext, SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
 };
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const SURFACE_ID: &str = "launcher:main";
 const NAMESPACE: &str = "kaze-launcher";
@@ -54,6 +56,8 @@ struct FilteredItem {
     kind: ItemKind,
     title: String,
     subtitle: String,
+    icon: String,
+    fallback_icon: Option<IconKind>,
     score: i32,
 }
 
@@ -121,6 +125,10 @@ pub struct LauncherExtension {
     apps_dirty: bool,
     wallpapers: Vec<PathBuf>,
     wallpapers_loaded: bool,
+    wall_dir: Option<PathBuf>,
+    wall_mode_active: bool,
+    wall_thumb_dir_requested: Option<PathBuf>,
+    wall_thumbnails: HashMap<PathBuf, (u32, u32, Arc<[u8]>)>,
     frecency: FrecencyStore,
     frecency_path: Option<PathBuf>,
     recent_emojis: Vec<String>,
@@ -162,6 +170,10 @@ impl LauncherExtension {
             apps_dirty: false,
             wallpapers: Vec::new(),
             wallpapers_loaded: false,
+            wall_dir: None,
+            wall_mode_active: false,
+            wall_thumb_dir_requested: None,
+            wall_thumbnails: HashMap::new(),
             frecency,
             frecency_path,
             recent_emojis,
@@ -216,6 +228,7 @@ impl LauncherExtension {
         }
         self.wallpapers_loaded = true;
         self.wallpapers.clear();
+        self.wall_dir = None;
         let mut dirs = Vec::new();
         if let Some(ref cfg_dir) = state.config.wallpaper.directory {
             dirs.push(expand_tilde_path(&cfg_dir.to_string_lossy()));
@@ -227,6 +240,7 @@ impl LauncherExtension {
             let Ok(rd) = fs::read_dir(&dir) else {
                 continue;
             };
+            let before = self.wallpapers.len();
             for entry in rd.flatten() {
                 let p = entry.path();
                 if p.is_file() {
@@ -239,6 +253,14 @@ impl LauncherExtension {
                     if is_img && !self.wallpapers.contains(&p) {
                         self.wallpapers.push(p);
                     }
+                }
+            }
+            if self.wallpapers.len() > before {
+                if self.wall_dir.is_none() {
+                    self.wall_dir = Some(dir);
+                }
+                if state.config.wallpaper.directory.is_some() {
+                    break;
                 }
             }
         }
@@ -290,11 +312,41 @@ impl LauncherExtension {
         }
     }
 
+    fn maybe_request_wall_thumbnails(&mut self, ctx: &mut ShellContext) {
+        if !self.wall_mode_active {
+            return;
+        }
+        let dir = self
+            .wall_dir
+            .clone()
+            .or_else(|| {
+                ctx.state
+                    .config
+                    .wallpaper
+                    .directory
+                    .as_ref()
+                    .map(|d| expand_tilde_path(&d.to_string_lossy()))
+            })
+            .or_else(|| {
+                self.wallpapers
+                    .first()
+                    .and_then(|p| p.parent().map(PathBuf::from))
+            });
+        let Some(dir) = dir.filter(|d| d.is_dir()) else {
+            return;
+        };
+        if self.wall_thumb_dir_requested.as_ref() != Some(&dir) {
+            self.wall_thumb_dir_requested = Some(dir.clone());
+            ctx.push_action(ShellAction::SettingsLoadThumbnails(dir));
+        }
+    }
+
     fn refilter(&mut self, state: &AppState) {
         let max_rows = state.config.launcher.max_rows;
         let q = self.effective_query();
         let trimmed = q.trim();
         self.filtered.clear();
+        self.wall_mode_active = false;
 
         match &self.mode {
             LauncherMode::Closed => {}
@@ -305,6 +357,8 @@ impl LauncherExtension {
                             kind: ItemKind::Dmenu(index),
                             title: line.clone(),
                             subtitle: String::new(),
+                            icon: String::new(),
+                            fallback_icon: None,
                             score,
                         });
                     }
@@ -327,6 +381,8 @@ impl LauncherExtension {
                             },
                             title: card.text.clone(),
                             subtitle: card.tooltip.clone(),
+                            icon: String::new(),
+                            fallback_icon: Some(IconKind::Plus),
                             score: 0,
                         }));
                 } else if (prefix == "/emoji" || trimmed.starts_with(':'))
@@ -341,6 +397,8 @@ impl LauncherExtension {
                             kind: ItemKind::Emoji(entry.glyph.to_string()),
                             title: format!("{}  {}", entry.glyph, entry.keywords),
                             subtitle: "Enter copy emoji".into(),
+                            icon: String::new(),
+                            fallback_icon: None,
                             score,
                         });
                     }
@@ -352,16 +410,29 @@ impl LauncherExtension {
                             kaze_core::Locale::En => p.title_en,
                         };
                         if let Some(score) = fuzzy_score(sub_q, &format!("{title} {}", p.id)) {
+                            let panel_icon = match p.id {
+                                "cc" => IconKind::Sliders,
+                                "clip" => IconKind::Clipboard,
+                                "session" => IconKind::PowerOff,
+                                "theme" => IconKind::ThemeMode,
+                                "layout" => IconKind::Layout,
+                                "offline" => IconKind::Shield,
+                                "settings" => IconKind::Settings,
+                                _ => IconKind::Windows,
+                            };
                             self.filtered.push(FilteredItem {
                                 kind: ItemKind::Panel(p.id),
                                 title: title.to_string(),
                                 subtitle: p.subtitle.to_string(),
+                                icon: String::new(),
+                                fallback_icon: Some(panel_icon),
                                 score,
                             });
                         }
                     }
                     self.filtered.sort_by_key(|a| std::cmp::Reverse(a.score));
                 } else if prefix == "/wall" && enabled(LauncherProvider::Wallpaper) {
+                    self.wall_mode_active = true;
                     self.ensure_wallpapers_loaded(state);
                     let sub_q = tail.trim();
                     for wp in &self.wallpapers {
@@ -374,6 +445,8 @@ impl LauncherExtension {
                                 kind: ItemKind::Wallpaper(wp.clone()),
                                 title: name.to_string(),
                                 subtitle: wp.display().to_string(),
+                                icon: String::new(),
+                                fallback_icon: Some(IconKind::Photo),
                                 score,
                             });
                         }
@@ -394,6 +467,8 @@ impl LauncherExtension {
                             } else {
                                 "Calculator · Enter copies result".into()
                             },
+                            icon: String::new(),
+                            fallback_icon: Some(IconKind::Sliders),
                             score: 10_000,
                         });
                     }
@@ -411,6 +486,8 @@ impl LauncherExtension {
                                     kind: ItemKind::App(index),
                                     title: app.name.clone(),
                                     subtitle: app.subtitle().to_string(),
+                                    icon: app.icon.clone(),
+                                    fallback_icon: Some(IconKind::Windows),
                                     score: score + frec,
                                 });
                             }
@@ -432,7 +509,9 @@ impl LauncherExtension {
 
     fn visible_capacity(&self, max_rows: usize) -> usize {
         let rows = max_rows.max(1);
-        if self.grid_mode && matches!(self.mode, LauncherMode::Apps) {
+        if self.wall_mode_active && matches!(self.mode, LauncherMode::Apps) {
+            rows.min(2) * 3
+        } else if self.grid_mode && matches!(self.mode, LauncherMode::Apps) {
             rows * 3
         } else {
             rows
@@ -478,6 +557,7 @@ impl LauncherExtension {
         self.scroll_offset = 0;
         self.refresh_plugin_query(ctx);
         self.refilter(ctx.state);
+        self.maybe_request_wall_thumbnails(ctx);
         self.rebuild(ctx.state);
         DirtyFlags::LAUNCHER | DirtyFlags::LAYOUT
     }
@@ -490,6 +570,7 @@ impl LauncherExtension {
             .collect();
         self.mode = LauncherMode::Dmenu { prompt, items };
         self.grid_mode = false;
+        self.wall_mode_active = false;
         self.input.clear();
         self.paste_keys = None;
         self.refresh_plugin_query(ctx);
@@ -500,12 +581,7 @@ impl LauncherExtension {
         DirtyFlags::LAUNCHER | DirtyFlags::LAYOUT
     }
 
-    fn close_cancel(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
-        if !self.is_open() {
-            return DirtyFlags::NONE;
-        }
-        let was_dmenu = matches!(self.mode, LauncherMode::Dmenu { .. });
-        self.mode = LauncherMode::Closed;
+    fn clear_session_caches(&mut self) {
         self.input.clear();
         self.paste_keys = None;
         self.filtered.clear();
@@ -514,6 +590,18 @@ impl LauncherExtension {
         self.cached_spec = None;
         self.plugin_query = None;
         self.plugin_matches.clear();
+        self.wall_mode_active = false;
+        self.wall_thumb_dir_requested = None;
+        self.wall_thumbnails = HashMap::new();
+    }
+
+    fn close_cancel(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
+        if !self.is_open() {
+            return DirtyFlags::NONE;
+        }
+        let was_dmenu = matches!(self.mode, LauncherMode::Dmenu { .. });
+        self.mode = LauncherMode::Closed;
+        self.clear_session_caches();
         if was_dmenu {
             ctx.push_action(ShellAction::DmenuReply { selected: None });
         }
@@ -532,11 +620,7 @@ impl LauncherExtension {
                     _ => None,
                 };
                 self.mode = LauncherMode::Closed;
-                self.input.clear();
-                self.filtered.clear();
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.cached_spec = None;
+                self.clear_session_caches();
                 ctx.push_action(ShellAction::DmenuReply {
                     selected: selected_line,
                 });
@@ -554,11 +638,7 @@ impl LauncherExtension {
                     }
                 }
                 self.mode = LauncherMode::Closed;
-                self.input.clear();
-                self.filtered.clear();
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.cached_spec = None;
+                self.clear_session_caches();
                 if let Some((program, args)) = cmd {
                     ctx.push_action(ShellAction::SpawnDetachedApp { program, args });
                 }
@@ -689,7 +769,9 @@ impl LauncherExtension {
 
         match key.keysym {
             KEY_DOWN => {
-                let step = if self.grid_mode && matches!(self.mode, LauncherMode::Apps) {
+                let step = if (self.grid_mode || self.wall_mode_active)
+                    && matches!(self.mode, LauncherMode::Apps)
+                {
                     3
                 } else {
                     1
@@ -699,7 +781,9 @@ impl LauncherExtension {
                 DirtyFlags::LAUNCHER
             }
             KEY_UP => {
-                let step = if self.grid_mode && matches!(self.mode, LauncherMode::Apps) {
+                let step = if (self.grid_mode || self.wall_mode_active)
+                    && matches!(self.mode, LauncherMode::Apps)
+                {
                     -3
                 } else {
                     -1
@@ -742,6 +826,7 @@ impl LauncherExtension {
                     self.selected = 0;
                     self.refresh_plugin_query(ctx);
                     self.refilter(ctx.state);
+                    self.maybe_request_wall_thumbnails(ctx);
                     self.rebuild(ctx.state);
                     DirtyFlags::LAUNCHER
                 }
@@ -756,6 +841,7 @@ impl LauncherExtension {
                     self.selected = 0;
                     self.refresh_plugin_query(ctx);
                     self.refilter(ctx.state);
+                    self.maybe_request_wall_thumbnails(ctx);
                     self.rebuild(ctx.state);
                     DirtyFlags::LAUNCHER
                 }
@@ -779,6 +865,7 @@ impl LauncherExtension {
         }
         self.refresh_plugin_query(ctx);
         self.refilter(ctx.state);
+        self.maybe_request_wall_thumbnails(ctx);
         self.rebuild(ctx.state);
         DirtyFlags::LAUNCHER
     }
@@ -793,6 +880,8 @@ impl LauncherExtension {
             &self.mode,
             self.category,
             self.grid_mode,
+            self.wall_mode_active,
+            &self.wall_thumbnails,
             &self.input,
             &self.filtered,
             self.selected,
@@ -830,6 +919,40 @@ impl KazeExtension for LauncherExtension {
                         self.clamp_scroll(ctx.state.config.launcher.max_rows);
                         self.rebuild(ctx.state);
                         return DirtyFlags::LAUNCHER | DirtyFlags::LAYOUT;
+                    }
+                    if target_id == "launcher:wall:dark" {
+                        if ctx.state.theme_mode != kaze_core::ThemeMode::Dark {
+                            ctx.push_action(ShellAction::ThemeModeToggle);
+                        }
+                        return DirtyFlags::LAUNCHER | DirtyFlags::THEME;
+                    }
+                    if target_id == "launcher:wall:light" {
+                        if ctx.state.theme_mode != kaze_core::ThemeMode::Light {
+                            ctx.push_action(ShellAction::ThemeModeToggle);
+                        }
+                        return DirtyFlags::LAUNCHER | DirtyFlags::THEME;
+                    }
+                    if target_id == "launcher:wall:dynamic" {
+                        if let Some(wp) = ctx
+                            .state
+                            .wallpaper_path
+                            .clone()
+                            .or_else(|| self.wallpapers.first().cloned())
+                        {
+                            let outputs: Vec<(String, u32, u32)> = ctx
+                                .state
+                                .outputs
+                                .values()
+                                .filter(|o| o.name != "kaze-share" && o.width > 0 && o.height > 0)
+                                .map(|o| (o.name.clone(), o.width as u32, o.height as u32))
+                                .collect();
+                            ctx.push_action(ShellAction::RequestWallpaperLoad {
+                                path: wp,
+                                outputs,
+                                extract_palette: true,
+                            });
+                        }
+                        return DirtyFlags::LAUNCHER | DirtyFlags::THEME;
                     }
                     if let Some(cat_idx) = target_id
                         .strip_prefix("launcher:cat:")
@@ -886,6 +1009,16 @@ impl KazeExtension for LauncherExtension {
             {
                 self.plugin_matches.clone_from(items);
                 self.refilter(ctx.state);
+                self.rebuild(ctx.state);
+                DirtyFlags::LAUNCHER
+            }
+            SystemEvent::SettingsThumbnails { images, .. }
+                if self.is_open() && self.wall_mode_active =>
+            {
+                for (path, w, h, pixels) in images {
+                    self.wall_thumbnails
+                        .insert(path.clone(), (*w, *h, Arc::clone(pixels)));
+                }
                 self.rebuild(ctx.state);
                 DirtyFlags::LAUNCHER
             }
@@ -1156,6 +1289,8 @@ fn build_launcher_surface(
     mode: &LauncherMode,
     category: AppCategory,
     grid_mode: bool,
+    wall_mode: bool,
+    wall_thumbs: &HashMap<PathBuf, (u32, u32, Arc<[u8]>)>,
     input: &TextInputState,
     filtered: &[FilteredItem],
     selected: usize,
@@ -1166,8 +1301,13 @@ fn build_launcher_surface(
     let colors = state.palette.for_mode(state.theme_mode);
     let loc = state.locale;
 
-    let bg = colors.surface_color().with_opacity(bar.background_opacity);
+    let bg = colors.surface_color().with_opacity(
+        state
+            .layout_preset
+            .overlay_bg_opacity(bar.background_opacity),
+    );
     let primary = colors.primary_color();
+    let on_primary = colors.on_primary_color();
     let tertiary = colors.tertiary_color();
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
@@ -1188,25 +1328,26 @@ fn build_launcher_surface(
         LauncherMode::Closed => 0,
     };
 
-    let border_w = bar.border_width.max(2.0);
+    let border_w = state.layout_preset.overlay_border_width();
     let w = cfg.width.clamp(420, 960) as f32;
     let pad_x = border_w + 14.0;
     let input_h = 44.0f32;
     let cat_bar_h = if is_apps { 28.0f32 } else { 0.0f32 };
     let divider_h = 1.0f32;
-    let row_h = if is_apps { 40.0f32 } else { 34.0f32 };
+    let row_h = if is_apps { 44.0f32 } else { 34.0f32 };
     let max_rows = cfg.max_rows.max(1);
-    let grid_active = is_apps && grid_mode && !filtered.is_empty();
+    let eff_grid_rows = if wall_mode { max_rows.min(2) } else { max_rows };
+    let grid_active = is_apps && (grid_mode || wall_mode) && !filtered.is_empty();
     let visible_rows = if grid_active {
         let vis_items = filtered
             .len()
             .saturating_sub(scroll_offset)
-            .min(max_rows * 3);
+            .min(eff_grid_rows * 3);
         vis_items.div_ceil(3).max(1)
     } else {
         filtered.len().clamp(1, max_rows)
     };
-    let tile_h = 62.0f32;
+    let tile_h = if wall_mode { 114.0f32 } else { 84.0f32 };
     let list_h = if grid_active {
         visible_rows as f32 * tile_h
     } else {
@@ -1282,9 +1423,67 @@ fn build_launcher_surface(
         align: TextAlign::Right,
     });
 
-    // Optional Category & List/Grid bar in Apps mode
+    // Optional Category & List/Grid bar in Apps mode, or Dark/Light/Dynamic toggles in /wall
     let mut div_y = border_w + input_h;
-    if is_apps {
+    if is_apps && wall_mode {
+        commands.push(PaintCmd::Icon {
+            rect: Rect::new(pad_x, div_y + 6.0, 15.0, 15.0),
+            kind: IconKind::Photo,
+            color: primary,
+            stroke_width: 1.5,
+            level: None,
+        });
+        commands.push(PaintCmd::Text {
+            rect: Rect::new(pad_x + 22.0, div_y + 3.0, 180.0, cat_bar_h - 6.0),
+            text: format!("Wallpaper ({} in 3x2)", filtered.len()),
+            color: muted,
+            size: 11.0,
+            bold: true,
+            align: TextAlign::Left,
+        });
+        let is_dynamic = state.palette.name.starts_with("Dynamic:");
+        let pills = [
+            (
+                "launcher:wall:dark",
+                t(loc, I18nKey::StateDark),
+                state.theme_mode == kaze_core::ThemeMode::Dark,
+            ),
+            (
+                "launcher:wall:light",
+                t(loc, I18nKey::StateLight),
+                state.theme_mode == kaze_core::ThemeMode::Light,
+            ),
+            ("launcher:wall:dynamic", "Dynamic", is_dynamic),
+        ];
+        let mut px_right = w - pad_x;
+        for (id, label, active) in pills.into_iter().rev() {
+            let pw = if id.ends_with("dynamic") { 72.0 } else { 54.0 };
+            let rx = px_right - pw;
+            let prect = Rect::new(rx, div_y + 3.0, pw, cat_bar_h - 6.0);
+            commands.push(PaintCmd::RoundedRect {
+                rect: prect,
+                radius: 4.0,
+                fill: Some(if active { primary } else { surface_variant }),
+                stroke: None,
+                stroke_width: 0.0,
+            });
+            commands.push(PaintCmd::RichText {
+                rect: prect,
+                text: label.to_string(),
+                color: if active { on_primary } else { on_surface },
+                size: 10.5,
+                bold: active,
+                align: TextAlign::Center,
+                max_lines: 1,
+            });
+            hit_targets.push(HitTarget {
+                rect: prect,
+                id: id.into(),
+            });
+            px_right = rx - 6.0;
+        }
+        div_y += cat_bar_h;
+    } else if is_apps {
         let mut cx = pad_x;
         for (idx, cat) in AppCategory::ALL.iter().enumerate() {
             let active = *cat == category;
@@ -1356,7 +1555,7 @@ fn build_launcher_surface(
             max_lines: 1,
         });
     } else if grid_active {
-        let cap = max_rows * 3;
+        let cap = eff_grid_rows * 3;
         let end = (scroll_offset + cap).min(filtered.len());
         let inner_w = w - border_w * 2.0 - 16.0;
         let col_gap = 8.0f32;
@@ -1377,27 +1576,93 @@ fn build_launcher_surface(
                 } else {
                     surface_container
                 }),
-                stroke: if is_sel { Some(primary) } else { None },
-                stroke_width: if is_sel { 1.5 } else { 0.0 },
+                stroke: if is_sel {
+                    Some(primary)
+                } else {
+                    Some(outline_variant)
+                },
+                stroke_width: if is_sel { 1.5 } else { 0.8 },
             });
-            commands.push(PaintCmd::RichText {
-                rect: Rect::new(tx + 8.0, ty + 8.0, tile_w - 16.0, 22.0),
-                text: item.title.clone(),
-                color: on_surface,
-                size: 12.0,
-                bold: is_sel,
-                align: TextAlign::Center,
-                max_lines: 1,
-            });
-            commands.push(PaintCmd::RichText {
-                rect: Rect::new(tx + 8.0, ty + 32.0, tile_w - 16.0, 16.0),
-                text: item.subtitle.clone(),
-                color: muted,
-                size: 9.5,
-                bold: false,
-                align: TextAlign::Center,
-                max_lines: 1,
-            });
+            if wall_mode {
+                let thumb_rect = Rect::new(tx + 8.0, ty + 6.0, tile_w - 16.0, 74.0);
+                if let ItemKind::Wallpaper(ref wp) = item.kind {
+                    if let Some((iw, ih, rgba)) = wall_thumbs.get(wp) {
+                        commands.push(PaintCmd::Image {
+                            rect: thumb_rect,
+                            width: *iw,
+                            height: *ih,
+                            rgba_premul: Arc::clone(rgba),
+                        });
+                    } else {
+                        commands.push(PaintCmd::RoundedRect {
+                            rect: thumb_rect,
+                            radius: 4.0,
+                            fill: Some(bg.with_opacity(0.6)),
+                            stroke: None,
+                            stroke_width: 0.0,
+                        });
+                        commands.push(PaintCmd::Icon {
+                            rect: Rect::new(
+                                thumb_rect.x + (thumb_rect.w - 28.0) * 0.5,
+                                thumb_rect.y + (thumb_rect.h - 28.0) * 0.5,
+                                28.0,
+                                28.0,
+                            ),
+                            kind: IconKind::Photo,
+                            color: muted,
+                            stroke_width: 1.5,
+                            level: None,
+                        });
+                    }
+                }
+                commands.push(PaintCmd::RichText {
+                    rect: Rect::new(tx + 6.0, ty + 84.0, tile_w - 12.0, 20.0),
+                    text: item.title.clone(),
+                    color: if is_sel { primary } else { on_surface },
+                    size: 11.0,
+                    bold: is_sel,
+                    align: TextAlign::Center,
+                    max_lines: 1,
+                });
+            } else {
+                let icon_rect = Rect::new(tx + (tile_w - 36.0) * 0.5, ty + 6.0, 36.0, 36.0);
+                if !item.icon.is_empty() {
+                    commands.push(PaintCmd::theme_icon(
+                        icon_rect,
+                        item.icon.as_str(),
+                        on_surface,
+                        item.fallback_icon,
+                    ));
+                } else if let Some(kind) = item.fallback_icon {
+                    commands.push(PaintCmd::Icon {
+                        rect: Rect::new(tx + (tile_w - 28.0) * 0.5, ty + 10.0, 28.0, 28.0),
+                        kind,
+                        color: primary,
+                        stroke_width: 1.6,
+                        level: None,
+                    });
+                }
+                commands.push(PaintCmd::RichText {
+                    rect: Rect::new(tx + 8.0, ty + 45.0, tile_w - 16.0, 18.0),
+                    text: item.title.clone(),
+                    color: on_surface,
+                    size: 11.5,
+                    bold: is_sel,
+                    align: TextAlign::Center,
+                    max_lines: 1,
+                });
+                if !item.subtitle.is_empty() {
+                    commands.push(PaintCmd::RichText {
+                        rect: Rect::new(tx + 8.0, ty + 62.0, tile_w - 16.0, 14.0),
+                        text: item.subtitle.clone(),
+                        color: muted,
+                        size: 9.0,
+                        bold: false,
+                        align: TextAlign::Center,
+                        max_lines: 1,
+                    });
+                }
+            }
             hit_targets.push(HitTarget {
                 rect: tile_rect,
                 id: format!("launcher:row:{item_idx}"),
@@ -1428,11 +1693,40 @@ fn build_launcher_surface(
                 });
             }
 
-            let text_x = row_rect.x + 12.0;
-            let text_w = (row_rect.w - 22.0).max(80.0);
+            let mut text_x = row_rect.x + 12.0;
+            if !item.icon.is_empty() {
+                let icon_rect = Rect::new(
+                    row_rect.x + 10.0,
+                    ry + (row_rect.h - 28.0) * 0.5,
+                    28.0,
+                    28.0,
+                );
+                commands.push(PaintCmd::theme_icon(
+                    icon_rect,
+                    item.icon.as_str(),
+                    on_surface,
+                    item.fallback_icon,
+                ));
+                text_x = row_rect.x + 48.0;
+            } else if let Some(kind) = item.fallback_icon {
+                commands.push(PaintCmd::Icon {
+                    rect: Rect::new(
+                        row_rect.x + 12.0,
+                        ry + (row_rect.h - 20.0) * 0.5,
+                        20.0,
+                        20.0,
+                    ),
+                    kind,
+                    color: primary,
+                    stroke_width: 1.6,
+                    level: None,
+                });
+                text_x = row_rect.x + 42.0;
+            }
+            let text_w = (row_rect.x + row_rect.w - text_x - 10.0).max(80.0);
             if is_apps && !item.subtitle.is_empty() {
                 commands.push(PaintCmd::RichText {
-                    rect: Rect::new(text_x, ry + 3.0, text_w, 19.0),
+                    rect: Rect::new(text_x, ry + 4.0, text_w, 19.0),
                     text: item.title.clone(),
                     color: on_surface,
                     size: 13.0,
@@ -1441,7 +1735,7 @@ fn build_launcher_surface(
                     max_lines: 1,
                 });
                 commands.push(PaintCmd::RichText {
-                    rect: Rect::new(text_x, ry + 21.0, text_w, 16.0),
+                    rect: Rect::new(text_x, ry + 23.0, text_w, 16.0),
                     text: item.subtitle.clone(),
                     color: muted,
                     size: 10.5,
@@ -1450,7 +1744,7 @@ fn build_launcher_surface(
                     max_lines: 1,
                 });
             } else {
-                let text_y = ry + (row_h - 20.0) * 0.5;
+                let text_y = ry + (row_rect.h - 20.0) * 0.5;
                 commands.push(PaintCmd::RichText {
                     rect: Rect::new(text_x, text_y, text_w, 22.0),
                     text: item.title.clone(),
@@ -1487,7 +1781,7 @@ fn build_launcher_surface(
             .corner_radius
             .max(state.layout_preset.overlay_corner_radius()),
         background: bg,
-        border_color: primary,
+        border_color: outline_variant,
         border_width: border_w,
         commands,
         hit_targets,
@@ -1756,7 +2050,11 @@ mod tests {
         let mut state = AppState::new(Config::default());
         state.offline_mode = true;
         let mut ext = LauncherExtension::new();
-        ext.set_apps_for_test(sample_apps());
+        let mut apps = sample_apps();
+        if let Some(first) = apps.first_mut() {
+            first.icon = "firefox".into();
+        }
+        ext.set_apps_for_test(apps);
         ext.recent_emoji_path = None;
 
         {
@@ -1822,5 +2120,73 @@ mod tests {
                 .actions
                 .contains(&ShellAction::SetClipboardText("🔥".into())));
         }
+    }
+
+    #[test]
+    fn wall_provider_renders_3x2_thumbnails_toggles_and_frees_cache_on_close() {
+        let dir = std::env::temp_dir().join(format!("kaze-launcher-wall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let wps: Vec<PathBuf> = (1..=8)
+            .map(|i| {
+                let p = dir.join(format!("0{i}-wall.png"));
+                fs::write(&p, b"png").expect("write");
+                p
+            })
+            .collect();
+
+        let mut cfg = Config::default();
+        cfg.wallpaper.directory = Some(dir.clone());
+        let mut state = AppState::new(cfg);
+        let mut ext = LauncherExtension::new();
+        let mut apps = sample_apps();
+        if let Some(first) = apps.first_mut() {
+            first.icon = "firefox".into();
+        }
+        ext.set_apps_for_test(apps);
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_ipc("launcher-toggle", &[], &mut ctx);
+            let spec = ext.surfaces().pop().expect("apps list");
+            assert!(spec
+                .commands
+                .iter()
+                .any(|c| matches!(c, PaintCmd::ThemeIcon { rect, .. } if rect.w == 28.0)));
+            ext.on_ipc("launcher-open", &["/wall".into()], &mut ctx);
+            assert!(ctx
+                .actions
+                .contains(&ShellAction::SettingsLoadThumbnails(dir.clone())));
+            let thumb: Arc<[u8]> = Arc::from(vec![255u8; 4 * 4 * 4]);
+            let batch = wps
+                .iter()
+                .map(|p| (p.clone(), 4u32, 4u32, Arc::clone(&thumb)))
+                .collect();
+            ext.on_event(
+                &SystemEvent::SettingsThumbnails {
+                    directory: dir.clone(),
+                    images: batch,
+                },
+                &mut ctx,
+            );
+            let wall_spec = ext.surfaces().pop().expect("wall grid");
+            assert_eq!(
+                wall_spec
+                    .commands
+                    .iter()
+                    .filter(|c| matches!(c, PaintCmd::Image { .. }))
+                    .count(),
+                6
+            );
+            assert!(wall_spec
+                .hit_targets
+                .iter()
+                .any(|h| h.id == "launcher:wall:dynamic"));
+            ext.on_ipc("launcher-toggle", &[], &mut ctx);
+            assert!(!ext.is_open());
+            assert_eq!(ext.wall_thumbnails.capacity(), 0);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

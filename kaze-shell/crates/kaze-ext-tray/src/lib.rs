@@ -207,10 +207,11 @@ impl KazeExtension for TrayExtension {
 
 fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpec {
     let colors = state.palette.for_mode(state.theme_mode);
-    let bg = colors
-        .surface_color()
-        .with_opacity(state.config.bar.background_opacity.max(0.95));
-    let primary = colors.primary_color();
+    let bg = colors.surface_color().with_opacity(
+        state
+            .layout_preset
+            .overlay_bg_opacity(state.config.bar.background_opacity),
+    );
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
     let outline_variant = colors.outline_variant_color();
@@ -221,11 +222,7 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
         .bar
         .corner_radius
         .max(state.layout_preset.overlay_corner_radius());
-    let border_w = state
-        .config
-        .bar
-        .border_width
-        .max(state.layout_preset.overlay_border_width());
+    let border_w = state.layout_preset.overlay_border_width();
 
     let w = 232.0f32;
     let pad = 6.0f32;
@@ -313,7 +310,7 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
         margin,
         corner_radius: radius,
         background: bg,
-        border_color: primary,
+        border_color: outline_variant,
         border_width: border_w,
         commands,
         hit_targets,

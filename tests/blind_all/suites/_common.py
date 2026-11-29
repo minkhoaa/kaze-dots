@@ -295,6 +295,10 @@ def hypr_set_monitor(ctx: Any, monitor_rule: str, *, check: bool = True, timeout
 
 
 def create_headless_output(ctx: Any, name: str = "kaze-share", monitor_rule: str | None = None) -> None:
+    if monitor_rule:
+        # Keep Virtual-1 anchored at 0x0 so a cached or explicit secondary monitor rule
+        # cannot cause Hyprland auto-placement to relocate Virtual-1 (e.g. to x=3200).
+        hypr_set_monitor(ctx, "Virtual-1,1920x1080@60,0x0,1", check=False, timeout=6.0)
     ctx.in_session(f"hyprctl output create headless {shlex.quote(name)}", timeout=8.0, check=True)
     wait_until(
         lambda: any(m.get("name") == name for m in hypr_monitors(ctx)),
@@ -303,6 +307,9 @@ def create_headless_output(ctx: Any, name: str = "kaze-share", monitor_rule: str
     )
     if monitor_rule:
         hypr_set_monitor(ctx, monitor_rule, check=True, timeout=6.0)
+        v1 = next((m for m in hypr_monitors(ctx) if m.get("name") == "Virtual-1"), None)
+        if v1 and (v1.get("x", 0) != 0 or v1.get("y", 0) != 0):
+            hypr_set_monitor(ctx, "Virtual-1,1920x1080@60,0x0,1", check=False, timeout=6.0)
 
 
 def remove_headless_output(ctx: Any, name: str = "kaze-share") -> None:
@@ -313,6 +320,9 @@ def remove_headless_output(ctx: Any, name: str = "kaze-share") -> None:
             timeout=5.0,
             desc=f"remove output {name}",
         )
+        v1 = next((m for m in hypr_monitors(ctx) if m.get("name") == "Virtual-1"), None)
+        if v1 and (v1.get("x", 0) != 0 or v1.get("y", 0) != 0):
+            restore_primary_monitor(ctx)
 
 
 def hypr_dispatch(ctx: Any, name: str, *args: str, check: bool = False, timeout: float = 5.0) -> Any:

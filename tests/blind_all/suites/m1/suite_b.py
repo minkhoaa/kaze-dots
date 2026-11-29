@@ -20,6 +20,7 @@ from suites._common import (
     inspect_json,
     remove_headless_output,
     require_cli_contract,
+    restart_daemon,
     restore_primary_monitor,
     tmp_cap,
     wait_layer,
@@ -76,6 +77,8 @@ def _case_b01(ctx: SuiteContext) -> None:
     finally:
         hypr_dispatch(ctx, "workspace", "1", check=False, timeout=5.0)
         ctx.restore_config(snap)
+        # Clear runtime `wallpaper-set color:#E61919` so later suites (e.g. Q05) see clean backdrop.
+        restart_daemon(ctx)
 
 
 def _case_b02(ctx: SuiteContext) -> None:

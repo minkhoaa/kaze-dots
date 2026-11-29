@@ -2144,18 +2144,22 @@ impl Daemon {
                     self.clear_wallpapers();
                 } else if needs_wallpaper {
                     let path = if wallpaper_source_changed {
-                        self.state.config.wallpaper.path.clone()
+                        kaze_ext_wallpaper::resolve_initial_wallpaper_path(
+                            &self.state.config.wallpaper,
+                        )
                     } else {
-                        self.state
-                            .wallpaper_path
-                            .clone()
-                            .or_else(|| self.state.config.wallpaper.path.clone())
+                        self.state.wallpaper_path.clone().or_else(|| {
+                            kaze_ext_wallpaper::resolve_initial_wallpaper_path(
+                                &self.state.config.wallpaper,
+                            )
+                        })
                     };
                     if let Some(path) = path {
                         self.request_wallpaper(
                             path,
                             self.wallpaper_outputs(false),
-                            self.state.config.wallpaper.dynamic_palette
+                            (wallpaper_source_changed
+                                && self.state.config.wallpaper.dynamic_palette)
                                 || self
                                     .state
                                     .config

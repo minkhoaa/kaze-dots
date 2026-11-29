@@ -1,3 +1,4 @@
+use crate::surface::IconKind;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -153,8 +154,85 @@ pub fn find_desktop_app_for_class<'a>(
         })
 }
 
-/// Resolves an XDG icon name or file path to a readable raster/SVG icon file on disk.
-pub fn resolve_icon_path(icon_name: &str) -> Option<PathBuf> {
+/// Fast-path mapping for system/panel/tray icon names so small monochrome status icons
+/// render as sharp native vector glyphs with 0 KiB bitmap or SVG overhead at T0.
+pub fn system_icon_kind(icon_name: &str) -> Option<IconKind> {
+    let key = icon_name.trim().to_ascii_lowercase();
+    let key = key.strip_suffix("-symbolic").unwrap_or(&key);
+    if key.is_empty() {
+        return None;
+    }
+    if key == "input-keyboard"
+        || key.starts_with("input-keyboard-")
+        || key.starts_with("fcitx")
+        || key.starts_with("keyboard")
+    {
+        return Some(IconKind::Keyboard);
+    }
+    if key.starts_with("audio-volume-muted") {
+        return Some(IconKind::VolumeMuted);
+    }
+    if key.starts_with("audio-volume-") || key == "audio-card" {
+        return Some(IconKind::Volume);
+    }
+    if key.starts_with("audio-input-microphone") || key.starts_with("microphone-sensitivity-muted")
+    {
+        return Some(IconKind::MicMuted);
+    }
+    if key.starts_with("network-wireless-offline")
+        || key.starts_with("network-wireless-disconnected")
+    {
+        return Some(IconKind::WifiOff);
+    }
+    if key.starts_with("network-wireless") {
+        return Some(IconKind::Wifi);
+    }
+    if key.starts_with("network-wired") {
+        return Some(IconKind::Ethernet);
+    }
+    if key.starts_with("network-vpn") {
+        return Some(IconKind::Vpn);
+    }
+    if key.starts_with("bluetooth") {
+        return Some(IconKind::Bluetooth);
+    }
+    if key.starts_with("battery-") && key.contains("charging") {
+        return Some(IconKind::BatteryCharging);
+    }
+    if key == "battery" || key.starts_with("battery-") {
+        return Some(IconKind::Battery);
+    }
+    if key == "notifications-disabled" {
+        return Some(IconKind::BellOff);
+    }
+    if key == "notifications" || key.starts_with("notification-") {
+        return Some(IconKind::Bell);
+    }
+    if key.starts_with("video-display") {
+        return Some(IconKind::Display);
+    }
+    if key.starts_with("camera-") {
+        return Some(IconKind::Camera);
+    }
+    if key.starts_with("media-playback-start") {
+        return Some(IconKind::Play);
+    }
+    if key.starts_with("media-playback-pause") {
+        return Some(IconKind::Pause);
+    }
+    if key.starts_with("system-lock-screen") {
+        return Some(IconKind::Lock);
+    }
+    None
+}
+
+/// Resolves an XDG icon name or file path to a readable raster/SVG icon file on disk,
+/// searching an optional custom icon theme directory first (e.g. SNI `IconThemePath`)
+/// and preferring raster PNG/WebP icons before falling back to `.svg`.
+pub fn resolve_icon_path_with_theme(
+    icon_name: &str,
+    extra_theme_dir: Option<&str>,
+) -> Option<PathBuf> {
     let trimmed = icon_name.trim();
     if trimmed.is_empty() {
         return None;
@@ -165,6 +243,9 @@ pub fn resolve_icon_path(icon_name: &str) -> Option<PathBuf> {
     }
 
     let mut roots = Vec::new();
+    if let Some(dir) = extra_theme_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        roots.push(PathBuf::from(dir));
+    }
     if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         roots.push(PathBuf::from(xdg).join("icons"));
     } else if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
@@ -173,32 +254,86 @@ pub fn resolve_icon_path(icon_name: &str) -> Option<PathBuf> {
     roots.push(PathBuf::from("/usr/local/share/icons"));
     roots.push(PathBuf::from("/usr/share/icons"));
 
-    let themes = ["hicolor", "Papirus", "Adwaita", "breeze"];
-    let sizes = ["64x64", "48x48", "128x128", "32x32", "24x24", "scalable"];
-    let exts = ["png", "webp", "svg"];
+    let pixmaps = Path::new("/usr/share/pixmaps");
+    resolve_icon_path_in_roots(trimmed, &roots, Some(pixmaps))
+}
 
-    for root in &roots {
-        for theme in themes {
-            for size in sizes {
-                for ext in exts {
-                    let candidate = root
-                        .join(theme)
-                        .join(size)
-                        .join("apps")
-                        .join(format!("{trimmed}.{ext}"));
-                    if candidate.is_file() {
-                        return Some(candidate);
+/// Resolves an XDG icon name or file path to a readable raster/SVG icon file on disk.
+pub fn resolve_icon_path(icon_name: &str) -> Option<PathBuf> {
+    resolve_icon_path_with_theme(icon_name, None)
+}
+
+pub fn resolve_icon_path_in_roots(
+    icon_name: &str,
+    roots: &[PathBuf],
+    pixmaps_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let trimmed = icon_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let themes = ["Papirus-Dark", "Papirus", "hicolor", "Adwaita", "breeze"];
+    let sizes = [
+        "64x64", "48x48", "32x32", "24x24", "22x22", "16x16", "128x128", "scalable", "symbolic",
+    ];
+    let cats = [
+        "apps",
+        "devices",
+        "status",
+        "actions",
+        "categories",
+        "panel",
+        "places",
+        "mimetypes",
+    ];
+    let passes: &[&[&str]] = &[&["png", "webp"], &["svg"]];
+    let stem = trimmed
+        .strip_suffix(".png")
+        .or_else(|| trimmed.strip_suffix(".webp"))
+        .or_else(|| trimmed.strip_suffix(".svg"))
+        .unwrap_or(trimmed);
+
+    for exts in passes {
+        for root in roots {
+            // Flat extra dir (SNI IconThemePath often points straight to `<dir>/<name>.ext`).
+            for ext in *exts {
+                let flat = root.join(format!("{stem}.{ext}"));
+                if flat.is_file() {
+                    return Some(flat);
+                }
+            }
+            for theme in themes {
+                let theme_dir = root.join(theme);
+                if !theme_dir.is_dir() {
+                    continue;
+                }
+                for size in sizes {
+                    let size_dir = theme_dir.join(size);
+                    if !size_dir.is_dir() {
+                        continue;
+                    }
+                    for cat in cats {
+                        let cat_dir = size_dir.join(cat);
+                        if !cat_dir.is_dir() {
+                            continue;
+                        }
+                        for ext in *exts {
+                            let candidate = cat_dir.join(format!("{stem}.{ext}"));
+                            if candidate.is_file() {
+                                return Some(candidate);
+                            }
+                        }
                     }
                 }
             }
         }
-    }
-
-    let pixmaps = Path::new("/usr/share/pixmaps");
-    for ext in exts {
-        let candidate = pixmaps.join(format!("{trimmed}.{ext}"));
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(pixmaps) = pixmaps_dir {
+            for ext in *exts {
+                let candidate = pixmaps.join(format!("{stem}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None
@@ -560,6 +695,53 @@ mod tests {
             Some(("firefox".into(), vec!["--private-window".into()]))
         );
         assert!(find_desktop_app_for_class(&apps, "Firefox").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_resolution_supports_papirus_dark_16x16_devices_raster_before_svg_and_fast_path() {
+        assert_eq!(system_icon_kind("input-keyboard"), Some(IconKind::Keyboard));
+        assert_eq!(system_icon_kind("fcitx5"), Some(IconKind::Keyboard));
+        assert_eq!(
+            system_icon_kind("audio-volume-high-symbolic"),
+            Some(IconKind::Volume)
+        );
+        assert_eq!(system_icon_kind("firefox"), None);
+
+        let dir = std::env::temp_dir().join(format!("kaze-icon-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let papirus_svg = dir.join("Papirus-Dark/16x16/devices");
+        let hicolor_png = dir.join("hicolor/48x48/apps");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&papirus_svg)
+            .expect("mkdir papirus");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&hicolor_png)
+            .expect("mkdir hicolor");
+
+        let svg_file = papirus_svg.join("custom-usb.svg");
+        let png_file = hicolor_png.join("firefox.png");
+        let papirus_ff_svg = papirus_svg.join("firefox.svg");
+        fs::write(&svg_file, "<svg/>").expect("write svg");
+        fs::write(&png_file, "png").expect("write png");
+        fs::write(&papirus_ff_svg, "<svg/>").expect("write ff svg");
+
+        let roots = vec![dir.clone()];
+        // Raster PNG beats SVG even when SVG sits in higher-priority theme.
+        assert_eq!(
+            resolve_icon_path_in_roots("firefox", &roots, None),
+            Some(png_file)
+        );
+        // SVG fallback resolves Papirus-Dark/16x16/devices cleanly.
+        assert_eq!(
+            resolve_icon_path_in_roots("custom-usb", &roots, None),
+            Some(svg_file)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

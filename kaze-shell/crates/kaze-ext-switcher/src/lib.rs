@@ -1,9 +1,9 @@
 #![deny(clippy::unwrap_used)]
 
 use kaze_core::{
-    find_desktop_app_for_class, resolve_icon_path, Anchor, AppState, Color, DirtyFlags, EdgeInsets,
-    HitTarget, IconKind, IpcResult, KazeExtension, KeyboardMode, Layer, PaintCmd, PointerButton,
-    Rect, ShellAction, ShellContext, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
+    find_desktop_app_for_class, Anchor, AppState, Color, DirtyFlags, EdgeInsets, HitTarget,
+    IconKind, IpcResult, KazeExtension, KeyboardMode, Layer, PaintCmd, PointerButton, Rect,
+    ShellAction, ShellContext, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -80,7 +80,6 @@ pub struct SwitcherExtension {
     layout_override: Option<SwitcherLayout>,
     request_counter: u64,
     previews: HashMap<String, PreviewBuf>,
-    icon_cache: HashMap<String, Option<PreviewBuf>>,
     cached_spec: Option<SurfaceSpec>,
 }
 
@@ -101,7 +100,6 @@ impl SwitcherExtension {
             layout_override: None,
             request_counter: 0,
             previews: HashMap::new(),
-            icon_cache: HashMap::new(),
             cached_spec: None,
         }
     }
@@ -171,41 +169,6 @@ impl SwitcherExtension {
         ordered
     }
 
-    fn load_icon(&mut self, icon_name: &str) -> Option<PreviewBuf> {
-        let key = icon_name.trim();
-        if key.is_empty() {
-            return None;
-        }
-        if let Some(cached) = self.icon_cache.get(key) {
-            return cached.clone();
-        }
-        let decoded = resolve_icon_path(key).and_then(|path| {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if ext == "svg" {
-                return None;
-            }
-            let img = image::open(&path).ok()?.into_rgba8();
-            let (w, h) = img.dimensions();
-            if w == 0 || h == 0 {
-                return None;
-            }
-            let mut raw = img.into_raw();
-            for px in raw.as_chunks_mut::<4>().0 {
-                let a = u16::from(px[3]);
-                px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
-                px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
-                px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
-            }
-            Some((w, h, Arc::<[u8]>::from(raw)))
-        });
-        self.icon_cache.insert(key.to_string(), decoded.clone());
-        decoded
-    }
-
     fn close_switcher(&mut self) -> DirtyFlags {
         if !self.open && self.cached_spec.is_none() && self.previews.is_empty() {
             return DirtyFlags::NONE;
@@ -217,7 +180,6 @@ impl SwitcherExtension {
         self.hold_pressed = false;
         self.query.clear();
         self.previews = HashMap::new();
-        self.icon_cache = HashMap::new();
         self.cached_spec = None;
         DirtyFlags::SWITCHER | DirtyFlags::LAYOUT
     }
@@ -352,7 +314,7 @@ impl SwitcherExtension {
         let end = (start + layout.page_size()).min(windows.len());
         let windows = &windows[start..end];
 
-        let mut resolved_icons: HashMap<String, PreviewBuf> = HashMap::new();
+        let mut resolved_icons: HashMap<String, String> = HashMap::new();
         for w in windows {
             let cls = if w.class.is_empty() {
                 &w.initial_class
@@ -360,8 +322,9 @@ impl SwitcherExtension {
                 &w.class
             };
             if let Some(d) = find_desktop_app_for_class(&state.desktop_apps, cls) {
-                if let Some(buf) = self.load_icon(&d.icon) {
-                    resolved_icons.insert(w.address.clone(), buf);
+                let icon = d.icon.trim();
+                if !icon.is_empty() {
+                    resolved_icons.insert(w.address.clone(), icon.to_string());
                 }
             }
         }
@@ -623,12 +586,16 @@ fn build_switcher_surface(
     selected: usize,
     layout: SwitcherLayout,
     previews: &HashMap<String, PreviewBuf>,
-    icons: &HashMap<String, PreviewBuf>,
+    icons: &HashMap<String, String>,
     query: &str,
 ) -> SurfaceSpec {
     let colors = state.palette.for_mode(state.theme_mode);
     let bar = &state.config.bar;
-    let bg = colors.surface_color().with_opacity(bar.background_opacity);
+    let bg = colors.surface_color().with_opacity(
+        state
+            .layout_preset
+            .overlay_bg_opacity(bar.background_opacity),
+    );
     let border = colors.outline_variant_color();
     let primary = colors.primary_color();
     let error = colors.error_color();
@@ -853,7 +820,7 @@ fn build_switcher_surface(
         corner_radius: radius,
         background: bg,
         border_color: border,
-        border_width: bar.border_width.max(1.5),
+        border_width: state.layout_preset.overlay_border_width(),
         commands,
         hit_targets,
         animating: false,
@@ -871,7 +838,7 @@ fn draw_preview_card(
     rect: Rect,
     is_sel: bool,
     preview: Option<&PreviewBuf>,
-    icon: Option<&PreviewBuf>,
+    icon: Option<&String>,
     card_bg: Color,
     card_sel: Color,
     primary: Color,
@@ -945,17 +912,17 @@ fn draw_icon_or_monogram(
     commands: &mut Vec<PaintCmd>,
     rect: Rect,
     win: &WindowGeometry,
-    icon: Option<&PreviewBuf>,
+    icon: Option<&String>,
     primary: Color,
     on_surface: Color,
 ) {
-    if let Some((iw, ih, rgba)) = icon {
-        commands.push(PaintCmd::Image {
+    if let Some(icon_name) = icon {
+        commands.push(PaintCmd::theme_icon(
             rect,
-            width: *iw,
-            height: *ih,
-            rgba_premul: Arc::clone(rgba),
-        });
+            icon_name.as_str(),
+            on_surface,
+            None,
+        ));
     } else {
         commands.push(PaintCmd::RoundedRect {
             rect,
@@ -1084,8 +1051,6 @@ mod tests {
             &mut ctx,
         );
         assert!(Arc::strong_count(&pixels) > 1);
-        ext.icon_cache
-            .insert("test".into(), Some((1, 1, Arc::clone(&pixels))));
         ext.on_ipc("switcher-commit", &[], &mut ctx);
         assert_eq!(
             ctx.actions.last(),
@@ -1094,7 +1059,6 @@ mod tests {
         assert!(ext.surfaces().is_empty());
         assert_eq!(Arc::strong_count(&pixels), 1);
         assert_eq!(ext.previews.capacity(), 0);
-        assert_eq!(ext.icon_cache.capacity(), 0);
     }
 
     #[test]

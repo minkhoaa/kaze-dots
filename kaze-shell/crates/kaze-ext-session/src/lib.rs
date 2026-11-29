@@ -1,9 +1,9 @@
 #![deny(clippy::unwrap_used)]
 
 use kaze_core::{
-    t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IpcResult, KazeExtension,
-    KeyEvent, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction, ShellContext,
-    SurfaceSpec, SystemEvent, TextAlign,
+    t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IconKind, IpcResult,
+    KazeExtension, KeyEvent, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction,
+    ShellContext, SurfaceSpec, SystemEvent, TextAlign,
 };
 
 const SURFACE_ID: &str = "session:main";
@@ -86,6 +86,18 @@ impl SessionActionKind {
             Self::Reboot => "reboot",
             Self::RebootUefi => "reboot-uefi",
             Self::Shutdown => "poweroff",
+        }
+    }
+
+    pub fn icon_kind(self) -> IconKind {
+        match self {
+            Self::Lock => IconKind::Lock,
+            Self::Suspend => IconKind::Suspend,
+            Self::Hibernate => IconKind::Hibernate,
+            Self::Logout => IconKind::Logout,
+            Self::Reboot => IconKind::Reboot,
+            Self::RebootUefi => IconKind::Uefi,
+            Self::Shutdown => IconKind::PowerOff,
         }
     }
 }
@@ -377,24 +389,42 @@ fn build_session_surface(
     let loc = state.locale;
     let bar = &state.config.bar;
 
-    let bg = colors.surface_color().with_opacity(bar.background_opacity);
+    let bg = colors.surface_color().with_opacity(
+        state
+            .layout_preset
+            .overlay_bg_opacity(bar.background_opacity),
+    );
     let primary = colors.primary_color();
     let error = colors.error_color();
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
+    let outline_variant = colors.outline_variant_color();
     let surface_container = colors.surface_container_color();
     let surface_variant = colors.surface_variant_color();
 
-    let border_w = bar.border_width.max(2.0);
-    let w = 280u32;
-    let pad = border_w + 14.0;
-    let header_h = 34.0f32;
-    let row_h = 44.0f32;
+    let border_w = state.layout_preset.overlay_border_width();
+    let radius = bar
+        .corner_radius
+        .max(state.layout_preset.overlay_corner_radius());
+    let inner_r = if radius > 0.0 {
+        (radius * 0.6).clamp(6.0, 10.0)
+    } else {
+        4.0
+    };
     let count = actions.len().max(1);
-    let total_h =
-        ((border_w * 2.0 + header_h + count as f32 * row_h + 12.0).ceil() as u32).max(w + 12);
+    let pad = border_w + 16.0;
+    let header_h = 34.0f32;
+    let card_w = 112.0f32;
+    let card_h = 112.0f32;
+    let gap = 10.0f32;
+    let footer_h = 30.0f32;
+    let row_w = count as f32 * card_w + count.saturating_sub(1) as f32 * gap;
+    let w = ((pad * 2.0 + row_w).ceil() as u32).max(260);
+    let total_h = (border_w * 2.0 + header_h + card_h + footer_h + 16.0).ceil() as u32;
+    let start_x = ((w as f32 - row_w) * 0.5).max(pad);
+    let card_y = border_w + header_h + 4.0;
 
-    let mut commands = Vec::with_capacity(count * 4 + 4);
+    let mut commands = Vec::with_capacity(count * 5 + 4);
     let mut hit_targets = Vec::with_capacity(count);
 
     commands.push(PaintCmd::RichText {
@@ -408,18 +438,21 @@ fn build_session_surface(
     });
 
     for (idx, act) in actions.iter().enumerate() {
-        let ry = border_w + header_h + idx as f32 * row_h;
-        let rect = Rect::new(pad, ry, w as f32 - pad * 2.0, row_h - 4.0);
+        let cx = start_x + idx as f32 * (card_w + gap);
+        let rect = Rect::new(cx, card_y, card_w, card_h);
         let is_confirm = pending_confirm == Some(*act);
         let is_sel = *act == selected;
+        let is_danger = *act == SessionActionKind::Shutdown;
 
         commands.push(PaintCmd::RoundedRect {
             rect,
-            radius: 6.0,
+            radius: inner_r,
             fill: Some(if is_confirm {
                 error.with_opacity(0.24)
             } else if is_sel {
                 surface_variant
+            } else if is_danger {
+                error.with_opacity(0.10)
             } else {
                 surface_container
             }),
@@ -427,37 +460,110 @@ fn build_session_surface(
                 Some(error)
             } else if is_sel {
                 Some(primary)
+            } else if is_danger {
+                Some(error.with_opacity(0.45))
             } else {
-                None
+                Some(outline_variant)
             },
-            stroke_width: if is_confirm || is_sel { 1.5 } else { 0.0 },
+            stroke_width: if is_confirm || is_sel { 1.5 } else { 1.0 },
         });
 
-        let label = if is_confirm {
-            format!("{} — {}", act.label(loc), t(loc, I18nKey::ConfirmPrompt))
-        } else {
-            act.label(loc).to_string()
-        };
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(rect.x + 12.0, ry + 7.0, rect.w - 48.0, 22.0),
-            text: label,
-            color: if is_confirm { error } else { on_surface },
-            size: 13.0,
-            bold: is_sel || is_confirm,
-            align: TextAlign::Left,
-            max_lines: 1,
+        let shortcut_rect = Rect::new(cx + card_w - 28.0, card_y + 7.0, 21.0, 16.0);
+        commands.push(PaintCmd::RoundedRect {
+            rect: shortcut_rect,
+            radius: if inner_r > 4.0 { 4.0 } else { 2.0 },
+            fill: Some(bg.with_opacity(0.65)),
+            stroke: Some(outline_variant.with_opacity(0.6)),
+            stroke_width: 0.75,
         });
         commands.push(PaintCmd::Text {
-            rect: Rect::new(rect.x + rect.w - 34.0, ry + 9.0, 24.0, 18.0),
-            text: format!("[{}]", act.shortcut_char().to_ascii_uppercase()),
-            color: muted,
-            size: 10.5,
+            rect: shortcut_rect,
+            text: format!("{}", act.shortcut_char().to_ascii_uppercase()),
+            color: if is_danger || is_confirm {
+                error
+            } else if is_sel {
+                primary
+            } else {
+                muted
+            },
+            size: 10.0,
             bold: true,
-            align: TextAlign::Right,
+            align: TextAlign::Center,
         });
+
+        let icon_color = if is_confirm || is_danger {
+            error
+        } else if is_sel {
+            primary
+        } else {
+            on_surface
+        };
+        commands.push(PaintCmd::Icon {
+            rect: Rect::new(cx + (card_w - 28.0) * 0.5, card_y + 28.0, 28.0, 28.0),
+            kind: act.icon_kind(),
+            color: icon_color,
+            stroke_width: 1.8,
+            level: None,
+        });
+
+        commands.push(PaintCmd::RichText {
+            rect: Rect::new(cx + 6.0, card_y + 66.0, card_w - 12.0, 36.0),
+            text: act.label(loc).to_string(),
+            color: if is_confirm || is_danger {
+                error
+            } else {
+                on_surface
+            },
+            size: 11.5,
+            bold: is_sel || is_confirm || is_danger,
+            align: TextAlign::Center,
+            max_lines: 2,
+        });
+
         hit_targets.push(HitTarget {
             rect,
             id: format!("session:act:{}", act.id()),
+        });
+    }
+
+    let footer_y = card_y + card_h + 8.0;
+    let footer_rect = Rect::new(pad, footer_y, w as f32 - pad * 2.0, 22.0);
+    if let Some(pending) = pending_confirm {
+        commands.push(PaintCmd::RoundedRect {
+            rect: footer_rect,
+            radius: if inner_r > 4.0 { 4.0 } else { 2.0 },
+            fill: Some(error.with_opacity(0.16)),
+            stroke: Some(error.with_opacity(0.55)),
+            stroke_width: 1.0,
+        });
+        commands.push(PaintCmd::RichText {
+            rect: Rect::new(
+                footer_rect.x + 8.0,
+                footer_y + 1.0,
+                footer_rect.w - 16.0,
+                20.0,
+            ),
+            text: format!(
+                "{} — {} ([{}])",
+                pending.label(loc),
+                t(loc, I18nKey::ConfirmPrompt),
+                pending.shortcut_char().to_ascii_uppercase()
+            ),
+            color: error,
+            size: 11.5,
+            bold: true,
+            align: TextAlign::Center,
+            max_lines: 1,
+        });
+    } else {
+        commands.push(PaintCmd::RichText {
+            rect: footer_rect,
+            text: "L Lock · S Suspend · H Hibernate · E Logout · R Reboot · U UEFI · P Shutdown · Esc Close".to_string(),
+            color: muted,
+            size: 10.5,
+            bold: false,
+            align: TextAlign::Center,
+            max_lines: 1,
         });
     }
 
@@ -472,11 +578,9 @@ fn build_session_surface(
         width: w,
         height: total_h,
         margin: EdgeInsets::default(),
-        corner_radius: bar
-            .corner_radius
-            .max(state.layout_preset.overlay_corner_radius()),
+        corner_radius: radius,
         background: bg,
-        border_color: primary,
+        border_color: outline_variant,
         border_width: border_w,
         commands,
         hit_targets,
@@ -552,7 +656,7 @@ mod tests {
         ext.on_ipc("session-menu-toggle", &[], &mut ctx);
         assert_eq!(ext.surfaces().len(), 1);
         let initial = ext.surfaces().pop().expect("initial power menu");
-        assert!(initial.height > initial.width);
+        assert!(initial.width > initial.height);
         ctx.actions.clear();
 
         // Two-step confirmation for Logout ('e' -> armed, 'e' -> executes `uwsm stop`)
@@ -581,7 +685,14 @@ mod tests {
         assert!(surface
             .hit_targets
             .windows(2)
-            .all(|rows| rows[0].rect.y < rows[1].rect.y));
+            .all(|cards| cards[0].rect.x < cards[1].rect.x));
+        assert!(surface.commands.iter().any(|cmd| matches!(
+            cmd,
+            PaintCmd::Icon {
+                kind: IconKind::Hibernate,
+                ..
+            }
+        )));
         assert_eq!(ext.pending_confirm, Some(SessionActionKind::Logout));
         assert_eq!(ext.selected, SessionActionKind::Logout);
         let enter = SystemEvent::KeyInput {

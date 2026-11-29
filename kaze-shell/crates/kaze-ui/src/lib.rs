@@ -124,7 +124,7 @@ struct ManagedSurface {
     presented_hits: Vec<HitTarget>,
     layer_geometry_dirty: bool,
     role: SurfaceRole,
-    pool: SlotPool,
+    pool: Option<SlotPool>,
     configured: bool,
     logical_width: u32,
     logical_height: u32,
@@ -183,6 +183,8 @@ pub struct UiState {
     output_obj_by_name: HashMap<String, ObjectId>,
     surfaces: HashMap<String, ManagedSurface>,
     surface_key_by_obj: HashMap<ObjectId, String>,
+    // ponytail: share one tiny (<2 MiB) SHM pool across multi-output bars so adding an output adds 0 bar memfds.
+    bar_pool: Option<SlotPool>,
     wallpapers: WallpaperBackgrounds,
     anim_clock: AnimationClock,
     renderer: Renderer,
@@ -288,6 +290,7 @@ impl UiState {
             output_obj_by_name: HashMap::new(),
             surfaces: HashMap::new(),
             surface_key_by_obj: HashMap::new(),
+            bar_pool: None,
             wallpapers: WallpaperBackgrounds::new(viewporter),
             anim_clock: AnimationClock::default(),
             renderer: Renderer::new(font_hint),
@@ -740,9 +743,21 @@ impl UiState {
             .saturating_mul(4)
             .saturating_mul(2)
             .max(16 * 1024);
-        let Ok(pool) = SlotPool::new(initial_bytes, &self.shm) else {
-            eprintln!("kaze-ui: failed to allocate SHM pool for {}", spec.id);
-            return;
+        let pool = if spec.id.starts_with("bar:") {
+            if self.bar_pool.is_none() {
+                let Ok(shared) = SlotPool::new(initial_bytes, &self.shm) else {
+                    eprintln!("kaze-ui: failed to allocate shared bar SHM pool");
+                    return;
+                };
+                self.bar_pool = Some(shared);
+            }
+            None
+        } else {
+            let Ok(pool) = SlotPool::new(initial_bytes, &self.shm) else {
+                eprintln!("kaze-ui: failed to allocate SHM pool for {}", spec.id);
+                return;
+            };
+            Some(pool)
         };
 
         let id = spec.id.clone();
@@ -793,20 +808,25 @@ impl UiState {
             }
             // Drop the shell role, wl_surface and its SHM pool together.
             drop(surface);
+            if !self.surfaces.keys().any(|k| k.starts_with("bar:")) {
+                self.bar_pool = None;
+            }
             self.trim_render_memory();
         }
     }
 
     pub fn trim_render_memory(&mut self) {
-        let rich_text_active = self.surfaces.values().any(|s| {
-            s.spec.commands.iter().any(|cmd| {
-                matches!(
-                    cmd,
-                    PaintCmd::RichText { .. } | PaintCmd::TextInputField { .. }
-                )
-            })
-        });
-        self.renderer.trim_caches(!rich_text_active);
+        let mut rich_text_active = false;
+        let mut active_theme_icons = std::collections::HashSet::new();
+        for s in self.surfaces.values() {
+            collect_surface_cache_refs(
+                &s.spec.commands,
+                &mut rich_text_active,
+                &mut active_theme_icons,
+            );
+        }
+        self.renderer
+            .trim_caches(!rich_text_active, &active_theme_icons);
         trim_glibc_heap();
     }
 
@@ -849,10 +869,12 @@ impl UiState {
         let px_h = logical_h.saturating_mul(scale as u32);
         let stride = (px_w as i32).saturating_mul(4);
 
+        let Some(pool) = surface.pool.as_mut().or(self.bar_pool.as_mut()) else {
+            eprintln!("kaze-ui: missing SHM pool for {id}");
+            return;
+        };
         let Ok((buffer, canvas)) =
-            surface
-                .pool
-                .create_buffer(px_w as i32, px_h as i32, stride, wl_shm::Format::Argb8888)
+            pool.create_buffer(px_w as i32, px_h as i32, stride, wl_shm::Format::Argb8888)
         else {
             eprintln!("kaze-ui: failed creating SHM buffer for {id} ({px_w}x{px_h})");
             return;
@@ -2020,6 +2042,32 @@ delegate_keyboard!(UiState);
 delegate_pointer!(UiState);
 delegate_layer!(UiState);
 delegate_registry!(UiState);
+
+fn collect_surface_cache_refs(
+    commands: &[PaintCmd],
+    rich_text_active: &mut bool,
+    active_theme_icons: &mut std::collections::HashSet<String>,
+) {
+    for cmd in commands {
+        match cmd {
+            PaintCmd::RichText { .. } | PaintCmd::TextInputField { .. } => {
+                *rich_text_active = true;
+            }
+            PaintCmd::ThemeIcon { name, .. } => {
+                let key = name.trim();
+                if !key.is_empty() && kaze_core::system_icon_kind(key).is_none() {
+                    active_theme_icons.insert(key.to_string());
+                }
+            }
+            PaintCmd::TransformedGroup {
+                commands: inner, ..
+            } => {
+                collect_surface_cache_refs(inner, rich_text_active, active_theme_icons);
+            }
+            _ => {}
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

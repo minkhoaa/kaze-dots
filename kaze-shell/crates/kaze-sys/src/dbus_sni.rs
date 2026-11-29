@@ -1,8 +1,10 @@
 use calloop::channel::Sender as CalloopSender;
 use futures_util::StreamExt;
-use kaze_core::{SystemEvent, TrayItem, TrayMenuEntry, TrayMenuState};
+use kaze_core::{
+    resolve_icon_path_with_theme, system_icon_kind, SystemEvent, TrayItem, TrayMenuEntry,
+    TrayMenuState,
+};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use zbus::fdo::{DBusProxy, RequestNameFlags, RequestNameReply};
@@ -171,57 +173,34 @@ pub fn argb32_network_to_premul_rgba(width: i32, height: i32, data: &[u8]) -> Op
 }
 
 fn load_icon_from_theme(icon_name: &str, theme_path: &str) -> Option<(u32, u32, Arc<[u8]>)> {
-    if icon_name.is_empty() {
+    if icon_name.trim().is_empty() || system_icon_kind(icon_name).is_some() {
         return None;
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let direct = PathBuf::from(icon_name);
-    if direct.is_absolute() && direct.is_file() {
-        candidates.push(direct);
+    let extra = (!theme_path.trim().is_empty()).then_some(theme_path);
+    let path = resolve_icon_path_with_theme(icon_name, extra)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ext == "svg" {
+        return None;
     }
-    if !theme_path.is_empty() {
-        let base = PathBuf::from(theme_path);
-        candidates.push(base.join(format!("{icon_name}.png")));
-        for size in ["24x24", "22x22", "32x32", "48x48", "16x16"] {
-            for cat in ["apps", "status", "panel"] {
-                candidates.push(base.join(size).join(cat).join(format!("{icon_name}.png")));
-            }
-        }
+    let img = image::open(&path).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
     }
-    for theme in ["Papirus-Dark", "hicolor", "Adwaita"] {
-        for size in ["24x24", "22x22", "32x32", "48x48", "16x16"] {
-            for cat in ["apps", "status", "panel"] {
-                candidates.push(PathBuf::from(format!(
-                    "/usr/share/icons/{theme}/{size}/{cat}/{icon_name}.png"
-                )));
-            }
-        }
+    let mut premul = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in rgba.pixels() {
+        let a = u32::from(px[3]);
+        premul.push(((u32::from(px[0]) * a + 127) / 255) as u8);
+        premul.push(((u32::from(px[1]) * a + 127) / 255) as u8);
+        premul.push(((u32::from(px[2]) * a + 127) / 255) as u8);
+        premul.push(px[3]);
     }
-    candidates.push(PathBuf::from(format!("/usr/share/pixmaps/{icon_name}.png")));
-
-    for path in candidates {
-        if !path.is_file() {
-            continue;
-        }
-        let Ok(img) = image::open(&path) else {
-            continue;
-        };
-        let rgba = img.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        if w == 0 || h == 0 {
-            continue;
-        }
-        let mut premul = Vec::with_capacity((w as usize) * (h as usize) * 4);
-        for px in rgba.pixels() {
-            let a = u32::from(px[3]);
-            premul.push(((u32::from(px[0]) * a + 127) / 255) as u8);
-            premul.push(((u32::from(px[1]) * a + 127) / 255) as u8);
-            premul.push(((u32::from(px[2]) * a + 127) / 255) as u8);
-            premul.push(px[3]);
-        }
-        return Some((w, h, Arc::from(premul)));
-    }
-    None
+    Some((w, h, Arc::from(premul)))
 }
 
 async fn fetch_sni_item(conn: &Connection, service: &str, object_path: &str) -> Option<TrayItem> {

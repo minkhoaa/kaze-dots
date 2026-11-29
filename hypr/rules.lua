@@ -171,11 +171,11 @@ hl.layer_rule({
     no_anim = true,
 })
 
--- Subtle blur for Dynamic Island, Control Center, Switcher & Dock when active preset enables blur.
+-- Subtle blur for Dynamic Island, popups, OSD, Notifications, Switcher & Dock when active preset enables blur.
 hl.layer_rule({
     name = "kaze-shell-blur",
     match = {
-        namespace = "^(kaze-island|kaze-cc|kaze-polkit|kaze-session-menu|kaze-switcher|kaze-dock-.+)$",
+        namespace = "^(kaze-island|kaze-cc|kaze-launcher|kaze-clipboard|kaze-notify(-group)?|kaze-osd|kaze-tray-menu|kaze-polkit|kaze-session-menu|kaze-switcher|kaze-dock-.+)$",
     },
     blur = true,
     ignore_alpha = 0.25,

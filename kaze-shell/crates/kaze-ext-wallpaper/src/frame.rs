@@ -1,7 +1,7 @@
 use crate::decode::{self, validate_dimensions};
 use crate::extract_dynamic_palette;
 use image::imageops::{self, FilterType};
-use image::{DynamicImage, Rgba, RgbaImage};
+use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use kaze_core::config::WallpaperFillMode;
 use kaze_core::{Color, ResolvedPalette};
 use std::path::Path;
@@ -135,6 +135,15 @@ pub fn scale_to_bgra(
             );
         }
     };
+    if let DynamicImage::ImageRgb8(rgb) = &scaled {
+        if rgb.width() == width && rgb.height() == height {
+            let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
+            for &[r, g, b] in rgb.as_raw().as_chunks::<3>().0 {
+                bgra.extend_from_slice(&[b, g, r, 255]);
+            }
+            return bgra;
+        }
+    }
     place_image(&scaled.into_rgba8(), width, height, false, background)
 }
 
@@ -142,24 +151,43 @@ fn cover_resize(img: &DynamicImage, width: u32, height: u32) -> DynamicImage {
     let (source_width, source_height) = (img.width(), img.height());
     let equal_width = u64::from(width) * u64::from(source_height);
     let equal_height = u64::from(height) * u64::from(source_width);
-    let (crop_width, crop_height) = match equal_width.cmp(&equal_height) {
-        std::cmp::Ordering::Equal => return img.resize_exact(width, height, FilterType::Triangle),
+    let (cx, cy, crop_width, crop_height) = match equal_width.cmp(&equal_height) {
+        std::cmp::Ordering::Equal => (0, 0, source_width, source_height),
         std::cmp::Ordering::Less => {
             let crop_width = equal_width.div_ceil(u64::from(height)) as u32;
-            (crop_width, source_height)
+            (
+                (source_width - crop_width) / 2,
+                0,
+                crop_width,
+                source_height,
+            )
         }
         std::cmp::Ordering::Greater => {
             let crop_height = equal_height.div_ceil(u64::from(width)) as u32;
-            (source_width, crop_height)
+            (
+                0,
+                (source_height - crop_height) / 2,
+                source_width,
+                crop_height,
+            )
         }
     };
-    img.crop_imm(
-        (source_width - crop_width) / 2,
-        (source_height - crop_height) / 2,
-        crop_width,
-        crop_height,
-    )
-    .resize_exact(width, height, FilterType::Triangle)
+    // Avoid `crop_imm()` allocating a second 4K buffer before downscaling.
+    match img {
+        DynamicImage::ImageRgb8(rgb) => {
+            let sub = rgb.view(cx, cy, crop_width, crop_height);
+            DynamicImage::ImageRgb8(imageops::resize(&*sub, width, height, FilterType::Triangle))
+        }
+        DynamicImage::ImageRgba8(rgba) => {
+            let sub = rgba.view(cx, cy, crop_width, crop_height);
+            DynamicImage::ImageRgba8(imageops::resize(&*sub, width, height, FilterType::Triangle))
+        }
+        _ => img.crop_imm(cx, cy, crop_width, crop_height).resize_exact(
+            width,
+            height,
+            FilterType::Triangle,
+        ),
+    }
 }
 
 fn place_image(img: &RgbaImage, width: u32, height: u32, tile: bool, background: Color) -> Vec<u8> {

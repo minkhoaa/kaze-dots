@@ -456,7 +456,7 @@ def _case_q05(ctx: SuiteContext) -> None:
 enabled = true
 position = "bottom"
 magnification = 1.5
-reveal_delay_ms = 250
+reveal_delay_ms = 600
 app_icon_colorize = true
 icon_saturation = 0.0
 pinned_apps = ["{tag}-a.desktop", "{tag}-b.desktop"]
@@ -470,7 +470,11 @@ pinned_apps = ["{tag}-a.desktop", "{tag}-b.desktop"]
         p_dock = tmp_cap(ctx, "q05_dock")
         ctx.visual.capture(p_dock, region=dbox)
         ctx.save_evidence(p_dock, "dock_mag_colorize.png")
-        sat = ctx.visual.mean_saturation(p_dock)
+        # Measure the dock panel body (excluding transparent top magnification headroom and outer corners)
+        # so the assertion verifies icon desaturation rather than desktop wallpaper above the dock.
+        panel_y = int(dock["h"] * 0.30)
+        panel_box = (6, panel_y, max(16, dock["w"] - 12), max(16, dock["h"] - panel_y - 4))
+        sat = ctx.visual.mean_saturation(p_dock, box=panel_box)
         if sat > 0.25:
             raise AssertionError(f"Dock icon_saturation=0.0 produced overly saturated mean_saturation={sat:.3f}")
 
@@ -505,11 +509,13 @@ pinned_apps = ["{tag}-a.desktop", "{tag}-b.desktop"]
             timeout=4.0,
             desc="dock smart auto-hide when overlapped",
         )
+        t_edge = time.monotonic()
         ctx.input.move(960, 1079)
         time.sleep(0.1)
         d_early = (find_layers(ctx, "dock") or [None])[0]
-        if d_early and d_early["h"] > 10 and d_early["y"] < 1070:
-            raise AssertionError("Dock revealed prematurely before reveal_delay_ms=250")
+        early_ms = (time.monotonic() - t_edge) * 1000.0
+        if early_ms < 550.0 and d_early and d_early["h"] > 10 and d_early["y"] < 1070:
+            raise AssertionError(f"Dock revealed prematurely at {early_ms:.0f}ms before reveal_delay_ms=600")
         wait_until(
             lambda: (d := (find_layers(ctx, "dock") or [None])[0]) and d["h"] > 10 and d["y"] < 1070,
             timeout=3.0,

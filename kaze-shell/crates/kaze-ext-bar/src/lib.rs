@@ -153,8 +153,10 @@ impl BarExtension {
                 };
                 if state.layout_preset == LayoutPreset::Swiss && eff.style == LayoutPreset::Omarchy
                 {
-                    // Custom slots use the shared compositor, but Swiss still has a top bar.
-                    eff.position = BarPosition::Top;
+                    // Custom slots use the shared compositor; default Swiss from Omarchy's Left rail to Top unless the user picked another edge.
+                    if eff.position == BarPosition::Left {
+                        eff.position = BarPosition::Top;
+                    }
                     eff.thickness = 30;
                     eff.margin_edge = 0;
                     eff.margin_ends = 0;
@@ -1638,6 +1640,13 @@ fn push_widget_visual(
             stroke_width: 1.5,
             level: slot.level,
         });
+    } else if let Some(ref icon_name) = slot.theme_icon {
+        commands.push(PaintCmd::theme_icon(
+            icon_rect,
+            icon_name.as_str(),
+            slot.icon_color,
+            Some(kaze_core::IconKind::Windows),
+        ));
     } else if let Some(ref mono) = slot.monogram {
         commands.push(PaintCmd::Text {
             rect: icon_rect,
@@ -2428,7 +2437,12 @@ fn build_island_bar_surface(
     bar: &EffectiveBar,
 ) -> SurfaceSpec {
     let colors = state.palette.for_mode(state.theme_mode);
-    let bg = colors.surface_color().with_opacity(bar.background_opacity);
+    let is_notch = state.config.island.style == kaze_core::IslandStyle::Notch;
+    let bg = if is_notch {
+        colors.surface_color()
+    } else {
+        colors.surface_color().with_opacity(bar.background_opacity)
+    };
     let border_color = colors.outline_variant_color();
     let primary = colors.primary_color();
     let on_primary = colors.on_primary_color();
@@ -2438,13 +2452,13 @@ fn build_island_bar_surface(
     let surface_container = colors.surface_container_color();
     let surface_variant = colors.surface_variant_color();
 
-    let bar_h = 34u32;
-    let margin_x = 10i32;
-    let margin_top = 8i32;
+    let bar_h = if is_notch { 30u32 } else { 34u32 };
+    let margin_x = if is_notch { 0i32 } else { 10i32 };
+    let margin_top = if is_notch { 0i32 } else { 8i32 };
     let logical_w = (output.width - margin_x * 2).max(400) as f32;
     let bh = bar_h as f32;
     let pill_r = bh * 0.5;
-    let pad = 6.0f32;
+    let pad = if is_notch { 10.0f32 } else { 6.0f32 };
     let spacing = 4.0f32;
 
     let workspaces = collect_workspaces(state, &output.name);
@@ -2454,18 +2468,39 @@ fn build_island_bar_surface(
     let mut hit_targets = Vec::new();
     let mut input_regions = Vec::new();
 
-    let ws_size = 24.0f32;
+    if is_notch {
+        // Flush top bezel continuous across the full edge so `kaze-island` NotchPill fuses seamlessly at center.
+        commands.push(PaintCmd::RoundedRect {
+            rect: Rect::new(0.0, 0.0, logical_w, bh),
+            radius: 0.0,
+            fill: Some(bg),
+            stroke: None,
+            stroke_width: 0.0,
+        });
+        commands.push(PaintCmd::Line {
+            x1: 0.0,
+            y1: bh - 0.5,
+            x2: logical_w,
+            y2: bh - 0.5,
+            color: border_color,
+            width: 1.0,
+        });
+    }
+
+    let ws_size = if is_notch { 22.0f32 } else { 24.0f32 };
     let left_w = pad * 2.0
         + workspaces.len() as f32 * ws_size
         + workspaces.len().saturating_sub(1) as f32 * spacing;
     let left_pill = Rect::new(0.0, 0.0, left_w, bh);
-    commands.push(PaintCmd::RoundedRect {
-        rect: left_pill,
-        radius: pill_r,
-        fill: Some(bg),
-        stroke: Some(border_color),
-        stroke_width: 1.5,
-    });
+    if !is_notch {
+        commands.push(PaintCmd::RoundedRect {
+            rect: left_pill,
+            radius: pill_r,
+            fill: Some(bg),
+            stroke: Some(border_color),
+            stroke_width: 1.5,
+        });
+    }
     input_regions.push(left_pill);
 
     let mut cur_x = pad;
@@ -2501,19 +2536,21 @@ fn build_island_bar_surface(
         cur_x += ws_size + spacing;
     }
 
-    let slot_size = 24.0f32;
+    let slot_size = if is_notch { 22.0f32 } else { 24.0f32 };
     let right_w = pad * 2.0
         + end_slots.len().max(1) as f32 * slot_size
         + end_slots.len().saturating_sub(1) as f32 * spacing;
     let right_x = (logical_w - right_w).max(left_w + 160.0);
     let right_pill = Rect::new(right_x, 0.0, right_w, bh);
-    commands.push(PaintCmd::RoundedRect {
-        rect: right_pill,
-        radius: pill_r,
-        fill: Some(bg),
-        stroke: Some(border_color),
-        stroke_width: 1.5,
-    });
+    if !is_notch {
+        commands.push(PaintCmd::RoundedRect {
+            rect: right_pill,
+            radius: pill_r,
+            fill: Some(bg),
+            stroke: Some(border_color),
+            stroke_width: 1.5,
+        });
+    }
     input_regions.push(right_pill);
 
     let mut sx = right_x + pad;
@@ -2550,7 +2587,11 @@ fn build_island_bar_surface(
         layer: Layer::Top,
         keyboard_interactivity: KeyboardMode::None,
         anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
-        exclusive_zone: (bar_h as i32) + 4,
+        exclusive_zone: if is_notch {
+            bar_h as i32
+        } else {
+            (bar_h as i32) + 4
+        },
         width: 0,
         height: bar_h,
         margin: EdgeInsets {
@@ -2591,15 +2632,18 @@ fn build_swiss_bar_surface(
     let bar_h = 30u32;
     let bh = bar_h as f32;
     let bw = output.width.max(480) as f32;
+    let bottom_bar = bar.position == BarPosition::Bottom;
+    let item_y = if bottom_bar { 1.0 } else { 0.0 };
 
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();
 
+    let hairline_y = if bottom_bar { 0.5 } else { bh - 0.5 };
     commands.push(PaintCmd::Line {
         x1: 0.0,
-        y1: bh - 0.5,
+        y1: hairline_y,
         x2: bw,
-        y2: bh - 0.5,
+        y2: hairline_y,
         color: hairline,
         width: 1.0,
     });
@@ -2608,7 +2652,7 @@ fn build_swiss_bar_surface(
     let mut cur_x = 14.0f32;
     for (idx, (ws_id, focused, occupied)) in workspaces.iter().enumerate() {
         if idx > 0 {
-            let sep_rect = Rect::new(cur_x, 0.0, 14.0, bh - 1.0);
+            let sep_rect = Rect::new(cur_x, item_y, 14.0, bh - 1.0);
             commands.push(PaintCmd::Text {
                 rect: sep_rect,
                 text: "/".to_string(),
@@ -2625,7 +2669,7 @@ fn build_swiss_bar_surface(
             workspace_label(state, *ws_id)
         };
         let cell_w = 24.0f32;
-        let rect = Rect::new(cur_x, 0.0, cell_w, bh - 1.0);
+        let rect = Rect::new(cur_x, item_y, cell_w, bh - 1.0);
         let color = if *focused {
             primary
         } else if *occupied {
@@ -2642,11 +2686,12 @@ fn build_swiss_bar_surface(
             align: TextAlign::Center,
         });
         if *focused {
+            let ind_y = if bottom_bar { 2.0 } else { bh - 2.0 };
             commands.push(PaintCmd::Line {
                 x1: cur_x + 2.0,
-                y1: bh - 2.0,
+                y1: ind_y,
                 x2: cur_x + cell_w - 2.0,
-                y2: bh - 2.0,
+                y2: ind_y,
                 color: primary,
                 width: 2.0,
             });
@@ -2659,7 +2704,7 @@ fn build_swiss_bar_surface(
     }
 
     let clock_w = 96.0f32;
-    let clock_rect = Rect::new((bw - clock_w) * 0.5, 0.0, clock_w, bh - 1.0);
+    let clock_rect = Rect::new((bw - clock_w) * 0.5, item_y, clock_w, bh - 1.0);
     commands.push(PaintCmd::TabularText {
         rect: clock_rect,
         text: state.clock.format_hh_mm(),
@@ -2751,7 +2796,7 @@ fn build_swiss_bar_surface(
         }
         let token_w = (text.len() as f32 * 7.6 + 6.0).max(34.0);
         let x = (right_edge - token_w).max(clock_rect.x + clock_rect.w + 8.0);
-        let rect = Rect::new(x, 0.0, token_w, bh - 1.0);
+        let rect = Rect::new(x, item_y, token_w, bh - 1.0);
         commands.push(PaintCmd::Text {
             rect,
             text,
@@ -2768,7 +2813,7 @@ fn build_swiss_bar_surface(
         if x < clock_rect.x + clock_rect.w + 8.0 {
             break;
         }
-        let rect = Rect::new(x, 0.0, 26.0, bh - 1.0);
+        let rect = Rect::new(x, item_y, 26.0, bh - 1.0);
         push_widget_visual(&mut commands, &item, rect, rect, None, primary);
         hit_targets.push(HitTarget {
             rect,
@@ -2783,7 +2828,11 @@ fn build_swiss_bar_surface(
         output: Some(output.name.clone()),
         layer: Layer::Top,
         keyboard_interactivity: KeyboardMode::None,
-        anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+        anchor: if bottom_bar {
+            Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT
+        } else {
+            Anchor::TOP | Anchor::LEFT | Anchor::RIGHT
+        },
         exclusive_zone: if bar.exclusive { bar_h as i32 } else { -1 },
         width: 0,
         height: bar_h,
@@ -4070,5 +4119,57 @@ mod tests {
                 DirtyFlags::NONE
             );
         }
+    }
+
+    #[test]
+    fn swiss_honors_bottom_bar_notch_is_flush_and_tray_keyboard_uses_vector_icon() {
+        let mut state = AppState::new(Config::default());
+        state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+        state.layout_preset = LayoutPreset::Swiss;
+        state.config.bar.position = BarPosition::Bottom;
+        state.tray_items.push(kaze_core::TrayItem {
+            id: "Fcitx".into(),
+            service: "org.fcitx.Fcitx5".into(),
+            object_path: "/StatusNotifierItem".into(),
+            title: "Input Method".into(),
+            icon_name: "input-keyboard".into(),
+            menu_path: String::new(),
+            icon_width: 0,
+            icon_height: 0,
+            icon_rgba: None,
+        });
+        let mut ext = BarExtension::new();
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_init(&mut ctx);
+        }
+        let swiss_spec = &ext.surfaces()[0];
+        assert!(swiss_spec.anchor.contains(Anchor::BOTTOM));
+        assert!(!swiss_spec.anchor.contains(Anchor::TOP));
+        assert!(swiss_spec.commands.iter().any(|c| matches!(
+            c,
+            PaintCmd::Icon {
+                kind: kaze_core::IconKind::Keyboard,
+                ..
+            }
+        )));
+        assert!(!swiss_spec
+            .commands
+            .iter()
+            .any(|c| matches!(c, PaintCmd::Text { text, .. } if text == "I")));
+
+        state.layout_preset = LayoutPreset::Island;
+        state.config.island.style = kaze_core::IslandStyle::Notch;
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(
+                &SystemEvent::LayoutPresetChanged(LayoutPreset::Island),
+                &mut ctx,
+            );
+        }
+        let notch_bar = &ext.surfaces()[0];
+        assert_eq!(notch_bar.margin.top, 0);
+        assert_eq!(notch_bar.margin.left, 0);
+        assert_eq!(notch_bar.height, 30);
     }
 }

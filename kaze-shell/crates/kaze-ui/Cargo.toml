@@ -10,11 +10,13 @@ workspace = true
 [dependencies]
 ab_glyph.workspace = true
 cosmic-text.workspace = true
+image.workspace = true
 kaze-core.workspace = true
 kaze-wm.workspace = true
 kaze-ext-wallpaper.workspace = true
 libc.workspace = true
 memmap2.workspace = true
+resvg.workspace = true
 smithay-client-toolkit.workspace = true
 tiny-skia.workspace = true
 wayland-client = "0.31"

@@ -1,6 +1,6 @@
 use super::Daemon;
 use calloop::channel::Sender;
-use kaze_core::{trim_glibc_heap, Color, ResolvedPalette, SystemEvent};
+use kaze_core::{trim_glibc_heap, AppState, Color, ResolvedPalette, SystemEvent};
 use kaze_ext_wallpaper::{
     default_wallpaper_dir, list_wallpapers, load_wallpaper_job_with_layout, prepare_overview,
     OverviewBackdrop, WallpaperFrame, WallpaperOutput,
@@ -184,6 +184,7 @@ impl Daemon {
                         );
                         uploaded.push((name, w, h, Vec::new()));
                     }
+                    trim_glibc_heap();
                     self.finish_wallpaper_transitions();
                     if !result.slideshow || !uploaded.is_empty() {
                         self.with_hook_depth(result.hook_depth, |daemon| {
@@ -214,6 +215,9 @@ impl Daemon {
         self.cancel_named_timer(TRANSITION_TIMER);
         self.ui.clear_wallpapers();
         let _ = self.wayland_conn.flush();
+        if restore_palette_after_wallpaper_clear(&mut self.state) {
+            self.dispatch_system_event(SystemEvent::ThemeChanged(self.state.theme_mode));
+        }
     }
 
     pub(super) fn set_overview_backdrop(&mut self, show: bool) {
@@ -378,4 +382,47 @@ fn decode(
         payload,
     });
     trim_glibc_heap();
+}
+
+fn restore_palette_after_wallpaper_clear(state: &mut AppState) -> bool {
+    if state.config.theme.palette.eq_ignore_ascii_case("dynamic") {
+        return false;
+    }
+    let configured = ResolvedPalette::load(
+        &state.config.theme.palette,
+        state.config.theme.palettes_dir.as_deref(),
+    );
+    if state.palette == configured {
+        return false;
+    }
+    state.palette = configured;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::restore_palette_after_wallpaper_clear;
+    use kaze_core::{AppState, Config, ResolvedPalette};
+
+    #[test]
+    fn clear_wallpaper_restores_static_palette_without_clobbering_dynamic_mode() {
+        let mut cfg = Config::default();
+        cfg.theme.palette = "Kanagawa".into();
+        let expected = ResolvedPalette::load("Kanagawa", None);
+        let mut state = AppState::new(cfg);
+        state.palette = ResolvedPalette::load("Gruvbox", None);
+        assert_ne!(state.palette, expected);
+
+        assert!(restore_palette_after_wallpaper_clear(&mut state));
+        assert_eq!(state.palette, expected);
+        assert!(!restore_palette_after_wallpaper_clear(&mut state));
+
+        let mut dyn_cfg = Config::default();
+        dyn_cfg.theme.palette = "dynamic".into();
+        let mut dyn_state = AppState::new(dyn_cfg);
+        let override_pal = ResolvedPalette::load("Gruvbox", None);
+        dyn_state.palette = override_pal.clone();
+        assert!(!restore_palette_after_wallpaper_clear(&mut dyn_state));
+        assert_eq!(dyn_state.palette, override_pal);
+    }
 }
