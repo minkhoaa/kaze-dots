@@ -1144,6 +1144,7 @@ mod tests {
             PluginInfo {
                 id: "alpha".into(),
                 version: "1.0.0".into(),
+                source_revision: None,
                 status: PluginStatus::Disabled,
                 extension_points: BTreeSet::new(),
                 permissions: BTreeSet::from([Permission::Ipc, Permission::Http]),
@@ -1155,6 +1156,7 @@ mod tests {
             PluginInfo {
                 id: "beta".into(),
                 version: "2.0.0".into(),
+                source_revision: None,
                 status: PluginStatus::Running,
                 extension_points: BTreeSet::new(),
                 permissions: BTreeSet::from([Permission::Http]),
@@ -1166,6 +1168,7 @@ mod tests {
             PluginInfo {
                 id: "gamma".into(),
                 version: "0.1.0".into(),
+                source_revision: None,
                 status: PluginStatus::Disabled,
                 extension_points: BTreeSet::new(),
                 permissions: BTreeSet::new(),

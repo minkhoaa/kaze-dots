@@ -87,13 +87,19 @@ struct Loaded {
     fingerprint: [u8; 32],
     vm: Option<Vm>,
     view: Option<PluginUi>,
-    errors: u8,
+    action_errors: u8,
+    search_errors: u8,
 }
 
 impl Loaded {
-    fn fail(&mut self, failure: Failure) -> bool {
-        self.errors = self.errors.saturating_add(1);
-        if failure.fatal || self.errors >= 3 {
+    fn fail(&mut self, failure: Failure, search: bool) -> bool {
+        let errors = if search {
+            &mut self.search_errors
+        } else {
+            &mut self.action_errors
+        };
+        *errors = errors.saturating_add(1);
+        if failure.fatal || *errors >= 3 {
             self.info.status = PluginStatus::Faulted {
                 reason: failure.reason,
             };
@@ -134,7 +140,7 @@ fn worker(store: PluginStore, sender: SyncSender<Event>, commands: Receiver<Comm
                 };
                 match vm.action(&action, &args, offline) {
                     Ok((view, effects)) => {
-                        record.errors = 0;
+                        record.action_errors = 0;
                         if record.view.as_ref() != Some(&view) || !effects.is_empty() {
                             record.view = Some(view.clone());
                             if sender
@@ -150,7 +156,7 @@ fn worker(store: PluginStore, sender: SyncSender<Event>, commands: Receiver<Comm
                         }
                     }
                     Err(failure) => {
-                        if record.fail(failure)
+                        if record.fail(failure, false)
                             && sender
                                 .send(Event::Updated {
                                     info: record.info.clone(),
@@ -173,7 +179,7 @@ fn worker(store: PluginStore, sender: SyncSender<Event>, commands: Receiver<Comm
                 };
                 let items = match vm.search(&query, offline) {
                     Ok((items, effects)) => {
-                        record.errors = 0;
+                        record.search_errors = 0;
                         if !effects.is_empty()
                             && sender
                                 .send(Event::Updated {
@@ -188,7 +194,7 @@ fn worker(store: PluginStore, sender: SyncSender<Event>, commands: Receiver<Comm
                         items
                     }
                     Err(failure) => {
-                        if record.fail(failure)
+                        if record.fail(failure, true)
                             && sender
                                 .send(Event::Updated {
                                     info: record.info.clone(),
@@ -244,6 +250,7 @@ fn refresh(
                 let info = PluginInfo {
                     id: id.clone(),
                     version: source.manifest.version.clone(),
+                    source_revision: Some(source.revision()),
                     extension_points: source.manifest.extension_points.clone(),
                     permissions,
                     granted,
@@ -260,6 +267,7 @@ fn refresh(
                 PluginInfo {
                     id: id.clone(),
                     version: String::new(),
+                    source_revision: None,
                     extension_points: BTreeSet::new(),
                     permissions: BTreeSet::new(),
                     granted: BTreeSet::new(),
@@ -288,7 +296,8 @@ fn refresh(
             fingerprint,
             vm: None,
             view: None,
-            errors: 0,
+            action_errors: 0,
+            search_errors: 0,
         };
         if let Some(source) = source.filter(|_| allowed.is_some()) {
             match Vm::load(source, record.info.granted.clone(), offline, store.clone()) {

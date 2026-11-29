@@ -181,7 +181,19 @@ impl Vm {
             table
                 .sequence_values::<Table>()
                 .take(16)
-                .map(|item| card(&item?))
+                .map(|item| {
+                    let item = item?;
+                    let mut card = card(&item)?;
+                    if card.text.is_empty() {
+                        for key in ["title", "label"] {
+                            if let Some(text) = item.raw_get::<Option<mlua::String>>(key)? {
+                                card.text = bounded(text, 512)?;
+                                break;
+                            }
+                        }
+                    }
+                    Ok(card)
+                })
                 .collect()
         })?;
         Ok((items, self.effects()))

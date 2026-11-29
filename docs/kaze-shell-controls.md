@@ -2,8 +2,9 @@
 
 `kaze-shell msg --help` lists the IPC commands without connecting to the shell.
 
-- `kaze-shell msg locale-set vi` (or `en`) changes the running shell's language. Set
-  `[general].locale` for future sessions. `locale-status` and `inspect` show the live locale.
+- `kaze-shell msg locale-set vi` (or `en`) changes the running shell's language and
+  survives unrelated settings reloads. Set `[general].locale` for future sessions.
+  `locale-status` and `inspect` show the live locale.
 - In the launcher, `Ctrl+G` (also `Tab`) switches between list and grid. Start a
   query with `=` for arithmetic or a unit conversion (`= 10 km to mi`), `:smile`
   or `/emoji` for emoji, `/pan` for shell panels, or `/wall` for wallpaper files.
@@ -35,6 +36,11 @@ Notifications tab; right-click clears notifications. Grouped toasts stay separat
 Set `island.absorb_osd = true` to route volume and brightness OSDs to Island even when it
 isn't always visible, or `false` for standalone OSDs. If omitted, absorption follows the
 Island preset or `island.enabled`. Keyboard layout OSDs follow `osd.position`.
+
+Hot corners accept `[corners]` or `[hot_corners]`. For example, `top_left = "cc-toggle"`
+sets an IPC action, with the section's `dwell_ms` used unless overridden on that corner.
+Use a corner table with `command` for a shell command. `[screen_corners]` with `enabled`
+and `radius` controls the separate click-through corner masks.
 
 ## Session hooks
 

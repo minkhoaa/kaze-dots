@@ -183,10 +183,10 @@ fn internal_notification(
     summary: String,
     body: String,
     transient: bool,
-) -> SystemEvent {
+) -> NotificationItem {
     let id = 0x8000_0000 | *next_id;
     *next_id = (id.wrapping_add(1)) & 0x7fff_ffff;
-    SystemEvent::NotificationReceived(NotificationItem {
+    NotificationItem {
         id,
         app_name,
         summary,
@@ -200,7 +200,7 @@ fn internal_notification(
         sync_tag: None,
         timestamp_epoch_secs: epoch_secs_now(),
         progress_value: None,
-    })
+    }
 }
 
 fn epoch_secs_now() -> u64 {
@@ -1358,14 +1358,14 @@ impl Daemon {
                     body,
                     transient,
                 } => {
-                    let event = internal_notification(
+                    let item = internal_notification(
                         &mut self.next_internal_notification_id,
                         app_name,
                         summary,
                         body,
                         transient,
                     );
-                    self.dispatch_system_event(event);
+                    self.dispatch_system_event(SystemEvent::NotificationReceived(item));
                 }
                 ShellAction::RequestWindowPreviews {
                     request_id,
@@ -1953,7 +1953,12 @@ impl Daemon {
                 let plugin_mode_changed = self.state.config.plugins != new_cfg.plugins;
                 let offline_changed = self.state.offline_mode != offline;
                 let prev_locale = self.state.locale;
-                let new_locale = Locale::resolve(&new_cfg.general.locale);
+                // `locale-set` is session-local; unrelated settings writes must not reset it.
+                let new_locale = if self.state.config.general.locale == new_cfg.general.locale {
+                    prev_locale
+                } else {
+                    Locale::resolve(&new_cfg.general.locale)
+                };
                 let new_font_scale = AppState::compute_effective_font_scale(&new_cfg);
                 let high_contrast = new_cfg.accessibility.high_contrast;
                 let theme_changed = self.state.config.theme.palette != new_cfg.theme.palette
@@ -2192,9 +2197,11 @@ impl Daemon {
         }
 
         let resp = match req.cmd.as_str() {
-            "plugin" | "plugins-list" | "plugins-reload" | "plugins-refresh" => {
-                self.plugin_ipc(&req.cmd, &req.args)
+            "plugins-reload" => {
+                self.reload_plugin_ipc(&req.args, responder);
+                return;
             }
+            "plugin" | "plugins-list" | "plugins-refresh" => self.plugin_ipc(&req.cmd, &req.args),
             "greeter-source" if req.args.is_empty() => IpcResponse::ok_data(
                 "public greeter inputs",
                 serde_json::json!(kaze_greeter::SyncSource::from_state(&self.state)),
@@ -3586,9 +3593,12 @@ mod tests {
                     else {
                         panic!("calendar reminders only enqueue notifications");
                     };
-                    let event =
+                    let item =
                         internal_notification(&mut next_id, app_name, summary, body, transient);
-                    center.on_event(&event, &mut ShellContext::new(state));
+                    center.on_event(
+                        &SystemEvent::NotificationReceived(item),
+                        &mut ShellContext::new(state),
+                    );
                 }
                 assert!(next_reminder_fire(&state.calendar, fire, 10, &fired).is_none());
                 TimeoutAction::Drop

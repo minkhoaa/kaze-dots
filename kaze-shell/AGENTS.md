@@ -70,7 +70,10 @@
   layer; card actions use the D-Bus action key and critical toasts ignore expiry. Route both explicit
   `osd-show` and hardware OSD events through the same Island absorption rules. Keyboard layout
   OSDs stay standalone so they follow `osd.position`. Explicit grouping uses the standalone
-  notification surface even in Island mode.
+  notification surface even in Island mode. Dock dodge drops its panel immediately; the
+  separate `kaze-edge-trigger-*` layer owns the reveal dwell. Hyprland geometry refresh is
+  driven by compositor events, not periodic `clients` requests. Stock socket2 cannot report
+  geometry-only moves or resizes that produce no event.
 
 ## Wallpaper and templates
 
@@ -96,6 +99,8 @@
 - [Luau plugins](crates/kaze-plugin-rt/) use one demand-started worker and bounded channels.
   Grant declared capabilities explicitly with `plugin enable ID --grant ...`; never call blocking host APIs in a VM tick.
   Plugin fault or disable releases its timers, requests and views; offline mode cancels HTTP and exec work.
+  A fault emits a standalone critical notification. Explicit reload acknowledges the applied worker
+  snapshot; `inspect` and `plugin list --json` expose its `source_revision`.
 - `greeter` uses greetd only for authentication; it does not read private session state.
   [`greeter-sync`](crates/kaze-greeter/src/sync.rs) exports a typed public bundle and re-encoded images.
   Provision the default public cache directory for the designated exporter; do not run sync with elevated privileges.

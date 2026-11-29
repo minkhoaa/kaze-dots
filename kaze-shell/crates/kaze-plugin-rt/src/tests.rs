@@ -128,9 +128,10 @@ fn reload_reads_edited_provider_even_when_its_view_is_unchanged() {
             .clone()
     };
     assert_eq!(search(&plugins), "old");
+    let old_revision = plugins["sample"].info.source_revision.clone();
     fs::write(
         store.root().join("sample/entry.luau"),
-        "return {launcher_provider=function(q) return {{text='new'}} end}",
+        "return {launcher_provider=function(q) return {{title='new'}} end}",
     )
     .expect("edit installed source");
     let Event::Snapshot { cleanup, .. } =
@@ -140,6 +141,7 @@ fn reload_reads_edited_provider_even_when_its_view_is_unchanged() {
     };
     assert_eq!(cleanup, ["sample"]);
     assert_eq!(search(&plugins), "new");
+    assert_ne!(plugins["sample"].info.source_revision, old_revision);
 }
 
 #[test]
@@ -335,6 +337,7 @@ fn three_consecutive_action_errors_fault_plugin_without_affecting_sibling() {
         info: PluginInfo {
             id: "flaky".into(),
             version: "1.0".into(),
+            source_revision: None,
             status: PluginStatus::Running,
             extension_points: BTreeSet::new(),
             permissions: BTreeSet::new(),
@@ -343,29 +346,39 @@ fn three_consecutive_action_errors_fault_plugin_without_affecting_sibling() {
         fingerprint: [1; 32],
         vm: Some(vm),
         view: Some(view),
-        errors: 0,
+        action_errors: 0,
+        search_errors: 0,
     };
-    assert!(!record.fail(Failure {
-        reason: "boom 1".into(),
-        fatal: false,
-    }));
-    assert_eq!(record.errors, 1);
+    assert!(!record.fail(
+        Failure {
+            reason: "boom 1".into(),
+            fatal: false,
+        },
+        false
+    ));
+    assert_eq!(record.action_errors, 1);
     assert_eq!(record.info.status, PluginStatus::Running);
     assert!(record.vm.is_some());
 
-    assert!(!record.fail(Failure {
-        reason: "boom 2".into(),
-        fatal: false,
-    }));
-    assert_eq!(record.errors, 2);
+    assert!(!record.fail(
+        Failure {
+            reason: "boom 2".into(),
+            fatal: false,
+        },
+        false
+    ));
+    assert_eq!(record.action_errors, 2);
     assert_eq!(record.info.status, PluginStatus::Running);
     assert!(record.vm.is_some());
 
-    assert!(record.fail(Failure {
-        reason: "boom 3".into(),
-        fatal: false,
-    }));
-    assert_eq!(record.errors, 3);
+    assert!(record.fail(
+        Failure {
+            reason: "boom 3".into(),
+            fatal: false,
+        },
+        false
+    ));
+    assert_eq!(record.action_errors, 3);
     assert!(matches!(
         record.info.status,
         PluginStatus::Faulted { ref reason } if reason == "boom 3"
@@ -486,6 +499,14 @@ fn three_consecutive_action_errors_fault_plugin_without_affecting_sibling() {
                 args: Vec::new(),
             })
             .expect("send flaky action");
+        cmd_tx
+            .send(Command::Search {
+                id: "flaky".into(),
+                query: probe.into(),
+            })
+            .expect("query flaky between action errors");
+        assert!(matches!(next_event(&mut event_loop, &mut queue),
+            Event::Matches { id, items, .. } if id == "flaky" && items.is_empty()));
         cmd_tx
             .send(Command::Search {
                 id: "healthy".into(),

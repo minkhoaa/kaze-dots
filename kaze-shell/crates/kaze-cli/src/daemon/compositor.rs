@@ -123,7 +123,7 @@ impl Daemon {
 
     fn sync_wm_keyboard(&mut self) {
         if let Some(raw) = self.wm.backend.keyboard_layout() {
-            self.wm_keyboard(raw);
+            self.wm_keyboard(raw, false);
         }
         self.sync_wm_lock_keys();
     }
@@ -141,8 +141,9 @@ impl Daemon {
         }
     }
 
-    fn wm_keyboard(&mut self, raw_name: String) {
-        if self.state.keyboard.layout_raw != raw_name {
+    fn wm_keyboard(&mut self, raw_name: String, explicit: bool) {
+        // A switch on another keyboard may report the layout already shown by the bar.
+        if explicit || self.state.keyboard.layout_raw != raw_name {
             self.dispatch_system_event(SystemEvent::KeyboardLayoutChanged {
                 raw_name,
                 source: "compositor".into(),
@@ -194,7 +195,7 @@ impl Daemon {
                 }
                 Update::KeyboardLayout(raw) => {
                     layout_event = true;
-                    self.wm_keyboard(raw);
+                    self.wm_keyboard(raw, true);
                 }
                 Update::LockKeysChanged => self.sync_wm_lock_keys(),
                 Update::Overview(open) => self.set_overview_backdrop(open),
@@ -206,7 +207,7 @@ impl Daemon {
                 Update::ConfigReloaded => config = true,
             }
         }
-        if resync {
+        if resync || (windows && self.wm.native.is_none()) {
             self.refresh_compositor();
         } else if windows {
             if let Ok(Some(windows)) = self.wm.backend.windows(&self.state.monitors) {

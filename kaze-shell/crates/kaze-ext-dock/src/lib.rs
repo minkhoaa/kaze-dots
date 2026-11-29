@@ -48,7 +48,6 @@ pub struct DockExtension {
     icon_cache: HashMap<String, Option<CachedIcon>>,
     pointer_axis: HashMap<String, f32>,
     mag_springs: HashMap<String, Spring>,
-    hide_springs: HashMap<String, Spring>,
     revealed_outputs: BTreeSet<String>,
     pending_reveal: BTreeSet<String>,
     manually_hidden: bool,
@@ -69,7 +68,6 @@ impl DockExtension {
             icon_cache: HashMap::new(),
             pointer_axis: HashMap::new(),
             mag_springs: HashMap::new(),
-            hide_springs: HashMap::new(),
             revealed_outputs: BTreeSet::new(),
             pending_reveal: BTreeSet::new(),
             manually_hidden: false,
@@ -101,11 +99,10 @@ impl DockExtension {
             return false;
         }
         let workspace = state.active_workspace_for_output(&output.name);
-        // shortcut: use compositor geometry events, upgrade when Hyprland reports in-workspace dragging/resizing.
         let dock_rect = dock_screen_rect(state, output, entries.len());
         let overlaps = |w: &WindowGeometry| {
             (w.monitor.is_empty() || w.monitor == output.name)
-                && (w.workspace_id <= 0 || w.workspace_id == workspace)
+                && (workspace <= 0 || w.workspace_id <= 0 || w.workspace_id == workspace)
                 && (w.fullscreen || rects_overlap(dock_rect, window_rect(w)))
         };
         match Self::effective_hide_mode(state) {
@@ -119,12 +116,9 @@ impl DockExtension {
     fn sync_springs(&mut self, state: &AppState, snap: bool) {
         self.mag_springs
             .retain(|name, _| state.outputs.contains_key(name));
-        self.hide_springs
-            .retain(|name, _| state.outputs.contains_key(name));
         if !state.config.dock.enabled || self.manually_hidden || state.session_locked {
             return;
         }
-        let entries = build_dock_entries(state);
         for output in state.outputs.values() {
             let mag_target = if self.pointer_axis.contains_key(&output.name) {
                 1.0
@@ -139,22 +133,6 @@ impl DockExtension {
                 msp.snap(mag_target);
             } else {
                 msp.set_target(mag_target);
-            }
-
-            let hide_target = if self.should_hide_on_output(state, output, &entries) {
-                1.0
-            } else {
-                0.0
-            };
-            let hsp = self
-                .hide_springs
-                .entry(output.name.clone())
-                .or_insert_with(|| Spring::snappy(hide_target));
-            // A covered surface may not receive the frame callback needed to finish hiding.
-            if snap || hide_target > 0.0 {
-                hsp.snap(hide_target);
-            } else {
-                hsp.set_target(hide_target);
             }
         }
     }
@@ -232,25 +210,24 @@ impl DockExtension {
             {
                 continue;
             }
-            let hide_sp = self
-                .hide_springs
-                .get(&output.name)
-                .copied()
-                .unwrap_or_else(|| Spring::snappy(0.0));
             let mag_sp = self
                 .mag_springs
                 .get(&output.name)
                 .copied()
                 .unwrap_or_else(|| Spring::snappy(0.0));
             let ptr = self.pointer_axis.get(&output.name).copied();
-            let hidden_settled = hide_sp.is_settled() && hide_sp.value >= 0.99;
+            let hidden = self.should_hide_on_output(state, output, &entries);
 
-            if hidden_settled || self.revealed_outputs.contains(&output.name) {
+            if hidden {
+                // Wayland need not send Leave after the hovered panel is destroyed.
+                self.pointer_axis.remove(&output.name);
+            }
+            if hidden || self.revealed_outputs.contains(&output.name) {
                 self.cached_specs
                     .push(build_dock_trigger_strip(state, output, entries.len()));
             }
-            if !hidden_settled {
-                let spec = self.build_dock_surface(state, output, &entries, ptr, mag_sp, hide_sp);
+            if !hidden {
+                let spec = self.build_dock_surface(state, output, &entries, ptr, mag_sp);
                 self.cached_specs.push(spec);
             }
         }
@@ -270,7 +247,6 @@ impl DockExtension {
         entries: &[DockEntry],
         pointer_axis: Option<f32>,
         mag_sp: Spring,
-        hide_sp: Spring,
     ) -> SurfaceSpec {
         let dock = &state.config.dock;
         let colors = state.palette.for_mode(state.theme_mode);
@@ -300,10 +276,7 @@ impl DockExtension {
             BarPosition::Left => Anchor::LEFT,
             BarPosition::Right => Anchor::RIGHT,
         };
-        let shift = (hide_sp.value.clamp(0.0, 1.0)
-            * (depth + dock.margin_edge as f32 - 1.0).max(0.0))
-        .round() as i32;
-        let edge_m = dock.margin_edge - shift;
+        let edge_m = dock.margin_edge;
         let margin = match dock.position {
             BarPosition::Bottom => EdgeInsets {
                 bottom: edge_m,
@@ -497,7 +470,7 @@ impl DockExtension {
             border_width: 0.0,
             commands,
             hit_targets,
-            animating: !mag_sp.is_settled() || !hide_sp.is_settled(),
+            animating: !mag_sp.is_settled(),
             input_regions: Some(vec![panel_rect]),
             ime_cursor_rect: None,
             track_pointer_motion: true,
@@ -557,12 +530,6 @@ impl KazeExtension for DockExtension {
                 };
                 let mut changed = false;
                 if let Some(sp) = self.mag_springs.get_mut(out) {
-                    if !sp.is_settled() {
-                        sp.step(*dt_secs);
-                        changed = true;
-                    }
-                }
-                if let Some(sp) = self.hide_springs.get_mut(out) {
                     if !sp.is_settled() {
                         sp.step(*dt_secs);
                         changed = true;
@@ -642,7 +609,10 @@ impl KazeExtension for DockExtension {
                     self.pending_reveal.remove(out)
                         && !self.manually_hidden
                         && !ctx.state.session_locked
-                        && ctx.state.config.dock.enabled
+                        && self
+                            .cached_specs
+                            .iter()
+                            .any(|spec| spec.id.strip_prefix(DOCK_TRIGGER_PREFIX) == Some(out))
                         && self.revealed_outputs.insert(out.to_string())
                 } else if let Some(out) = id.strip_prefix(DOCK_HIDE_TIMER_PREFIX) {
                     self.revealed_outputs.remove(out)
@@ -1175,7 +1145,7 @@ fn build_dock_trigger_strip(state: &AppState, output: &OutputInfo, count: usize)
     };
     SurfaceSpec {
         id: format!("{DOCK_TRIGGER_PREFIX}{}", output.name),
-        namespace: format!("kaze-dock-trigger-{}", output.name),
+        namespace: format!("kaze-edge-trigger-{}", output.name),
         output: Some(output.name.clone()),
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::None,
@@ -1191,9 +1161,9 @@ fn build_dock_trigger_strip(state: &AppState, output: &OutputInfo, count: usize)
         commands: Vec::new(),
         hit_targets: Vec::new(),
         animating: false,
-        input_regions: None,
+        input_regions: Some(vec![Rect::new(0.0, 0.0, width as f32, height as f32)]),
         ime_cursor_rect: None,
-        track_pointer_motion: true,
+        track_pointer_motion: false,
     }
 }
 
@@ -1456,7 +1426,8 @@ mod tests {
             );
         }
         // No compositor frame is needed to unmap the covered panel.
-        assert_eq!(ext.surfaces()[0].namespace, "kaze-dock-trigger-DP-1");
+        assert_eq!(ext.surfaces().len(), 1);
+        assert_eq!(ext.surfaces()[0].namespace, "kaze-edge-trigger-DP-1");
         assert_eq!(ext.surfaces()[0].exclusive_zone, -1);
         assert!(!ext.surfaces()[0].animating);
 
@@ -1490,17 +1461,28 @@ mod tests {
             .surfaces()
             .iter()
             .any(|spec| spec.id == "dock:trigger:DP-1"));
+        let specs = ext.surfaces();
+        let panel = specs
+            .iter()
+            .find(|spec| spec.id == "dock:DP-1")
+            .expect("revealed panel");
+        assert_eq!(panel.margin.bottom, state.config.dock.margin_edge);
+        assert!(!panel.animating);
         let mut ctx = ShellContext::new(&mut state);
-        for _ in 0..90 {
-            ext.on_event(
-                &SystemEvent::FrameTick {
-                    surface_id: "dock:DP-1".into(),
-                    dt_secs: 1.0 / 60.0,
-                },
-                &mut ctx,
-            );
-        }
-        assert!(ext.surfaces().iter().all(|spec| !spec.animating));
+        ext.on_event(
+            &SystemEvent::PointerLeave {
+                surface_id: "dock:trigger:DP-1".into(),
+            },
+            &mut ctx,
+        );
+        ext.on_event(
+            &SystemEvent::TimerFired {
+                id: "dock:hide:DP-1".into(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(ext.surfaces().len(), 1);
+        assert_eq!(ext.surfaces()[0].id, "dock:trigger:DP-1");
     }
 
     #[test]

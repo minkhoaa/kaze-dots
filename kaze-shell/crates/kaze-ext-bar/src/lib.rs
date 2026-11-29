@@ -1637,7 +1637,12 @@ fn workspace_focus_index(state: &AppState, output_name: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn widget_horizontal_width(slot: &WidgetVisual, cell_h: f32, peek_factor: f32) -> (f32, f32) {
+fn widget_horizontal_width(
+    slot: &WidgetVisual,
+    cell_h: f32,
+    peek_factor: f32,
+    font_scale: f32,
+) -> (f32, f32) {
     if slot.is_spacer {
         return (10.0, 0.0);
     }
@@ -1647,7 +1652,8 @@ fn widget_horizontal_width(slot: &WidgetVisual, cell_h: f32, peek_factor: f32) -
     let has_symbol = slot.icon.is_some() || slot.image.is_some() || slot.monogram.is_some();
     let base_w = if has_symbol { cell_h.max(26.0) } else { 8.0 };
     let full_label_w = slot.label.as_deref().map_or(0.0, |t| {
-        (t.chars().count() as f32 * 7.1 + 8.0).clamp(18.0, 180.0)
+        let scale = font_scale.min(cell_h * 0.92 / 11.5);
+        (t.chars().count() as f32 * 7.1 * scale + 8.0).clamp(18.0, 180.0)
     });
     let shown_label_w = if slot.peek {
         full_label_w * peek_factor.clamp(0.0, 1.0)
@@ -2129,16 +2135,14 @@ fn build_bar_surface(
         let cell_h = (bh - pad * 2.0).max(16.0);
         let ws_w = cell_h.min(28.0);
 
-        let peek_factor_for = |slot: &WidgetVisual| -> f32 {
+        let metrics = |slot: &WidgetVisual| {
             let key = format!("{}|{}", bar.surface_id, slot.target_id);
-            peek_springs.get(&key).map_or(0.0, |s| s.value)
+            let peek = peek_springs.get(&key).map_or(0.0, |s| s.value);
+            widget_horizontal_width(slot, cell_h, peek, state.effective_font_scale)
         };
 
         // Start cluster
-        let start_metrics: Vec<(f32, f32)> = start_slots
-            .iter()
-            .map(|s| widget_horizontal_width(s, cell_h, peek_factor_for(s)))
-            .collect();
+        let start_metrics: Vec<_> = start_slots.iter().map(metrics).collect();
         let ws_total_w =
             workspaces.len() as f32 * ws_w + workspaces.len().saturating_sub(1) as f32 * spacing;
         let start_extra_w: f32 = start_metrics.iter().map(|(w, _)| *w + spacing).sum();
@@ -2197,12 +2201,9 @@ fn build_bar_surface(
         }
 
         // Center cluster
-        let center_metrics: Vec<(f32, f32)> = center_slots
-            .iter()
-            .map(|s| widget_horizontal_width(s, cell_h, peek_factor_for(s)))
-            .collect();
+        let center_metrics: Vec<_> = center_slots.iter().map(metrics).collect();
         let center_right = if center_slots.is_empty() {
-            let clock_w = 56.0;
+            let clock_w = 56.0 * state.effective_font_scale.min(cell_h * 0.92 / 12.0);
             let clock_rect = Rect::new((bw - clock_w) * 0.5, pad, clock_w, cell_h);
             if let Some(ref mut regs) = input_regions {
                 let pill = Rect::new(clock_rect.x - pad, 0.0, clock_w + pad * 2.0, bh);
@@ -2252,10 +2253,7 @@ fn build_bar_surface(
         };
 
         // End cluster
-        let end_metrics: Vec<(f32, f32)> = end_slots
-            .iter()
-            .map(|s| widget_horizontal_width(s, cell_h, peek_factor_for(s)))
-            .collect();
+        let end_metrics: Vec<_> = end_slots.iter().map(metrics).collect();
         let total_slots_w: f32 = end_metrics.iter().map(|(w, _)| *w).sum::<f32>()
             + (end_slots.len().saturating_sub(1)) as f32 * spacing;
         let mut slot_x = (bw - pad - bar.border_width - total_slots_w).max(center_right + 8.0);

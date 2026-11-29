@@ -1412,6 +1412,7 @@ fn parse_config_table(raw: &str) -> Result<toml::Table, toml::de::Error> {
             _ => {}
         }
     }
+    normalize_corners(&mut table);
     if let Some(lock) = table
         .get_mut("lockscreen")
         .and_then(toml::Value::as_table_mut)
@@ -1442,6 +1443,68 @@ fn parse_config_table(raw: &str) -> Result<toml::Table, toml::de::Error> {
         }
     }
     Ok(table)
+}
+
+fn normalize_corners(table: &mut toml::Table) {
+    let mut corners = toml::Table::new();
+    for (section, enabled, radius) in [
+        ("screen_corners", "screen_corners_enabled", true),
+        ("hot_corners", "hot_enabled", false),
+        ("corners", "hot_enabled", false),
+    ] {
+        match table.remove(section) {
+            Some(toml::Value::Table(mut fields)) => {
+                if let Some(value) = fields.remove("enabled") {
+                    fields.entry(enabled).or_insert(value);
+                }
+                if radius {
+                    if let Some(value) = fields.remove("radius") {
+                        fields.entry("screen_corners_radius").or_insert(value);
+                    }
+                }
+                merge_toml_tables(&mut corners, fields);
+            }
+            Some(value) => {
+                table.insert("corners".into(), value);
+                return;
+            }
+            None => {}
+        }
+    }
+    let dwell = corners.remove("dwell_ms");
+    let mut has_action = false;
+    for key in ["top_left", "top_right", "bottom_left", "bottom_right"] {
+        if let Some(toml::Value::String(ipc)) = corners.get_mut(key) {
+            let ipc = std::mem::take(ipc);
+            corners.insert(
+                key.into(),
+                toml::Table::from_iter([("ipc".into(), ipc.into())]).into(),
+            );
+        }
+        if let Some(fields) = corners.get_mut(key).and_then(toml::Value::as_table_mut) {
+            if let Some(value) = fields.remove("action") {
+                if !fields.contains_key("command") {
+                    fields.entry("ipc").or_insert(value);
+                }
+            }
+            has_action |= fields.contains_key("ipc") || fields.contains_key("command");
+        }
+        if let Some(dwell) = &dwell {
+            if let Some(fields) = corners
+                .entry(key)
+                .or_insert_with(|| toml::Table::new().into())
+                .as_table_mut()
+            {
+                fields.entry("dwell_ms").or_insert_with(|| dwell.clone());
+            }
+        }
+    }
+    if has_action {
+        corners.entry("hot_enabled").or_insert(true.into());
+    }
+    if !corners.is_empty() {
+        table.insert("corners".into(), corners.into());
+    }
 }
 
 fn enable_configured_calendar(table: &mut toml::Table) {
@@ -1992,6 +2055,42 @@ mod tests {
         assert_eq!(layered.lockscreen.grace_secs, 2);
         assert_eq!(layered.widget["world"].widget_type, "clock");
         assert_eq!(layered.widget["world"].format, "%T");
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn corner_aliases_merge_into_layer_two_and_share_dwell_defaults() {
+        let dir = std::env::temp_dir().join(format!("kaze-corner-config-{}", std::process::id()));
+        fs::create_dir(&dir).expect("isolated settings");
+        let base = dir.join("config.toml");
+        fs::write(
+            &base,
+            "[corners]\nhot_enabled = false\nscreen_corners_enabled = false\n",
+        )
+        .expect("base config");
+        let cfg = Config::with_settings(
+            &base,
+            Some(
+                r#"
+[hot_corners]
+dwell_ms = 275
+top_left = "cc-toggle"
+bottom_right = { action = "launcher-toggle", dwell_ms = 400 }
+[screen_corners]
+enabled = true
+radius = 14
+"#,
+            ),
+        )
+        .expect("corner settings")
+        .corners;
+        assert!(cfg.hot_enabled && cfg.screen_corners_enabled);
+        assert_eq!(cfg.screen_corners_radius, 14.0);
+        assert_eq!(cfg.top_left.ipc, "cc-toggle");
+        assert_eq!(cfg.top_left.dwell_ms, 275);
+        assert_eq!(cfg.bottom_right.ipc, "launcher-toggle");
+        assert_eq!(cfg.bottom_right.dwell_ms, 400);
+        assert!(cfg.top_right.ipc.is_empty());
         fs::remove_dir_all(dir).expect("cleanup");
     }
 

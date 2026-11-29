@@ -29,6 +29,17 @@ pub struct Source {
     pub fingerprint: [u8; 32],
 }
 
+impl Source {
+    pub fn revision(&self) -> String {
+        use std::fmt::Write;
+        let mut revision = String::with_capacity(64);
+        for byte in self.fingerprint {
+            let _ = write!(revision, "{byte:02x}");
+        }
+        revision
+    }
+}
+
 impl PluginStore {
     pub fn from_env() -> Result<Self, String> {
         Ok(Self::at(kaze_core::xdg_state_home()?.join("kaze/plugins")))

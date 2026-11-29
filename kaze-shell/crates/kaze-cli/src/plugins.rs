@@ -63,6 +63,7 @@ fn execute(args: &[String]) -> Result<String, String> {
                     let granted = grants.get(&id).cloned().unwrap_or_default();
                     let info = match source {
                         Ok(source) => PluginInfo {
+                            source_revision: Some(source.revision()),
                             version: source.manifest.version,
                             extension_points: source.manifest.extension_points,
                             permissions: source.manifest.permissions,
@@ -77,6 +78,7 @@ fn execute(args: &[String]) -> Result<String, String> {
                         Err(reason) => PluginInfo {
                             id,
                             version: String::new(),
+                            source_revision: None,
                             status: PluginStatus::Faulted { reason },
                             extension_points: BTreeSet::new(),
                             permissions: BTreeSet::new(),

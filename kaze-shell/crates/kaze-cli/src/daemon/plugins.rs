@@ -1,7 +1,7 @@
 use super::Daemon;
 use kaze_core::plugin::{valid_id, PluginInfo, PluginStatus, PluginUi};
-use kaze_core::{ShellAction, SystemEvent};
-use kaze_ipc::IpcResponse;
+use kaze_core::{NotificationUrgency, ShellAction, SystemEvent};
+use kaze_ipc::{IpcResponder, IpcResponse};
 use kaze_plugin_rt::{Command, Effect, Event, PluginStore};
 use kaze_sys::{PluginJob, SysCommand};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +16,8 @@ pub(super) struct Plugins {
     worker: Option<SyncSender<Command>>,
     refreshing: bool,
     pending_refresh: Option<Option<String>>,
+    reload_in_flight: bool,
+    reload_reply: Option<(String, IpcResponder)>,
     timers: BTreeMap<String, BTreeSet<String>>,
     jobs: BTreeMap<String, u64>,
     ticket: u64,
@@ -29,6 +31,8 @@ impl Plugins {
             worker: None,
             refreshing: false,
             pending_refresh: None,
+            reload_in_flight: false,
+            reload_reply: None,
             timers: BTreeMap::new(),
             jobs: BTreeMap::new(),
             ticket: 0,
@@ -54,13 +58,15 @@ impl Daemon {
             self.plugins.queue_refresh(reload);
             return Ok(());
         }
-        let reload = reload.or_else(|| self.plugins.pending_refresh.take().flatten());
+        let reload = reload.or(self.plugins.pending_refresh.take().flatten());
+        let explicit = reload.is_some();
         if self.plugins.worker.is_none() {
             if let Some(event) = kaze_plugin_rt::snapshot_parked(
                 &store,
                 self.state.config.plugins.enabled,
                 self.state.offline_mode,
             )? {
+                self.plugins.reload_in_flight = explicit;
                 self.accept_plugin_event(event);
                 return Ok(());
             }
@@ -78,6 +84,7 @@ impl Daemon {
         match worker.try_send(command) {
             Ok(()) => {
                 self.plugins.refreshing = true;
+                self.plugins.reload_in_flight = explicit;
                 Ok(())
             }
             Err(TrySendError::Full(Command::Refresh { reload, .. })) => {
@@ -107,10 +114,7 @@ impl Daemon {
 
     pub(super) fn plugin_timer(&mut self, id: &str) {
         if id == REFRESH {
-            let reload = self.plugins.pending_refresh.take().flatten();
-            if let Err(error) = self.refresh_plugins(reload) {
-                eprintln!("kaze-shell: plugins: {error}");
-            }
+            self.finish_pending_plugin_refresh();
         } else if let Some((plugin, name)) = id
             .strip_prefix("plugin:")
             .and_then(|value| value.split_once(':'))
@@ -257,10 +261,23 @@ impl Daemon {
                 if changed || reloaded {
                     self.dispatch_system_event(SystemEvent::PluginsChanged);
                 }
-                if let Some(reload) = self.plugins.pending_refresh.take() {
-                    if let Err(error) = self.refresh_plugins(reload) {
-                        eprintln!("kaze-shell: plugins: {error}");
-                    }
+                let reload_reply = if std::mem::take(&mut self.plugins.reload_in_flight) {
+                    self.plugins.reload_reply.take()
+                } else {
+                    None
+                };
+                if let Some((id, responder)) = reload_reply {
+                    let response = match self.state.plugin_info.get(&id).map(|info| &info.status) {
+                        Some(PluginStatus::Faulted { reason }) => IpcResponse::err(reason),
+                        None if id != "all" => {
+                            IpcResponse::err(format!("plugin {id} is not installed"))
+                        }
+                        _ => IpcResponse::ok(format!("reloaded {id}")),
+                    };
+                    responder.send(&response);
+                }
+                if self.plugins.pending_refresh.is_some() {
+                    self.finish_pending_plugin_refresh();
                 }
             }
             Event::Updated {
@@ -297,6 +314,7 @@ impl Daemon {
                 self.plugins.worker = None;
                 self.plugins.refreshing = false;
                 self.plugins.pending_refresh = None;
+                self.fail_plugin_refresh(&error);
                 let ids: Vec<_> = self.state.plugin_ui.keys().cloned().collect();
                 for id in ids {
                     self.clean_plugin(&id);
@@ -313,14 +331,41 @@ impl Daemon {
         }
     }
 
+    fn finish_pending_plugin_refresh(&mut self) {
+        if let Err(error) = self.refresh_plugins(None) {
+            self.fail_plugin_refresh(&error);
+            eprintln!("kaze-shell: plugins: {error}");
+        }
+    }
+
+    fn fail_plugin_refresh(&mut self, error: &str) {
+        self.plugins.reload_in_flight = false;
+        if let Some((_, responder)) = self.plugins.reload_reply.take() {
+            responder.send(&IpcResponse::err(error));
+        }
+    }
+
     fn warn_plugin(&mut self, id: String, reason: String) {
         eprintln!("kaze-shell: plugin {id} faulted: {reason}");
-        self.execute_actions(vec![ShellAction::SendNotification {
-            app_name: "kaze-plugins".into(),
-            summary: format!("Plugin {id} stopped"),
-            body: reason,
-            transient: true,
-        }]);
+        let item = plugin_fault_alert(&mut self.next_internal_notification_id, &id, reason);
+        self.dispatch_system_event(SystemEvent::NotificationReceived(item));
+    }
+
+    pub(super) fn reload_plugin_ipc(&mut self, args: &[String], responder: IpcResponder) {
+        let [id] = args else {
+            responder.send(&IpcResponse::err("usage: plugin reload <id|all>"));
+            return;
+        };
+        if !valid_id(id) || self.plugins.reload_reply.is_some() {
+            responder.send(&IpcResponse::err(
+                "invalid plugin ID or reload already pending",
+            ));
+            return;
+        }
+        self.plugins.reload_reply = Some((id.clone(), responder));
+        if let Err(error) = self.refresh_plugins(Some(id.clone())) {
+            self.fail_plugin_refresh(&error);
+        }
     }
 
     pub(super) fn plugin_ipc(&mut self, cmd: &str, args: &[String]) -> IpcResponse {
@@ -332,15 +377,6 @@ impl Daemon {
             "plugins-refresh" => self
                 .refresh_plugins(None)
                 .map_or_else(IpcResponse::err, |()| IpcResponse::ok("queued")),
-            "plugins-reload" => match args {
-                [id] if (id == "all" || self.state.plugin_info.contains_key(id))
-                    && valid_id(id) =>
-                {
-                    self.refresh_plugins(Some(id.clone()))
-                        .map_or_else(IpcResponse::err, |()| IpcResponse::ok("queued"))
-                }
-                _ => IpcResponse::err("usage: plugin reload <id|all>"),
-            },
             "plugin" => match args {
                 [id, action, args @ ..]
                     if self.state.plugin_ui.contains_key(id)
@@ -360,6 +396,19 @@ impl Daemon {
             _ => IpcResponse::err("unknown plugin command"),
         }
     }
+}
+
+fn plugin_fault_alert(next_id: &mut u32, id: &str, reason: String) -> kaze_core::NotificationItem {
+    let mut alert = super::internal_notification(
+        next_id,
+        "kaze-plugins".into(),
+        format!("Plugin {id} stopped"),
+        reason,
+        false,
+    );
+    // Isolation is actionable: keep it in history and out of the Island's transient slot.
+    alert.urgency = NotificationUrgency::Critical;
+    alert
 }
 
 fn apply_snapshot_state(
@@ -403,12 +452,32 @@ mod tests {
     }
 
     #[test]
+    fn plugin_fault_alert_stays_visible_in_island_mode() {
+        use kaze_core::{AppState, KazeExtension, LayoutPreset, ShellContext};
+        let mut state = AppState::new(Default::default());
+        state.layout_preset = LayoutPreset::Island;
+        assert!(state.island_absorbs_notify());
+        let mut notify = kaze_ext_notify::NotifyExtension::new();
+        let item = plugin_fault_alert(&mut 0, "flaky", "boom".into());
+        notify.on_event(
+            &SystemEvent::NotificationReceived(item),
+            &mut ShellContext::new(&mut state),
+        );
+        assert!(!notify.surfaces().is_empty());
+        assert_eq!(
+            state.notification_history[0].summary,
+            "Plugin flaky stopped"
+        );
+    }
+
+    #[test]
     fn snapshot_only_reports_changes_when_ui_or_info_differs() {
         let mut ui = BTreeMap::new();
         let mut info = BTreeMap::new();
         let sample_info = || PluginInfo {
             id: "sample".into(),
             version: "1.0".into(),
+            source_revision: None,
             status: PluginStatus::Disabled,
             extension_points: BTreeSet::new(),
             permissions: BTreeSet::new(),

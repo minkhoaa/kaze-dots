@@ -162,6 +162,7 @@ impl EventStream for HyprEventStream {
                     workspace_name,
                 } => updates.push(Update::FocusedMonitor(monitor, workspace_name.parse().ok())),
                 HyprEvent::WindowChanged
+                | HyprEvent::WindowGeometryChanged
                 | HyprEvent::Fullscreen { .. }
                 | HyprEvent::ActiveWindow { .. }
                 | HyprEvent::ActiveWindowV2 { .. } => windows = true,
@@ -210,6 +211,11 @@ mod tests {
         assert!(matches!(EventStream::read_events(&mut stream)?.as_deref(),
             Some([Update::Resync, Update::KeyboardLayout(name), Update::LockKeysChanged])
             if name == "English (US, intl.)"));
+        writer.write_all(b"resizewindow>>abc\nactivewindowv2>>abc\nfullscreen>>1\n")?;
+        assert!(matches!(
+            EventStream::read_events(&mut stream)?.as_deref(),
+            Some([Update::Windows])
+        ));
         std::fs::remove_file(path)?;
         Ok(())
     }
