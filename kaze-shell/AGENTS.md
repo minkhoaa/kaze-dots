@@ -28,9 +28,11 @@
   Polkit queues requests in the service coordinator; cancel only that request's socket or owned child.
   The system authority receives its response from the privileged helper. An explicit local
   `DBUS_SYSTEM_BUS_ADDRESS` with a same-UID non-root authority uses a short-lived PAM worker for
-  that UID only, and sends Response2 on that bus after PAM succeeds. The protocol test uses a private
-  `dbus-daemon` and a simulated PAM worker. Audio reconnects via EOF, bounded backoff and shared socket
-  notifications, including replacement of the PipeWire core behind a live Pulse listener.
+  that UID only, and sends Response2 on that bus after PAM succeeds. Requests with no usable identity
+  can be cancelled in the modal, but never start a helper. The protocol test uses a private `dbus-daemon`
+  and a simulated PAM worker. Audio reconnects via EOF, bounded backoff and shared socket notifications,
+  including replacement of the PipeWire core behind a live Pulse listener. Keep the last known volume
+  for the same sink across reconnects so a change in the first recovered snapshot can trigger the OSD.
 - [Weather](crates/kaze-sys/src/weather.rs) and [calendar](crates/kaze-sys/src/calendar.rs) use the
   existing system-service runtime. Calendar source lists enable it unless `[calendar].enabled` is
   explicitly false. `reload` and opening the Calendar tab refresh configured sources without replacing
@@ -44,7 +46,7 @@
 - Keep a `SlotPool` per managed surface in the [UI backend](crates/kaze-ui/src/lib.rs).
   Keep layout and hit testing in logical coordinates; scale buffer dimensions and damage in pixels.
 - Draw configured, dirty surfaces. Drive animation with frame callbacks and stop requesting frames at rest.
-  The lock shake has a bounded fallback while active for compositors that withhold session-lock frame callbacks.
+  The lock shake uses a bounded timer because compositors can withhold session-lock frame callbacks.
 - On close or output removal, stop its frame clock, clear input references and drop the surface and pool.
   Check retained PSS after repeated popup or hotplug cycles, not just after the first draw.
 - [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.

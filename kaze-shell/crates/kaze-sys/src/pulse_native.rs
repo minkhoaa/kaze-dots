@@ -964,6 +964,8 @@ async fn observe_audio(
 ) {
     let mut retry = Some(FIRST_RETRY);
     let mut spectrum = SpectrumMonitor::default();
+    // A change during reconnect may already be in the first usable snapshot.
+    let mut last_volume = None;
     loop {
         let connection = tokio::time::timeout(REQUEST_TIMEOUT, async {
             let mut conn = PulseConn::connect_at(socket).await?;
@@ -977,7 +979,7 @@ async fn observe_audio(
             let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
             let _ = event_tx.send(SystemEvent::AudioChanged {
                 state: state.clone(),
-                trigger_osd: None,
+                trigger_osd: volume_osd(&mut last_volume, &state),
             });
             let mut last_state = state;
 
@@ -999,7 +1001,8 @@ async fn observe_audio(
                         let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
                         spectrum.set_sink(Some(&st.sink_name), &event_tx);
                         if last_state != st {
-                            let trigger = compute_osd_trigger(&last_state, &st);
+                            let trigger = volume_osd(&mut last_volume, &st)
+                                .or_else(|| mic_osd(&last_state, &st));
                             let _ = event_tx.send(SystemEvent::AudioChanged {
                                 state: st.clone(), trigger_osd: trigger,
                             });
@@ -1061,6 +1064,8 @@ async fn observe_audio(
                         sink_channels = ch;
                         let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
                         spectrum.set_sink(Some(&st.sink_name), &event_tx);
+                        // Shell commands have their own explicit OSD policy.
+                        let _ = volume_osd(&mut last_volume, &st);
                         let trigger = match cmd {
                             AudioCmd::StepVolume(_) | AudioCmd::SetVolume(_) | AudioCmd::ToggleMute if st.available => Some(OsdKind::Volume),
                             AudioCmd::ToggleMicMute if !st.source_name.is_empty() => Some(OsdKind::Mic),
@@ -1157,22 +1162,23 @@ pub fn compute_spectrum_bars(samples: &[i16], n_bars: usize) -> Vec<u8> {
     bars
 }
 
-fn compute_osd_trigger(prev: &AudioState, next: &AudioState) -> Option<OsdKind> {
-    if prev.available
-        && next.available
-        && prev.sink_name == next.sink_name
-        && !next.sink_name.is_empty()
-        && (prev.volume_pct != next.volume_pct || prev.muted != next.muted)
-    {
-        Some(OsdKind::Volume)
-    } else if prev.source_name == next.source_name
-        && !next.source_name.is_empty()
-        && prev.mic_muted != next.mic_muted
-    {
-        Some(OsdKind::Mic)
-    } else {
-        None
+fn volume_osd(last: &mut Option<(String, u8, bool)>, state: &AudioState) -> Option<OsdKind> {
+    if !state.available {
+        return None;
     }
+    let previous = last.replace((state.sink_name.clone(), state.volume_pct, state.muted));
+    previous
+        .is_some_and(|(name, volume, muted)| {
+            name == state.sink_name && (volume != state.volume_pct || muted != state.muted)
+        })
+        .then_some(OsdKind::Volume)
+}
+
+fn mic_osd(prev: &AudioState, next: &AudioState) -> Option<OsdKind> {
+    (prev.source_name == next.source_name
+        && !next.source_name.is_empty()
+        && prev.mic_muted != next.mic_muted)
+        .then_some(OsdKind::Mic)
 }
 
 #[cfg(test)]
@@ -1200,6 +1206,7 @@ mod tests {
     async fn serve_test_sink(
         stream: UnixStream,
         mut volume: u8,
+        index: u32,
         mut changes: mpsc::UnboundedReceiver<u8>,
         subscribed: oneshot::Sender<()>,
     ) {
@@ -1218,7 +1225,7 @@ mod tests {
                     w.put_u32(66); // SUBSCRIBE_EVENT
                     w.put_u32(u32::MAX);
                     w.put_u32(0x10); // sink CHANGE
-                    w.put_u32(1);
+                    w.put_u32(index);
                     conn.send_packet(&w.finish()).await.expect("notify sink change");
                     continue;
                 }
@@ -1242,7 +1249,7 @@ mod tests {
                     w.put_null_string();
                 }
                 21 => {
-                    w.put_u32(1);
+                    w.put_u32(index);
                     w.put_string("test-sink");
                     w.put_string("Test Sink");
                     w.put_sample_spec(3, 2, 48_000);
@@ -1296,9 +1303,10 @@ mod tests {
             .await
             .expect("first connects")
             .expect("first accepts");
-        let server = tokio::spawn(serve_test_sink(stream, 35, rx, sub_tx));
+        let server = tokio::spawn(serve_test_sink(stream, 35, 1, rx, sub_tx));
         sub_rx.await.expect("first subscribes");
-        assert_eq!(audio_event(&ev_rx).await.0.volume_pct, 35);
+        let (initial, osd) = audio_event(&ev_rx).await;
+        assert_eq!((initial.volume_pct, osd), (35, None));
         drop(changes);
         drop(first);
         fs::remove_file(&socket).expect("remove original socket");
@@ -1313,10 +1321,10 @@ mod tests {
             .expect("replacement accepts");
         let (changes, rx) = mpsc::unbounded_channel();
         let (sub_tx, sub_rx) = oneshot::channel();
-        let server = tokio::spawn(serve_test_sink(stream, 50, rx, sub_tx));
+        let server = tokio::spawn(serve_test_sink(stream, 50, 17, rx, sub_tx));
         sub_rx.await.expect("replacement subscribes");
         let (initial, osd) = audio_event(&ev_rx).await;
-        assert_eq!((initial.volume_pct, osd), (50, None));
+        assert_eq!((initial.volume_pct, osd), (50, Some(OsdKind::Volume)));
         changes.send(64).expect("change sink volume");
         let (next, osd) = audio_event(&ev_rx).await;
         assert_eq!((next.volume_pct, osd), (64, Some(OsdKind::Volume)));
@@ -1333,7 +1341,7 @@ mod tests {
             .expect("same listener accepts");
         let (changes, rx) = mpsc::unbounded_channel();
         let (sub_tx, sub_rx) = oneshot::channel();
-        let server = tokio::spawn(serve_test_sink(stream, 64, rx, sub_tx));
+        let server = tokio::spawn(serve_test_sink(stream, 64, 21, rx, sub_tx));
         sub_rx.await.expect("subscribe again");
         assert_eq!(audio_event(&ev_rx).await.1, None);
         changes

@@ -164,11 +164,13 @@ impl PolkitExtension {
             max_lines: 2,
         });
 
-        let user = Self::current_user(sess).unwrap_or_default();
-        let id_label = if sess.request.identities.len() > 1 {
-            format!("{user}  ▾  ({})", sess.request.action_id)
-        } else {
-            format!("{user}  •  {}", sess.request.action_id)
+        let user = Self::current_user(sess);
+        let id_label = match user {
+            Some(user) if sess.request.identities.len() > 1 => {
+                format!("{user}  ▾  ({})", sess.request.action_id)
+            }
+            Some(user) => format!("{user}  •  {}", sess.request.action_id),
+            None => sess.request.action_id.clone(),
         };
         let id_rect = Rect::new(22.0, 96.0, w - 44.0, 26.0);
         commands.push(PaintCmd::RoundedRect {
@@ -194,12 +196,14 @@ impl PolkitExtension {
             });
         }
 
+        // A helper can report PAM_ERROR_MSG before it finishes handling the attempt.
+        let error = sess.error.as_ref().filter(|_| !sess.submitting);
         let input_rect = Rect::new(22.0, 134.0, w - 44.0, 40.0);
         commands.push(PaintCmd::RoundedRect {
             rect: input_rect,
             radius: 10.0,
             fill: Some(surface_alt),
-            stroke: Some(if sess.error.is_some() { urgent } else { border }),
+            stroke: Some(if error.is_some() { urgent } else { border }),
             stroke_width: 1.5,
         });
 
@@ -232,7 +236,7 @@ impl PolkitExtension {
             size: 14.0,
         });
 
-        if let Some(ref err) = sess.error {
+        if let Some(err) = error {
             commands.push(PaintCmd::RichText {
                 rect: Rect::new(22.0, 182.0, w - 44.0, 32.0),
                 text: err.clone(),
@@ -274,23 +278,25 @@ impl PolkitExtension {
         commands.push(PaintCmd::RoundedRect {
             rect: ok_rect,
             radius: 8.0,
-            fill: Some(accent),
+            fill: Some(if user.is_some() { accent } else { surface_alt }),
             stroke: None,
             stroke_width: 0.0,
         });
         commands.push(PaintCmd::RichText {
             rect: ok_rect,
             text: t(loc, I18nKey::PolkitAuthenticate).to_string(),
-            color: on_accent,
+            color: if user.is_some() { on_accent } else { muted },
             size: 13.0,
             bold: true,
             align: TextAlign::Center,
             max_lines: 1,
         });
-        hit_targets.push(HitTarget {
-            rect: ok_rect,
-            id: "polkit:auth".into(),
-        });
+        if user.is_some() {
+            hit_targets.push(HitTarget {
+                rect: ok_rect,
+                id: "polkit:auth".into(),
+            });
+        }
 
         self.cached_spec = Some(SurfaceSpec {
             id: SURFACE_ID.into(),
@@ -327,15 +333,22 @@ impl KazeExtension for PolkitExtension {
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         match event {
             SystemEvent::PolkitBegin(req) => {
-                if req.identities.is_empty() || self.active.is_some() {
+                if self.active.is_some() {
                     return DirtyFlags::NONE;
                 }
                 self.active = Some(PolkitSessionState {
                     request: req.clone(),
                     selected_identity: 0,
-                    prompt: t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).into(),
+                    prompt: if req.identities.is_empty() {
+                        String::new()
+                    } else {
+                        t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).into()
+                    },
                     echo: false,
-                    error: None,
+                    error: req
+                        .identities
+                        .is_empty()
+                        .then(|| "No usable authentication identity".into()),
                     submitting: false,
                 });
                 self.rebuild(ctx.state);
@@ -414,7 +427,11 @@ impl KazeExtension for PolkitExtension {
                 if key.keysym == KEY_TAB {
                     return self.next_identity(ctx);
                 }
-                if self.active.as_ref().is_none_or(|s| s.submitting) {
+                if self
+                    .active
+                    .as_ref()
+                    .is_none_or(|s| s.submitting || Self::current_user(s).is_none())
+                {
                     return DirtyFlags::NONE;
                 }
                 match self.input.handle_key(key, &ctx.state.config.input.keybinds) {
@@ -527,42 +544,71 @@ mod tests {
         assert!(ext.surfaces().is_empty());
     }
 
+    fn type_key(keysym: u32, utf8: Option<&str>) -> SystemEvent {
+        SystemEvent::KeyInput {
+            surface_id: SURFACE_ID.into(),
+            key: KeyEvent {
+                keysym,
+                utf8: utf8.map(str::to_owned),
+                modifiers: KeyModifiers::default(),
+                pressed: true,
+            },
+        }
+    }
+
+    #[test]
+    fn unavailable_identity_opens_a_cancellable_modal_without_accepting_credentials() {
+        let mut state = AppState::new(Config::default());
+        let mut ext = PolkitExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        let mut request = make_req("unavailable");
+        request.identities.clear();
+        ext.on_event(&SystemEvent::PolkitBegin(request), &mut ctx);
+        assert_eq!(ext.active_cookie(), Some("unavailable"));
+        assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd,
+            PaintCmd::RichText { text, .. } if text == "No usable authentication identity"
+        )));
+        ext.on_event(&type_key('x' as u32, Some("x")), &mut ctx);
+        ext.on_event(&type_key(0xff0d, None), &mut ctx);
+        assert!(ext.input.text.is_empty());
+        assert!(ctx.actions.is_empty());
+        ext.on_event(&type_key(0xff1b, None), &mut ctx);
+        assert!(ctx.actions.contains(&ShellAction::PolkitCancel {
+            cookie: "unavailable".into(),
+        }));
+        assert!(ext.surfaces().is_empty());
+    }
+
     #[test]
     fn wrong_password_keeps_modal_open_for_retry_and_clears_input() {
         let mut state = AppState::new(Config::default());
         let mut ext = PolkitExtension::new();
         let mut ctx = ShellContext::new(&mut state);
         ext.on_event(&SystemEvent::PolkitBegin(make_req("c1")), &mut ctx);
-        ext.on_event(
-            &SystemEvent::KeyInput {
-                surface_id: SURFACE_ID.into(),
-                key: KeyEvent {
-                    keysym: 'x' as u32,
-                    utf8: Some("x".into()),
-                    modifiers: KeyModifiers::default(),
-                    pressed: true,
-                },
-            },
-            &mut ctx,
-        );
-        ext.on_event(
-            &SystemEvent::KeyInput {
-                surface_id: SURFACE_ID.into(),
-                key: KeyEvent {
-                    keysym: 0xff0d,
-                    utf8: None,
-                    modifiers: KeyModifiers::default(),
-                    pressed: true,
-                },
-            },
-            &mut ctx,
-        );
+        ext.on_event(&type_key('x' as u32, Some("x")), &mut ctx);
+        ext.on_event(&type_key(0xff0d, None), &mut ctx);
         assert!(ext.input.text.is_empty());
         assert!(ctx.actions.iter().any(|a| matches!(
             a,
             ShellAction::PolkitSubmitPassword { cookie, .. } if cookie == "c1"
         )));
 
+        let expected = "Incorrect password";
+        ext.on_event(
+            &SystemEvent::PolkitError {
+                cookie: "c1".into(),
+                message: expected.into(),
+            },
+            &mut ctx,
+        );
+        let shows_error = |ext: &PolkitExtension| {
+            ext.surfaces()[0].commands.iter().any(|cmd| {
+                matches!(cmd,
+                    PaintCmd::RichText { text, .. } if text == expected
+                )
+            })
+        };
+        assert!(!shows_error(&ext));
         ext.on_event(
             &SystemEvent::PolkitComplete {
                 cookie: "c1".into(),
@@ -571,10 +617,18 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(ext.active_cookie(), Some("c1"));
-        let expected = t(ctx.state.locale, I18nKey::LockWrongPassword);
-        assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd,
-            PaintCmd::RichText { text, .. } if text == expected
-        )));
+        assert!(shows_error(&ext));
         assert!(ext.input.text.is_empty());
+        assert_eq!(
+            ext.surfaces()[0].keyboard_interactivity,
+            KeyboardMode::Exclusive
+        );
+        ext.on_event(&type_key('y' as u32, Some("y")), &mut ctx);
+        ext.on_event(&type_key(0xff0d, None), &mut ctx);
+        assert!(
+            matches!(ctx.actions.last(), Some(ShellAction::PolkitSubmitPassword {
+            cookie, password, ..
+        }) if cookie == "c1" && password == "y")
+        );
     }
 }
