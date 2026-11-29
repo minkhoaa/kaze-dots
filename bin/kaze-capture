@@ -1,14 +1,13 @@
 #!/usr/bin/env lua
 
-local dir = arg[0]:match("^(.*)/[^/]+$") or "."
-local data = os.getenv("XDG_DATA_HOME")
-if not data or data == "" then data = (os.getenv("HOME") or "") .. "/.local/share" end
-package.path = dir .. "/../lua/?.lua;" .. data .. "/kaze-dots/lua/?.lua;" .. package.path
-local fs = require("kaze.fs")
+-- This launcher also runs with isolated XDG directories and no installed Lua modules.
+local function quote(value)
+    return "'" .. value:gsub("'", "'\\''") .. "'"
+end
 
--- Prefer the companion binary so a PATH entry from another install cannot shadow it.
-local sibling = fs.shell_quote(dir .. "/kaze-shell")
-local command = { "shell=kaze-shell; if [ -x " .. sibling .. " ]; then shell=" .. sibling
-    .. "; fi; exec \"$shell\" capture" }
-for _, value in ipairs(arg) do command[#command + 1] = fs.shell_quote(value) end
-os.exit(fs.exit_status(os.execute(table.concat(command, " "))))
+local dir = arg[0]:match("^(.*)/[^/]+$") or "."
+local command = { "shell=kaze-shell; command -v kaze-shell >/dev/null || shell="
+    .. quote(dir .. "/kaze-shell") .. "; exec \"$shell\" capture" }
+for _, value in ipairs(arg) do command[#command + 1] = quote(value) end
+local _, reason, status = os.execute(table.concat(command, " "))
+os.exit(reason == "signal" and 128 + status or status)

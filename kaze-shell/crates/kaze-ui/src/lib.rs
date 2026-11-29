@@ -1617,16 +1617,20 @@ impl PointerHandler for UiState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _pointer: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
         for event in events {
             match event.kind {
-                PointerEventKind::Enter { .. } => {
+                PointerEventKind::Enter { serial } => {
                     let obj = event.surface.id();
                     self.pointer_surface = Some(obj.clone());
                     self.pointer_pos = event.position;
                     if let Some(surf_id) = self.surface_key_by_obj.get(&obj) {
+                        if surf_id.starts_with(kaze_core::surface::PICKER_CURSOR_GUARD_PREFIX) {
+                            // Hide software cursors before the daemon sends the screencopy request.
+                            pointer.set_cursor(serial, None, 0, 0);
+                        }
                         self.pending_events.push(SystemEvent::PointerEnter {
                             surface_id: surf_id.clone(),
                             x: event.position.0 as f32,

@@ -5,6 +5,8 @@ pub mod editor;
 
 use color_picker::{format_color, ColorFormat};
 use editor::{default_screenshot_path, AnnotationCanvas, ToolKind};
+use kaze_core::compositor::CompositorKind;
+use kaze_core::surface::PICKER_CURSOR_GUARD_PREFIX;
 use kaze_core::text_input::{TextInputOutcome, TextInputState};
 use kaze_core::{
     t, Anchor, AppState, CapturedOutputFrame, Color, DirtyFlags, EdgeInsets, HitTarget, I18nKey,
@@ -18,6 +20,7 @@ use std::sync::Arc;
 const SURFACE_REGION: &str = "capture:region";
 const SURFACE_EDITOR: &str = "capture:editor";
 const PICKER_PREFIX: &str = "picker:output:";
+const PICKER_CURSOR_TIMEOUT: &str = "capture:picker-cursor-timeout";
 
 const KEY_ESCAPE: u32 = 0xff1b;
 const KEY_TAB: u32 = 0xff09;
@@ -41,6 +44,7 @@ enum PendingCaptureMode {
     Window,
     ColorPicker {
         format: ColorFormat,
+        waiting_for_cursor: bool,
     },
 }
 
@@ -126,7 +130,18 @@ impl CaptureExtension {
         if matches!(self.ui, ActiveCaptureUi::None) && self.pending_req.is_none() {
             return DirtyFlags::NONE;
         }
-        self.pending_req = None;
+        if let Some((
+            _,
+            PendingCaptureMode::ColorPicker {
+                waiting_for_cursor: true,
+                ..
+            },
+        )) = self.pending_req.take()
+        {
+            ctx.push_action(ShellAction::CancelTimer {
+                id: PICKER_CURSOR_TIMEOUT.into(),
+            });
+        }
         self.ui = ActiveCaptureUi::None;
         self.cached_specs.clear();
         self.cached_specs.shrink_to_fit();
@@ -181,8 +196,8 @@ impl CaptureExtension {
         DirtyFlags::CAPTURE
     }
 
-    fn start_capture(&mut self, mode: PendingCaptureMode, ctx: &mut ShellContext) -> IpcResult {
-        let dirty = self.close_editor(ctx);
+    fn start_capture(&mut self, mut mode: PendingCaptureMode, ctx: &mut ShellContext) -> IpcResult {
+        let mut dirty = self.close_editor(ctx);
         if !dirty.is_empty() {
             // Unmap the previous picker or editor before sampling the compositor again.
             ctx.push_action(ShellAction::SyncSurfaces);
@@ -203,16 +218,73 @@ impl CaptureExtension {
             PendingCaptureMode::Region { .. } | PendingCaptureMode::Window => focused_output(),
             PendingCaptureMode::Full { .. } | PendingCaptureMode::ColorPicker { .. } => None,
         };
+        if let PendingCaptureMode::ColorPicker {
+            waiting_for_cursor, ..
+        } = &mut mode
+        {
+            if ctx.state.compositor == CompositorKind::Hyprland {
+                // Hyprland can leave a software cursor in the render despite overlay_cursor=0.
+                self.cached_specs.extend(
+                    ctx.state
+                        .outputs
+                        .keys()
+                        .filter(|name| *name != "kaze-share")
+                        .map(|name| SurfaceSpec {
+                            id: format!("{PICKER_CURSOR_GUARD_PREFIX}{name}"),
+                            namespace: "kaze-capture-cursor-guard".into(),
+                            keyboard_interactivity: KeyboardMode::OnDemand,
+                            ..picker_surface(name)
+                        }),
+                );
+                *waiting_for_cursor = !self.cached_specs.is_empty();
+            }
+        }
+        if matches!(
+            mode,
+            PendingCaptureMode::ColorPicker {
+                waiting_for_cursor: true,
+                ..
+            }
+        ) {
+            // No pointer enter if the seat has no pointer or it is on an excluded output.
+            ctx.push_action(ShellAction::ScheduleTimer {
+                id: PICKER_CURSOR_TIMEOUT.into(),
+                after_ms: 150,
+            });
+            dirty |= DirtyFlags::CAPTURE;
+        } else {
+            ctx.push_action(ShellAction::RequestScreencopy {
+                request_id: req_id,
+                output,
+            });
+        }
         self.pending_req = Some((req_id, mode));
-        ctx.push_action(ShellAction::RequestScreencopy {
-            request_id: req_id,
-            output,
-        });
         IpcResult::Handled {
             ok: true,
             message: format!("requested screencopy {req_id}"),
             dirty,
         }
+    }
+
+    fn request_picker_pixels(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
+        if let Some((
+            request_id,
+            PendingCaptureMode::ColorPicker {
+                waiting_for_cursor, ..
+            },
+        )) = &mut self.pending_req
+        {
+            if std::mem::take(waiting_for_cursor) {
+                ctx.push_action(ShellAction::CancelTimer {
+                    id: PICKER_CURSOR_TIMEOUT.into(),
+                });
+                ctx.push_action(ShellAction::RequestScreencopy {
+                    request_id: *request_id,
+                    output: None,
+                });
+            }
+        }
+        DirtyFlags::NONE
     }
 
     fn focused_frame<'a>(
@@ -580,29 +652,15 @@ impl CaptureExtension {
                         ]);
                     }
                     self.cached_specs.push(SurfaceSpec {
-                        id: format!("{PICKER_PREFIX}{}", frame.output_name),
-                        namespace: "kaze-color-picker".into(),
-                        output: Some(frame.output_name.clone()),
-                        layer: Layer::Overlay,
-                        keyboard_interactivity: KeyboardMode::Exclusive,
-                        anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                        exclusive_zone: -1,
                         width: w,
                         height: h,
-                        margin: EdgeInsets::default(),
-                        corner_radius: 0.0,
-                        background: Color::TRANSPARENT,
-                        border_color: Color::TRANSPARENT,
-                        border_width: 0.0,
                         commands,
                         hit_targets: vec![HitTarget {
                             rect: Rect::new(0.0, 0.0, lw, lh),
                             id: "picker:canvas".into(),
                         }],
-                        animating: false,
-                        input_regions: None,
-                        ime_cursor_rect: None,
                         track_pointer_motion: true,
+                        ..picker_surface(&frame.output_name)
                     });
                 }
             }
@@ -815,6 +873,31 @@ fn editor_point(canvas: &AnnotationCanvas, state: &AppState, x: f32, y: f32) -> 
     )
 }
 
+fn picker_surface(output: &str) -> SurfaceSpec {
+    SurfaceSpec {
+        id: format!("{PICKER_PREFIX}{output}"),
+        namespace: "kaze-color-picker".into(),
+        output: Some(output.into()),
+        layer: Layer::Overlay,
+        keyboard_interactivity: KeyboardMode::Exclusive,
+        anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+        exclusive_zone: -1,
+        width: 0,
+        height: 0,
+        margin: EdgeInsets::default(),
+        corner_radius: 0.0,
+        background: Color::TRANSPARENT,
+        border_color: Color::TRANSPARENT,
+        border_width: 0.0,
+        commands: Vec::new(),
+        hit_targets: Vec::new(),
+        animating: false,
+        input_regions: None,
+        ime_cursor_rect: None,
+        track_pointer_motion: false,
+    }
+}
+
 fn rgba_to_premul_arc(rgba: &[u8]) -> Arc<[u8]> {
     let mut out = rgba.to_vec();
     for px in out.as_chunks_mut::<4>().0 {
@@ -893,7 +976,7 @@ impl KazeExtension for CaptureExtension {
                         self.rebuild(ctx.state);
                         DirtyFlags::CAPTURE | DirtyFlags::LAYOUT
                     }
-                    PendingCaptureMode::ColorPicker { format } => {
+                    PendingCaptureMode::ColorPicker { format, .. } => {
                         // The exclusive layer changes focus. Display the same pre-focus
                         // pixels we sample, rather than the live desktop beneath it.
                         let previews = frames
@@ -927,6 +1010,14 @@ impl KazeExtension for CaptureExtension {
                     return self.close_all(ctx, true);
                 }
                 DirtyFlags::NONE
+            }
+            SystemEvent::PointerEnter { surface_id, .. }
+                if surface_id.starts_with(PICKER_CURSOR_GUARD_PREFIX) =>
+            {
+                self.request_picker_pixels(ctx)
+            }
+            SystemEvent::TimerFired { id } if id == PICKER_CURSOR_TIMEOUT => {
+                self.request_picker_pixels(ctx)
             }
             SystemEvent::PointerEnter { surface_id, x, y }
             | SystemEvent::PointerMotion { surface_id, x, y } => match &mut self.ui {
@@ -1261,7 +1352,10 @@ impl KazeExtension for CaptureExtension {
             SystemEvent::SurfaceClosed { surface_id } if surface_id == SURFACE_REGION => {
                 self.close_all(ctx, true)
             }
-            SystemEvent::SurfaceClosed { surface_id } if surface_id.starts_with(PICKER_PREFIX) => {
+            SystemEvent::SurfaceClosed { surface_id }
+                if surface_id.starts_with(PICKER_PREFIX)
+                    || surface_id.starts_with(PICKER_CURSOR_GUARD_PREFIX) =>
+            {
                 self.close_all(ctx, true)
             }
             _ => DirtyFlags::NONE,
@@ -1347,7 +1441,13 @@ impl KazeExtension for CaptureExtension {
                         }
                     }
                 };
-                self.start_capture(PendingCaptureMode::ColorPicker { format }, ctx)
+                self.start_capture(
+                    PendingCaptureMode::ColorPicker {
+                        format,
+                        waiting_for_cursor: false,
+                    },
+                    ctx,
+                )
             }
             "capture" => {
                 let (sub, options) = match args.split_first() {
@@ -1633,62 +1733,114 @@ mod tests {
     }
 
     #[test]
-    fn picker_with_explicit_format_stays_visible_and_copies_the_clicked_pixel() {
+    fn repeated_hyprland_picks_wait_for_cursor_guard_and_sample_only_frozen_pixels() {
         let mut state = AppState::new(Config::default());
+        state.compositor = CompositorKind::Hyprland;
+        state
+            .outputs
+            .insert("DP-3".into(), kaze_core::OutputInfo::new("DP-3", 2, 1, 1));
         let mut ext = CaptureExtension::new();
         let mut ctx = ShellContext::new(&mut state);
-        ext.on_ipc("color-picker", &["rgb".into()], &mut ctx);
-        assert!(
-            ext.surfaces().is_empty(),
-            "no overlay until screencopy is ready"
-        );
-        let id = ext.pending_req.as_ref().expect("capture scheduled").0;
-        ext.on_event(
-            &SystemEvent::ScreencopyReady {
-                request_id: id,
-                windows: vec![],
-                frames: vec![CapturedOutputFrame {
-                    output_name: "DP-3".into(),
-                    logical_x: -2,
-                    logical_y: 0,
-                    logical_w: 2,
-                    logical_h: 1,
-                    pixel_w: 2,
-                    pixel_h: 1,
-                    rgba: Arc::from([10, 20, 30, 255, 230, 25, 25, 255]),
-                }],
-            },
-            &mut ctx,
-        );
-        assert_eq!(ext.surfaces()[0].output.as_deref(), Some("DP-3"));
-        assert!(
-            matches!(&ext.surfaces()[0].commands[0], PaintCmd::Image { rgba_premul, .. }
-            if rgba_premul[4..] == [230, 25, 25, 255])
-        );
-        ext.on_event(
-            &SystemEvent::PointerEnter {
-                surface_id: format!("{PICKER_PREFIX}DP-3"),
-                x: 1.5,
-                y: 0.5,
-            },
-            &mut ctx,
-        );
-        assert_eq!(ext.surfaces().len(), 1);
-        ctx.actions.clear();
-        ext.on_event(
-            &SystemEvent::PointerClickAt {
-                surface_id: format!("{PICKER_PREFIX}DP-3"),
-                target_id: "picker:canvas".into(),
-                button: PointerButton::Left,
-                x: 1.5,
-                y: 0.5,
-            },
-            &mut ctx,
-        );
-        assert!(
-            matches!(ctx.actions.as_slice(), [ShellAction::SyncSurfaces, ShellAction::SetClipboardText(value)] if value == "rgb(230, 25, 25)")
-        );
-        assert!(ext.surfaces().is_empty());
+        let guard_enter = SystemEvent::PointerEnter {
+            surface_id: format!("{PICKER_CURSOR_GUARD_PREFIX}DP-3"),
+            x: 1.5,
+            y: 0.5,
+        };
+        let timeout = SystemEvent::TimerFired {
+            id: PICKER_CURSOR_TIMEOUT.into(),
+        };
+        for (format, cancel) in [
+            ("hex", false),
+            ("rgb", false),
+            ("hsl", false),
+            ("oklch", false),
+            ("hex", true),
+        ] {
+            ctx.actions.clear();
+            ext.on_ipc("color-picker", &[format.into()], &mut ctx);
+            assert!(matches!(
+                ctx.actions.as_slice(),
+                [ShellAction::ScheduleTimer { .. }]
+            ));
+            let guards = ext.surfaces();
+            assert_eq!(guards.len(), 1);
+            assert!(guards[0].id.starts_with(PICKER_CURSOR_GUARD_PREFIX));
+            assert_eq!(guards[0].background, Color::TRANSPARENT);
+            assert!(guards[0].commands.is_empty());
+
+            let id = ext.pending_req.as_ref().expect("capture scheduled").0;
+            ctx.actions.clear();
+            if !cancel {
+                ext.on_event(&guard_enter, &mut ctx);
+            }
+            ext.on_event(&timeout, &mut ctx);
+            assert!(
+                matches!(ctx.actions.as_slice(), [ShellAction::CancelTimer { .. }, ShellAction::RequestScreencopy { request_id, output: None }] if *request_id == id)
+            );
+            ext.on_event(
+                &SystemEvent::ScreencopyReady {
+                    request_id: id,
+                    windows: vec![],
+                    frames: vec![CapturedOutputFrame {
+                        output_name: "DP-3".into(),
+                        logical_x: -2,
+                        logical_y: 0,
+                        logical_w: 2,
+                        logical_h: 1,
+                        pixel_w: 2,
+                        pixel_h: 1,
+                        rgba: Arc::from([10, 20, 30, 255, 230, 25, 25, 255]),
+                    }],
+                },
+                &mut ctx,
+            );
+            let surface_id = format!("{PICKER_PREFIX}DP-3");
+            assert_eq!(ext.surfaces()[0].id, surface_id);
+            ext.on_event(
+                &SystemEvent::PointerEnter {
+                    surface_id: surface_id.clone(),
+                    x: 1.5,
+                    y: 0.5,
+                },
+                &mut ctx,
+            );
+            ctx.actions.clear();
+            if cancel {
+                ext.on_event(
+                    &SystemEvent::KeyInput {
+                        surface_id,
+                        key: KeyEvent {
+                            keysym: KEY_ESCAPE,
+                            pressed: true,
+                            utf8: None,
+                            modifiers: Default::default(),
+                        },
+                    },
+                    &mut ctx,
+                );
+                assert!(matches!(
+                    ctx.actions.as_slice(),
+                    [ShellAction::CaptureReply { text: None }]
+                ));
+                assert!(ext.surfaces().is_empty());
+                continue;
+            }
+            ext.on_event(
+                &SystemEvent::PointerClickAt {
+                    surface_id,
+                    target_id: "picker:canvas".into(),
+                    button: PointerButton::Left,
+                    x: 1.5,
+                    y: 0.5,
+                },
+                &mut ctx,
+            );
+            let expected = format_color(230, 25, 25, ColorFormat::parse(format));
+            assert!(
+                matches!(ctx.actions.as_slice(), [ShellAction::SyncSurfaces, ShellAction::SetClipboardText(value)] if value == &expected)
+            );
+            assert!(ext.surfaces().is_empty());
+        }
     }
 
     #[test]
