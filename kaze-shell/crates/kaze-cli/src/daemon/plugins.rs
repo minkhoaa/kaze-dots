@@ -226,6 +226,7 @@ impl Daemon {
                 if parked {
                     self.plugins.worker = None;
                 }
+                let reloaded = !cleanup.is_empty();
                 for id in cleanup {
                     self.clean_plugin(&id);
                 }
@@ -253,7 +254,7 @@ impl Daemon {
                 for (id, effect) in effects {
                     self.effect(&id, effect);
                 }
-                if changed {
+                if changed || reloaded {
                     self.dispatch_system_event(SystemEvent::PluginsChanged);
                 }
                 if let Some(reload) = self.plugins.pending_refresh.take() {

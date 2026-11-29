@@ -484,7 +484,7 @@ impl KazeExtension for ClipboardExtension {
                 if surface_id == SURFACE_ID && key.pressed =>
             {
                 let max_rows = ctx.state.config.launcher.max_rows;
-                if key.modifiers.alt && (key.keysym == KEY_P_LOWER || key.keysym == KEY_P_UPPER) {
+                if key.modifiers.ctrl && (key.keysym == KEY_P_LOWER || key.keysym == KEY_P_UPPER) {
                     if let Some(&entry_idx) = self.filtered.get(self.selected) {
                         self.toggle_pin_index(entry_idx);
                         self.refilter(max_rows);
@@ -1088,7 +1088,23 @@ mod tests {
         let pinned_id = ext.entries()[0].id;
         {
             let mut ctx = ShellContext::new(&mut state);
-            ext.on_ipc("clipboard-pin", &[pinned_id.to_string()], &mut ctx);
+            ext.on_ipc("clipboard-toggle", &[], &mut ctx);
+            ext.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: SURFACE_ID.into(),
+                    key: kaze_core::KeyEvent {
+                        keysym: KEY_P_LOWER,
+                        utf8: None,
+                        modifiers: kaze_core::KeyModifiers {
+                            ctrl: true,
+                            ..Default::default()
+                        },
+                        pressed: true,
+                    },
+                },
+                &mut ctx,
+            );
+            assert!(ext.entries()[0].pinned);
         }
 
         for i in 0..250u32 {

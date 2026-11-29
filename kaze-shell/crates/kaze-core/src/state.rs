@@ -693,6 +693,8 @@ pub struct UserAccountState {
     pub username: String,
     pub real_name: String,
     pub icon_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub avatar: Option<(u32, u32, std::sync::Arc<[u8]>)>,
     pub initials: String,
 }
 
@@ -710,6 +712,7 @@ impl UserAccountState {
             username,
             real_name,
             icon_path: None,
+            avatar: None,
             initials,
         }
     }

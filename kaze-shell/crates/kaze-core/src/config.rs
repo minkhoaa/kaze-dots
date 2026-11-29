@@ -1317,12 +1317,22 @@ impl SettingsStore {
         dotted_key: &str,
         raw: &str,
     ) -> Result<(), String> {
-        let value = format!("v = {raw}")
+        let mut value = format!("v = {raw}")
             .parse::<toml::Table>()
             .ok()
             .filter(|table| table.len() == 1)
             .and_then(|mut table| table.remove("v"))
             .unwrap_or_else(|| toml::Value::String(raw.to_owned()));
+        if dotted_key == "accessibility.font_scale" {
+            let scale = match value {
+                toml::Value::Float(scale) => Some(scale),
+                toml::Value::Integer(scale) => Some(scale as f64),
+                _ => None,
+            };
+            if let Some(scale) = scale.filter(|scale| scale.is_finite()) {
+                value = toml::Value::Float(scale.clamp(0.75, 2.0));
+            }
+        }
         Self::edit(
             config,
             path,
@@ -2076,17 +2086,17 @@ left_click_cmd = ["example"]
         assert_eq!(after_unset.bar.thickness, 48);
         assert_eq!(after_unset.theme.mode, ThemeMode::Light);
 
-        assert!(SettingsStore::set_override(
-            &cfg_path,
-            &settings_path,
-            "accessibility.font_scale",
-            "9"
-        )
-        .is_err());
-        assert_eq!(
-            fs::read_to_string(&settings_path).expect("read settings"),
-            settings_after
-        );
+        for (raw, expected) in [("0.05", 0.75), ("10.0", 2.0)] {
+            SettingsStore::set_override(&cfg_path, &settings_path, "accessibility.font_scale", raw)
+                .expect("clamp font scale");
+            assert_eq!(
+                Config::load_layered(&cfg_path, Some(&settings_path))
+                    .expect("load scale")
+                    .accessibility
+                    .font_scale,
+                expected
+            );
+        }
         SettingsStore::set_override(&cfg_path, &settings_path, "network.offline_mode", "true")
             .expect("set offline override");
         let after_set =

@@ -98,18 +98,31 @@ pub fn resolve_account_fallback(
     home: Option<&Path>,
 ) -> UserAccountState {
     let mut state = UserAccountState::from_username(username, real_name);
-    if let Some(icon) = accounts_icon.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(icon);
-        if p.is_file() {
-            state.icon_path = Some(p);
-            return state;
+    let default_icon = Path::new("/var/lib/AccountsService/icons").join(username);
+    let account = accounts_icon
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(default_icon, PathBuf::from);
+    for path in std::iter::once(account).chain(home.map(|h| h.join(".face"))) {
+        let Ok(reader) = image::ImageReader::open(&path) else {
+            continue;
+        };
+        let Ok(reader) = reader.with_guessed_format() else {
+            continue;
+        };
+        let Ok(image) = reader.decode() else { continue };
+        let image = image.thumbnail(96, 96).to_rgba8();
+        let (width, height) = image.dimensions();
+        let mut pixels = image.into_raw();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            for channel in 0..3 {
+                pixel[channel] =
+                    ((u16::from(pixel[channel]) * u16::from(pixel[3]) + 127) / 255) as u8;
+            }
         }
-    }
-    if let Some(h) = home {
-        let face = h.join(".face");
-        if face.is_file() {
-            state.icon_path = Some(face);
-        }
+        state.icon_path = Some(path);
+        state.avatar = Some((width, height, pixels.into()));
+        break;
     }
     state
 }
@@ -125,14 +138,17 @@ mod tests {
 
         let acct_icon = dir.join("avatar.png");
         let face_icon = dir.join(".face");
-        std::fs::write(&acct_icon, b"png").expect("write acct");
-        std::fs::write(&face_icon, b"face").expect("write face");
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255]));
+        image.save(&acct_icon).expect("write acct");
+        image
+            .save_with_format(&face_icon, image::ImageFormat::Png)
+            .expect("write face");
 
         let s1 = resolve_account_fallback(acct_icon.to_str(), "khoa", "Khoa Nguyen", Some(&dir));
         assert_eq!(s1.icon_path.as_deref(), Some(acct_icon.as_path()));
         assert_eq!(s1.initials, "KN");
 
-        std::fs::remove_file(&acct_icon).expect("avatar removed");
+        std::fs::write(&acct_icon, b"truncated").expect("corrupt avatar");
         let s2 = resolve_account_fallback(acct_icon.to_str(), "khoa", "Khoa Nguyen", Some(&dir));
         assert_eq!(s2.icon_path.as_deref(), Some(face_icon.as_path()));
 
