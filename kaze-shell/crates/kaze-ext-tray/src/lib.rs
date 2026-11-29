@@ -120,6 +120,15 @@ impl KazeExtension for TrayExtension {
             {
                 self.close(ctx)
             }
+            SystemEvent::TrayItemsChanged(items)
+                if self.menu.as_ref().is_some_and(|menu| {
+                    !items.iter().any(|item| {
+                        item.service == menu.service && item.menu_path == menu.menu_path
+                    })
+                }) =>
+            {
+                self.close(ctx)
+            }
             SystemEvent::LockWorkerCommitted => self.close(ctx),
             SystemEvent::ConfigReloaded
             | SystemEvent::ThemeChanged(_)
@@ -356,7 +365,7 @@ mod tests {
 
         {
             let mut ctx = ShellContext::new(&mut state);
-            ext.on_event(&SystemEvent::TrayMenuLoaded(menu), &mut ctx);
+            ext.on_event(&SystemEvent::TrayMenuLoaded(menu.clone()), &mut ctx);
             assert_eq!(ctx.actions, [ShellAction::TrayMenuVisibility(true)]);
         }
         let specs = ext.surfaces();
@@ -387,5 +396,12 @@ mod tests {
             );
         }
         assert!(ext.surfaces().is_empty());
+
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_event(&SystemEvent::TrayMenuLoaded(menu), &mut ctx);
+        ctx.actions.clear();
+        ext.on_event(&SystemEvent::TrayItemsChanged(Vec::new()), &mut ctx);
+        assert!(ext.surfaces().is_empty());
+        assert_eq!(ctx.actions, [ShellAction::TrayMenuVisibility(false)]);
     }
 }

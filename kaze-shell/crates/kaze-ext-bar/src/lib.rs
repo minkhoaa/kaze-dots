@@ -20,6 +20,7 @@ const GHOST_PEEK_MS: u64 = 2500;
 const EXEC_TIMER_PREFIX: &str = "bar:exec:";
 const SECONDS_TIMER_ID: &str = "bar:clock-seconds";
 const BAR_BACKGROUND: &str = "bar:background";
+const BAR_POPOVER_EDGE: &str = "bar:popover-edge";
 
 #[derive(Debug, Clone)]
 struct WinMenuState {
@@ -451,6 +452,21 @@ impl BarExtension {
                 ),
             };
             spec.layer = layer;
+            if !state.config.bar.bars.is_empty()
+                && bar.layer == BarLayerMode::Auto
+                && matches!(bar.position, BarPosition::Top | BarPosition::Bottom)
+            {
+                let width = if spec.width == 0 {
+                    (output.width - spec.margin.left - spec.margin.right).max(0) as f32
+                } else {
+                    spec.width as f32
+                };
+                let edge = width.min(32.0);
+                spec.hit_targets.push(HitTarget {
+                    rect: Rect::new(width - edge, 0.0, edge, spec.height as f32),
+                    id: BAR_POPOVER_EDGE.into(),
+                });
+            }
             spec.hit_targets.push(HitTarget {
                 rect: Rect::new(0.0, 0.0, output.width as f32, output.height as f32),
                 id: BAR_BACKGROUND.into(),
@@ -873,6 +889,7 @@ impl KazeExtension for BarExtension {
                     return DirtyFlags::NONE;
                 }
 
+                let named_bar = !ctx.state.config.bar.bars.is_empty();
                 if let Some(inst_id) = target_id.strip_prefix("widget:") {
                     let rw = resolve_widget(ctx.state, inst_id);
                     if rw.kind == "custom_button" {
@@ -893,6 +910,10 @@ impl KazeExtension for BarExtension {
                         ctx.push_action(ShellAction::SettingsOpen(format!("widget:{inst_id}")));
                     } else if *button == PointerButton::Left {
                         match rw.kind.as_str() {
+                            "clock" if named_bar => ctx.push_action(ShellAction::InvokeCommand {
+                                cmd: "cc-open".into(),
+                                args: vec!["calendar".into()],
+                            }),
                             "calendar" => ctx.push_action(ShellAction::ToggleControlCenter),
                             "weather" => ctx.push_action(ShellAction::WeatherRefresh),
                             "sysmon" => ctx.push_action(ShellAction::ToggleControlCenter),
@@ -904,7 +925,8 @@ impl KazeExtension for BarExtension {
                 }
 
                 if *button == PointerButton::Middle {
-                    let target = if target_id == BAR_BACKGROUND {
+                    let target = if matches!(target_id.as_str(), BAR_BACKGROUND | BAR_POPOVER_EDGE)
+                    {
                         "bar".into()
                     } else {
                         format!("widget:{target_id}")
@@ -914,7 +936,7 @@ impl KazeExtension for BarExtension {
                 }
 
                 match target_id.as_str() {
-                    "cc" => {
+                    "cc" | BAR_POPOVER_EDGE => {
                         if *button == PointerButton::Left {
                             ctx.push_action(ShellAction::ToggleControlCenter);
                         }
@@ -1026,6 +1048,9 @@ impl KazeExtension for BarExtension {
                         PointerButton::Middle => {}
                     },
                     "notifications" => match button {
+                        PointerButton::Left if !named_bar => {
+                            ctx.push_action(ShellAction::SetDnd(!ctx.state.dnd));
+                        }
                         PointerButton::Left => ctx.push_action(ShellAction::InvokeCommand {
                             cmd: "cc-open".into(),
                             args: vec!["notifications".into()],
@@ -2492,7 +2517,7 @@ fn build_island_bar_surface(
     }
 }
 
-/// Slim 30px top text-only typographic bar (`swiss` preset).
+/// Slim 30px typographic bar with native tray icons (`swiss` preset).
 fn build_swiss_bar_surface(
     state: &AppState,
     output: &OutputInfo,
@@ -2649,13 +2674,6 @@ fn build_swiss_bar_surface(
             primary,
         ));
     }
-    if !state.tray_items.is_empty() {
-        tokens.push((
-            "tray:item:0".into(),
-            format!("TRAY {}", state.tray_items.len()),
-            on_surface,
-        ));
-    }
     tokens.push((
         "cc".into(),
         "CC".into(),
@@ -2688,6 +2706,19 @@ fn build_swiss_bar_surface(
             align: TextAlign::Center,
         });
         hit_targets.push(HitTarget { rect, id });
+        right_edge = x;
+    }
+    for item in build_widget_visuals(state, "tray", &output.name) {
+        let x = right_edge - 30.0;
+        if x < clock_rect.x + clock_rect.w + 8.0 {
+            break;
+        }
+        let rect = Rect::new(x, 0.0, 26.0, bh - 1.0);
+        push_widget_visual(&mut commands, &item, rect, rect, None, primary);
+        hit_targets.push(HitTarget {
+            rect,
+            id: item.target_id,
+        });
         right_edge = x;
     }
 
@@ -3005,7 +3036,11 @@ mod tests {
                 section_mode: "pills".into(),
                 start_slots: vec!["launcher".into()],
                 center_slots: vec!["clock-utc".into()],
-                end_slots: vec!["keyboard_layout".into(), "control-center".into()],
+                end_slots: vec![
+                    "keyboard_layout".into(),
+                    "control-center".into(),
+                    "clock-local".into(),
+                ],
                 ..BarInstanceConfig::default()
             },
             BarInstanceConfig {
@@ -3038,6 +3073,13 @@ mod tests {
             },
         );
 
+        cfg.widget.insert(
+            "clock-local".into(),
+            WidgetInstanceConfig {
+                widget_type: "clock".into(),
+                ..WidgetInstanceConfig::default()
+            },
+        );
         let mut state = AppState::new(cfg);
         state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
         state.keyboard.layout_raw = "bamboo".into();
@@ -3070,9 +3112,27 @@ mod tests {
         assert_eq!(regs.len(), 3);
         assert!(!regs.iter().any(|r| r.contains(500.0, 20.0)));
         assert_eq!(top.layer, Layer::Top);
+        let x = (state.outputs["DP-1"].width - top.margin.left - top.margin.right - 24) as f32;
+        let y = top.height as f32 / 2.0;
+        assert!(regs.iter().any(|r| r.contains(x, y)));
+        assert_eq!(
+            top.hit_targets
+                .iter()
+                .find(|hit| hit.rect.contains(x, y))
+                .map(|hit| hit.id.as_str()),
+            Some("widget:clock-local"),
+        );
         let mut ctx = ShellContext::new(&mut state);
         for (bar, target, expected) in [
             ("bar:top-pills:DP-1", "cc", ShellAction::ToggleControlCenter),
+            (
+                "bar:top-pills:DP-1",
+                "widget:clock-local",
+                ShellAction::InvokeCommand {
+                    cmd: "cc-open".into(),
+                    args: vec!["calendar".into()],
+                },
+            ),
             (
                 "bar:bottom-bar:DP-1",
                 "notifications",
@@ -3222,15 +3282,21 @@ mod tests {
 
     #[test]
     fn visualizer_and_sysmon_dormant_on_hide() {
-        let mut cfg = Config::default();
-        cfg.bar.position = BarPosition::Top;
-        cfg.bar.end_slots = vec!["audio_visualizer".into(), "sysmon".into()];
-        let mut state = AppState::new(cfg);
+        let mut state = AppState::new(Config::default());
+        state.layout_preset = LayoutPreset::Swiss;
         state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
 
         let mut ext = BarExtension::new();
         let mut ctx = ShellContext::new(&mut state);
         ext.on_init(&mut ctx);
+        assert!(ctx.actions.is_empty());
+        ctx.state.config.bar.center_slots = vec!["audio_visualizer".into()];
+        ctx.state.config.bar.end_slots.push("sysmon".into());
+        ext.on_event(&SystemEvent::ConfigReloaded, &mut ctx);
+        assert!(ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .any(|hit| hit.id == "widget:audio_visualizer"));
         assert!(ctx.actions.contains(&ShellAction::SetSpectrumSubscriber {
             owner: "bar".into(),
             active: true,
@@ -3441,7 +3507,106 @@ mod tests {
     }
 
     #[test]
-    fn swiss_preset_renders_30px_text_only_bar_without_icons() {
+    fn default_notification_slot_toggles_dnd_without_opening_a_popover() {
+        let mut state = AppState::new(Config::default());
+        state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+        state.dnd = true;
+        let mut ext = BarExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_init(&mut ctx);
+        let spec = &ext.surfaces()[0];
+        assert!(spec.hit_targets.iter().any(|hit| hit.id == "notifications"));
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: spec.id.clone(),
+                target_id: "notifications".into(),
+                button: PointerButton::Left,
+            },
+            &mut ctx,
+        );
+        assert_eq!(ctx.actions, [ShellAction::SetDnd(false)]);
+    }
+
+    #[test]
+    fn stock_bars_paint_each_tray_pixmap_and_target_the_correct_item() {
+        for preset in [
+            LayoutPreset::Omarchy,
+            LayoutPreset::Swiss,
+            LayoutPreset::Island,
+        ] {
+            let mut state = AppState::new(Config::default());
+            state.layout_preset = preset;
+            state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+            let mut ext = BarExtension::new();
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_init(&mut ctx);
+            let items = (0..2)
+                .map(|i| kaze_core::TrayItem {
+                    id: format!("item-{i}"),
+                    service: format!("org.example.Tray{i}"),
+                    object_path: "/StatusNotifierItem".into(),
+                    menu_path: "/Menu".into(),
+                    icon_width: 1,
+                    icon_height: 1,
+                    icon_rgba: Some([25, 230, 25, 255].into()),
+                    title: String::new(),
+                    icon_name: String::new(),
+                })
+                .collect::<Vec<_>>();
+            ctx.state.tray_items = items.clone();
+            ext.on_event(&SystemEvent::TrayItemsChanged(items), &mut ctx);
+            let specs = ext.surfaces();
+            let spec = &specs[0];
+            assert_eq!(
+                spec.commands
+                    .iter()
+                    .filter(|cmd| matches!(cmd,
+                PaintCmd::Image { rgba_premul, .. } if rgba_premul.as_ref() == [25, 230, 25, 255]))
+                    .count(),
+                2
+            );
+            let target = spec
+                .hit_targets
+                .iter()
+                .find(|hit| hit.id == "tray:item:1")
+                .expect("second tray slot");
+            for button in [PointerButton::Left, PointerButton::Right] {
+                ext.on_event(
+                    &SystemEvent::PointerClick {
+                        surface_id: spec.id.clone(),
+                        target_id: target.id.clone(),
+                        button,
+                    },
+                    &mut ctx,
+                );
+            }
+            assert_eq!(
+                ctx.actions,
+                [
+                    ShellAction::TrayActivate {
+                        service: "org.example.Tray1".into(),
+                        object_path: "/StatusNotifierItem".into(),
+                        x: 0,
+                        y: 0,
+                        secondary: false,
+                    },
+                    ShellAction::TrayOpenMenu {
+                        service: "org.example.Tray1".into(),
+                        menu_path: "/Menu".into(),
+                    }
+                ]
+            );
+            ctx.state.tray_items.clear();
+            ext.on_event(&SystemEvent::TrayItemsChanged(Vec::new()), &mut ctx);
+            assert!(!ext.surfaces()[0]
+                .hit_targets
+                .iter()
+                .any(|hit| hit.id.starts_with("tray:item:")));
+        }
+    }
+
+    #[test]
+    fn swiss_preset_renders_30px_stock_text_bar() {
         let mut state = AppState::new(Config::default());
         state.layout_preset = LayoutPreset::Swiss;
         state.battery.present = true;
@@ -3464,7 +3629,7 @@ mod tests {
                 .commands
                 .iter()
                 .any(|c| matches!(c, PaintCmd::Icon { .. })),
-            "swiss preset must be strictly text-only without icons"
+            "stock non-tray Swiss widgets use text"
         );
         assert!(specs[0]
             .commands

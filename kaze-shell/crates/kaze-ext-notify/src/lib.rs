@@ -636,8 +636,9 @@ fn build_notify_surface(
 
     let bg = colors.surface_color().with_opacity(bar.background_opacity);
     let primary = colors.primary_color();
-    let error_col = colors.error_color();
-    let on_error = colors.color(&colors.on_error, Color::rgba(0xff, 0xff, 0xff, 0xff));
+    // Urgency is a semantic signal, not a wallpaper-derived pastel accent.
+    let error_col = Color::rgba(230, 25, 25, 255);
+    let on_error = Color::rgba(255, 255, 255, 255);
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
     let outline_variant = colors.outline_variant_color();
@@ -1076,6 +1077,7 @@ mod tests {
     #[test]
     fn dnd_suppresses_normal_but_critical_ignores_explicit_timeout() {
         let mut state = AppState::new(Config::default());
+        state.config.island.absorb_notify = Some(true);
         state.dnd = true;
         let mut ext = NotifyExtension::new();
 
@@ -1113,7 +1115,28 @@ mod tests {
             );
         }
         assert_eq!(ext.visible_items().len(), 1);
-        assert_eq!(ext.surfaces().len(), 1);
+        let specs = ext.surfaces();
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].commands.iter().any(|cmd| matches!(cmd,
+            PaintCmd::RoundedRect { fill: Some(color), .. } if color.a == 255 && color.r > 170 && color.b < 70)));
+    }
+
+    #[test]
+    fn explicit_island_absorption_keeps_normal_toasts_out_of_the_layer_stack() {
+        let mut state = AppState::new(Config::default());
+        assert!(!state.island_always_visible());
+        state.config.island.absorb_notify = Some(true);
+        let mut ext = NotifyExtension::new();
+        ext.on_event(
+            &SystemEvent::NotificationReceived(sample_notif(
+                1,
+                NotificationUrgency::Normal,
+                "Hello",
+            )),
+            &mut ShellContext::new(&mut state),
+        );
+        assert!(ext.surfaces().is_empty());
+        assert_eq!(state.unread_notifications, 1);
     }
 
     #[test]

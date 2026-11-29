@@ -599,7 +599,8 @@ pub struct IslandConfig {
     pub margin_top: i32,
     /// `None` follows Island visibility; explicit `true` can raise Island just for an OSD.
     pub absorb_osd: Option<bool>,
-    pub absorb_notify: bool,
+    /// `None` follows Island visibility; `Some(true)` can show a transient Island.
+    pub absorb_notify: Option<bool>,
     pub auto_collapse_ms: u64,
 }
 
@@ -611,7 +612,7 @@ impl Default for IslandConfig {
             corner_radius: 20.0,
             margin_top: 8,
             absorb_osd: None,
-            absorb_notify: true,
+            absorb_notify: None,
             auto_collapse_ms: 4500,
         }
     }
@@ -1412,6 +1413,32 @@ fn parse_config_table(raw: &str) -> Result<toml::Table, toml::de::Error> {
             _ => {}
         }
     }
+    if let Some(bar) = table.get_mut("bar").and_then(toml::Value::as_table_mut) {
+        normalize_bar_slots(bar);
+        if let Some(bars) = bar.get_mut("bars").and_then(toml::Value::as_array_mut) {
+            for instance in bars.iter_mut().filter_map(toml::Value::as_table_mut) {
+                normalize_bar_slots(instance);
+            }
+        }
+        if let Some(monitors) = bar.get_mut("monitors").and_then(toml::Value::as_table_mut) {
+            for monitor in monitors
+                .iter_mut()
+                .filter_map(|(_, value)| value.as_table_mut())
+            {
+                normalize_bar_slots(monitor);
+            }
+        }
+    }
+    if let Some(widgets) = table.get_mut("widget").and_then(toml::Value::as_table_mut) {
+        for widget in widgets
+            .iter_mut()
+            .filter_map(|(_, value)| value.as_table_mut())
+        {
+            if let Some(style) = widget.remove("style") {
+                widget.entry("visualizer_style").or_insert(style);
+            }
+        }
+    }
     if let Some(lock) = table
         .get_mut("lockscreen")
         .and_then(toml::Value::as_table_mut)
@@ -1442,6 +1469,18 @@ fn parse_config_table(raw: &str) -> Result<toml::Table, toml::de::Error> {
         }
     }
     Ok(table)
+}
+
+fn normalize_bar_slots(bar: &mut toml::Table) {
+    for (alias, canonical) in [
+        ("widgets_left", "start_slots"),
+        ("widgets_center", "center_slots"),
+        ("widgets_right", "end_slots"),
+    ] {
+        if let Some(slots) = bar.remove(alias) {
+            bar.entry(canonical).or_insert(slots);
+        }
+    }
 }
 
 fn enable_configured_calendar(table: &mut toml::Table) {
@@ -1993,6 +2032,23 @@ mod tests {
         assert_eq!(layered.widget["world"].widget_type, "clock");
         assert_eq!(layered.widget["world"].format, "%T");
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn layered_bar_slot_aliases_override_canonical_base_slots() {
+        let mut base = parse_config_table(
+            "[bar]\ncenter_slots = ['clock']\n[widget.audio_visualizer]\nvisualizer_style = 'wave'",
+        )
+        .expect("base config");
+        let settings = parse_config_table(
+            "[bar]\nwidgets_center = ['audio_visualizer']\n[[bar.bars]]\nid = 'top'\nwidgets_right = ['clock-utc', 'clock-local']\n[widgets.audio_visualizer]\nstyle = 'bars'",
+        )
+        .expect("settings");
+        merge_toml_tables(&mut base, settings);
+        let cfg: Config = toml::Value::Table(base).try_into().expect("merged config");
+        assert_eq!(cfg.bar.center_slots, ["audio_visualizer"]);
+        assert_eq!(cfg.bar.bars[0].end_slots, ["clock-utc", "clock-local"]);
+        assert_eq!(cfg.widget["audio_visualizer"].visualizer_style, "bars");
     }
 
     #[test]
