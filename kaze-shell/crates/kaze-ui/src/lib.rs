@@ -19,8 +19,9 @@ use toplevel::{SurfaceRole, XdgShell};
 use toplevel_capture::ToplevelCaptureState;
 
 use kaze_core::{
-    Anchor, DirtyFlags, HitTarget, ImeEvent, KeyEvent as CoreKeyEvent, KeyModifiers, KeyboardMode,
-    Layer, OutputInfo, PointerButton, Rect, SurfaceSpec, SystemEvent, SPRING_MAX_DT_SECS,
+    trim_glibc_heap, Anchor, DirtyFlags, HitTarget, ImeEvent, KeyEvent as CoreKeyEvent,
+    KeyModifiers, KeyboardMode, Layer, OutputInfo, PointerButton, Rect, SurfaceSpec, SystemEvent,
+    SPRING_MAX_DT_SECS,
 };
 use render::Renderer;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
@@ -1749,14 +1750,6 @@ impl PointerHandler for UiState {
                 }
             }
         }
-    }
-}
-
-fn trim_glibc_heap() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: `malloc_trim(0)` releases unused glibc arena pages back to the kernel.
-    unsafe {
-        libc::malloc_trim(0);
     }
 }
 

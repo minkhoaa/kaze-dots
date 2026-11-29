@@ -302,8 +302,11 @@ impl NotifyExtension {
                 reason: REASON_DISMISSED,
             });
         }
+        self.visible.shrink_to_fit();
         self.history.clear();
+        self.history.shrink_to_fit();
         self.timers.clear();
+        self.timers.shrink_to_fit();
         self.hovered_card_id = None;
         self.expanded_groups.clear();
         ctx.state.unread_notifications = 0;

@@ -210,7 +210,7 @@ impl PipewireNodeTracker {
                 idx += 2;
             }
         }
-        if media_class.starts_with("Stream/") {
+        if media_class.starts_with("Stream/") || media_class == "Audio/Sink" {
             let uid = *id as u32;
             self.nodes.insert(
                 uid,
@@ -285,7 +285,11 @@ impl PipewireNodeTracker {
             }
         }
 
-        for node in self.nodes.values() {
+        for node in self
+            .nodes
+            .values()
+            .filter(|node| node.media_class != "Audio/Sink")
+        {
             let label = if !node.app_name.is_empty() {
                 node.app_name.clone()
             } else if !node.node_name.is_empty() {
@@ -454,7 +458,8 @@ async fn observe_pipewire(
     observation: &mut Observation,
     tx: &CalloopSender<SystemEvent>,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<PrivacyUpdate>,
-    mut audio_recovery: Option<&tokio::sync::mpsc::UnboundedSender<AudioCmd>>,
+    audio: &tokio::sync::mpsc::UnboundedSender<AudioCmd>,
+    mut recovering: bool,
 ) -> io::Result<()> {
     send(&fd, &build_hello_packet(1)).await?;
     send(&fd, &build_get_registry_packet(2, PW_REGISTRY_ID)).await?;
@@ -484,6 +489,7 @@ async fn observe_pipewire(
             }
         }
 
+        let mut audio_graph_changed = false;
         while received.len() >= 16 {
             let id = u32::from_le_bytes(received[..4].try_into().expect("object id"));
             let op_size = u32::from_le_bytes(received[4..8].try_into().expect("opcode and size"));
@@ -531,11 +537,10 @@ async fn observe_pipewire(
                     None
                 }
                 (PW_REGISTRY_ID, PW_REGISTRY_EVENT_GLOBAL) => {
-                    if let Some(audio) = audio_recovery.take() {
-                        // A new graph is answering, including behind a socket-activated listener.
-                        let _ = audio.send(AudioCmd::SocketChanged { core: true });
-                    }
+                    audio_graph_changed |= std::mem::take(&mut recovering);
                     tracker.handle_global(&pod).and_then(|(global, version)| {
+                        // WirePlumber can publish sinks well after the core registry is back.
+                        audio_graph_changed |= tracker.nodes[&global].media_class == "Audio/Sink";
                         let id = free_ids.last().copied().unwrap_or(next_id);
                         let packet = tracker.bind_playback(global, version, id, seq)?;
                         if free_ids.pop().is_none() {
@@ -560,6 +565,10 @@ async fn observe_pipewire(
                 send(&fd, &packet).await?;
                 seq = seq.wrapping_add(1);
             }
+        }
+        if audio_graph_changed {
+            // A socket-activated Pulse listener may still be serving the old subscription.
+            let _ = audio.send(AudioCmd::SocketChanged { core: true });
         }
         observation.publish(tx);
     }
@@ -589,7 +598,8 @@ pub async fn run_privacy_task(
                         &mut observation,
                         &event_tx,
                         &mut rx,
-                        recovering.then_some(&audio_cmd),
+                        &audio_cmd,
+                        recovering,
                     )
                     .await
                     .is_ok()
@@ -676,7 +686,7 @@ mod tests {
         let (_updates, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (audio, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let watcher = tokio::spawn(async move {
-            observe_pipewire(fd, &mut Observation::default(), &tx, &mut rx, Some(&audio)).await
+            observe_pipewire(fd, &mut Observation::default(), &tx, &mut rx, &audio, true).await
         });
         tokio::time::timeout(Duration::from_secs(3), async {
             assert_eq!(next_packet(&mut server).await.1, PW_CORE_METHOD_HELLO);
@@ -721,6 +731,31 @@ mod tests {
                 ]))
             );
             assert!(events.try_recv().is_err()); // Existence of a node is not activity.
+
+            let sink = build_pod_struct(&[
+                pod_int(55),
+                pod_int(0),
+                pod_string(NODE_INTERFACE),
+                pod_int(3),
+                build_pod_struct(&[
+                    pod_int(1),
+                    pod_string("media.class"),
+                    pod_string("Audio/Sink"),
+                ]),
+            ]);
+            server
+                .write_all(&build_pw_message(
+                    PW_REGISTRY_ID,
+                    PW_REGISTRY_EVENT_GLOBAL,
+                    0,
+                    &sink,
+                ))
+                .await
+                .expect("WirePlumber publishes a sink after core recovery");
+            assert!(matches!(
+                commands.recv().await,
+                Some(AudioCmd::SocketChanged { core: true })
+            ));
 
             let mut mask = Vec::new();
             mask.extend_from_slice(&8u32.to_le_bytes());

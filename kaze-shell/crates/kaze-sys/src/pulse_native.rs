@@ -44,6 +44,8 @@ const PA_SUBSCRIPTION_MASK_SINK_INPUT: u32 = 0x0004;
 const PA_SUBSCRIPTION_MASK_SOURCE_OUTPUT: u32 = 0x0008;
 const PA_SUBSCRIPTION_MASK_SERVER: u32 = 0x0080;
 
+const PA_ERR_NOENTITY: u32 = 5;
+const PA_ERR_CONNECTIONTERMINATED: u32 = 11;
 const PA_INVALID_INDEX: u32 = 0xFFFF_FFFF;
 const PA_VOLUME_NORM: u32 = 0x0001_0000; // 65536 = 100%
 const PA_VOLUME_MAX_PCT: u8 = 150;
@@ -469,9 +471,15 @@ impl PulseConn {
             if reply_tag == tag {
                 if opcode == PA_COMMAND_ERROR {
                     let err_code = r.read_u32().unwrap_or(0);
-                    return Err(io::Error::other(format!(
-                        "pulse command {cmd} returned error code {err_code}"
-                    )));
+                    let kind = match err_code {
+                        PA_ERR_NOENTITY => io::ErrorKind::NotFound,
+                        PA_ERR_CONNECTIONTERMINATED => io::ErrorKind::ConnectionAborted,
+                        _ => io::ErrorKind::Other,
+                    };
+                    return Err(io::Error::new(
+                        kind,
+                        format!("pulse command {cmd} returned error code {err_code}"),
+                    ));
                 }
                 if opcode == PA_COMMAND_REPLY {
                     return Ok(pkt[r.pos..].to_vec());
@@ -513,38 +521,8 @@ impl PulseConn {
         Ok(())
     }
 
-    async fn get_sinks(&mut self, default_sink: &str) -> Vec<AudioDeviceInfo> {
-        let Ok(body) = self.call(PA_COMMAND_GET_SINK_INFO_LIST, |_| {}).await else {
-            return Vec::new();
-        };
-        parse_device_list(&body, default_sink)
-    }
-
-    async fn get_sources(&mut self, default_source: &str) -> Vec<AudioDeviceInfo> {
-        let Ok(body) = self.call(PA_COMMAND_GET_SOURCE_INFO_LIST, |_| {}).await else {
-            return Vec::new();
-        };
-        parse_device_list(&body, default_source)
-            .into_iter()
-            .filter(|s| !s.name.ends_with(".monitor"))
-            .collect()
-    }
-
-    async fn get_sink_inputs(&mut self) -> Vec<AudioStreamInfo> {
-        let Ok(body) = self.call(PA_COMMAND_GET_SINK_INPUT_INFO_LIST, |_| {}).await else {
-            return Vec::new();
-        };
-        parse_sink_input_list(&body)
-    }
-
-    async fn get_source_output_apps(&mut self) -> Vec<String> {
-        let Ok(body) = self
-            .call(PA_COMMAND_GET_SOURCE_OUTPUT_INFO_LIST, |_| {})
-            .await
-        else {
-            return Vec::new();
-        };
-        parse_source_output_apps(&body)
+    async fn list(&mut self, cmd: u32) -> io::Result<Vec<u8>> {
+        Ok(allow_missing(self.call(cmd, |_| {}).await)?.unwrap_or_default())
     }
 
     async fn set_default_sink(&mut self, name: &str) -> io::Result<()> {
@@ -655,38 +633,43 @@ impl PulseConn {
 
     async fn fetch_state(&mut self) -> io::Result<(AudioState, usize, Vec<String>)> {
         let (default_sink, source_name) = self.get_server_defaults().await?;
-        // PipeWire can advertise @DEFAULT_SINK@ even when it cannot resolve it
-        // (for example, before session-manager metadata exists for a null sink).
         let mut sink = if default_sink.is_empty() {
             None
         } else {
-            self.get_sink_info(&default_sink).await.ok()
+            allow_missing(self.get_sink_info(&default_sink).await)?
         };
-        let mut sinks = self
-            .get_sinks(sink.as_ref().map_or("", |s| s.1.as_str()))
-            .await;
-        if sink.is_none() {
-            if let Some(name) = unambiguous_sink(&default_sink, &sinks) {
-                sink = self.get_sink_info(name).await.ok();
-                if let (Some(sink), [device]) = (&sink, sinks.as_mut_slice()) {
-                    device.is_default = sink.1 == device.name;
-                }
+        // A graph restart can leave the advertised default pointing at an old name
+        // (or at an unresolved @DEFAULT_SINK@). Never guess among multiple sinks.
+        if sink.is_none() && default_sink != "@DEFAULT_SINK@" {
+            sink = allow_missing(self.get_sink_info("@DEFAULT_SINK@").await)?;
+        }
+        let mut sinks = parse_device_list(&self.list(PA_COMMAND_GET_SINK_INFO_LIST).await?, "");
+        if let (None, [device]) = (&sink, sinks.as_slice()) {
+            if device.name != default_sink {
+                sink = allow_missing(self.get_sink_info(&device.name).await)?;
             }
         }
         let (_, sink_name, cvol, muted) = sink.unwrap_or_default();
+        for device in &mut sinks {
+            device.is_default = device.name == sink_name;
+        }
         let channels = cvol.len().max(1);
         let volume_pct = volume_to_pct(&cvol);
         let mic_muted = if !source_name.is_empty() {
-            self.get_source_info(&source_name)
-                .await
-                .map(|(_, _, _, m)| m)
-                .unwrap_or(false)
+            allow_missing(self.get_source_info(&source_name).await)?.is_some_and(|(_, _, _, m)| m)
         } else {
             false
         };
-        let sources = self.get_sources(&source_name).await;
-        let streams = self.get_sink_inputs().await;
-        let source_output_apps = self.get_source_output_apps().await;
+        let sources = parse_device_list(
+            &self.list(PA_COMMAND_GET_SOURCE_INFO_LIST).await?,
+            &source_name,
+        )
+        .into_iter()
+        .filter(|s| !s.name.ends_with(".monitor"))
+        .collect();
+        let streams = parse_sink_input_list(&self.list(PA_COMMAND_GET_SINK_INPUT_INFO_LIST).await?);
+        let source_output_apps =
+            parse_source_output_apps(&self.list(PA_COMMAND_GET_SOURCE_OUTPUT_INFO_LIST).await?);
         Ok((
             AudioState {
                 available: !sink_name.is_empty(),
@@ -705,10 +688,10 @@ impl PulseConn {
     }
 }
 
-fn unambiguous_sink<'a>(default: &str, sinks: &'a [AudioDeviceInfo]) -> Option<&'a str> {
-    match (default, sinks) {
-        ("" | "@DEFAULT_SINK@", [sink]) => Some(&sink.name),
-        _ => None,
+fn allow_missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
     }
 }
 
@@ -942,7 +925,6 @@ const FIRST_RETRY: Duration = Duration::from_millis(250);
 async fn wait_to_reconnect(
     cmds: &mut mpsc::UnboundedReceiver<AudioCmd>,
     delay: &mut Option<Duration>,
-    recovering: bool,
     spectrum: &mut SpectrumMonitor,
     events: &CalloopSender<SystemEvent>,
 ) -> bool {
@@ -961,11 +943,7 @@ async fn wait_to_reconnect(
             _ = &mut retry => {
                 *delay = wait.and_then(|d| {
                     let next = d * 2;
-                    if recovering {
-                        Some(next.min(Duration::from_secs(1)))
-                    } else {
-                        (next <= Duration::from_secs(4)).then_some(next)
-                    }
+                    (next <= Duration::from_secs(4)).then_some(next)
                 });
                 return true;
             }
@@ -1021,8 +999,16 @@ async fn observe_audio(
                 let state_changed = conn.state_changed;
                 tokio::select! {
                     event = async {
-                        if state_changed { Ok(true) } else {
-                            conn.read_packet().await.map(|data| TagReader::new(&data).read_u32() == Some(PA_COMMAND_SUBSCRIBE_EVENT))
+                        if state_changed { Ok::<_, io::Error>(true) } else {
+                            let data = conn.read_packet().await?;
+                            let mut packet = TagReader::new(&data);
+                            match packet.read_u32() {
+                                Some(PA_COMMAND_ERROR) if packet.read_u32().is_some()
+                                    && packet.read_u32() == Some(PA_ERR_CONNECTIONTERMINATED) => {
+                                    Err(io::ErrorKind::ConnectionAborted.into())
+                                }
+                                opcode => Ok(opcode == Some(PA_COMMAND_SUBSCRIBE_EVENT)),
+                            }
                         }
                     } => {
                         match event {
@@ -1094,19 +1080,20 @@ async fn observe_audio(
                                 }
                                 _ => Ok(()),
                         } }).await;
-                        if !matches!(res, Ok(Ok(()))) {
+                        if !matches!(res, Ok(Ok(())))
+                            && !matches!(res, Ok(Err(ref err)) if err.kind() == io::ErrorKind::NotFound)
+                        {
                             break;
                         }
                         let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
                         sink_channels = ch;
                         let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
                         spectrum.set_sink(Some(&st), &event_tx);
-                        // Shell commands have their own explicit OSD policy.
-                        let _ = volume_osd(&mut last_volume, &st);
+                        let changed_volume = volume_osd(&mut last_volume, &st);
                         let trigger = match cmd {
                             AudioCmd::StepVolume(_) | AudioCmd::SetVolume(_) | AudioCmd::ToggleMute if st.available => Some(OsdKind::Volume),
                             AudioCmd::ToggleMicMute if !st.source_name.is_empty() => Some(OsdKind::Mic),
-                            _ => None,
+                            _ => changed_volume.or_else(|| mic_osd(&last_state, &st)),
                         };
                         let _ = event_tx.send(SystemEvent::AudioChanged {
                             state: st.clone(),
@@ -1122,19 +1109,11 @@ async fn observe_audio(
                 state: AudioState::default(),
                 trigger_osd: None,
             });
-            if retry.is_none() || connected_at.elapsed() >= Duration::from_secs(4) {
+            if connected_at.elapsed() >= Duration::from_secs(4) {
                 retry = Some(FIRST_RETRY);
             }
         }
-        if !wait_to_reconnect(
-            &mut cmd_rx,
-            &mut retry,
-            last_volume.is_some(),
-            &mut spectrum,
-            &event_tx,
-        )
-        .await
-        {
+        if !wait_to_reconnect(&mut cmd_rx, &mut retry, &mut spectrum, &event_tx).await {
             return;
         }
     }
@@ -1248,55 +1227,86 @@ mod tests {
         assert_eq!(conn.read_packet().await.expect("resumed packet"), [1, 2, 3]);
     }
 
-    #[test]
-    fn unresolved_pulse_default_can_use_a_sole_sink_but_never_an_arbitrary_one() {
-        let sink = AudioDeviceInfo {
-            name: "test_sink".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            unambiguous_sink("@DEFAULT_SINK@", std::slice::from_ref(&sink)),
-            Some("test_sink")
-        );
-        assert_eq!(
-            unambiguous_sink("explicit", std::slice::from_ref(&sink)),
-            None
-        );
-        assert_eq!(
-            unambiguous_sink("@DEFAULT_SINK@", &[sink.clone(), sink]),
-            None
-        );
+    enum SinkChange {
+        Volume(u8),
+        Remove,
+        New { index: u32, volume: u8 },
+        TerminateOnList,
     }
 
     async fn serve_test_sink(
         stream: UnixStream,
-        mut volume: u8,
+        volume: u8,
         index: u32,
-        mut changes: mpsc::UnboundedReceiver<u8>,
+        mut changes: mpsc::UnboundedReceiver<SinkChange>,
         subscribed: oneshot::Sender<()>,
     ) {
         let mut conn = PulseConn::new(stream);
         let mut subscribed = Some(subscribed);
+        let mut sink = Some((index, volume));
+        let mut default = "test-sink";
+        let mut terminated = false;
         loop {
-            let (cmd, tag) = tokio::select! {
+            let (cmd, tag, name) = tokio::select! {
                 result = conn.read_packet() => {
                     let Ok(body) = result else { break; };
                     let mut r = TagReader::new(&body);
-                    (r.read_u32().expect("opcode"), r.read_u32().expect("tag"))
+                    let cmd = r.read_u32().expect("opcode");
+                    let tag = r.read_u32().expect("tag");
+                    let name = if cmd == PA_COMMAND_GET_SINK_INFO {
+                        assert_eq!(r.read_u32(), Some(PA_INVALID_INDEX));
+                        r.read_string().expect("lookup by name")
+                    } else { None };
+                    (cmd, tag, name)
                 }
-                Some(pct) = changes.recv() => {
-                    volume = pct;
-                    let mut w = TagWriter::default();
-                    w.put_u32(66); // SUBSCRIBE_EVENT
-                    w.put_u32(u32::MAX);
-                    w.put_u32(0x10); // sink CHANGE
-                    w.put_u32(index);
-                    conn.send_packet(&w.finish()).await.expect("notify sink change");
+                Some(change) = changes.recv() => {
+                    let (kind, index) = match change {
+                        SinkChange::Volume(pct) => {
+                            let (index, volume) = sink.as_mut().expect("live sink");
+                            *volume = pct;
+                            (0x10, *index) // sink CHANGE
+                        }
+                        SinkChange::Remove => (0x20, sink.take().expect("old sink").0),
+                        SinkChange::New { index, volume } => {
+                            sink = Some((index, volume));
+                            default = "removed-default";
+                            (0, index) // sink NEW
+                        }
+                        SinkChange::TerminateOnList => {
+                            terminated = true;
+                            (0x17, u32::MAX) // server CHANGE
+                        }
+                    };
+                    for (kind, index) in [(kind, index), (0x17, u32::MAX)] {
+                        let mut w = TagWriter::default();
+                        w.put_u32(PA_COMMAND_SUBSCRIBE_EVENT);
+                        w.put_u32(u32::MAX);
+                        w.put_u32(kind); // sink event, followed by server CHANGE
+                        w.put_u32(index);
+                        conn.send_packet(&w.finish()).await.expect("notify topology or volume change");
+                    }
                     continue;
                 }
             };
             let mut w = TagWriter::default();
-            w.put_u32(2); // REPLY
+            if let Some(code) = match cmd {
+                PA_COMMAND_GET_SINK_INFO_LIST if terminated => Some(PA_ERR_CONNECTIONTERMINATED),
+                PA_COMMAND_GET_SINK_INFO
+                    if sink.is_none() || name.as_deref() != Some("test-sink") =>
+                {
+                    Some(PA_ERR_NOENTITY)
+                }
+                _ => None,
+            } {
+                w.put_u32(PA_COMMAND_ERROR);
+                w.put_u32(tag);
+                w.put_u32(code);
+                conn.send_packet(&w.finish())
+                    .await
+                    .expect("report Pulse error");
+                continue;
+            }
+            w.put_u32(PA_COMMAND_REPLY);
             w.put_u32(tag);
             match cmd {
                 8 | 9 => w.put_u32(35),
@@ -1310,20 +1320,38 @@ mod tests {
                         w.put_string(field);
                     }
                     w.put_sample_spec(3, 2, 48_000);
-                    w.put_string("test-sink");
+                    w.put_string(default);
                     w.put_null_string();
                 }
-                21 => {
-                    w.put_u32(index);
-                    w.put_string("test-sink");
-                    w.put_string("Test Sink");
-                    w.put_sample_spec(3, 2, 48_000);
-                    w.put_channel_map(&[1, 2]);
-                    w.put_u32(0);
-                    w.put_cvolume(&[pct_to_pa_volume(volume); 2]);
-                    w.put_bool(false);
+                21 | 22 => {
+                    if let Some((index, volume)) = sink {
+                        w.put_u32(index);
+                        w.put_string("test-sink");
+                        w.put_string("Test Sink");
+                        w.put_sample_spec(3, 2, 48_000);
+                        w.put_channel_map(&[1, 2]);
+                        w.put_u32(0);
+                        w.put_cvolume(&[pct_to_pa_volume(volume); 2]);
+                        w.put_bool(false);
+                        if cmd == PA_COMMAND_GET_SINK_INFO_LIST {
+                            let latency = [TAG_USEC, 0, 0, 0, 0, 0, 0, 0, 0];
+                            w.put_u32(PA_INVALID_INDEX);
+                            w.put_null_string();
+                            w.buf.extend_from_slice(&latency);
+                            w.put_string("pipewire");
+                            w.put_u32(0);
+                            w.put_proplist(&[]);
+                            w.buf.extend_from_slice(&latency);
+                            w.buf.extend_from_slice(&[TAG_VOLUME, 0, 1, 0, 0]);
+                            for _ in 0..4 {
+                                w.put_u32(0);
+                            }
+                            w.put_null_string();
+                            w.put_u8(0);
+                        }
+                    }
                 }
-                22 | 24 | 30 | 32 => {}
+                24 | 30 | 32 => {}
                 _ => panic!("unexpected test command {cmd}"),
             }
             if conn.send_packet(&w.finish()).await.is_err() {
@@ -1390,7 +1418,9 @@ mod tests {
         sub_rx.await.expect("replacement subscribes");
         let (initial, osd) = audio_event(&ev_rx).await;
         assert_eq!((initial.volume_pct, osd), (50, Some(OsdKind::Volume)));
-        changes.send(64).expect("change sink volume");
+        changes
+            .send(SinkChange::Volume(64))
+            .expect("change sink volume");
         let (next, osd) = audio_event(&ev_rx).await;
         assert_eq!((next.volume_pct, osd), (64, Some(OsdKind::Volume)));
 
@@ -1410,14 +1440,43 @@ mod tests {
         sub_rx.await.expect("subscribe again");
         assert_eq!(audio_event(&ev_rx).await.1, None);
         changes
-            .send(75)
+            .send(SinkChange::Volume(75))
             .expect("change sink volume after core restart");
         let (next, osd) = audio_event(&ev_rx).await;
         assert_eq!((next.volume_pct, osd), (75, Some(OsdKind::Volume)));
 
+        // A still-connected Pulse server can lose every sink and report NOENTITY.
+        changes.send(SinkChange::Remove).expect("remove last sink");
+        let (removed, osd) = audio_event(&ev_rx).await;
+        assert!(!removed.available);
+        assert_eq!(osd, None);
+        changes
+            .send(SinkChange::New {
+                index: 40,
+                volume: 75,
+            })
+            .expect("re-index sink");
+        let (restored, osd) = audio_event(&ev_rx).await;
+        assert!(restored.available);
+        assert_eq!(restored.sinks[0].index, 40);
+        assert!(restored.sinks[0].is_default);
+        assert_eq!(osd, None);
+        changes
+            .send(SinkChange::Volume(55))
+            .expect("change re-indexed sink");
+        let (next, osd) = audio_event(&ev_rx).await;
+        assert_eq!((next.volume_pct, osd), (55, Some(OsdKind::Volume)));
+
+        changes
+            .send(SinkChange::TerminateOnList)
+            .expect("terminate graph without EOF");
+        assert!(!audio_event(&ev_rx).await.0.available);
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("client closes terminated subscription")
+            .expect("fixture exits");
         drop(cmd_tx);
         task.await.expect("audio task shutdown");
-        server.await.expect("fixture observes connection closed");
         fs::remove_dir_all(dir).expect("fixture cleanup");
     }
 

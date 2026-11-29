@@ -338,6 +338,20 @@ fn read_polkit_password(input: impl Read) -> Option<Zeroizing<String>> {
 
 /// Short-lived PAM child for a same-user private Polkit authority, never the system authority.
 pub fn run_private_polkit_pam_worker(user: &str) -> bool {
+    // Do not trust USER (or an arbitrary username passed to this CLI subcommand).
+    // SAFETY: the CLI worker is single-threaded here; the passwd entry is used immediately.
+    let self_auth = unsafe {
+        let uid = libc::getuid();
+        let account = libc::getpwuid(uid);
+        uid != 0
+            && uid == libc::geteuid()
+            && !account.is_null()
+            && !(*account).pw_name.is_null()
+            && CStr::from_ptr((*account).pw_name).to_bytes() == user.as_bytes()
+    };
+    if !self_auth {
+        return false;
+    }
     let mut output = io::stdout().lock();
     if writeln!(output, "PAM_PROMPT_ECHO_OFF Password:")
         .and_then(|()| output.flush())
@@ -346,11 +360,9 @@ pub fn run_private_polkit_pam_worker(user: &str) -> bool {
         return false;
     }
     let success = read_polkit_password(io::stdin().lock()).is_some_and(|password| {
-        default_pam_service_exists("polkit-1")
-            && matches!(
-                authenticate_with_service("polkit-1", user, &password, None),
-                Ok(PamOutcome::Authenticated)
-            )
+        // The distro's polkit-1 stack belongs to the privileged helper. Use the
+        // same unprivileged self-authentication stack (and login fallback) as lock.
+        authenticate("kaze-shell", user, password, &|| {}) == PamOutcome::Authenticated
     });
     let _ = writeln!(output, "{}", if success { "SUCCESS" } else { "FAILURE" });
     let _ = output.flush();

@@ -270,6 +270,7 @@ enum HelperBackend<'a> {
         executable: &'a Path,
     },
     Private(PrivateAuthority),
+    Unavailable,
 }
 
 struct PrivateAuthority {
@@ -278,6 +279,14 @@ struct PrivateAuthority {
     uid: u32,
     user: String,
     executable: PathBuf,
+}
+
+fn is_system_bus(address: &str) -> bool {
+    let (address, options) = address.split_once(',').unwrap_or((address, ""));
+    matches!(
+        address,
+        "unix:path=/run/dbus/system_bus_socket" | "unix:path=/var/run/dbus/system_bus_socket"
+    ) && (options.is_empty() || (options.starts_with("guid=") && !options.contains([',', ';'])))
 }
 
 fn private_bus_allowed(address: &str, uid: u32, owner_uid: u32) -> bool {
@@ -301,8 +310,7 @@ fn private_bus_allowed(address: &str, uid: u32, owner_uid: u32) -> bool {
 }
 
 impl PrivateAuthority {
-    async fn resolve(conn: &Connection, owner: &OwnedUniqueName) -> Option<Self> {
-        let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok()?;
+    async fn resolve(conn: &Connection, owner: &OwnedUniqueName, address: &str) -> Option<Self> {
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
         let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
@@ -310,7 +318,7 @@ impl PrivateAuthority {
             .get_connection_unix_user(owner.clone().into())
             .await
             .ok()?;
-        if !private_bus_allowed(&address, uid, owner_uid) {
+        if !private_bus_allowed(address, uid, owner_uid) {
             return None;
         }
         Some(Self {
@@ -371,7 +379,7 @@ impl ActiveHelper {
                 cmd.arg("polkit-pam-worker");
                 (None, cmd)
             }
-            HelperBackend::Private(_) => {
+            HelperBackend::Private(_) | HelperBackend::Unavailable => {
                 return Err(io::Error::other(
                     "Private authority requires the current user",
                 ))
@@ -510,22 +518,26 @@ pub async fn run_polkit_task(
         // System helpers sanitize the environment (or run under systemd) and answer on
         // the real system bus. An explicitly selected private authority receives
         // our unprivileged, same-user PAM response directly on its own bus.
-        let private = match authority.get() {
-            Some(owner) => {
-                tokio::time::timeout(HELPER_IO_TIMEOUT, PrivateAuthority::resolve(&conn, owner))
+        let backend = match std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
+            Ok(address) if !is_system_bus(&address) => {
+                let private = match authority.get() {
+                    Some(owner) => tokio::time::timeout(
+                        HELPER_IO_TIMEOUT,
+                        PrivateAuthority::resolve(&conn, owner, &address),
+                    )
                     .await
                     .ok()
-                    .flatten()
+                    .flatten(),
+                    None => None,
+                };
+                private.map_or(HelperBackend::Unavailable, HelperBackend::Private)
             }
-            None => None,
-        };
-        let backend = private.map_or(
-            HelperBackend::System {
+            Err(std::env::VarError::NotUnicode(_)) => HelperBackend::Unavailable,
+            _ => HelperBackend::System {
                 socket: Path::new(HELPER_SOCKET),
                 executable: Path::new(DEFAULT_HELPER_PATH),
             },
-            HelperBackend::Private,
-        );
+        };
         run_polkit_coordinator(backend, event_tx, cmd_rx, internal_rx).await;
     }
     let _ = conn
@@ -638,12 +650,16 @@ async fn run_polkit_coordinator(
                 uids,
                 reply,
             }) => {
-                if let HelperBackend::Private(authority) = &backend {
-                    // An unusable identity still gets a cancellable modal, not a helper.
-                    request.identities.clear();
-                    if uids.contains(&authority.uid) {
-                        request.identities.push(authority.user.clone());
+                // An unusable identity still gets a cancellable modal, not a helper.
+                match &backend {
+                    HelperBackend::Private(authority) => {
+                        request.identities.clear();
+                        if uids.contains(&authority.uid) {
+                            request.identities.push(authority.user.clone());
+                        }
                     }
+                    HelperBackend::Unavailable => request.identities.clear(),
+                    HelperBackend::System { .. } => {}
                 }
                 let duplicate = active
                     .iter()
@@ -767,6 +783,7 @@ async fn run_polkit_coordinator(
                         // System helpers send the privileged response before printing SUCCESS.
                         HelperBackend::System { .. } => true,
                         HelperBackend::Private(authority) => authority.respond(&cookie).await,
+                        HelperBackend::Unavailable => false,
                     };
                 if helper_succeeded && !success {
                     let _ = event_tx.send(SystemEvent::PolkitError {
@@ -831,9 +848,20 @@ mod tests {
         assert!(!private_bus_allowed("unix:path=/tmp/test-bus", 1000, 0));
         assert!(!private_bus_allowed("unix:path=/tmp/test-bus", 0, 0));
         assert!(!private_bus_allowed("tcp:host=other", 1000, 1000));
+        assert!(!is_system_bus("unix:path=/tmp/kaze-test/bus"));
+        assert!(!is_system_bus(
+            "unix:path=/run/dbus/system_bus_socket;unix:path=/tmp/test"
+        ));
+        assert!(is_system_bus("unix:path=/run/dbus/system_bus_socket"));
+        assert!(is_system_bus(
+            "unix:path=/var/run/dbus/system_bus_socket,guid=foo"
+        ));
     }
 
-    struct TestAuthority(mpsc::UnboundedSender<(u32, String, u32)>);
+    struct TestAuthority {
+        observed: mpsc::UnboundedSender<(u32, String, u32)>,
+        ack: Arc<tokio::sync::Notify>,
+    }
 
     #[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
     impl TestAuthority {
@@ -847,9 +875,10 @@ mod tests {
             let (kind, details) = identity;
             assert_eq!(kind, "unix-user");
             let identity = u32::try_from(details["uid"].clone()).expect("identity UID");
-            self.0
+            self.observed
                 .send((uid, cookie, identity))
                 .expect("record authority response");
+            self.ack.notified().await;
         }
     }
 
@@ -899,11 +928,18 @@ fi
             assert!(!private_bus_allowed(address, uid, uid.wrapping_add(1)));
         }
         let (response_tx, mut responses) = mpsc::unbounded_channel();
+        let ack = Arc::new(tokio::sync::Notify::new());
         let authority = zbus::connection::Builder::address(address)
             .expect("address")
             .name(AUTHORITY_DEST)
             .expect("own authority name")
-            .serve_at(AUTHORITY_PATH, TestAuthority(response_tx))
+            .serve_at(
+                AUTHORITY_PATH,
+                TestAuthority {
+                    observed: response_tx,
+                    ack: Arc::clone(&ack),
+                },
+            )
             .expect("export authority")
             .build()
             .await
@@ -934,19 +970,30 @@ fi
             .await
             .expect("export agent");
         let user = resolve_uid_username(uid).expect("current account");
-        let handle = tokio::spawn(run_polkit_coordinator(
-            HelperBackend::Private(PrivateAuthority {
+        let private = if uid == 0 {
+            // Root is forbidden in production; still exercise the wire protocol in root CI.
+            PrivateAuthority {
                 conn: agent.clone(),
                 owner,
                 uid,
                 user: user.clone(),
                 executable: worker,
-            }),
+            }
+        } else {
+            PrivateAuthority {
+                executable: worker,
+                ..PrivateAuthority::resolve(&agent, &owner, address)
+                    .await
+                    .expect("same-UID private bus")
+            }
+        };
+        let handle = tokio::spawn(run_polkit_coordinator(
+            HelperBackend::Private(private),
             ev_tx,
             cmd_rx,
             int_rx,
         ));
-        let sender = |cookie: &'static str, uid: u32| {
+        let sender = |cookie: &'static str, uids: Vec<u32>| {
             let conn = authority.clone();
             let dest = agent.unique_name().expect("agent unique name").to_owned();
             tokio::spawn(async move {
@@ -961,19 +1008,19 @@ fi
                         "",
                         HashMap::<String, String>::new(),
                         cookie,
-                        vec![("unix-user", HashMap::from([("uid", Value::from(uid))]))],
+                        uids.into_iter()
+                            .map(|uid| ("unix-user", HashMap::from([("uid", Value::from(uid))])))
+                            .collect::<Vec<_>>(),
                     ),
                 )
                 .await
             })
         };
-        let first = sender("first", uid);
-        next_event(
-            &ev_rx,
-            |e| matches!(e, SystemEvent::PolkitBegin(r) if r.cookie == "first"),
-        )
-        .await;
-        let second = sender("second", uid);
+        let mut first = sender("first", vec![uid, if uid == 0 { 65534 } else { 0 }]);
+        next_event(&ev_rx, |e| {
+            matches!(e, SystemEvent::PolkitBegin(r) if r.cookie == "first" && r.identities == [user.as_str()])
+        }).await;
+        let second = sender("second", vec![uid]);
         let submit = |password: &str| {
             cmd_tx
                 .send(PolkitCmd::SubmitPassword {
@@ -1000,6 +1047,13 @@ fi
                 .expect("helper exited normally"),
             "finished\n"
         );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut first)
+                .await
+                .is_err(),
+            "BeginAuthentication must wait until Response2 is acknowledged"
+        );
+        ack.notify_one();
         tokio::time::timeout(Duration::from_secs(3), first)
             .await
             .expect("first cookie completes")
@@ -1032,7 +1086,7 @@ fi
             ("foreign", if uid == 65534 { 0 } else { 65534 }),
             ("missing", u32::MAX),
         ] {
-            let request = sender(cookie, unavailable_uid);
+            let request = sender(cookie, vec![unavailable_uid]);
             next_event(&ev_rx, |e| {
                 matches!(e, SystemEvent::PolkitBegin(r) if r.cookie == cookie && r.identities.is_empty())
             })

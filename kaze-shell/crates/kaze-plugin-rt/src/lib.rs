@@ -105,6 +105,7 @@ impl Loaded {
             };
             self.vm = None;
             self.view = None;
+            kaze_core::trim_glibc_heap();
             true
         } else {
             false
@@ -233,6 +234,7 @@ fn refresh(
     let mut cleanup = Vec::new();
     let mut effects = Vec::new();
     let mut has_enabled = false;
+    let mut failed_load = false;
     for (id, source) in sources {
         let allowed = grants.get(&id);
         has_enabled |= allowed.is_some();
@@ -315,6 +317,7 @@ fn refresh(
                     effects.extend(new_effects.into_iter().map(|effect| (id.clone(), effect)));
                 }
                 Err(failure) => {
+                    failed_load = true;
                     record.info.status = PluginStatus::Faulted {
                         reason: failure.reason,
                     }
@@ -325,6 +328,9 @@ fn refresh(
     }
     cleanup.extend(plugins.keys().cloned());
     *plugins = next;
+    if failed_load || !cleanup.is_empty() {
+        kaze_core::trim_glibc_heap();
+    }
     Ok(Event::Snapshot {
         plugins: plugins.values().map(|r| r.info.clone()).collect(),
         views: plugins

@@ -624,11 +624,12 @@ mod tests {
             KeyboardMode::Exclusive
         );
         ext.on_event(&type_key('y' as u32, Some("y")), &mut ctx);
+        assert!(!shows_error(&ext));
         ext.on_event(&type_key(0xff0d, None), &mut ctx);
         assert!(
             matches!(ctx.actions.last(), Some(ShellAction::PolkitSubmitPassword {
-            cookie, password, ..
-        }) if cookie == "c1" && password == "y")
+            cookie, password, user
+        }) if cookie == "c1" && password == "y" && user == "alice")
         );
     }
 }
