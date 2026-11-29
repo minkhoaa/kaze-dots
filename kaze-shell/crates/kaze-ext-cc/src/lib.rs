@@ -1020,6 +1020,25 @@ mod tests {
     }
 
     #[test]
+    fn live_locale_switch_rebuilds_open_control_center_labels() {
+        let mut state = AppState::new(Config::default());
+        let mut ext = ControlCenterExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ctx.state.locale = kaze_core::Locale::En;
+        ext.on_ipc("cc-open", &[], &mut ctx);
+        let has_text = |ext: &ControlCenterExtension, expected: &str| {
+            ext.surfaces()[0].commands.iter().any(
+                |command| matches!(command, PaintCmd::RichText { text, .. } if text == expected),
+            )
+        };
+        assert!(has_text(&ext, "Home"));
+        ctx.state.locale = kaze_core::Locale::Vi;
+        ext.on_event(&SystemEvent::LocaleChanged(kaze_core::Locale::Vi), &mut ctx);
+        assert!(has_text(&ext, "Trang chủ"));
+        assert!(!has_text(&ext, "Home"));
+    }
+
+    #[test]
     fn cc_toggle_creates_and_destroys_surface_cleanly() {
         let mut state = AppState::new(Config::default());
         let mut ext = ControlCenterExtension::new();

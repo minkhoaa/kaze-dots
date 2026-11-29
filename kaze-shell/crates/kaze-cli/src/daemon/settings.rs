@@ -105,24 +105,26 @@ impl Daemon {
 
     fn draw_settings_preview(&mut self, config: Config, section: &str) {
         let mut dirty = DirtyFlags::NONE;
+        let original_scale = self.state.effective_font_scale;
         if section == "accessibility" {
-            self.ui.set_accessibility(
-                AppState::compute_effective_font_scale(&config),
-                config.accessibility.high_contrast,
-            );
+            let scale = AppState::compute_effective_font_scale(&config);
+            self.ui
+                .set_accessibility(scale, config.accessibility.high_contrast);
+            self.state.effective_font_scale = scale;
             dirty = DirtyFlags::ALL;
         }
         let original = std::mem::replace(&mut self.state.config, config);
         let (actions, dirty) = {
             let mut ctx = ShellContext::new(&mut self.state);
             for ext in &mut self.extensions {
-                if ext.id() == section {
+                if ext.id() == section || (section == "accessibility" && ext.id() == "bar") {
                     dirty |= ext.on_event(&SystemEvent::ConfigReloaded, &mut ctx);
                 }
             }
             (ctx.actions, dirty | ctx.dirty)
         };
         self.state.config = original;
+        self.state.effective_font_scale = original_scale;
         self.execute_actions(actions);
         if !dirty.is_empty() {
             self.sync_ui_surfaces(dirty);
@@ -303,6 +305,45 @@ mod tests {
 
     fn args(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| (*s).into()).collect()
+    }
+
+    #[test]
+    fn font_scale_changes_pixels_on_the_default_bar_without_settings_open() {
+        use kaze_core::{KazeExtension, OutputInfo};
+        let mut renderer = kaze_ui::render::Renderer::new("DejaVu Sans");
+        let mut bar = kaze_ext_bar::BarExtension::new();
+        let mut state = AppState::new(Config::default());
+        state.outputs.insert(
+            "Virtual-1".into(),
+            OutputInfo {
+                name: "Virtual-1".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                ..Default::default()
+            },
+        );
+        bar.on_init(&mut ShellContext::new(&mut state));
+        let mut draw = |scale| {
+            state.config.accessibility.font_scale = scale;
+            state.effective_font_scale = AppState::compute_effective_font_scale(&state.config);
+            renderer.set_accessibility(state.effective_font_scale, false);
+            bar.on_event(
+                &SystemEvent::ConfigReloaded,
+                &mut ShellContext::new(&mut state),
+            );
+            let spec = &bar.surfaces()[0];
+            let width = if spec.width == 0 { 1920 } else { spec.width };
+            let height = if spec.height == 0 { 1080 } else { spec.height };
+            assert!(width <= 1920 && height <= 1080);
+            let mut pixels = vec![0; (width * height * 4) as usize];
+            renderer.render_spec(spec, width, height, 1, &mut pixels);
+            (width, height, pixels)
+        };
+        let (width, height, small) = draw(0.75);
+        let (large_width, large_height, large) = draw(2.0);
+        assert_eq!((width, height), (large_width, large_height));
+        assert!(small != large, "font scale must alter the bar buffer");
     }
 
     #[test]

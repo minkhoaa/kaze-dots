@@ -234,43 +234,67 @@ fn build_osd_surface(state: &AppState, kind: OsdKind) -> SurfaceSpec {
         level: Some(pct.min(100)),
     });
 
-    // Progress track
-    commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(bar_x, bar_y, bar_w, bar_h),
-        radius: inner_r,
-        fill: Some(track_bg),
-        stroke: None,
-        stroke_width: 0.0,
-    });
-
-    // Progress fill
-    let fill_frac = f32::from(pct.min(100)) / 100.0;
-    let fill_w = (bar_w * fill_frac).round();
-    if fill_w >= 1.0 {
+    if kind == OsdKind::KeyboardLayout {
+        let name = state.keyboard.layout_raw.trim();
+        let text = if name.is_empty() {
+            label.clone()
+        } else if label.is_empty() || name.eq_ignore_ascii_case(&label) {
+            name.to_owned()
+        } else {
+            format!("{label} · {name}")
+        };
+        commands.push(PaintCmd::RichText {
+            rect: Rect::new(bar_x, 0.0, w - bar_x - pad, h),
+            text,
+            color: on_surface,
+            size: 12.0,
+            bold: true,
+            align: TextAlign::Left,
+            max_lines: 1,
+        });
+    } else {
+        // Progress track
         commands.push(PaintCmd::RoundedRect {
-            rect: Rect::new(bar_x, bar_y, fill_w, bar_h),
+            rect: Rect::new(bar_x, bar_y, bar_w, bar_h),
             radius: inner_r,
-            fill: Some(accent),
+            fill: Some(track_bg),
             stroke: None,
             stroke_width: 0.0,
         });
-    }
 
-    // Numeric / status label
-    commands.push(PaintCmd::Text {
-        rect: Rect::new(w - pad - label_w, 0.0, label_w, h),
-        text: label,
-        color: on_surface,
-        size: 12.0,
-        bold: true,
-        align: TextAlign::Right,
-    });
+        // Progress fill
+        let fill_frac = f32::from(pct.min(100)) / 100.0;
+        let fill_w = (bar_w * fill_frac).round();
+        if fill_w >= 1.0 {
+            commands.push(PaintCmd::RoundedRect {
+                rect: Rect::new(bar_x, bar_y, fill_w, bar_h),
+                radius: inner_r,
+                fill: Some(accent),
+                stroke: None,
+                stroke_width: 0.0,
+            });
+        }
+
+        // Numeric / status label
+        commands.push(PaintCmd::Text {
+            rect: Rect::new(w - pad - label_w, 0.0, label_w, h),
+            text: label,
+            color: on_surface,
+            size: 12.0,
+            bold: true,
+            align: TextAlign::Right,
+        });
+    }
 
     let (anchor, margin) = resolve_osd_anchor(&osd.position, osd.offset_x, osd.offset_y);
     SurfaceSpec {
         id: "osd:main".to_string(),
         namespace: "kaze-osd".to_string(),
-        output: None,
+        output: state
+            .focused_monitor
+            .as_ref()
+            .filter(|name| state.outputs.contains_key(*name))
+            .cloned(),
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::None,
         anchor,
@@ -402,7 +426,7 @@ mod tests {
         assert!(spec[0]
             .commands
             .iter()
-            .any(|c| matches!(c, PaintCmd::Text { text, .. } if text == "VI")));
+            .any(|c| matches!(c, PaintCmd::RichText { text, .. } if text == "VI · bamboo")));
 
         state.keyboard.caps_lock = true;
         {

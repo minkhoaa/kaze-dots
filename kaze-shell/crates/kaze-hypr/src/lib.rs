@@ -346,8 +346,8 @@ struct RawClient {
     class: String,
     #[serde(rename = "initialClass")]
     initial_class: String,
-    at: [i32; 2],
-    size: [i32; 2],
+    at: [f64; 2],
+    size: [f64; 2],
     mapped: bool,
     hidden: bool,
     floating: bool,
@@ -374,7 +374,11 @@ fn parse_clients(
     let raw: Vec<RawClient> = serde_json::from_str(clients_json)?;
     Ok(raw
         .into_iter()
-        .filter(|c| c.mapped && !c.hidden && c.size[0] > 0 && c.size[1] > 0)
+        .filter(|c| {
+            c.mapped
+                && !c.hidden
+                && (is_fullscreen_val(&c.fullscreen) || (c.size[0] > 0.0 && c.size[1] > 0.0))
+        })
         .map(|c| {
             let focused = c.focus_history_id == 0;
             WindowGeometry {
@@ -392,10 +396,10 @@ fn parse_clients(
                         .unwrap_or_default(),
                     _ => String::new(),
                 },
-                x: c.at[0],
-                y: c.at[1],
-                w: c.size[0],
-                h: c.size[1],
+                x: c.at[0].floor() as i32,
+                y: c.at[1].floor() as i32,
+                w: ((c.at[0] + c.size[0]).ceil() - c.at[0].floor()) as i32,
+                h: ((c.at[1] + c.size[1]).ceil() - c.at[1].floor()) as i32,
                 floating: c.floating,
                 fullscreen: is_fullscreen_val(&c.fullscreen),
                 focused,
@@ -440,6 +444,7 @@ pub enum HyprEvent {
         name: String,
     },
     WindowChanged,
+    WindowGeometryChanged,
     ActiveWindow {
         class: String,
         title: String,
@@ -526,6 +531,7 @@ impl HyprEvent {
             }
             "openwindow" | "closewindow" | "movewindow" | "movewindowv2" | "windowtitlev2"
             | "changefloatingmode" => Self::WindowChanged,
+            "resizewindow" | "windowgeometry" => Self::WindowGeometryChanged,
             "activewindow" => {
                 let (class, title) = data.split_once(',').unwrap_or((data, ""));
                 Self::ActiveWindow {
@@ -554,7 +560,7 @@ impl HyprEvent {
                     return None;
                 }
                 Self::ActiveLayout {
-                    keyboard: keyboard.to_string(),
+                    keyboard: keyboard.trim().to_string(),
                     layout: layout.to_string(),
                 }
             }
@@ -586,8 +592,6 @@ impl HyprEvent {
                 | Self::MonitorAdded { .. }
                 | Self::MonitorRemoved { .. }
                 | Self::WindowChanged
-                | Self::ActiveWindowV2 { .. }
-                | Self::Fullscreen { .. }
                 | Self::ConfigReloaded
         )
     }
@@ -721,7 +725,7 @@ mod tests {
             .monitors;
         let windows = parse_clients(
             r#"[
-                {"monitor":7,"fullscreen":2,"mapped":true,"size":[1920,1080]},
+                {"monitor":7,"fullscreen":2,"mapped":true,"at":[-1919.5,0],"size":[1919.5,1080.0]},
                 {"monitor":"DP-2","fullscreen":true,"mapped":true,"size":[640,480]},
                 {"monitor":-1,"mapped":true,"size":[640,480]}
             ]"#,
@@ -729,6 +733,10 @@ mod tests {
         )
         .expect("client list");
         assert_eq!(windows[0].monitor, "DP-1");
+        assert_eq!(
+            (windows[0].x, windows[0].w, windows[0].h),
+            (-1920, 1920, 1080)
+        );
         assert!(windows[0].fullscreen);
         assert_eq!(windows[1].monitor, "DP-2");
         assert!(windows[1].fullscreen);

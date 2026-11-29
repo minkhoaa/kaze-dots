@@ -1,6 +1,6 @@
 use kaze_core::{
-    t, AppState, Color, HitTarget, I18nKey, IconKind, MediaPlayback, NetworkKind, PaintCmd, Rect,
-    TextAlign, TextInputState,
+    t, AppState, Color, HitTarget, I18nKey, IconKind, Locale, MediaPlayback, NetworkKind, PaintCmd,
+    Rect, TextAlign, TextInputState,
 };
 
 pub const SIDEBAR_FULL_W: f32 = 104.0;
@@ -208,13 +208,29 @@ pub fn render_sidebar(
             level: None,
         });
         if !compact {
-            commands.push(PaintCmd::Text {
+            let label = if state.locale == Locale::Vi {
+                match tab {
+                    CcTab::Home => "Trang chủ",
+                    CcTab::Network => "Mạng",
+                    CcTab::Bluetooth => label,
+                    CcTab::Audio => "Âm thanh",
+                    CcTab::Sysmon => "Hệ thống",
+                    CcTab::Weather => "Thời tiết",
+                    CcTab::ScreenTime => "Màn hình",
+                    CcTab::Calendar => "Lịch",
+                    CcTab::Notifications => "Thông báo",
+                }
+            } else {
+                label
+            };
+            commands.push(PaintCmd::RichText {
                 rect: Rect::new(rect.x + 28.0, y, rect.w - 32.0, btn_h),
                 text: label.to_string(),
                 color: fg,
                 size: 11.0,
                 bold: is_sel,
                 align: TextAlign::Left,
+                max_lines: 1,
             });
         }
         hit_targets.push(HitTarget {

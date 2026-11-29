@@ -133,6 +133,8 @@ pub enum PluginStatus {
 pub struct PluginInfo {
     pub id: String,
     pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
     #[serde(flatten)]
     pub status: PluginStatus,
     pub extension_points: BTreeSet<ExtensionPoint>,

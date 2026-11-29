@@ -621,20 +621,7 @@ impl UiState {
             if let Some(existing) = self.surfaces.get_mut(&id_key) {
                 let geom_changed = !existing.spec.geometry_eq(&spec);
                 let content_changed = existing.spec != spec;
-                // Bar ticks carry their paint changes in the spec; don't redraw other layers for them.
-                let force_redraw = dirty.intersects(
-                    DirtyFlags::ISLAND
-                        | DirtyFlags::OSD
-                        | DirtyFlags::NOTIFY
-                        | DirtyFlags::LAUNCHER
-                        | DirtyFlags::CC
-                        | DirtyFlags::TRAY
-                        | DirtyFlags::DOCK
-                        | DirtyFlags::SWITCHER
-                        | DirtyFlags::CORNERS
-                        | DirtyFlags::CANVAS,
-                ) && matches!(existing.role, SurfaceRole::Layer(_))
-                    || dirty.contains(DirtyFlags::THEME);
+                let force_redraw = dirty.contains(DirtyFlags::THEME);
 
                 let layer_changed = existing.spec.layer != spec.layer;
                 let recreate = existing.spec.namespace != spec.namespace
@@ -681,11 +668,11 @@ impl UiState {
             }
         }
 
-        // Only draw surfaces that are configured, dirty, and not already waiting on a frame callback.
+        // Compositors may withhold callbacks on covered layers. Only animation waits for one.
         let ids_to_draw: Vec<String> = self
             .surfaces
             .iter()
-            .filter(|(_, s)| s.configured && s.dirty && !s.frame_in_flight)
+            .filter(|(_, s)| s.configured && s.dirty && (!s.spec.animating || !s.frame_in_flight))
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids_to_draw {
@@ -886,11 +873,13 @@ impl UiState {
             surface.presented_hits.clone_from(&surface.spec.hit_targets);
         }
         wl_surface.damage_buffer(0, 0, px_w as i32, px_h as i32);
-        wl_surface.frame(&self.qh, wl_surface.clone());
+        if surface.spec.animating && !surface.frame_in_flight {
+            wl_surface.frame(&self.qh, wl_surface.clone());
+            surface.frame_in_flight = true;
+        }
         wl_surface.commit();
 
         surface.dirty = false;
-        surface.frame_in_flight = true;
     }
 
     fn extract_output_info(&self, output: &wl_output::WlOutput) -> Option<(OutputInfo, i32)> {
@@ -1391,7 +1380,7 @@ impl LayerShellHandler for UiState {
                 });
                 return; // Re-layout paint and hit regions before drawing the configured size.
             }
-            !managed.frame_in_flight
+            !managed.spec.animating || !managed.frame_in_flight
         } else {
             false
         };

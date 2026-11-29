@@ -2,7 +2,7 @@
 
 use kaze_core::{
     Anchor, AppState, Color, CornerPos, DirtyFlags, EdgeInsets, HotCornerActionConfig, IpcResult,
-    KazeExtension, KeyboardMode, Layer, OutputInfo, PaintCmd, ShellAction, ShellContext,
+    KazeExtension, KeyboardMode, Layer, OutputInfo, PaintCmd, Rect, ShellAction, ShellContext,
     SurfaceSpec, SystemEvent,
 };
 use std::collections::{HashMap, HashSet};
@@ -293,7 +293,12 @@ fn build_hot_corner_surface(output: &OutputInfo, corner: CornerDescriptor) -> Su
         commands: Vec::new(),
         hit_targets: Vec::new(),
         animating: false,
-        input_regions: None,
+        input_regions: Some(vec![Rect::new(
+            0.0,
+            0.0,
+            SENSOR_SIZE as f32,
+            SENSOR_SIZE as f32,
+        )]),
         ime_cursor_rect: None,
         track_pointer_motion: false,
     }
