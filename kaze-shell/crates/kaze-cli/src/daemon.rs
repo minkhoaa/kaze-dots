@@ -108,6 +108,7 @@ struct Daemon {
     plugins: Plugins,
     event_tx: channel::Sender<SystemEvent>,
     layout_state_file: Option<PathBuf>,
+    last_persisted_layout: Option<LayoutPreset>,
     backlight_dir: Option<PathBuf>,
     theme_jobs: ThemeJobs,
     theme_tx: channel::Sender<ThemeResult>,
@@ -151,6 +152,23 @@ fn opens_canvas(cmd: &str) -> bool {
         cmd,
         "canvas-edit" | "canvas-edit-toggle" | "canvas-edit-open"
     )
+}
+
+fn resolve_reloaded_layout(
+    current_cfg: LayoutPreset,
+    new_cfg: LayoutPreset,
+    current_active: LayoutPreset,
+    last_persisted: Option<LayoutPreset>,
+    disk_persisted: Option<LayoutPreset>,
+) -> Option<LayoutPreset> {
+    let target = if current_cfg != new_cfg {
+        Some(new_cfg)
+    } else if disk_persisted != last_persisted {
+        Some(disk_persisted.unwrap_or(new_cfg))
+    } else {
+        None
+    };
+    target.filter(|preset| *preset != current_active)
 }
 
 fn calendar_reminder_delay(fire: u64, now: SystemTime) -> Duration {
@@ -1890,6 +1908,8 @@ impl Daemon {
             if let Some(ref path) = self.layout_state_file {
                 if let Err(err) = save_persisted_preset(path, preset) {
                     eprintln!("kaze-shell: failed persisting layout preset: {err}");
+                } else {
+                    self.last_persisted_layout = Some(preset);
                 }
             }
         }
@@ -2034,9 +2054,24 @@ impl Daemon {
                 if let Some(sys) = &self.sys {
                     sys.send(SysCommand::RefreshUserAccount);
                 }
+                let persisted_layout = self
+                    .layout_state_file
+                    .as_deref()
+                    .and_then(load_persisted_preset);
+                let reloaded_layout = resolve_reloaded_layout(
+                    self.state.config.layout.preset,
+                    new_cfg.layout.preset,
+                    self.state.layout_preset,
+                    self.last_persisted_layout,
+                    persisted_layout,
+                );
+                self.last_persisted_layout = persisted_layout;
                 if self.state.config == new_cfg
                     && self.state.offline_mode == new_cfg.network.offline_mode
                 {
+                    if let Some(preset) = reloaded_layout {
+                        self.apply_layout_preset(preset, false)?;
+                    }
                     return Ok(());
                 }
                 let mode = if self.state.config.theme.mode == new_cfg.theme.mode {
@@ -2046,7 +2081,6 @@ impl Daemon {
                 };
                 let mode_changed = self.state.theme_mode != mode;
                 let offline = new_cfg.network.offline_mode;
-                let layout_changed = self.state.config.layout.preset != new_cfg.layout.preset;
                 let plugin_mode_changed = self.state.config.plugins != new_cfg.plugins;
                 let offline_changed = self.state.offline_mode != offline;
                 let prev_locale = self.state.locale;
@@ -2100,8 +2134,8 @@ impl Daemon {
                 if plugin_mode_changed {
                     self.schedule_plugin_refresh();
                 }
-                if layout_changed {
-                    self.apply_layout_preset(self.state.config.layout.preset, false)?;
+                if let Some(preset) = reloaded_layout {
+                    self.apply_layout_preset(preset, false)?;
                 }
                 if new_wallpaper {
                     self.reset_wallpaper_slideshow();
@@ -3321,13 +3355,10 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         state.config.clipboard.max_item_bytes,
         state.config.clipboard.persist,
     );
-    let has_persisted_layout = if let Some(ref path) = layout_state_file {
-        if let Some(saved) = load_persisted_preset(path) {
-            state.layout_preset = saved;
-            true
-        } else {
-            false
-        }
+    let last_persisted_layout = layout_state_file.as_deref().and_then(load_persisted_preset);
+    let has_persisted_layout = if let Some(saved) = last_persisted_layout {
+        state.layout_preset = saved;
+        true
     } else {
         false
     };
@@ -3387,6 +3418,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         plugins: Plugins::new(plugin_store, plugin_tx),
         event_tx: sys_tx,
         layout_state_file,
+        last_persisted_layout,
         backlight_dir,
         theme_jobs: ThemeJobs::default(),
         theme_tx,
@@ -3863,5 +3895,42 @@ mod lock_tests {
             kaze_core::surface::SETTINGS_SURFACE,
             KeyboardMode::OnDemand
         ));
+    }
+
+    #[test]
+    fn reload_reconciles_external_layout_state_changes() {
+        // Unrelated reload keeps runtime layout-set when layout-state.toml is unchanged.
+        assert_eq!(
+            resolve_reloaded_layout(
+                LayoutPreset::Omarchy,
+                LayoutPreset::Omarchy,
+                LayoutPreset::Island,
+                Some(LayoutPreset::Island),
+                Some(LayoutPreset::Island),
+            ),
+            None
+        );
+        // Removing layout-state.toml externally restores the configured preset.
+        assert_eq!(
+            resolve_reloaded_layout(
+                LayoutPreset::Omarchy,
+                LayoutPreset::Omarchy,
+                LayoutPreset::Island,
+                Some(LayoutPreset::Island),
+                None,
+            ),
+            Some(LayoutPreset::Omarchy)
+        );
+        // Editing config preset overrides persisted state.
+        assert_eq!(
+            resolve_reloaded_layout(
+                LayoutPreset::Omarchy,
+                LayoutPreset::Swiss,
+                LayoutPreset::Island,
+                Some(LayoutPreset::Island),
+                Some(LayoutPreset::Island),
+            ),
+            Some(LayoutPreset::Swiss)
+        );
     }
 }

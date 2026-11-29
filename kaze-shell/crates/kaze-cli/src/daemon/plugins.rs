@@ -20,6 +20,7 @@ pub(super) struct Plugins {
     reload_reply: Option<(String, IpcResponder)>,
     timers: BTreeMap<String, BTreeSet<String>>,
     jobs: BTreeMap<String, u64>,
+    fault_alerts: BTreeMap<String, u32>,
     ticket: u64,
 }
 
@@ -35,6 +36,7 @@ impl Plugins {
             reload_reply: None,
             timers: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            fault_alerts: BTreeMap::new(),
             ticket: 0,
         }
     }
@@ -251,6 +253,13 @@ impl Daemon {
                     })
                     .collect();
                 drop(previous);
+                for alert_id in
+                    stale_fault_alert_ids(&mut self.plugins.fault_alerts, &self.state.plugin_info)
+                {
+                    self.dispatch_system_event(SystemEvent::NotificationCloseRequested {
+                        id: alert_id,
+                    });
+                }
                 if reloaded || worker_stopped {
                     kaze_core::trim_glibc_heap();
                 }
@@ -349,7 +358,11 @@ impl Daemon {
 
     fn warn_plugin(&mut self, id: String, reason: String) {
         eprintln!("kaze-shell: plugin {id} faulted: {reason}");
+        if let Some(old_id) = self.plugins.fault_alerts.remove(&id) {
+            self.dispatch_system_event(SystemEvent::NotificationCloseRequested { id: old_id });
+        }
         let item = plugin_fault_alert(&mut self.next_internal_notification_id, &id, reason);
+        self.plugins.fault_alerts.insert(id, item.id);
         self.dispatch_system_event(SystemEvent::NotificationReceived(item));
     }
 
@@ -398,6 +411,26 @@ impl Daemon {
             _ => IpcResponse::err("unknown plugin command"),
         }
     }
+}
+
+fn stale_fault_alert_ids(
+    fault_alerts: &mut BTreeMap<String, u32>,
+    plugin_info: &BTreeMap<String, PluginInfo>,
+) -> Vec<u32> {
+    let stale: Vec<String> = fault_alerts
+        .keys()
+        .filter(|id| {
+            !matches!(
+                plugin_info.get(*id).map(|info| &info.status),
+                Some(PluginStatus::Faulted { .. })
+            )
+        })
+        .cloned()
+        .collect();
+    stale
+        .into_iter()
+        .filter_map(|id| fault_alerts.remove(&id))
+        .collect()
 }
 
 fn plugin_fault_alert(next_id: &mut u32, id: &str, reason: String) -> kaze_core::NotificationItem {
@@ -505,5 +538,31 @@ mod tests {
         assert!(!apply_snapshot_state(&mut ui, &mut info, sample_ui(), vec![sample_info()]).1);
         assert!(apply_snapshot_state(&mut ui, &mut info, BTreeMap::new(), Vec::new()).1);
         assert!(!apply_snapshot_state(&mut ui, &mut info, BTreeMap::new(), Vec::new()).1);
+    }
+
+    #[test]
+    fn stale_fault_alerts_clear_only_when_plugin_leaves_faulted_state() {
+        let mut alerts = BTreeMap::from([("still-bad".into(), 10), ("removed".into(), 11)]);
+        let info = BTreeMap::from([(
+            "still-bad".into(),
+            PluginInfo {
+                id: "still-bad".into(),
+                version: "1.0".into(),
+                source_revision: None,
+                status: PluginStatus::Faulted {
+                    reason: "boom".into(),
+                },
+                extension_points: BTreeSet::new(),
+                permissions: BTreeSet::new(),
+                granted: BTreeSet::new(),
+            },
+        )]);
+        assert_eq!(stale_fault_alert_ids(&mut alerts, &info), vec![11]);
+        assert_eq!(alerts.get("still-bad"), Some(&10));
+        assert_eq!(
+            stale_fault_alert_ids(&mut alerts, &BTreeMap::new()),
+            vec![10]
+        );
+        assert!(alerts.is_empty());
     }
 }
