@@ -178,13 +178,18 @@ impl RichTextEngine {
         } else {
             usize::from(max_lines)
         };
+        let y_off = if limit == 1 {
+            ((rh - line_height) * 0.5).max(0.0)
+        } else {
+            0.0
+        };
 
         for (line_idx, run) in buffer.layout_runs().enumerate() {
             if line_idx >= limit {
                 break;
             }
             for glyph in run.glyphs.iter() {
-                let physical = glyph.physical((rx, ry + run.line_y), 1.0);
+                let physical = glyph.physical((rx, ry + y_off + run.line_y), 1.0);
                 let Some(image) = self
                     .swash_cache
                     .get_image_uncached(&mut self.font_system, physical.cache_key)
@@ -306,6 +311,10 @@ impl RichTextEngine {
         let ry = rect.y * scale;
         let rw = (rect.w * scale).max(1.0);
         let rh = (rect.h * scale).max(1.0);
+        let line_height = (px_size * 1.32).max(px_size + 2.0);
+        let y_off = ((rh - line_height) * 0.5).max(0.0);
+        let caret_h = line_height.min((rh - 4.0 * scale).max(6.0));
+        let caret_y = ry + ((rh - caret_h) * 0.5).max(2.0 * scale);
 
         if text.is_empty() && preedit.is_empty() {
             if !placeholder.is_empty() {
@@ -321,12 +330,7 @@ impl RichTextEngine {
                     scale,
                 );
             }
-            if let Some(caret) = SkiaRect::from_xywh(
-                rx,
-                ry + 2.0 * scale,
-                (2.0 * scale).max(1.0),
-                (rh - 4.0 * scale).max(6.0),
-            ) {
+            if let Some(caret) = SkiaRect::from_xywh(rx, caret_y, (2.0 * scale).max(1.0), caret_h) {
                 let mut paint = Paint::default();
                 paint.set_color(to_skia_color(color));
                 pixmap.fill_rect(caret, &paint, Transform::identity(), None);
@@ -413,7 +417,6 @@ impl RichTextEngine {
             }
         }
 
-        let line_height = (px_size * 1.32).max(px_size + 2.0);
         self.ensure_cjk(&display);
         let mut buffer =
             CosmicBuffer::new(&mut self.font_system, Metrics::new(px_size, line_height));
@@ -434,7 +437,7 @@ impl RichTextEngine {
         // First pass: selection highlights & preedit underlines + compute visual caret X.
         let mut caret_x = rx;
         if let Some(run) = buffer.layout_runs().next() {
-            let baseline_y = ry + run.line_y;
+            let baseline_y = ry + y_off + run.line_y;
             let caret_target = pre_end_disp;
             for glyph in run.glyphs.iter() {
                 let gx = rx + glyph.x;
@@ -444,8 +447,12 @@ impl RichTextEngine {
                         let clamped_x = gx.max(rx);
                         let max_w = ((rx + rw) - clamped_x).max(0.0);
                         if max_w > 0.0 {
-                            if let Some(sr) = SkiaRect::from_xywh(clamped_x, ry, gw.min(max_w), rh)
-                            {
+                            if let Some(sr) = SkiaRect::from_xywh(
+                                clamped_x,
+                                ry + y_off,
+                                gw.min(max_w),
+                                line_height.min(rh),
+                            ) {
                                 let mut paint = Paint::default();
                                 paint.set_color(to_skia_color(selection_color));
                                 pixmap.fill_rect(sr, &paint, Transform::identity(), None);
@@ -484,7 +491,7 @@ impl RichTextEngine {
                     && glyph.start >= pre_start_disp
                     && glyph.end <= pre_end_disp;
                 let glyph_color = if is_preedit { preedit_color } else { color };
-                let physical = glyph.physical((rx, ry + run.line_y), 1.0);
+                let physical = glyph.physical((rx, ry + y_off + run.line_y), 1.0);
                 let Some(image) = self
                     .swash_cache
                     .get_image_uncached(&mut self.font_system, physical.cache_key)
@@ -592,9 +599,9 @@ impl RichTextEngine {
         // Third pass: draw vertical caret bar.
         if let Some(caret) = SkiaRect::from_xywh(
             caret_x.clamp(rx, (rx + rw - 2.0).max(rx)),
-            ry + 2.0 * scale,
+            caret_y,
             (2.0 * scale).max(1.0),
-            (rh - 4.0 * scale).max(6.0),
+            caret_h,
         ) {
             let mut paint = Paint::default();
             paint.set_color(to_skia_color(color));
@@ -3058,5 +3065,67 @@ mod tests {
         // Top-left pixel (0,0) of ConcaveCorner must be opaque black, (11,11) transparent
         assert_eq!(buf[3], 255);
         assert_eq!(buf[(11 * 240 + 11) * 4 + 3], 0);
+    }
+
+    #[test]
+    fn single_line_rich_text_and_text_input_center_vertically() {
+        let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
+        let mean_fg_y = |cmd: PaintCmd, renderer: &mut Renderer| -> f32 {
+            let mut spec = make_spec(vec![cmd]);
+            spec.border_width = 0.0;
+            let mut buf = vec![0u8; 240 * 60 * 4];
+            renderer.render_spec(&spec, 240, 60, 1, &mut buf);
+            let (mut sum_y, mut cnt) = (0.0f64, 0u64);
+            for y in 0..60 {
+                for x in 0..240 {
+                    let i = (y * 240 + x) * 4;
+                    if buf[i] != 0x28 || buf[i + 1] != 0x1f || buf[i + 2] != 0x1f {
+                        sum_y += y as f64;
+                        cnt += 1;
+                    }
+                }
+            }
+            assert!(cnt > 10, "expected rendered glyph pixels");
+            (sum_y / cnt as f64) as f32
+        };
+
+        let btn_y = mean_fg_y(
+            PaintCmd::RichText {
+                rect: Rect::new(20.0, 10.0, 160.0, 40.0),
+                text: "Log in".into(),
+                color: Color::rgba(255, 255, 255, 255),
+                size: 13.0,
+                bold: true,
+                align: TextAlign::Center,
+                max_lines: 1,
+            },
+            &mut renderer,
+        );
+        assert!(
+            (btn_y - 30.0).abs() <= 4.0,
+            "expected button label vertically centered near y=30, got {btn_y}"
+        );
+
+        let pwd_y = mean_fg_y(
+            PaintCmd::TextInputField {
+                rect: Rect::new(20.0, 10.0, 160.0, 40.0),
+                text: "••••••".into(),
+                preedit: String::new(),
+                cursor_byte: 18,
+                selection: None,
+                placeholder: String::new(),
+                password_mode: true,
+                color: Color::rgba(255, 255, 255, 255),
+                preedit_color: Color::rgba(122, 162, 247, 255),
+                selection_color: Color::rgba(45, 79, 103, 192),
+                placeholder_color: Color::rgba(114, 113, 105, 255),
+                size: 15.0,
+            },
+            &mut renderer,
+        );
+        assert!(
+            (pwd_y - 30.0).abs() <= 4.0,
+            "expected password bullets vertically centered near y=30, got {pwd_y}"
+        );
     }
 }

@@ -143,6 +143,7 @@ pub struct CanvasWidget {
     pub flip_y: bool,
     pub z_index: i32,
     pub opacity: f32,
+    #[serde(alias = "label")]
     pub title: String,
     pub text: String,
     #[serde(alias = "image_path", alias = "image")]
@@ -319,6 +320,11 @@ mod tests {
                 Some(std::path::Path::new("/tmp/red.png"))
             );
         }
+        let btn: CanvasWidget = toml::from_str(
+            "kind = \"quick_launch\"\nlabel = \"Open Terminal\"\ncommand = \"foot\"\n",
+        )
+        .expect("quick_launch widget");
+        assert_eq!(btn.title, "Open Terminal");
     }
 
     #[test]

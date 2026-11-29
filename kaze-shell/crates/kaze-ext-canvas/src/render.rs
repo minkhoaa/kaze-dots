@@ -516,10 +516,10 @@ fn render_standard_widget_body(
         CanvasWidgetKind::QuickLaunch => {
             let label = if !widget.title.is_empty() {
                 widget.title.clone()
-            } else if let Some(ref cmd) = widget.command {
-                cmd.clone()
             } else if !widget.text.is_empty() {
                 widget.text.clone()
+            } else if let Some(ref cmd) = widget.command {
+                cmd.clone()
             } else {
                 "Launch Terminal".to_string()
             };
@@ -1092,5 +1092,27 @@ mod tests {
             } if rgba_premul[..4] == [164, 37, 8, 192])));
         }
         std::fs::remove_dir_all(&dir).expect("clean fixture dir");
+    }
+
+    #[test]
+    fn quick_launch_prefers_title_or_text_over_command() {
+        let mut cache = ImageCache::default();
+        let state = AppState::new(kaze_core::Config::default());
+        let palette = CanvasPalette::from_state(&state);
+        let widget = CanvasWidget {
+            kind: CanvasWidgetKind::QuickLaunch,
+            title: "Open Terminal".into(),
+            command: Some("true".into()),
+            ..Default::default()
+        };
+        let PaintCmd::TransformedGroup { commands, .. } =
+            render_widget_group(&widget, &state, &palette, &mut cache, false)
+        else {
+            panic!("expected quick launch group");
+        };
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            PaintCmd::RichText { text, .. } if text == "Open Terminal"
+        )));
     }
 }
