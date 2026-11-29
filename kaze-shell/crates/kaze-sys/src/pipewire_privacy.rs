@@ -19,6 +19,7 @@ const PW_CORE_METHOD_GET_REGISTRY: u8 = 5;
 const PW_CORE_METHOD_DESTROY: u8 = 7;
 
 const PW_CORE_EVENT_PING: u8 = 2;
+const PW_CORE_EVENT_ERROR: u8 = 3;
 const PW_CORE_EVENT_REMOVE_ID: u8 = 4;
 const PW_REGISTRY_METHOD_BIND: u8 = 1;
 const PW_REGISTRY_EVENT_GLOBAL: u8 = 0;
@@ -453,6 +454,7 @@ async fn observe_pipewire(
     observation: &mut Observation,
     tx: &CalloopSender<SystemEvent>,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<PrivacyUpdate>,
+    mut audio_recovery: Option<&tokio::sync::mpsc::UnboundedSender<AudioCmd>>,
 ) -> io::Result<()> {
     send(&fd, &build_hello_packet(1)).await?;
     send(&fd, &build_get_registry_packet(2, PW_REGISTRY_ID)).await?;
@@ -465,6 +467,9 @@ async fn observe_pipewire(
         tokio::select! {
             upd = rx.recv() => {
                 let Some(update) = upd else { return Ok(()) };
+                if matches!(update, PrivacyUpdate::SocketChanged) {
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
                 observation.update(update, tx);
             }
             ready = fd.readable() => {
@@ -501,6 +506,16 @@ async fn observe_pipewire(
                     },
                     _ => None,
                 },
+                (PW_CORE_ID, PW_CORE_EVENT_ERROR) => {
+                    if let PodVal::Struct(fields) = pod {
+                        if matches!(fields.as_slice(), [PodVal::Int(0), _, PodVal::Int(err), ..]
+                            if *err == -libc::EPIPE || *err == -libc::ECONNRESET)
+                        {
+                            return Err(io::ErrorKind::ConnectionReset.into());
+                        }
+                    }
+                    None
+                }
                 (PW_CORE_ID, PW_CORE_EVENT_REMOVE_ID) => {
                     if let PodVal::Struct(fields) = pod {
                         if let [PodVal::Int(id)] = fields.as_slice() {
@@ -516,6 +531,10 @@ async fn observe_pipewire(
                     None
                 }
                 (PW_REGISTRY_ID, PW_REGISTRY_EVENT_GLOBAL) => {
+                    if let Some(audio) = audio_recovery.take() {
+                        // A new graph is answering, including behind a socket-activated listener.
+                        let _ = audio.send(AudioCmd::SocketChanged { core: true });
+                    }
                     tracker.handle_global(&pod).and_then(|(global, version)| {
                         let id = free_ids.last().copied().unwrap_or(next_id);
                         let packet = tracker.bind_playback(global, version, id, seq)?;
@@ -554,6 +573,7 @@ pub async fn run_privacy_task(
     let path = pipewire_socket_path();
     let mut observation = Observation::default();
     let mut retry = Some(Duration::from_millis(250));
+    let mut recovering = false;
     loop {
         if let Some(path) = &path {
             let connection = tokio::time::timeout(
@@ -564,18 +584,23 @@ pub async fn run_privacy_task(
             if let Ok(Ok(stream)) = connection {
                 if let Ok(fd) = register_pipewire_socket(stream) {
                     let connected_at = tokio::time::Instant::now();
-                    match observe_pipewire(fd, &mut observation, &event_tx, &mut rx).await {
-                        Ok(()) => return,
-                        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                            // A socket-activated core can restart without changing its listener inode.
-                            let _ = audio_cmd.send(AudioCmd::SocketChanged { core: true });
-                        }
-                        Err(_) => {}
+                    if observe_pipewire(
+                        fd,
+                        &mut observation,
+                        &event_tx,
+                        &mut rx,
+                        recovering.then_some(&audio_cmd),
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        return;
                     }
+                    recovering = true;
                     observation.tracker = PipewireNodeTracker::default();
                     observation.publish(&event_tx);
                     // EOF triggers a bounded retry sequence, even if the socket inode survives.
-                    if connected_at.elapsed() >= Duration::from_secs(4) {
+                    if retry.is_none() || connected_at.elapsed() >= Duration::from_secs(4) {
                         retry = Some(Duration::from_millis(250));
                     }
                 }
@@ -605,9 +630,14 @@ pub async fn run_privacy_task(
         retry = if socket_changed {
             Some(Duration::from_millis(250))
         } else {
-            retry
-                .map(|delay| delay * 2)
-                .filter(|delay| *delay <= Duration::from_secs(4))
+            retry.and_then(|delay| {
+                let next = delay * 2;
+                if recovering {
+                    Some(next.min(Duration::from_secs(1)))
+                } else {
+                    (next <= Duration::from_secs(4)).then_some(next)
+                }
+            })
         };
     }
 }
@@ -644,8 +674,9 @@ mod tests {
         let fd = register_pipewire_socket(client).expect("socket readiness");
         let (tx, events) = calloop::channel::channel();
         let (_updates, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (audio, mut commands) = tokio::sync::mpsc::unbounded_channel();
         let watcher = tokio::spawn(async move {
-            observe_pipewire(fd, &mut Observation::default(), &tx, &mut rx).await
+            observe_pipewire(fd, &mut Observation::default(), &tx, &mut rx, Some(&audio)).await
         });
         tokio::time::timeout(Duration::from_secs(3), async {
             assert_eq!(next_packet(&mut server).await.1, PW_CORE_METHOD_HELLO);
@@ -675,6 +706,10 @@ mod tests {
                 .await
                 .expect("native playback node");
             let (obj, op, body) = next_packet(&mut server).await;
+            assert!(matches!(
+                commands.recv().await,
+                Some(AudioCmd::SocketChanged { core: true })
+            ));
             assert_eq!((obj, op), (PW_REGISTRY_ID, PW_REGISTRY_METHOD_BIND));
             assert_eq!(
                 parse_pod(&body).map(|(pod, _)| pod),
@@ -726,14 +761,29 @@ mod tests {
         })
         .await
         .expect("native playback transitions");
-        drop(server);
+        let core_error = build_pod_struct(&[
+            pod_int(0),
+            pod_int(0),
+            pod_int(-libc::EPIPE),
+            pod_string("connection lost"),
+        ]);
+        server
+            .write_all(&build_pw_message(
+                PW_CORE_ID,
+                PW_CORE_EVENT_ERROR,
+                0,
+                &core_error,
+            ))
+            .await
+            .expect("native disconnect while socket stays open");
         assert_eq!(
-            watcher
+            tokio::time::timeout(Duration::from_secs(3), watcher)
                 .await
+                .expect("observer detected core error")
                 .expect("observer exits")
-                .expect_err("EOF")
+                .expect_err("disconnected")
                 .kind(),
-            io::ErrorKind::UnexpectedEof
+            io::ErrorKind::ConnectionReset
         );
     }
 

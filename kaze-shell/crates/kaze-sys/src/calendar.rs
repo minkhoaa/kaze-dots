@@ -19,7 +19,7 @@ use tokio::time::{sleep_until, Instant};
 #[derive(Debug, Clone)]
 pub enum CalendarCmd {
     Configure {
-        cfg: CalendarConfig,
+        cfg: Box<CalendarConfig>,
         offline_mode: bool,
     },
     SyncNow,
@@ -478,13 +478,12 @@ async fn sync_remote_sources(
                 } else {
                     None
                 };
-                let ca = caldav.then(caldav_ca_bundle).flatten();
                 (
                     index,
                     fetch_calendar_source(
                         &url,
-                        caldav.then_some(cfg),
-                        ca.as_deref(),
+                        cfg,
+                        caldav,
                         token.as_ref().map(|secret| secret.as_str()),
                         caldav,
                     )
@@ -536,8 +535,8 @@ fn caldav_ca_bundle() -> Option<PathBuf> {
 
 async fn fetch_calendar_source(
     url: &str,
-    caldav: Option<&CalendarConfig>,
-    ca: Option<&Path>,
+    cfg: &CalendarConfig,
+    caldav: bool,
     bearer: Option<&str>,
     report: bool,
 ) -> Result<String, String> {
@@ -576,21 +575,41 @@ async fn fetch_calendar_source(
             CALDAV_QUERY,
         ]);
     }
-    if let Some(cfg) = caldav {
-        // Some curl TLS backends do not honor OpenSSL's SSL_CERT_FILE.
+    let mut client_auth = false;
+    if url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        let ca = cfg
+            .ca_cert
+            .as_deref()
+            .map(vdir_path)
+            // Some curl TLS backends do not honor OpenSSL's SSL_CERT_FILE.
+            .or_else(|| caldav.then(caldav_ca_bundle).flatten());
         if let Some(ca) = ca {
             cmd.arg("--cacert").arg(ca);
         }
-        if !cfg.caldav_client_cert.is_empty() {
-            cmd.arg("--cert").arg(vdir_path(&cfg.caldav_client_cert));
+        let pair = match (&cfg.client_cert, &cfg.client_key) {
+            (Some(cert), Some(key)) => Some((cert, key)),
+            (None, None)
+                if caldav
+                    && !cfg.caldav_client_cert.is_empty()
+                    && !cfg.caldav_client_key.is_empty() =>
+            {
+                Some((&cfg.caldav_client_cert, &cfg.caldav_client_key))
+            }
+            _ => None,
+        };
+        if let Some((cert, key)) = pair {
+            cmd.arg("--cert").arg(vdir_path(cert));
+            cmd.arg("--key").arg(vdir_path(key));
+            client_auth = true;
         }
-        if !cfg.caldav_client_key.is_empty() {
-            cmd.arg("--key").arg(vdir_path(&cfg.caldav_client_key));
-        }
-    } else {
+    }
+    // Don't present a client identity to another host via an ICS redirect.
+    if !caldav && !client_auth {
         cmd.arg("--location");
     }
-    let bearer = caldav.and(bearer);
     if let Some(token) = bearer {
         if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("invalid calendar OAuth bearer token".into());
@@ -622,11 +641,13 @@ async fn fetch_calendar_source(
     let (body, status) = output.rsplit_once('\n').unwrap_or(("", "000"));
     if report && matches!(status, "404" | "405" | "501") {
         // Existing configurations may point to an exported ICS feed, not a collection.
-        return Box::pin(fetch_calendar_source(url, caldav, ca, bearer, false)).await;
+        return Box::pin(fetch_calendar_source(url, cfg, caldav, bearer, false)).await;
     }
     if !out.status.success() || !status.starts_with('2') {
-        if caldav.is_some() && out.status.code() == Some(60) {
-            return Err("CalDAV server TLS verification failed; check its hostname and trusted CA (CURL_CA_BUNDLE or SSL_CERT_FILE)".into());
+        if out.status.code() == Some(60) {
+            return Err(
+                "Calendar server TLS verification failed; check its hostname and trusted CA".into(),
+            );
         }
         return Err(format!(
             "calendar sync failed (HTTP {status}, {})",
@@ -771,10 +792,10 @@ pub async fn run_calendar_task(
                 cfg: next,
                 offline_mode: offline,
             }) => {
-                if cfg == next && offline_mode == offline {
+                if cfg == *next && offline_mode == offline {
                     continue;
                 }
-                cfg = next;
+                cfg = *next;
                 offline_mode = offline;
                 if cfg.enabled && !offline_mode && master_key.is_none() {
                     master_key = cache_path.as_ref().and_then(|_| {
@@ -993,17 +1014,17 @@ mod tests {
         let (tx, rx) = calloop::channel::channel();
         let (cmd, commands) = mpsc::unbounded_channel();
         cmd.send(CalendarCmd::Configure {
-            cfg: cfg.clone(),
+            cfg: Box::new(cfg.clone()),
             offline_mode: true,
         })
         .expect("startup");
         cmd.send(CalendarCmd::SyncNow).expect("manual refresh");
         cmd.send(CalendarCmd::LocalChanged).expect("vdir watch");
         cmd.send(CalendarCmd::Configure {
-            cfg: CalendarConfig {
+            cfg: Box::new(CalendarConfig {
                 sync_interval_mins: 10,
                 ..cfg
-            },
+            }),
             offline_mode: true,
         })
         .expect("reload");
@@ -1101,7 +1122,7 @@ mod tests {
                 "-verify_return_error",
                 "-HTTP",
                 "-naccept",
-                "1",
+                "2",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1119,20 +1140,21 @@ mod tests {
                     break;
                 }
             }
+            let url = format!("https://{address}/calendar.ics");
+            let untrusted =
+                fetch_calendar_source(&url, &CalendarConfig::default(), false, None, false).await;
+            assert_eq!(
+                untrusted.expect_err("self-signed endpoint must not be trusted"),
+                "Calendar server TLS verification failed; check its hostname and trusted CA"
+            );
             let cfg = CalendarConfig {
-                caldav_client_cert: pem.display().to_string(),
-                caldav_client_key: key.display().to_string(),
+                ca_cert: Some(pem.display().to_string()),
+                client_cert: Some(pem.display().to_string()),
+                client_key: Some(key.display().to_string()),
                 ..Default::default()
             };
             // Test the ICS export path with mTLS; REPORT dispatch is covered by the HTTP fixture.
-            fetch_calendar_source(
-                &format!("https://{address}/calendar.ics"),
-                Some(&cfg),
-                Some(&pem),
-                None,
-                false,
-            )
-            .await
+            fetch_calendar_source(&url, &cfg, false, None, false).await
         })
         .await
         .expect("bounded TLS fixture");
