@@ -18,7 +18,6 @@ use std::sync::Arc;
 const SURFACE_REGION: &str = "capture:region";
 const SURFACE_EDITOR: &str = "capture:editor";
 const PICKER_PREFIX: &str = "picker:output:";
-const PICKER_DEADLINE: &str = "picker:deadline";
 
 const KEY_ESCAPE: u32 = 0xff1b;
 const KEY_TAB: u32 = 0xff09;
@@ -42,7 +41,6 @@ enum PendingCaptureMode {
     Window,
     ColorPicker {
         format: ColorFormat,
-        at_pointer: bool,
     },
 }
 
@@ -60,7 +58,6 @@ enum ActiveCaptureUi {
     ColorPicker {
         frames: Vec<CapturedOutputFrame>,
         format: ColorFormat,
-        at_pointer: bool,
         cursor: Option<(String, f32, f32)>,
     },
     Editor {
@@ -129,17 +126,6 @@ impl CaptureExtension {
             return DirtyFlags::NONE;
         }
         self.pending_req = None;
-        if matches!(
-            self.ui,
-            ActiveCaptureUi::ColorPicker {
-                at_pointer: true,
-                ..
-            }
-        ) {
-            ctx.push_action(ShellAction::CancelTimer {
-                id: PICKER_DEADLINE.into(),
-            });
-        }
         self.ui = ActiveCaptureUi::None;
         self.cached_specs.clear();
         self.cached_specs.shrink_to_fit();
@@ -183,6 +169,7 @@ impl CaptureExtension {
                         app_name: "kaze-shell".into(),
                         summary: summary.clone(),
                         body: out.display().to_string(),
+                        transient: true,
                     });
                     format!("{summary}: {}", out.display())
                 }
@@ -195,6 +182,10 @@ impl CaptureExtension {
 
     fn start_capture(&mut self, mode: PendingCaptureMode, ctx: &mut ShellContext) -> IpcResult {
         let dirty = self.close_editor(ctx);
+        if !dirty.is_empty() {
+            // Unmap the previous picker or editor before sampling the compositor again.
+            ctx.push_action(ShellAction::SyncSurfaces);
+        }
         let req_id = self.next_req_id;
         self.next_req_id = self.next_req_id.saturating_add(1);
         let focused_output = || {
@@ -337,13 +328,7 @@ impl CaptureExtension {
         y: f32,
         ctx: &mut ShellContext,
     ) -> DirtyFlags {
-        let ActiveCaptureUi::ColorPicker {
-            frames,
-            format,
-            at_pointer,
-            ..
-        } = &self.ui
-        else {
+        let ActiveCaptureUi::ColorPicker { frames, format, .. } = &self.ui else {
             return DirtyFlags::NONE;
         };
         let Some(frame) = surface_id
@@ -359,17 +344,12 @@ impl CaptureExtension {
         }
         self.recent_swatches.push_back(formatted.clone());
         ctx.push_action(ShellAction::SetClipboardText(formatted.clone()));
-        if *at_pointer {
-            ctx.push_action(ShellAction::CaptureReply {
-                text: Some(formatted),
-            });
-        } else {
-            ctx.push_action(ShellAction::SendNotification {
-                app_name: "kaze-shell".into(),
-                summary: t(ctx.state.locale, I18nKey::ColorCopied).to_string(),
-                body: formatted,
-            });
-        }
+        ctx.push_action(ShellAction::SendNotification {
+            app_name: "kaze-shell".into(),
+            summary: t(ctx.state.locale, I18nKey::ColorCopied).to_string(),
+            body: formatted,
+            transient: true,
+        });
         self.close_all(ctx, false)
     }
 
@@ -909,19 +889,12 @@ impl KazeExtension for CaptureExtension {
                         self.rebuild(ctx.state);
                         DirtyFlags::CAPTURE | DirtyFlags::LAYOUT
                     }
-                    PendingCaptureMode::ColorPicker { format, at_pointer } => {
+                    PendingCaptureMode::ColorPicker { format } => {
                         self.ui = ActiveCaptureUi::ColorPicker {
                             frames: frames.clone(),
                             format,
-                            at_pointer,
                             cursor: None,
                         };
-                        if at_pointer {
-                            ctx.push_action(ShellAction::ScheduleTimer {
-                                id: PICKER_DEADLINE.into(),
-                                after_ms: 3000,
-                            });
-                        }
                         self.rebuild(ctx.state);
                         DirtyFlags::CAPTURE | DirtyFlags::LAYOUT
                     }
@@ -938,7 +911,6 @@ impl KazeExtension for CaptureExtension {
                 }
                 DirtyFlags::NONE
             }
-            SystemEvent::TimerFired { id } if id == PICKER_DEADLINE => self.close_all(ctx, true),
             SystemEvent::PointerEnter { surface_id, x, y }
             | SystemEvent::PointerMotion { surface_id, x, y } => match &mut self.ui {
                 ActiveCaptureUi::Region {
@@ -965,12 +937,9 @@ impl KazeExtension for CaptureExtension {
                     self.rebuild(ctx.state);
                     DirtyFlags::CAPTURE
                 }
-                ActiveCaptureUi::ColorPicker {
-                    cursor, at_pointer, ..
-                } if surface_id.starts_with(PICKER_PREFIX) => {
-                    if *at_pointer {
-                        return self.choose_color(surface_id, *x, *y, ctx);
-                    }
+                ActiveCaptureUi::ColorPicker { cursor, .. }
+                    if surface_id.starts_with(PICKER_PREFIX) =>
+                {
                     *cursor = surface_id
                         .strip_prefix(PICKER_PREFIX)
                         .map(|name| (name.to_owned(), *x, *y));
@@ -1358,13 +1327,7 @@ impl KazeExtension for CaptureExtension {
                         }
                     }
                 };
-                self.start_capture(
-                    PendingCaptureMode::ColorPicker {
-                        format,
-                        at_pointer: !args.is_empty(),
-                    },
-                    ctx,
-                )
+                self.start_capture(PendingCaptureMode::ColorPicker { format }, ctx)
             }
             "capture" => {
                 if let [mode, rest @ ..] = args {
@@ -1417,13 +1380,33 @@ impl KazeExtension for CaptureExtension {
                         }
                     }
                 }
-                if (geom_only && (sub != "region" || save_only.is_some()))
+                if (geom_only && (!matches!(sub, "region" | "window") || save_only.is_some()))
                     || (save_only.is_some() && !matches!(sub, "full" | "output"))
                 {
                     return IpcResult::Handled {
                         ok: false,
-                        message: "--geom-only needs region; --save-only needs full or output"
-                            .into(),
+                        message:
+                            "--geom-only needs region or window; --save-only needs full or output"
+                                .into(),
+                        dirty: DirtyFlags::NONE,
+                    };
+                }
+                if geom_only && sub == "window" {
+                    let geometry = ctx
+                        .state
+                        .active_window()
+                        .filter(|w| w.w > 0 && w.h > 0 && !ctx.state.is_output_excluded(&w.monitor))
+                        .map(|w| format!("{},{} {}x{}\n{}", w.x, w.y, w.w, w.h, w.monitor));
+                    let ok = geometry.is_some();
+                    ctx.push_action(ShellAction::CaptureReply { text: geometry });
+                    return IpcResult::Handled {
+                        ok,
+                        message: if ok {
+                            "active window geometry"
+                        } else {
+                            "no capturable active window"
+                        }
+                        .into(),
                         dirty: DirtyFlags::NONE,
                     };
                 }
@@ -1555,7 +1538,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_picker_format_samples_on_wayland_enter_instead_of_assuming_origin() {
+    fn picker_with_explicit_format_stays_visible_and_copies_the_clicked_pixel() {
         let mut state = AppState::new(Config::default());
         let mut ext = CaptureExtension::new();
         let mut ctx = ShellContext::new(&mut state);
@@ -1587,13 +1570,38 @@ mod tests {
             },
             &mut ctx,
         );
-        let text = "rgb(200, 30, 80)";
-        assert!(ctx
-            .actions
-            .iter()
-            .any(|action| matches!(action, ShellAction::SetClipboardText(value) if value == text)));
-        assert!(ctx.actions.iter().any(|action| matches!(action, ShellAction::CaptureReply { text: Some(value) } if value == text)));
+        assert_eq!(ext.surfaces().len(), 1);
+        ext.on_event(
+            &SystemEvent::PointerClickAt {
+                surface_id: format!("{PICKER_PREFIX}DP-3"),
+                target_id: "picker:canvas".into(),
+                button: PointerButton::Left,
+                x: 1.5,
+                y: 0.5,
+            },
+            &mut ctx,
+        );
+        assert!(ctx.actions.iter().any(|action| matches!(action, ShellAction::SetClipboardText(value) if value == "rgb(200, 30, 80)")));
         assert!(ext.surfaces().is_empty());
+    }
+
+    #[test]
+    fn replacing_an_editor_unmaps_it_before_requesting_pixels() {
+        let mut state = AppState::new(Config::default());
+        state.config.capture.auto_copy_on_close = false;
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = CaptureExtension::new();
+        let canvas = AnnotationCanvas::from_rgba(1, 1, vec![192, 16, 8, 255]).expect("pixel");
+        ext.open_editor(canvas, None, &mut ctx);
+        ext.on_ipc("capture", &["full".into()], &mut ctx);
+        assert!(ext.surfaces().is_empty());
+        assert!(matches!(
+            ctx.actions.as_slice(),
+            [
+                ShellAction::SyncSurfaces,
+                ShellAction::RequestScreencopy { .. }
+            ]
+        ));
     }
 
     #[test]

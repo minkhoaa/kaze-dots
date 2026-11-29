@@ -766,6 +766,7 @@ pub struct AppState {
     pub caffeine_enabled: bool,
     pub cc_open: bool,
     pub tray_bus_owned: bool,
+    pub tray_menu_open: bool,
     pub tray_items: Vec<TrayItem>,
     pub notification_history: Vec<NotificationItem>,
     pub wallpaper_path: Option<PathBuf>,
@@ -865,6 +866,7 @@ impl AppState {
             caffeine_enabled: false,
             cc_open: false,
             tray_bus_owned: false,
+            tray_menu_open: false,
             tray_items: Vec::new(),
             notification_history: Vec::new(),
             wallpaper_path: None,
@@ -968,7 +970,9 @@ impl AppState {
     }
 
     pub fn island_absorbs_notify(&self) -> bool {
-        self.island_always_visible() && self.config.island.absorb_notify
+        self.island_always_visible()
+            && self.config.island.absorb_notify
+            && !self.config.notifications.group_by_app
     }
 
     pub fn active_live_activity_ids(&self) -> Vec<String> {

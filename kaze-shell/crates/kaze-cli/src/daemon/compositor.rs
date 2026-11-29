@@ -174,6 +174,19 @@ impl Daemon {
                     });
                 }
                 Update::KeyboardLayout(raw) => self.wm_keyboard(raw),
+                Update::LockKeysChanged
+                    if let Some((caps_lock, num_lock)) = self.wm.backend.lock_keys() =>
+                {
+                    let keyboard = &self.state.keyboard;
+                    if (keyboard.caps_lock, keyboard.num_lock) != (caps_lock, num_lock) {
+                        self.dispatch_system_event(SystemEvent::LockKeysChanged {
+                            caps_lock,
+                            num_lock,
+                            scroll_lock: keyboard.scroll_lock,
+                        });
+                    }
+                }
+                Update::LockKeysChanged => {}
                 Update::Overview(open) => self.set_overview_backdrop(open),
                 Update::Screencast(active) => {
                     if let Some(sys) = &self.sys {

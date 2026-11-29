@@ -92,8 +92,9 @@ impl CompositorBackend for I3 {
         let window = |address: &str| {
             address
                 .strip_prefix("i3:")
-                .and_then(|val| val.parse::<u64>().ok())
-                .ok_or("unknown i3 container id")
+                .unwrap_or(address)
+                .parse::<u64>()
+                .map_err(|_| "unknown i3 container id")
         };
         let cmd = match action {
             WmAction::Workspace(id) => {

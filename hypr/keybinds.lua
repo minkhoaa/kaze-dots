@@ -235,6 +235,8 @@ local function make_dispatcher(entry)
         return hl.dsp.window.drag()
     elseif kind == "window_resize" then
         return hl.dsp.window.resize()
+    elseif kind == "event" then
+        return hl.dsp.event and hl.dsp.event(entry.args.event) or function() end
     end
     error("unknown keybind kind: " .. tostring(kind))
 end
@@ -279,6 +281,12 @@ for _, entry in ipairs(keybinds_data.build(cfg)) do
     end
     if entry.mouse then
         opts.mouse = true
+    end
+    if entry.non_consuming then
+        opts.non_consuming = true
+    end
+    if entry.ignore_mods then
+        opts.ignore_mods = true
     end
     local dispatcher
     if cfg.ghost_super_peek == true and entry.chord == "SUPER + SUPER_L" then

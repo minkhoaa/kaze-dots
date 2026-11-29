@@ -470,7 +470,7 @@ function M.build(cfg)
             display = "Alt + Tab",
             desc = "Window switcher (next)",
             kind = "exec",
-            cmd = "kaze-shell msg switcher-open next",
+            cmd = "kaze-shell msg switcher-open --hold next",
         },
         {
             group = "Windows",
@@ -478,7 +478,7 @@ function M.build(cfg)
             display = "Shift + Alt + Tab",
             desc = "Window switcher (previous)",
             kind = "exec",
-            cmd = "kaze-shell msg switcher-open prev",
+            cmd = "kaze-shell msg switcher-open --hold prev",
         },
         {
             group = "Windows",
@@ -902,6 +902,14 @@ function M.build(cfg)
     for _, item in ipairs(media) do
         item.group = "Media"
         entries[#entries + 1] = item
+    end
+    -- Wayland only reports modifier changes to the focused client.
+    for _, chord in ipairs({ "Caps_Lock", "Num_Lock" }) do
+        entries[#entries + 1] = {
+            group = "Desktop", chord = chord, display = false, desc = "Update lock-key state",
+            kind = "event", args = { event = "kaze-lock-keys" },
+            release = true, non_consuming = true, ignore_mods = true,
+        }
     end
 
     return entries

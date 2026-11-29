@@ -318,6 +318,7 @@ impl Daemon {
             app_name: "kaze-plugins".into(),
             summary: format!("Plugin {id} stopped"),
             body: reason,
+            transient: true,
         }]);
     }
 

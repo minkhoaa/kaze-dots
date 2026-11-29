@@ -33,6 +33,7 @@ pub enum Update {
     Workspace(i32, String),
     FocusedMonitor(String, Option<i32>),
     KeyboardLayout(String),
+    LockKeysChanged,
     Overview(bool),
     Screencast(bool),
     ConfigReloaded,
@@ -61,6 +62,9 @@ pub trait CompositorBackend {
         None
     }
     fn keyboard_layout(&self) -> Option<String> {
+        None
+    }
+    fn lock_keys(&self) -> Option<(bool, bool)> {
         None
     }
     fn perform(&self, _action: &WmAction, _workspaces: &[WorkspaceState]) -> Result<bool, String> {

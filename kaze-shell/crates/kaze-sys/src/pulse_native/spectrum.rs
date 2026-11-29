@@ -48,13 +48,11 @@ impl SpectrumMonitor {
             let source = format!("{sink}.monitor");
             let events = events.clone();
             self.task = Some(tokio::spawn(async move {
-                match tokio::time::timeout(Duration::from_secs(3), open_monitor(&source, fps)).await
-                {
-                    Ok(Ok((conn, channel))) => {
+                match open_monitor(&source, fps).await {
+                    Ok((conn, channel)) => {
                         let _ = read_spectrum(conn, channel, fps, &events).await;
                         let _ = events.send(SystemEvent::AudioSpectrum(Vec::new()));
                     }
-                    Ok(Err(err)) => eprintln!("kaze-sys: opening playback monitor {source}: {err}"),
                     Err(err) => eprintln!("kaze-sys: opening playback monitor {source}: {err}"),
                 }
             }));
@@ -105,22 +103,28 @@ fn record_request(w: &mut TagWriter, source: &str, fps: u32) {
 
 async fn open_monitor(source: &str, fps: u32) -> io::Result<(PulseConn, u32)> {
     let path = pulse_socket_path().ok_or_else(|| io::Error::other("Pulse socket unavailable"))?;
-    let mut conn = PulseConn::new(UnixStream::connect(path).await?);
-    let version = conn
-        .call(PA_COMMAND_AUTH, |w| {
-            w.put_u32(PA_PROTOCOL_VERSION);
-            w.put_arbitrary(&read_pulse_cookie());
+    let mut conn = tokio::time::timeout(super::REQUEST_TIMEOUT, async {
+        let mut conn = PulseConn::new(UnixStream::connect(path).await?);
+        let version = conn
+            .call(PA_COMMAND_AUTH, |w| {
+                w.put_u32(PA_PROTOCOL_VERSION);
+                w.put_arbitrary(&read_pulse_cookie());
+            })
+            .await?;
+        if TagReader::new(&version).read_u32().unwrap_or(0) & 0xffff < 22 {
+            return Err(io::Error::other(
+                "record stream requires Pulse protocol v22 or newer",
+            ));
+        }
+        conn.call(PA_COMMAND_SET_CLIENT_NAME, |w| {
+            w.put_proplist(&[("application.name", "kaze-spectrum")])
         })
         .await?;
-    if TagReader::new(&version).read_u32().unwrap_or(0) & 0xffff < 22 {
-        return Err(io::Error::other(
-            "record stream requires Pulse protocol v22 or newer",
-        ));
-    }
-    conn.call(PA_COMMAND_SET_CLIENT_NAME, |w| {
-        w.put_proplist(&[("application.name", "kaze-spectrum")])
+        Ok(conn)
     })
-    .await?;
+    .await??;
+    // PipeWire can hold the create reply while a passive sink is suspended.
+    // The owning task is cancelled when the visualizer is hidden or the sink changes.
     let reply = conn
         .call(CREATE_RECORD_STREAM, |w| record_request(w, source, fps))
         .await?;

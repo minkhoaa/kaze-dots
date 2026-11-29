@@ -391,12 +391,13 @@ fn build_session_surface(
     let surface_variant = colors.surface_variant_color();
 
     let border_w = bar.border_width.max(2.0);
-    let w = 360u32;
+    let w = 280u32;
     let pad = border_w + 14.0;
     let header_h = 34.0f32;
-    let row_h = 40.0f32;
+    let row_h = 44.0f32;
     let count = actions.len().max(1);
-    let total_h = (border_w * 2.0 + header_h + count as f32 * row_h + 12.0).ceil() as u32;
+    let total_h =
+        ((border_w * 2.0 + header_h + count as f32 * row_h + 12.0).ceil() as u32).max(w + 12);
 
     let mut commands = Vec::with_capacity(count * 4 + 4);
     let mut hit_targets = Vec::with_capacity(count);
@@ -516,6 +517,8 @@ mod tests {
         let mut ctx = ShellContext::new(&mut state);
         ext.on_ipc("session-menu-toggle", &[], &mut ctx);
         assert_eq!(ext.surfaces().len(), 1);
+        let initial = ext.surfaces().pop().expect("initial power menu");
+        assert!(initial.height > initial.width);
         ctx.actions.clear();
 
         // Two-step confirmation for Logout ('e' -> armed, 'e' -> executes `uwsm stop`)

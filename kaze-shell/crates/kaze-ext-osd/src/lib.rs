@@ -359,6 +359,7 @@ mod tests {
         ctx.state.config.island.enabled = true;
         ctx.state.config.island.absorb_osd = true;
         ctx.state.config.island.absorb_notify = true;
+        ctx.state.config.osd.position = "center".into();
         ext.on_event(&SystemEvent::ConfigReloaded, &mut ctx);
         ext.on_event(
             &SystemEvent::KeyboardLayoutChanged {
@@ -368,6 +369,9 @@ mod tests {
             &mut ctx,
         );
         assert!(ext.surfaces().is_empty());
+        ctx.state.config.island.absorb_osd = false;
+        ext.on_event(&SystemEvent::OsdRequested(OsdKind::Volume), &mut ctx);
+        assert_eq!(ext.surfaces()[0].anchor, Anchor::empty());
     }
 
     #[test]

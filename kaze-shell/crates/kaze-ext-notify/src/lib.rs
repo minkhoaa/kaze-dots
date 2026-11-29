@@ -1257,6 +1257,7 @@ mod tests {
     fn group_by_app_newest_on_edge_progress_bar_and_hover_pause() {
         use std::time::Duration;
         let mut cfg = Config::default();
+        cfg.island.enabled = true;
         cfg.notifications.group_by_app = true;
         cfg.notifications.position = "bottom_right".into();
         cfg.notifications.newest_on_edge = true;

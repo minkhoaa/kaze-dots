@@ -95,14 +95,13 @@ impl CornersExtension {
         self.last_trigger
             .insert(corner_id.to_string(), self.current_time());
         if !act.ipc.trim().is_empty() {
-            let mut args = vec!["msg".to_string()];
-            args.extend(act.ipc.split_whitespace().map(str::to_string));
-            if args.len() > 1 {
-                ctx.push_action(ShellAction::SpawnCommand {
-                    program: "kaze-shell".to_string(),
-                    args,
-                });
-            }
+            ctx.push_action(ShellAction::SpawnCommand {
+                program: "kaze-shell".into(),
+                args: std::iter::once("msg")
+                    .chain(act.ipc.split_whitespace())
+                    .map(str::to_owned)
+                    .collect(),
+            });
         } else if !act.command.trim().is_empty() {
             ctx.push_action(ShellAction::SpawnCommand {
                 program: "sh".to_string(),

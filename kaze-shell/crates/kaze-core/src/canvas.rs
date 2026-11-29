@@ -131,6 +131,7 @@ impl CanvasWidgetKind {
 pub struct CanvasWidget {
     pub id: String,
     pub monitor_id: Option<String>,
+    #[serde(alias = "scope")]
     pub layer: CanvasLayer,
     pub kind: CanvasWidgetKind,
     pub x: f32,

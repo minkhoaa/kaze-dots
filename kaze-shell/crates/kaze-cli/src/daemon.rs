@@ -111,6 +111,7 @@ struct Daemon {
     screentime_idle: bool,
     next_cal_reminder: Option<u64>,
     fired_cal_reminders: HashSet<ReminderKey>,
+    next_internal_notification_id: u32,
 }
 
 const CAPTURE_TIMEOUT: &str = "capture:screencopy-timeout";
@@ -171,19 +172,18 @@ impl Daemon {
         new: Option<String>,
         value: Option<String>,
     ) {
-        let Some(cmd) = self.state.config.hooks.command_for(event) else {
-            return;
-        };
-        if let Some(ref sys) = self.sys {
-            sys.send(SysCommand::RunHook(HookRequest {
-                command: cmd.to_string(),
-                timeout_secs: self.state.config.hooks.timeout_secs,
-                event: event.to_string(),
-                old,
-                new,
-                value,
-                depth: self.hook_depth,
-            }));
+        if let Some(sys) = &self.sys {
+            for cmd in self.state.config.hooks.commands_for(event).take(32) {
+                sys.send(SysCommand::RunHook(HookRequest {
+                    command: cmd.to_string(),
+                    timeout_secs: self.state.config.hooks.timeout_secs,
+                    event: event.to_string(),
+                    old: old.clone(),
+                    new: new.clone(),
+                    value: value.clone(),
+                    depth: self.hook_depth,
+                }));
+            }
         }
     }
 
@@ -431,6 +431,7 @@ impl Daemon {
             SystemEvent::TrayBusStatus { owned } => {
                 self.state.tray_bus_owned = *owned;
             }
+            SystemEvent::TrayMenuVisibility(open) => self.state.tray_menu_open = *open,
             SystemEvent::TrayItemsChanged(items) => {
                 self.state.tray_items = items.clone();
             }
@@ -527,6 +528,14 @@ impl Daemon {
             }
             SystemEvent::LockInputReleased => {
                 self.finish_lock_request();
+                return;
+            }
+            SystemEvent::SwitcherInputReleased(address) => {
+                if !self.lock_spawn_pending && self.active_lock_pid.is_none() {
+                    if let Err(err) = self.perform_wm_action(WmAction::Focus(address.clone())) {
+                        eprintln!("kaze-shell: switcher focus: {err}");
+                    }
+                }
                 return;
             }
             SystemEvent::PrepareForSleep(_)
@@ -705,6 +714,7 @@ impl Daemon {
                     self.execute_actions(vec![ShellAction::SendNotification {
                         app_name: "kaze-calendar".into(),
                         summary: rem.title,
+                        transient: false,
                         body: match remaining {
                             ..=0 => "Calendar reminder".into(),
                             1..=59 => format!("Starts in {remaining}s"),
@@ -804,6 +814,14 @@ impl Daemon {
                     if let Err(err) = self.perform_wm_action(action) {
                         eprintln!("kaze-shell: compositor action: {err}");
                     }
+                }
+                ShellAction::FocusAfterSwitcher(address) => {
+                    // Hyprland acknowledges focus requests but ignores them while the
+                    // exclusive layer still owns the seat. Wait for layer teardown.
+                    self.sync_ui_surfaces(DirtyFlags::SWITCHER | DirtyFlags::LAYOUT);
+                    self.ui
+                        .wait_for_switcher_release(&self.wayland_conn, address);
+                    let _ = self.wayland_conn.flush();
                 }
                 ShellAction::SpawnCommand { program, args } => {
                     self.spawn_child(&program, &args);
@@ -931,6 +949,9 @@ impl Daemon {
                     if let Some(ref sys) = self.sys {
                         sys.send(SysCommand::TrayOpenMenu { service, menu_path });
                     }
+                }
+                ShellAction::TrayMenuVisibility(open) => {
+                    self.dispatch_system_event(SystemEvent::TrayMenuVisibility(open));
                 }
                 ShellAction::TrayMenuClick {
                     service,
@@ -1115,7 +1136,9 @@ impl Daemon {
                 },
                 ShellAction::PersistSetting { key, value_toml } => {
                     if let Some(ref sp) = self.settings_path {
-                        if let Err(err) = SettingsStore::set_override(sp, &key, &value_toml) {
+                        if let Err(err) =
+                            SettingsStore::set_override(&self.config_path, sp, &key, &value_toml)
+                        {
                             eprintln!("kaze-shell: persist setting '{key}' failed: {err}");
                         } else {
                             let _ = self.reload_config();
@@ -1206,14 +1229,13 @@ impl Daemon {
                     app_name,
                     summary,
                     body,
+                    transient,
                 } => {
-                    let secs = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
+                    let id = 0x8000_0000 | self.next_internal_notification_id;
+                    self.next_internal_notification_id = (id.wrapping_add(1)) & 0x7fff_ffff;
                     self.dispatch_system_event(SystemEvent::NotificationReceived(
                         NotificationItem {
-                            id: 0x8000_0000 | ((secs as u32) & 0x00ff_ffff),
+                            id,
                             app_name,
                             summary,
                             body,
@@ -1222,9 +1244,9 @@ impl Daemon {
                             actions: Vec::new(),
                             expire_timeout_ms: 3000,
                             resident: false,
-                            transient: true,
+                            transient,
                             sync_tag: None,
-                            timestamp_epoch_secs: secs,
+                            timestamp_epoch_secs: epoch_secs_now(),
                             progress_value: None,
                         },
                     ));
@@ -1567,7 +1589,21 @@ impl Daemon {
             args.push("--high-contrast".into());
         }
 
-        let mut cmd = Command::new(exe);
+        let mut cmd = if std::env::var_os("INVOCATION_ID").is_some() {
+            // A new process session alone does not escape the daemon unit's stop timeout.
+            let mut cmd = Command::new("systemd-run");
+            cmd.args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--slice=session.slice",
+                "--",
+            ])
+            .arg(exe);
+            cmd
+        } else {
+            Command::new(exe)
+        };
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1954,12 +1990,11 @@ impl Daemon {
             ));
             return;
         }
-        if (req.cmd == "color-picker" && !req.args.is_empty())
-            || (req.cmd == "capture"
-                && req
-                    .args
-                    .iter()
-                    .any(|a| a == "--geom-only" || a == "--save-only"))
+        if req.cmd == "capture"
+            && req
+                .args
+                .iter()
+                .any(|a| a == "--geom-only" || a == "--save-only")
         {
             if let Some(prev) = self.pending_capture_reply.take() {
                 prev.send(&IpcResponse::err("cancelled"));
@@ -2066,7 +2101,15 @@ impl Daemon {
                                     || self.state.workspaces.iter().any(|ws| ws.id == *id))
                         })
                         .map(WmAction::Workspace),
-                    [address] if self.state.windows.iter().any(|w| w.address == *address) => {
+                    [address]
+                        if self.state.windows.iter().any(|w| w.address == *address)
+                            || (matches!(self.state.compositor, WmKind::Sway | WmKind::Scroll)
+                                && address
+                                    .strip_prefix("i3:")
+                                    .unwrap_or(address)
+                                    .parse::<u64>()
+                                    .is_ok()) =>
+                    {
                         Some(if req.cmd == "window-focus" {
                             WmAction::Focus(address.clone())
                         } else {
@@ -2138,6 +2181,7 @@ impl Daemon {
                     return;
                 };
                 let result = SettingsStore::set_override(
+                    &self.config_path,
                     settings,
                     "theme.palette",
                     &serde_json::Value::String(name.clone()).to_string(),
@@ -2546,7 +2590,7 @@ impl Daemon {
                     responder.send(&IpcResponse::err("settings.toml path unavailable"));
                     return;
                 };
-                match SettingsStore::set_override(sp, key, val) {
+                match SettingsStore::set_override(&self.config_path, sp, key, val) {
                     Ok(()) => match self.reload_config() {
                         Ok(()) => IpcResponse::ok(format!("set {key}")),
                         Err(err) => IpcResponse::err(err),
@@ -2563,7 +2607,7 @@ impl Daemon {
                     responder.send(&IpcResponse::err("settings.toml path unavailable"));
                     return;
                 };
-                match SettingsStore::remove_override(sp, key) {
+                match SettingsStore::remove_override(&self.config_path, sp, key) {
                     Ok(_) => match self.reload_config() {
                         Ok(()) => IpcResponse::ok(format!("unset {key}")),
                         Err(err) => IpcResponse::err(err),
@@ -2633,7 +2677,11 @@ impl Daemon {
                 data["active_window_address"] = serde_json::json!(self.state.active_window_address);
                 data["widget_instances"] =
                     serde_json::json!(self.state.config.widget.keys().collect::<Vec<_>>());
-                data["screentime"] = serde_json::json!(self.screentime.snapshot(Instant::now()));
+                let mut usage = serde_json::json!(self.screentime.snapshot(Instant::now()));
+                if let Some(usage) = usage.as_object_mut() {
+                    usage.remove("ignore_apps");
+                }
+                data["screentime"] = usage;
                 data["weather"] = serde_json::json!(self.state.weather);
                 data["calendar"] = serde_json::json!({
                     "event_count": self.state.calendar.events.len(),
@@ -3051,6 +3099,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         screentime_idle: false,
         next_cal_reminder: None,
         fired_cal_reminders: HashSet::new(),
+        next_internal_notification_id: 0,
     };
     daemon.sync_config_symlink_watch();
 

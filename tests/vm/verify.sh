@@ -31,7 +31,7 @@ trap 'exit 143' TERM
 echo "==> Deploying kaze-dots (Noctalia native) to isolated Arch guest (Intel iGPU, 1920x1080)"
 boot_vm staging
 ssh_guest 'pacman -Q hyprland noctalia foot xdg-desktop-portal xdg-desktop-portal-hyprland xdg-desktop-portal-gtk dconf'
-stage_guest
+stage_guest -- . ':(exclude)tests/blind_all/**'
 ssh_guest 'bash -s' <<'GUEST'
 set -euo pipefail
 export XDG_RUNTIME_DIR="/run/user/$(id -u)" LC_ALL=C.UTF-8

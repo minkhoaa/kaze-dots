@@ -741,6 +741,10 @@ fi
             assert_eq(st.dnd_managed, true)
             assert_eq(st.dnd_was_active, false)
 
+            -- Starting a new presentation reacquires DND if it was turned off mid-session.
+            fs.write_atomic(home .. "/noc-calls", "")
+            assert_true(os.execute(cli_env .. " TEST_DND=off " .. kdisplay .. " present 3 >/dev/null 2>&1"))
+            assert_contains(assert(fs.read_file(home .. "/noc-calls")), "msg dnd-on\n")
             fs.write_atomic(home .. "/noc-calls", "")
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-present >/dev/null 2>&1"))
             local stop_noc = assert(fs.read_file(home .. "/noc-calls"))

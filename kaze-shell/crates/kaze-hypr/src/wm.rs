@@ -54,6 +54,9 @@ impl CompositorBackend for HyprClient {
     fn keyboard_layout(&self) -> Option<String> {
         self.active_keyboard_layout()
     }
+    fn lock_keys(&self) -> Option<(bool, bool)> {
+        self.active_lock_keys()
+    }
     fn perform(&self, action: &WmAction, _: &[WorkspaceState]) -> Result<bool, String> {
         let address = |address: &str| {
             address
@@ -166,6 +169,8 @@ impl EventStream for HyprEventStream {
                     }
                     if data == "kaze-overview:off" {
                         updates.push(Update::Overview(false));
+                    } else if data == "kaze-lock-keys" {
+                        updates.push(Update::LockKeysChanged);
                     }
                 }
                 HyprEvent::ConfigReloaded => updates.push(Update::ConfigReloaded),

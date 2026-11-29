@@ -61,7 +61,7 @@ IPC Commands (via `kaze-shell msg`):\n\
   session-menu-toggle               Toggle native power/session menu overlay
   capture <full|output|region|window> [--save-only PATH] [--geom-only]
   annotate [FILE] [--output PATH] | annotate-close
-  color-picker [hex|rgb|hsl|oklch]  Click to pick, or specify a format to copy the pixel at the pointer\n\
+  color-picker [hex|rgb|hsl|oklch]  Pick the pixel at the pointer with a click or Enter\n\
   theme-mode-toggle                 Toggle Dark/Light mode & regenerate templates\n\
   theme-list | theme-set <name|dynamic> | theme-apply | theme-undo <id>\n\
   display-status <mode> [detail]    Update Display Slot dot (idle|present|virtual-share|virtual-control|recording)\n\
@@ -605,9 +605,7 @@ fn run_msg_cmd(args: &[String]) -> ExitCode {
         "templates-apply" | "theme-apply" | "theme-undo"
     ) {
         send_request_with_timeout(&sock, &req, Some(std::time::Duration::from_secs(120)))
-    } else if (cmd == "capture" && rest.iter().any(|a| a == "--save-only"))
-        || (cmd == "color-picker" && !rest.is_empty())
-    {
+    } else if cmd == "capture" && rest.iter().any(|a| a == "--save-only") {
         send_request_with_timeout(&sock, &req, Some(std::time::Duration::from_secs(10)))
     } else {
         send_request(&sock, &req)

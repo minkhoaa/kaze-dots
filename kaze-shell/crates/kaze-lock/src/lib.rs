@@ -51,7 +51,8 @@ use smithay_client_toolkit::{
     delegate_seat, delegate_session_lock, delegate_shm,
 };
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -307,7 +308,17 @@ fn cover_scale_premul(base: &RgbaImage, out_w: u32, out_h: u32) -> Arc<[u8]> {
 }
 
 pub fn load_circular_avatar(path: &Path, size: u32) -> Option<Arc<[u8]>> {
-    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let reader = ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .ok()?;
     let decoded = reader.decode().ok()?;
     let resized = decoded
         .resize_to_fill(size, size, FilterType::Triangle)
@@ -738,7 +749,12 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
     let avatar_premul = cfg
         .avatar_path
         .as_deref()
-        .and_then(|p| load_circular_avatar(p, 96).map(|r| (96, r)));
+        .and_then(|p| load_circular_avatar(p, 96))
+        .or_else(|| {
+            let face = PathBuf::from(std::env::var_os("HOME")?).join(".face");
+            load_circular_avatar(&face, 96)
+        })
+        .map(|rgba| (96, rgba));
     let display_name = if cfg.real_name.trim().is_empty() {
         cfg.username.as_str()
     } else {
@@ -1356,6 +1372,21 @@ mod tests {
         assert_eq!(mask_password_bullets("abc"), "•••");
         assert_eq!(mask_password_bullets("Tiếng"), "•••••");
         assert_eq!(mask_password_bullets("a👨‍👩‍👧b"), "•••");
+    }
+
+    #[test]
+    fn avatar_loader_accepts_extensionless_png_and_rejects_nonfiles() {
+        let dir = std::env::temp_dir().join(format!("kaze-lock-avatar-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("private avatar directory");
+        let face = dir.join(".face");
+        RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]))
+            .save_with_format(&face, image::ImageFormat::Png)
+            .expect("write avatar");
+        let pixels = load_circular_avatar(&face, 8).expect("decode avatar without extension");
+        assert_eq!(&pixels[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&pixels[144..148], &[255, 0, 0, 255]);
+        assert!(load_circular_avatar(&dir, 8).is_none());
+        std::fs::remove_dir_all(dir).expect("remove fixture");
     }
 
     #[test]

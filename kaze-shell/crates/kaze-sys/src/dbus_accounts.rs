@@ -46,8 +46,30 @@ async fn query_accounts_service(
     fallback_user: &str,
     home: Option<&Path>,
 ) -> UserAccountState {
-    let path = format!("/org/freedesktop/Accounts/User{uid}");
-    let Ok(proxy) = Proxy::new(conn, ACCOUNTS_DEST, path.as_str(), ACCOUNTS_USER_IFACE).await
+    let default_path = format!("/org/freedesktop/Accounts/User{uid}");
+    let path = if let Ok(manager) = Proxy::new(
+        conn,
+        ACCOUNTS_DEST,
+        "/org/freedesktop/Accounts",
+        ACCOUNTS_DEST,
+    )
+    .await
+    {
+        manager
+            .call::<_, _, zbus::zvariant::OwnedObjectPath>("FindUserById", &i64::from(uid))
+            .await
+            .map_or(default_path, |path| path.to_string())
+    } else {
+        default_path
+    };
+    let Ok(proxy) = zbus::proxy::Builder::<Proxy<'_>>::new(conn)
+        .destination(ACCOUNTS_DEST)
+        .and_then(|proxy| proxy.path(path))
+        .and_then(|proxy| proxy.interface(ACCOUNTS_USER_IFACE))
+        .expect("AccountsService destination, object path and interface are valid")
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
     else {
         return resolve_account_fallback(None, fallback_user, fallback_user, home);
     };

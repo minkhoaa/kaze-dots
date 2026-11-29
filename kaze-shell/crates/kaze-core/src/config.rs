@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use crate::layout::{xdg_state_home, LayoutPreset};
 use crate::state::ThemeMode;
 use crate::surface::Color;
-use crate::theme::write_atomic;
 
 mod settings;
 pub use settings::{SettingEdit, SettingsUndo};
@@ -783,22 +782,29 @@ pub struct NetworkConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum HookCommands {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HooksConfig {
     pub timeout_secs: u64,
-    pub started: Option<String>,
-    pub stopping: Option<String>,
-    pub wallpaper_changed: Option<String>,
-    pub theme_mode_changed: Option<String>,
-    pub layout_changed: Option<String>,
-    pub session_locked: Option<String>,
-    pub session_unlocked: Option<String>,
-    pub battery_percentage_changed: Option<String>,
-    pub ac_state_changed: Option<String>,
-    pub power_profile_changed: Option<String>,
-    pub dnd_changed: Option<String>,
-    pub rebooting: Option<String>,
-    pub suspending: Option<String>,
+    started: Option<HookCommands>,
+    stopping: Option<HookCommands>,
+    wallpaper_changed: Option<HookCommands>,
+    theme_mode_changed: Option<HookCommands>,
+    layout_changed: Option<HookCommands>,
+    session_locked: Option<HookCommands>,
+    session_unlocked: Option<HookCommands>,
+    battery_percentage_changed: Option<HookCommands>,
+    ac_state_changed: Option<HookCommands>,
+    power_profile_changed: Option<HookCommands>,
+    dnd_changed: Option<HookCommands>,
+    rebooting: Option<HookCommands>,
+    suspending: Option<HookCommands>,
 }
 
 impl Default for HooksConfig {
@@ -823,24 +829,29 @@ impl Default for HooksConfig {
 }
 
 impl HooksConfig {
-    pub fn command_for(&self, event: &str) -> Option<&str> {
-        let cmd = match event {
-            "started" => self.started.as_deref(),
-            "stopping" => self.stopping.as_deref(),
-            "wallpaper_changed" => self.wallpaper_changed.as_deref(),
-            "theme_mode_changed" => self.theme_mode_changed.as_deref(),
-            "layout_changed" => self.layout_changed.as_deref(),
-            "session_locked" => self.session_locked.as_deref(),
-            "session_unlocked" => self.session_unlocked.as_deref(),
-            "battery_percentage_changed" => self.battery_percentage_changed.as_deref(),
-            "ac_state_changed" => self.ac_state_changed.as_deref(),
-            "power_profile_changed" => self.power_profile_changed.as_deref(),
-            "dnd_changed" => self.dnd_changed.as_deref(),
-            "rebooting" => self.rebooting.as_deref(),
-            "suspending" => self.suspending.as_deref(),
+    pub fn commands_for(&self, event: &str) -> impl Iterator<Item = &str> {
+        let commands = match event {
+            "started" => self.started.as_ref(),
+            "stopping" => self.stopping.as_ref(),
+            "wallpaper_changed" => self.wallpaper_changed.as_ref(),
+            "theme_mode_changed" => self.theme_mode_changed.as_ref(),
+            "layout_changed" => self.layout_changed.as_ref(),
+            "session_locked" => self.session_locked.as_ref(),
+            "session_unlocked" => self.session_unlocked.as_ref(),
+            "battery_percentage_changed" => self.battery_percentage_changed.as_ref(),
+            "ac_state_changed" => self.ac_state_changed.as_ref(),
+            "power_profile_changed" => self.power_profile_changed.as_ref(),
+            "dnd_changed" => self.dnd_changed.as_ref(),
+            "rebooting" => self.rebooting.as_ref(),
+            "suspending" => self.suspending.as_ref(),
             _ => None,
         };
-        cmd.map(str::trim).filter(|s| !s.is_empty())
+        let commands = match commands {
+            Some(HookCommands::One(command)) => std::slice::from_ref(command),
+            Some(HookCommands::Many(commands)) => commands,
+            None => &[],
+        };
+        commands.iter().map(|s| s.trim()).filter(|s| !s.is_empty())
     }
 }
 
@@ -1300,36 +1311,39 @@ impl ValidationReport {
 pub struct SettingsStore;
 
 impl SettingsStore {
-    pub fn set_override(path: &Path, dotted_key: &str, value_raw: &str) -> Result<(), String> {
-        let keys = parse_dotted_key(dotted_key)?;
-        let existing = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(format!("failed reading {}: {err}", path.display())),
-        };
-        let mut doc = existing
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
-        let item = parse_toml_edit_item(value_raw);
-        set_dotted_item(doc.as_table_mut(), &keys, item)?;
-        write_atomic(path, &doc.to_string())
+    pub fn set_override(
+        config: &Path,
+        path: &Path,
+        dotted_key: &str,
+        raw: &str,
+    ) -> Result<(), String> {
+        let value = format!("v = {raw}")
+            .parse::<toml::Table>()
+            .ok()
+            .filter(|table| table.len() == 1)
+            .and_then(|mut table| table.remove("v"))
+            .unwrap_or_else(|| toml::Value::String(raw.to_owned()));
+        Self::edit(
+            config,
+            path,
+            SettingEdit {
+                key: parse_dotted_key(dotted_key)?,
+                value: Some(value),
+            },
+        )?;
+        Ok(())
     }
 
-    pub fn remove_override(path: &Path, dotted_key: &str) -> Result<bool, String> {
-        let keys = parse_dotted_key(dotted_key)?;
-        let existing = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(format!("failed reading {}: {err}", path.display())),
-        };
-        let mut doc = existing
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
-        let removed = remove_dotted_item(doc.as_table_mut(), &keys);
-        if removed {
-            write_atomic(path, &doc.to_string())?;
-        }
-        Ok(removed)
+    pub fn remove_override(config: &Path, path: &Path, dotted_key: &str) -> Result<bool, String> {
+        let removed = Self::edit(
+            config,
+            path,
+            SettingEdit {
+                key: parse_dotted_key(dotted_key)?,
+                value: None,
+            },
+        )?;
+        Ok(removed.is_some())
     }
 
     pub fn set_canvas_widgets(
@@ -1350,70 +1364,51 @@ impl SettingsStore {
     }
 }
 
-fn parse_dotted_key(dotted_key: &str) -> Result<Vec<&str>, String> {
-    let parts: Vec<&str> = dotted_key.split('.').map(str::trim).collect();
-    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-        return Err(format!("invalid dotted config key '{dotted_key}'"));
-    }
-    Ok(parts)
-}
-
-fn parse_toml_edit_item(raw: &str) -> toml_edit::Item {
-    let probe = format!("v = {raw}");
-    if let Ok(doc) = probe.parse::<toml_edit::DocumentMut>() {
-        if let Some(item) = doc.get("v") {
-            return item.clone();
-        }
-    }
-    toml_edit::value(raw)
-}
-
-fn set_dotted_item(
-    table: &mut toml_edit::Table,
-    keys: &[&str],
-    item: toml_edit::Item,
-) -> Result<(), String> {
-    let Some((head, tail)) = keys.split_first() else {
-        return Err("empty key path".to_string());
-    };
-    if tail.is_empty() {
-        table.insert(head, item);
-        return Ok(());
-    }
-    if !table.contains_key(head) {
-        let mut sub = toml_edit::Table::new();
-        sub.set_implicit(true);
-        table.insert(head, toml_edit::Item::Table(sub));
-    }
-    let Some(entry) = table.get_mut(head) else {
-        return Err(format!("failed accessing table '{head}'"));
-    };
-    let Some(sub_table) = entry.as_table_mut() else {
-        return Err(format!("key '{head}' is not a table"));
-    };
-    set_dotted_item(sub_table, tail, item)
-}
-
-fn remove_dotted_item(table: &mut toml_edit::Table, keys: &[&str]) -> bool {
-    let Some((head, tail)) = keys.split_first() else {
-        return false;
-    };
-    if tail.is_empty() {
-        return table.remove(head).is_some();
-    }
-    let Some(sub_table) = table.get_mut(head).and_then(|v| v.as_table_mut()) else {
-        return false;
-    };
-    let removed = remove_dotted_item(sub_table, tail);
-    if removed && sub_table.is_empty() {
-        table.remove(head);
-    }
-    removed
+fn parse_dotted_key(dotted_key: &str) -> Result<Vec<String>, String> {
+    dotted_key
+        .split('.')
+        .map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                Err(format!("invalid dotted config key '{dotted_key}'"))
+            } else {
+                Ok(part.to_owned())
+            }
+        })
+        .collect()
 }
 
 fn parse_config_table(raw: &str) -> Result<toml::Table, toml::de::Error> {
     let mut table = raw.parse::<toml::Table>()?;
     // Normalize each layer before merging so an override can use either spelling.
+    if let Some(offline) = table.remove("offline_mode") {
+        let network = table
+            .entry("network")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let Some(network) = network.as_table_mut() {
+            network.entry("offline_mode").or_insert(offline);
+        }
+    }
+    if let Some(widgets) = table.remove("widgets") {
+        match (widgets, table.get_mut("widget")) {
+            (toml::Value::Table(mut aliases), Some(toml::Value::Table(widgets))) => {
+                merge_toml_tables(&mut aliases, std::mem::take(widgets));
+                *widgets = aliases;
+            }
+            (widgets, None) => {
+                table.insert("widget".into(), widgets);
+            }
+            _ => {}
+        }
+    }
+    if let Some(lock) = table
+        .get_mut("lockscreen")
+        .and_then(toml::Value::as_table_mut)
+    {
+        if let Some(grace) = lock.remove("grace_period_secs") {
+            lock.entry("grace_secs").or_insert(grace);
+        }
+    }
     if let Some(hooks) = table.get_mut("hooks").and_then(toml::Value::as_table_mut) {
         for (key, event) in [
             ("on_start", "started"),
@@ -1949,6 +1944,26 @@ mod tests {
     }
 
     #[test]
+    fn named_widgets_offline_and_lock_grace_normalize_before_merging() {
+        let dir = std::env::temp_dir().join(format!("kaze-config-alias-{}", std::process::id()));
+        fs::create_dir(&dir).expect("isolated configuration");
+        let base = dir.join("config.toml");
+        fs::write(
+            &base,
+            "offline_mode = true\n[lockscreen]\ngrace_secs = 4\n[widget.world]\ntype = 'clock'\n",
+        )
+        .expect("base config");
+        let config = Config::load_from_path(&base).expect("base config parses");
+        assert!(config.network.offline_mode);
+        let layered = Config::with_settings(&base, Some("[network]\noffline_mode = false\n[lockscreen]\ngrace_period_secs = 2\n[widgets.world]\nformat = '%T'\n")).expect("overlay parses");
+        assert!(!layered.network.offline_mode);
+        assert_eq!(layered.lockscreen.grace_secs, 2);
+        assert_eq!(layered.widget["world"].widget_type, "clock");
+        assert_eq!(layered.widget["world"].format, "%T");
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
     fn hook_overrides_accept_legacy_and_on_change_keys() {
         let dir = std::env::temp_dir().join(format!("kaze-hook-config-{}", std::process::id()));
         fs::create_dir(&dir).expect("isolated settings");
@@ -1961,12 +1976,18 @@ mod tests {
         .expect("base config");
         fs::write(
             &settings,
-            "[hooks]\nlayout_changed = 'new-layout'\non_dnd_change = 'new-dnd'\n",
+            "[hooks]\nlayout_changed = 'new-layout'\non_dnd_change = ['new-dnd', 'next-dnd']\n",
         )
         .expect("settings override");
         let cfg = Config::load_layered(&base, Some(&settings)).expect("layered config");
-        assert_eq!(cfg.hooks.command_for("layout_changed"), Some("new-layout"));
-        assert_eq!(cfg.hooks.command_for("dnd_changed"), Some("new-dnd"));
+        assert_eq!(
+            cfg.hooks.commands_for("layout_changed").next(),
+            Some("new-layout")
+        );
+        assert_eq!(
+            cfg.hooks.commands_for("dnd_changed").collect::<Vec<_>>(),
+            ["new-dnd", "next-dnd"]
+        );
         assert!(Config::validate_file(&settings).warnings.is_empty());
         fs::remove_dir_all(dir).expect("test cleanup");
     }
@@ -2039,7 +2060,7 @@ left_click_cmd = ["example"]
 
         // Removing `bar.thickness` from settings.toml returns immediately to config.toml's 48
         // while preserving comments and untouched keys in both files.
-        let removed = SettingsStore::remove_override(&settings_path, "bar.thickness")
+        let removed = SettingsStore::remove_override(&cfg_path, &settings_path, "bar.thickness")
             .expect("remove override");
         assert!(removed);
         assert_eq!(
@@ -2055,12 +2076,23 @@ left_click_cmd = ["example"]
         assert_eq!(after_unset.bar.thickness, 48);
         assert_eq!(after_unset.theme.mode, ThemeMode::Light);
 
-        SettingsStore::set_override(&settings_path, "network.offline_mode", "true")
+        assert!(SettingsStore::set_override(
+            &cfg_path,
+            &settings_path,
+            "accessibility.font_scale",
+            "9"
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(&settings_path).expect("read settings"),
+            settings_after
+        );
+        SettingsStore::set_override(&cfg_path, &settings_path, "network.offline_mode", "true")
             .expect("set offline override");
         let after_set =
             Config::load_layered(&cfg_path, Some(&settings_path)).expect("load after set");
         assert!(after_set.network.offline_mode);
-        SettingsStore::remove_override(&settings_path, "network.offline_mode")
+        SettingsStore::remove_override(&cfg_path, &settings_path, "network.offline_mode")
             .expect("remove offline override");
         let after_reset =
             Config::load_layered(&cfg_path, Some(&settings_path)).expect("load after reset");

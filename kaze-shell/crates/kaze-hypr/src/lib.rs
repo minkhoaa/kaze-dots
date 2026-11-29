@@ -220,19 +220,31 @@ impl HyprClient {
         }
     }
 
-    pub fn active_keyboard_layout(&self) -> Option<String> {
+    fn main_keyboard(&self) -> Option<serde_json::Value> {
         let raw = self.request("j/devices").ok()?;
-        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let keyboards = val.get("keyboards")?.as_array()?;
-        let main_kb = keyboards
+        let mut devices: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let keyboards = devices.get_mut("keyboards")?.as_array_mut()?;
+        let index = keyboards
             .iter()
-            .find(|k| k.get("main").and_then(|v| v.as_bool()) == Some(true))
-            .or_else(|| keyboards.first())?;
-        main_kb
-            .get("active_keymap")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+            .position(|k| k["main"].as_bool() == Some(true))
+            .unwrap_or(0);
+        keyboards.get_mut(index).map(serde_json::Value::take)
+    }
+
+    pub fn active_keyboard_layout(&self) -> Option<String> {
+        let keyboard = self.main_keyboard()?;
+        keyboard["active_keymap"]
+            .as_str()
             .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    pub fn active_lock_keys(&self) -> Option<(bool, bool)> {
+        let keyboard = self.main_keyboard()?;
+        Some((
+            keyboard["capsLock"].as_bool()?,
+            keyboard["numLock"].as_bool()?,
+        ))
     }
 
     pub fn connect_event_stream(&self) -> Result<HyprEventStream, HyprError> {

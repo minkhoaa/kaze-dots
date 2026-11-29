@@ -16,22 +16,29 @@
 
 `config.toml` in `$XDG_CONFIG_HOME/kaze-shell/` is the base config. The Settings window
 and `config-set` write to `$XDG_STATE_HOME/kaze/settings.toml` (the default XDG state
-home is `~/.local/state`). Reset on a setting, including in search results, removes
-only its override. The setting then uses `config.toml` or its built-in default.
+home is `~/.local/state`). Both validate the combined configuration before saving.
+Reset on a setting, including in search results, removes only its override. The
+setting then uses `config.toml` or its built-in default.
 `accessibility.font_scale` accepts `0.75` to `2.0` and updates the open shell and bar
 without a restart. Set `accessibility.sync_gnome_text_scale` only if the GNOME text
 multiplier should take precedence. The shell loads the installed CJK font collection
 only when rendering CJK text.
 
 `network.offline_mode` defaults to `false`; to restrict network-capable shell features,
-set it to `true`. `kaze-shell msg reload` also refreshes the session account: the lock
-screen uses the AccountsService icon, then `~/.face`, then initials.
+set it to `true`. The top-level `offline_mode` is also accepted. `kaze-shell msg reload`
+refreshes the session account. The lock screen uses the AccountsService icon, then
+`~/.face`, then initials. A missing or unreadable avatar never blocks the fallback.
+
+`[widget.clock]` customizes the implicit bar clock, for example `format = "%H:%M:%S"`.
+Named bars use their own slot lists. Grouped notifications keep a standalone surface
+even when Island is visible. To use a standalone OSD with Island, set `island.absorb_osd = false`.
 
 ## Session hooks
 
 Only put trusted shell commands in `[hooks]`. Commands run as the session user, in
-order on the existing system worker, without blocking the Wayland loop. A failed or
-timed-out hook does not stop later hooks. The queue is bounded. For example:
+order on the existing system worker, without blocking the Wayland loop. Use a string
+or an array of strings per event. A failed or timed-out command does not stop later
+commands. The queue is bounded. For example:
 
 ```toml
 [hooks]

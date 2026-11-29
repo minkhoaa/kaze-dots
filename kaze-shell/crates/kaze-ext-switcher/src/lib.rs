@@ -12,7 +12,7 @@ use kaze_core::compositor::WmAction;
 
 const SURFACE_ID: &str = "switcher";
 const NAMESPACE: &str = "kaze-switcher";
-pub const USAGE: &str = "switcher-open [next|prev] [scope=all|workspace|monitor] [layout=carousel|compact|grid|icons] [query=TEXT]";
+pub const USAGE: &str = "switcher-open [next|prev] [--hold] [scope=all|workspace|monitor] [layout=carousel|compact|grid|icons] [query=TEXT]";
 
 const KEY_TAB: u32 = 0xff09;
 const KEY_ISO_LEFT_TAB: u32 = 0xfe20;
@@ -226,7 +226,7 @@ impl SwitcherExtension {
         if self.open {
             let windows = self.ordered_windows(ctx.state);
             if let Some(w) = windows.get(self.selected) {
-                ctx.push_action(ShellAction::Wm(WmAction::Focus(w.address.clone())));
+                ctx.push_action(ShellAction::FocusAfterSwitcher(w.address.clone()));
             }
         }
         self.close_switcher()
@@ -252,8 +252,10 @@ impl SwitcherExtension {
             return self.close_switcher();
         }
         let mut reverse = false;
+        let mut held = false;
         for arg in args {
             match arg.as_str() {
+                "--hold" => held = ctx.state.config.switcher.hold_mode,
                 "prev" | "back" => reverse = true,
                 "next" => reverse = false,
                 s if s.starts_with("scope=") => {
@@ -288,6 +290,8 @@ impl SwitcherExtension {
         }
 
         self.open = true;
+        // The modifier may have been released before our new layer got Wayland focus.
+        self.hold_pressed = held;
         self.selected = if windows.len() >= 2 && self.query.is_empty() {
             if reverse {
                 windows.len() - 1
@@ -1038,7 +1042,7 @@ mod tests {
             ext.on_event(&modifiers(false), &mut ctx);
             assert_eq!(
                 ctx.actions,
-                vec![ShellAction::Wm(WmAction::Focus("0x1".into()))]
+                vec![ShellAction::FocusAfterSwitcher("0x1".into())]
             );
             assert!(ext.surfaces().is_empty());
             assert_eq!(ext.cached_preview_count(), 0);
@@ -1083,7 +1087,7 @@ mod tests {
         ext.on_ipc("switcher-commit", &[], &mut ctx);
         assert_eq!(
             ctx.actions.last(),
-            Some(&ShellAction::Wm(WmAction::Focus("0x1".into())))
+            Some(&ShellAction::FocusAfterSwitcher("0x1".into()))
         );
         assert!(ext.surfaces().is_empty());
         assert_eq!(Arc::strong_count(&pixels), 1);

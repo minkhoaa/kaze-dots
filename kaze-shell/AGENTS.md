@@ -21,6 +21,7 @@
 - The idle extension removes Wayland idle notifications while inhibited and rearms them on release.
   If present, `idle.lock_secs` overrides both AC and battery lock stages (`0` disables the lock stage).
 - Before launching the independent lock worker, release the shell's keyboard layers on the compositor.
+  Launch the worker in its own transient scope under systemd so the daemon unit cannot reap it.
   The worker reports `ext_session_lock_v1.locked`; the daemon tracks worker exit separately via `SIGCHLD`.
 - Power capabilities are refreshed off the UI loop only at startup and while the session menu is open.
   Polkit completes requests only after the trusted PAM helper confirms success; cancel only that request's
@@ -56,6 +57,7 @@
 - Keep a grouped notification stack (`notifications.group_by_app`) on one stable `kaze-notify-group`
   layer; card actions use the D-Bus action key and critical toasts ignore expiry. Route both explicit
   `osd-show` and hardware OSD events through the same Island absorption rules.
+  Explicit grouping uses the standalone notification surface even in Island mode.
 
 ## Wallpaper and templates
 
@@ -73,7 +75,8 @@
 - Keep `settings-open`/`settings-toggle` and bar widget deep links on the same Settings view.
   Drop the `xdg_toplevel`, its SHM pool and its renderer together on close.
 - Use the [validated overlay transaction](crates/kaze-core/src/config/settings.rs) for GUI edits,
-  reset and undo. Never write `config.toml`; slider previews stay in memory until the 150 ms timer.
+  reset and undo. Reuse it for `config-set` and `config-unset`. Never write `config.toml`;
+  slider previews stay in memory until the 150 ms timer.
 
 ## Plugins and greeter
 

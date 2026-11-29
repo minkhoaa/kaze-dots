@@ -630,13 +630,13 @@ local function shell_dnd_status()
 end
 
 local function enable_managed_dnd(state)
-    if state.dnd_managed then
-        return
-    end
     local cur = shell_dnd_status()
-    if cur == "on" or (cur == "off" and os.execute("kaze-shell msg dnd-on >/dev/null 2>&1")) then
+    if cur == "off" and os.execute("kaze-shell msg dnd-on >/dev/null 2>&1") then
         state.dnd_managed = true
-        state.dnd_was_active = (cur == "on")
+        state.dnd_was_active = false
+    elseif cur == "on" and not state.dnd_managed then
+        state.dnd_managed = true
+        state.dnd_was_active = true
     end
 end
 

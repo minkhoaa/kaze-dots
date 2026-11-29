@@ -156,6 +156,7 @@ enum InternalMsg {
     },
     Cancel {
         cookie: String,
+        done: oneshot::Sender<()>,
     },
 }
 
@@ -237,8 +238,13 @@ impl PolkitAgentInterface {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<(), PolkitDBusError> {
         self.check_sender(&header)?;
-        let _ = self.tx.send(InternalMsg::Cancel { cookie });
-        Ok(())
+        let (done, finished) = oneshot::channel();
+        self.tx
+            .send(InternalMsg::Cancel { cookie, done })
+            .map_err(|_| PolkitDBusError::Failed("Polkit agent stopped".into()))?;
+        finished
+            .await
+            .map_err(|_| PolkitDBusError::Failed("Polkit agent stopped".into()))
     }
 }
 
@@ -339,12 +345,18 @@ impl ActiveHelper {
     }
 
     async fn stop(mut self) {
-        // Drop only this conversation's socket/pipes; systemd reaps its own socket helpers.
+        // Close stdin first. A socket-activated helper is not our child; wait for its EOF.
         drop(self.input);
-        drop(self.lines);
         if let Some(ref mut child) = self.child {
+            drop(self.lines);
             let _ = child.start_kill();
             let _ = child.wait().await;
+        } else {
+            let _ = tokio::time::timeout(
+                HELPER_IO_TIMEOUT,
+                tokio::io::copy(&mut self.lines.into_inner(), &mut tokio::io::sink()),
+            )
+            .await;
         }
     }
 }
@@ -506,7 +518,6 @@ async fn run_polkit_coordinator(
         let Some(msg) = msg else {
             break;
         };
-        let from_authority = matches!(msg, CoordinatorEvent::Authority(_));
         match msg {
             CoordinatorEvent::Authority(InternalMsg::Begin { request, reply }) => {
                 let duplicate = active
@@ -522,8 +533,15 @@ async fn run_polkit_coordinator(
                     queue.push_back(PendingEntry { request, reply });
                 }
             }
-            CoordinatorEvent::Authority(InternalMsg::Cancel { cookie })
-            | CoordinatorEvent::Command(PolkitCmd::Cancel { cookie }) => {
+            cancel @ (CoordinatorEvent::Authority(InternalMsg::Cancel { .. })
+            | CoordinatorEvent::Command(PolkitCmd::Cancel { .. })) => {
+                let (cookie, done) = match cancel {
+                    CoordinatorEvent::Authority(InternalMsg::Cancel { cookie, done }) => {
+                        (cookie, Some(done))
+                    }
+                    CoordinatorEvent::Command(PolkitCmd::Cancel { cookie }) => (cookie, None),
+                    _ => unreachable!(),
+                };
                 let cancelled = if active.as_ref().is_some_and(|a| a.request.cookie == cookie) {
                     stop_helper(&mut helper).await;
                     active.take()
@@ -537,9 +555,12 @@ async fn run_polkit_coordinator(
                     let _ = entry.reply.send(Err(PolkitDBusError::Cancelled(
                         "Authentication cancelled".into(),
                     )));
-                    if from_authority {
+                    if done.is_some() {
                         let _ = event_tx.send(SystemEvent::PolkitCancel { cookie });
                     }
+                }
+                if let Some(done) = done {
+                    let _ = done.send(());
                 }
             }
             CoordinatorEvent::Command(PolkitCmd::SubmitPassword {
@@ -776,11 +797,17 @@ fi
             |e| matches!(e, SystemEvent::PolkitPrompt { cookie, .. } if cookie == "second"),
         )
         .await;
-        cmd_tx
-            .send(PolkitCmd::Cancel {
+        let (done, finished) = oneshot::channel();
+        int_tx
+            .send(InternalMsg::Cancel {
                 cookie: "second".into(),
+                done,
             })
-            .expect("cancel");
+            .expect("authority cancels");
+        tokio::time::timeout(Duration::from_secs(3), finished)
+            .await
+            .expect("cleanup finishes before acknowledgement")
+            .expect("cancel acknowledgement");
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(3), second)
                 .await

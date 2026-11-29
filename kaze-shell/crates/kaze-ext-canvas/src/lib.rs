@@ -1002,13 +1002,16 @@ impl KazeExtension for CanvasExtension {
                 self.rebuild_and_sync(ctx);
                 DirtyFlags::CANVAS
             }
-            SystemEvent::SessionLockRequested => {
-                ctx.state.session_locked = true;
-                self.sync_sysmon_subscription(ctx);
-                DirtyFlags::NONE
+            SystemEvent::LockWorkerCommitted => {
+                if self.edit_mode {
+                    self.set_edit_mode(false, ctx);
+                    DirtyFlags::CANVAS | DirtyFlags::LAYOUT
+                } else {
+                    self.sync_sysmon_subscription(ctx);
+                    DirtyFlags::NONE
+                }
             }
             SystemEvent::LockWorkerExited => {
-                ctx.state.session_locked = false;
                 self.sync_sysmon_subscription(ctx);
                 DirtyFlags::NONE
             }
@@ -1775,7 +1778,8 @@ mod tests {
 
         {
             let mut ctx = ShellContext::new(&mut state);
-            ext.on_event(&SystemEvent::SessionLockRequested, &mut ctx);
+            ctx.state.session_locked = true;
+            ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
             assert!(ctx.actions.iter().any(|a| matches!(
                 a,
                 ShellAction::SetSysmonSubscriber {
@@ -1827,6 +1831,15 @@ mod tests {
         );
         assert!(ext.surfaces().is_empty());
         assert!(!ext.is_edit_mode());
+
+        ext.on_ipc("canvas-edit-open", &[], &mut ctx);
+        ctx.state.session_locked = true;
+        ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
+        ctx.state.session_locked = false;
+        ext.on_event(&SystemEvent::LockWorkerExited, &mut ctx);
+        assert!(ext.surfaces().is_empty());
+        ext.on_ipc("canvas-edit-toggle", &[], &mut ctx);
+        assert!(ext.is_edit_mode());
     }
 
     #[test]

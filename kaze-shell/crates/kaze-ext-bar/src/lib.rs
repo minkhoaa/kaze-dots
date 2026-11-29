@@ -150,6 +150,16 @@ impl BarExtension {
                 if let Some(ov) = mon_override {
                     apply_monitor_override(&mut eff, ov);
                 }
+                if eff.center_slots.is_empty()
+                    && state.config.widget.contains_key("clock")
+                    && !eff
+                        .start_slots
+                        .iter()
+                        .chain(&eff.end_slots)
+                        .any(|slot| slot == "clock")
+                {
+                    eff.center_slots.push("clock".into());
+                }
                 if eff.enabled {
                     out.push(eff);
                 }
@@ -417,7 +427,7 @@ impl BarExtension {
             let layer = resolve_bar_layer(
                 bar.layer,
                 bar.style == LayoutPreset::Ghost && self.ghost_peeking,
-                menu_open_for_bar || state.cc_open,
+                menu_open_for_bar || state.cc_open || state.tray_menu_open,
                 state.fullscreen_outputs.contains(&output.name)
                     && self.peeked_outputs.contains(&output.name),
             );
@@ -622,6 +632,7 @@ impl KazeExtension for BarExtension {
             | SystemEvent::NightLightChanged { .. }
             | SystemEvent::CaffeineChanged(_)
             | SystemEvent::ControlCenterChanged(_)
+            | SystemEvent::TrayMenuVisibility(_)
             | SystemEvent::TrayItemsChanged(_)
             | SystemEvent::PowerProfileChanged(_)
             | SystemEvent::PrivacyChanged(_)
@@ -1338,6 +1349,7 @@ fn implicit_bar_style(state: &AppState, has_monitor_override: bool) -> LayoutPre
         || bar.island_mode
         || !bar.start_slots.is_empty()
         || !bar.center_slots.is_empty()
+        || state.config.widget.contains_key("clock")
         || bar.end_slots.as_slice() != kaze_core::BarConfig::DEFAULT_END_SLOTS
         || bar
             .end_slots
@@ -3044,6 +3056,11 @@ mod tests {
         assert_eq!(regs.len(), 3);
         assert!(!regs.iter().any(|r| r.contains(500.0, 20.0)));
         assert_eq!(top.layer, Layer::Top);
+        for (open, expected) in [(true, Layer::Overlay), (false, Layer::Top)] {
+            state.tray_menu_open = open;
+            ext.on_event(&SystemEvent::TrayMenuVisibility(open), &mut ShellContext::new(&mut state));
+            assert_eq!(ext.surfaces().iter().find(|s| s.id == top.id).map(|s| s.layer), Some(expected));
+        }
 
         // TabularText used for clock widget
         assert!(top
@@ -3082,9 +3099,8 @@ mod tests {
     fn seconds_clock_only_schedules_while_visible_and_paints_tabular_labels() {
         let mut state = AppState::new(Config::default());
         state.config.bar.position = BarPosition::Top;
-        state.config.bar.center_slots = vec!["clock-home".into()];
         state.config.widget.insert(
-            "clock-home".into(),
+            "clock".into(),
             WidgetInstanceConfig {
                 widget_type: "clock".into(),
                 format: "%H:%M:%S".into(),
@@ -3113,7 +3129,7 @@ mod tests {
         ctx.state
             .config
             .widget
-            .get_mut("clock-home")
+            .get_mut("clock")
             .expect("clock")
             .format = "%R".into();
         ext.on_ipc("bar-show", &["DP-1".into()], &mut ctx);

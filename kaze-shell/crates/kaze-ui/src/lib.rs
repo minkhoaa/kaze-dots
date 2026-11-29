@@ -69,6 +69,11 @@ const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 const DEFAULT_REFRESH_MHZ: i32 = 60_000;
 
+enum InputRelease {
+    Lock,
+    Switcher(String),
+}
+
 /// Per-surface frame clock driven exclusively by Wayland `wl_surface.frame()` callbacks.
 /// Computes refresh-rate-accurate `dt` (clamped to `<= 33ms`) and cleans up all entries
 /// immediately once animations converge so idle surfaces generate 0 wakeups.
@@ -580,8 +585,13 @@ impl UiState {
                 .push(SystemEvent::SurfaceClosed { surface_id: id });
         }
         // The worker uses another connection; these releases must reach the compositor first.
-        conn.display().sync(&self.qh, ());
+        conn.display().sync(&self.qh, InputRelease::Lock);
         true
+    }
+
+    pub fn wait_for_switcher_release(&self, conn: &Connection, address: String) {
+        conn.display()
+            .sync(&self.qh, InputRelease::Switcher(address));
     }
 
     pub fn active_namespaces(&self) -> Vec<String> {
@@ -1773,16 +1783,19 @@ fn apply_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, temp_k: u32) {
     }
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for UiState {
+impl Dispatch<wl_callback::WlCallback, InputRelease> for UiState {
     fn event(
         state: &mut Self,
         _proxy: &wl_callback::WlCallback,
         _event: wl_callback::Event,
-        _data: &(),
+        data: &InputRelease,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        state.pending_events.push(SystemEvent::LockInputReleased);
+        state.pending_events.push(match data {
+            InputRelease::Lock => SystemEvent::LockInputReleased,
+            InputRelease::Switcher(address) => SystemEvent::SwitcherInputReleased(address.clone()),
+        });
     }
 }
 

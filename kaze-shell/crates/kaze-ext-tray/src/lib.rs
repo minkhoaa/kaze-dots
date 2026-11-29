@@ -38,9 +38,10 @@ impl TrayExtension {
         self.menu.is_some()
     }
 
-    fn close(&mut self) -> DirtyFlags {
+    fn close(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
         if self.menu.take().is_some() {
             self.cached_spec = None;
+            ctx.push_action(ShellAction::TrayMenuVisibility(false));
             DirtyFlags::TRAY | DirtyFlags::LAYOUT
         } else {
             DirtyFlags::NONE
@@ -66,9 +67,11 @@ impl KazeExtension for TrayExtension {
         match event {
             SystemEvent::TrayMenuLoaded(menu) => {
                 if menu.items.is_empty() {
-                    return self.close();
+                    return self.close(ctx);
                 }
-                self.menu = Some(menu.clone());
+                if self.menu.replace(menu.clone()).is_none() {
+                    ctx.push_action(ShellAction::TrayMenuVisibility(true));
+                }
                 self.rebuild(ctx.state);
                 DirtyFlags::TRAY | DirtyFlags::LAYOUT
             }
@@ -78,7 +81,7 @@ impl KazeExtension for TrayExtension {
                 button,
             } if surface_id == SURFACE_ID => {
                 if *button == PointerButton::Right {
-                    return self.close();
+                    return self.close(ctx);
                 }
                 if *button == PointerButton::Left {
                     if let Some(id_str) = target_id.strip_prefix("tray:menu-item:") {
@@ -94,7 +97,7 @@ impl KazeExtension for TrayExtension {
                                         menu_path: menu.menu_path.clone(),
                                         item_id,
                                     });
-                                    return self.close();
+                                    return self.close(ctx);
                                 }
                             }
                         }
@@ -110,13 +113,14 @@ impl KazeExtension for TrayExtension {
                         pressed: true,
                         ..
                     },
-            } if surface_id == SURFACE_ID => self.close(),
+            } if surface_id == SURFACE_ID => self.close(ctx),
             SystemEvent::SurfaceClosed { surface_id }
             | SystemEvent::KeyboardFocusLost { surface_id }
                 if surface_id == SURFACE_ID =>
             {
-                self.close()
+                self.close(ctx)
             }
+            SystemEvent::LockWorkerCommitted => self.close(ctx),
             SystemEvent::ConfigReloaded
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::LayoutPresetChanged(_) => {
@@ -134,7 +138,7 @@ impl KazeExtension for TrayExtension {
     fn on_ipc(&mut self, cmd: &str, args: &[String], ctx: &mut ShellContext) -> IpcResult {
         match cmd {
             "tray-menu-close" => {
-                let dirty = self.close();
+                let dirty = self.close(ctx);
                 IpcResult::Handled {
                     ok: true,
                     message: "closed".into(),
@@ -353,6 +357,7 @@ mod tests {
         {
             let mut ctx = ShellContext::new(&mut state);
             ext.on_event(&SystemEvent::TrayMenuLoaded(menu), &mut ctx);
+            assert_eq!(ctx.actions, [ShellAction::TrayMenuVisibility(true)]);
         }
         let specs = ext.surfaces();
         assert_eq!(specs.len(), 1);
@@ -371,11 +376,14 @@ mod tests {
             );
             assert_eq!(
                 ctx.actions,
-                vec![ShellAction::TrayMenuClick {
-                    service: ":1.99".into(),
-                    menu_path: "/MenuBar".into(),
-                    item_id: 3,
-                }]
+                [
+                    ShellAction::TrayMenuClick {
+                        service: ":1.99".into(),
+                        menu_path: "/MenuBar".into(),
+                        item_id: 3,
+                    },
+                    ShellAction::TrayMenuVisibility(false),
+                ]
             );
         }
         assert!(ext.surfaces().is_empty());

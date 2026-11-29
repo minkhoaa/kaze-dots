@@ -288,6 +288,7 @@ pub enum SystemEvent {
     },
     TrayItemsChanged(Vec<TrayItem>),
     TrayMenuLoaded(TrayMenuState),
+    TrayMenuVisibility(bool),
     WallpaperReady {
         path: PathBuf,
         palette: Option<Box<ResolvedPalette>>,
@@ -328,6 +329,7 @@ pub enum SystemEvent {
     SessionLockRequested,
     SessionUnlockRequested,
     LockInputReleased,
+    SwitcherInputReleased(String),
     LockWorkerCommitted,
     LockWorkerExited,
     PowerCapabilitiesChanged(PowerCapabilities),
@@ -448,6 +450,7 @@ pub struct PolkitRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShellAction {
     Wm(WmAction),
+    FocusAfterSwitcher(String),
     SpawnCommand {
         program: String,
         args: Vec<String>,
@@ -512,6 +515,7 @@ pub enum ShellAction {
         menu_path: String,
         item_id: i32,
     },
+    TrayMenuVisibility(bool),
     RequestWallpaperLoad {
         path: PathBuf,
         outputs: Vec<(String, u32, u32)>,
@@ -574,6 +578,7 @@ pub enum ShellAction {
         app_name: String,
         summary: String,
         body: String,
+        transient: bool,
     },
     SettingsOpen(String),
     SettingsEdit(SettingEdit),

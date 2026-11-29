@@ -78,6 +78,17 @@ pub fn evaluate_calculator(raw: &str, offline_mode: bool) -> CalcResult {
         };
     }
 
+    if let Some(value) = parse_integer_literal(expr) {
+        let formatted = value.to_string();
+        return CalcResult {
+            input: raw.into(),
+            display: format!("= {formatted}"),
+            copy_value: formatted,
+            is_error: false,
+            is_offline_blocked: false,
+        };
+    }
+
     match parse_and_eval(expr) {
         Ok(val) if val.is_finite() => {
             let formatted = format_number(val);
@@ -128,21 +139,30 @@ fn split_conversion(expr: &str) -> Option<(&str, &str)> {
 
 fn parse_integer_literal(s: &str) -> Option<i128> {
     let t = s.trim();
-    let (neg, body) = if let Some(rest) = t.strip_prefix('-') {
+    let (negative, body) = if let Some(rest) = t.strip_prefix('-') {
         (true, rest.trim())
     } else {
-        (false, t)
+        (false, t.strip_prefix('+').unwrap_or(t).trim())
     };
-    let parsed = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-        i128::from_str_radix(hex, 16).ok()?
-    } else if let Some(bin) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
-        i128::from_str_radix(bin, 2).ok()?
-    } else if let Some(oct) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
-        i128::from_str_radix(oct, 8).ok()?
+    let Some(radix) = radix_prefix(body.as_bytes()) else {
+        return t.parse().ok();
+    };
+    let n = u128::from_str_radix(&body[2..], radix).ok()?;
+    if negative && n == i128::MIN.unsigned_abs() {
+        Some(i128::MIN)
     } else {
-        body.parse::<i128>().ok()?
-    };
-    Some(if neg { -parsed } else { parsed })
+        let n = i128::try_from(n).ok()?;
+        Some(if negative { -n } else { n })
+    }
+}
+
+fn radix_prefix(bytes: &[u8]) -> Option<u32> {
+    match bytes {
+        [b'0', b'x' | b'X', ..] => Some(16),
+        [b'0', b'b' | b'B', ..] => Some(2),
+        [b'0', b'o' | b'O', ..] => Some(8),
+        _ => None,
+    }
 }
 
 fn try_base_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
@@ -307,6 +327,17 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
         let ch = bytes[i] as char;
         if ch.is_ascii_whitespace() {
             i += 1;
+            continue;
+        }
+        if let Some(radix) = radix_prefix(&bytes[i..]) {
+            let start = i;
+            i += 2;
+            while bytes.get(i).is_some_and(|b| (*b as char).is_digit(radix)) {
+                i += 1;
+            }
+            let n = parse_integer_literal(&input[start..i])
+                .ok_or_else(|| format!("bad integer '{}'", &input[start..i]))?;
+            out.push(Tok::Num(n as f64));
             continue;
         }
         if ch.is_ascii_digit() || ch == '.' {
@@ -513,6 +544,16 @@ mod tests {
             evaluate_calculator("= -2^2 + 2^-3", false).copy_value,
             "-3.875"
         );
+        assert_eq!(evaluate_calculator("=0xff", false).copy_value, "255");
+        assert_eq!(
+            evaluate_calculator("= 0x10 + 0b10 - 0o3", false).copy_value,
+            "15"
+        );
+        assert_eq!(
+            parse_integer_literal(&i128::MIN.to_string()),
+            Some(i128::MIN)
+        );
+        assert!(evaluate_calculator("=0b4", false).is_error);
         assert!(looks_like_math_expression("50 cm in m"));
         assert_eq!(evaluate_calculator("50 cm in m", false).copy_value, "0.5");
         assert!(!looks_like_math_expression("/calculator"));

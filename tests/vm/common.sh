@@ -120,7 +120,7 @@ GUEST
     # Stage source files and the executable. Directory metadata and ignored build
     # artifacts can change independently while a verifier is packing the checkout.
     {
-        git -C "$REPO_DIR" ls-files --cached --others --exclude-standard --deduplicate -z || return
+        git -C "$REPO_DIR" ls-files --cached --others --exclude-standard --deduplicate -z "$@" || return
         if [[ -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]]; then
             printf '%s\0' kaze-shell/target/release/kaze-shell
         fi

@@ -39,6 +39,7 @@
 
 ## Blind verification
 
+- Exclude `tests/blind_all` from public guest staging.
 - Drive the guest through public inputs; observe pixels, process state and protocol results rather than adding test hooks to the product.
 - Keep QMP input on the private overlay socket, never the host desktop. Keep interactive probes separate from the cold boot sample.
 - For product fixes, use the reported case ID, redacted symptom and screenshots, not the private cases or oracles.

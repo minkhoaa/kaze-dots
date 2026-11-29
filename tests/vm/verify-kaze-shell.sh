@@ -71,7 +71,7 @@ trap 'exit 143' TERM
 
 echo "==> Staging standalone kaze-dots + kaze-shell (zero Noctalia) in disposable Arch KVM overlay (1920x1080)"
 boot_vm staging
-stage_guest
+stage_guest -- . ':(exclude)tests/blind_all/**'
 ssh_guest 'bash -s' <<'GUEST'
 set -euo pipefail
 export XDG_RUNTIME_DIR="/run/user/$(id -u)" LC_ALL=C.UTF-8
@@ -794,13 +794,16 @@ test -n "$lock_pid" && test "$lock_pid" != "$final_pid"
 kill -9 "$final_pid"
 sleep 0.5
 kill -0 "$lock_pid"
-# Ensure daemon restarts cleanly, then end lock-worker cleanly
+# Confirm the daemon restarts and its shutdown timeout cannot reap the worker.
 for _ in {1..30}; do
     kaze-shell msg ping >/dev/null 2>&1 && break
-    systemctl --user start kaze-shell.service >/dev/null 2>&1 || true
     sleep 0.2
 done
+kaze-shell msg ping >/dev/null
+sleep 5
+kill -0 "$lock_pid"
 # A compositor must stay locked if the client dies; authenticate instead of killing it.
+hyprctl -j locked | python3 -B -c 'import json, sys; assert json.load(sys.stdin)["locked"]'
 echo '[QMP] Unlock the surviving lock-worker'
 for _ in {1..70}; do
     if ! kill -0 "$lock_pid" 2>/dev/null && kaze-shell inspect | grep -Fq '"lock_active": false'; then
@@ -809,6 +812,7 @@ for _ in {1..70}; do
     sleep 0.1
 done
 wait_shell_count 1
+hyprctl -j locked | python3 -B -c 'import json, sys; assert not json.load(sys.stdin)["locked"]'
 new_pid=$(systemctl --user show -p MainPID --value kaze-shell.service)
 test "$new_pid" -gt 1
 
