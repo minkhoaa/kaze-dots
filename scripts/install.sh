@@ -25,7 +25,6 @@ fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="full"
-PROFILE_EXPLICIT=false
 STYLE="island"
 STYLE_EXPLICIT=false
 DRY_RUN=false
@@ -95,12 +94,10 @@ while (( $# > 0 )); do
                 exit 2
             fi
             PROFILE="$2"
-            PROFILE_EXPLICIT=true
             shift 2
             ;;
         --profile=*)
             PROFILE="${1#--profile=}"
-            PROFILE_EXPLICIT=true
             shift
             ;;
         --style)

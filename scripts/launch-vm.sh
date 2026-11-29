@@ -80,9 +80,9 @@ export MESA_LOADER_DRIVER_OVERRIDE=iris
 
 DISPLAY_ARGS=()
 if [ "$HEADLESS" = true ]; then
-    DISPLAY_ARGS=(-display egl-headless,rendernode=/dev/dri/renderD128 -daemonize)
+    DISPLAY_ARGS=(-display "egl-headless,rendernode=/dev/dri/renderD128" -daemonize)
 else
-    DISPLAY_ARGS=(-display gtk,gl=on,zoom-to-fit=on)
+    DISPLAY_ARGS=(-display "gtk,gl=on,zoom-to-fit=on")
 fi
 
 SHARE_ARGS=()
@@ -99,20 +99,20 @@ fi
 
 QEMU_ARGS=(
     -name shell-bench-vm
-    -machine q35,accel=kvm
+    -machine "q35,accel=kvm"
     -cpu host
     -smp "$SMP_CORES"
     -m 6144
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd
-    -drive if=pflash,format=raw,file="$VMDIR/OVMF_VARS.fd"
-    -drive file="$VMDIR/arch-bench.qcow2",if=none,id=hd0,format=qcow2,discard=unmap
-    -device virtio-blk-pci,drive=hd0,bootindex=1
+    -drive "if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+    -drive "if=pflash,format=raw,file=$VMDIR/OVMF_VARS.fd"
+    -drive "file=$VMDIR/arch-bench.qcow2,if=none,id=hd0,format=qcow2,discard=unmap"
+    -device "virtio-blk-pci,drive=hd0,bootindex=1"
     -vga none
     -device "$VGA_SPEC"
     "${DISPLAY_ARGS[@]}"
     -device qemu-xhci
     -device usb-tablet
-    -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:22222-:22
+    -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:22222-:22"
     "${SHARE_ARGS[@]}"
     -serial "file:$VMDIR/serial.log"
     -pidfile "$VMDIR/vm.pid"

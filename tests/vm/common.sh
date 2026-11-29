@@ -61,6 +61,8 @@ boot_vm() {
             printf '    SSH available in %ds (%s boot)\n' "$(( now - start ))" "$phase"
             if [[ "$phase" == cold ]] && (( now - start >= 20 )); then
                 echo 'Guest SSH startup missed the <20s boot gate (continuing other checks)' >&2
+                # Consumed by callers such as verify-kaze-shell.sh after sourcing common.sh.
+                # shellcheck disable=SC2034
                 boot_status=1
             fi
             if grep -qi 'failed to load' "$VMDIR/serial.log"; then
@@ -102,7 +104,7 @@ GUEST
     return 1
 }
 
-in_session() { ssh_guest '~/kaze-dots/tests/vm/in_session.sh' "$@"; }
+in_session() { ssh_guest "\$HOME/kaze-dots/tests/vm/in_session.sh" "$@"; }
 qmp() { python3 "$REPO_DIR/tests/vm/input.py" "$VMDIR/qmp.sock" "$@"; }
 
 stage_guest() {
