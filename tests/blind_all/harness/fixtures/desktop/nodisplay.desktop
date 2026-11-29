@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Kaze Fixture NoDisplay App
+Exec=true
+NoDisplay=true

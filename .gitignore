@@ -10,6 +10,7 @@ __pycache__/
 # VM artifacts / temporary captures
 artifacts/
 screenshots/tmp-*
+tests/blind_all/harness/fixtures/images/oversized_15mib.png
 *.qcow2
 *.iso
 *.fd

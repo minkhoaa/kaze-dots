@@ -1,0 +1,6 @@
+id = "offline-http"
+version = "0.1.0"
+api_version = 1
+entry = "main.luau"
+extension_points = ["background_service"]
+permissions = ["http"]

@@ -1,0 +1,14 @@
+id = "clean-6pt-plugin"
+version = "0.1.0"
+api_version = 1
+entry = "main.luau"
+extension_points = [
+    "bar_widget",
+    "desktop_widget",
+    "panel",
+    "cc_shortcut",
+    "launcher_provider",
+    "background_service",
+]
+permissions = ["ipc", "fs_state"]
+prefix = "/clean6"

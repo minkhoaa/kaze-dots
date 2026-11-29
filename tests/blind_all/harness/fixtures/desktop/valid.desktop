@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Kaze Fixture Valid App
+Comment=Fixture app for launcher tests
+Exec=true %u %F
+Icon=utilities-terminal
+Categories=Utility;

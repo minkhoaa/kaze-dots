@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Kaze Fixture Terminal App
+Exec=sh -c 'sleep 1'
+Terminal=true
+Categories=System;

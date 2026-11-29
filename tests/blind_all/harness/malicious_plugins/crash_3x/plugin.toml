@@ -1,0 +1,6 @@
+id = "crash-3x"
+version = "0.1.0"
+api_version = 1
+entry = "main.luau"
+extension_points = ["bar_widget", "background_service"]
+permissions = []
