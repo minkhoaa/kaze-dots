@@ -16,12 +16,12 @@ use kaze_core::layout::{layout_state_path, load_persisted_preset, save_persisted
 use kaze_core::solar::evaluate_solar_now;
 use kaze_core::{
     resolve_keyboard_alias, AppState, ClockTime, Config, DirtyFlags, IpcResult, KazeExtension,
-    LayoutPreset, Locale, NotificationItem, NotificationUrgency, OsdKind, ResolvedPalette,
-    SettingsStore, ShellAction, ShellContext, SystemEvent,
+    LayoutPreset, Locale, MonitorState, NotificationItem, NotificationUrgency, OsdKind,
+    ResolvedPalette, SettingsStore, ShellAction, ShellContext, SystemEvent,
 };
 use kaze_ext_bar::BarExtension;
 use kaze_ext_canvas::CanvasExtension;
-use kaze_ext_capture::CaptureExtension;
+use kaze_ext_capture::{orient_hyprland_frame, CaptureExtension};
 use kaze_ext_cc::ControlCenterExtension;
 use kaze_ext_clipboard::{default_clipboard_store_path, ClipboardExtension};
 use kaze_ext_corners::CornersExtension;
@@ -52,6 +52,7 @@ use smithay_client_toolkit::reexports::client::Connection;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -120,6 +121,7 @@ struct Daemon {
     wallpaper_jobs: WallpaperJobs,
     wallpaper_tx: channel::Sender<WallpaperResult>,
     pending_capture_reply: Option<IpcResponder>,
+    capture_modes: Option<(u64, Vec<MonitorState>)>,
     sys: Option<SysHandle>,
     fs_watcher: Option<SharedWatcher>,
     watched_symlink_dir: Option<PathBuf>,
@@ -222,6 +224,12 @@ impl Daemon {
                 cfg: self.state.config.weather.clone(),
                 offline_mode: self.state.offline_mode,
             });
+        }
+        self.configure_calendar();
+    }
+
+    fn configure_calendar(&self) {
+        if let Some(sys) = &self.sys {
             sys.send(SysCommand::ConfigureCalendar {
                 cfg: self.state.config.calendar.clone(),
                 offline_mode: self.state.offline_mode,
@@ -276,7 +284,11 @@ impl Daemon {
 
     fn calendar_sync_now(&self) {
         if let Some(sys) = &self.sys {
-            sys.send(SysCommand::CalendarSyncNow);
+            sys.send(if self.state.offline_mode {
+                SysCommand::CalendarLocalChanged
+            } else {
+                SysCommand::CalendarSyncNow
+            });
         }
     }
 
@@ -390,9 +402,22 @@ impl Daemon {
             }
             SystemEvent::ScreencopyReady {
                 request_id,
-                frames,
+                mut frames,
                 mut windows,
             } => {
+                if self
+                    .capture_modes
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == request_id)
+                {
+                    if let Some((_, modes)) = self.capture_modes.take() {
+                        for frame in &mut frames {
+                            if let Some(mode) = modes.iter().find(|m| m.name == frame.output_name) {
+                                orient_hyprland_frame(frame, mode);
+                            }
+                        }
+                    }
+                }
                 if windows.is_empty() {
                     windows = self
                         .wm
@@ -407,6 +432,16 @@ impl Daemon {
                     frames,
                     windows,
                 }
+            }
+            failure @ SystemEvent::ScreencopyFailed { request_id, .. } => {
+                if self
+                    .capture_modes
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == request_id)
+                {
+                    self.capture_modes = None;
+                }
+                failure
             }
             other => other,
         };
@@ -1323,9 +1358,32 @@ impl Daemon {
                 ShellAction::RequestScreencopy { request_id, output } => {
                     // Commit capture-layer teardown before asking for new pixels.
                     self.sync_ui_surfaces(DirtyFlags::CAPTURE);
-                    // Read Hyprland's current mode at capture time: output events may lag a rotation.
-                    let monitors = self.wm.backend.capture_monitors().unwrap_or_default();
-                    let upright = self.state.compositor == WmKind::Hyprland;
+                    // Compare the actual frame against the current physical mode, not the
+                    // potentially stale logical layer size from wl_output/xdg-output.
+                    let mut monitors = self.wm.backend.capture_monitors().unwrap_or_default();
+                    let upright = self.wm.backend.kind() == WmKind::Hyprland;
+                    self.capture_modes = if upright {
+                        let turns = monitors
+                            .iter_mut()
+                            .filter_map(|m| {
+                                if !m.disabled
+                                    && m.width > 0
+                                    && m.height > 0
+                                    && matches!(m.transform, Some(1 | 3))
+                                {
+                                    let mode = m.clone();
+                                    // UI still unpacks SHM and Y-invert; apply this turn only once.
+                                    m.transform = Some(0);
+                                    Some(mode)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        Some((request_id, turns))
+                    } else {
+                        None
+                    };
                     if let Err(err) = self.ui.request_screencopy(
                         request_id,
                         output.as_deref(),
@@ -1580,13 +1638,14 @@ impl Daemon {
         if self.active_lock_pid.take().is_some() {
             let depth = std::mem::take(&mut self.lock_hook_depth);
             self.with_hook_depth(depth, |daemon| {
-                if std::mem::take(&mut daemon.lock_committed) {
+                let committed = std::mem::take(&mut daemon.lock_committed);
+                daemon.dispatch_system_event(SystemEvent::LockWorkerExited);
+                if committed {
                     if let Some(prev_dnd) = daemon.pre_lock_dnd.take() {
                         daemon.dispatch_system_event(SystemEvent::DndChanged(prev_dnd));
                     }
                     daemon.fire_hook("session_unlocked", None, None, None);
                 }
-                daemon.dispatch_system_event(SystemEvent::LockWorkerExited);
             });
             self.sync_ui_surfaces(DirtyFlags::LAYOUT);
         }
@@ -1755,14 +1814,17 @@ impl Daemon {
                 if daemon.active_lock_pid != pid {
                     return Ok(PostAction::Remove);
                 }
-                match (&**sock).read(&mut message[read..]) {
+                let mut extra = [0];
+                let buffer = if read < message.len() {
+                    &mut message[read..]
+                } else {
+                    &mut extra
+                };
+                match (&**sock).read(buffer) {
                     Ok(0) => {}
-                    Ok(n) => {
+                    Ok(n) if read < message.len() => {
                         read += n;
-                        if read < message.len() {
-                            return Ok(PostAction::Continue);
-                        }
-                        if message == kaze_lock::LOCK_COMMITTED {
+                        if read == message.len() && message == kaze_lock::LOCK_COMMITTED {
                             daemon.lock_committed = true;
                             daemon.with_hook_depth(daemon.lock_hook_depth, |daemon| {
                                 if daemon.state.config.lockscreen.dnd {
@@ -1775,7 +1837,9 @@ impl Daemon {
                                 daemon.dispatch_system_event(SystemEvent::LockWorkerCommitted);
                             });
                         }
+                        return Ok(PostAction::Continue);
                     }
+                    Ok(_) => return Ok(PostAction::Continue),
                     Err(err)
                         if matches!(
                             err.kind(),
@@ -1786,8 +1850,10 @@ impl Daemon {
                     }
                     Err(err) => eprintln!("kaze-shell: lock-worker acknowledgement: {err}"),
                 }
-                // Only SIGCHLD/try_wait determines when the lock worker has exited.
+                // The worker holds the peer through the compositor's unlock roundtrip.
+                // Watch EOF even after the initial lock acknowledgement.
                 daemon.lock_pipe_token = None;
+                daemon.handle_lock_worker_exit();
                 Ok(PostAction::Remove)
             }) {
             Ok(token) => self.lock_pipe_token = Some(token),
@@ -1885,6 +1951,13 @@ impl Daemon {
     }
 
     fn invoke_extension_ipc(&mut self, cmd: &str, args: &[String]) {
+        if matches!(
+            cmd,
+            "canvas-edit" | "canvas-edit-toggle" | "canvas-edit-open"
+        ) && (self.lock_spawn_pending || self.active_lock_pid.is_some())
+        {
+            return;
+        }
         let prev_cc_open = self.state.cc_open;
         let mut dirty = DirtyFlags::NONE;
         let mut actions = Vec::new();
@@ -1983,6 +2056,7 @@ impl Daemon {
                 );
                 self.state.config = new_cfg;
                 self.state.offline_mode = offline;
+                self.configure_calendar();
                 self.state.locale = new_locale;
                 self.state.effective_font_scale = new_font_scale;
                 if mode_changed {
@@ -2057,6 +2131,18 @@ impl Daemon {
     }
 
     fn dispatch_ipc(&mut self, req: IpcRequest, responder: IpcResponder) {
+        if matches!(
+            req.cmd.as_str(),
+            "canvas-edit" | "canvas-edit-toggle" | "canvas-edit-open" | "annotate"
+        ) {
+            if self.active_lock_pid.is_some() {
+                self.reap_children();
+            }
+            if self.lock_spawn_pending || self.active_lock_pid.is_some() {
+                responder.send(&IpcResponse::err("session lock active"));
+                return;
+            }
+        }
         if req.cmd == "dmenu-open" {
             if let Some(prev) = self.pending_dmenu.take() {
                 prev.send(&IpcResponse::err("cancelled"));
@@ -2925,6 +3011,7 @@ impl Daemon {
                     }
                     if req.cmd == "annotate" {
                         self.ui.cancel_screencopy();
+                        self.capture_modes = None;
                         self.cancel_named_timer(CAPTURE_TIMEOUT);
                     }
                 }
@@ -3028,6 +3115,23 @@ fn parse_step(args: &[String], default: i32) -> i32 {
         .unwrap_or(default)
 }
 
+fn wayland_display_path(display: &Path, runtime: &Path, session_runtime: &Path) -> PathBuf {
+    if display.is_absolute() {
+        return display.to_owned();
+    }
+    let local = runtime.join(display);
+    let session = session_runtime.join(display);
+    // Respect a local compositor socket and only recover a bare display name.
+    if display.file_name() == Some(display.as_os_str())
+        && !local.exists()
+        && fs::metadata(&session).is_ok_and(|meta| meta.file_type().is_socket())
+    {
+        session
+    } else {
+        local
+    }
+}
+
 pub fn run(config_path: PathBuf) -> Result<(), String> {
     // Keep glibc M_MMAP_THRESHOLD fixed at 128 KiB so transient Pixmap/wallpaper buffers
     // munmap straight back to Linux on drop instead of inflating the brk heap arena.
@@ -3053,6 +3157,25 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         }
     };
 
+    // Daemon IPC may live in an isolated runtime dir while Wayland still uses the session's.
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let display = std::env::var_os("WAYLAND_DISPLAY").filter(|d| !d.is_empty());
+    // SAFETY: geteuid has no preconditions.
+    let session_runtime = PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
+    let display_path = display.as_deref().and_then(|d| {
+        let path = wayland_display_path(
+            Path::new(d),
+            runtime.as_deref().unwrap_or(Path::new("")),
+            &session_runtime,
+        );
+        path.is_absolute().then_some(path)
+    });
+    if let Some(path) = display_path
+        .as_ref()
+        .filter(|path| Some(path.as_os_str()) != display.as_deref())
+    {
+        std::env::set_var("WAYLAND_DISPLAY", path);
+    }
     let (wayland_conn, mut event_queue, mut ui) = UiState::connect(&config.bar.font)?;
     event_queue
         .roundtrip(&mut ui)
@@ -3117,7 +3240,27 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     {
         state.compositor = WmKind::Dwl;
     }
-    let wm = WmRuntime::new(state.compositor);
+    let mut wm = WmRuntime::new(state.compositor);
+    if state.compositor == WmKind::Hyprland {
+        if let (Some(dir), Ok(paths)) = (
+            display_path.as_deref().and_then(Path::parent),
+            kaze_hypr::HyprPaths::from_env(),
+        ) {
+            if runtime.as_deref() != Some(dir) && !paths.command_sock.exists() {
+                if let Some(runtime) = runtime.as_deref() {
+                    if let (Ok(command), Ok(event)) = (
+                        paths.command_sock.strip_prefix(runtime),
+                        paths.event_sock.strip_prefix(runtime),
+                    ) {
+                        wm.backend = Box::new(kaze_hypr::HyprClient::new(kaze_hypr::HyprPaths {
+                            command_sock: dir.join(command),
+                            event_sock: dir.join(event),
+                        }));
+                    }
+                }
+            }
+        }
+    }
     state.desktop_apps = scan_applications();
     ui.set_accessibility(
         state.effective_font_scale,
@@ -3207,6 +3350,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         wallpaper_jobs: WallpaperJobs::default(),
         wallpaper_tx,
         pending_capture_reply: None,
+        capture_modes: None,
         sys: sys_handle,
         fs_watcher,
         watched_symlink_dir: None,
@@ -3542,6 +3686,29 @@ fn start_shared_watcher(
 mod tests {
     use super::*;
     use kaze_sys::calendar::load_vdir_events;
+
+    #[test]
+    fn isolated_ipc_runtime_does_not_hide_the_session_wayland_socket() {
+        let dir = std::env::temp_dir().join(format!("kaze-wl-runtime-{}", std::process::id()));
+        let runtime = dir.join("isolated");
+        fs::create_dir_all(&runtime).expect("isolated runtime dir");
+        let display = Path::new("wayland-1");
+        let absolute = dir.join(display);
+        assert_eq!(wayland_display_path(&absolute, &runtime, &dir), absolute);
+        assert_eq!(
+            wayland_display_path(display, &runtime, &dir),
+            runtime.join(display)
+        );
+        let _session = std::os::unix::net::UnixListener::bind(&absolute).expect("session socket");
+        assert_eq!(wayland_display_path(display, &runtime, &dir), absolute);
+        let _local =
+            std::os::unix::net::UnixListener::bind(runtime.join(display)).expect("isolated socket");
+        assert_eq!(
+            wayland_display_path(display, &runtime, &dir),
+            runtime.join(display)
+        );
+        fs::remove_dir_all(&dir).expect("remove fixture");
+    }
 
     #[test]
     fn offline_zero_minute_display_alarm_arms_one_shot_and_reaches_notification_history() {

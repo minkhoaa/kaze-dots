@@ -418,7 +418,6 @@ fn publish_calendar(
 
 async fn sync_remote_sources(
     cfg: CalendarConfig,
-    offline_mode: bool,
     session_bus: Option<zbus::Connection>,
     mut local: watch::Receiver<CalendarState>,
     cached: CalendarState,
@@ -447,23 +446,14 @@ async fn sync_remote_sources(
                         }),
                 );
             }
-            if !offline_mode {
-                remote.push((state.sources.len(), kind == "caldav", url.clone()));
-            }
+            remote.push((state.sources.len(), kind == "caldav", url.clone()));
             state.sources.push(CalendarSourceStatus {
                 id,
                 name: url.clone(),
                 kind: kind.into(),
                 ok: false,
                 last_sync_epoch_secs: previous.map_or(0, |old| old.last_sync_epoch_secs),
-                error: Some(
-                    if offline_mode {
-                        "offline_mode"
-                    } else {
-                        "syncing"
-                    }
-                    .into(),
-                ),
+                error: Some("syncing".into()),
             });
         }
     }
@@ -488,11 +478,13 @@ async fn sync_remote_sources(
                 } else {
                     None
                 };
+                let ca = caldav.then(caldav_ca_bundle).flatten();
                 (
                     index,
                     fetch_calendar_source(
                         &url,
                         caldav.then_some(cfg),
+                        ca.as_deref(),
                         token.as_ref().map(|secret| secret.as_str()),
                         caldav,
                     )
@@ -535,9 +527,17 @@ const CALDAV_QUERY: &str = r#"<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf
 <D:prop><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR">
 <C:comp-filter name="VEVENT"/></C:comp-filter></C:filter></C:calendar-query>"#;
 
+fn caldav_ca_bundle() -> Option<PathBuf> {
+    ["CURL_CA_BUNDLE", "SSL_CERT_FILE"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|path| !path.is_empty()))
+        .map(|path| vdir_path(&path))
+}
+
 async fn fetch_calendar_source(
     url: &str,
     caldav: Option<&CalendarConfig>,
+    ca: Option<&Path>,
     bearer: Option<&str>,
     report: bool,
 ) -> Result<String, String> {
@@ -577,11 +577,15 @@ async fn fetch_calendar_source(
         ]);
     }
     if let Some(cfg) = caldav {
+        // Some curl TLS backends do not honor OpenSSL's SSL_CERT_FILE.
+        if let Some(ca) = ca {
+            cmd.arg("--cacert").arg(ca);
+        }
         if !cfg.caldav_client_cert.is_empty() {
-            cmd.args(["--cert", &cfg.caldav_client_cert]);
+            cmd.arg("--cert").arg(vdir_path(&cfg.caldav_client_cert));
         }
         if !cfg.caldav_client_key.is_empty() {
-            cmd.args(["--key", &cfg.caldav_client_key]);
+            cmd.arg("--key").arg(vdir_path(&cfg.caldav_client_key));
         }
     } else {
         cmd.arg("--location");
@@ -618,9 +622,12 @@ async fn fetch_calendar_source(
     let (body, status) = output.rsplit_once('\n').unwrap_or(("", "000"));
     if report && matches!(status, "404" | "405" | "501") {
         // Existing configurations may point to an exported ICS feed, not a collection.
-        return Box::pin(fetch_calendar_source(url, caldav, bearer, false)).await;
+        return Box::pin(fetch_calendar_source(url, caldav, ca, bearer, false)).await;
     }
     if !out.status.success() || !status.starts_with('2') {
+        if caldav.is_some() && out.status.code() == Some(60) {
+            return Err("CalDAV server TLS verification failed; check its hostname and trusted CA (CURL_CA_BUNDLE or SSL_CERT_FILE)".into());
+        }
         return Err(format!(
             "calendar sync failed (HTTP {status}, {})",
             out.status
@@ -733,6 +740,7 @@ pub async fn run_calendar_task(
     let mut cached = CalendarState::default();
     let mut sync = None;
     let (local, local_changes) = watch::channel(CalendarState::default());
+    let empty = CalendarState::default();
     let mut sync_at: Option<Instant> = None;
 
     loop {
@@ -768,7 +776,7 @@ pub async fn run_calendar_task(
                 }
                 cfg = next;
                 offline_mode = offline;
-                if cfg.enabled && master_key.is_none() {
+                if cfg.enabled && !offline_mode && master_key.is_none() {
                     master_key = cache_path.as_ref().and_then(|_| {
                         load_or_create_keyfile(&default_master_key_path().ok()?).ok()
                     });
@@ -781,7 +789,15 @@ pub async fn run_calendar_task(
             Some(CalendarCmd::LocalChanged) => {
                 local.send_replace(local_calendar(&cfg));
                 if sync.is_none() {
-                    publish_calendar(&cached, &local.borrow(), &event_tx);
+                    publish_calendar(
+                        if offline_mode || (cfg.ics_urls.is_empty() && cfg.caldav_urls.is_empty()) {
+                            &empty
+                        } else {
+                            &cached
+                        },
+                        &local.borrow(),
+                        &event_tx,
+                    );
                 }
                 continue;
             }
@@ -793,21 +809,24 @@ pub async fn run_calendar_task(
             Some(CalendarCmd::SyncNow) => {}
         }
         sync_at = None;
-        sync = if cfg.enabled {
-            local.send_replace(local_calendar(&cfg));
-            // Reconfiguration drops remote futures and their curl children before trying again.
-            Some(Box::pin(sync_remote_sources(
-                cfg.clone(),
-                offline_mode,
-                session_bus.clone(),
-                local_changes.clone(),
-                cached.clone(),
-                event_tx.clone(),
-            )))
-        } else {
+        // Drop the old future (and any curl children) before refreshing local files.
+        sync = None;
+        if !cfg.enabled {
             let _ = event_tx.send(SystemEvent::CalendarUpdated(CalendarState::default()));
-            None
-        };
+            continue;
+        }
+        local.send_replace(local_calendar(&cfg));
+        if offline_mode || (cfg.ics_urls.is_empty() && cfg.caldav_urls.is_empty()) {
+            publish_calendar(&empty, &local.borrow(), &event_tx);
+            continue;
+        }
+        sync = Some(Box::pin(sync_remote_sources(
+            cfg.clone(),
+            session_bus.clone(),
+            local_changes.clone(),
+            cached.clone(),
+            event_tx.clone(),
+        )));
     }
 }
 
@@ -881,7 +900,7 @@ mod tests {
         };
         let (_local, changes) = watch::channel(CalendarState::default());
         let (tx, _rx) = calloop::channel::channel();
-        let sync = sync_remote_sources(cfg, false, None, changes, CalendarState::default(), tx);
+        let sync = sync_remote_sources(cfg, None, changes, CalendarState::default(), tx);
         let (state, ()) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(sync, server) })
                 .await
@@ -939,7 +958,7 @@ mod tests {
         let (tx, _) = calloop::channel::channel();
         let state = tokio::time::timeout(
             Duration::from_secs(5),
-            sync_remote_sources(cfg, false, None, changes, CalendarState::default(), tx),
+            sync_remote_sources(cfg, None, changes, CalendarState::default(), tx),
         )
         .await
         .expect("both sources finished");
@@ -961,7 +980,8 @@ mod tests {
         let cfg = CalendarConfig {
             enabled: true,
             vdir_paths: vec![dir.display().to_string()],
-            ics_urls: vec![format!("{base}/events"), probe_url],
+            ics_urls: vec![probe_url.clone()],
+            caldav_urls: vec![probe_url],
             ..Default::default()
         };
         let local = local_calendar(&cfg);
@@ -970,35 +990,155 @@ mod tests {
             local.events[0].alarm_epoch_secs,
             Some(local.events[0].start_epoch_secs - 14)
         );
-        let (_local, changes) = watch::channel(local);
         let (tx, rx) = calloop::channel::channel();
-        let offline = tokio::time::timeout(
-            Duration::from_secs(2),
-            sync_remote_sources(cfg, true, None, changes, state, tx),
-        )
-        .await
-        .expect("offline never waits on HTTP");
+        let (cmd, commands) = mpsc::unbounded_channel();
+        cmd.send(CalendarCmd::Configure {
+            cfg: cfg.clone(),
+            offline_mode: true,
+        })
+        .expect("startup");
+        cmd.send(CalendarCmd::SyncNow).expect("manual refresh");
+        cmd.send(CalendarCmd::LocalChanged).expect("vdir watch");
+        cmd.send(CalendarCmd::Configure {
+            cfg: CalendarConfig {
+                sync_interval_mins: 10,
+                ..cfg
+            },
+            offline_mode: true,
+        })
+        .expect("reload");
+        let task = tokio::spawn(run_calendar_task(tx, commands, None, None));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), offline_probe.accept())
                 .await
                 .is_err()
         );
-        assert_eq!(offline.sources[0].error.as_deref(), Some("offline_mode"));
-        let SystemEvent::CalendarUpdated(displayed) =
-            rx.try_recv().expect("published offline agenda")
-        else {
-            panic!("expected calendar update");
-        };
-        assert_eq!(
-            displayed.events.len(),
-            2,
-            "cached and local events both remain available offline"
-        );
-        assert!(displayed
-            .events
-            .iter()
-            .any(|event| event.source_id.starts_with("vdir:")));
+        drop(cmd);
+        task.await.expect("offline task exits");
+        for _ in 0..4 {
+            let SystemEvent::CalendarUpdated(displayed) =
+                rx.try_recv().expect("published offline agenda")
+            else {
+                panic!("expected calendar update");
+            };
+            assert_eq!(displayed.sources.len(), 1);
+            assert_eq!(displayed.events.len(), 1);
+            assert!(displayed.events[0].source_id.starts_with("vdir:"));
+        }
         fs::remove_dir_all(&dir).expect("clean vdir");
+    }
+
+    #[tokio::test]
+    async fn caldav_fetch_authenticates_both_peers_with_a_private_ca() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let Ok(openssl) = std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+        else {
+            return; // The product only requires curl; openssl is a test fixture.
+        };
+        assert!(openssl.status.success());
+        let dir = std::env::temp_dir().join(format!("kaze-caldav-mtls-{}", std::process::id()));
+        fs::create_dir(&dir).expect("private TLS fixture");
+        let pem = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let result = std::process::Command::new("openssl")
+            .current_dir(&dir)
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+                "-days",
+                "1",
+                "-out",
+                "cert.pem",
+                "-keyout",
+                "key.pem",
+            ])
+            .output()
+            .expect("generate fixture certificate");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let ics = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+        fs::write(
+            dir.join("calendar.ics"),
+            format!(
+                "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{ics}",
+                ics.len()
+            ),
+        )
+        .expect("write export");
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        let address = probe.local_addr().expect("listener address");
+        drop(probe);
+        let mut tls = Command::new("openssl")
+            .kill_on_drop(true)
+            .current_dir(&dir)
+            .args([
+                "s_server",
+                "-accept",
+                &address.to_string(),
+                "-cert",
+                "cert.pem",
+                "-key",
+                "key.pem",
+                "-CAfile",
+                "cert.pem",
+                "-Verify",
+                "1",
+                "-verify_return_error",
+                "-HTTP",
+                "-naccept",
+                "1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start local TLS fixture");
+        let mut lines = BufReader::new(tls.stdout.take().expect("TLS stdout")).lines();
+        let body = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let line = lines
+                    .next_line()
+                    .await
+                    .expect("TLS readiness")
+                    .expect("server still running");
+                if line == "ACCEPT" {
+                    break;
+                }
+            }
+            let cfg = CalendarConfig {
+                caldav_client_cert: pem.display().to_string(),
+                caldav_client_key: key.display().to_string(),
+                ..Default::default()
+            };
+            // Test the ICS export path with mTLS; REPORT dispatch is covered by the HTTP fixture.
+            fetch_calendar_source(
+                &format!("https://{address}/calendar.ics"),
+                Some(&cfg),
+                Some(&pem),
+                None,
+                false,
+            )
+            .await
+        })
+        .await
+        .expect("bounded TLS fixture");
+        let _ = tls.kill().await;
+        fs::remove_dir_all(&dir).expect("clean TLS fixture");
+        assert_eq!(body.expect("verified server and client certificates"), ics);
     }
 
     #[test]

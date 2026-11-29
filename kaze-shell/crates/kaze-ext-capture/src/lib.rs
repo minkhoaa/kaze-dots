@@ -8,8 +8,8 @@ use editor::{default_screenshot_path, AnnotationCanvas, ToolKind};
 use kaze_core::text_input::{TextInputOutcome, TextInputState};
 use kaze_core::{
     t, Anchor, AppState, CapturedOutputFrame, Color, DirtyFlags, EdgeInsets, HitTarget, I18nKey,
-    IpcResult, KazeExtension, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction,
-    ShellContext, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
+    IpcResult, KazeExtension, KeyboardMode, Layer, MonitorState, PaintCmd, PointerButton, Rect,
+    ShellAction, ShellContext, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -74,6 +74,38 @@ enum ActiveCaptureUi {
         text_editing: Option<(f32, f32, TextInputState)>,
         status: Option<String>,
     },
+}
+
+/// Hyprland can export either the raw physical mode or an upright frame.
+pub fn orient_hyprland_frame(frame: &mut CapturedOutputFrame, mode: &MonitorState) {
+    let (Some(turn @ (1 | 3)), Ok(w), Ok(h)) = (
+        mode.transform,
+        u32::try_from(mode.width),
+        u32::try_from(mode.height),
+    ) else {
+        return;
+    };
+    if w == 0 || h == 0 {
+        return;
+    }
+    let pixels = (frame.pixel_w, frame.pixel_h);
+    if pixels == (w, h) {
+        if let Some(raw) = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, &*frame.rgba) {
+            let rotated = if turn == 1 {
+                image::imageops::rotate270(&raw)
+            } else {
+                image::imageops::rotate90(&raw)
+            };
+            (frame.pixel_w, frame.pixel_h) = rotated.dimensions();
+            frame.rgba = rotated.into_raw().into();
+        }
+    } else if pixels != (h, w) {
+        // The output mode changed between the native query and the capture.
+        return;
+    }
+    let scale = mode.scale.max(0.1);
+    frame.logical_w = (h as f32 / scale).round().max(1.0) as u32;
+    frame.logical_h = (w as f32 / scale).round().max(1.0) as u32;
 }
 
 const SWATCH_COLORS: &[[u8; 4]] = &[
@@ -343,14 +375,12 @@ impl CaptureExtension {
             self.recent_swatches.pop_front();
         }
         self.recent_swatches.push_back(formatted.clone());
-        ctx.push_action(ShellAction::SetClipboardText(formatted.clone()));
-        ctx.push_action(ShellAction::SendNotification {
-            app_name: "kaze-shell".into(),
-            summary: t(ctx.state.locale, I18nKey::ColorCopied).to_string(),
-            body: formatted,
-            transient: true,
-        });
-        self.close_all(ctx, false)
+        let dirty = self.close_all(ctx, false);
+        // Finish the picker before publishing its result. A confirmation toast would be
+        // part of the desktop sampled by the next picker invocation.
+        ctx.push_action(ShellAction::SyncSurfaces);
+        ctx.push_action(ShellAction::SetClipboardText(formatted));
+        dirty
     }
 
     fn editor_history(&mut self, redo: bool, state: &AppState) -> DirtyFlags {
@@ -1451,6 +1481,68 @@ mod tests {
     use kaze_core::{Config, KeyEvent};
 
     #[test]
+    fn output_and_full_save_quarter_turns_from_physical_mode() {
+        let dir = std::env::temp_dir().join(format!("kaze-rotated-save-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("private test dir");
+        let path = dir.join("shot.png");
+        let mut state = AppState::new(Config::default());
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = CaptureExtension::new();
+        for (turn, first_pixel) in [(1, 3), (3, 4)] {
+            let mut frame = CapturedOutputFrame {
+                output_name: "Virtual-1".into(),
+                logical_x: 0,
+                logical_y: 0,
+                logical_w: 3,
+                logical_h: 2,
+                pixel_w: 3,
+                pixel_h: 2,
+                rgba: (1..=6)
+                    .flat_map(|red| [red, 0, 0, 255])
+                    .collect::<Vec<_>>()
+                    .into(),
+            };
+            let mode = MonitorState {
+                width: 3,
+                height: 2,
+                scale: 1.0,
+                transform: Some(turn),
+                ..Default::default()
+            };
+            orient_hyprland_frame(&mut frame, &mode);
+            assert_eq!((frame.logical_w, frame.logical_h), (2, 3));
+            assert_eq!(frame.rgba[0], first_pixel);
+            let upright = Arc::clone(&frame.rgba);
+            orient_hyprland_frame(&mut frame, &mode);
+            assert!(Arc::ptr_eq(&frame.rgba, &upright));
+            for mut args in [
+                vec!["full".into()],
+                vec!["output".into(), "Virtual-1".into()],
+            ] {
+                args.extend(["--save-only".into(), path.display().to_string()]);
+                assert!(matches!(
+                    ext.on_ipc("capture", &args, &mut ctx),
+                    IpcResult::Handled { ok: true, .. }
+                ));
+                let id = ext.pending_req.as_ref().expect("capture scheduled").0;
+                ext.on_event(
+                    &SystemEvent::ScreencopyReady {
+                        request_id: id,
+                        frames: vec![frame.clone()],
+                        windows: vec![],
+                    },
+                    &mut ctx,
+                );
+                let saved = image::open(&path).expect("saved screenshot").into_rgba8();
+                assert_eq!(saved.dimensions(), (2, 3));
+                assert_eq!(saved.get_pixel(0, 0).0, [first_pixel, 0, 0, 255]);
+                std::fs::remove_file(&path).expect("remove screenshot");
+            }
+        }
+        std::fs::remove_dir(&dir).expect("clean test directory");
+    }
+
+    #[test]
     fn sleep_and_lock_close_editor_without_copying() {
         let mut state = AppState::new(Config::default());
         state.config.capture.auto_copy_on_close = true;
@@ -1596,6 +1688,7 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(ext.surfaces().len(), 1);
+        ctx.actions.clear();
         ext.on_event(
             &SystemEvent::PointerClickAt {
                 surface_id: format!("{PICKER_PREFIX}DP-3"),
@@ -1606,7 +1699,9 @@ mod tests {
             },
             &mut ctx,
         );
-        assert!(ctx.actions.iter().any(|action| matches!(action, ShellAction::SetClipboardText(value) if value == "rgb(200, 30, 80)")));
+        assert!(
+            matches!(ctx.actions.as_slice(), [ShellAction::SyncSurfaces, ShellAction::SetClipboardText(value)] if value == "rgb(200, 30, 80)")
+        );
         assert!(ext.surfaces().is_empty());
     }
 
