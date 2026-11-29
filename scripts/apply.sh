@@ -131,25 +131,6 @@ backup_and_link() {
     ln -s -- "$src" "$dst"
 }
 
-seed_editable_noctalia_config() {
-    local src="$1"
-    local dst="$2"
-    local already_managed=false
-    if [ "$REAPPLY" = true ] && grep -Fxq "$dst" "$INSTALLED_LIST" 2>/dev/null; then
-        already_managed=true
-    fi
-    record_installed "$dst"
-    # Preserve user edits made in Noctalia Settings GUI across re-applies.
-    if [ "$already_managed" = true ] && [ -f "$dst" ] && [ ! -L "$dst" ]; then
-        return 0
-    fi
-    mkdir -p -- "$(dirname -- "$dst")"
-    backup_existing "$dst"
-    local home_escaped
-    home_escaped=$(printf '%s\n' "$HOME" | sed 's/[&|\\]/\\&/g')
-    sed "s|~/Pictures/Wallpapers|${home_escaped}/Pictures/Wallpapers|g" "$src" > "$dst"
-}
-
 seed_editable_file() {
     local src="$1"
     local dst="$2"
@@ -200,9 +181,6 @@ ensure_gtk3_css_imports() {
     if ! grep -Fq 'kaze-thunar.css' "$dst" 2>/dev/null; then
         printf '@import url("kaze-thunar.css");\n' >> "$dst"
     fi
-    if ! grep -Fq 'kaze-style.css' "$dst" 2>/dev/null; then
-        printf '@import url("kaze-style.css");\n' >> "$dst"
-    fi
 }
 
 backup_and_link "$REPO_DIR/lua/kaze" "$DATA_HOME/kaze-dots/lua/kaze"
@@ -252,13 +230,6 @@ if [ ! -e "$GTK4_KAZE_CSS" ] && [ ! -L "$GTK4_KAZE_CSS" ]; then
     record_installed "$GTK4_KAZE_CSS"
 fi
 
-GTK3_STYLE="$CONFIG_HOME/gtk-3.0/kaze-style.css"
-if [ ! -e "$GTK3_STYLE" ] && [ ! -L "$GTK3_STYLE" ]; then
-    mkdir -p -- "$(dirname -- "$GTK3_STYLE")"
-    : > "$GTK3_STYLE"
-    record_installed "$GTK3_STYLE"
-fi
-
 # Ensure Foot's included kaze-shell theme file exists before kaze-shell runs its first template pass.
 FOOT_THEME="$CONFIG_HOME/foot/themes/kaze-shell"
 if [ ! -e "$FOOT_THEME" ] && [ ! -L "$FOOT_THEME" ]; then
@@ -272,11 +243,10 @@ if [ "$FOOT_THEME" != "$DEFAULT_FOOT_THEME" ]; then
     backup_and_link "$FOOT_THEME" "$DEFAULT_FOOT_THEME"
 fi
 
-if [ -d "$REPO_DIR/config/noctalia/palettes" ]; then
-    for pal_file in "$REPO_DIR"/config/noctalia/palettes/*.json; do
+if [ -d "$REPO_DIR/config/kaze-shell/palettes" ]; then
+    for pal_file in "$REPO_DIR"/config/kaze-shell/palettes/*.json; do
         [ -e "$pal_file" ] || continue
         backup_and_link "$pal_file" "$CONFIG_HOME/kaze-shell/palettes/$(basename "$pal_file")"
-        backup_and_link "$pal_file" "$CONFIG_HOME/noctalia/palettes/$(basename "$pal_file")"
     done
 fi
 
@@ -302,7 +272,6 @@ if [ -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]; then
 fi
 
 seed_editable_file "$REPO_DIR/config/kaze-shell/config.toml" "$CONFIG_HOME/kaze-shell/config.toml"
-seed_editable_noctalia_config "$REPO_DIR/config/noctalia/config.toml" "$CONFIG_HOME/noctalia/config.toml"
 
 if [ ! -e "$CONFIG_HOME/hypr/user.lua" ] && [ ! -L "$CONFIG_HOME/hypr/user.lua" ]; then
     cp "$REPO_DIR/templates/hypr-user.lua.example" "$CONFIG_HOME/hypr/user.lua"

@@ -38,11 +38,11 @@ jobs:
         run: bash -n scripts/*.sh tests/vm/*.sh
 
       - name: ShellCheck (errors)
-        run: shellcheck --severity=error scripts/*.sh tests/vm/verify.sh tests/vm/common.sh
+        run: shellcheck --severity=error scripts/*.sh tests/vm/verify-kaze-shell.sh tests/vm/common.sh
 
       - name: ShellCheck (warnings, advisory)
         continue-on-error: true
-        run: shellcheck --severity=warning scripts/*.sh tests/vm/verify.sh tests/vm/common.sh
+        run: shellcheck --severity=warning scripts/*.sh tests/vm/verify-kaze-shell.sh tests/vm/common.sh
 
       - name: Dry-run installer & package manifest consistency
         run: |

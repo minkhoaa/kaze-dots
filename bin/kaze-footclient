@@ -56,11 +56,7 @@ end
 -- immediately without restarting the server or killing open shells.
 local cfg_dir = fs.config_dir()
 read_overrides(cfg_dir .. "/foot/foot.ini")
-if fs.file_exists(cfg_dir .. "/foot/themes/kaze-shell") then
-    read_overrides(cfg_dir .. "/foot/themes/kaze-shell")
-else
-    read_overrides(cfg_dir .. "/foot/themes/noctalia")
-end
+read_overrides(cfg_dir .. "/foot/themes/kaze-shell")
 
 for _, value in ipairs(arg) do command[#command + 1] = fs.shell_quote(value) end
 os.exit(fs.exit_status(os.execute(table.concat(command, " "))))

@@ -762,10 +762,10 @@ io.write("ok\n")
 os.exit(0)
 ]=]
 
-local MOCK_NOCTALIA_LUA = [=[#!/usr/bin/env lua
+local MOCK_KSHELL_LUA = [=[#!/usr/bin/env lua
 local mock_dir = os.getenv("MOCK_DIR")
 if not mock_dir or mock_dir == "" then
-  io.stderr:write("mock noctalia: MOCK_DIR unset\n")
+  io.stderr:write("mock kaze-shell: MOCK_DIR unset\n")
   os.exit(1)
 end
 
@@ -791,7 +791,7 @@ end
 
 local raw = {}
 for i = 1, #arg do raw[i] = arg[i] end
-append_line(mock_dir .. "/noctalia.log", table.concat(raw, " "))
+append_line(mock_dir .. "/kshell.log", table.concat(raw, " "))
 
 if arg[1] == "msg" then
   local sub = arg[2] or ""
@@ -1019,7 +1019,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       end
 
       write_file(sb.bin .. "/hyprctl", MOCK_HYPRCTL_LUA)
-      write_file(sb.bin .. "/kaze-shell", MOCK_NOCTALIA_LUA)
+      write_file(sb.bin .. "/kaze-shell", MOCK_KSHELL_LUA)
       write_file(sb.bin .. "/wl-mirror", MOCK_WL_MIRROR_SH)
       write_file(sb.bin .. "/loginctl", MOCK_LOGINCTL_SH)
       write_file(sb.bin .. "/notify-send", MOCK_NOTIFY_SH)
@@ -1093,7 +1093,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
     function sb:clear_logs()
       local logs = {
-        "hyprctl.log", "hyprctl_ops.log", "eval_chunks.json", "noctalia.log",
+        "hyprctl.log", "hyprctl_ops.log", "eval_chunks.json", "kshell.log",
         "dmenu_calls.log", "dmenu_count", "wl_mirror.log",
         "wl_mirror_events.log", "loginctl.log", "notify.log",
       }
@@ -1117,8 +1117,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       return arr or {}
     end
 
-    function sb:noctalia_log()
-      return read_file(self.mock .. "/noctalia.log") or ""
+    function sb:kshell_log()
+      return read_file(self.mock .. "/kshell.log") or ""
     end
 
     function sb:dmenu_calls()
@@ -1496,7 +1496,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local r_pres = sb:run({ "present", "3" })
       assert_true(not r_pres.stderr:find("stack traceback:", 1, true), "present crashed with eDP-1+kaze-share")
       assert_true(
-        not log_has_line(sb:noctalia_log(), "bar-hide kaze-share"),
+        not log_has_line(sb:kshell_log(), "bar-hide kaze-share"),
         "present must not treat headless kaze-share as external display"
       )
     end)
@@ -1594,7 +1594,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         "present 3 must move workspace 3 to HDMI-A-1 via hyprctl; ops=\n" .. hops
       )
 
-      local nlog = sb:noctalia_log()
+      local nlog = sb:kshell_log()
       assert_contains(nlog, "msg bar-hide HDMI-A-1", "present must hide kaze-shell bar on external")
       assert_contains(nlog, "msg dnd-on", "present must enable DND")
       assert_eq(sb:get_dnd(), "on", "DND should now be on")
@@ -1609,7 +1609,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       sb:clear_logs()
       r = sb:run({ "stop-present" })
       assert_eq(r.code, 0, "stop-present failed: " .. r.stderr)
-      local nlog2 = sb:noctalia_log()
+      local nlog2 = sb:kshell_log()
       assert_contains(nlog2, "msg dnd-off", "stop-present must restore DND off")
       assert_contains(nlog2, "msg bar-show HDMI-A-1", "stop-present must restore bar on external")
       assert_eq(sb:get_dnd(), "off", "DND must be restored to off")
@@ -1628,17 +1628,17 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(sb:read_state().present_workspace, virtual.activeWorkspace.id)
       assert_eq(sb:get_dnd(), "on")
       assert_eq(sb:dmenu_calls(), "", "bare present must not wait for user input")
-      assert_contains(sb:noctalia_log(), "msg bar-hide Virtual-1")
+      assert_contains(sb:kshell_log(), "msg bar-hide Virtual-1")
       assert_true(not sb:hypr_ops():find("hl.monitor({", 1, true), "must not reposition the only output")
       assert_eq(sb:run({ "stop-present" }).code, 0)
       assert_eq(sb:get_dnd(), "off")
-      assert_contains(sb:noctalia_log(), "msg bar-show Virtual-1")
+      assert_contains(sb:kshell_log(), "msg bar-show Virtual-1")
       sb:set_monitors({ mon_edp(), mon_ext("HDMI-A-1") })
 
       sb:set_dnd("unavailable")
       sb:clear_logs()
       assert_eq(sb:run({ "present", "3" }).code, 1, "must not present without known DND state")
-      assert_true(not sb:noctalia_log():find("msg bar-hide", 1, true), "bar must stay visible")
+      assert_true(not sb:kshell_log():find("msg bar-hide", 1, true), "bar must stay visible")
       sb:set_dnd("off")
 
       -- The explicit picker can be cancelled without mutating DND or display state.
@@ -1683,7 +1683,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
       local r = sb:run({ "present", "4" })
       assert_eq(r.code, 0, "present 4 with DND already on failed: " .. r.stderr)
-      assert_contains(sb:noctalia_log(), "msg bar-hide DP-1", "present must hide bar on DP-1")
+      assert_contains(sb:kshell_log(), "msg bar-hide DP-1", "present must hide bar on DP-1")
 
       local st = sb:read_state()
       assert_true(st ~= nil, "state must exist")
@@ -1698,7 +1698,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       sb:clear_logs()
       r = sb:run({ "stop-present" })
       assert_eq(r.code, 0, "stop-present failed: " .. r.stderr)
-      local nlog = sb:noctalia_log()
+      local nlog = sb:kshell_log()
       assert_contains(nlog, "msg bar-show DP-1", "stop-present must restore bar on DP-1")
       assert_true(
         not log_has_line(nlog, "msg dnd-off"),
@@ -1765,7 +1765,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         mode = function(v) return tostring(v or ""):find("1920x1080@60", 1, true) ~= nil end,
       }, "extend-left")
 
-      assert_true(not log_has_line(sb:noctalia_log(), "msg bar-hide kaze-share"), "must preserve bar visibility on kaze-share")
+      assert_true(not log_has_line(sb:kshell_log(), "msg bar-hide kaze-share"), "must preserve bar visibility on kaze-share")
       local st = sb:read_state()
       assert_true(st ~= nil, "state missing after virtual-share")
       if type(st.bar_hidden_monitors) == "table" then
@@ -2124,14 +2124,14 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(sb:dmenu_calls(), "", "--hotplug must NOT call dmenu when display_hotplug_menu=false in XDG_CONFIG_HOME/hypr/user.lua")
     end)
 
-    -- Positive case: unlocked + external HDMI-A-1 opens noctalia dmenu -p Display >
+    -- Positive case: unlocked + external HDMI-A-1 opens kaze-shell dmenu -p Display >
     with_sandbox(function(sb)
       sb:set_dmenu_responses({ "<<CANCEL>>" })
       sb:clear_logs()
       local r = sb:run({ "--hotplug", "HDMI-A-1" })
       assert_eq(r.code, 0, "unlocked --hotplug HDMI-A-1 (Esc cancel) must exit 0; stderr=" .. r.stderr)
       local dcalls = sb:dmenu_calls()
-      assert_contains(dcalls, "dmenu", "unlocked --hotplug HDMI-A-1 must invoke noctalia dmenu")
+      assert_contains(dcalls, "dmenu", "unlocked --hotplug HDMI-A-1 must invoke kaze-shell dmenu")
       assert_contains(dcalls, "-p", "unlocked --hotplug must pass -p prompt")
       assert_contains(dcalls, "Display >", "unlocked --hotplug prompt must be 'Display >'")
     end)
@@ -2146,7 +2146,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       sb:clear_logs()
       local r = sb:run({ "--on-disconnect", "kaze-share" })
       assert_eq(r.code, 0, "--on-disconnect kaze-share must exit 0")
-      assert_eq(sb:noctalia_log(), "", "--on-disconnect kaze-share must not touch Noctalia")
+      assert_eq(sb:kshell_log(), "", "--on-disconnect kaze-share must not touch kaze-shell")
     end)
 
     -- Case B: unplugging sole external monitor in external mode (eDP-1 disabled=true)
@@ -2193,7 +2193,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local r_disc = sb:run({ "--on-disconnect", idle_mon })
       assert_eq(r_disc.code, 0, "--on-disconnect unrelated monitor failed: " .. r_disc.stderr)
 
-      local nlog = sb:noctalia_log()
+      local nlog = sb:kshell_log()
       assert_true(
         not log_has_line(nlog, "bar-show " .. presented_mon),
         "unplugging unrelated " .. idle_mon .. " MUST NOT restore bar on presented " .. presented_mon .. "; log:\n" .. nlog
@@ -2210,7 +2210,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       sb:clear_logs()
       local r_disc2 = sb:run({ "--on-disconnect", presented_mon })
       assert_eq(r_disc2.code, 0, "--on-disconnect active presented monitor failed: " .. r_disc2.stderr)
-      local nlog2 = sb:noctalia_log()
+      local nlog2 = sb:kshell_log()
       assert_contains(nlog2, "msg bar-show " .. presented_mon, "disconnecting presented monitor must restore bar")
       assert_contains(nlog2, "msg dnd-off", "disconnecting presented monitor must restore DND off when dnd_was_active=false")
       local st_cleared = sb:read_state()
@@ -2227,7 +2227,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       sb:set_monitors({ mon_edp() })
       sb:clear_logs()
       assert_eq(sb:run({ "--on-disconnect", "DP-1" }).code, 0, "--on-disconnect DP-1 failed")
-      local nlog = sb:noctalia_log()
+      local nlog = sb:kshell_log()
       assert_contains(nlog, "msg bar-show DP-1", "must restore bar on DP-1")
       assert_true(
         not log_has_line(nlog, "msg dnd-off"),
@@ -2335,7 +2335,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         assert_true(wait_pid_dead(pid, 25), "cleanup must terminate wl-mirror PID " .. pid)
       end
       assert_contains(sb:hypr_ops(), "output remove kaze-share", "cleanup must remove kaze-share")
-      local nlog = sb:noctalia_log()
+      local nlog = sb:kshell_log()
       assert_contains(nlog, "msg bar-show HDMI-A-1", "cleanup must restore bar")
       assert_contains(nlog, "msg dnd-off", "cleanup must restore DND off when originally off")
       assert_eq(sb:get_dnd(), "off", "DND must be off after cleanup")
@@ -2350,7 +2350,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local r2 = sb:run({ "cleanup" })
       assert_eq(r2.code, 0, "idempotent cleanup failed: " .. r2.stderr)
       assert_true(
-        not log_has_line(sb:noctalia_log(), "msg dnd-off"),
+        not log_has_line(sb:kshell_log(), "msg dnd-off"),
         "idempotent cleanup on clean state should not spuriously toggle DND off"
       )
     end)
@@ -2365,7 +2365,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       sb:clear_logs()
       local r = sb:run({ "cleanup" })
       assert_eq(r.code, 0, "cleanup (DND originally on) failed: " .. r.stderr)
-      local nlog = sb:noctalia_log()
+      local nlog = sb:kshell_log()
       assert_contains(nlog, "msg bar-show HDMI-A-1", "cleanup must restore bar")
       assert_true(
         not log_has_line(nlog, "msg dnd-off"),
@@ -2494,7 +2494,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(st.dnd_was_active, false, "re-entrant present MUST preserve original dnd_was_active=false!")
       sb:clear_logs()
       assert_eq(sb:run({ "stop-present" }).code, 0, "stop-present after re-entrant present failed")
-      assert_contains(sb:noctalia_log(), "msg dnd-off", "stop-present after re-entrant present must restore DND off")
+      assert_contains(sb:kshell_log(), "msg dnd-off", "stop-present after re-entrant present must restore DND off")
       assert_eq(sb:get_dnd(), "off", "DND must be restored to off")
     end)
   end)

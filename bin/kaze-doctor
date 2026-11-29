@@ -37,7 +37,6 @@ setup_path()
 
 local fs = require("kaze.fs")
 local hypr_user = require("kaze.hypr_user")
-local styles = require("kaze.styles")
 local toml_diff = require("kaze.toml_diff")
 
 local function usage(out)
@@ -54,7 +53,7 @@ do
         local a = arg[i]
         if a == "--offline" then
             offline = true
-        elseif a == "--diff" or a == "--diff-noctalia" then
+        elseif a == "--diff" then
             diff_mode = true
         elseif a == "--template" then
             i = i + 1
@@ -93,7 +92,7 @@ if cli_profile and cli_profile ~= "minimal" and cli_profile ~= "full" then
     os.exit(2)
 end
 
-local function resolve_noctalia_template()
+local function resolve_kaze_shell_template()
     if cli_template and cli_template ~= "" then
         if fs.file_exists(cli_template) then
             return cli_template
@@ -101,12 +100,12 @@ local function resolve_noctalia_template()
         return nil, "template file not found: " .. cli_template
     end
     local candidates = {}
-    local env_tpl = os.getenv("KAZE_NOCTALIA_TEMPLATE")
+    local env_tpl = os.getenv("KAZE_SHELL_CONFIG_TEMPLATE")
     if env_tpl and env_tpl ~= "" then
         candidates[#candidates + 1] = env_tpl
     end
     if repo_root_dir and repo_root_dir ~= "" then
-        candidates[#candidates + 1] = repo_root_dir .. "/config/noctalia/config.toml"
+        candidates[#candidates + 1] = repo_root_dir .. "/config/kaze-shell/config.toml"
     end
     for _, path in ipairs(candidates) do
         if fs.file_exists(path) then
@@ -116,29 +115,56 @@ local function resolve_noctalia_template()
     return nil
 end
 
+local function read_active_layout_preset(kshell_cfg)
+    local state_home = os.getenv("XDG_STATE_HOME")
+    if not state_home or state_home == "" then
+        state_home = fs.home() .. "/.local/state"
+    end
+    local raw_state = fs.read_file(state_home .. "/kaze/layout-state.toml")
+    if raw_state then
+        local preset = raw_state:match('preset%s*=%s*"([^"]+)"')
+        if preset and preset ~= "" then
+            return preset
+        end
+    end
+    local raw_cfg = fs.read_file(kshell_cfg)
+    if raw_cfg then
+        local in_layout = false
+        for line in raw_cfg:gmatch("[^\r\n]+") do
+            local sec = line:match("^%s*%[([^%]]+)%]")
+            if sec then
+                in_layout = (sec == "layout")
+            elseif in_layout then
+                local preset = line:match('^%s*preset%s*=%s*"([^"]+)"')
+                if preset and preset ~= "" then
+                    return preset
+                end
+            end
+        end
+    end
+    return nil
+end
+
 if diff_mode then
-    local noc_cfg = fs.config_dir() .. "/noctalia/config.toml"
-    local tpl_path, tpl_err = resolve_noctalia_template()
+    local kshell_cfg = fs.config_dir() .. "/kaze-shell/config.toml"
+    local tpl_path, tpl_err = resolve_kaze_shell_template()
     if not tpl_path then
-        io.stderr:write("kaze-doctor: " .. (tpl_err or "could not locate repo config/noctalia/config.toml template (pass --template PATH)") .. "\n")
+        io.stderr:write("kaze-doctor: " .. (tpl_err or "could not locate repo config/kaze-shell/config.toml template (pass --template PATH)") .. "\n")
         os.exit(1)
     end
-    if not fs.file_exists(noc_cfg) then
-        io.stderr:write("kaze-doctor: user Noctalia config not found: " .. noc_cfg .. "\n")
+    if not fs.file_exists(kshell_cfg) then
+        io.stderr:write("kaze-doctor: user kaze-shell config not found: " .. kshell_cfg .. "\n")
         os.exit(1)
     end
     local tpl_text = fs.read_file(tpl_path)
-    local usr_text = fs.read_file(noc_cfg)
+    local usr_text = fs.read_file(kshell_cfg)
     if not tpl_text or not usr_text then
-        io.stderr:write("kaze-doctor: failed to read Noctalia config files for diff\n")
+        io.stderr:write("kaze-doctor: failed to read kaze-shell config files for diff\n")
         os.exit(1)
     end
-    local saved_style, has_saved = styles.read_style()
-    local active_style = (has_saved and saved_style) or styles.detect_style(usr_text) or styles.DEFAULT
-    tpl_text = styles.render_template_for_style(tpl_text, active_style) or tpl_text
     local result = toml_diff.diff(tpl_text, usr_text)
     io.stdout:write(toml_diff.format_report(result, {
-        user_path = noc_cfg,
+        user_path = kshell_cfg,
         template_path = tpl_path,
     }))
     os.exit(0)
@@ -341,7 +367,7 @@ done
     end
 end
 
--- 3. Native config syntax checks (kaze-shell, Noctalia + Foot)
+-- 3. Native config syntax checks (kaze-shell + Foot)
 do
     local kshell_cfg = fs.config_dir() .. "/kaze-shell/config.toml"
     if has_kaze_shell and fs.file_exists(kshell_cfg) then
@@ -351,6 +377,10 @@ do
         else
             report_fail("kaze-shell: config.toml failed validation")
         end
+    elseif offline then
+        report_warn("kaze-shell: skipped config.toml validation (not present or kaze-shell unavailable)")
+    else
+        report_fail("kaze-shell: missing " .. kshell_cfg)
     end
 
     if has_kaze_shell then
@@ -368,49 +398,23 @@ do
         end
     end
 
-    local noc_cfg = fs.config_dir() .. "/noctalia/config.toml"
-    if cmd_exists("noctalia") and fs.file_exists(noc_cfg) then
-        local ok_val = os.execute("noctalia config validate " .. fs.shell_quote(noc_cfg) .. " >/dev/null 2>&1")
-        if ok_val == true or ok_val == 0 then
-            report_ok("noctalia: config.toml validated cleanly")
-        else
-            report_fail("noctalia: config.toml failed validation")
-        end
-    elseif has_kaze_shell then
-        -- Noctalia config is optional when kaze-shell is the active native shell.
-    elseif offline then
-        report_warn("noctalia: skipped config.toml validation (not present or noctalia unavailable)")
+    local active_preset = read_active_layout_preset(kshell_cfg)
+    if active_preset then
+        report_ok("layout: active preset '" .. active_preset .. "'")
     else
-        report_fail("noctalia: missing " .. noc_cfg)
+        report_warn("layout: no active preset recorded")
     end
 
-    local saved_style, style_state = styles.read_style()
-    local active_style = saved_style
-    if not active_style then
-        report_warn("style: " .. style_state)
-        active_style = styles.DEFAULT
-    else
-        if style_state == false and fs.file_exists(noc_cfg) then
-            active_style = styles.detect_style(fs.read_file(noc_cfg)) or active_style
-        end
-        local resolved_preset = styles.get(active_style)
-        if resolved_preset then
-            active_style = resolved_preset.id
-            report_ok("style: active preset '" .. active_style .. "'")
-        end
-    end
-
-    local tpl_path = resolve_noctalia_template()
-    if tpl_path and fs.file_exists(noc_cfg) then
+    local tpl_path = resolve_kaze_shell_template()
+    if tpl_path and fs.file_exists(kshell_cfg) then
         local tpl_text = fs.read_file(tpl_path)
-        local usr_text = fs.read_file(noc_cfg)
+        local usr_text = fs.read_file(kshell_cfg)
         if tpl_text and usr_text then
-            local style_tpl = styles.render_template_for_style(tpl_text, active_style) or tpl_text
-            local diff_res = toml_diff.diff(style_tpl, usr_text)
+            local diff_res = toml_diff.diff(tpl_text, usr_text)
             if diff_res.has_drift then
                 local sec_n, key_n, item_n = toml_diff.summary_counts(diff_res)
                 report_warn(string.format(
-                    "noctalia: config.toml drift vs repo template (%d missing section(s), %d missing key(s), %d missing list item(s); run 'kaze-doctor --diff')",
+                    "kaze-shell: config.toml drift vs repo template (%d missing section(s), %d missing key(s), %d missing list item(s); run 'kaze-doctor --diff')",
                     sec_n, key_n, item_n
                 ))
             end

@@ -92,7 +92,7 @@ const PANELS: &[PanelItem] = &[
         id: "theme",
         title_en: "Toggle Light / Dark Theme",
         title_vi: "Đổi giao diện Sáng / Tối",
-        subtitle: "Switch active Noctalia color mode & apply templates",
+        subtitle: "Switch active kaze-shell color mode & apply templates",
     },
     PanelItem {
         id: "layout",

@@ -1,5 +1,5 @@
 # kaze-dots Starship prompt: minimal single-line config using ANSI color names
-# Adapts automatically to Noctalia's dark/light Foot terminal palette.
+# Adapts automatically to kaze-shell's dark/light Foot terminal palette.
 "$schema" = 'https://starship.rs/config-schema.json'
 
 add_newline = false

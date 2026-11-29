@@ -5,7 +5,7 @@
 - Use the native `hl.*` API. Write class, title and layer matches as compositor regexes, not Lua patterns.
 - [hyprland.lua](hyprland.lua) clears cached modules before rebuilding `kaze._ctx`.
   Include new reloadable config modules in that reset or edits may take effect only on a new login.
-- Use the [settings loader](../lua/kaze/hypr_user.lua): defaults, style, profile, then user overrides.
+- Use the [settings loader](../lua/kaze/hypr_user.lua): defaults, profile, then user overrides.
   Keep `user.lua` optional and user-owned; edit the [seed template](../templates/hypr-user.lua.example), never the installed override.
 - Load the generated `kaze-theme` with `pcall`; login must work before the first template exists.
   Apply the theme after base config and apply the user's `border_override` last.

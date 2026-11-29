@@ -1,5 +1,5 @@
 -- Minimal Hyprland-only settings loader (defaults + optional ~/.config/hypr/user.lua).
--- Noctalia natively owns bar layout, theme/palettes, wallpaper, idle, lockscreen, and Night Light.
+-- kaze-shell natively owns bar layout, theme/palettes, wallpaper, idle, lockscreen, and Night Light.
 local fs = require("kaze.fs")
 
 local M = {}
@@ -137,10 +137,6 @@ function M.visual_config(cfg)
     }
 end
 
-function M.style_path(home)
-    return fs.config_dir(home) .. "/hypr/kaze-style.lua"
-end
-
 function M.user_path(home)
     return fs.config_dir(home) .. "/hypr/user.lua"
 end
@@ -169,9 +165,6 @@ end
 function M.load(opts)
     opts = opts or {}
     local cfg = deepcopy(DEFAULTS)
-
-    local spath = opts.style_path or M.style_path(opts.home)
-    load_overlay(cfg, spath)
 
     local prof_path = opts.profile_path or M.profile_path(opts.home)
     local raw_prof = fs.read_file(prof_path)

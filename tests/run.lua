@@ -89,7 +89,7 @@ local function with_stubs(fn)
     end
 end
 
-io.stdout:write("Running kaze-dots (Noctalia native) unit tests...\n")
+io.stdout:write("Running kaze-dots (kaze-shell native) unit tests...\n")
 
 test("fs: shell_quote and atomic write work safely", function()
     assert_eq(fs.shell_quote("simple"), "'simple'")
@@ -134,35 +134,20 @@ test("hypr_user: loads defaults, merges hypr/user.lua + profile, and recovers fr
     rm_rf(tmp)
 end)
 
-test("native configs: config/noctalia/config.toml and config/foot/foot.ini validate cleanly", function()
-    local noc_src = assert(fs.read_file(repo_dir .. "/config/noctalia/config.toml"))
-    assert_contains(noc_src, "offline_mode = true\n", "offline mode")
-    assert_contains(noc_src, "telemetry_enabled = false\n", "zero telemetry")
-    assert_contains(noc_src, "external_ip_enabled = false\n", "no external ip checks")
-    assert_contains(noc_src, "corner_radius_scale = 0.0\n", "sharp 0px corners")
-    assert_contains(noc_src, "popup_shadows = false\n", "no popup shadows")
-    assert_contains(noc_src, 'auto_update = "none"\n', "plugins auto_update none")
-    assert_contains(noc_src, "[weather]\nenabled = false\n", "weather disabled")
-    assert_contains(noc_src, "[calendar]\nenabled = false\n", "calendar disabled")
-    assert_contains(noc_src, "[system.monitor]\nenabled = false\n", "sysmon disabled")
-    assert_contains(noc_src, "[dock]\nenabled = false\n", "dock disabled")
-    assert_contains(noc_src, "[desktop_widgets]\nenabled = false\n", "desktop widgets disabled")
-    assert_contains(noc_src, 'position = "left"\n', "vertical sidebar default")
-    assert_contains(noc_src, "thickness = 42\n", "42px sidebar")
-    assert_contains(noc_src, "enable_builtin_templates = true\n", "Noctalia built-in templates enabled")
-    assert_contains(noc_src, '"hyprland"', "Noctalia Hyprland template enabled")
-    assert_contains(noc_src, '"foot"', "Noctalia Foot template enabled")
+test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini validate cleanly", function()
+    local kshell_src = assert(fs.read_file(repo_dir .. "/config/kaze-shell/config.toml"))
+    assert_contains(kshell_src, '[layout]\npreset = "omarchy"\n', "default layout preset")
+    assert_contains(kshell_src, '[theme]\nmode = "dark"\npalette = "Kanagawa"\n', "default Kanagawa dark theme")
+    assert_contains(kshell_src, 'templates = ["hyprland", "foot", "gtk3", "gtk4", "btop"]\n', "kaze-shell templates enabled")
+    assert_contains(kshell_src, "[weather]\nenabled = false\n", "weather disabled")
+    assert_contains(kshell_src, "[dock]\nenabled = false\n", "dock disabled")
+    assert_contains(kshell_src, 'position = "left"\n', "vertical sidebar default")
+    assert_contains(kshell_src, "thickness = 42\n", "42px sidebar")
+    assert_contains(kshell_src, "corner_radius = 0.0\n", "sharp 0px corners")
+    assert_contains(kshell_src, 'left_click_cmd = ["kaze-display", "--menu"]\n', "display widget left click wired")
 
     local foot_src = assert(fs.read_file(repo_dir .. "/config/foot/foot.ini"))
     assert_contains(foot_src, "include=~/.config/foot/themes/kaze-shell\n", "foot includes kaze-shell theme")
-
-    assert_contains(noc_src, '"record"', "Noctalia bar includes record indicator widget")
-    assert_contains(noc_src, "[widget.record]\n", "Noctalia config defines [widget.record]")
-    assert_contains(noc_src, "[widget.mirror]\n", "Noctalia config defines [widget.mirror]")
-    assert_contains(noc_src, "[widget.mirror.actions]\n", "Noctalia config defines [widget.mirror.actions]")
-    assert_contains(noc_src, "left = \"exec kaze-record --bar\"\n", "Noctalia record widget supports click-to-stop/menu")
-    assert_contains(noc_src, "[widget.hclock]\n", "Noctalia config defines horizontal clock widget")
-    assert_contains(noc_src, "[widget.media]\n", "Noctalia config defines media widget")
 
     local yazi_src = assert(fs.read_file(repo_dir .. "/config/yazi/yazi.toml"))
     assert_contains(yazi_src, "[mgr]\n", "yazi.toml uses [mgr]")
@@ -201,13 +186,13 @@ test("native configs: config/noctalia/config.toml and config/foot/foot.ini valid
     assert_true(not browser_flags:find("#", 1, true), "chromium-flags must be comment-free for raw-cat wrappers like microsoft-edge-stable")
 
     local gtk_ini = assert(fs.read_file(repo_dir .. "/config/gtk-3.0/settings.ini"))
-    assert_contains(gtk_ini, "gtk-theme-name=adw-gtk3-dark\n", "GTK3 pairs adw-gtk3-dark with Noctalia CSS")
+    assert_contains(gtk_ini, "gtk-theme-name=adw-gtk3-dark\n", "GTK3 pairs adw-gtk3-dark with kaze-shell CSS")
     assert_contains(gtk_ini, "gtk-icon-theme-name=Papirus-Dark\n", "GTK3 uses Papirus-Dark icon theme")
     assert_contains(gtk_ini, "gtk-enable-animations=0\n", "GTK3 disables animations for snappy Thunar UI")
 
     local thunar_css = assert(fs.read_file(repo_dir .. "/config/gtk-3.0/kaze-thunar.css"))
-    assert_true(not thunar_css:find("#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"), "kaze-thunar.css must use Noctalia @define-color variables, not hex")
-    assert_contains(thunar_css, "@window_bg_color", "kaze-thunar.css binds Noctalia window background")
+    assert_true(not thunar_css:find("#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"), "kaze-thunar.css must use kaze-shell @define-color variables, not hex")
+    assert_contains(thunar_css, "@window_bg_color", "kaze-thunar.css binds kaze-shell window background")
     assert_contains(thunar_css, "border-radius: 0px;", "kaze-thunar.css enforces sharp Omarchy corners")
 
     local thunar_xml = assert(fs.read_file(repo_dir .. "/config/xfce4/xfconf/xfce-perchannel-xml/thunar.xml"))
@@ -217,7 +202,7 @@ test("native configs: config/noctalia/config.toml and config/foot/foot.ini valid
 
     local thunar_uca = assert(fs.read_file(repo_dir .. "/config/Thunar/uca.xml"))
     assert_contains(thunar_uca, "kaze-thunar-action terminal %f", "uca.xml wires Foot terminal action")
-    assert_contains(thunar_uca, "kaze-thunar-action wallpaper %f", "uca.xml wires Noctalia wallpaper action")
+    assert_contains(thunar_uca, "kaze-thunar-action wallpaper %f", "uca.xml wires kaze-shell wallpaper action")
     assert_contains(thunar_uca, "kaze-thunar-action extract %f", "uca.xml wires safe bsdtar extraction")
 
     local thunar_accels = assert(fs.read_file(repo_dir .. "/config/Thunar/accels.scm"))
@@ -263,10 +248,6 @@ test("native configs: config/noctalia/config.toml and config/foot/foot.ini valid
     assert_true(not ff_src:find("#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"), "fastfetch config must use ANSI colors only, not hex")
 
     local tmp = make_tmp_dir()
-    if cmd_exists("noctalia") then
-        local val_out = assert(fs.capture("noctalia config validate " .. fs.shell_quote(repo_dir .. "/config/noctalia/config.toml") .. " 2>&1"))
-        assert_true(not val_out:find("WARN"), "noctalia config validate must have 0 warnings:\n" .. val_out)
-    end
     if cmd_exists("foot") then
         fs.write_atomic(tmp .. "/themes/kaze-shell", "")
         local test_foot = foot_src:gsub("~/.config/foot/themes/kaze%-shell", tmp .. "/themes/kaze-shell")
@@ -296,16 +277,20 @@ test("native configs: config/noctalia/config.toml and config/foot/foot.ini valid
     assert_contains(fcitx_unit, "1=Control+Shift_L", "kaze-fcitx5.service seeds Ctrl+Shift trigger")
     assert_contains(fcitx_unit, "3=Shift+Control_L", "kaze-fcitx5.service seeds Shift+Ctrl trigger")
     assert_contains(fcitx_unit, "ShareInputState=All", "kaze-fcitx5.service shares input state across apps")
+    local rec_unit = assert(fs.read_file(repo_dir .. "/config/systemd/user/kaze-record.service"))
+    assert_contains(rec_unit, "kaze-shell msg display-status idle", "kaze-record.service resets display status via kaze-shell")
+    assert_contains(rec_unit, "kaze-shell msg island-clear record", "kaze-record.service clears island record pill via kaze-shell")
+    assert_true(not rec_unit:find("noctalia", 1, true), "kaze-record.service must not reference noctalia")
     rm_rf(tmp)
 end)
 
-test("apply: reapply preserves user Noctalia GUI edits, uninstall baseline, and hypr/user.lua", function()
+test("apply: reapply preserves user kaze-shell config edits, uninstall baseline, and hypr/user.lua", function()
     with_stubs(function(tmp)
         local q = fs.shell_quote
         local cfg = tmp .. "/config space"
         local data = tmp .. "/data space"
-        local unit = cfg .. "/systemd/user/kaze-noctalia.service"
-        local noc_cfg = cfg .. "/noctalia/config.toml"
+        local unit = cfg .. "/systemd/user/kaze-shell.service"
+        local kshell_cfg = cfg .. "/kaze-shell/config.toml"
         local foot = cfg .. "/foot/foot.ini"
         local starship = cfg .. "/starship.toml"
         local zshrc = tmp .. "/.zshrc"
@@ -318,7 +303,7 @@ test("apply: reapply preserves user Noctalia GUI edits, uninstall baseline, and 
         fs.write_atomic(user_lua, "return {} -- original hypr user settings\n")
         fs.write_atomic(user_wall, "user-wallpaper-bytes\n")
         fs.write_atomic(unit, "original unit\n")
-        fs.write_atomic(noc_cfg, "# pre-existing user noctalia config\n")
+        fs.write_atomic(kshell_cfg, "# pre-existing user kaze-shell config\n")
         fs.write_atomic(starship, "# pre-existing user starship config\n")
         fs.write_atomic(zshrc, "# pre-existing user zshrc\n")
         fs.write_atomic(user_zsh, "# user-owned zsh overrides\n")
@@ -334,24 +319,23 @@ test("apply: reapply preserves user Noctalia GUI edits, uninstall baseline, and 
 
         assert(os.execute(apply))
         local first = assert(fs.read_file(last)):gsub("\n$", "")
-        local seeded_noc = assert(fs.read_file(noc_cfg))
-        assert_contains(seeded_noc, "offline_mode = true\n")
-        assert_contains(seeded_noc, 'directory = "' .. tmp .. '/Pictures/Wallpapers"\n', "expands wallpaper directory")
-        assert_contains(seeded_noc, '[wallpaper.default]\npath = "' .. tmp .. '/Pictures/Wallpapers/05-kanagawa.jpg"\n', "expands default wallpaper table path")
-        assert_true(not seeded_noc:find("~/Pictures/Wallpapers", 1, true), "leaves no unexpanded ~/Pictures/Wallpapers")
+        local seeded_kshell = assert(fs.read_file(kshell_cfg))
+        assert_contains(seeded_kshell, '[layout]\npreset = "omarchy"\n')
+        assert_contains(seeded_kshell, 'palette = "Kanagawa"\n')
         assert_eq(fs.read_file(user_wall), "user-wallpaper-bytes\n", "preserves pre-existing user wallpaper")
         assert_true(fs.file_exists(cfg .. "/foot/themes/kaze-shell"), "seeds empty Foot kaze-shell theme")
         assert_true(os.execute("test -L " .. q(tmp .. "/.config/foot/themes/kaze-shell")), "links ~/.config/foot/themes/kaze-shell when XDG_CONFIG_HOME is custom")
-        assert_true(fs.file_exists(cfg .. "/kaze-shell/config.toml"), "seeds editable kaze-shell config.toml")
+        assert_true(not fs.file_exists(cfg .. "/noctalia/config.toml"), "must not seed noctalia/config.toml")
+        assert_true(not fs.file_exists(cfg .. "/noctalia/palettes/Kaze-Swiss.json"), "must not seed noctalia palettes")
         assert_eq(fs.read_file(user_zsh), "# user-owned zsh overrides\n")
         assert_eq(fs.read_file(zprof_local), "# user-owned zprofile overrides\n")
 
-        -- Simulate user customizing Noctalia via Settings GUI between applies
-        fs.write_atomic(noc_cfg, assert(fs.read_file(noc_cfg)) .. "# user GUI tweak\n")
+        -- Simulate user customizing kaze-shell config.toml between applies
+        fs.write_atomic(kshell_cfg, seeded_kshell .. "# user GUI tweak\n")
         assert(os.execute(apply))
         local second = assert(fs.read_file(last)):gsub("\n$", "")
         assert_true(first ~= second)
-        assert_contains(assert(fs.read_file(noc_cfg)), "# user GUI tweak\n", "reapply preserves user Noctalia GUI edits")
+        assert_contains(assert(fs.read_file(kshell_cfg)), "# user GUI tweak\n", "reapply preserves user kaze-shell config edits")
         assert_eq(fs.read_file(user_zsh), "# user-owned zsh overrides\n")
         assert_eq(fs.read_file(zprof_local), "# user-owned zprofile overrides\n")
 
@@ -377,16 +361,15 @@ test("apply: reapply preserves user Noctalia GUI edits, uninstall baseline, and 
         assert_contains(manifest, cfg .. "/vivaldi-stable.conf\n")
         assert_contains(manifest, cfg .. "/gtk-3.0/settings.ini\n")
         assert_contains(manifest, cfg .. "/gtk-3.0/kaze-thunar.css\n")
-        assert_contains(manifest, cfg .. "/gtk-3.0/kaze-style.css\n")
         assert_contains(manifest, cfg .. "/gtk-3.0/gtk.css\n")
-        assert_contains(manifest, cfg .. "/noctalia/palettes/Kaze-Swiss.json\n")
-        assert_contains(manifest, cfg .. "/noctalia/palettes/Kaze-Phosphor.json\n")
-        assert_contains(manifest, cfg .. "/noctalia/palettes/Kaze-Amber.json\n")
-        assert_contains(manifest, cfg .. "/noctalia/palettes/Kaze-Retro90s.json\n")
-        assert_contains(manifest, cfg .. "/noctalia/palettes/Kaze-RosePine.json\n")
-        assert_contains(manifest, cfg .. "/noctalia/palettes/Kaze-Everforest.json\n")
-        assert_contains(manifest, cfg .. "/noctalia/palettes/Kaze-Monochrome.json\n")
-        assert_contains(manifest, cfg .. "/noctalia/palettes/Kaze-Sakura.json\n")
+        assert_contains(manifest, cfg .. "/kaze-shell/palettes/Kaze-Swiss.json\n")
+        assert_contains(manifest, cfg .. "/kaze-shell/palettes/Kaze-Phosphor.json\n")
+        assert_contains(manifest, cfg .. "/kaze-shell/palettes/Kaze-Amber.json\n")
+        assert_contains(manifest, cfg .. "/kaze-shell/palettes/Kaze-Retro90s.json\n")
+        assert_contains(manifest, cfg .. "/kaze-shell/palettes/Kaze-RosePine.json\n")
+        assert_contains(manifest, cfg .. "/kaze-shell/palettes/Kaze-Everforest.json\n")
+        assert_contains(manifest, cfg .. "/kaze-shell/palettes/Kaze-Monochrome.json\n")
+        assert_contains(manifest, cfg .. "/kaze-shell/palettes/Kaze-Sakura.json\n")
         assert_contains(manifest, tmp .. "/Pictures/Wallpapers/05-kanagawa.jpg\n")
         assert_contains(manifest, tmp .. "/Pictures/Wallpapers/10-swiss-light.jpg\n")
         assert_contains(manifest, cfg .. "/Thunar/uca.xml\n")
@@ -396,9 +379,8 @@ test("apply: reapply preserves user Noctalia GUI edits, uninstall baseline, and 
         local gtk_css = assert(fs.read_file(cfg .. "/gtk-3.0/gtk.css"))
         assert_contains(gtk_css, '@import url("kaze-shell.css");\n', "gtk.css imports kaze-shell.css")
         assert_contains(gtk_css, '@import url("kaze-thunar.css");\n', "gtk.css imports kaze-thunar.css")
-        assert_contains(gtk_css, '@import url("kaze-style.css");\n', "gtk.css imports kaze-style.css")
+        assert_true(not gtk_css:find("kaze-style.css", 1, true), "gtk.css does not import kaze-style.css")
         assert_contains(manifest, cfg .. "/kaze-shell/config.toml\n")
-        assert_contains(manifest, cfg .. "/noctalia/config.toml\n")
         assert_contains(manifest, tmp .. "/.zshrc\n")
         assert_contains(manifest, tmp .. "/.zprofile\n")
         assert_contains(manifest, cfg .. "/zsh/conf.d\n")
@@ -409,7 +391,7 @@ test("apply: reapply preserves user Noctalia GUI edits, uninstall baseline, and 
         assert_true(not rollback(first), "stale rollback must be rejected")
         assert(rollback(second))
         assert_eq(fs.read_file(unit), "original unit\n")
-        assert_eq(fs.read_file(noc_cfg), "# pre-existing user noctalia config\n")
+        assert_eq(fs.read_file(kshell_cfg), "# pre-existing user kaze-shell config\n")
         assert_eq(fs.read_file(starship), "# pre-existing user starship config\n")
         assert_eq(fs.read_file(zshrc), "# pre-existing user zshrc\n")
         assert_eq(fs.read_file(custom_conf), "# pre-existing user conf.d snippet\n")
@@ -427,7 +409,7 @@ test("apply: reapply preserves user Noctalia GUI edits, uninstall baseline, and 
             data .. "/applications/yazi.desktop",
             cfg .. "/foot/themes/kaze-shell",
             tmp .. "/.config/foot/themes/kaze-shell",
-            cfg .. "/kaze-shell/config.toml",
+            cfg .. "/systemd/user/kaze-session.target",
             cfg .. "/yazi/yazi.toml",
             cfg .. "/zathura/zathurarc",
             cfg .. "/imv/config",
@@ -441,16 +423,15 @@ test("apply: reapply preserves user Noctalia GUI edits, uninstall baseline, and 
             cfg .. "/vivaldi-stable.conf",
             cfg .. "/gtk-3.0/settings.ini",
             cfg .. "/gtk-3.0/kaze-thunar.css",
-            cfg .. "/gtk-3.0/kaze-style.css",
             cfg .. "/gtk-3.0/gtk.css",
-            cfg .. "/noctalia/palettes/Kaze-Swiss.json",
-            cfg .. "/noctalia/palettes/Kaze-Phosphor.json",
-            cfg .. "/noctalia/palettes/Kaze-Amber.json",
-            cfg .. "/noctalia/palettes/Kaze-Retro90s.json",
-            cfg .. "/noctalia/palettes/Kaze-RosePine.json",
-            cfg .. "/noctalia/palettes/Kaze-Everforest.json",
-            cfg .. "/noctalia/palettes/Kaze-Monochrome.json",
-            cfg .. "/noctalia/palettes/Kaze-Sakura.json",
+            cfg .. "/kaze-shell/palettes/Kaze-Swiss.json",
+            cfg .. "/kaze-shell/palettes/Kaze-Phosphor.json",
+            cfg .. "/kaze-shell/palettes/Kaze-Amber.json",
+            cfg .. "/kaze-shell/palettes/Kaze-Retro90s.json",
+            cfg .. "/kaze-shell/palettes/Kaze-RosePine.json",
+            cfg .. "/kaze-shell/palettes/Kaze-Everforest.json",
+            cfg .. "/kaze-shell/palettes/Kaze-Monochrome.json",
+            cfg .. "/kaze-shell/palettes/Kaze-Sakura.json",
             tmp .. "/Pictures/Wallpapers/05-kanagawa.jpg",
             tmp .. "/Pictures/Wallpapers/10-swiss-light.jpg",
             cfg .. "/Thunar/uca.xml",
@@ -463,7 +444,7 @@ test("apply: reapply preserves user Noctalia GUI edits, uninstall baseline, and 
     end)
 end)
 
-test("kaze-footclient & kaze-session: copied helpers pass live Noctalia theme overrides and propagate exit status", function()
+test("kaze-footclient & kaze-session: copied helpers pass live kaze-shell theme overrides and propagate exit status", function()
     with_stubs(function(tmp, stub, run)
         local q = fs.shell_quote
         local target = tmp .. "/data/kaze-dots/lua"
@@ -743,7 +724,7 @@ fi
     end)
 end)
 
-test("kaze-record: supports --menu, --bar, --audio, --gif, and Noctalia bar status", function()
+test("kaze-record: supports --menu, --bar, --audio, --gif, and kaze-shell bar status", function()
     with_stubs(function(tmp, stub, run)
         local q = fs.shell_quote
         for _, bin in ipairs({ "lua", "readlink", "flock", "mkdir", "install", "mktemp", "rm", "test" }) do
@@ -847,13 +828,7 @@ esac
     end)
 end)
 
-test("kaze.styles & kaze-style: renders all 11 presets safely, manages palettes/Hyprland/GTK3, and switches via CLI/menu", function()
-    local styles = require("kaze.styles")
-    local toml_diff = require("kaze.toml_diff")
-    local base_tpl = assert(fs.read_file(repo_dir .. "/config/noctalia/config.toml"))
-    local user_toml = base_tpl:gsub("polkit_agent = false", "polkit_agent = true")
-        :gsub('directory = "~/Pictures/Wallpapers"', 'directory = "/home/user/Wallpapers"')
-
+test("palettes & kaze-style: validates 8 custom v2 palettes and wraps kaze-shell presets via CLI/menu", function()
     -- Verify all 8 custom Version-2 palettes decode cleanly and contain strict 6-digit hex colors
     local required_roles = {
         "primary", "on_primary", "secondary", "on_secondary", "tertiary", "on_tertiary",
@@ -870,7 +845,7 @@ test("kaze.styles & kaze-style: renders all 11 presets safely, manages palettes/
         "Kaze-Swiss", "Kaze-Phosphor", "Kaze-Amber", "Kaze-Retro90s",
         "Kaze-RosePine", "Kaze-Everforest", "Kaze-Monochrome", "Kaze-Sakura",
     }) do
-        local raw = assert(fs.read_file(repo_dir .. "/config/noctalia/palettes/" .. pal_name .. ".json"))
+        local raw = assert(fs.read_file(repo_dir .. "/config/kaze-shell/palettes/" .. pal_name .. ".json"))
         local pal = json.decode(raw)
         assert_eq(pal.version, 2, pal_name .. " must be format version 2")
         assert_eq(pal.base, pal_name, pal_name .. " base matches filename")
@@ -888,236 +863,72 @@ test("kaze.styles & kaze-style: renders all 11 presets safely, manages palettes/
         end
     end
 
-    -- Verify 11 presets, groups, bar_names, and backwards-compatible aliases
-    assert_eq(#styles.list(), 11, "11 canonical visual presets")
-    assert_eq(#styles.groups(), 3, "3 style groups")
-    assert_eq(styles.resolve("floating-islands"), "corner-hud")
-    assert_eq(styles.resolve("concave-notch"), "hardware-notch")
-    assert_eq(styles.resolve("brutalist"), "omarchy-rail")
-    assert_eq(styles.resolve("win95"), "retro-90s")
-    assert_eq(table.concat(styles.bar_names("floating-rail"), ","), "default,rail")
-    assert_eq(table.concat(styles.bar_names("dynamic-island"), ","), "default")
-
-    -- Render every preset and verify Hyprland Lua + zero-hex GTK3 CSS invariants
-    for _, preset in ipairs(styles.list()) do
-        local rendered = assert(styles.render_config(user_toml, preset.id), "render_config " .. preset.id)
-        assert_contains(rendered, "polkit_agent = true\n", preset.id .. " preserves polkit_agent")
-        assert_contains(rendered, 'directory = "/home/user/Wallpapers"\n', preset.id .. " preserves wallpaper dir")
-        assert_contains(rendered, "offline_mode = true\n", preset.id .. " keeps offline_mode")
-        assert_contains(rendered, "telemetry_enabled = false\n", preset.id .. " keeps telemetry disabled")
-        assert_contains(rendered, "[weather]\nenabled = false\n", preset.id .. " keeps weather disabled")
-        assert_contains(rendered, "[widget.record]\n", preset.id .. " keeps widget.record")
-
-        local h_lua = assert(styles.render_hypr_lua(preset.id), "render_hypr_lua " .. preset.id)
-        local chunk = assert(load(h_lua, "kaze-style:" .. preset.id, "t", {}), "valid Lua chunk for " .. preset.id)
-        local h_tbl = chunk()
-        assert_true(type(h_tbl) == "table" and type(h_tbl.gaps_out) == "number", preset.id .. " returns Hyprland table")
-
-        local g_css = assert(styles.render_gtk_css(preset.id), "render_gtk_css " .. preset.id)
-        assert_true(not g_css:find("#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"), preset.id .. " GTK CSS has 0 hardcoded hex")
-    end
-
-    local ch = assert(styles.render_config(user_toml, "floating-islands"))
-    assert_contains(ch, 'start = [ "group:corner_left" ]\n', "corner-hud left group")
-    assert_contains(ch, "center = []\n", "corner-hud leaves center open")
-    assert_contains(ch, 'end = [ "group:corner_right" ]\n', "corner-hud right group")
-    assert_contains(ch, 'id = "corner_left"\n')
-
-    local gz = assert(styles.render_config(ch, "ghost-zero"))
-    assert_contains(gz, "auto_hide = true\n", "ghost-zero enables auto_hide")
-    assert_contains(gz, "reserve_space = false\n", "ghost-zero disables reserve_space")
-    assert_contains(assert(styles.render_hypr_lua("ghost-zero")), "ghost_super_peek = true")
-    assert_contains(assert(styles.render_hypr_lua("ghost-zero")), "gaps_out = 0")
-
-    local di = assert(styles.render_config(gz, "dynamic-island"))
-    assert_contains(di, 'start = [ "group:island_left" ]\n', "dynamic-island places launcher/workspaces top-left")
-    assert_contains(di, 'center = [ "group:island" ]\n', "dynamic-island centers island group")
-    assert_contains(di, 'end = [ "group:island_right" ]\n', "dynamic-island places full status top-right")
-    assert_contains(di, 'id = "island_left"\n', "dynamic-island defines island_left group")
-    assert_contains(di, 'id = "island"\n', "dynamic-island defines island group")
-    assert_contains(di, 'members = [ "island_clock", "media", "record", "present", "theme", "notifications", "control-center" ]\n', "dynamic-island places theme hub, notifications & full menu in center island")
-    assert_contains(di, 'id = "island_right"\n', "dynamic-island defines island_right group")
-    assert_contains(di, 'members = [ "tray", "display", "mirror", "net", "bt", "vol", "bat", "session" ]\n', "dynamic-island places quick Wi-Fi/BT/Audio/Tray/Session controls top-right")
-    assert_contains(di, "[widget.bt]\ntype = \"bluetooth\"\nshow_label = false\n", "dynamic-island defines bluetooth widget")
-    assert_contains(di, 'fill = "surface_container"\n', "dynamic-island unifies pill fill with theme surface_container")
-    assert_true(not di:find("#0b0b0e", 1, true), "dynamic-island removes hardcoded black pill fill")
-    assert_contains(di, 'control_center_placement = "floating"\n', "dynamic-island floats control center away from center island")
-    assert_contains(di, 'control_center_position = "auto"\n', "dynamic-island keeps control_center_position auto so open_near_click triggers dynamically")
-    assert_contains(di, 'launcher_position = "auto"\n', "dynamic-island keeps launcher_position auto for open_near_click")
-    assert_contains(di, 'session_position = "auto"\n', "dynamic-island keeps session_position auto for open_near_click")
-    assert_contains(di, "open_near_click_control_center = true\n", "dynamic-island opens panels near clicked bar widget")
-    assert_contains(di, "open_near_click_launcher = true\n", "dynamic-island opens launcher near clicked launcher icon")
-    assert_contains(di, "open_near_click_session = true\n", "dynamic-island opens session panel near clicked session icon")
-    assert_contains(di, "hide_when_no_media = true\n", "dynamic-island hides media when idle")
-    assert_contains(di, "[widget.present]\n", "dynamic-island defines widget.present")
-    assert_contains(di, 'position = "top_right"\n', "dynamic-island anchors notif/OSD top_right")
-
-    local hn = assert(styles.render_config(di, "concave-notch"))
-    assert_contains(hn, "margin_edge = 0\n", "hardware-notch flushes bar to screen edge")
-    assert_contains(hn, "concave_edge_corners = true\n", "hardware-notch enables concave corners")
-    assert_true(not hn:find("[[bar.default.capsule_group]]", 1, true), "hardware-notch clears capsule_group tables")
-
-    local with_pinned = hn:gsub("%[dock%]\nenabled = false\n", '[dock]\nenabled = false\npinned = [ "firefox" ]\n')
-    local gs = assert(styles.render_config(with_pinned, "glass-studio"))
-    assert_contains(gs, 'transparency_mode = "glass"\n', "glass-studio enables glass panels")
-    assert_contains(gs, "[dock]\nenabled = true\n", "glass-studio enables dock")
-    assert_contains(gs, 'pinned = [ "firefox" ]\n', "glass-studio preserves user pinned dock apps")
-    assert_contains(gs, "[widget.active_window]\n", "glass-studio defines active_window")
-
-    local fr = assert(styles.render_config(gs, "floating-rail"))
-    assert_contains(fr, 'order = [ "default", "rail" ]\n', "floating-rail declares dual bars")
-    assert_contains(fr, "[bar.rail]\n", "floating-rail defines secondary bar.rail")
-    assert_contains(fr, "[[bar.rail.capsule_group]]\n", "floating-rail defines rail capsule_group")
-    assert_contains(fr, "[dock]\nenabled = false\n", "floating-rail disables dock")
-
-    local sg = assert(styles.render_config(fr, "swiss-grid"))
-    assert_true(not sg:find("[bar.rail]", 1, true), "switching away from floating-rail drops bar.rail")
-    assert_true(not sg:find("[[bar.rail.capsule_group]]", 1, true), "switching away drops rail capsule_group")
-    assert_contains(sg, 'order = [ "default" ]\n', "single-bar order restored")
-    assert_contains(sg, 'mode = "light"\n', "swiss-grid activates light mode")
-    assert_contains(sg, 'custom_palette = "Kaze-Swiss"\n', "swiss-grid sets Kaze-Swiss palette")
-    assert_contains(sg, 'separator = " / "\n', "swiss-grid uses slash workspace separator")
-    assert_contains(sg, 'custom_label = "—  BAT "\n', "swiss-grid prefixes battery separator conditionally")
-    assert_contains(sg, 'empty_color = "secondary"\n', "swiss-grid sets legible light-mode empty workspace color")
-
-    local th = assert(styles.render_config(sg, "tui-hacker"))
-    assert_contains(th, 'custom_palette = "Kaze-Phosphor"\n', "tui-hacker sets Kaze-Phosphor palette")
-    assert_contains(th, 'font_family = "JetBrainsMono Nerd Font"\n', "tui-hacker sets monospace font")
-    assert_contains(th, 'center = [ "tui_lbr", "tui_clock", "tui_rbr" ]\n', "tui-hacker wraps clock in brackets")
-    assert_contains(th, 'format = "{:%H:%M}"\n', "tui-hacker keeps raw time format inside bracket widgets")
-    assert_contains(th, "[widget.tui_vol]\n", "tui-hacker includes volume block")
-    assert_contains(th, 'empty_color = "on_surface_variant"\n', "tui-hacker sets visible empty workspace CRT color")
-
-    local r9 = assert(styles.render_config(th, "retro-90s"))
-    assert_contains(r9, 'position = "bottom"\n', "retro-90s places taskbar at bottom")
-    assert_contains(r9, 'custom_palette = "Kaze-Retro90s"\n', "retro-90s sets Kaze-Retro90s palette")
-    assert_contains(r9, "[widget.taskbar]\n", "retro-90s includes taskbar widget")
-    assert_contains(r9, 'control_center_position = "auto"\n', "retro-90s enables dynamic open_near_click anchoring")
-    assert_contains(r9, 'launcher_position = "bottom_left"\n', "retro-90s anchors Start menu launcher bottom_left")
-    local r9_lua = assert(styles.render_hypr_lua("retro-90s"))
-    assert_contains(r9_lua, "angle = 45")
-    local r9_tbl = assert(load(r9_lua, "kaze-style:retro-90s", "t", {}))()
-    assert_eq(r9_tbl.border_override.active.angle, 45, "retro-90s parses border gradient angle")
-    assert_contains(assert(styles.render_gtk_css("retro-90s")), "rgba(255, 255, 255, 0.72)")
-
-    local cf = assert(styles.render_config(r9, "cinema-frame"))
-    assert_contains(cf, 'position = "bottom"\nthickness = 22\n', "cinema-frame uses 22px bottom strip")
-    assert_contains(assert(styles.render_hypr_lua("cinema-frame")), "gaps_out = 28")
-
-    local back = assert(styles.render_config(cf, "omarchy-rail", {
-        restore_theme = { mode = "dark", source = "builtin", builtin = "Tokyo-Night", pure_black_dark = false },
-    }))
-    assert_contains(back, 'position = "left"\n', "round-trip back to vertical rail")
-    assert_contains(back, "corner_radius_scale = 0.0\n", "round-trip restores 0px corners")
-    assert_contains(back, 'builtin = "Tokyo-Night"\n', "round-trip restores builtin theme")
-    assert_true(not back:find("custom_palette", 1, true), "round-trip clears custom_palette")
-    assert_contains(back, "polkit_agent = true\n", "round-trip preserves polkit_agent")
-    local diff_back = toml_diff.diff(base_tpl, back)
-    assert_true(not diff_back.has_drift, "round-trip to omarchy-rail leaves zero drift vs repo template")
-    local diff_tpl_to_back = toml_diff.diff(styles.render_template_for_style(base_tpl, "omarchy-rail"), base_tpl)
-    assert_true(not diff_tpl_to_back.has_drift, "omarchy-rail template causes zero false drift against base config.toml")
-
     with_stubs(function(tmp, stub, run)
         local q = fs.shell_quote
-        fs.mkdir_p(tmp .. "/cfg/noctalia")
-        fs.mkdir_p(tmp .. "/cfg/kaze")
-        fs.mkdir_p(tmp .. "/cfg/hypr")
-        fs.mkdir_p(tmp .. "/cfg/gtk-3.0")
-        fs.write_atomic(tmp .. "/cfg/noctalia/config.toml", user_toml)
+        fs.mkdir_p(tmp .. "/cfg/kaze-shell")
+        fs.write_atomic(tmp .. "/cfg/kaze-shell/config.toml", '[layout]\npreset = "omarchy"\n')
 
         stub("kaze-shell", [[
 case "${1:-}" in
-  dmenu)
-    cat > "$HOME/style-menu"
-    printf '%s\n' "${TEST_STYLE_CHOICE:-  dynamic-island   | [Dynamic & Modern] | Centered pill}"
-    ;;
   msg)
+    if [ "${2:-}" = "ping" ]; then
+      printf 'pong\n'
+      exit 0
+    fi
     printf '%s\n' "$@" >> "$HOME/kshell-calls"
     exit 0
     ;;
-esac
-]])
-        stub("noctalia", [[
-printf '%s\n' "$@" >> "$HOME/noc-calls"
-case "${1:-}" in
-  config)
-    [ "${2:-}" = "validate" ] || exit 1
-    grep -q '\[bar\.default\]' "${3:?}" || exit 1
-    exit 0
-    ;;
   dmenu)
     cat > "$HOME/style-menu"
-    printf '%s\n' "${TEST_STYLE_CHOICE:-  dynamic-island   | [Dynamic & Modern] | Centered pill}"
-    ;;
-  msg)
-    exit 0
+    printf '%s\n' "${TEST_STYLE_CHOICE:-  island    | Centered pill expanding on media, record & share}"
     ;;
 esac
 ]])
 
         local help_out = assert(fs.capture(run("kaze-style", "--help")))
         assert_contains(help_out, "Usage: kaze-style")
-        assert_contains(help_out, "swiss-grid")
-        assert_contains(help_out, "retro-90s")
+        assert_contains(help_out, "island")
+        assert_contains(help_out, "omarchy")
+        assert_contains(help_out, "swiss")
+        assert_contains(help_out, "ghost")
         local ok_bad, _, code_bad = os.execute(run("kaze-style", "--bogus") .. " 2>/dev/null")
         assert_true(not ok_bad and code_bad == 2)
         local ok_bad_p, _, code_bad_p = os.execute(run("kaze-style", "not-a-style") .. " 2>/dev/null")
         assert_true(not ok_bad_p and code_bad_p == 2)
 
-        assert_eq(assert(fs.capture(run("kaze-style", "--current"))), "dynamic-island\n")
-        local list_out = assert(fs.capture(run("kaze-style", "--list")))
-        assert_contains(list_out, "Angular & Minimal:")
-        assert_contains(list_out, "* dynamic-island")
-        assert_contains(list_out, "  cinema-frame")
-
         local env_base = "XDG_CONFIG_HOME=" .. q(tmp .. "/cfg") .. " XDG_STATE_HOME=" .. q(tmp .. "/state")
-        fs.mkdir_p(tmp .. "/state/noctalia")
-        fs.write_atomic(tmp .. "/state/noctalia/settings.toml", [[
-[bar.default]
-thickness = 40
+        assert_eq(assert(fs.capture(run("kaze-style", "--current", env_base))), "omarchy\n")
+        local list_out = assert(fs.capture(run("kaze-style", "--list", env_base)))
+        assert_contains(list_out, "* omarchy")
+        assert_contains(list_out, "  island")
+        assert_contains(list_out, "  swiss")
+        assert_contains(list_out, "  ghost")
 
-[widget.present]
-enabled = false
-label = ""
-
-[widget.record]
-enabled = false
-]])
         local ap_out = assert(fs.capture(run("kaze-style", "floating-islands", env_base)))
-        assert_contains(ap_out, "Applied style 'corner-hud'")
-        assert_eq(assert(fs.read_file(tmp .. "/cfg/kaze/style")), "corner-hud\n")
-        assert_true(fs.file_exists(tmp .. "/cfg/hypr/kaze-style.lua"), "writes hypr/kaze-style.lua")
-        assert_true(fs.file_exists(tmp .. "/cfg/gtk-3.0/kaze-style.css"), "writes gtk-3.0/kaze-style.css")
-        local cleaned_state = assert(fs.read_file(tmp .. "/state/noctalia/settings.toml"))
-        assert_contains(cleaned_state, "[bar.default]\nthickness = 40\n", "preserves unrelated user state overrides")
-        assert_true(not cleaned_state:find("[widget.present]", 1, true), "clears stale widget.present from Noctalia state")
-        assert_true(not cleaned_state:find("[widget.record]", 1, true), "clears stale widget.record from Noctalia state")
+        assert_contains(ap_out, "Applied layout 'swiss'")
+        assert_contains(assert(fs.read_file(tmp .. "/state/kaze/layout-state.toml")), 'preset = "swiss"\n')
+        assert_contains(assert(fs.read_file(tmp .. "/kshell-calls")), "msg\nlayout-set\nswiss\n")
 
-        assert(os.execute(run("kaze-style", "swiss-grid", env_base)))
-        assert_true(fs.file_exists(tmp .. "/cfg/kaze/saved-theme.json"), "saves pre-palette theme")
-        assert(os.execute(run("kaze-style", "tui-hacker", env_base)))
-        local saved_json = json.decode(assert(fs.read_file(tmp .. "/cfg/kaze/saved-theme.json")))
-        assert_eq(saved_json.builtin, "Kanagawa", "switching between palette-locked presets keeps original saved theme")
-        assert(os.execute(run("kaze-style", "omarchy-rail", env_base)))
-        assert_true(not fs.file_exists(tmp .. "/cfg/kaze/saved-theme.json"), "restoring theme removes saved-theme.json")
-        local restored_cfg = assert(fs.read_file(tmp .. "/cfg/noctalia/config.toml"))
-        assert_contains(restored_cfg, 'mode = "dark"\n')
-        assert_contains(restored_cfg, 'builtin = "Kanagawa"\n')
+        -- --no-reload updates layout-state.toml without calling kaze-shell msg
+        local before_calls = assert(fs.read_file(tmp .. "/kshell-calls"))
+        assert(os.execute(run("kaze-style", "--no-reload ghost-zero", env_base) .. " >/dev/null"))
+        assert_contains(assert(fs.read_file(tmp .. "/state/kaze/layout-state.toml")), 'preset = "ghost"\n')
+        assert_eq(assert(fs.read_file(tmp .. "/kshell-calls")), before_calls)
 
-        local noc_calls = assert(fs.read_file(tmp .. "/noc-calls"))
-        assert_contains(noc_calls, "config\nvalidate\n")
-        assert_contains(noc_calls, "msg\nconfig-reload\n")
-        assert_contains(noc_calls, "msg\ntemplates-apply\n")
+        -- --menu switches via kaze-shell dmenu
+        assert(os.execute(run("kaze-style", "--menu", env_base) .. " >/dev/null"))
+        assert_contains(assert(fs.read_file(tmp .. "/style-menu")), "* ghost")
+        assert_contains(assert(fs.read_file(tmp .. "/state/kaze/layout-state.toml")), 'preset = "island"\n')
 
-        -- --menu switches via dmenu
-        assert(os.execute(run("kaze-style", "--menu", env_base)))
-        assert_contains(assert(fs.read_file(tmp .. "/style-menu")), "* omarchy-rail")
-        assert_eq(assert(fs.read_file(tmp .. "/cfg/kaze/style")), "dynamic-island\n")
-        assert_contains(assert(fs.read_file(tmp .. "/cfg/noctalia/config.toml")), 'id = "island"\n')
-
-        -- Cancel (empty dmenu selection) keeps active style intact
+        -- Cancel (empty dmenu selection) keeps active layout intact
         assert(os.execute(run("kaze-style", "--menu", env_base .. " TEST_STYLE_CHOICE=''")))
-        assert_eq(assert(fs.read_file(tmp .. "/cfg/kaze/style")), "dynamic-island\n")
+        assert_contains(assert(fs.read_file(tmp .. "/state/kaze/layout-state.toml")), 'preset = "island"\n')
+
+        -- --hub & --theme route to kaze-shell msg
+        assert(os.execute(run("kaze-style", "--hub", env_base)))
+        assert_contains(assert(fs.read_file(tmp .. "/kshell-calls")), "msg\nsettings-open\nappearance\n")
+        assert(os.execute(run("kaze-style", "--theme Kanagawa", env_base)))
+        assert_contains(assert(fs.read_file(tmp .. "/kshell-calls")), "msg\ntheme-set\nKanagawa\n")
     end)
 end)
 

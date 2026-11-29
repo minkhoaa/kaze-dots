@@ -16,7 +16,7 @@ reattaches /dev/tty if piped, and hands off to scripts/install.sh.
 Bootstrap options:
   --dir <path>      Target directory (default: \${KAZE_INSTALL_DIR:-\$HOME/kaze-dots})
   --repo <url>      Git repository URL (default: https://github.com/minkhoaa/kaze-dots.git)
-  --branch <ref>    Git branch or tag to checkout (default: kaze-shell)
+  --branch <ref>    Git branch or tag to checkout (default: main)
   --dry-run         Print planned bootstrap actions without modifying files or network
   -h, --help        Show this help message
 
@@ -72,7 +72,7 @@ main() {
 
     local TARGET_DIR="${KAZE_INSTALL_DIR:-$HOME/kaze-dots}"
     local REPO_URL="${KAZE_BOOTSTRAP_REPO:-https://github.com/minkhoaa/kaze-dots.git}"
-    local BRANCH="${KAZE_BOOTSTRAP_BRANCH:-kaze-shell}"
+    local BRANCH="${KAZE_BOOTSTRAP_BRANCH:-main}"
     local DRY_RUN=false
     local INSTALL_ARGS=()
 

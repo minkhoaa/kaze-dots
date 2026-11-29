@@ -1,7 +1,7 @@
 /*
  * Kaze Omarchy-sharp flat overrides for Thunar & GTK3 surfaces.
- * Uses ONLY Noctalia's live @define-color variables from noctalia.css (0 hardcoded hex).
- * Automatically adapts to every Noctalia theme and dark/light mode toggle.
+ * Uses ONLY kaze-shell's live @define-color variables from kaze-shell.css (0 hardcoded hex).
+ * Automatically adapts to every kaze-shell theme and dark/light mode toggle.
  */
 
 /* Flat 0px geometry across Thunar chrome, dialogs, menus, and popovers */

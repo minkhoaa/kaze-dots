@@ -462,7 +462,7 @@ local function make_palette(no_color)
             cyan = "", blue = "", green = "", yellow = "", red = "",
         }
     end
-    -- Strict 16-color ANSI palette only (adapts automatically to Foot/Noctalia Dark & Light themes)
+    -- Strict 16-color ANSI palette only (adapts automatically to Foot/kaze-shell Dark & Light themes)
     return {
         rst = "\27[0m",
         bold = "\27[1m",

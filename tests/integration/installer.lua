@@ -223,28 +223,35 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
     }
 
     local CANONICAL_STYLES = {
-        "omarchy-rail", "swiss-grid", "corner-hud", "ghost-zero",
-        "dynamic-island", "hardware-notch", "glass-studio", "floating-rail",
-        "tui-hacker", "retro-90s", "cinema-frame",
+        "island", "omarchy", "swiss", "ghost",
     }
 
     local STYLE_ALIASES = {
-        ["brutalist"] = "omarchy-rail",
-        ["omarchy"] = "omarchy-rail",
-        ["swiss"] = "swiss-grid",
-        ["notion"] = "swiss-grid",
-        ["floating-islands"] = "corner-hud",
-        ["ghost"] = "ghost-zero",
-        ["zero-bar"] = "ghost-zero",
-        ["concave-notch"] = "hardware-notch",
-        ["glass"] = "glass-studio",
-        ["macos"] = "glass-studio",
-        ["tui"] = "tui-hacker",
-        ["hacker"] = "tui-hacker",
-        ["retro"] = "retro-90s",
-        ["win95"] = "retro-90s",
-        ["pixel"] = "retro-90s",
-        ["cinema"] = "cinema-frame",
+        ["dynamic-island"] = "island",
+        ["hardware-notch"] = "island",
+        ["glass-studio"] = "island",
+        ["concave-notch"] = "island",
+        ["glass"] = "island",
+        ["macos"] = "island",
+        ["omarchy-rail"] = "omarchy",
+        ["rail"] = "omarchy",
+        ["brutalist"] = "omarchy",
+        ["tui-hacker"] = "omarchy",
+        ["tui"] = "omarchy",
+        ["hacker"] = "omarchy",
+        ["floating-rail"] = "omarchy",
+        ["swiss-grid"] = "swiss",
+        ["notion"] = "swiss",
+        ["corner-hud"] = "swiss",
+        ["floating-islands"] = "swiss",
+        ["retro-90s"] = "swiss",
+        ["retro"] = "swiss",
+        ["win95"] = "swiss",
+        ["pixel"] = "swiss",
+        ["cinema-frame"] = "swiss",
+        ["cinema"] = "swiss",
+        ["ghost-zero"] = "ghost",
+        ["zero-bar"] = "ghost",
     }
 
     -- =========================================================================
@@ -991,6 +998,25 @@ exit "$RC"
             for _, b in ipairs(opts.desktop_bins) do
                 write_file(stub_bin .. "/" .. b, "#!/usr/bin/env bash\nexit 0\n")
             end
+        elseif not opts.skip_kshell_stub then
+            write_file(stub_bin .. "/kaze-shell", [=[#!/usr/bin/env bash
+if [ "${1:-}" = "greeter-sync" ]; then
+    target=""
+    shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --target) target="${2:-}"; shift 2 ;;
+            --target=*) target="${1#--target=}"; shift ;;
+            *) shift ;;
+        esac
+    done
+    if [ -n "$target" ]; then
+        mkdir -p -- "$target"
+        printf 'preset = "island"\n' > "$target/greeter.toml"
+    fi
+fi
+exit 0
+]=])
         end
 
         -- Single batched chmod +x across all stubs
@@ -1052,6 +1078,7 @@ exit "$RC"
                 KAZE_GREETER_CACHE_DIR = self.greeter_cache,
                 KAZE_SYSTEMD_ETC_DIR = self.systemd_etc,
                 KAZE_AUR_BASE_URL = self.aur_base,
+                KAZE_SHELL_SKIP_BUILD = "1",
                 TMPDIR = self.tmpdir,
             }
             if extra then
@@ -1559,13 +1586,13 @@ exit 0
             end)
         end)
 
-        test("bb.cli.style_matrix_27_presets_and_aliases", function()
+        test("bb.cli.style_matrix_presets_and_aliases", function()
             with_sandbox({}, function(sb)
                 local before = sb:xdg_snapshot()
 
                 local r_def = sb:run({ INSTALL_SH, "--dry-run" })
                 assert_eq(r_def.rc, 0, "default dry-run exit 0")
-                assert_contains(r_def.combined, "dynamic-island", "default style resolves to dynamic-island")
+                assert_contains(r_def.combined, "Kaze style: island", "default style resolves to island")
 
                 local cases = {}
                 for _, c in ipairs(CANONICAL_STYLES) do
@@ -1578,14 +1605,14 @@ exit 0
                 for _, tc in ipairs(cases) do
                     local r1 = sb:run({ INSTALL_SH, "--style", tc.input, "--dry-run" })
                     assert_eq(r1.rc, 0, "--style " .. tc.input .. " exit 0: " .. r1.combined)
-                    assert_contains(r1.combined, tc.canonical, "--style " .. tc.input .. " resolves to " .. tc.canonical)
+                    assert_contains(r1.combined, "Kaze style: " .. tc.canonical, "--style " .. tc.input .. " resolves to " .. tc.canonical)
 
                     local r2 = sb:run({ INSTALL_SH, "--style=" .. tc.input, "--dry-run" })
                     assert_eq(r2.rc, 0, "--style=" .. tc.input .. " exit 0: " .. r2.combined)
-                    assert_contains(r2.combined, tc.canonical, "--style=" .. tc.input .. " resolves to " .. tc.canonical)
+                    assert_contains(r2.combined, "Kaze style: " .. tc.canonical, "--style=" .. tc.input .. " resolves to " .. tc.canonical)
                 end
 
-                assert_eq(sb:xdg_snapshot(), before, "55 dry-run invocations wrote zero files")
+                assert_eq(sb:xdg_snapshot(), before, "all dry-run invocations wrote zero files")
             end)
         end)
 
@@ -1688,7 +1715,9 @@ exit 0
 
             -- Fresh machine without cargo adds rust + gcc + pkgconf when shell build is forced; rustup suppresses rust
             with_sandbox({ skip_xdg_mkdir = true }, function(sb)
-                local r_build = sb:run({ INSTALL_SH, "--dm", "none", "--aur", "none", "--rebuild-shell", "--dry-run" })
+                local r_build = sb:run({ INSTALL_SH, "--dm", "none", "--aur", "none", "--rebuild-shell", "--dry-run" }, {
+                    env = { KAZE_SHELL_SKIP_BUILD = false },
+                })
                 assert_eq(r_build.rc, 0, "--rebuild-shell dry-run exit 0: " .. r_build.combined)
                 assert_contains(r_build.combined, "Shell build: cargo build --release --locked", "plans cargo build")
                 local pkgs_build = extract_pacman_pkgs_from_text(r_build.combined)
@@ -1701,7 +1730,9 @@ exit 0
             end)
 
             with_sandbox({ skip_xdg_mkdir = true, installed_pkgs = { "rustup" } }, function(sb)
-                local r_rustup = sb:run({ INSTALL_SH, "--dm", "none", "--aur", "none", "--rebuild-shell", "--dry-run" })
+                local r_rustup = sb:run({ INSTALL_SH, "--dm", "none", "--aur", "none", "--rebuild-shell", "--dry-run" }, {
+                    env = { KAZE_SHELL_SKIP_BUILD = false },
+                })
                 assert_eq(r_rustup.rc, 0, "rustup --rebuild-shell dry-run exit 0: " .. r_rustup.combined)
                 local pkgs_rustup = extract_pacman_pkgs_from_text(r_rustup.combined)
                 local has_rust = false

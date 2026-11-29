@@ -46,7 +46,7 @@ Actions:
   editor <paths...>    Open selection in configured editor (codium/code/nvim)
   copy-path <paths...> Copy full path(s) to Wayland clipboard
   copy-image <path>    Copy image bytes to Wayland clipboard
-  wallpaper <path>     Set image as live Noctalia wallpaper
+  wallpaper <path>     Set image as live kaze-shell wallpaper
   extract <archive>    Safely extract archive with bsdtar (tarbomb-safe)
   compress <paths...>  Create fast .tar.zst archive with bsdtar
   checksum <file>      Compute SHA256 and copy to Wayland clipboard

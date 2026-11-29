@@ -21,11 +21,11 @@ Run the [root static and Rust workspace gates](../../AGENTS.md#local-verificatio
 What Gate 1 covers:
 1. **Lua syntax (`luac -p`)**: every `.lua` file and `bin/kaze-*` executable → `0` errors.
 2. **Lua unit & integration suite (`lua tests/run.lua`)**:
-   - `fs` quoting/atomic writes, `hypr_user` profile + `user.lua` merge/fallback, `json` strict decode/encode, `toml_diff` Noctalia config drift detection.
-   - Native config invariants (`config/noctalia/config.toml` offline/zero-telemetry/sharp settings, `foot.ini` Noctalia include, `xdph.conf`, Zsh `conf.d` guards, ANSI-only `starship.toml` & `fastfetch/config.jsonc`, plus live `noctalia config validate`, `foot --check-config`, and `zsh -n` when installed).
-   - `scripts/apply.sh` reapply & rollback with spaces in XDG paths, Noctalia GUI edit preservation, and `hypr/user.lua` preservation.
-   - `scripts/install.sh`, `scripts/install-packages.sh`, and `scripts/bootstrap.sh` dry-run checks, package manifest parity (`minimal` = 27 pkgs, `full` = 55 pkgs, 0 AUR core), `install-lib.sh` GPU/conflict/system-setup/DM/AUR/logging stubs, root/sh guards, and rollback.
-   - `kaze-keys`, `kaze-tui`, `kaze-footclient`, `kaze-session`, `kaze-doctor` (including `--diff`), and `kaze-display` (monitor/workspace parsers, hotplug guards, Present Workspace, 1080p Virtual Share).
+   - `fs` quoting/atomic writes, `hypr_user` profile + `user.lua` merge/fallback, `json` strict decode/encode, `toml_diff` `kaze-shell` config drift detection.
+   - Native config invariants (`config/kaze-shell/config.toml` defaults, `foot.ini` `kaze-shell` theme include, `xdph.conf`, Zsh `conf.d` guards, ANSI-only `starship.toml` & `fastfetch/config.jsonc`, plus live `foot --check-config`, and `zsh -n` when installed).
+   - `scripts/apply.sh` reapply & rollback with spaces in XDG paths, `kaze-shell` config edit preservation, and `hypr/user.lua` preservation.
+   - `scripts/install.sh`, `scripts/install-packages.sh`, and `scripts/bootstrap.sh` dry-run checks, package manifest parity (`minimal` = 26 pkgs, `full` = 51 pkgs, 0 AUR core), `install-lib.sh` GPU/conflict/system-setup/DM/AUR/logging stubs, root/sh guards, and rollback.
+   - `kaze-keys`, `kaze-tui`, `kaze-style`, `kaze-footclient`, `kaze-session`, `kaze-doctor` (including `--diff`), and `kaze-display` (monitor/workspace parsers, hotplug guards, Present Workspace, 1080p Virtual Share).
 3. **Python sampler tests (`tests/vm/test_idle_sampler.py`)**: validates process classification, thread stability checks, and budget attribution without requiring a running VM.
 4. **Shell checks (`bash -n` / `shellcheck`)**: verifies all scripts in `scripts/` and `tests/vm/`.
 
@@ -35,8 +35,7 @@ Rebuild with `(cd kaze-shell && cargo build --release --frozen)` and use
 It stages a minimal session without Noctalia in the disposable overlay, then requires
 1920×1080, empty Hyprland config errors and a live shell bar on cold boot.
 Use [the verification guide](../../tests/AGENTS.md#arch-kvm-guest-only) for the wallpaper,
-Settings, plugins/greeter and compositor probes. The legacy `verify.sh` boots its input
-image directly and is not a substitute.
+Settings, plugins/greeter and compositor probes.
 
 ### Gate 3 — Performance & Resource Budgets (`tests/vm/idle_sampler.py`)
 `verify-kaze-shell.sh` defaults to one cold boot (`--samples N` overrides; `--samples 0`

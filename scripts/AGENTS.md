@@ -18,7 +18,7 @@
 - Source [packages.sh](packages.sh) from both installers. Keep core dependencies in official Arch repos;
   install optional AUR helpers separately so their failure cannot block core deployment.
   The minimal font set includes the Noto CJK collection for on-demand native text rendering.
-- [bootstrap.sh](bootstrap.sh) defaults to branch `kaze-shell` and hands off to [install.sh](install.sh).
+- [bootstrap.sh](bootstrap.sh) defaults to branch `main` and hands off to [install.sh](install.sh).
   [install.sh](install.sh) defaults to `--profile full` and `--dm kaze` (native `kaze-shell greeter` via `greetd`
   + minimal Hyprland config + public `greeter-sync` cache), builds `kaze-shell` automatically when missing or
   outdated (only requesting `rust` when `cargo`/`rustup` is absent), and records system-level greeter artifacts

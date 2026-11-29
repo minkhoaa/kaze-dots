@@ -7,7 +7,7 @@
 	<submenu></submenu>
 	<unique-id>kaze-thunar-terminal-1</unique-id>
 	<command>kaze-thunar-action terminal %f</command>
-	<description>Launch Foot client in this directory with live Noctalia theme</description>
+	<description>Launch Foot client in this directory with live kaze-shell theme</description>
 	<range>*</range>
 	<patterns>*</patterns>
 	<directories/>
@@ -75,11 +75,11 @@
 </action>
 <action>
 	<icon>preferences-desktop-wallpaper</icon>
-	<name>Set as Wallpaper (Noctalia)</name>
+	<name>Set as Wallpaper (Kaze)</name>
 	<submenu></submenu>
 	<unique-id>kaze-thunar-wallpaper-6</unique-id>
 	<command>kaze-thunar-action wallpaper %f</command>
-	<description>Apply image as live Noctalia wallpaper</description>
+	<description>Apply image as live kaze-shell wallpaper</description>
 	<range>1</range>
 	<patterns>*</patterns>
 	<image-files/>

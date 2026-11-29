@@ -522,7 +522,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       sb:install_systemctl_stub()
       sb:install_dbus_stub()
       sb:install_hyprctl_stub()
-      sb:add_stub("noctalia", "exit 0\n")
+      sb:add_stub("kaze-shell", "exit 0\n")
       sb:add_stub("loginctl", "exit 0\n")
       sb:add_stub("busctl", "exit 0\n")
 
@@ -1044,11 +1044,11 @@ exit 1
       })
       assert_eq(r5.code, 1, "lock must fail exit 1 when loginctl lock-session fails")
 
-      -- Case 6: BOTH noctalia and loginctl missing -> exit 1
+      -- Case 6: BOTH kaze-shell and loginctl missing -> exit 1
       sb:remove_stub("loginctl")
       sb:clear_calls()
       local r6 = sb:run_bin("bin/kaze-session", { "lock" })
-      assert_eq(r6.code, 1, "lock must fail exit 1 when both noctalia and loginctl are missing")
+      assert_eq(r6.code, 1, "lock must fail exit 1 when both kaze-shell and loginctl are missing")
     end)
   end)
 
@@ -1127,7 +1127,7 @@ exit "${TEST_BUSCTL_EXIT:-0}"
     with_sandbox(function(sb)
       sb:install_footclient_stub()
 
-      -- Case 1: XDG_RUNTIME_DIR set, both foot.ini and themes/noctalia missing
+      -- Case 1: XDG_RUNTIME_DIR set, both foot.ini and themes/kaze-shell missing
       sb:clear_calls()
       local r1 = sb:run_bin("bin/kaze-footclient", {})
       assert_eq(r1.code, 0, "missing foot configs must succeed, stderr=" .. r1.stderr)
@@ -1137,30 +1137,30 @@ exit "${TEST_BUSCTL_EXIT:-0}"
       assert_eq(c1[1].args[2], "--server-socket=" .. sb.runtime .. "/foot.sock", "must pass runtime foot.sock")
       assert_eq(#c1[1].args, 2, "no -o flags when configs missing")
 
-      -- Case 2: Only foot.ini present (missing themes/noctalia)
+      -- Case 2: Only foot.ini present (missing themes/kaze-shell)
       mkdir_p(sb.config .. "/foot")
       write_file(sb.config .. "/foot/foot.ini", "[main]\nfont=monospace:size=10\n")
       sb:clear_calls()
       local r2 = sb:run_bin("bin/kaze-footclient", {})
-      assert_eq(r2.code, 0, "missing noctalia theme alone must succeed")
+      assert_eq(r2.code, 0, "missing kaze-shell theme alone must succeed")
       local c2 = find_calls(sb:calls(), "footclient")
       assert_eq(#c2, 1, "must invoke footclient once")
       assert_true(list_contains(c2[1].args, "main.font=monospace:size=10") ~= nil, "must apply foot.ini font")
 
-      -- Case 3: Only themes/noctalia present (missing foot.ini)
+      -- Case 3: Only themes/kaze-shell present (missing foot.ini)
       os.remove(sb.config .. "/foot/foot.ini")
       mkdir_p(sb.config .. "/foot/themes")
-      write_file(sb.config .. "/foot/themes/noctalia", "[colors-dark]\nbackground=101010\n")
+      write_file(sb.config .. "/foot/themes/kaze-shell", "[colors-dark]\nbackground=101010\n")
       sb:clear_calls()
       local r3 = sb:run_bin("bin/kaze-footclient", {})
       assert_eq(r3.code, 0, "missing foot.ini alone must succeed")
       local c3 = find_calls(sb:calls(), "footclient")
       assert_eq(#c3, 1, "must invoke footclient once")
-      assert_true(list_contains(c3[1].args, "colors-dark.background=101010") ~= nil, "must apply noctalia theme")
+      assert_true(list_contains(c3[1].args, "colors-dark.background=101010") ~= nil, "must apply kaze-shell theme")
 
       -- Case 4: Empty/comment-only configs + XDG_RUNTIME_DIR unset or empty -> no broken --server-socket
       write_file(sb.config .. "/foot/foot.ini", "\n# comment only\n   \n")
-      write_file(sb.config .. "/foot/themes/noctalia", "# empty theme\n")
+      write_file(sb.config .. "/foot/themes/kaze-shell", "# empty theme\n")
       for _, rt_val in ipairs({ false, "" }) do
         sb:clear_calls()
         local r4 = sb:run_bin("bin/kaze-footclient", { "-N" }, { XDG_RUNTIME_DIR = rt_val })
@@ -1186,7 +1186,7 @@ exit "${TEST_BUSCTL_EXIT:-0}"
         "# Top-level comment",
         "",
         "[main]",
-        "include=themes/noctalia",
+        "include=themes/kaze-shell",
         "font=JetBrainsMono Nerd Font:size=11:dpi-aware=yes",
         "pad=12x12",
         "shell=/bin/zsh",
@@ -1209,8 +1209,8 @@ exit "${TEST_BUSCTL_EXIT:-0}"
         "background=eff1f5",
       }, "\n") .. "\n")
 
-      write_file(sb.config .. "/foot/themes/noctalia", table.concat({
-        "# Noctalia generated colors",
+      write_file(sb.config .. "/foot/themes/kaze-shell", table.concat({
+        "# kaze-shell generated colors",
         "[bell]",
         "urgent=yes",
         "",

@@ -222,16 +222,16 @@ local function create_sandbox(bin_path)
     "  printf 'CALL\\n'",
     "  for a in \"$@\"; do printf 'ARG:%s\\n' \"$a\"; done",
     "  printf 'END\\n'",
-    "} >> " .. sq(sb.logs .. "/noctalia.argv.log"),
+    "} >> " .. sq(sb.logs .. "/kshell.argv.log"),
     "case \" $* \" in",
     "  *' dmenu '*)",
-    "    cat > " .. sq(sb.logs .. "/noctalia.stdin.log"),
-    "    if [ -f " .. sq(sb.dir .. "/mock_noctalia.out") .. " ]; then",
-    "      cat " .. sq(sb.dir .. "/mock_noctalia.out"),
+    "    cat > " .. sq(sb.logs .. "/kshell.stdin.log"),
+    "    if [ -f " .. sq(sb.dir .. "/mock_kshell.out") .. " ]; then",
+    "      cat " .. sq(sb.dir .. "/mock_kshell.out"),
     "    fi",
     "    rc=0",
-    "    if [ -f " .. sq(sb.dir .. "/mock_noctalia.rc") .. " ]; then",
-    "      rc=$(cat " .. sq(sb.dir .. "/mock_noctalia.rc") .. ")",
+    "    if [ -f " .. sq(sb.dir .. "/mock_kshell.rc") .. " ]; then",
+    "      rc=$(cat " .. sq(sb.dir .. "/mock_kshell.rc") .. ")",
     "    fi",
     "    exit \"$rc\"",
     "    ;;",
@@ -308,9 +308,9 @@ local function create_sandbox(bin_path)
     return pconf, mlist
   end
 
-  function sb:set_noctalia(out_str, rc)
-    write_file(self.dir .. "/mock_noctalia.out", out_str or "")
-    write_file(self.dir .. "/mock_noctalia.rc", tostring(rc or 0))
+  function sb:set_kshell(out_str, rc)
+    write_file(self.dir .. "/mock_kshell.out", out_str or "")
+    write_file(self.dir .. "/mock_kshell.rc", tostring(rc or 0))
   end
 
   function sb:set_hyprctl(clients_json, active_json)
@@ -550,7 +550,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       end
 
       sb:assert_no_blocked(assert_eq, "mutual exclusion")
-      assert_eq(sb:log_content("noctalia.argv.log"), nil, "noctalia must not run on invalid mode combo")
+      assert_eq(sb:log_content("kshell.argv.log"), nil, "kaze-shell must not run on invalid mode combo")
       assert_eq(sb:log_content("hyprctl.log"), nil, "hyprctl must not run on invalid mode combo")
       assert_eq(sb:log_content("footclient.log"), nil, "footclient must not run on invalid mode combo")
     end)
@@ -1039,23 +1039,23 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
     end)
   end)
 
-  -- 9. --menu integration with noctalia dmenu
-  test("bb.mirror.menu_noctalia_dmenu", function()
+  -- 9. --menu integration with kaze-shell dmenu
+  test("bb.mirror.menu_kshell_dmenu", function()
     with_sandbox(bin_path, function(sb)
       local sandbox_pc, orig_ml = sb:seed_root()
       local ml_path = sb.root .. "/etc/pacman.d/mirrorlist"
       local pc_path = sb.root .. "/etc/pacman.conf"
 
       -- Empty selection (Esc)
-      sb:set_noctalia("", 0)
+      sb:set_kshell("", 0)
       local r = sb:run({ "--menu", "--pacman-conf", pc_path })
       assert_eq(r.code, 0, "--menu with empty selection must exit 0 (stderr=" .. r.stderr .. ")")
 
-      local n_calls = sb:parse_arg_calls("noctalia.argv.log")
-      assert_true(#n_calls >= 1, "noctalia must be invoked")
-      assert_true(has_arg(n_calls[1], "dmenu"), "noctalia must be invoked with dmenu subcommand")
+      local n_calls = sb:parse_arg_calls("kshell.argv.log")
+      assert_true(#n_calls >= 1, "kaze-shell must be invoked")
+      assert_true(has_arg(n_calls[1], "dmenu"), "kaze-shell must be invoked with dmenu subcommand")
 
-      local dmenu_stdin = sb:log_content("noctalia.stdin.log") or ""
+      local dmenu_stdin = sb:log_content("kshell.stdin.log") or ""
       assert_contains(dmenu_stdin, "Open Mirror Optimizer (TUI)", "dmenu entries must contain 'Open Mirror Optimizer (TUI)'")
 
       -- Ensure files untouched and no network/sudo calls

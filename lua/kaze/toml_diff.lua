@@ -1,4 +1,4 @@
--- Pure-Lua TOML section/key/list drift checker for Noctalia config.toml.
+-- Pure-Lua TOML section/key/list drift checker for kaze-shell config.toml.
 -- Zero I/O: compares repo default template against a user's editable config.toml
 -- to surface newly added upstream sections, keys, and default bar/template items
 -- without flagging intentional user value edits.
@@ -6,8 +6,9 @@
 local M = {}
 
 local LIST_DIFF_KEYS = {
-    ["bar.default"] = { start = true, center = true, ["end"] = true },
-    ["theme.templates"] = { builtin_ids = true },
+    theming = { templates = true },
+    bar = { end_slots = true },
+    launcher = { providers = true },
 }
 
 local function trim(s)
@@ -332,7 +333,7 @@ function M.format_report(result, opts)
     local sec_n, key_n, item_n = M.summary_counts(result)
     if not result.has_drift then
         lines[#lines + 1] = "Status: up to date (0 missing sections, 0 missing keys, 0 missing list items)."
-        lines[#lines + 1] = "Note: user value edits made in Noctalia Settings GUI are intentionally preserved."
+        lines[#lines + 1] = "Note: user value edits made in kaze-shell Settings GUI are intentionally preserved."
         return table.concat(lines, "\n") .. "\n"
     end
 
@@ -377,7 +378,7 @@ function M.format_report(result, opts)
     end
 
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "After merging desired changes, reload live with: noctalia msg config-reload"
+    lines[#lines + 1] = "After merging desired changes, reload live with: kaze-shell msg reload"
     return table.concat(lines, "\n") .. "\n"
 end
 

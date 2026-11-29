@@ -1,4 +1,4 @@
-# Kaze Yazi theme (Omarchy sharp geometry, ANSI-only colors inheriting Foot/Noctalia)
+# Kaze Yazi theme (Omarchy sharp geometry, ANSI-only colors inheriting Foot/kaze-shell)
 
 [mgr]
 cwd = { fg = "blue", bold = true }

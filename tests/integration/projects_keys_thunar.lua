@@ -640,7 +640,7 @@ end
     })
   end
 
-  function sb:install_noctalia_stub(cfg)
+  function sb:install_kshell_stub(cfg)
     cfg = cfg or {}
     local dmenu_stdout = cfg.dmenu_stdout or ""
     local dmenu_stderr = cfg.dmenu_stderr or ""
@@ -868,7 +868,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       sb:install_stub("footclient")
       sb:install_zoxide_stub({})
       sb:install_fd_stub()
-      sb:install_noctalia_stub({})
+      sb:install_kshell_stub({})
 
       local existing1 = sb.home .. "/Projects/dir1"
       local existing2 = sb.home .. "/Projects/dir2"
@@ -1159,7 +1159,7 @@ return {
       sb:install_zoxide_stub({})
 
       -- Case 1: 0 projects discovered -> notifies via notify-send and exits 0
-      sb:install_noctalia_stub({ dmenu_stdout = "" })
+      sb:install_kshell_stub({ dmenu_stdout = "" })
       local r_empty = sb:run(BIN_PROJECT, {})
       assert_eq(r_empty.code, 0, "0 discovered projects must exit 0; stderr=" .. r_empty.stderr)
       local ns = sb:wait_for_calls("notify-send", 1, 600)
@@ -1174,7 +1174,7 @@ return {
 
       -- Case 2: Choosing a listed label launches that dir
       sb:clear_logs()
-      sb:install_noctalia_stub({ dmenu_stdout = "~/Projects/alpha\n", dmenu_exit = 0 })
+      sb:install_kshell_stub({ dmenu_stdout = "~/Projects/alpha\n", dmenu_exit = 0 })
       local r_sel = sb:run(BIN_PROJECT, { "--shell" })
       assert_eq(r_sel.code, 0, "dmenu selection must exit 0; stderr=" .. r_sel.stderr)
       local noc = sb:read_calls("kaze-shell")
@@ -1187,7 +1187,7 @@ return {
 
       -- Case 3: Empty selection (Esc cancel) exits 0 without launching anything
       sb:clear_logs()
-      sb:install_noctalia_stub({ dmenu_stdout = "", dmenu_exit = 0 })
+      sb:install_kshell_stub({ dmenu_stdout = "", dmenu_exit = 0 })
       local r_esc = sb:run(BIN_PROJECT, { "--shell" })
       assert_eq(r_esc.code, 0, "Esc cancel must exit 0; stderr=" .. r_esc.stderr)
       sleep_ms(40)
@@ -1201,7 +1201,7 @@ return {
         { input = "~/unlisted-home-dir\n", expected = unlisted_home },
       }) do
         sb:clear_logs()
-        sb:install_noctalia_stub({ dmenu_stdout = typed_case.input, dmenu_exit = 0 })
+        sb:install_kshell_stub({ dmenu_stdout = typed_case.input, dmenu_exit = 0 })
         local r_typed = sb:run(BIN_PROJECT, { "--shell" })
         assert_eq(r_typed.code, 0, "typing valid unlisted path must exit 0; stderr=" .. r_typed.stderr)
         local fc_typed = sb:wait_for_calls("footclient", 1, 800)
@@ -1211,7 +1211,7 @@ return {
 
       -- Case 5: Typing a nonexistent garbage string exits 1 without launching
       sb:clear_logs()
-      sb:install_noctalia_stub({ dmenu_stdout = "not-a-real-path-99999\n", dmenu_exit = 0 })
+      sb:install_kshell_stub({ dmenu_stdout = "not-a-real-path-99999\n", dmenu_exit = 0 })
       local r_bad = sb:run(BIN_PROJECT, { "--shell" })
       assert_eq(r_bad.code, 1, "typing nonexistent garbage in dmenu must exit 1; stderr=" .. r_bad.stderr)
       sleep_ms(40)
@@ -1224,7 +1224,7 @@ return {
   -- =========================================================================
   test("bb.keys.cli_validation", function()
     with_sandbox(function(sb)
-      sb:install_noctalia_stub({})
+      sb:install_kshell_stub({})
 
       for _, flag in ipairs({ "-h", "--help" }) do
         local res = sb:run(BIN_KEYS, { flag })
@@ -1307,7 +1307,7 @@ return {
       assert_eq(list_res.code, 0, "baseline --list failed")
 
       -- Selection -> exits 0, passes exact dmenu args and shortcut rows on stdin
-      sb:install_noctalia_stub({ dmenu_stdout = "Super + Return   Terminal\n", dmenu_exit = 0 })
+      sb:install_kshell_stub({ dmenu_stdout = "Super + Return   Terminal\n", dmenu_exit = 0 })
       local r_sel = sb:run(BIN_KEYS, {})
       assert_eq(r_sel.code, 0, "selection in kaze-keys must exit 0; stderr=" .. r_sel.stderr)
       local calls = sb:read_calls("kaze-shell")
@@ -1319,7 +1319,7 @@ return {
 
       -- Esc cancel (empty stdout, exit 0) -> exits 0
       sb:clear_logs()
-      sb:install_noctalia_stub({ dmenu_stdout = "", dmenu_exit = 0 })
+      sb:install_kshell_stub({ dmenu_stdout = "", dmenu_exit = 0 })
       local r_esc = sb:run(BIN_KEYS, {})
       assert_eq(r_esc.code, 0, "Esc cancel in kaze-keys must exit 0; stderr=" .. r_esc.stderr)
 
@@ -1330,7 +1330,7 @@ return {
 
       -- kaze-shell fails unambiguously (exit 2, not Esc cancel) -> exits 1
       sb:clear_logs()
-      sb:install_noctalia_stub({ dmenu_stdout = "", dmenu_stderr = "kaze-shell failed\n", dmenu_exit = 2 })
+      sb:install_kshell_stub({ dmenu_stdout = "", dmenu_stderr = "kaze-shell failed\n", dmenu_exit = 2 })
       local r_fail = sb:run(BIN_KEYS, {})
       assert_eq(r_fail.code, 1, "failing kaze-shell (exit 2) must cause kaze-keys to exit 1; stderr=" .. r_fail.stderr)
     end)
@@ -1529,7 +1529,7 @@ return {
     with_sandbox(function(sb)
       sb:install_stub("wl-copy", { read_stdin = "always" })
       sb:install_stub("notify-send")
-      sb:install_noctalia_stub({ msg_exit = 0 })
+      sb:install_kshell_stub({ msg_exit = 0 })
 
       local d = sb.root .. "/dir's space"
       mkdir_p(d)
@@ -1574,7 +1574,7 @@ return {
 
       -- wallpaper failing kaze-shell -> exit 1
       sb:clear_logs()
-      sb:install_noctalia_stub({ msg_exit = 1, msg_stderr = "ipc failed\n" })
+      sb:install_kshell_stub({ msg_exit = 1, msg_stderr = "ipc failed\n" })
       local r6 = sb:run(BIN_THUNAR, { "wallpaper", f2 })
       assert_eq(r6.code, 1, "failing kaze-shell must make wallpaper exit 1")
 

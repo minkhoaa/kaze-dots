@@ -508,11 +508,11 @@ kaze_detect_existing_dm() {
 }
 
 kaze_style_to_shell_preset() {
-    case "${1:-dynamic-island}" in
-        omarchy-rail|tui-hacker|floating-rail) printf 'omarchy\n' ;;
-        swiss-grid|retro-90s|cinema-frame|corner-hud) printf 'swiss\n' ;;
-        ghost-zero) printf 'ghost\n' ;;
-        *) printf 'island\n' ;;
+    case "${1:-island}" in
+        omarchy|omarchy-rail|rail|brutalist|tui-hacker|tui|hacker|floating-rail) printf 'omarchy\n' ;;
+        swiss|swiss-grid|notion|retro-90s|retro|win95|pixel|cinema-frame|cinema|corner-hud|floating-islands) printf 'swiss\n' ;;
+        ghost|ghost-zero|zero-bar) printf 'ghost\n' ;;
+        island|dynamic-island|hardware-notch|glass-studio|concave-notch|glass|macos|*) printf 'island\n' ;;
     esac
 }
 

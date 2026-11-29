@@ -983,7 +983,7 @@ local function run_external_confirm_dialog(ext_name, internal_name)
     if not timeout_sec or timeout_sec <= 0 then
         timeout_sec = 15
     end
-    -- Give Noctalia a brief moment to re-anchor layer-shell onto the external monitor
+    -- Give kaze-shell a brief moment to re-anchor layer-shell onto the external monitor
     -- after disabling the internal display so the confirmation prompt renders cleanly.
     if timeout_sec >= 1 then
         os.execute("sleep 0.25")

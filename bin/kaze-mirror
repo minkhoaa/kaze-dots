@@ -68,7 +68,7 @@ Options:
   --fast                   Shorter shortlist, 4 MiB warm-up, 2 sustained rounds
   --bench                  Include real-package ParallelDownloads A/B benchmark
   --rollback               Atomically restore the last committed transaction
-  --menu                   Open quick action menu via noctalia dmenu
+  --menu                   Open quick action menu via kaze-shell dmenu
   --tui                    Launch interactive TUI (upfront sudo + auto-apply; add --dry-run to preview)
   --tui-window             Open/focus/toggle floating kaze-mirror-tui Foot window
   --auto-run MODE          Auto-start TUI action (fast-dry|deep-dry|bench|rollback)
@@ -269,33 +269,6 @@ local function active_pid_path()
     return rdir .. "/mirror-active.pid"
 end
 
-local function toml_quote(s)
-    return '"' .. tostring(s):gsub("\\", "\\\\"):gsub('"', '\\"') .. '"'
-end
-
--- Event-driven zero-polling Noctalia bar indicator (exact kaze-record config-get guard pattern).
-local function sync_bar_indicator(active, phase_label)
-    if not fs.command_exists("noctalia") then return end
-    local wtype = fs.capture("noctalia msg config-get widget.mirror.type 2>/dev/null")
-    if not wtype then return end
-    wtype = wtype:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^['\"]", ""):gsub("['\"]$", "")
-    if wtype ~= "custom_button" then return end
-
-    local glyph, color, tooltip
-    if active then
-        glyph = "refresh"
-        color = "primary"
-        tooltip = "Mirror Optimizer — " .. (phase_label or "Scanning…") .. " (Click to focus)"
-    else
-        glyph = "server"
-        color = "on_surface_variant"
-        tooltip = "Mirror Optimizer (Left: Menu, Right: TUI)"
-    end
-    os.execute("noctalia msg config-set widget.mirror.glyph " .. q(toml_quote(glyph)) .. " >/dev/null 2>&1 || true")
-    os.execute("noctalia msg config-set widget.mirror.icon_color " .. q(toml_quote(color)) .. " >/dev/null 2>&1 || true")
-    os.execute("noctalia msg config-set widget.mirror.tooltip " .. q(toml_quote(tooltip)) .. " >/dev/null 2>&1 || true")
-end
-
 local function check_active_pid_and_clean_stale()
     local pfile = active_pid_path()
     if not pfile or not fs.file_exists(pfile) then return false end
@@ -304,7 +277,6 @@ local function check_active_pid_and_clean_stale()
         return true
     end
     os.remove(pfile)
-    sync_bar_indicator(false)
     return false
 end
 
@@ -975,15 +947,6 @@ cleanup() {
     if [ -n "$ORIG_STTY" ] && [ -e /dev/tty ]; then
         stty "$ORIG_STTY" </dev/tty 2>/dev/null || true
         printf '\033[?25h\033[?1049l\033[?2026l' >/dev/tty 2>/dev/null || true
-    fi
-    if command -v noctalia >/dev/null 2>&1; then
-        case "$(noctalia msg config-get widget.mirror.type 2>/dev/null || true)" in
-            *custom_button*)
-                noctalia msg config-set widget.mirror.glyph '"server"' >/dev/null 2>&1 || true
-                noctalia msg config-set widget.mirror.icon_color '"on_surface_variant"' >/dev/null 2>&1 || true
-                noctalia msg config-set widget.mirror.tooltip '"Mirror Optimizer (Left: Menu, Right: TUI)"' >/dev/null 2>&1 || true
-                ;;
-        esac
     fi
 }
 trap cleanup EXIT
@@ -1703,8 +1666,6 @@ local function execute_scan(scan_opts, on_progress)
         error("no managed Arch/CachyOS mirrorlists found in " .. opts.pacman_conf)
     end
 
-    sync_bar_indicator(true, "Scanning mirrors…")
-
     local arch_feed_cache, cachy_feed_cache = nil, nil
     local raw_groups = {}
     local pkgs_by_repo = {}
@@ -1751,7 +1712,6 @@ local function execute_scan(scan_opts, on_progress)
             local span_pct = math.floor((1 / n_groups) * (do_bench and 75 or 95))
             group_status[gi].state = "active"
             group_status[gi].detail = "fetching feed…"
-            sync_bar_indicator(true, grp.basename)
             emit_prog(base_pct + 1, grp.basename .. " — Fetching official HTTPS mirror feed…", nil, grp.basename .. ": fetching HTTPS mirror feed")
 
             local current_text = fs.read_file(grp.path) or ""
@@ -1966,18 +1926,15 @@ local function execute_scan(scan_opts, on_progress)
     end)
 
     if not ok_run then
-        sync_bar_indicator(false)
         if owned_wd then os.execute("rm -rf -- " .. q(work_dir)) end
         error(err_run, 0)
     end
 
     local pd_res, pre_res = nil, nil
     if do_bench then
-        sync_bar_indicator(true, "Benchmarking ParallelDownloads…")
         pd_res, pre_res = run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_repo, staged_overrides, best_eff_overall, fast_mode, emit_prog)
     end
 
-    sync_bar_indicator(false)
     if owned_wd then os.execute("rm -rf -- " .. q(work_dir)) end
 
     return {

@@ -386,9 +386,9 @@ impl ResolvedPalette {
         names
     }
 
-    /// Loads a palette JSON (v2 format matching `config/noctalia/palettes/*.json`)
-    /// from configured `palettes_dir`, `~/.config/kaze-shell/palettes`, or
-    /// `~/.config/noctalia/palettes`, falling back cleanly to built-in Kanagawa.
+    /// Loads a palette JSON (v2 format matching `config/kaze-shell/palettes/*.json`)
+    /// from configured `palettes_dir` or `~/.config/kaze-shell/palettes`, falling back
+    /// cleanly to built-in Kanagawa.
     pub fn load(name: &str, custom_dir: Option<&Path>) -> Self {
         Self::load_from_dirs(name, &Self::search_dirs(custom_dir))
     }
@@ -401,7 +401,6 @@ impl ResolvedPalette {
         match xdg_config_home() {
             Ok(home) => {
                 search_dirs.push(home.join("kaze-shell").join("palettes"));
-                search_dirs.push(home.join("noctalia").join("palettes"));
             }
             Err(err) => eprintln!("kaze-shell: skipping user palette directories: {err}"),
         }

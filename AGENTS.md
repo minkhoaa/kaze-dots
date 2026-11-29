@@ -35,7 +35,7 @@ find lua hypr bin tests -type f \( -name '*.lua' -o -path 'bin/kaze-*' \) -print
 lua tests/run.lua
 python3 -B -m unittest tests/vm/test_idle_sampler.py
 find scripts tests/vm -type f -name '*.sh' -print0 | xargs -0 -r -n1 bash -n
-shellcheck --severity=error scripts/*.sh tests/vm/verify.sh tests/vm/common.sh
+shellcheck --severity=error scripts/*.sh tests/vm/verify-kaze-shell.sh tests/vm/common.sh
 ```
 
 On pull requests and pushes to `main`, [`static-and-unit`](.github/workflows/ci.yml) runs Lua syntax and tests,

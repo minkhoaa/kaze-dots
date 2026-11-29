@@ -344,7 +344,7 @@ done < "$procs_file"
 exit 0
 ]], sh_quote(sb.state_dir .. "/ps_procs")))
 
-  -- Configurable kaze-shell, noctalia, foot, zsh config-check stubs.
+  -- Configurable kaze-shell, foot, zsh config-check stubs.
   write_file(sb.state_dir .. "/kaze_shell_validate_rc", "0\n")
   add_stub("kaze-shell", string.format([[#!/usr/bin/sh
 echo "STUB:kaze-shell:$*" >> %s
@@ -360,21 +360,6 @@ elif [ "${1:-}" = "inspect" ] || ([ "${1:-}" = "msg" ] && [ "${2:-}" = "status" 
 fi
 exit 0
 ]], sh_quote(sb.log), sh_quote(sb.state_dir .. "/kaze_shell_validate_rc")))
-
-  write_file(sb.state_dir .. "/noctalia_validate_rc", "0\n")
-  add_stub("noctalia", string.format([[#!/usr/bin/sh
-echo "STUB:noctalia:$*" >> %s
-for arg in "$@"; do
-  if [ "$arg" = "validate" ]; then
-    rc=$(/usr/bin/cat %s 2>/dev/null || echo 0)
-    if [ "$rc" != "0" ]; then
-      echo "noctalia config invalid" >&2
-    fi
-    exit "$rc"
-  fi
-done
-exit 0
-]], sh_quote(sb.log), sh_quote(sb.state_dir .. "/noctalia_validate_rc")))
 
   write_file(sb.state_dir .. "/foot_check_rc", "0\n")
   add_stub("foot", string.format([[#!/usr/bin/sh
@@ -983,10 +968,10 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         sb.config .. "/gtk-3.0/settings.ini",
         sb.config .. "/gtk-3.0/kaze-thunar.css",
         sb.config .. "/Thunar/uca.xml",
-        sb.config .. "/noctalia/palettes/Kaze-Swiss.json",
-        sb.config .. "/noctalia/palettes/Kaze-Phosphor.json",
-        sb.config .. "/noctalia/palettes/Kaze-Amber.json",
-        sb.config .. "/noctalia/palettes/Kaze-Retro90s.json",
+        sb.config .. "/kaze-shell/palettes/Kaze-Swiss.json",
+        sb.config .. "/kaze-shell/palettes/Kaze-Phosphor.json",
+        sb.config .. "/kaze-shell/palettes/Kaze-Amber.json",
+        sb.config .. "/kaze-shell/palettes/Kaze-Retro90s.json",
         sb.home .. "/.zshrc",
         sb.home .. "/.zprofile",
         sb.config .. "/zsh/conf.d",
@@ -1017,7 +1002,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
       -- Seeded editable files (regular files, NOT symlinks!)
       local seeded_editable = {
-        sb.config .. "/noctalia/config.toml",
+        sb.config .. "/kaze-shell/config.toml",
         sb.config .. "/Thunar/accels.scm",
         sb.config .. "/xfce4/xfconf/xfce-perchannel-xml/thunar.xml",
         sb.config .. "/hypr/user.lua",
@@ -1026,17 +1011,17 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         assert_true(is_regular_non_symlink(p), "seeded file must be regular file (not symlink): " .. p)
       end
 
-      -- noctalia/config.toml expands ~/Pictures/Wallpapers to $HOME/Pictures/Wallpapers
-      local noctalia_cfg = read_file(sb.config .. "/noctalia/config.toml") or ""
-      assert_contains(noctalia_cfg, sb.home .. "/Pictures/Wallpapers", "noctalia/config.toml must expand ~/Pictures/Wallpapers to $HOME/Pictures/Wallpapers")
-      assert_true(not noctalia_cfg:find("~/Pictures/Wallpapers", 1, true), "noctalia/config.toml must not leave unexpanded ~/Pictures/Wallpapers")
+      -- kaze-shell/config.toml seeded cleanly and zero noctalia artifacts created
+      local kshell_cfg = read_file(sb.config .. "/kaze-shell/config.toml") or ""
+      assert_contains(kshell_cfg, '[layout]\npreset = "omarchy"\n', "kaze-shell/config.toml must seed default layout preset")
+      assert_true(not lexists(sb.config .. "/noctalia/config.toml"), "apply.sh must not seed noctalia/config.toml")
+      assert_true(not lexists(sb.config .. "/noctalia/palettes/Kaze-Swiss.json"), "apply.sh must not seed noctalia palettes")
 
       -- Seeded empty placeholder files
       local placeholders = {
         sb.config .. "/foot/themes/kaze-shell",
         sb.config .. "/gtk-3.0/kaze-shell.css",
         sb.config .. "/gtk-4.0/kaze-shell.css",
-        sb.config .. "/gtk-3.0/kaze-style.css",
       }
       for _, p in ipairs(placeholders) do
         assert_true(is_regular_non_symlink(p), "placeholder must be regular file: " .. p)
@@ -1047,7 +1032,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local gtk_css = read_file(sb.config .. "/gtk-3.0/gtk.css") or ""
       assert_eq(count_occurrences(gtk_css, "kaze-shell.css"), 1, "gtk.css must import kaze-shell.css once")
       assert_eq(count_occurrences(gtk_css, "kaze-thunar.css"), 1, "gtk.css must import kaze-thunar.css once")
-      assert_eq(count_occurrences(gtk_css, "kaze-style.css"), 1, "gtk.css must import kaze-style.css once")
+      assert_eq(count_occurrences(gtk_css, "kaze-style.css"), 0, "gtk.css must not import kaze-style.css")
 
       -- Ensure no blocked system commands were invoked
       local log_data = read_file(sb.log) or ""
@@ -1083,13 +1068,13 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(is_dir(b1), "1st backup dir must exist")
 
       -- Make user edits to all editable/user-owned files
-      local edit_noctalia = (read_file(sb.config .. "/noctalia/config.toml") or "") .. "\n# kaze-bb-user-noctalia-edit\n"
+      local edit_kshell = (read_file(sb.config .. "/kaze-shell/config.toml") or "") .. "\n# kaze-bb-user-kshell-edit\n"
       local edit_accels = (read_file(sb.config .. "/Thunar/accels.scm") or "") .. "\n; kaze-bb-user-accels-edit\n"
       local edit_user_lua = "-- kaze-bb-user-lua-edit\nreturn { smart_gaps = true }\n"
       local edit_user_zsh = "# kaze-bb-user-zsh-edit\nexport KAZE_BB_ZSH=1\n"
       local edit_zprofile_local = "# kaze-bb-zprofile-local-edit\nexport KAZE_BB_ZPROF=1\n"
 
-      write_file(sb.config .. "/noctalia/config.toml", edit_noctalia)
+      write_file(sb.config .. "/kaze-shell/config.toml", edit_kshell)
       write_file(sb.config .. "/Thunar/accels.scm", edit_accels)
       write_file(sb.config .. "/hypr/user.lua", edit_user_lua)
       write_file(sb.config .. "/zsh/user.zsh", edit_user_zsh)
@@ -1110,7 +1095,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(b2 ~= b3 and b1 ~= b3, "3rd apply must create a distinct backup dir")
 
       -- Verify ALL user edits preserved after 2nd & 3rd re-apply
-      assert_eq(read_file(sb.config .. "/noctalia/config.toml"), edit_noctalia, "noctalia/config.toml edits must be preserved")
+      assert_eq(read_file(sb.config .. "/kaze-shell/config.toml"), edit_kshell, "kaze-shell/config.toml edits must be preserved")
       assert_eq(read_file(sb.config .. "/Thunar/accels.scm"), edit_accels, "Thunar/accels.scm edits must be preserved")
       assert_eq(read_file(sb.config .. "/hypr/user.lua"), edit_user_lua, "hypr/user.lua edits must be preserved")
       assert_eq(read_file(sb.config .. "/zsh/user.zsh"), edit_user_zsh, "zsh/user.zsh edits must be preserved")
@@ -1121,7 +1106,6 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_contains(gtk_css, custom_css_line, "gtk.css must preserve pre-existing custom CSS lines")
       assert_eq(count_occurrences(gtk_css, "kaze-shell.css"), 1, "gtk.css must not duplicate kaze-shell.css import")
       assert_eq(count_occurrences(gtk_css, "kaze-thunar.css"), 1, "gtk.css must not duplicate kaze-thunar.css import")
-      assert_eq(count_occurrences(gtk_css, "kaze-style.css"), 1, "gtk.css must not duplicate kaze-style.css import")
     end)
   end)
 
@@ -1144,8 +1128,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(is_symlink(sb.data .. "/applications/yazi.desktop"), "yazi.desktop symlink must exist in spaced XDG_DATA_HOME")
       assert_true(is_symlink(sb.data .. "/kaze-dots/lua/kaze"), "lua/kaze symlink must exist in spaced XDG_DATA_HOME")
 
-      local noctalia_cfg = read_file(sb.config .. "/noctalia/config.toml") or ""
-      assert_contains(noctalia_cfg, sb.home .. "/Pictures/Wallpapers", "noctalia config must expand spaced $HOME/Pictures/Wallpapers")
+      local kshell_cfg = read_file(sb.config .. "/kaze-shell/config.toml") or ""
+      assert_contains(kshell_cfg, '[layout]\npreset = "omarchy"\n', "spaced XDG_CONFIG_HOME must seed kaze-shell/config.toml")
 
       -- Reapply in spaced paths to verify spaced baseline preservation
       local r2 = run_apply(sb, { "--yes" })
@@ -1231,14 +1215,13 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         sb.config .. "/hypr/execs.lua",
         sb.config .. "/hypr/keybinds.lua",
         sb.config .. "/hypr/xdph.conf",
-        sb.config .. "/noctalia/config.toml",
-        sb.config .. "/noctalia/palettes/Kaze-Swiss.json",
+        sb.config .. "/kaze-shell/config.toml",
+        sb.config .. "/kaze-shell/palettes/Kaze-Swiss.json",
         sb.config .. "/Thunar/accels.scm",
         sb.config .. "/Thunar/uca.xml",
         sb.config .. "/yazi/yazi.toml",
-        sb.config .. "/foot/themes/noctalia",
-        sb.config .. "/gtk-3.0/noctalia.css",
-        sb.config .. "/gtk-3.0/kaze-style.css",
+        sb.config .. "/foot/themes/kaze-shell",
+        sb.config .. "/gtk-3.0/kaze-shell.css",
         sb.config .. "/gtk-3.0/kaze-thunar.css",
         sb.data .. "/applications/yazi.desktop",
         sb.data .. "/kaze-dots/lua/kaze",
@@ -1367,12 +1350,12 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
     with_sandbox({ minimal_bins = true }, function(sb)
       assert_eq(run_apply(sb, { "--yes" }).rc, 0, "apply failed")
 
-      -- Config validation: noctalia config validate failure -> [FAIL], exit 1
-      write_file(sb.state_dir .. "/noctalia_validate_rc", "1\n")
+      -- Config validation: kaze-shell config validate failure -> [FAIL], exit 1
+      write_file(sb.state_dir .. "/kaze_shell_validate_rc", "1\n")
       local rn = run_doctor(sb, { "--offline", "--profile", "minimal" })
-      write_file(sb.state_dir .. "/noctalia_validate_rc", "0\n")
-      assert_eq(rn.rc, 1, "failing noctalia config validate must exit 1:\n" .. rn.combined)
-      assert_contains(rn.combined, "[FAIL]", "failing noctalia config validate must emit [FAIL]")
+      write_file(sb.state_dir .. "/kaze_shell_validate_rc", "0\n")
+      assert_eq(rn.rc, 1, "failing kaze-shell config validate must exit 1:\n" .. rn.combined)
+      assert_contains(rn.combined, "[FAIL]", "failing kaze-shell config validate must emit [FAIL]")
 
       -- Config validation: foot --check-config failure -> [FAIL], exit 1
       write_file(sb.state_dir .. "/foot_check_rc", "1\n")
@@ -1399,7 +1382,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_contains(r_c_off.combined, "[WARN]", "LANG=C in --offline must emit [WARN]")
 
       -- LANG=C in live mode -> [FAIL] and exit 1
-      local live_env = set_live_healthy(sb, { lang = "C", procs = { "noctalia", "foot" } })
+      local live_env = set_live_healthy(sb, { lang = "C", procs = { ["kaze-shell"] = 1, foot = 1 } })
       local r_c_live = run_doctor(sb, { "--profile", "minimal" }, { env = live_env })
       assert_eq(r_c_live.rc, 1, "LANG=C in live mode must exit 1:\n" .. r_c_live.combined)
       assert_contains(r_c_live.combined, "[FAIL]", "LANG=C in live mode must emit [FAIL]")
@@ -1418,7 +1401,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(r_off.rc, 0, "unapplied $HOME in --offline must warn and exit 0:\n" .. r_off.combined)
       assert_contains(r_off.combined, "[WARN]", "unapplied $HOME in --offline must emit [WARN]")
 
-      local live_env = set_live_healthy(sb, { procs = { "noctalia", "foot" } })
+      local live_env = set_live_healthy(sb, { procs = { ["kaze-shell"] = 1, foot = 1 } })
       local r_live = run_doctor(sb, { "--profile", "minimal" }, { env = live_env })
       assert_eq(r_live.rc, 1, "unapplied $HOME in live mode must fail with exit 1:\n" .. r_live.combined)
       assert_contains(r_live.combined, "[FAIL]", "unapplied $HOME in live mode must emit [FAIL]")
@@ -1580,7 +1563,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(r_clean.rc, 0, "kaze-doctor --diff on freshly seeded config must exit 0:\n" .. r_clean.combined)
 
       -- --diff --template PATH with custom template that differs from config.toml
-      local custom_tpl = sb.root .. "/custom-noctalia.toml"
+      local custom_tpl = sb.root .. "/custom-kaze-shell.toml"
       write_file(custom_tpl, "[kaze_bb_template_sentinel]\nsentinel_key = true\n")
       local r_custom = run_doctor(sb, { "--diff", "--template", custom_tpl })
       assert_eq(r_custom.rc, 0, "kaze-doctor --diff --template <path> must exit 0:\n" .. r_custom.combined)
@@ -1645,7 +1628,6 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         "kaze-share-control",
         "kaze-tui-drawer",
         "kaze-mirror-tui",
-        "kaze-theme-hub",
       }
       for _, name in ipairs(required_wr) do
         local found = list_has_matching_entry(cap.calls.window_rule, function(wr)
@@ -1753,7 +1735,7 @@ return {
     end
   end)
 
-  test("bb.hypr.runtime_monitors_and_noctalia_theme_hooks", function()
+  test("bb.hypr.runtime_monitors_and_kaze_theme_hooks", function()
     with_sandbox({ minimal_bins = true }, function(sb)
       assert_eq(run_apply(sb, { "--yes" }).rc, 0, "apply failed")
 

@@ -193,7 +193,6 @@ local function create_sandbox(kaze_record_bin, opts)
   write_file(sb.mock .. "/systemctl_start_rc", tostring(opts.start_rc or 0))
   write_file(sb.mock .. "/systemctl_stop_rc", tostring(opts.stop_rc or 0))
   write_file(sb.mock .. "/systemctl_finalize_mode", opts.finalize_mode or "ok")
-  write_file(sb.mock .. "/noctalia_widget_type", opts.widget_type or "'custom_button'\n")
   write_file(sb.mock .. "/dmenu_mode", opts.dmenu_mode or "esc")
   write_file(sb.mock .. "/dmenu_arg", opts.dmenu_arg or "")
   write_file(sb.mock .. "/slurp_stdout", opts.slurp_stdout or "100,200 800x600\neDP-1\n")
@@ -361,7 +360,7 @@ esac
   -- kaze-shell stub (records msg display-status / island-activity / island-clear & handles dmenu)
   add_stub("kaze-shell", string.format([=[#!/bin/sh
 MOCK=%s
-printf '%%s\n' "$*" >> "$MOCK/noctalia_raw.log"
+printf '%%s\n' "$*" >> "$MOCK/kshell_raw.log"
 
 if [ "$1" = "msg" ]; then
   if [ "$2" = "capture" ] && [ "$3" = "region" ]; then
@@ -370,15 +369,15 @@ if [ "$1" = "msg" ]; then
     cat "$MOCK/slurp_stderr" >&2
     exit $(cat "$MOCK/slurp_rc")
   elif [ "$2" = "display-status" ]; then
-    printf 'SET\tdisplay.status\t%%s\n' "$3" >> "$MOCK/noctalia.log"
+    printf 'SET\tdisplay.status\t%%s\n' "$3" >> "$MOCK/kshell.log"
   elif [ "$2" = "island-activity" ]; then
-    printf 'SET\tisland.activity.%%s\t%%s\n' "$3" "$4" >> "$MOCK/noctalia.log"
+    printf 'SET\tisland.activity.%%s\t%%s\n' "$3" "$4" >> "$MOCK/kshell.log"
   elif [ "$2" = "island-clear" ]; then
-    printf 'SET\tisland.clear\t%%s\n' "$3" >> "$MOCK/noctalia.log"
+    printf 'SET\tisland.clear\t%%s\n' "$3" >> "$MOCK/kshell.log"
   fi
   exit 0
 elif [ "$1" = "dmenu" ]; then
-  printf 'DMENU\t%%s\n' "$*" >> "$MOCK/noctalia.log"
+  printf 'DMENU\t%%s\n' "$*" >> "$MOCK/kshell.log"
   cat > "$MOCK/dmenu_items.txt"
   mode=$(cat "$MOCK/dmenu_mode")
   arg=$(cat "$MOCK/dmenu_arg")
@@ -611,8 +610,8 @@ exit 0
   function sb:clear_logs()
     exec_status("/usr/bin/rm -f " ..
       sh_quote(self.mock .. "/systemctl.log") .. " " ..
-      sh_quote(self.mock .. "/noctalia.log") .. " " ..
-      sh_quote(self.mock .. "/noctalia_raw.log") .. " " ..
+      sh_quote(self.mock .. "/kshell.log") .. " " ..
+      sh_quote(self.mock .. "/kshell_raw.log") .. " " ..
       sh_quote(self.mock .. "/slurp.log") .. " " ..
       sh_quote(self.mock .. "/hyprctl.log") .. " " ..
       sh_quote(self.mock .. "/pactl.log") .. " " ..
@@ -629,10 +628,10 @@ exit 0
     return read_file(self.mock .. "/" .. name) or ""
   end
 
-  function sb:noctalia_sets()
+  function sb:kshell_sets()
     local sets = {}
     local ordered = {}
-    for _, line in ipairs(split_lines(self:read_log("noctalia.log"))) do
+    for _, line in ipairs(split_lines(self:read_log("kshell.log"))) do
       local key, val = line:match("^SET\t([^\t]+)\t(.*)$")
       if key then
         local norm = strip_quotes(val)
@@ -643,8 +642,8 @@ exit 0
     return sets, ordered
   end
 
-  function sb:noctalia_dmenu_called()
-    for _, line in ipairs(split_lines(self:read_log("noctalia.log"))) do
+  function sb:kshell_dmenu_called()
+    for _, line in ipairs(split_lines(self:read_log("kshell.log"))) do
       if line:match("^DMENU\t") then
         return true
       end
@@ -897,7 +896,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(env.KAZE_RECORD_REGION, "", "KAZE_RECORD_REGION should be empty for full-screen")
       assert_eq(env.KAZE_RECORD_AUDIO, "", "KAZE_RECORD_AUDIO should be empty by default")
 
-      local sets_start = sb:noctalia_sets()
+      local sets_start = sb:kshell_sets()
       assert_eq(sets_start["display.status"], "recording", "start must set display-status recording")
       assert_contains(sets_start["island.activity.record"] or "", '"active":true',
         "start must push island-activity record")
@@ -927,7 +926,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         "stop must write saved .mp4 path to record.last")
       assert_true(trim(sb:read_log("notify.log")) ~= "", "stop must send notify-send notification")
 
-      local sets_stop = sb:noctalia_sets()
+      local sets_stop = sb:kshell_sets()
       assert_eq(sets_stop["display.status"], "idle", "stop must reset display-status idle")
       assert_eq(sets_stop["island.clear"], "record", "stop must clear island-activity record")
 
@@ -958,7 +957,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local r = sb:run({ "stop" })
       assert_eq(r.code, 0, "stop when inactive must exit 0 (err=" .. r.stderr .. ")")
       assert_true(not sb:systemctl_called_with("start "), "stop when inactive must not start recording")
-      local sets = sb:noctalia_sets()
+      local sets = sb:kshell_sets()
       assert_eq(sets["display.status"], "idle", "stop when inactive must reset display-status idle")
       assert_eq(sets["island.clear"], "record", "stop when inactive must clear island-activity record")
     end)
@@ -1271,7 +1270,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_contains(sb:read_log("notify.log"), "GIF saved",
         "stop --gif must send 'GIF saved' notification")
 
-      local sets = sb:noctalia_sets()
+      local sets = sb:kshell_sets()
       assert_eq(sets["display.status"], "idle", "stop --gif must reset display-status idle")
       assert_eq(sets["island.clear"], "record", "stop --gif must clear island-activity record")
     end)
@@ -1293,7 +1292,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         assert_true(file_exists(tmp_mp4) and (file_size(tmp_mp4) or 0) > 0,
           "source MP4 MUST be preserved when ffmpeg=" .. mode .. ": " .. tmp_mp4)
 
-        local sets = sb:noctalia_sets()
+        local sets = sb:kshell_sets()
         assert_eq(sets["display.status"], "idle",
           "indicator must still reset on ffmpeg=" .. mode .. " failure")
         assert_eq(sets["island.clear"], "record",
@@ -1310,14 +1309,14 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       with_sandbox(kaze_record_bin, { style = style }, function(sb)
         local r1 = sb:run({ "start" })
         assert_eq(r1.code, 0, style .. " mp4 start failed: " .. r1.stderr)
-        local s1 = sb:noctalia_sets()
+        local s1 = sb:kshell_sets()
         assert_eq(s1["display.status"], "recording", style .. " mp4 start must set display-status recording")
         assert_contains(s1["island.activity.record"] or "", '"gif":false', style .. " mp4 start must report gif=false")
 
         sb:clear_logs()
         local r2 = sb:run({ "stop" })
         assert_eq(r2.code, 0, style .. " mp4 stop failed: " .. r2.stderr)
-        local s2 = sb:noctalia_sets()
+        local s2 = sb:kshell_sets()
         assert_eq(s2["display.status"], "idle", style .. " mp4 stop must set display-status idle")
         assert_eq(s2["island.clear"], "record", style .. " mp4 stop must clear island record activity")
       end)
@@ -1326,14 +1325,14 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       with_sandbox(kaze_record_bin, { style = style }, function(sb)
         local r1 = sb:run({ "start", "--gif" })
         assert_eq(r1.code, 0, style .. " gif start failed: " .. r1.stderr)
-        local s1 = sb:noctalia_sets()
+        local s1 = sb:kshell_sets()
         assert_eq(s1["display.status"], "recording", style .. " gif start must set display-status recording")
         assert_contains(s1["island.activity.record"] or "", '"gif":true', style .. " gif start must report gif=true")
 
         sb:clear_logs()
         local r2 = sb:run({ "stop" })
         assert_eq(r2.code, 0, style .. " gif stop failed: " .. r2.stderr)
-        local s2 = sb:noctalia_sets()
+        local s2 = sb:kshell_sets()
         assert_eq(s2["display.status"], "idle", style .. " gif stop must set display-status idle")
         assert_eq(s2["island.clear"], "record", style .. " gif stop must clear island record activity")
       end)
@@ -1345,7 +1344,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       with_sandbox(kaze_record_bin, { style = "omarchy-rail" }, function(sb)
         local r1 = sb:run(start_args)
         assert_eq(r1.code, 0, "omarchy-rail " .. tag .. " failed: " .. r1.stderr)
-        local s1 = sb:noctalia_sets()
+        local s1 = sb:kshell_sets()
         assert_eq(s1["display.status"], "recording",
           "omarchy-rail " .. tag .. " must set display-status recording")
         assert_contains(s1["island.activity.record"] or "", '"active":true',
@@ -1354,7 +1353,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         sb:clear_logs()
         local r2 = sb:run({ "stop" })
         assert_eq(r2.code, 0, "omarchy-rail stop (" .. tag .. ") failed: " .. r2.stderr)
-        local s2 = sb:noctalia_sets()
+        local s2 = sb:kshell_sets()
         assert_eq(s2["display.status"], "idle", "omarchy-rail stop must reset display-status idle")
         assert_eq(s2["island.clear"], "record", "omarchy-rail stop must clear island record activity")
       end)
@@ -1368,7 +1367,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       with_sandbox(kaze_record_bin, { dmenu_mode = mode }, function(sb)
         local r = sb:run({ "--menu" })
         assert_eq(r.code, 0, "--menu " .. mode .. " when idle must exit 0 (err=" .. r.stderr .. ")")
-        assert_true(sb:noctalia_dmenu_called(), "--menu must invoke noctalia dmenu")
+        assert_true(sb:kshell_dmenu_called(), "--menu must invoke kaze-shell dmenu")
         local items = split_nonempty_lines(sb:read_log("dmenu_items.txt"))
         assert_eq(#items, 8, "idle --menu without record.last must present 8 base items, got " .. #items)
         assert_true(not sb:systemctl_called_with("start "), "--menu Esc must not start recording")
@@ -1473,7 +1472,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
         local r_esc = sb:run({ "--menu" })
         assert_eq(r_esc.code, 0, "--menu Esc when " .. busy_state .. " must exit 0 (err=" .. r_esc.stderr .. ")")
-        assert_true(sb:noctalia_dmenu_called(), "--menu when " .. busy_state .. " must invoke dmenu")
+        assert_true(sb:kshell_dmenu_called(), "--menu when " .. busy_state .. " must invoke dmenu")
         assert_contains(sb:read_log("dmenu_items.txt"), "Stop Recording",
           "--menu when " .. busy_state .. " must present 'Stop Recording'")
         assert_true(not sb:systemctl_called_with("stop "),
@@ -1502,7 +1501,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
         local r_bar = sb:run({ "--bar" })
         assert_eq(r_bar.code, 0, "--bar when " .. busy_state .. " must stop cleanly (err=" .. r_bar.stderr .. ")")
-        assert_true(not sb:noctalia_dmenu_called(), "--bar when " .. busy_state .. " must NOT open dmenu")
+        assert_true(not sb:kshell_dmenu_called(), "--bar when " .. busy_state .. " must NOT open dmenu")
         assert_true(sb:systemctl_called_with("stop kaze-record.service"),
           "--bar when " .. busy_state .. " must stop kaze-record.service")
         assert_eq(trim(r_bar.stdout), env.KAZE_RECORD_FILE, "--bar stop must print saved path")
@@ -1513,7 +1512,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
     with_sandbox(kaze_record_bin, { dmenu_mode = "esc" }, function(sb)
       local r_bar = sb:run({ "--bar" })
       assert_eq(r_bar.code, 0, "--bar when idle + Esc must exit 0 (err=" .. r_bar.stderr .. ")")
-      assert_true(sb:noctalia_dmenu_called(), "--bar when idle must open dmenu (--menu)")
+      assert_true(sb:kshell_dmenu_called(), "--bar when idle must open dmenu (--menu)")
       local items = split_nonempty_lines(sb:read_log("dmenu_items.txt"))
       assert_eq(#items, 8, "--bar when idle must show the 8 idle menu items")
       assert_true(not sb:systemctl_called_with("start "), "--bar Esc must not start service")
@@ -1602,7 +1601,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         "start failure must clean up record.env")
       assert_eq(#list_dir_files(sb.videos), 0,
         "start failure must clean up empty reserved file in Videos dir")
-      local sets = sb:noctalia_sets()
+      local sets = sb:kshell_sets()
       assert_eq(sets["display.status"], "idle",
         "start failure must reset display-status idle")
       assert_eq(sets["island.clear"], "record",

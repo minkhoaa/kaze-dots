@@ -1,20 +1,22 @@
-# Spec 01 — Architecture & Runtime Model (Noctalia Shell v5.x Native)
+# Spec 01 — Architecture & Runtime Model (`kaze-shell` Native)
 
 ## 1. High-Level Model
 
-`kaze-dots` separates **native C/C++ desktop rendering** from **lightweight Hyprland Lua configuration and on-demand CLI helpers**:
+`kaze-dots` separates **native Rust Wayland shell rendering (`kaze-shell`)** from **lightweight Hyprland Lua configuration and on-demand CLI helpers**:
 
 ```text
-  ~/.config/noctalia/config.toml   (User-editable; managed live via Noctalia Settings GUI)
+  ~/.config/kaze-shell/config.toml   (Layer 1 defaults; user-editable)
+  ~/.config/kaze-shell/settings.toml (Layer 2 GUI/IPC overrides; atomic writes)
+  ~/.local/state/kaze/layout-state.toml (Active preset: island | omarchy | swiss | ghost)
          │
-         ▼  [noctalia (C++ v5.x, kaze-noctalia.service)]
-         │   ├─ Bar, Launcher (dmenu), Control Center, Notifications, OSD
-         │   ├─ Wallpaper, Idle/DPMS, Lockscreen, Night Light, Caffeine, Polkit, Screenshots
+         ▼  [kaze-shell (Rust, kaze-shell.service)]
+         │   ├─ Bar, Dynamic Island, Dock, Switcher, Launcher (dmenu), Control Center
+         │   ├─ Notifications, OSD, Wallpaper, Idle/DPMS, Lockscreen, Night Light, Polkit, Capture
          │   └─ Built-in Theme Templates:
-         │        ├─ ~/.config/hypr/noctalia.lua        (required live by hypr/hyprland.lua)
-         │        ├─ ~/.config/foot/themes/noctalia     (included by foot.ini & kaze-footclient)
-         │        ├─ ~/.config/gtk-{3,4}.0/noctalia.css (imported without waking portals)
-         │        └─ ~/.config/btop/themes/noctalia.theme
+         │        ├─ ~/.config/hypr/kaze-theme.lua        (required live by hypr/hyprland.lua)
+         │        ├─ ~/.config/foot/themes/kaze-shell     (included by foot.ini & kaze-footclient)
+         │        ├─ ~/.config/gtk-{3,4}.0/kaze-shell.css (imported without waking portals)
+         │        └─ ~/.config/btop/themes/kaze-shell.theme
 
   ~/.config/hypr/user.lua          (Optional per-machine Hyprland overrides)
          +
@@ -23,7 +25,7 @@
          ▼  [Hyprland 0.57+ native Lua engine: hypr/hyprland.lua]
              ├─ env.lua      (Wayland/toolkit env, UTF-8 locale, optional fcitx5 & hybrid GPU)
              ├─ core.lua     (dwindle, 0px rounding, 2px border, animations, input, 3-finger swipe)
-             ├─ rules.lua    (window/workspace rules, smart_gaps, noctalia-no-anim layer rule)
+             ├─ rules.lua    (window/workspace rules, smart_gaps, kaze-shell-no-anim layer rule)
              ├─ execs.lua    (kaze-session start/stop, monitor.added/removed hotplug hooks)
              └─ keybinds.lua (single-source bindings from lua/kaze/keybinds_data.lua)
 ```
@@ -31,7 +33,7 @@
 ### Key Architectural Invariant
 - **Zero persistent Lua, Python, or Node processes run in the background.**
 - Lua runs only inside Hyprland 0.57+ during config load/reload and as short-lived CLI commands (`bin/kaze-*`).
-- Noctalia runs strictly offline with zero telemetry and zero polling modules (`offline_mode = true`, `telemetry_enabled = false`, `[weather]`/`[calendar]`/`[system.monitor]`/`[dock]`/`[desktop_widgets]` disabled).
+- `kaze-shell` runs offline/zero-telemetry by default, software-rendered into `wl_shm` with zero Qt/GTK/Electron/wgpu runtime dependencies.
 
 ## 2. Runtime Process Graph (Steady-State Idle)
 
@@ -39,7 +41,7 @@ In the `minimal` profile, `kaze-session.target` runs **2 resident native daemons
 
 | Service / Unit | Process | Role | Notes |
 |---|---|---|---|
-| `kaze-noctalia.service` | `noctalia` | Native C++ v5.x shell (bar, launcher, notifications, OSD, idle, lock, wallpaper, screenshots, clipboard, Control Center) | Tuned jemalloc (`MALLOC_CONF=background_thread:false,narenas:1,dirty_decay_ms:1000,muzzy_decay_ms:5000,lg_tcache_max:10`) |
+| `kaze-shell.service` | `kaze-shell daemon` | Native Rust Wayland shell (bar, island, dock, launcher, notifications, OSD, idle, lock, wallpaper, capture, clipboard, Control Center, Settings) | Software `wl_shm` rendering; zero early portals |
 | `foot-server.service` + `foot-server.socket` | `foot --server=3` | Shared terminal daemon for instant `kaze-footclient` and `kaze-tui` windows | Uses Arch's packaged unit via systemd drop-ins; never restarted on theme switches |
 
 Optional / on-demand units:
@@ -49,10 +51,10 @@ Optional / on-demand units:
 
 ## 3. Configuration Resolution & Ownership
 
-1. **Noctalia Shell (`~/.config/noctalia/config.toml`)**:
-   - Seeded once as an editable copy from `config/noctalia/config.toml` on first `scripts/apply.sh`.
-   - User edits made via Noctalia Settings GUI (`Super + I`) or directly in TOML are preserved across `apply.sh` re-runs.
-   - Run `kaze-doctor --diff` after updating the repo to inspect any newly added upstream sections, keys, or bar widgets.
+1. **`kaze-shell` (`~/.config/kaze-shell/config.toml` + `settings.toml`)**:
+   - `config.toml` is seeded once as an editable copy from `config/kaze-shell/config.toml` on first `scripts/apply.sh`.
+   - GUI/IPC edits persist atomically into `settings.toml` without rewriting `config.toml`; active layout preset persists in `$XDG_STATE_HOME/kaze/layout-state.toml`.
+   - Run `kaze-doctor --diff` after updating the repo to inspect newly added upstream sections, keys, or list items in `config/kaze-shell/config.toml`.
 2. **Hyprland Settings (`lua/kaze/hypr_user.lua`)**:
    - Deep-merges built-in defaults → `~/.config/kaze/profile` → optional `~/.config/hypr/user.lua` (loaded in an isolated environment via `loadfile(..., "t", {})` with `pcall` fallback so syntax errors never break Hyprland startup).
    - Runtime display overrides (from `kaze-display`) are persisted per session in `$XDG_RUNTIME_DIR/kaze/monitors.lua` and re-applied on `hyprctl reload`.
@@ -73,12 +75,10 @@ lua/kaze/
 ├── keybinds_data.lua  # Single pure-Lua shortcut registry shared by hypr/keybinds.lua & kaze-keys
 ├── mirror.lua         # Pure-Lua pacman.conf parser, saturation math (Q1..Q4, B1/B4), validators
 ├── mirror_tui.lua     # Pure-Lua 5-screen Omarchy ANSI TUI & sudo TTY handoff adapter
-├── popups.lua         # Shared `noctalia dmenu` picker wrapper
+├── popups.lua         # Shared `kaze-shell dmenu` picker wrapper
 ├── projects.lua       # Pure-Lua zoxide/fd project discovery & launch command builder
 ├── session.lua        # kaze-session.target lifecycle, session.env renderer, lock/DPMS helpers
-├── styles.lua         # Pure-Lua Noctalia v5 visual preset definitions & surgical TOML updater
-├── theme_hub_tui.lua  # Pure-Lua 2-column visual Theme Hub with TrueColor illustrations & live preview
-├── toml_diff.lua      # Pure-Lua Noctalia config.toml section/key/widget drift checker
+├── toml_diff.lua      # Pure-Lua kaze-shell config.toml section/key/list drift checker
 └── utility.lua        # Shared systemd user unit query/start/stop helpers
 ```
 
@@ -93,12 +93,12 @@ lua/kaze/
 | `$XDG_CONFIG_HOME/hypr/{hyprland,env,core,rules,execs,keybinds}.lua` | Symlink → `<repo>/hypr/*.lua` |
 | `$XDG_CONFIG_HOME/hypr/xdph.conf` | Symlink → `<repo>/config/hypr/xdph.conf` |
 | `$XDG_CONFIG_HOME/hypr/user.lua` | Seeded once from `templates/hypr-user.lua.example` (auto-seeding `drm_devices` + `prefer_mesa_egl` on hybrid laptops when absent); never overwritten or deleted on rollback |
-| `$XDG_CONFIG_HOME/noctalia/config.toml` | Seeded editable file from `config/noctalia/config.toml`; preserved across re-applies |
-| `$XDG_CONFIG_HOME/noctalia/palettes/*.json` | Symlinks → `<repo>/config/noctalia/palettes/*.json` (8 Version-2 custom palettes) |
+| `$XDG_CONFIG_HOME/kaze-shell/config.toml` | Seeded editable file from `config/kaze-shell/config.toml`; preserved across re-applies |
+| `$XDG_CONFIG_HOME/kaze-shell/palettes/*.json` | Symlinks → `<repo>/config/kaze-shell/palettes/*.json` (8 Version-2 custom palettes) |
 | `~/Pictures/Wallpapers/*.jpg` | Symlinks → `<repo>/assets/wallpapers/*.jpg` (10 bundled 4K MIT-licensed wallpapers; user-owned wallpapers preserved) |
 | `$XDG_CONFIG_HOME/foot/foot.ini` | Symlink → `<repo>/config/foot/foot.ini` |
-| `$XDG_CONFIG_HOME/foot/themes/noctalia` | Empty placeholder created on first apply (plus symlink at `~/.config/foot/themes/noctalia` when `XDG_CONFIG_HOME` is customized); populated live by Noctalia's `foot` template |
-| `$XDG_CONFIG_HOME/gtk-3.0/{settings.ini,kaze-thunar.css,gtk.css,noctalia.css,kaze-style.css}` | Symlinks + managed `gtk.css` imports and preset CSS overlay for GTK3/Thunar |
+| `$XDG_CONFIG_HOME/foot/themes/kaze-shell` | Empty placeholder created on first apply (plus symlink at `~/.config/foot/themes/kaze-shell` when `XDG_CONFIG_HOME` is customized); populated live by `kaze-shell`'s `foot` template |
+| `$XDG_CONFIG_HOME/gtk-3.0/{settings.ini,kaze-thunar.css,gtk.css,kaze-shell.css}` & `$XDG_CONFIG_HOME/gtk-4.0/kaze-shell.css` | Symlinks + managed `gtk.css` imports (`kaze-shell.css`, `kaze-thunar.css`) |
 | `$XDG_CONFIG_HOME/Thunar/{uca.xml,accels.scm}` & `$XDG_CONFIG_HOME/xfce4/xfconf/xfce-perchannel-xml/thunar.xml` | Symlinked custom actions (`uca.xml`) + editable seeded shortcuts & xfconf defaults |
 | `$XDG_CONFIG_HOME/starship.toml` | Symlink → `<repo>/config/starship/starship.toml` |
 | `$XDG_CONFIG_HOME/fastfetch/config.jsonc` | Symlink → `<repo>/config/fastfetch/config.jsonc` |
@@ -110,7 +110,7 @@ lua/kaze/
 | `$XDG_CONFIG_HOME/{chrome,chromium,brave,microsoft-edge-stable}-flags.conf`, `vivaldi-stable.conf` | Symlinks → `<repo>/config/browsers/chromium-flags.conf` (comment-free `ParallelDownloading` + `QUIC`) |
 | `~/.zshrc`, `~/.zprofile`, `$XDG_CONFIG_HOME/zsh/conf.d` | Symlinks → `<repo>/config/zsh/{zshrc,zprofile,conf.d}` |
 | `$XDG_CONFIG_HOME/systemd/user/` | Symlinks → `<repo>/config/systemd/user/` units and `foot-server` drop-ins |
-| `~/.local/bin/kaze-*` | Symlinks → `<repo>/bin/kaze-*` (11 helper CLIs) |
-| `$XDG_CONFIG_HOME/kaze/{profile,style,saved-theme.json}` | Active profile (`minimal`/`full`), active visual preset (11 presets, default `dynamic-island`), and saved `[theme]` for palette-locked presets |
+| `~/.local/bin/kaze-*` | Symlinks → `<repo>/bin/kaze-*` (12 helper CLIs) + `<repo>/kaze-shell/target/release/kaze-shell` |
+| `$XDG_CONFIG_HOME/kaze/profile` & `$XDG_STATE_HOME/kaze/layout-state.toml` | Active profile (`minimal`/`full`) and active `kaze-shell` layout preset (`island`, `omarchy`, `swiss`, `ghost`) |
 | `$XDG_STATE_HOME/kaze/install-*.log` | ANSI-stripped installation logs written by `scripts/install.sh` |
 | `$XDG_RUNTIME_DIR/kaze/` | Private (`0700`) per-session runtime state (`session.env`, `display-state.json`, `monitors.lua`, `record.*`) |

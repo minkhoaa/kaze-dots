@@ -58,7 +58,7 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
         end
     end
 
-    test("keybinds_data: pure build routes shell actions to Noctalia IPC with no duplicate chords or Zen Mode", function()
+    test("keybinds_data: pure build routes shell actions to kaze-shell IPC with no duplicate chords or Zen Mode", function()
         assert_eq(rawget(_G, "hl"), nil, "keybinds_data must run without compositor hl global")
 
         local defaults = hypr_user.defaults()
@@ -136,7 +136,7 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
         assert_contains(joined, "Switch to workspace 1..10")
     end)
 
-    test("kaze-keys CLI: --list, --help, unknown flags, and noctalia dmenu execution", function()
+    test("kaze-keys CLI: --list, --help, unknown flags, and kaze-shell dmenu execution", function()
         with_stubs(function(tmp, stub, run)
             local q = fs.shell_quote
             local help_out = assert(fs.capture(run("--help")))
@@ -293,33 +293,29 @@ printf '%s\n' "$@" > "$HOME/kshell-args"
             assert_eq(hl_configs[#hl_configs].animations.enabled, true)
         end)
 
-        -- Ghost Super-hold peek + precedence (DEFAULTS < kaze-style.lua < user.lua) + multi-bar Focus Mode
+        -- Ghost Super-hold peek + precedence (DEFAULTS < profile < user.lua)
         local tmp_k = make_tmp_dir()
         local ok_k, err_k = pcall(function()
-            local style_lua = tmp_k .. "/kaze-style.lua"
+            local prof_file = tmp_k .. "/profile"
             local user_lua = tmp_k .. "/user.lua"
-            fs.write_atomic(style_lua, [[
+            fs.write_atomic(prof_file, "full\n")
+            fs.write_atomic(user_lua, [[
 return {
     gaps_in = 0,
     gaps_out = 0,
-    rounding = 14,
+    rounding = 4,
     ghost_super_peek = true,
     shadow = { enabled = true, range = 20, render_power = 3, color = "rgba(00000038)" },
 }
 ]])
-            fs.write_atomic(user_lua, [[
-return {
-    rounding = 4,
-}
-]])
             local merged = hypr_user.load({
-                style_path = style_lua,
                 user_path = user_lua,
-                profile_path = tmp_k .. "/missing-profile",
+                profile_path = prof_file,
             })
-            assert_eq(merged.gaps_out, 0, "style overlay overrides DEFAULTS")
-            assert_eq(merged.ghost_super_peek, true, "style overlay enables ghost_super_peek")
-            assert_eq(merged.rounding, 4, "user.lua overrides style overlay")
+            assert_eq(merged.profile, "full", "profile file overrides default profile")
+            assert_eq(merged.gaps_out, 0, "user.lua overrides DEFAULTS")
+            assert_eq(merged.ghost_super_peek, true, "user.lua enables ghost_super_peek")
+            assert_eq(merged.rounding, 4, "user.lua sets rounding")
             local vis_m = hypr_user.visual_config(merged)
             assert_eq(vis_m.decoration.shadow.enabled, true)
             assert_eq(vis_m.decoration.shadow.range, 20)

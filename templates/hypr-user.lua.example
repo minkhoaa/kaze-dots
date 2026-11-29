@@ -1,6 +1,6 @@
 -- Optional Hyprland user overrides (~/.config/hypr/user.lua)
 -- Theme, wallpaper, bar layout, idle, lockscreen, and Night Light are configured
--- natively in Noctalia Settings (Super + I) / ~/.config/noctalia/config.toml.
+-- natively in kaze-shell Settings (Super + I) / ~/.config/kaze-shell/config.toml.
 return {
     -- profile = "minimal", -- "minimal" or "full"
     -- kb_layout = "us",
@@ -16,7 +16,7 @@ return {
     -- Focus / Game Mode (Super + Shift + Z):
     -- focus_mode = {
     --     allow_tearing = false, -- set true to allow immediate tearing for games
-    --     hide_bar = false,      -- set true to also hide Noctalia bar while focused
+    --     hide_bar = false,      -- set true to also hide kaze-shell bar while focused
     -- },
     -- Project Switcher (Super + O / Super + Shift + O):
     -- project_dirs = { "~/Projects", "~/Code", "~/src" },

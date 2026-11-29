@@ -40,11 +40,11 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         assert_true(os.execute("ln -sf -- " .. q(actual) .. " " .. q(dir .. "/" .. name)), "link " .. name)
     end
 
-    test("install.sh: --dry-run includes noctalia, omits replaced legacy packages, and writes zero files", function()
+    test("install.sh: --dry-run includes kaze-shell deps, omits replaced legacy packages, and writes zero files", function()
         local tmp = make_tmp_dir()
         local ok_test, err_test = pcall(function()
             local home, cfg, data, state = tmp .. "/home", tmp .. "/cfg", tmp .. "/data", tmp .. "/state"
-            local env = string.format("HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_STATE_HOME=%s", q(home), q(cfg), q(data), q(state))
+            local env = string.format("HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_STATE_HOME=%s KAZE_SHELL_SKIP_BUILD=1", q(home), q(cfg), q(data), q(state))
             local installer = q(repo_dir .. "/scripts/install.sh")
 
             local def_out, def_ok = read_all(env .. " " .. installer .. " --dry-run 2>&1")
@@ -123,8 +123,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             local sh_out, sh_ok = read_all(env .. " sh " .. installer .. " --profile minimal --style floating-islands --dry-run 2>&1")
             assert_true(sh_ok, "sh scripts/install.sh --dry-run should succeed: " .. sh_out)
             assert_contains(sh_out, "Kaze profile: minimal")
-            assert_contains(sh_out, "Kaze style: corner-hud")
-            assert_contains(sh_out, "style=corner-hud")
+            assert_contains(sh_out, "Kaze style: swiss")
+            assert_contains(sh_out, "preset=swiss")
             local _, bad_style_ok = read_all(env .. " " .. installer .. " --style bogus --dry-run 2>&1")
             assert_true(not bad_style_ok)
         end)
@@ -132,7 +132,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         if not ok_test then error(err_test, 0) end
     end)
 
-    test("install.sh: --skip-packages --yes deploys symlinks, seeds Noctalia config, persists profile, and rolls back cleanly", function()
+    test("install.sh: --skip-packages --yes deploys symlinks, seeds kaze-shell config, persists profile, and rolls back cleanly", function()
         local tmp = make_tmp_dir()
         local ok_test, err_test = pcall(function()
             local home, cfg, data, cache, runtime = tmp .. "/home space", tmp .. "/cfg space", tmp .. "/data space", tmp .. "/cache space", tmp .. "/runtime"
@@ -144,10 +144,11 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             local user_zsh = cfg .. "/zsh/user.zsh"
             local zprof_local = cfg .. "/zsh/zprofile.local"
             local prof_file = cfg .. "/kaze/profile"
+            local layout_state_file = tmp .. "/state/kaze/layout-state.toml"
             fs.write_atomic(user_lua, "return { browser = 'firefox' } -- user marker\n")
             fs.write_atomic(user_zsh, "# user zsh marker\n")
             fs.write_atomic(zprof_local, "# user zprofile marker\n")
-            fs.write_atomic(cfg .. "/noctalia/config.toml", "# pre-existing user noctalia\n")
+            fs.write_atomic(cfg .. "/kaze-shell/config.toml", "# pre-existing user kaze-shell\n")
 
             local env = string.format(
                 "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_STATE_HOME=%s XDG_RUNTIME_DIR=%s HYPRLAND_INSTANCE_SIGNATURE='' WAYLAND_DISPLAY=''",
@@ -173,10 +174,10 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 cfg .. "/zathura/zathurarc",
                 cfg .. "/imv/config",
                 cfg .. "/mimeapps.list",
-                cfg .. "/noctalia/palettes/Kaze-Swiss.json",
-                cfg .. "/noctalia/palettes/Kaze-Phosphor.json",
-                cfg .. "/noctalia/palettes/Kaze-Amber.json",
-                cfg .. "/noctalia/palettes/Kaze-Retro90s.json",
+                cfg .. "/kaze-shell/palettes/Kaze-Swiss.json",
+                cfg .. "/kaze-shell/palettes/Kaze-Phosphor.json",
+                cfg .. "/kaze-shell/palettes/Kaze-Amber.json",
+                cfg .. "/kaze-shell/palettes/Kaze-Retro90s.json",
                 data .. "/applications/yazi.desktop",
                 home .. "/.zshrc",
                 home .. "/.zprofile",
@@ -189,11 +190,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 assert_true(os.execute("[ -L " .. q(link_path) .. " ] && [ -e " .. q(link_path) .. " ]"), "expected symlink: " .. link_path)
             end
             assert_eq(fs.read_file(prof_file), "full\n")
-            assert_eq(fs.read_file(cfg .. "/kaze/style"), "dynamic-island\n")
-            assert_eq(fs.read_file(tmp .. "/state/kaze/layout-state.toml"), 'preset = "island"\n')
-            assert_true(fs.file_exists(cfg .. "/hypr/kaze-style.lua"), "install creates hypr/kaze-style.lua")
-            assert_true(fs.file_exists(cfg .. "/gtk-3.0/kaze-style.css"), "install creates gtk-3.0/kaze-style.css")
-            assert_contains(assert(fs.read_file(cfg .. "/noctalia/config.toml")), 'id = "island"\n')
+            assert_contains(assert(fs.read_file(layout_state_file)), 'preset = "island"\n')
+            assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), '[layout]\npreset = "omarchy"\n')
+            assert_true(not fs.file_exists(cfg .. "/noctalia/config.toml"), "must not seed noctalia/config.toml")
 
             local backup_dir = assert(fs.read_file(cfg .. "/kaze/last-backup")):gsub("\n$", "")
             local rb_out, rb_ok = read_all(env .. " " .. q(backup_dir .. "/rollback.sh") .. " --yes 2>&1")
@@ -201,7 +200,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             assert_eq(fs.read_file(user_lua), "return { browser = 'firefox' } -- user marker\n")
             assert_eq(fs.read_file(user_zsh), "# user zsh marker\n")
             assert_eq(fs.read_file(zprof_local), "# user zprofile marker\n")
-            assert_eq(fs.read_file(cfg .. "/noctalia/config.toml"), "# pre-existing user noctalia\n")
+            assert_eq(fs.read_file(cfg .. "/kaze-shell/config.toml"), "# pre-existing user kaze-shell\n")
             for _, gone in ipairs({
                 cfg .. "/systemd/user/kaze-shell.service",
                 cfg .. "/systemd/user/kaze-fcitx5.service",
@@ -212,10 +211,10 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 cfg .. "/zathura/zathurarc",
                 cfg .. "/imv/config",
                 cfg .. "/mimeapps.list",
-                cfg .. "/noctalia/palettes/Kaze-Swiss.json",
-                cfg .. "/noctalia/palettes/Kaze-Phosphor.json",
-                cfg .. "/noctalia/palettes/Kaze-Amber.json",
-                cfg .. "/noctalia/palettes/Kaze-Retro90s.json",
+                cfg .. "/kaze-shell/palettes/Kaze-Swiss.json",
+                cfg .. "/kaze-shell/palettes/Kaze-Phosphor.json",
+                cfg .. "/kaze-shell/palettes/Kaze-Amber.json",
+                cfg .. "/kaze-shell/palettes/Kaze-Retro90s.json",
                 data .. "/applications/yazi.desktop",
                 home .. "/.zshrc",
                 home .. "/.zprofile",
@@ -224,47 +223,40 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 home .. "/.local/bin/kaze-project",
                 home .. "/.local/bin/kaze-style",
                 prof_file,
-                cfg .. "/kaze/style",
+                layout_state_file,
                 cfg .. "/kaze/last-backup",
             }) do
                 assert_true(os.execute("[ ! -e " .. q(gone) .. " ] && [ ! -L " .. q(gone) .. " ]"), "rollback must remove " .. gone)
             end
 
-            -- Non-default --style installs active preset + rollback restores pre-existing style file
-            fs.write_atomic(cfg .. "/kaze/style", "concave-notch\n")
+            -- Non-default --style installs active preset + rollback restores pre-existing layout-state.toml
+            fs.write_atomic(layout_state_file, 'preset = "omarchy"\n')
             local st_out, st_ok = read_all(env .. " " .. installer .. " --profile full --style dynamic-island --skip-packages --yes 2>&1")
             assert_true(st_ok, "install.sh --style dynamic-island failed: " .. st_out)
-            assert_eq(fs.read_file(cfg .. "/kaze/style"), "dynamic-island\n")
-            assert_eq(fs.read_file(tmp .. "/state/kaze/layout-state.toml"), 'preset = "island"\n')
-            local st_cfg = assert(fs.read_file(cfg .. "/noctalia/config.toml"))
-            assert_contains(st_cfg, 'id = "island"\n')
-            assert_contains(st_cfg, 'position = "top_right"\n')
-            assert_contains(st_cfg, "offset_y = 12\n")
+            assert_contains(assert(fs.read_file(layout_state_file)), 'preset = "island"\n')
 
             local doc = q(repo_dir .. "/bin/kaze-doctor")
-            local diff_dyn, diff_dyn_ok = read_all(env .. " " .. doc .. " --diff --template " .. q(repo_dir .. "/config/noctalia/config.toml") .. " 2>&1")
-            assert_true(diff_dyn_ok, "kaze-doctor --diff failed on dynamic-island: " .. diff_dyn)
+            local diff_dyn, diff_dyn_ok = read_all(env .. " " .. doc .. " --diff --template " .. q(repo_dir .. "/config/kaze-shell/config.toml") .. " 2>&1")
+            assert_true(diff_dyn_ok, "kaze-doctor --diff failed on island: " .. diff_dyn)
             assert_contains(diff_dyn, "Status: up to date")
 
-            -- kaze-doctor --diff stays clean across all 11 presets
-            local styles = require("kaze.styles")
-            for _, preset in ipairs(styles.list()) do
-                local st_res = read_all(env .. " KAZE_DOTS_DIR=" .. q(repo_dir) .. " " .. q(home .. "/.local/bin/kaze-style") .. " --no-reload " .. preset.id .. " 2>&1")
-                assert_contains(st_res, "Applied style '" .. preset.id .. "'")
-                local d_out, d_ok = read_all(env .. " " .. doc .. " --diff --template " .. q(repo_dir .. "/config/noctalia/config.toml") .. " 2>&1")
-                assert_true(d_ok, "kaze-doctor --diff failed on " .. preset.id .. ": " .. d_out)
-                assert_contains(d_out, "Status: up to date", "0 drift for preset " .. preset.id)
+            for _, preset_id in ipairs({ "island", "omarchy", "swiss", "ghost" }) do
+                local st_res = read_all(env .. " KAZE_DOTS_DIR=" .. q(repo_dir) .. " " .. q(home .. "/.local/bin/kaze-style") .. " --no-reload " .. preset_id .. " 2>&1")
+                assert_contains(st_res, "Applied layout '" .. preset_id .. "'")
+                local d_out, d_ok = read_all(env .. " " .. doc .. " --diff --template " .. q(repo_dir .. "/config/kaze-shell/config.toml") .. " 2>&1")
+                assert_true(d_ok, "kaze-doctor --diff failed on " .. preset_id .. ": " .. d_out)
+                assert_contains(d_out, "Status: up to date", "0 drift for preset " .. preset_id)
             end
 
             local rb2_dir = assert(fs.read_file(cfg .. "/kaze/last-backup")):gsub("\n$", "")
             assert(read_all(env .. " " .. q(rb2_dir .. "/rollback.sh") .. " --yes 2>&1"))
-            assert_eq(fs.read_file(cfg .. "/kaze/style"), "concave-notch\n")
+            assert_eq(fs.read_file(layout_state_file), 'preset = "omarchy"\n')
         end)
         rm_rf(tmp)
         if not ok_test then error(err_test, 0) end
     end)
 
-    test("kaze-doctor: verifies Noctalia + Foot binaries, configs, symlinks, and singleton PIDs", function()
+    test("kaze-doctor: verifies kaze-shell + Foot binaries, configs, symlinks, and singleton PIDs", function()
         local tmp = make_tmp_dir()
         local ok_test, err_test = pcall(function()
             local stub_bin, home, cfg, data, cache, runtime = tmp .. "/bin", tmp .. "/home", tmp .. "/cfg", tmp .. "/data", tmp .. "/cache", tmp .. "/runtime"
@@ -715,10 +707,10 @@ fi
             )
             local kdisplay = q(repo_dir .. "/bin/kaze-display")
 
-            -- 1. --hotplug ignored silently when locked (loginctl or Noctalia lock layer), opens dmenu when unlocked
+            -- 1. --hotplug ignored silently when locked (loginctl or kaze-shell lock layer), opens dmenu when unlocked
             local _, lock_ok = read_all(cli_env .. " TEST_LOCKED=yes " .. kdisplay .. " --hotplug HDMI-A-1 2>&1")
             assert_true(lock_ok, "--hotplug should exit 0 silently when locked")
-            assert_true(not fs.file_exists(home .. "/noc-calls"), "locked hotplug must not invoke noctalia dmenu")
+            assert_true(not fs.file_exists(home .. "/noc-calls"), "locked hotplug must not invoke kaze-shell dmenu")
 
             local _, layer_lock_ok = read_all(cli_env .. ' TEST_LAYERS=\'{"eDP-1":{"levels":{"3":[{"namespace":"kaze-lock"}]}}}\' ' .. kdisplay .. " --hotplug HDMI-A-1 2>&1")
             assert_true(layer_lock_ok, "--hotplug should exit 0 silently on kaze-lock layer")
@@ -1157,7 +1149,7 @@ fi
             local after_rev_st = json.decode(assert(fs.read_file(runtime .. "/kaze/display-state.json")))
             assert_eq(after_rev_st.mode, "extend-left", "External Only revert must restore prior extend-left mode")
 
-            -- 13b. Real GNU timeout expiry (0.25s) triggers automatic revert AND closes Noctalia launcher panel
+            -- 13b. Real GNU timeout expiry (0.25s) triggers automatic revert AND closes kaze-shell dmenu panel
             fs.write_atomic(home .. "/hypr-calls", "")
             fs.write_atomic(home .. "/noc-calls", "")
             assert_true(os.execute(cli_env .. " KAZE_DISPLAY_CONFIRM_SEC=0.25 TEST_DMENU_SLEEP=5 " .. kdisplay .. " external >/dev/null 2>&1"))
@@ -1403,15 +1395,14 @@ fi
         assert_true(not bad_ok, "install-packages.sh must reject invalid profile")
     end)
 
-    test("kaze.toml_diff & kaze-doctor --diff: detects missing Noctalia sections, keys, and bar widgets without flagging user edits", function()
+    test("kaze.toml_diff & kaze-doctor --diff: detects missing kaze-shell sections, keys, and list items without flagging user edits", function()
         local toml_diff = require("kaze.toml_diff")
-        local tpl = assert(fs.read_file(repo_dir .. "/config/noctalia/config.toml"))
+        local tpl = assert(fs.read_file(repo_dir .. "/config/kaze-shell/config.toml"))
 
-        -- Modified values (user GUI edits + full profile polkit_agent) must produce zero drift
+        -- Modified values (user GUI edits) must produce zero drift
         local edited = tpl
             :gsub('mode = "dark"', 'mode = "light"')
-            :gsub('builtin = "Kanagawa"', 'builtin = "Catppuccin"')
-            :gsub('polkit_agent = false', 'polkit_agent = true')
+            :gsub('palette = "Kanagawa"', 'palette = "Catppuccin"')
             :gsub('directory = "~/Pictures/Wallpapers"', 'directory = "/home/tester/Pictures/Wallpapers"')
         local clean = toml_diff.diff(tpl, edited)
         assert_true(not clean.has_drift, "user value edits must not be reported as drift")
@@ -1420,34 +1411,33 @@ fi
         assert_eq(ck, 0)
         assert_eq(ci, 0)
 
-        -- Simulated older user config missing [widget.display], [widget.display.actions], popup_shadows, and "display" widget
+        -- Simulated older user config missing [corners], [canvas], corner_radius, and "display" end_slot
         local older = tpl
-            :gsub('popup_shadows = false\n', '')
-            :gsub('"tray", "display", "mirror"', '"tray",\n  "mirror"')
-            :gsub('%[widget%.display%].-%[widget%.vclock%]', '[widget.vclock]')
+            :gsub('corner_radius = 0.0\n', '')
+            :gsub('"tray", "display", "net"', '"tray", "net"')
+            :gsub('%[corners%].-%[control_center%]', '[control_center]')
         local drifted = toml_diff.diff(tpl, older)
         assert_true(drifted.has_drift, "older config must report drift")
         local ds, dk, di = toml_diff.summary_counts(drifted)
-        assert_eq(ds, 2, "missing [widget.display] and [widget.display.actions]")
-        assert_eq(dk, 1, "missing popup_shadows key")
-        assert_eq(di, 1, "missing display bar widget")
+        assert_eq(ds, 1, "missing [corners]")
+        assert_eq(dk, 1, "missing corner_radius key")
+        assert_eq(di, 1, "missing display end_slot")
 
         local report = toml_diff.format_report(drifted)
-        assert_contains(report, "[widget.display]")
-        assert_contains(report, 'glyph = "device-desktop"')
-        assert_contains(report, "[shell] popup_shadows = false")
-        assert_contains(report, '[bar.default] end: missing "display"')
+        assert_contains(report, "[corners]")
+        assert_contains(report, "hot_enabled = false")
+        assert_contains(report, "[bar] corner_radius = 0.0")
+        assert_contains(report, '[bar] end_slots: missing "display"')
 
         -- End-to-end CLI test for kaze-doctor --diff and normal [WARN] hint
         local tmp = make_tmp_dir()
         local ok_cli, err_cli = pcall(function()
             local home, cfg, data, cache, runtime = tmp .. "/home", tmp .. "/cfg", tmp .. "/data", tmp .. "/cache", tmp .. "/runtime"
             local stub_bin = tmp .. "/bin"
-            for _, d in ipairs({ home, cfg .. "/noctalia", data, cache, runtime, stub_bin }) do fs.mkdir_p(d) end
+            for _, d in ipairs({ home, cfg .. "/kaze-shell", data, cache, runtime, stub_bin }) do fs.mkdir_p(d) end
             link_host_bin(stub_bin, "lua")
             for _, b in ipairs({
-                "hyprland", "hyprctl", "kaze-shell",
-                "noctalia", "notify-send",
+                "hyprland", "hyprctl", "kaze-shell", "notify-send",
                 "foot", "footclient", "zsh", "wl-copy", "wl-paste",
                 "wpctl", "playerctl",
                 "busctl", "systemctl", "flock",
@@ -1464,25 +1454,25 @@ fi
             -- Missing config.toml -> non-zero exit
             local miss_out, miss_ok = read_all(env .. " " .. doctor .. " --diff 2>&1")
             assert_true(not miss_ok, "--diff must fail when user config.toml is absent")
-            assert_contains(miss_out, "user Noctalia config not found")
+            assert_contains(miss_out, "user kaze-shell config not found")
 
             -- Up-to-date config -> exit 0, Status: up to date
-            fs.write_atomic(cfg .. "/noctalia/config.toml", edited)
+            fs.write_atomic(cfg .. "/kaze-shell/config.toml", edited)
             local ok_out, ok_st = read_all(env .. " " .. doctor .. " --diff 2>&1")
             assert_true(ok_st, "--diff on up-to-date config failed: " .. ok_out)
             assert_contains(ok_out, "Status: up to date")
 
             -- Drifted config -> --diff prints snippet; normal --offline emits WARN hint
-            fs.write_atomic(cfg .. "/noctalia/config.toml", older)
+            fs.write_atomic(cfg .. "/kaze-shell/config.toml", older)
             local diff_out, diff_st = read_all(env .. " " .. doctor .. " --diff 2>&1")
             assert_true(diff_st, "--diff on drifted config failed: " .. diff_out)
-            assert_contains(diff_out, "Status: drift detected (2 missing section(s), 1 missing key(s), 1 missing list item(s)).")
-            assert_contains(diff_out, "[widget.display]")
-            assert_contains(diff_out, '[bar.default] end: missing "display"')
+            assert_contains(diff_out, "Status: drift detected (1 missing section(s), 1 missing key(s), 1 missing list item(s)).")
+            assert_contains(diff_out, "[corners]")
+            assert_contains(diff_out, '[bar] end_slots: missing "display"')
 
             local off_out, off_st = read_all(env .. " " .. doctor .. " --offline 2>&1")
             assert_true(off_st, "--offline doctor should still exit 0 on drift warning:\n" .. off_out)
-            assert_contains(off_out, "[WARN] noctalia: config.toml drift vs repo template")
+            assert_contains(off_out, "[WARN] kaze-shell: config.toml drift vs repo template")
             assert_contains(off_out, "kaze-doctor --diff")
 
             -- Invalid --template flag without value -> exit 2
@@ -1973,7 +1963,7 @@ elif [ "$1" = "-j" ] && [ "$2" = "activewindow" ]; then printf '{}\n'; fi
             assert_contains(seeded_ulua, 'drm_devices = "/dev/dri/card1",')
             assert_contains(seeded_ulua, "prefer_mesa_egl = true,")
             assert_true(os.execute("luac -p -- " .. q(cfg .. "/hypr/user.lua") .. " >/dev/null 2>&1"), "seeded user.lua must pass luac -p")
-            local loaded_cfg = hypr_user.load({ home = home, user_path = cfg .. "/hypr/user.lua", style_path = cfg .. "/hypr/kaze-style.lua", profile_path = cfg .. "/kaze/profile" })
+            local loaded_cfg = hypr_user.load({ home = home, user_path = cfg .. "/hypr/user.lua", profile_path = cfg .. "/kaze/profile" })
             assert_eq(loaded_cfg.drm_devices, "/dev/dri/card1")
             assert_eq(loaded_cfg.prefer_mesa_egl, true)
 
@@ -2030,7 +2020,7 @@ if [ "${1:-}" = "-Qq" ]; then
 fi
 printf 'pacman %s\n' "$*" >> "$HOME/pacman-calls"
 if [ "${1:-}" = "-Syu" ]; then
-    printf '%s\n' "${TEST_PACMAN_QQ:-}" "hyprland" "noctalia" "foot" > "$HOME/pacman-installed"
+    printf '%s\n' "${TEST_PACMAN_QQ:-}" "hyprland" "foot" > "$HOME/pacman-installed"
 fi
 exit 0
 ]])
@@ -2106,14 +2096,14 @@ exit 0
 ]])
             write_stub(stub_bin, "makepkg", [[printf 'makepkg %s\n' "$*" >> "$HOME/makepkg-calls"]])
 
-            for _, b in ipairs({ "hyprland", "hyprctl", "noctalia", "notify-send", "foot", "footclient", "wl-copy", "wl-paste", "wpctl", "playerctl", "busctl", "flock" }) do
+            for _, b in ipairs({ "hyprland", "hyprctl", "kaze-shell", "notify-send", "foot", "footclient", "wl-copy", "wl-paste", "wpctl", "playerctl", "busctl", "flock" }) do
                 write_stub(stub_bin, b, "exit 0")
             end
 
             local installer = q(repo_dir .. "/scripts/install.sh")
             local env = string.format(
-                "HOME=%s USER=tester XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_STATE_HOME=%s XDG_RUNTIME_DIR=%s LANG=en_US.UTF-8 LC_ALL='' HYPRLAND_INSTANCE_SIGNATURE='' WAYLAND_DISPLAY='' KAZE_ARCH_RELEASE_FILE=%s KAZE_GREETD_CONFIG=%s KAZE_NOCTALIA_GREETER_DIR=%s KAZE_NOCTALIA_GREETER_SETUP=%s KAZE_SYSTEMD_ETC_DIR=%s PATH=%s",
-                q(home), q(cfg), q(data), q(cache), q(state), q(runtime), q(tmp .. "/arch-release"), q(etc_greetd .. "/config.toml"), q(tmp .. "/var/lib/noctalia-greeter"), q(tmp .. "/no-greeter-setup.sh"), q(tmp .. "/etc/systemd/system"), q(stub_bin)
+                "HOME=%s USER=tester XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_STATE_HOME=%s XDG_RUNTIME_DIR=%s LANG=en_US.UTF-8 LC_ALL='' HYPRLAND_INSTANCE_SIGNATURE='' WAYLAND_DISPLAY='' KAZE_ARCH_RELEASE_FILE=%s KAZE_GREETD_CONFIG=%s KAZE_SHELL_SKIP_BUILD=1 KAZE_SYSTEMD_ETC_DIR=%s PATH=%s",
+                q(home), q(cfg), q(data), q(cache), q(state), q(runtime), q(tmp .. "/arch-release"), q(etc_greetd .. "/config.toml"), q(tmp .. "/etc/systemd/system"), q(stub_bin)
             )
 
             local snapper_cfg = tmp .. "/snapper-root"
@@ -2170,7 +2160,7 @@ exit 0
             assert_contains(sc_env, "DISABLED_GETTY=true")
             local added_pkgs = assert(fs.read_file(bdir .. "/packages-added.list"))
             assert_contains(added_pkgs, "hyprland")
-            assert_contains(added_pkgs, "noctalia")
+            assert_contains(added_pkgs, "foot")
 
             -- Default rollback restores dotfiles without touching system units, and prints --system + Snapper hints
             fs.write_atomic(home .. "/systemctl-calls", "")
