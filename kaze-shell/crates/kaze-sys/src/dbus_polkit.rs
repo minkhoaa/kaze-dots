@@ -126,32 +126,25 @@ fn resolve_uid_username(uid: u32) -> Option<String> {
     None
 }
 
-pub fn extract_identities(identities: &[(String, HashMap<String, OwnedValue>)]) -> Vec<String> {
-    let mut out = Vec::new();
-    for (kind, details) in identities {
-        if kind != "unix-user" {
-            continue;
-        }
-        if let Some(val) = details.get("uid") {
-            let uid = u32::try_from(val.clone()).ok().or_else(|| {
+fn unix_user_uids(identities: &[(String, HashMap<String, OwnedValue>)]) -> Vec<u32> {
+    identities
+        .iter()
+        .filter(|(kind, _)| kind == "unix-user")
+        .filter_map(|(_, details)| {
+            let val = details.get("uid")?;
+            u32::try_from(val.clone()).ok().or_else(|| {
                 i32::try_from(val.clone())
                     .ok()
                     .and_then(|v| u32::try_from(v).ok())
-            });
-            if let Some(name) = uid
-                .and_then(resolve_uid_username)
-                .filter(|name| !out.contains(name))
-            {
-                out.push(name);
-            }
-        }
-    }
-    out
+            })
+        })
+        .collect()
 }
 
 enum InternalMsg {
     Begin {
         request: PolkitRequest,
+        uids: Vec<u32>,
         reply: oneshot::Sender<Result<(), PolkitDBusError>>,
     },
     Cancel {
@@ -202,11 +195,17 @@ impl PolkitAgentInterface {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<(), PolkitDBusError> {
         self.check_sender(&header)?;
-        let identities = extract_identities(&identities);
-        if cookie.is_empty() || !valid_helper_line(&cookie, 4096) || identities.is_empty() {
+        let uids = unix_user_uids(&identities);
+        if cookie.is_empty() || !valid_helper_line(&cookie, 4096) || uids.is_empty() {
             return Err(PolkitDBusError::Failed(
                 "Invalid authentication request".into(),
             ));
+        }
+        let mut identities = Vec::new();
+        for user in uids.iter().copied().filter_map(resolve_uid_username) {
+            if !identities.contains(&user) {
+                identities.push(user);
+            }
         }
         let mut sorted_details: Vec<(String, String)> = details.into_iter().collect();
         sorted_details.sort_by(|a, b| a.0.cmp(&b.0));
@@ -222,6 +221,7 @@ impl PolkitAgentInterface {
         self.tx
             .send(InternalMsg::Begin {
                 request,
+                uids,
                 reply: reply_tx,
             })
             .map_err(|_| PolkitDBusError::Failed("Polkit agent stopped".into()))?;
@@ -604,14 +604,16 @@ async fn run_polkit_coordinator(
             break;
         };
         match msg {
-            CoordinatorEvent::Authority(InternalMsg::Begin { mut request, reply }) => {
+            CoordinatorEvent::Authority(InternalMsg::Begin {
+                mut request,
+                uids,
+                reply,
+            }) => {
                 if let HelperBackend::Private(authority) = &backend {
-                    request.identities.retain(|user| *user == authority.user);
-                    if request.identities.is_empty() {
-                        let _ = reply.send(Err(PolkitDBusError::Failed(
-                            "Private authority requires the current user".into(),
-                        )));
-                        continue;
+                    // An unusable identity still gets a cancellable modal, not a helper.
+                    request.identities.clear();
+                    if uids.contains(&authority.uid) {
+                        request.identities.push(authority.user.clone());
                     }
                 }
                 let duplicate = active
@@ -824,7 +826,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_bus_receives_response2_after_retry_then_advances_fifo() {
+    async fn private_bus_retries_then_presents_unusable_identities_after_cancel() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!("kaze-polkit-bus-test-{}", std::process::id()));
@@ -906,7 +908,7 @@ if [ "$password" = correct ]; then printf 'SUCCESS\n'; else printf 'FAILURE\n'; 
             cmd_rx,
             int_rx,
         ));
-        let sender = |cookie: &'static str| {
+        let sender = |cookie: &'static str, uid: u32| {
             let conn = authority.clone();
             let dest = agent.unique_name().expect("agent unique name").to_owned();
             tokio::spawn(async move {
@@ -927,13 +929,13 @@ if [ "$password" = correct ]; then printf 'SUCCESS\n'; else printf 'FAILURE\n'; 
                 .await
             })
         };
-        let first = sender("first");
+        let first = sender("first", uid);
         next_event(
             &ev_rx,
             |e| matches!(e, SystemEvent::PolkitBegin(r) if r.cookie == "first"),
         )
         .await;
-        let second = sender("second");
+        let second = sender("second", uid);
         let submit = |password: &str| {
             cmd_tx
                 .send(PolkitCmd::SubmitPassword {
@@ -983,6 +985,30 @@ if [ "$password" = correct ]; then printf 'SUCCESS\n'; else printf 'FAILURE\n'; 
         assert!(
             matches!(err, zbus::Error::MethodError(name, _, _) if name.as_str() == "org.freedesktop.PolicyKit1.Error.Cancelled")
         );
+        for (cookie, unavailable_uid) in [
+            ("foreign", if uid == 65534 { 0 } else { 65534 }),
+            ("missing", u32::MAX),
+        ] {
+            let request = sender(cookie, unavailable_uid);
+            next_event(&ev_rx, |e| {
+                matches!(e, SystemEvent::PolkitBegin(r) if r.cookie == cookie && r.identities.is_empty())
+            })
+            .await;
+            cmd_tx
+                .send(PolkitCmd::Cancel {
+                    cookie: cookie.into(),
+                })
+                .expect("cancel unavailable identity from modal");
+            let err = tokio::time::timeout(Duration::from_secs(3), request)
+                .await
+                .expect("cancel completes request")
+                .expect("task")
+                .expect_err("cancelled");
+            assert!(
+                matches!(err, zbus::Error::MethodError(name, _, _) if name.as_str() == "org.freedesktop.PolicyKit1.Error.Cancelled")
+            );
+            assert!(responses.try_recv().is_err());
+        }
         drop(cmd_tx);
         handle.await.expect("coordinator exits");
         bus.kill().await.expect("reap private bus");
@@ -1003,6 +1029,7 @@ if [ "$password" = correct ]; then printf 'SUCCESS\n'; else printf 'FAILURE\n'; 
                 identities: vec!["alice".into()],
                 details: Vec::new(),
             },
+            uids: Vec::new(),
             reply,
         })
         .expect("queue request");

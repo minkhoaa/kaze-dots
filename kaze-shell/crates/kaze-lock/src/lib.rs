@@ -69,8 +69,8 @@ use wayland_protocols::wp::viewporter::client::{
 use zeroize::Zeroizing;
 
 pub const LOCK_COMMITTED: &[u8] = b"LOCKED_FRAME_COMMITTED\n";
-const SHAKE_DURATION: Duration = Duration::from_millis(280);
-const SHAKE_FALLBACK: Duration = Duration::from_millis(33);
+const SHAKE_DURATION: Duration = Duration::from_millis(360);
+const SHAKE_TICK: Duration = Duration::from_millis(20);
 const SCALE_DENOMINATOR: u32 = 120;
 
 #[derive(Debug)]
@@ -139,8 +139,6 @@ struct LockOutputSurface {
     scale: i32,
     configured: bool,
     dirty: bool,
-    frame_pending: bool,
-    last_shake_draw: Option<Instant>,
 }
 
 struct FractionalSurface {
@@ -208,7 +206,6 @@ fn lock_buffer_layout(
 
 struct LockKeyboard {
     proxy: wl_keyboard::WlKeyboard,
-    focus: Option<ObjectId>,
     modifiers: KeyModifiers,
 }
 
@@ -221,12 +218,12 @@ struct CachedWallpaper {
 
 pub fn compute_shake_offset(elapsed_secs: f32) -> f32 {
     if !elapsed_secs.is_finite()
-        || elapsed_secs <= 0.0
+        || elapsed_secs < 0.0
         || elapsed_secs >= SHAKE_DURATION.as_secs_f32()
     {
         return 0.0;
     }
-    (elapsed_secs * std::f32::consts::TAU / 0.14).sin() * (-elapsed_secs * 7.0).exp() * 28.0
+    (elapsed_secs * std::f32::consts::TAU / 0.16).cos() * (-elapsed_secs * 5.0).exp() * 24.0
 }
 
 pub fn is_within_grace(locked_at: Instant, now: Instant, grace_secs: u64) -> bool {
@@ -470,8 +467,6 @@ impl LockWorkerState {
                     scale,
                     configured: false,
                     dirty: true,
-                    frame_pending: false,
-                    last_shake_draw: None,
                 },
             );
         }
@@ -600,7 +595,7 @@ impl LockWorkerState {
         }
     }
 
-    fn redraw_dirty(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
+    fn redraw_dirty(&mut self, conn: &Connection) {
         let primary = (!self.cfg.canvas_widgets.is_empty())
             .then(|| {
                 let names = self
@@ -686,13 +681,6 @@ impl LockWorkerState {
                 continue;
             }
             wl_surf.damage_buffer(0, 0, width, height);
-            if elapsed.is_some_and(|elapsed| elapsed < SHAKE_DURATION) {
-                if !s.frame_pending {
-                    wl_surf.frame(qh, wl_surf.clone());
-                    s.frame_pending = true;
-                }
-                s.last_shake_draw = Some(now);
-            }
             wl_surf.commit();
             s.dirty = false;
         }
@@ -703,21 +691,12 @@ impl LockWorkerState {
         if self.shake_started != Some(started) {
             return TimeoutAction::Drop;
         }
-        if now.saturating_duration_since(started) >= SHAKE_DURATION {
+        self.mark_all_dirty();
+        if now >= started + SHAKE_DURATION {
             self.shake_started = None;
-            self.mark_all_dirty(); // Commit the exact rest position once.
             return TimeoutAction::Drop;
         }
-        // Some compositors withhold frame callbacks from session lock surfaces.
-        for surface in self.lock_surfaces.values_mut() {
-            if surface
-                .last_shake_draw
-                .is_none_or(|last| now.saturating_duration_since(last) >= SHAKE_FALLBACK)
-            {
-                surface.dirty = true;
-            }
-        }
-        TimeoutAction::ToInstant((now + SHAKE_FALLBACK).min(started + SHAKE_DURATION))
+        TimeoutAction::ToInstant((now + SHAKE_TICK).min(started + SHAKE_DURATION))
     }
 
     fn submit_password(&mut self) {
@@ -881,8 +860,9 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
                 let started = Instant::now();
                 st.shake_started = Some(started);
                 st.mark_all_dirty();
+                // Session-lock surfaces do not reliably receive frame callbacks.
                 if shake_loop
-                    .insert_source(Timer::from_duration(SHAKE_FALLBACK), move |_, _, st| {
+                    .insert_source(Timer::from_duration(SHAKE_TICK), move |_, _, st| {
                         st.advance_shake(started, Instant::now())
                     })
                     .is_err()
@@ -959,7 +939,7 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
             .dispatch(None, &mut state)
             .map_err(|e| format!("event loop error: {e}"))?;
         if !state.finished {
-            state.redraw_dirty(&conn, &qh);
+            state.redraw_dirty(&conn);
         }
     }
 
@@ -1013,19 +993,9 @@ impl CompositorHandler for LockWorkerState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        surface: &wl_surface::WlSurface,
+        _surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
-        if let Some(s) = self
-            .lock_surfaces
-            .values_mut()
-            .find(|s| s.lock_surface.wl_surface() == surface)
-        {
-            s.frame_pending = false;
-            s.dirty |= self
-                .shake_started
-                .is_some_and(|start| start.elapsed() < SHAKE_DURATION);
-        }
     }
 
     fn surface_enter(
@@ -1096,13 +1066,7 @@ impl OutputHandler for LockWorkerState {
     ) {
         let id = output.id();
         self.outputs.remove(&id);
-        if let Some(s) = self.lock_surfaces.remove(&id) {
-            let wl_id = s.lock_surface.wl_surface().id();
-            for keyboard in self.keyboards.values_mut() {
-                if keyboard.focus.as_ref() == Some(&wl_id) {
-                    keyboard.focus = None;
-                }
-            }
+        if self.lock_surfaces.remove(&id).is_some() {
             self.pointer_pos = None;
         }
         if !self.cfg.canvas_widgets.is_empty() {
@@ -1138,7 +1102,6 @@ impl SeatHandler for LockWorkerState {
                 if let Ok(proxy) = self.seat_state.get_keyboard(qh, &seat, None) {
                     entry.insert(LockKeyboard {
                         proxy,
-                        focus: None,
                         modifiers: KeyModifiers::default(),
                     });
                 }
@@ -1191,36 +1154,22 @@ impl KeyboardHandler for LockWorkerState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        keyboard: &wl_keyboard::WlKeyboard,
-        surface: &wl_surface::WlSurface,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _surface: &wl_surface::WlSurface,
         _serial: u32,
         _raw: &[u32],
         _keysyms: &[Keysym],
     ) {
-        let focus = self
-            .lock_surfaces
-            .values()
-            .any(|s| s.lock_surface.wl_surface() == surface)
-            .then(|| surface.id());
-        if let Some(kb) = self.keyboards.values_mut().find(|kb| kb.proxy == *keyboard) {
-            kb.focus = focus;
-        }
     }
 
     fn leave(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        keyboard: &wl_keyboard::WlKeyboard,
-        surface: &wl_surface::WlSurface,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        _surface: &wl_surface::WlSurface,
         _serial: u32,
     ) {
-        if let Some(kb) = self.keyboards.values_mut().find(|kb| kb.proxy == *keyboard) {
-            if kb.focus.as_ref() == Some(&surface.id()) {
-                kb.focus = None;
-                kb.modifiers = KeyModifiers::default();
-            }
-        }
     }
 
     fn press_key(
@@ -1231,11 +1180,9 @@ impl KeyboardHandler for LockWorkerState {
         _serial: u32,
         event: SctkKeyEvent,
     ) {
-        let Some(kb) = self
-            .keyboards
-            .values()
-            .find(|kb| kb.proxy == *keyboard && kb.focus.is_some())
-        else {
+        // The compositor routes key events to this lock-only client. An Enter/Leave
+        // cache can be stale during the lock handoff or a switch between outputs.
+        let Some(kb) = self.keyboards.values().find(|kb| kb.proxy == *keyboard) else {
             return;
         };
         if self.unlock_pending || self.finished {
@@ -1325,9 +1272,7 @@ impl KeyboardHandler for LockWorkerState {
             shift: modifiers.shift,
             logo: modifiers.logo,
         };
-        if kb.focus.is_some()
-            && (self.caps_lock != modifiers.caps_lock || self.layout_idx != layout)
-        {
+        if self.caps_lock != modifiers.caps_lock || self.layout_idx != layout {
             self.caps_lock = modifiers.caps_lock;
             self.layout_idx = layout;
             self.mark_all_dirty();
@@ -1496,16 +1441,16 @@ mod tests {
             )
             .x
         };
-        let samples = [0, 45, 90, 135, 180, 225, 270, 315].map(card_x);
+        let samples = [0, 45, 90, 135, 180, 225].map(card_x);
         assert!(
             samples
                 .windows(2)
                 .filter(|pair| (pair[1] - pair[0]).abs() >= 3.0)
                 .count()
-                >= 2
+                >= 3
         );
-        assert_eq!(samples[0], samples[7]);
-        assert_eq!(card_x(280), card_x(600));
+        assert!((samples[0] - card_x(600)).abs() >= 18.0);
+        assert_eq!(card_x(360), card_x(600));
     }
 
     #[test]
