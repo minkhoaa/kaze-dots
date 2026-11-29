@@ -655,7 +655,7 @@ impl Renderer {
     }
 
     /// Release raster/shaping scratch but keep the loaded fonts for the next surface.
-    pub fn trim_caches(&mut self) {
+    pub fn trim_caches(&mut self, drop_rich_text: bool) {
         let mask_bytes = self
             .glyph_cache
             .values()
@@ -664,7 +664,9 @@ impl Renderer {
         if self.glyph_cache.len() > 64 || mask_bytes > 64 * 1024 {
             self.glyph_cache = HashMap::new();
         }
-        if let Some(ref mut rt) = self.rich_text {
+        if drop_rich_text {
+            self.rich_text = None;
+        } else if let Some(ref mut rt) = self.rich_text {
             rt.swash_cache = SwashCache::new();
         }
     }
@@ -2854,6 +2856,8 @@ mod tests {
             .filter(|px| px[0] != 0x28 || px[1] != 0x1f || px[2] != 0x1f)
             .count();
         assert!(fg_pixels > 50, "expected shaped Vietnamese/Emoji pixels");
+        renderer.trim_caches(true);
+        assert!(!renderer.has_rich_text_engine());
     }
 
     #[test]

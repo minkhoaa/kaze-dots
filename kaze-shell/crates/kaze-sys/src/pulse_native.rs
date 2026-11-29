@@ -50,7 +50,7 @@ const PA_INVALID_INDEX: u32 = 0xFFFF_FFFF;
 const PA_VOLUME_NORM: u32 = 0x0001_0000; // 65536 = 100%
 const PA_VOLUME_MAX_PCT: u8 = 150;
 const PA_PROTOCOL_VERSION: u32 = 35;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 const TAG_STRING: u8 = b't';
 const TAG_STRING_NULL: u8 = b'N';
@@ -928,10 +928,14 @@ pub async fn run_audio_task(
 }
 
 const FIRST_RETRY: Duration = Duration::from_millis(250);
+const MAX_RETRY_CAP: Duration = Duration::from_secs(1);
+const MAX_RETRIES_WITH_SOCKET: u8 = 16;
 
 async fn wait_to_reconnect(
+    socket: &Path,
     cmds: &mut mpsc::UnboundedReceiver<AudioCmd>,
     delay: &mut Option<Duration>,
+    attempts: &mut u8,
     spectrum: &mut SpectrumMonitor,
     events: &CalloopSender<SystemEvent>,
 ) -> bool {
@@ -948,15 +952,22 @@ async fn wait_to_reconnect(
     loop {
         tokio::select! {
             _ = &mut retry => {
+                *attempts = attempts.saturating_add(1);
+                let keep_retrying = socket.exists() && *attempts < MAX_RETRIES_WITH_SOCKET;
                 *delay = wait.and_then(|d| {
-                    let next = d * 2;
-                    (next <= Duration::from_secs(4)).then_some(next)
+                    let next = (d * 2).min(MAX_RETRY_CAP);
+                    if keep_retrying || d < MAX_RETRY_CAP {
+                        Some(next)
+                    } else {
+                        None
+                    }
                 });
                 return true;
             }
             cmd = cmds.recv() => match cmd {
                 Some(AudioCmd::SocketChanged { .. }) => {
                     *delay = Some(FIRST_RETRY);
+                    *attempts = 0;
                     return true;
                 }
                 Some(AudioCmd::SetSpectrumSubscribers { count, fps }) => {
@@ -981,6 +992,7 @@ async fn observe_audio(
     mut cmd_rx: mpsc::UnboundedReceiver<AudioCmd>,
 ) {
     let mut retry = Some(FIRST_RETRY);
+    let mut attempts: u8 = 0;
     let mut spectrum = SpectrumMonitor::default();
     // A change during reconnect may already be in the first usable snapshot.
     let mut last_volume = None;
@@ -1067,6 +1079,7 @@ async fn observe_audio(
                             // Re-subscribe on a new graph or Pulse listener, even without EOF.
                             if core || socket_identity(socket) != listener {
                                 retry = Some(FIRST_RETRY);
+                                attempts = 0;
                                 break;
                             }
                             continue;
@@ -1135,9 +1148,19 @@ async fn observe_audio(
             });
             if connected_at.elapsed() >= Duration::from_secs(4) {
                 retry = Some(FIRST_RETRY);
+                attempts = 0;
             }
         }
-        if !wait_to_reconnect(&mut cmd_rx, &mut retry, &mut spectrum, &event_tx).await {
+        if !wait_to_reconnect(
+            socket,
+            &mut cmd_rx,
+            &mut retry,
+            &mut attempts,
+            &mut spectrum,
+            &event_tx,
+        )
+        .await
+        {
             return;
         }
     }

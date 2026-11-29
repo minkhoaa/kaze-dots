@@ -1662,6 +1662,7 @@ impl Daemon {
                 }
             });
             self.sync_ui_surfaces(DirtyFlags::LAYOUT);
+            self.ui.trim_render_memory();
         }
     }
 

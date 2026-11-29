@@ -58,9 +58,10 @@
   The lock shake starts on PAM rejection, before any PAM retry delay has elapsed, and uses a bounded
   timer because compositors can withhold session-lock frame callbacks.
 - Paint directly into the SHM slot and convert to Wayland channel order in place. On close or output
-  removal, stop the frame clock, clear input references, drop the surface and pool, and trim renderer
-  scratch and free glibc pages. Keep font mappings reusable. Check retained PSS after repeated popup
-  or hotplug cycles, not just after the first draw.
+  removal, stop the frame clock, clear input references, drop the surface and pool, release the lazy
+  rich-text engine when no rich-text surface stays mapped, and trim renderer scratch and free glibc
+  pages. Keep base font mappings reusable. Check retained PSS after repeated popup or hotplug cycles,
+  not just after the first draw.
 - [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.
   Normalize SHM row order and transform at the UI boundary. Use the panel mode to recognize exact
   already-upright quarter turns; use fresh Hyprland transform and scale when available.

@@ -20,8 +20,8 @@ use toplevel_capture::ToplevelCaptureState;
 
 use kaze_core::{
     trim_glibc_heap, Anchor, DirtyFlags, HitTarget, ImeEvent, KeyEvent as CoreKeyEvent,
-    KeyModifiers, KeyboardMode, Layer, OutputInfo, PointerButton, Rect, SurfaceSpec, SystemEvent,
-    SPRING_MAX_DT_SECS,
+    KeyModifiers, KeyboardMode, Layer, OutputInfo, PaintCmd, PointerButton, Rect, SurfaceSpec,
+    SystemEvent, SPRING_MAX_DT_SECS,
 };
 use render::Renderer;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
@@ -798,7 +798,15 @@ impl UiState {
     }
 
     pub fn trim_render_memory(&mut self) {
-        self.renderer.trim_caches();
+        let rich_text_active = self.surfaces.values().any(|s| {
+            s.spec.commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    PaintCmd::RichText { .. } | PaintCmd::TextInputField { .. }
+                )
+            })
+        });
+        self.renderer.trim_caches(!rich_text_active);
         trim_glibc_heap();
     }
 
