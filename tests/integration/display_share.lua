@@ -1619,10 +1619,14 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       end
 
       -- A single-output session presents in place without changing monitor geometry.
-      sb:set_monitors({ mon_ext("Virtual-1", { id = 0, x = 0 }) })
+      local virtual = mon_ext("Virtual-1", { id = 0, x = 0 })
+      virtual.hardwareDetails = { backend = "headless" }
+      sb:set_monitors({ virtual })
       sb:clear_logs()
-      assert_eq(sb:run({ "present", "3" }).code, 0, "single-output presentation failed")
+      assert_eq(sb:run({ "present" }).code, 0, "single-output presentation failed")
+      assert_eq(sb:read_state().present_workspace, virtual.activeWorkspace.id)
       assert_eq(sb:get_dnd(), "on")
+      assert_eq(sb:dmenu_calls(), "", "bare present must not wait for user input")
       assert_contains(sb:noctalia_log(), "msg bar-hide Virtual-1")
       assert_true(not sb:hypr_ops():find("hl.monitor({", 1, true), "must not reposition the only output")
       assert_eq(sb:run({ "stop-present" }).code, 0)
@@ -1636,18 +1640,19 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(not sb:noctalia_log():find("msg bar-hide", 1, true), "bar must stay visible")
       sb:set_dnd("off")
 
-      -- Default workspace argument omitted: `present` opens workspace picker dmenu
+      -- The explicit picker can be cancelled without mutating DND or display state.
       sb:set_dmenu_responses({ "<<CANCEL>>" })
       sb:clear_logs()
-      r = sb:run({ "present" })
-      assert_eq(r.code, 0, "present without ws_id (Esc cancel) failed: " .. r.stderr)
-      assert_contains(sb:dmenu_calls(), "dmenu", "present without ws_id must prompt workspace picker")
+      r = sb:run({ "switch-present" })
+      assert_eq(r.code, 0, "switch-present (Esc cancel) failed: " .. r.stderr)
+      assert_contains(sb:dmenu_calls(), "dmenu", "switch-present must prompt workspace picker")
+      assert_eq(sb:get_dnd(), "off")
       local ws_menu = sb:dmenu_stdin(1)
       local pick_line = log_lines(ws_menu)[1]
       assert_true(pick_line ~= nil and #pick_line > 0, "workspace picker must offer selectable workspace lines")
       sb:set_dmenu_responses({ pick_line })
-      r = sb:run({ "present" })
-      assert_eq(r.code, 0, "present via workspace picker failed: " .. r.stderr)
+      r = sb:run({ "switch-present" })
+      assert_eq(r.code, 0, "switch-present via workspace picker failed: " .. r.stderr)
       assert_eq(sb:read_state().mode, "present", "present via workspace picker must set mode='present'")
       assert_eq(sb:run({ "stop-present" }).code, 0, "stop-present cleanup failed")
     end)

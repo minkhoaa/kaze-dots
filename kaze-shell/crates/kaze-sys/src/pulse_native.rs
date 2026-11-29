@@ -653,13 +653,25 @@ impl PulseConn {
 
     async fn fetch_state(&mut self) -> io::Result<(AudioState, usize, Vec<String>)> {
         let (default_sink, source_name) = self.get_server_defaults().await?;
-        // PipeWire may advertise @DEFAULT_SINK@ rather than a node name. Only a
-        // resolved sink name can be used to address its monitor source.
-        let (_, sink_name, cvol, muted) = if default_sink.is_empty() {
-            Default::default()
+        // PipeWire can advertise @DEFAULT_SINK@ even when it cannot resolve it
+        // (for example, before session-manager metadata exists for a null sink).
+        let mut sink = if default_sink.is_empty() {
+            None
         } else {
-            self.get_sink_info(&default_sink).await.unwrap_or_default()
+            self.get_sink_info(&default_sink).await.ok()
         };
+        let mut sinks = self
+            .get_sinks(sink.as_ref().map_or("", |s| s.1.as_str()))
+            .await;
+        if sink.is_none() {
+            if let Some(name) = unambiguous_sink(&default_sink, &sinks) {
+                sink = self.get_sink_info(name).await.ok();
+                if let (Some(sink), [device]) = (&sink, sinks.as_mut_slice()) {
+                    device.is_default = sink.1 == device.name;
+                }
+            }
+        }
+        let (_, sink_name, cvol, muted) = sink.unwrap_or_default();
         let channels = cvol.len().max(1);
         let volume_pct = volume_to_pct(&cvol);
         let mic_muted = if !source_name.is_empty() {
@@ -670,7 +682,6 @@ impl PulseConn {
         } else {
             false
         };
-        let sinks = self.get_sinks(&sink_name).await;
         let sources = self.get_sources(&source_name).await;
         let streams = self.get_sink_inputs().await;
         let source_output_apps = self.get_source_output_apps().await;
@@ -689,6 +700,13 @@ impl PulseConn {
             channels,
             source_output_apps,
         ))
+    }
+}
+
+fn unambiguous_sink<'a>(default: &str, sinks: &'a [AudioDeviceInfo]) -> Option<&'a str> {
+    match (default, sinks) {
+        ("" | "@DEFAULT_SINK@", [sink]) => Some(&sink.name),
+        _ => None,
     }
 }
 
@@ -1201,6 +1219,26 @@ mod tests {
         );
         server.write_all(&[2, 3]).await.expect("remaining payload");
         assert_eq!(conn.read_packet().await.expect("resumed packet"), [1, 2, 3]);
+    }
+
+    #[test]
+    fn unresolved_pulse_default_can_use_a_sole_sink_but_never_an_arbitrary_one() {
+        let sink = AudioDeviceInfo {
+            name: "test_sink".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unambiguous_sink("@DEFAULT_SINK@", std::slice::from_ref(&sink)),
+            Some("test_sink")
+        );
+        assert_eq!(
+            unambiguous_sink("explicit", std::slice::from_ref(&sink)),
+            None
+        );
+        assert_eq!(
+            unambiguous_sink("@DEFAULT_SINK@", &[sink.clone(), sink]),
+            None
+        );
     }
 
     async fn serve_test_sink(

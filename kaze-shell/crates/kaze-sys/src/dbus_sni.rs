@@ -555,6 +555,103 @@ mod tests {
         assert_eq!(&*rgba, &[128, 50, 25, 128]);
     }
 
+    struct TestItem(mpsc::UnboundedSender<()>);
+
+    #[zbus::interface(name = "org.kde.StatusNotifierItem")]
+    impl TestItem {
+        #[zbus(property)]
+        fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+            vec![(1, 1, vec![255, 25, 230, 25])]
+        }
+
+        #[zbus(property)]
+        fn menu(&self) -> OwnedObjectPath {
+            OwnedObjectPath::try_from("/Menu").expect("valid path")
+        }
+
+        fn activate(&self, _x: i32, _y: i32) {
+            let _ = self.0.send(());
+        }
+    }
+
+    struct TestMenu;
+    type MenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
+    #[zbus::interface(name = "com.canonical.dbusmenu")]
+    impl TestMenu {
+        #[zbus(out_args("revision", "layout"))]
+        fn get_layout(&self, _parent: i32, _depth: i32, _props: Vec<String>) -> (u32, MenuNode) {
+            let props = HashMap::from([("label", Value::from("_Open"))]);
+            let row = Value::from((7i32, props, Vec::<OwnedValue>::new()));
+            (
+                1,
+                (
+                    0,
+                    HashMap::new(),
+                    vec![OwnedValue::try_from(row).expect("menu row")],
+                ),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn kde_tray_pixmap_lifecycle_on_a_private_bus() {
+        use std::{process::Stdio, time::Duration};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use zbus::connection::Builder;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut bus = tokio::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("start private bus");
+            let mut address = String::new();
+            BufReader::new(bus.stdout.take().expect("bus stdout"))
+                .read_line(&mut address).await.expect("read bus address");
+            let address = address.trim();
+            let watch_conn = Builder::address(address).expect("bus address").build().await.expect("watcher connection");
+            let (events, received) = calloop::channel::channel();
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let task = tokio::spawn(run_sni_task(watch_conn, events, cmd_rx));
+            let next_event = || async {
+                loop {
+                    if let Ok(event) = received.try_recv() {
+                        return event;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            assert!(matches!(next_event().await, SystemEvent::TrayBusStatus { owned: true }));
+
+            let service = "org.example.KdeTray";
+            let path = "/StatusNotifierItem";
+            let (activated_tx, mut activated_rx) = mpsc::unbounded_channel();
+            let item = Builder::address(address).expect("bus address")
+                .name(service).expect("service name")
+                .serve_at(path, TestItem(activated_tx)).expect("item interface")
+                .serve_at("/Menu", TestMenu).expect("menu interface")
+                .build().await.expect("item connection");
+            let watcher = Proxy::new(&item, WATCHER_BUS_NAME, WATCHER_OBJ_PATH, WATCHER_BUS_NAME).await.expect("watcher proxy");
+            watcher.call::<_, _, ()>("RegisterStatusNotifierItem", &(service,)).await.expect("register KDE item");
+            let SystemEvent::TrayItemsChanged(items) = next_event().await else { panic!("missing tray item") };
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].icon_rgba.as_deref(), Some(&[25, 230, 25, 255][..]));
+            assert_eq!(items[0].menu_path, "/Menu");
+            cmd_tx.send(TrayCmd::Activate { service: service.into(), object_path: path.into(), x: 0, y: 0, secondary: false }).expect("activate item");
+            assert_eq!(activated_rx.recv().await, Some(()));
+            cmd_tx.send(TrayCmd::OpenMenu { service: service.into(), menu_path: "/Menu".into() }).expect("open menu");
+            let SystemEvent::TrayMenuLoaded(menu) = next_event().await else { panic!("missing menu") };
+            assert_eq!(menu.items[0].label, "Open");
+            drop(watcher);
+            item.close().await.expect("close tray app connection");
+            assert!(matches!(next_event().await, SystemEvent::TrayItemsChanged(items) if items.is_empty()));
+            drop(cmd_tx);
+            task.await.expect("watcher stopped");
+        }).await.expect("private tray D-Bus lifecycle completed");
+    }
+
     #[test]
     fn strips_dbusmenu_mnemonics() {
         assert_eq!(strip_mnemonic("_Quit"), "Quit");

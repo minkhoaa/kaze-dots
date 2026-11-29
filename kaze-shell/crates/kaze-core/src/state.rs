@@ -980,9 +980,12 @@ impl AppState {
     }
 
     pub fn island_absorbs_notify(&self) -> bool {
-        self.island_always_visible()
-            && self.config.island.absorb_notify
-            && !self.config.notifications.group_by_app
+        !self.config.notifications.group_by_app
+            && self
+                .config
+                .island
+                .absorb_notify
+                .unwrap_or_else(|| self.island_always_visible())
     }
 
     pub fn active_live_activity_ids(&self) -> Vec<String> {

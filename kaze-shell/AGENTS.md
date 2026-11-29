@@ -57,22 +57,28 @@
 ## Bars, overlays and input
 
 - `[widget.<id>]` defines a named instance; `inspect.widget_instances` lists those IDs.
-  Explicit `[[bar.bars]]` instances keep their own edges and slots across layout presets.
-  `layer = "auto"` returns to Top after its popover closes. Middle-click a bar or widget to open Settings.
+  Explicit `[[bar.bars]]` instances keep their own edges and slots across layout presets; slot aliases
+  (`widgets_left`, `widgets_center`, `widgets_right`) normalize per config layer before merging.
+  Named clocks open Calendar; the default notification slot toggles DND. `layer = "auto"` returns to
+  Top after its popover closes. Middle-click a bar or widget to open Settings.
+  Even the stock Swiss text bar renders individual tray items, with separate SNI click targets.
 - Canvas edit fits the compositor-configured logical layer size, takes exclusive keyboard input and
   saves through the Layer 2 settings transaction before dropping the edit layers on Return or Done.
 - `kaze-share` keeps a flush, non-exclusive bar unless hidden with `bar-hide kaze-share`.
   Do not attach wallpaper, Island, dock or corner surfaces to that output; shell capture still excludes it.
 - Align visible `%S`, `%T` and `%r` clocks to second boundaries; otherwise use the shared minute clock.
   Open the [passive sink-monitor stream](crates/kaze-sys/src/pulse_native/spectrum.rs) only on spectrum demand,
-  using the resolved sink name rather than PipeWire's `@DEFAULT_SINK@` placeholder.
+  using the resolved sink name rather than PipeWire's `@DEFAULT_SINK@` placeholder. If the server
+  cannot resolve that alias, only a sole playback sink is an unambiguous fallback.
 - `kaze-shell msg switcher-open --help` lists layout and scope options. Use keyboard text or
   `switcher-filter` to filter; release a held modifier or press Enter to commit, Escape to cancel.
 - Keep a grouped notification stack (`notifications.group_by_app`) on one stable `kaze-notify-group`
   layer; card actions use the D-Bus action key and critical toasts ignore expiry. Route both explicit
   `osd-show` and hardware OSD events through the same Island absorption rules. Keyboard layout
-  OSDs stay standalone so they follow `osd.position`. Explicit grouping uses the standalone
-  notification surface even in Island mode.
+  OSDs stay standalone so they follow `osd.position`. `island.absorb_notify = true` allows transient
+  Island notifications outside its preset, while critical alerts and explicit grouping stay standalone.
+  Keep Expanded Island's centered playback controls in the same logical surface coordinates from
+  morph to rest so already-queued pointer presses still match the visible controls.
 
 ## Wallpaper and templates
 

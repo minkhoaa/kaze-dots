@@ -57,7 +57,8 @@ Commands:
   external [--no-confirm]    External monitor only (15s auto-revert unless --no-confirm)
   internal                   Laptop monitor only (disable external screen)
   auto                       Reset physical monitors to auto
-  present [ws_id]            Present on an external or sole output (hides bar, sets DND)
+  present [ws_id]            Present the current or specified workspace (hides bar, sets DND)
+  switch-present [ws_id]     Pick a workspace to present, or specify its ID
   toggle-control             Control presented HDMI workspace or kaze-share on laptop
   toggle-virtual-control     Control kaze-share directly (fullscreen wl-mirror + focus)
   stop-present               Stop presentation and restore bar/DND
@@ -936,7 +937,7 @@ do
             end
         elseif not cmd then
             cmd = a
-        elseif not sub_arg and (cmd == "present" or cmd == "virtual-share" or cmd == "switch-share") then
+        elseif not sub_arg and (cmd == "present" or cmd == "switch-present" or cmd == "virtual-share" or cmd == "switch-share") then
             sub_arg = a
         else
             io.stderr:write("kaze-display: too many arguments\n")
@@ -970,7 +971,7 @@ local function is_interactive_pick(c, a)
     if c == "--menu" or c == "virtual-share-pick" then
         return true
     end
-    if (c == "present" or c == "switch-share") and (a == nil or a == "") then
+    if (c == "switch-present" or c == "switch-share") and (a == nil or a == "") then
         return true
     end
     return false
@@ -1457,26 +1458,15 @@ local function run_present(ws_arg, ext_mon)
         os.exit(1)
     end
     local ws_id = ws_arg
-    local existing_ws = nil
     if not ws_id or ws_id == "" then
-        local current_ws = (primary_phys and primary_phys.active_workspace) or (internal and internal.active_workspace) or nil
-        local picked, wss, perr = pick_workspace_via_dmenu(
-            "Present WS > ",
-            current_ws,
-            { state.present_workspace, state.virtual_workspace }
-        )
-        if picked == nil then
-            io.stderr:write("kaze-display: " .. tostring(perr) .. "\n")
+        local current = primary_phys or ext_mon
+        ws_id = current.active_workspace
+        if not ws_id or ws_id <= 0 then
+            io.stderr:write("kaze-display: no active workspace to present\n")
             os.exit(1)
         end
-        if picked == "" then
-            os.exit(0)
-        end
-        ws_id = picked
-        existing_ws = wss
-    else
-        existing_ws = get_workspaces_and_clients()
     end
+    local existing_ws = get_workspaces_and_clients()
 
     local was_mirror = (state.mode == "mirror" or state.control_on_laptop == true)
     local woke_disabled_output = (ext_mon.disabled == true) or (internal ~= nil and internal.disabled == true)
@@ -2303,7 +2293,7 @@ end
 -- When running in --pick-only phase (holding display-menu.lock), finish any follow-up
 -- workspace picker dmenu, then emit the concrete command JSON and exit to release the menu lock.
 if pick_only then
-    if (cmd == "present" or cmd == "switch-present" or cmd == "present-current") and (not sub_arg or sub_arg == "") then
+    if (cmd == "present" or cmd == "switch-present") and (not sub_arg or sub_arg == "") then
         if not target_ext then
             io.stderr:write("kaze-display: no external monitor connected\n")
             notify("Present skipped", "No external monitor connected", "normal")

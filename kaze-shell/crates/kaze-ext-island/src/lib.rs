@@ -896,9 +896,10 @@ fn build_island_surface(
     let pill_w = (cur_w + ear_extra).clamp(160.0, ANIM_CANVAS_W as f32);
     let pill_h = cur_h.clamp(32.0, ANIM_CANVAS_H as f32);
 
-    // Keep a fixed transparent canvas while animating (0 configure round-trips at 60-144Hz),
-    // then snap tightly to exact pill dimensions when settled.
-    let (surf_w, surf_h, pill_x) = if animating {
+    // Keep the expanded controls in the same surface coordinates through the last
+    // morph frame: a queued wl_pointer press can still carry the old surface origin.
+    let fixed_canvas = animating || mode == IslandMode::Expanded;
+    let (surf_w, surf_h, pill_x) = if fixed_canvas {
         let sw = ANIM_CANVAS_W.max(pill_w.ceil() as u32);
         let sh = ANIM_CANVAS_H.max(pill_h.ceil() as u32);
         (sw, sh, ((sw as f32) - pill_w) * 0.5)
@@ -1327,7 +1328,7 @@ fn build_island_surface(
                 let btn_size = 20.0f32;
                 let btn_gap = 8.0f32;
                 let group_w = btn_size * 3.0 + btn_gap * 2.0;
-                let bx0 = inner_x + (inner_w - group_w) * 0.5;
+                let bx0 = (surf_w as f32 - group_w) * 0.5;
                 let by = y + 1.0;
                 let play_kind = if state.media.status == MediaPlayback::Playing {
                     IconKind::Pause
@@ -1600,7 +1601,7 @@ fn build_island_surface(
         commands,
         hit_targets,
         animating,
-        input_regions: if animating {
+        input_regions: if fixed_canvas {
             Some(vec![pill_rect])
         } else {
             None
@@ -1703,6 +1704,7 @@ mod tests {
         let mut state = state_with_outputs();
         state.media.active = true;
         let mut ext = IslandExtension::new();
+        let mut previous_geometry = None;
         for (status, icon) in [
             (MediaPlayback::Playing, IconKind::Pause),
             (MediaPlayback::Paused, IconKind::Play),
@@ -1729,6 +1731,13 @@ mod tests {
                     })
                     .expect("playback glyph");
                 let (x, y) = (glyph.x + glyph.w / 2.0, glyph.y + glyph.h / 2.0);
+                let geometry = (spec.width, spec.anchor, spec.margin.top, x, y);
+                if let Some(previous) = previous_geometry.replace(geometry) {
+                    assert_eq!(
+                        geometry, previous,
+                        "queued pointer coordinates must still hit"
+                    );
+                }
                 assert!(spec
                     .input_regions
                     .as_ref()
@@ -1740,7 +1749,14 @@ mod tests {
                     .expect("button hit");
                 assert_eq!(target.id, "island:media:play");
                 let mut ctx = ShellContext::new(&mut state);
-                ext.handle_click(&target.id, PointerButton::Left, &mut ctx);
+                ext.on_event(
+                    &SystemEvent::PointerClick {
+                        surface_id: spec.id,
+                        target_id: target.id.clone(),
+                        button: PointerButton::Left,
+                    },
+                    &mut ctx,
+                );
                 assert!(ctx
                     .actions
                     .contains(&ShellAction::MediaCommand("play-pause".into())));
@@ -1982,13 +1998,17 @@ mod tests {
     }
 
     #[test]
-    fn absorbs_normal_notification_and_osd_in_island_preset_while_critical_bypasses() {
+    fn explicitly_absorbs_normal_notification_on_a_transient_island() {
         let mut st = state_with_outputs();
+        st.layout_preset = kaze_core::LayoutPreset::Omarchy;
+        st.config.island.absorb_notify = Some(true);
+        st.config.island.absorb_osd = Some(true);
         let mut ext = IslandExtension::new();
         {
             let mut ctx = ShellContext::new(&mut st);
             ext.on_init(&mut ctx);
         }
+        assert!(ext.surfaces().is_empty());
         let notif = NotificationItem {
             id: 7,
             app_name: "Zalo".into(),
@@ -2006,9 +2026,16 @@ mod tests {
         };
         {
             let mut ctx = ShellContext::new(&mut st);
+            let critical = NotificationItem {
+                urgency: NotificationUrgency::Critical,
+                ..notif.clone()
+            };
+            ext.on_event(&SystemEvent::NotificationReceived(critical), &mut ctx);
+            assert!(ext.surfaces().is_empty());
             let dirty = ext.on_event(&SystemEvent::NotificationReceived(notif), &mut ctx);
             assert!(dirty.contains(DirtyFlags::ISLAND));
             assert_eq!(ext.visual_mode(ctx.state), IslandMode::AbsorbedNotify);
+            assert_eq!(ext.surfaces()[0].namespace, "kaze-island");
             let dirty = ext.on_event(&SystemEvent::OsdRequested(OsdKind::Volume), &mut ctx);
             assert!(dirty.contains(DirtyFlags::ISLAND));
             assert_eq!(ext.visual_mode(ctx.state), IslandMode::AbsorbedOsd);
