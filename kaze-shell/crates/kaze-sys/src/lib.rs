@@ -103,6 +103,7 @@ pub enum SysCommand {
         offline_mode: bool,
     },
     CalendarSyncNow,
+    CalendarLocalChanged,
     SetCaffeineInhibit(bool),
     SystemPower(String),
     RefreshPowerCapabilities,
@@ -470,6 +471,9 @@ fn run_sys_thread(
                 }
                 SysCommand::CalendarSyncNow => {
                     let _ = cal_cmd_tx.send(calendar::CalendarCmd::SyncNow);
+                }
+                SysCommand::CalendarLocalChanged => {
+                    let _ = cal_cmd_tx.send(calendar::CalendarCmd::LocalChanged);
                 }
                 SysCommand::SetCaffeineInhibit(enabled) => {
                     if !enabled {

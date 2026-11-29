@@ -1444,6 +1444,24 @@ fn parse_config_table(raw: &str) -> Result<toml::Table, toml::de::Error> {
     Ok(table)
 }
 
+fn enable_configured_calendar(table: &mut toml::Table) {
+    if let Some(calendar) = table
+        .get_mut("calendar")
+        .and_then(toml::Value::as_table_mut)
+    {
+        if !calendar.contains_key("enabled")
+            && ["vdir_paths", "ics_urls", "caldav_urls"].iter().any(|key| {
+                calendar
+                    .get(*key)
+                    .and_then(toml::Value::as_array)
+                    .is_some_and(|urls| !urls.is_empty())
+            })
+        {
+            calendar.insert("enabled".into(), true.into());
+        }
+    }
+}
+
 fn merge_toml_tables(
     base: &mut toml::map::Map<String, toml::Value>,
     overlay: toml::map::Map<String, toml::Value>,
@@ -1506,6 +1524,7 @@ impl Config {
             merge_toml_tables(&mut merged, overlay);
         }
 
+        enable_configured_calendar(&mut merged);
         let mut cfg: Self = toml::Value::Table(merged)
             .try_into()
             .map_err(|e: toml::de::Error| format!("invalid layered config: {e}"))?;
@@ -1514,7 +1533,8 @@ impl Config {
     }
 
     pub fn parse_toml(raw: &str) -> Result<Self, String> {
-        let table = parse_config_table(raw).map_err(|err| err.to_string())?;
+        let mut table = parse_config_table(raw).map_err(|err| err.to_string())?;
+        enable_configured_calendar(&mut table);
         let mut cfg: Self = toml::Value::Table(table)
             .try_into()
             .map_err(|err: toml::de::Error| err.to_string())?;

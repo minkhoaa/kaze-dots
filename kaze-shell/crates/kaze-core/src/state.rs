@@ -88,6 +88,8 @@ pub struct MonitorState {
     pub width: i32,
     pub height: i32,
     pub scale: f32,
+    /// Native output transform, using the Wayland transform enumeration when known.
+    pub transform: Option<u32>,
     pub focused: bool,
     pub disabled: bool,
     pub active_workspace_id: i32,

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 pub const SETTINGS_SURFACE: &str = "kaze-settings";
 pub const GREETER_SURFACE: &str = "kaze-greeter";
+pub const CANVAS_EDIT_PREFIX: &str = "canvas:edit:";
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

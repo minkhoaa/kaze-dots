@@ -43,6 +43,11 @@ impl CompositorBackend for HyprClient {
             focused_monitor: snap.focused_monitor,
         }))
     }
+    fn capture_monitors(&self) -> Result<Vec<MonitorState>, String> {
+        self.request("j/monitors")
+            .and_then(|raw| crate::parse_monitors(&raw))
+            .map_err(|err| err.to_string())
+    }
     fn windows(&self, monitors: &[MonitorState]) -> Result<Option<Vec<WindowGeometry>>, String> {
         self.clients(monitors)
             .map(Some)

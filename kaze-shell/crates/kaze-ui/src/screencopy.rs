@@ -1,7 +1,7 @@
 #![deny(clippy::unwrap_used)]
 
 use crate::UiState;
-use kaze_core::{CapturedOutputFrame, SystemEvent};
+use kaze_core::{CapturedOutputFrame, MonitorState, OutputInfo, SystemEvent};
 use memmap2::MmapMut;
 use smithay_client_toolkit::reexports::client::backend::ObjectId;
 use smithay_client_toolkit::reexports::client::globals::GlobalList;
@@ -229,6 +229,62 @@ pub struct ScreencopyFrameTag {
     pub already_upright: bool,
 }
 
+impl ScreencopyFrameTag {
+    pub fn new(
+        request_id: u64,
+        output: &OutputInfo,
+        (wl_transform, wl_mode): (WlTransform, Option<(i32, i32)>),
+        native: Option<&MonitorState>,
+        already_upright: bool,
+    ) -> Self {
+        let transform = native
+            .and_then(|monitor| WlTransform::try_from(monitor.transform?).ok())
+            .unwrap_or(wl_transform);
+        let transform = OutputTransform::from_wl(transform);
+        let mut logical = (output.width.max(1) as u32, output.height.max(1) as u32);
+        let mode = native
+            .filter(|monitor| monitor.width > 0 && monitor.height > 0)
+            .map(|monitor| (monitor.width, monitor.height))
+            .or(wl_mode);
+        if let Some((w, h)) = mode {
+            let (w, h) = if transform.swaps_axes() {
+                (h, w)
+            } else {
+                (w, h)
+            };
+            // wl_output/xdg-output can still describe the old orientation after a mode switch.
+            if w.cmp(&h) != logical.0.cmp(&logical.1) {
+                let scale = native
+                    .map_or(output.scale as f32, |monitor| monitor.scale)
+                    .max(0.1);
+                logical = (
+                    (w as f32 / scale).round().max(1.0) as u32,
+                    (h as f32 / scale).round().max(1.0) as u32,
+                );
+            }
+        }
+        Self {
+            request_id,
+            output_name: output.name.clone(),
+            logical_x: output.x,
+            logical_y: output.y,
+            logical_w: logical.0,
+            logical_h: logical.1,
+            transform,
+            already_upright,
+        }
+    }
+
+    fn buffer_transform(&self, width: u32, height: u32) -> OutputTransform {
+        capture_transform(
+            self.transform,
+            self.already_upright,
+            (width, height),
+            (self.logical_w, self.logical_h),
+        )
+    }
+}
+
 pub(crate) struct TransientShmBuffer {
     _file: File,
     pub(crate) mmap: MmapMut,
@@ -415,12 +471,7 @@ impl ScreencopyState {
                     active.stride,
                     fmt,
                     active.y_invert,
-                    capture_transform(
-                        active.tag.transform,
-                        active.tag.already_upright,
-                        (active.width, active.height),
-                        (active.tag.logical_w, active.tag.logical_h),
-                    ),
+                    active.tag.buffer_transform(active.width, active.height),
                 );
                 if pw > 0 && ph > 0 && !rgba.is_empty() {
                     out_frame = Some(CapturedOutputFrame {
@@ -690,6 +741,44 @@ mod tests {
             capture_transform(OutputTransform::Rot180, true, (8, 16), portrait),
             OutputTransform::Normal
         );
+    }
+
+    #[test]
+    fn rotates_native_hyprland_pixels_even_with_stale_wayland_geometry() {
+        let landscape = OutputInfo::new("Virtual-1", 1920, 1080, 1);
+        let native = MonitorState {
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            transform: Some(1),
+            ..Default::default()
+        };
+        let tag = ScreencopyFrameTag::new(
+            1,
+            &landscape,
+            (WlTransform::Normal, Some((1920, 1080))),
+            Some(&native),
+            true,
+        );
+        assert_eq!((tag.logical_w, tag.logical_h), (1080, 1920));
+        assert_eq!(tag.buffer_transform(1080, 1920), OutputTransform::Normal);
+
+        let mut raw = vec![0; 1920 * 1080 * 4];
+        let top_right = (1920 * 1080 - 1) * 4; // YInvert puts this at the top-right.
+        raw[top_right..top_right + 4].copy_from_slice(&[255, 0, 0, 255]);
+        raw[..4].copy_from_slice(&[0, 255, 0, 255]);
+        let (width, height, pixels) = normalize_screencopy_buffer(
+            &raw,
+            1920,
+            1080,
+            1920 * 4,
+            CapturePixelFormat::Xbgr8888,
+            true,
+            tag.buffer_transform(1920, 1080),
+        );
+        assert_eq!((width, height), (1080, 1920));
+        assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+        assert_eq!(&pixels[pixels.len() - 4..], &[0, 255, 0, 255]);
     }
 
     #[test]

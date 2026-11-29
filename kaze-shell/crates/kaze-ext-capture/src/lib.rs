@@ -1235,6 +1235,9 @@ impl KazeExtension for CaptureExtension {
                 }
                 DirtyFlags::NONE
             }
+            SystemEvent::PrepareForSleep(true) | SystemEvent::LockWorkerCommitted => {
+                self.close_all(ctx, true)
+            }
             SystemEvent::SurfaceClosed { surface_id } if surface_id == SURFACE_EDITOR => {
                 self.close_editor(ctx)
             }
@@ -1446,6 +1449,28 @@ impl KazeExtension for CaptureExtension {
 mod tests {
     use super::*;
     use kaze_core::{Config, KeyEvent};
+
+    #[test]
+    fn sleep_and_lock_close_editor_without_copying() {
+        let mut state = AppState::new(Config::default());
+        state.config.capture.auto_copy_on_close = true;
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = CaptureExtension::new();
+        for event in [
+            SystemEvent::PrepareForSleep(true),
+            SystemEvent::LockWorkerCommitted,
+        ] {
+            let canvas = AnnotationCanvas::from_rgba(1, 1, vec![230, 25, 25, 255]).expect("image");
+            ext.open_editor(canvas, None, &mut ctx);
+            assert!(!ext.surfaces().is_empty());
+            ext.on_event(&event, &mut ctx);
+            assert!(ext.surfaces().is_empty());
+            assert!(ctx
+                .actions
+                .iter()
+                .all(|action| !matches!(action, ShellAction::SetClipboardSelection { .. })));
+        }
+    }
 
     #[test]
     fn editor_draws_at_image_coordinates_undoes_redoes_saves_and_copies() {

@@ -5,7 +5,6 @@ use kaze_core::crypto::{
 };
 use kaze_core::layout::xdg_state_home;
 use kaze_core::{CalendarConfig, CalendarEvent, CalendarSourceStatus, CalendarState, SystemEvent};
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashSet;
 use std::fs;
 use std::future::pending;
@@ -24,6 +23,7 @@ pub enum CalendarCmd {
         offline_mode: bool,
     },
     SyncNow,
+    LocalChanged,
 }
 
 pub type ReminderKey = (String, String, u64); // source, UID/instance, fire time
@@ -89,7 +89,7 @@ pub fn next_reminder_fire(
 
 /// Pure-Rust RFC 5545 `.ics` parser handling `VEVENT`, `UID`, `SUMMARY`, `LOCATION`,
 /// `DTSTART`, `DTEND`, basic `RRULE` (`DAILY`/`WEEKLY`/`MONTHLY` + `COUNT`/`UNTIL`),
-/// and the earliest `VALARM` per event (relative durations or UTC timestamps).
+/// and the earliest display `VALARM` per event (relative durations or UTC timestamps).
 pub fn parse_ics_events(raw: &str, source_id: &str, default_lead_mins: u32) -> Vec<CalendarEvent> {
     let mut unfolded: Vec<String> = Vec::new();
     for line in raw.replace("\r\n", "\n").lines() {
@@ -112,6 +112,8 @@ pub fn parse_ics_events(raw: &str, source_id: &str, default_lead_mins: u32) -> V
     let mut dtend: Option<(i64, bool)> = None;
     let mut rrule = String::new();
     let mut alarms = Vec::new();
+    let mut alarm_trigger = None;
+    let mut display_alarm = true;
 
     for line in unfolded {
         let t = line.trim();
@@ -192,9 +194,14 @@ pub fn parse_ics_events(raw: &str, source_id: &str, default_lead_mins: u32) -> V
         }
         if t.eq_ignore_ascii_case("BEGIN:VALARM") {
             in_alarm = true;
+            alarm_trigger = None;
+            display_alarm = true; // Keep accepting older feeds that omit ACTION.
             continue;
         }
-        if t.eq_ignore_ascii_case("END:VALARM") {
+        if t.eq_ignore_ascii_case("END:VALARM") && in_alarm {
+            if display_alarm {
+                alarms.extend(alarm_trigger.take());
+            }
             in_alarm = false;
             continue;
         }
@@ -203,10 +210,10 @@ pub fn parse_ics_events(raw: &str, source_id: &str, default_lead_mins: u32) -> V
         };
         let prop_name = lhs.split(';').next().unwrap_or(lhs).to_ascii_uppercase();
         if in_alarm {
-            if prop_name == "TRIGGER" {
-                if let Some(alarm) = parse_trigger(lhs, val) {
-                    alarms.push(alarm);
-                }
+            match prop_name.as_str() {
+                "ACTION" => display_alarm = val.trim().eq_ignore_ascii_case("DISPLAY"),
+                "TRIGGER" => alarm_trigger = parse_trigger(lhs, val),
+                _ => {}
             }
             continue;
         }
@@ -365,7 +372,7 @@ fn epoch_secs() -> u64 {
         .as_secs()
 }
 
-fn vdir_path(raw: &str) -> PathBuf {
+pub fn vdir_path(raw: &str) -> PathBuf {
     raw.strip_prefix("~/")
         .and_then(|relative| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(relative))
@@ -463,6 +470,8 @@ async fn sync_remote_sources(
     // Local events and reminders do not wait for a network source (even a hung one).
     publish_calendar(&state, &local.borrow_and_update(), &updates);
 
+    // Start one bounded request per configured source; a slow source never occupies another's slot.
+    let concurrency = remote.len().max(1);
     let mut requests = stream::iter(remote)
         .map(|(index, caldav, url): (usize, bool, String)| {
             let cfg = &cfg;
@@ -491,7 +500,7 @@ async fn sync_remote_sources(
                 )
             }
         })
-        .buffer_unordered(4);
+        .buffer_unordered(concurrency);
     loop {
         let next = tokio::select! {
             result = requests.next() => result,
@@ -544,6 +553,17 @@ async fn fetch_calendar_source(
         "4194304",
         "--globoff",
     ]);
+    // Loopback feeds are local even in sessions that export an HTTP proxy.
+    let mut no_proxy = std::env::var("no_proxy")
+        .or_else(|_| std::env::var("NO_PROXY"))
+        .unwrap_or_default();
+    if no_proxy.trim() != "*" {
+        if !no_proxy.is_empty() {
+            no_proxy.push(',');
+        }
+        no_proxy.push_str("localhost,127.0.0.1,::1");
+    }
+    cmd.args(["--noproxy", &no_proxy]);
     if report {
         cmd.args([
             "-X",
@@ -711,8 +731,6 @@ pub async fn run_calendar_task(
     let mut offline_mode = true;
     let mut master_key = None;
     let mut cached = CalendarState::default();
-    let (vdir_tx, mut vdir_rx) = mpsc::channel(1);
-    let mut _watcher = None;
     let mut sync = None;
     let (local, local_changes) = watch::channel(CalendarState::default());
     let mut sync_at: Option<Instant> = None;
@@ -721,15 +739,6 @@ pub async fn run_calendar_task(
         let command = tokio::select! {
             biased;
             cmd = cmd_rx.recv() => cmd,
-            ev = vdir_rx.recv(), if cfg.enabled => {
-                if ev.is_none() { break; }
-                // A filesystem burst must not restart curls or trigger extra requests.
-                local.send_replace(local_calendar(&cfg));
-                if sync.is_none() {
-                    publish_calendar(&cached, &local.borrow(), &event_tx);
-                }
-                continue;
-            },
             _ = async {
                 if let Some(at) = sync_at { sleep_until(at).await } else { pending().await }
             } => Some(CalendarCmd::SyncNow),
@@ -757,13 +766,6 @@ pub async fn run_calendar_task(
                 if cfg == next && offline_mode == offline {
                     continue;
                 }
-                if cfg.enabled != next.enabled || cfg.vdir_paths != next.vdir_paths {
-                    _watcher = if next.enabled {
-                        build_vdir_watcher(&next.vdir_paths, vdir_tx.clone())
-                    } else {
-                        None
-                    };
-                }
                 cfg = next;
                 offline_mode = offline;
                 if cfg.enabled && master_key.is_none() {
@@ -775,7 +777,19 @@ pub async fn run_calendar_task(
                     }
                 }
             }
-            Some(CalendarCmd::SyncNow) if !cfg.enabled => continue,
+            Some(CalendarCmd::LocalChanged | CalendarCmd::SyncNow) if !cfg.enabled => continue,
+            Some(CalendarCmd::LocalChanged) => {
+                local.send_replace(local_calendar(&cfg));
+                if sync.is_none() {
+                    publish_calendar(&cached, &local.borrow(), &event_tx);
+                }
+                continue;
+            }
+            Some(CalendarCmd::SyncNow) if sync.is_some() => {
+                // A reload/open immediately after Configure must not cancel in-flight fetches.
+                local.send_replace(local_calendar(&cfg));
+                continue;
+            }
             Some(CalendarCmd::SyncNow) => {}
         }
         sync_at = None;
@@ -797,38 +811,89 @@ pub async fn run_calendar_task(
     }
 }
 
-fn build_vdir_watcher(vdirs: &[String], tx: mpsc::Sender<()>) -> Option<RecommendedWatcher> {
-    if vdirs.is_empty() {
-        return None;
-    }
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res {
-            if matches!(
-                ev.kind,
-                EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-            ) {
-                let _ = tx.try_send(());
-            }
-        }
-    })
-    .ok()?;
-    let mut any = false;
-    for dir in vdirs {
-        let p = vdir_path(dir);
-        if p.is_dir() && watcher.watch(&p, RecursiveMode::NonRecursive).is_ok() {
-            any = true;
-        }
-    }
-    if any {
-        Some(watcher)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hung_tls_sources_cannot_delay_later_ics_and_caldav_requests() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let tls = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("private TLS socket");
+        let http = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("private HTTP socket");
+        let http_url = format!("http://{}", http.local_addr().expect("HTTP address"));
+        let tls_url = format!("https://{}", tls.local_addr().expect("TLS address"));
+        let mut cfg = CalendarConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        cfg.ics_urls
+            .extend((0..4).map(|i| format!("{tls_url}/never-{i}")));
+        cfg.ics_urls.push(format!("{http_url}/events.ics"));
+        cfg.caldav_urls.push(format!("{http_url}/calendar"));
+        let ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:ok\nSUMMARY:Appointment\nDTSTART:20300608T101500Z\nEND:VEVENT\nEND:VCALENDAR\n";
+        let server = async {
+            let mut stalled = Vec::new();
+            for _ in 0..4 {
+                stalled.push(tls.accept().await.expect("TLS client connects").0);
+            }
+            for _ in 0..2 {
+                let (socket, _) = http
+                    .accept()
+                    .await
+                    .expect("valid client connects before TLS finishes");
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.expect("request line");
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if socket.read_line(&mut header).await.expect("header") == 0 || header == "\r\n"
+                    {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().expect("content length");
+                        }
+                    }
+                }
+                socket
+                    .read_exact(&mut vec![0; length])
+                    .await
+                    .expect("request body");
+                let (status, body) = if line.starts_with("GET /events.ics ") {
+                    ("200 OK", ics.to_owned())
+                } else {
+                    assert!(line.starts_with("REPORT /calendar "), "{line}");
+                    ("207 Multi-Status", format!("<d:multistatus><c:calendar-data><![CDATA[{ics}]]></c:calendar-data></d:multistatus>"))
+                };
+                socket.get_mut().write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                ).as_bytes()).await.expect("valid HTTP response");
+            }
+            drop(stalled); // Only now do the first four requests fail.
+        };
+        let (_local, changes) = watch::channel(CalendarState::default());
+        let (tx, _rx) = calloop::channel::channel();
+        let sync = sync_remote_sources(cfg, false, None, changes, CalendarState::default(), tx);
+        let (state, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(sync, server) })
+                .await
+                .expect("valid sources do not wait for stalled TLS handshakes");
+        assert!(state.sources[..4].iter().all(|source| !source.ok));
+        assert!(
+            state.sources[4..].iter().all(|source| source.ok),
+            "{:?}",
+            state.sources
+        );
+        assert_eq!(state.events.len(), 2);
+    }
 
     #[tokio::test]
     async fn remote_sources_publish_independent_results_and_offline_uses_local_vdir() {
@@ -886,10 +951,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kaze-cal-vdir-{}", std::process::id()));
         fs::create_dir(&dir).expect("private vdir");
         fs::write(dir.join("event.ics"), ics).expect("local ICS");
+        let offline_probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("private offline probe");
+        let probe_url = format!(
+            "http://{}/never",
+            offline_probe.local_addr().expect("probe address")
+        );
         let cfg = CalendarConfig {
             enabled: true,
             vdir_paths: vec![dir.display().to_string()],
-            ics_urls: vec![format!("{base}/events")],
+            ics_urls: vec![format!("{base}/events"), probe_url],
             ..Default::default()
         };
         let local = local_calendar(&cfg);
@@ -900,7 +972,17 @@ mod tests {
         );
         let (_local, changes) = watch::channel(local);
         let (tx, rx) = calloop::channel::channel();
-        let offline = sync_remote_sources(cfg, true, None, changes, state, tx).await;
+        let offline = tokio::time::timeout(
+            Duration::from_secs(2),
+            sync_remote_sources(cfg, true, None, changes, state, tx),
+        )
+        .await
+        .expect("offline never waits on HTTP");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), offline_probe.accept())
+                .await
+                .is_err()
+        );
         assert_eq!(offline.sources[0].error.as_deref(), Some("offline_mode"));
         let SystemEvent::CalendarUpdated(displayed) =
             rx.try_recv().expect("published offline agenda")

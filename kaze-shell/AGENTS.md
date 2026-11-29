@@ -27,8 +27,10 @@
   Polkit completes requests only after the trusted PAM helper confirms success; cancel only that request's
   socket or owned child. Audio reconnects via EOF, bounded backoff and shared filesystem notifications.
 - [Weather](crates/kaze-sys/src/weather.rs) and [calendar](crates/kaze-sys/src/calendar.rs) use the
-  existing system-service runtime. Offline mode cancels remote jobs but leaves local calendar watches
-  and the single next-reminder timer active. [Screen Time](crates/kaze-sys/src/screentime.rs) measures
+  existing system-service runtime. Calendar source lists enable it unless `[calendar].enabled` is
+  explicitly false. `reload` and opening the Calendar tab refresh configured sources without replacing
+  in-flight requests. Offline mode cancels remote jobs but keeps vdir updates on the shared filesystem
+  watcher and a single next-reminder timer feeding the internal notification center. [Screen Time](crates/kaze-sys/src/screentime.rs) measures
   monotonic focus deltas; take snapshots on events or `inspect`, not a polling timer.
 
 ## Rendering and lifetime
@@ -40,7 +42,8 @@
 - On close or output removal, stop its frame clock, clear input references and drop the surface and pool.
   Check retained PSS after repeated popup or hotplug cycles, not just after the first draw.
 - [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.
-  Keep Hyprland's already-upright screencopy frames upright. Full capture stitches physical outputs only;
+  Prefer Hyprland's current native mode and transform at capture time; use frame dimensions to avoid
+  double-rotating already-upright exports. Full capture stitches physical outputs only;
   annotation edits source pixels, not layer coordinates.
 
 ## Bars, overlays and input
@@ -48,6 +51,8 @@
 - `[widget.<id>]` defines a named instance; `inspect.widget_instances` lists those IDs.
   Explicit `[[bar.bars]]` instances keep their own edges and slots across layout presets.
   `layer = "auto"` returns to Top after its popover closes. Middle-click a bar or widget to open Settings.
+- Canvas edit fits the compositor-configured logical layer size, takes exclusive keyboard input and
+  saves through the Layer 2 settings transaction before dropping the edit layers on Return or Done.
 - `kaze-share` keeps a flush, non-exclusive bar unless hidden with `bar-hide kaze-share`.
   Do not attach wallpaper, Island, dock or corner surfaces to that output; shell capture still excludes it.
 - Align visible `%S`, `%T` and `%r` clocks to second boundaries; otherwise use the shared minute clock.

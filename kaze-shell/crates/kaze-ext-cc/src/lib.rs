@@ -102,6 +102,7 @@ impl ControlCenterExtension {
             });
             self.cached_spec = None;
         } else {
+            self.refresh_calendar_tab(ctx);
             self.rebuild(ctx.state);
         }
         self.sync_on_demand_services(ctx);
@@ -117,10 +118,20 @@ impl ControlCenterExtension {
         self.wifi_password.clear();
         self.sync_on_demand_services(ctx);
         if self.open {
+            self.refresh_calendar_tab(ctx);
             self.rebuild(ctx.state);
             DirtyFlags::CC
         } else {
             DirtyFlags::NONE
+        }
+    }
+
+    fn refresh_calendar_tab(&self, ctx: &mut ShellContext) {
+        if self.plugin_panel.is_none()
+            && self.active_tab == CcTab::Calendar
+            && ctx.state.config.calendar.enabled
+        {
+            ctx.push_action(ShellAction::CalendarSyncNow);
         }
     }
 
@@ -990,6 +1001,22 @@ mod tests {
             .hit_targets
             .iter()
             .any(|target| target.id == "cc:screentime:reset"));
+    }
+
+    #[test]
+    fn opening_calendar_requests_a_refresh_once() {
+        let mut state = AppState::new(Config::default());
+        state.config.calendar.enabled = true;
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = ControlCenterExtension::new();
+        ext.on_ipc("cc-open", &["calendar".into()], &mut ctx);
+        assert_eq!(
+            ctx.actions
+                .iter()
+                .filter(|action| **action == ShellAction::CalendarSyncNow)
+                .count(),
+            1
+        );
     }
 
     #[test]
