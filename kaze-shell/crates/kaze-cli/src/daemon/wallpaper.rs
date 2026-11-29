@@ -1,6 +1,6 @@
 use super::Daemon;
 use calloop::channel::Sender;
-use kaze_core::{Color, ResolvedPalette, SystemEvent};
+use kaze_core::{trim_glibc_heap, Color, ResolvedPalette, SystemEvent};
 use kaze_ext_wallpaper::{
     default_wallpaper_dir, list_wallpapers, load_wallpaper_job_with_layout, prepare_overview,
     OverviewBackdrop, WallpaperFrame, WallpaperOutput,
@@ -199,7 +199,7 @@ impl Daemon {
             }
         } else {
             drop(result);
-            trim_decode_heap();
+            trim_glibc_heap();
         }
         self.start_wallpaper_job();
     }
@@ -377,13 +377,5 @@ fn decode(
         slideshow: job.slideshow,
         payload,
     });
-    trim_decode_heap();
-}
-
-fn trim_decode_heap() {
-    #[cfg(target_env = "gnu")]
-    // SAFETY: releases unused glibc arena pages after decoding or discarding the result.
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    trim_glibc_heap();
 }

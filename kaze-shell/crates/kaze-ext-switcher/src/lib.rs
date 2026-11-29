@@ -216,8 +216,8 @@ impl SwitcherExtension {
         self.layout_override = None;
         self.hold_pressed = false;
         self.query.clear();
-        self.previews.clear();
-        self.icon_cache.clear();
+        self.previews = HashMap::new();
+        self.icon_cache = HashMap::new();
         self.cached_spec = None;
         DirtyFlags::SWITCHER | DirtyFlags::LAYOUT
     }
@@ -1084,6 +1084,8 @@ mod tests {
             &mut ctx,
         );
         assert!(Arc::strong_count(&pixels) > 1);
+        ext.icon_cache
+            .insert("test".into(), Some((1, 1, Arc::clone(&pixels))));
         ext.on_ipc("switcher-commit", &[], &mut ctx);
         assert_eq!(
             ctx.actions.last(),
@@ -1091,6 +1093,8 @@ mod tests {
         );
         assert!(ext.surfaces().is_empty());
         assert_eq!(Arc::strong_count(&pixels), 1);
+        assert_eq!(ext.previews.capacity(), 0);
+        assert_eq!(ext.icon_cache.capacity(), 0);
     }
 
     #[test]

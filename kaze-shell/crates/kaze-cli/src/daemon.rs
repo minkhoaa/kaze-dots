@@ -952,11 +952,7 @@ impl Daemon {
         self.ui.sync_surfaces(specs, dirty);
         let _ = self.wayland_conn.flush();
         if dirty.contains(DirtyFlags::CAPTURE) && !has_capture_surface {
-            #[cfg(target_env = "gnu")]
-            // SAFETY: immediately returns freed capture RGBA/SlotPool heap pages to kernel.
-            unsafe {
-                libc::malloc_trim(0);
-            }
+            kaze_core::trim_glibc_heap();
         }
     }
 
@@ -2096,6 +2092,7 @@ impl Daemon {
                 self.sync_ui_surfaces(DirtyFlags::ALL);
                 self.sync_solar_schedule(false);
                 self.sync_wave2_services();
+                kaze_core::trim_glibc_heap();
                 Ok(())
             }
             Err(err) => {
@@ -2508,6 +2505,7 @@ impl Daemon {
             }
             "notify-clear" => {
                 self.dispatch_system_event(SystemEvent::NotificationClearAll);
+                kaze_core::trim_glibc_heap();
                 IpcResponse::ok("cleared")
             }
             "nightlight-status" => IpcResponse::ok(if self.state.nightlight_enabled {

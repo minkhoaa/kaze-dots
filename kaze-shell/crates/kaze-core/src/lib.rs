@@ -64,3 +64,12 @@ pub use surface::{
 };
 pub use text_input::{TextDirection, TextInputOutcome, TextInputState};
 pub use theme::{GeneratedTheme, PaletteColors, ResolvedPalette, TerminalColors, ThemePaths};
+
+/// Release unused allocator pages after a large, event-driven teardown.
+pub fn trim_glibc_heap() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: glibc only releases pages not used by live allocations.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}

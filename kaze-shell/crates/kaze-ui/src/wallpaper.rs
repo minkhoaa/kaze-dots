@@ -40,9 +40,15 @@ impl Frame {
         })
     }
 
-    fn snapshot(&mut self) -> Vec<u8> {
+    fn snapshot(&mut self, size: (i32, i32)) -> Vec<u8> {
         // Only read our buffer. Neither the compositor nor the shell writes it while attached.
-        self.pool.raw_data_mut(&self.buffer.slot())[..self.byte_len].to_vec()
+        let pixels = &self.pool.raw_data_mut(&self.buffer.slot())[..self.byte_len];
+        if self.size == size {
+            pixels.to_vec()
+        } else {
+            // Compact frames store one pixel; effects still blend at the output size.
+            pixels.repeat(size.0 as usize * size.1 as usize)
+        }
     }
 }
 
@@ -67,7 +73,13 @@ impl Transition {
         self.from
     }
 
-    fn draw(&mut self, layer: &LayerSurface, size: (i32, i32), qh: &QueueHandle<UiState>) {
+    fn draw(
+        &mut self,
+        layer: &LayerSurface,
+        size: (i32, i32),
+        viewport: Option<&WpViewport>,
+        qh: &QueueHandle<UiState>,
+    ) {
         let progress = self
             .easing
             .sample(self.started_at.elapsed().as_secs_f32() / self.duration.as_secs_f32());
@@ -78,7 +90,13 @@ impl Transition {
             if self
                 .renderer
                 .render(&self.from, &self.to, &mut canvas[..self.to.len()], progress)
-                && submit(layer, size, buffer, Some(qh))
+                && submit(
+                    layer,
+                    size,
+                    buffer,
+                    viewport.map(|vp| (vp, (-1, -1))),
+                    Some(qh),
+                )
             {
                 self.last_attached = Some(index);
                 return;
@@ -93,6 +111,7 @@ fn copy_interrupted_frame(source: &mut [u8], presented_slot: &[u8]) {
 }
 
 pub(crate) struct WallpaperSurface {
+    viewport: Option<WpViewport>,
     layer: LayerSurface,
     size: (i32, i32),
     configured: bool,
@@ -101,6 +120,14 @@ pub(crate) struct WallpaperSurface {
     resident: Option<Frame>,
     transition: Option<Transition>,
     overview: Option<OverviewBackdrop>,
+}
+
+impl Drop for WallpaperSurface {
+    fn drop(&mut self) {
+        if let Some(viewport) = self.viewport.take() {
+            viewport.destroy();
+        }
+    }
 }
 
 struct OverviewSurface {
@@ -209,9 +236,15 @@ impl UiState {
             self.wallpapers
                 .by_obj
                 .insert(layer.wl_surface().id(), output.into());
+            let viewport = self
+                .wallpapers
+                .viewporter
+                .as_ref()
+                .map(|vp| vp.get_viewport(layer.wl_surface(), &self.qh, ()));
             self.wallpapers.surfaces.insert(
                 output.into(),
                 WallpaperSurface {
+                    viewport,
                     layer,
                     size,
                     configured: false,
@@ -366,7 +399,7 @@ impl UiState {
                 overview.frame = Frame::new(&self.shm, size, pixels.pixels());
             }
             if let Some(frame) = overview.frame.as_ref() {
-                if !submit(&overview.layer, size, &frame.buffer, None) {
+                if !submit(&overview.layer, size, &frame.buffer, None, None) {
                     overview.layer.wl_surface().commit();
                 }
             }
@@ -401,7 +434,12 @@ impl UiState {
             if transition.started_at.elapsed() >= transition.duration {
                 surface.finish(&self.shm);
             } else {
-                transition.draw(&surface.layer, surface.size, &self.qh);
+                transition.draw(
+                    &surface.layer,
+                    surface.size,
+                    surface.viewport.as_ref(),
+                    &self.qh,
+                );
                 surface.frame_pending = true;
                 if transition.last_attached.is_some() {
                     surface.resident = None;
@@ -448,9 +486,11 @@ impl WallpaperSurface {
             return;
         }
         let replacing_effect = interrupted.is_some();
-        let from = interrupted
-            .map(Transition::into_snapshot)
-            .or_else(|| self.resident.as_mut().map(Frame::snapshot));
+        let from = interrupted.map(Transition::into_snapshot).or_else(|| {
+            self.resident
+                .as_mut()
+                .map(|frame| frame.snapshot(self.size))
+        });
         if replacing_effect {
             trim_glibc_heap();
         }
@@ -506,12 +546,31 @@ impl WallpaperSurface {
     }
 
     fn present_final(&mut self, shm: &Shm, pixels: &[u8]) {
-        if let Some(frame) = Frame::new(shm, self.size, pixels) {
-            if submit(&self.layer, self.size, &frame.buffer, None) {
+        let (size, pixels) = final_frame_data(self.size, pixels, self.viewport.is_some());
+        let destination = if size == self.size {
+            (-1, -1)
+        } else {
+            self.size
+        };
+        if let Some(frame) = Frame::new(shm, size, pixels) {
+            let viewport = self.viewport.as_ref().map(|vp| (vp, destination));
+            if submit(&self.layer, size, &frame.buffer, viewport, None) {
                 self.resident = Some(frame);
             }
         }
     }
+}
+
+fn final_frame_data(size: (i32, i32), pixels: &[u8], can_scale: bool) -> ((i32, i32), &[u8]) {
+    if can_scale {
+        let (words, _) = pixels.as_chunks::<4>();
+        if let Some((first, rest)) = words.split_first() {
+            if rest.iter().all(|pixel| pixel == first) {
+                return ((1, 1), first);
+            }
+        }
+    }
+    (size, pixels)
 }
 
 fn request_frame(layer: &LayerSurface, qh: &QueueHandle<UiState>) {
@@ -524,11 +583,15 @@ fn submit(
     layer: &LayerSurface,
     size: (i32, i32),
     buffer: &Buffer,
+    viewport: Option<(&WpViewport, (i32, i32))>,
     next: Option<&QueueHandle<UiState>>,
 ) -> bool {
     let surface = layer.wl_surface();
     if buffer.attach_to(surface).is_err() {
         return false;
+    }
+    if let Some((viewport, destination)) = viewport {
+        viewport.set_destination(destination.0, destination.1);
     }
     surface.damage_buffer(0, 0, size.0, size.1);
     if let Some(qh) = next {
@@ -541,6 +604,25 @@ fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_uniform_wallpaper_needs_one_pixel_instead_of_an_output_sized_slot() {
+        let color = [230, 25, 25, 255];
+        let size = (1920, 1080);
+        let mut pixels = color.repeat((size.0 * size.1) as usize);
+        let (resident, compact) = final_frame_data(size, &pixels, true);
+        assert_eq!((resident, compact), ((1, 1), color.as_slice()));
+        assert_eq!(compact.repeat((size.0 * size.1) as usize), pixels);
+        assert_eq!(
+            final_frame_data(size, &pixels, false),
+            (size, pixels.as_slice())
+        );
+        pixels[0] = 0;
+        assert_eq!(
+            final_frame_data(size, &pixels, true),
+            (size, pixels.as_slice())
+        );
+    }
 
     #[test]
     fn interrupted_frame_reuses_source_allocation_and_ignores_slot_padding() {

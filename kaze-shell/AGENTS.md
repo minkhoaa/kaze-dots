@@ -29,12 +29,14 @@
   The system authority receives its response from the privileged helper. An explicit local
   `DBUS_SYSTEM_BUS_ADDRESS` with a same-UID non-root authority (or a root authority on the agent's
   own Unix bus socket) uses a short-lived PAM worker for the agent's UID only, and sends Response2
-  on that bus after PAM succeeds and the worker exits. Requests with no usable identity can be
-  cancelled in the modal, but never start a helper. The protocol test uses a private `dbus-daemon`
-  and a simulated PAM worker. Audio reconnects via connection errors, bounded backoff and shared
-  socket notifications; a recovered native PipeWire registry also triggers a fresh Pulse subscription.
-  Keep the last known volume
-  for the same sink across reconnects so a change in the first recovered snapshot can trigger the OSD.
+  on that bus after the worker exits successfully using the lock's PAM stack (`kaze-shell`, fallback
+  `login`). Only acknowledge BeginAuthentication after the authority acknowledges Response2.
+  An untrusted custom bus never falls back to the system helper. Requests with no usable identity
+  can be cancelled in the modal. The protocol test uses a private `dbus-daemon` and a simulated PAM worker.
+  Audio reconnects via connection errors, bounded backoff and shared socket notifications. A recovered
+  native PipeWire registry and later sink additions trigger fresh Pulse subscriptions. If the advertised
+  default is temporarily missing, try Pulse's default alias, then a sole sink. Keep the last known
+  volume for the same sink across reconnects so a change in the recovered snapshot can trigger the OSD.
 - [Weather](crates/kaze-sys/src/weather.rs) and [calendar](crates/kaze-sys/src/calendar.rs) use the
   existing system-service runtime. Calendar source lists enable it unless `[calendar].enabled` is
   explicitly false. Optional `ca_cert`, `client_cert` and `client_key` configure verified TLS for
@@ -98,7 +100,9 @@
 ## Wallpaper and templates
 
 - Decode wallpaper and precompute the overview backdrop on the wallpaper worker.
-  Keep one resident SHM frame per output and release transition slots when the frame clock stops.
+  Keep one resident SHM frame per output (a viewport-scaled pixel for uniform wallpapers) and release
+  transition slots and CPU copies when the frame clock stops. Reclaim idle glibc pages after large
+  teardown events, not from a recurring timer.
 - Serialize template application and hooks off the UI loop. Keep managed output paths
   inside the configured home or XDG directories unless the template opts out explicitly.
   Lifecycle hook IPC carries its recursion depth through deferred jobs. See the
