@@ -801,6 +801,7 @@ if arg[1] == "msg" then
     os.exit(0)
   elseif sub == "dnd-on" then
     write_all(mock_dir .. "/dnd_status", "on\n")
+    if read_all(mock_dir .. "/delay_dnd_on") then os.execute("/usr/bin/sleep 0.6") end
     os.exit(0)
   elseif sub == "dnd-off" then
     write_all(mock_dir .. "/dnd_status", "off\n")
@@ -1655,6 +1656,19 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(r.code, 0, "switch-present via workspace picker failed: " .. r.stderr)
       assert_eq(sb:read_state().mode, "present", "present via workspace picker must set mode='present'")
       assert_eq(sb:run({ "stop-present" }).code, 0, "stop-present cleanup failed")
+    end)
+  end)
+
+  test("bb.display.stop_present_waits_for_dnd_ownership", function()
+    with_sandbox(function(sb)
+      write_file(sb.mock .. "/delay_dnd_on", "1")
+      local cmd = sb:env_prefix() .. " " .. sh_quote(kaze_display)
+      local scenario = cmd .. " present 3 & pid=$!; "
+        .. "for i in $(seq 1 100); do [ \"$(< " .. sh_quote(sb.mock .. "/dnd_status")
+        .. ")\" = on ] && break; sleep .02; done; "
+        .. cmd .. " stop-present; stopped=$?; wait \"$pid\" && exit \"$stopped\""
+      assert_eq(exec_code("/usr/bin/bash -c " .. sh_quote(scenario)), 0)
+      assert_eq(sb:get_dnd(), "off", "stop must restore DND even when present still holds the lock")
     end)
   end)
 

@@ -56,8 +56,8 @@ impl CompositorBackend for HyprClient {
     fn active_window(&self) -> Option<String> {
         self.active_window_address()
     }
-    fn keyboard_layout(&self) -> Option<String> {
-        self.active_keyboard_layout()
+    fn keyboard_layouts(&self) -> Vec<(String, String)> {
+        self.active_keyboard_layouts()
     }
     fn lock_keys(&self) -> Option<(bool, bool)> {
         self.active_lock_keys()
@@ -168,8 +168,8 @@ impl EventStream for HyprEventStream {
                 | HyprEvent::Fullscreen { .. }
                 | HyprEvent::ActiveWindow { .. }
                 | HyprEvent::ActiveWindowV2 { .. } => windows = true,
-                HyprEvent::ActiveLayout { layout, .. } => {
-                    updates.push(Update::KeyboardLayout(layout))
+                HyprEvent::ActiveLayout { keyboard, layout } => {
+                    updates.push(Update::DeviceKeyboardLayout { keyboard, layout });
                 }
                 HyprEvent::Other { kind, data } if kind == "custom" => {
                     if data == "kaze-overview:on" {
@@ -212,10 +212,10 @@ mod tests {
         let listener = UnixListener::bind(&path)?;
         let mut stream = HyprEventStream::connect(&path).expect("event stream");
         let (mut writer, _) = listener.accept()?;
-        writer.write_all(b"activelayout>>keyboard,\nactivelayout>>keyboard, English (US, intl.) \ncustom>>kaze-lock-keys\nchangefloatingmode>>abc,1\n")?;
+        writer.write_all(b"activelayout>>qemu-virtual,\nactivelayout>>at-translated-set-2-keyboard, English (US, intl.) \ncustom>>kaze-lock-keys\nchangefloatingmode>>abc,1\n")?;
         assert!(matches!(EventStream::read_events(&mut stream)?.as_deref(),
-            Some([Update::Resync, Update::KeyboardLayout(blank), Update::KeyboardLayout(name), Update::LockKeysChanged, Update::WindowGeometrySettling])
-            if blank.is_empty() && name == "English (US, intl.)"));
+            Some([Update::Resync, Update::DeviceKeyboardLayout { keyboard: qemu, layout: blank }, Update::DeviceKeyboardLayout { keyboard: at, layout: name }, Update::LockKeysChanged, Update::WindowGeometrySettling])
+            if qemu == "qemu-virtual" && blank.is_empty() && at == "at-translated-set-2-keyboard" && name == "English (US, intl.)"));
         writer.write_all(b"resizewindow>>abc\nactivewindowv2>>abc\nfullscreen>>1\n")?;
         assert!(matches!(
             EventStream::read_events(&mut stream)?.as_deref(),
@@ -245,12 +245,18 @@ mod tests {
                 let mut request = String::new();
                 stream.read_to_string(&mut request)?;
                 assert_eq!(request, "j/devices");
-                stream.write_all(br#"{"keyboards":[{"capsLock":false,"numLock":true,"active_keymap":"English (US)"},{"main":true,"capsLock":1,"numLock":false,"active_keymap":" German "}]}"#)?;
+                stream.write_all(br#"{"keyboards":[{"name":"qemu","capsLock":false,"numLock":true,"active_keymap":"English (US)"},{"name":"at","main":true,"capsLock":1,"numLock":false,"active_keymap":" German "}]}"#)?;
             }
             Ok(())
         });
         assert_eq!(client.lock_keys(), Some((true, false)));
-        assert_eq!(client.keyboard_layout().as_deref(), Some("German"));
+        assert_eq!(
+            client.keyboard_layouts(),
+            [
+                ("at".into(), "German".into()),
+                ("qemu".into(), "English (US)".into())
+            ]
+        );
         server.join().expect("mock socket server")?;
         std::fs::remove_file(path)?;
         Ok(())

@@ -34,6 +34,7 @@ pub enum Update {
     Workspace(i32, String),
     FocusedMonitor(String, Option<i32>),
     KeyboardLayout(String),
+    DeviceKeyboardLayout { keyboard: String, layout: String },
     LockKeysChanged,
     Overview(bool),
     Screencast(bool),
@@ -66,8 +67,9 @@ pub trait CompositorBackend {
     fn active_window(&self) -> Option<String> {
         None
     }
-    fn keyboard_layout(&self) -> Option<String> {
-        None
+    /// Keyboard names and active layouts, with the primary keyboard first.
+    fn keyboard_layouts(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
     fn lock_keys(&self) -> Option<(bool, bool)> {
         None

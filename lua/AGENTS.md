@@ -23,6 +23,7 @@
 - Publish display and recorder changes when they occur (e.g. `kaze-shell msg display-status idle`), not from a watcher.
   Restore presentation bars on the recorded outputs; do not change the `kaze-share` bar's visibility.
   Acquire DND before presenting; keep its original state across workspace changes and only release DND the display operation owns.
+  `stop-present` waits for the display mutation lock so it can read the saved DND baseline.
   Bare `present` uses the active workspace without waiting for a picker; `switch-present` and the
   display menu offer a picker. Presentation can use a sole output in place or target a headless
   output other than `kaze-share`; don't open an automatic hotplug menu for headless outputs.

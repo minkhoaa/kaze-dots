@@ -151,6 +151,14 @@ impl BarExtension {
                     center_slots: state.config.bar.center_slots.clone(),
                     end_slots: state.config.bar.end_slots.clone(),
                 };
+                if state.layout_preset == LayoutPreset::Swiss && eff.style == LayoutPreset::Omarchy
+                {
+                    // Custom slots use the shared compositor, but Swiss still has a top bar.
+                    eff.position = BarPosition::Top;
+                    eff.thickness = 30;
+                    eff.margin_edge = 0;
+                    eff.margin_ends = 0;
+                }
                 if let Some(ov) = mon_override {
                     apply_monitor_override(&mut eff, ov);
                 }
@@ -412,7 +420,9 @@ impl BarExtension {
         if !has_win_menu_actions(&state.capabilities) {
             self.win_menu = None;
         }
-        let bars = self.effective_bars(state);
+        let mut bars = self.effective_bars(state);
+        // Map the horizontal exclusive edges first so they own the corners.
+        bars.sort_by_key(|bar| bar.position.is_vertical());
         self.configured_lengths
             .retain(|id, _| bars.iter().any(|bar| &bar.surface_id == id));
         if let Some(menu) = &self.win_menu {
@@ -468,6 +478,32 @@ impl BarExtension {
                 ),
             };
             spec.layer = layer;
+            if spec.height == 0 && bar.position.is_vertical() {
+                // Non-exclusive bars use the full output rather than the compositor's usable area.
+                for horizontal in &self.cached_specs {
+                    if horizontal.output != spec.output
+                        || horizontal.width != 0
+                        || (horizontal.exclusive_zone > 0 && spec.exclusive_zone > 0)
+                    {
+                        continue;
+                    }
+                    if horizontal.anchor.contains(Anchor::TOP) {
+                        spec.margin.top = spec.margin.top.max(
+                            horizontal
+                                .margin
+                                .top
+                                .saturating_add(horizontal.height as i32),
+                        );
+                    } else if horizontal.anchor.contains(Anchor::BOTTOM) {
+                        spec.margin.bottom = spec.margin.bottom.max(
+                            horizontal
+                                .margin
+                                .bottom
+                                .saturating_add(horizontal.height as i32),
+                        );
+                    }
+                }
+            }
             spec.hit_targets.push(HitTarget {
                 rect: Rect::new(0.0, 0.0, output.width as f32, output.height as f32),
                 id: BAR_BACKGROUND.into(),
@@ -926,7 +962,7 @@ impl KazeExtension for BarExtension {
                         match rw.kind.as_str() {
                             "clock" if named_bar => ctx.push_action(ShellAction::InvokeCommand {
                                 cmd: "cc-open".into(),
-                                args: vec!["calendar".into()],
+                                args: vec!["calendar".into(), output_name],
                             }),
                             "calendar" => ctx.push_action(ShellAction::ToggleControlCenter),
                             "weather" => ctx.push_action(ShellAction::WeatherRefresh),
@@ -2094,8 +2130,9 @@ fn build_bar_surface(
         // Center cluster
         let center_y = bh * 0.5;
         if center_slots.is_empty() {
-            let hh_rect = Rect::new(pad + shift_x, center_y - 18.0, cell_w, 17.0);
-            let mm_rect = Rect::new(pad + shift_x, center_y + 1.0, cell_w, 17.0);
+            let row_h = (18.0 * state.effective_font_scale).clamp(18.0, 23.0);
+            let hh_rect = Rect::new(pad + shift_x, center_y - row_h, cell_w, row_h);
+            let mm_rect = Rect::new(pad + shift_x, center_y, cell_w, row_h);
             if let Some(ref mut regs) = input_regions {
                 let pill = Rect::new(0.0, center_y - 24.0, bw, 48.0);
                 commands.push(PaintCmd::RoundedRect {
@@ -2124,7 +2161,7 @@ fn build_bar_surface(
                 align: TextAlign::Center,
             });
             hit_targets.push(HitTarget {
-                rect: Rect::new(hh_rect.x, hh_rect.y, cell_w, 36.0),
+                rect: Rect::new(hh_rect.x, hh_rect.y, cell_w, row_h * 2.0),
                 id: "widget:clock".into(),
             });
         } else {
@@ -3109,9 +3146,11 @@ mod tests {
         }
         let specs = ext.surfaces();
         assert_eq!(specs.len(), 4);
-        assert!(specs
-            .iter()
-            .any(|s| bar_position(s.anchor) == BarPosition::Bottom));
+        assert_eq!(bar_position(specs[0].anchor), BarPosition::Top);
+        assert_eq!(bar_position(specs[1].anchor), BarPosition::Bottom);
+        for side in &specs[2..] {
+            assert!(side.margin.top >= specs[0].margin.top + specs[0].height as i32);
+        }
         assert!(specs
             .iter()
             .any(|s| bar_position(s.anchor) == BarPosition::Left));
@@ -3175,7 +3214,7 @@ mod tests {
                 "widget:clock-local",
                 ShellAction::InvokeCommand {
                     cmd: "cc-open".into(),
-                    args: vec!["calendar".into()],
+                    args: vec!["calendar".into(), "DP-1".into()],
                 },
             ),
             (
@@ -3332,7 +3371,10 @@ mod tests {
         ctx.state.config.bar.center_slots = vec!["audio_visualizer".into()];
         ctx.state.config.bar.end_slots.push("sysmon".into());
         ext.on_event(&SystemEvent::ConfigReloaded, &mut ctx);
-        assert!(ext.surfaces()[0]
+        let bar = &ext.surfaces()[0];
+        assert_eq!(bar_position(bar.anchor), BarPosition::Top);
+        assert_eq!(bar.height, 30);
+        assert!(bar
             .hit_targets
             .iter()
             .any(|hit| hit.id == "widget:audio_visualizer"));
@@ -3345,8 +3387,19 @@ mod tests {
             active: true,
         }));
 
+        let mut spectrum = vec![0; 20];
+        spectrum[1] = 55;
+        let packet = SystemEvent::AudioSpectrum(spectrum.clone());
+        ctx.state.audio_spectrum = spectrum;
+        ext.on_event(&packet, &mut ctx);
+        let first = ext.surfaces();
+        ctx.state.audio_spectrum_phase += 0.52;
+        assert_eq!(ext.on_event(&packet, &mut ctx), DirtyFlags::BAR);
+        assert_ne!(ext.surfaces()[0].commands, first[0].commands);
+
         ctx.actions.clear();
         ext.on_ipc("bar-hide", &[], &mut ctx);
+        assert_eq!(ext.on_event(&packet, &mut ctx), DirtyFlags::NONE);
         assert!(ctx.actions.contains(&ShellAction::SetSpectrumSubscriber {
             owner: "bar".into(),
             active: false,

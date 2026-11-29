@@ -29,6 +29,7 @@ const PAD_X: f32 = 14.0;
 /// and Notification History. Returns `Vec::new()` and stops discovery/sysmon when closed.
 pub struct ControlCenterExtension {
     open: bool,
+    output: Option<String>,
     active_tab: CcTab,
     plugin_panel: Option<String>,
     pending_power_confirm: Option<String>,
@@ -49,6 +50,7 @@ impl ControlCenterExtension {
     pub fn new() -> Self {
         Self {
             open: false,
+            output: None,
             active_tab: CcTab::Home,
             plugin_panel: None,
             pending_power_confirm: None,
@@ -94,6 +96,7 @@ impl ControlCenterExtension {
         self.open = open;
         ctx.state.cc_open = open;
         if !open {
+            self.output = None;
             self.pending_power_confirm = None;
             self.wifi_prompt_ssid = None;
             self.wifi_password.clear();
@@ -147,6 +150,7 @@ impl ControlCenterExtension {
             self.wifi_prompt_ssid.as_deref(),
             &self.wifi_password,
         );
+        spec.output.clone_from(&self.output);
         append_plugin_cards(
             &mut spec,
             state,
@@ -535,6 +539,9 @@ impl KazeExtension for ControlCenterExtension {
             {
                 self.set_open(false, ctx)
             }
+            SystemEvent::OutputRemoved { name } if self.output.as_ref() == Some(name) => {
+                self.set_open(false, ctx)
+            }
             SystemEvent::SessionLockRequested | SystemEvent::LockWorkerCommitted => {
                 self.set_open(false, ctx)
             }
@@ -623,6 +630,11 @@ impl KazeExtension for ControlCenterExtension {
             }
             "cc-open" => {
                 let mut dirty = DirtyFlags::NONE;
+                let output = args
+                    .get(1)
+                    .filter(|name| ctx.state.outputs.contains_key(*name))
+                    .or(self.output.as_ref())
+                    .cloned();
                 if let Some(tab_arg) = args.first() {
                     let Some(tab) = CcTab::from_name(tab_arg) else {
                         return IpcResult::Handled {
@@ -632,6 +644,11 @@ impl KazeExtension for ControlCenterExtension {
                         };
                     };
                     dirty |= self.set_tab(tab, ctx);
+                }
+                if self.output != output {
+                    self.output = output;
+                    self.rebuild(ctx.state);
+                    dirty |= DirtyFlags::CC;
                 }
                 dirty |= self.set_open(true, ctx);
                 IpcResult::Handled {
@@ -1007,9 +1024,25 @@ mod tests {
     fn opening_calendar_requests_a_refresh_once() {
         let mut state = AppState::new(Config::default());
         state.config.calendar.enabled = true;
+        for name in ["Virtual-1", "Virtual-2"] {
+            state.outputs.insert(
+                name.into(),
+                kaze_core::OutputInfo {
+                    name: name.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        state.focused_monitor = Some("Virtual-2".into());
         let mut ctx = ShellContext::new(&mut state);
         let mut ext = ControlCenterExtension::new();
-        ext.on_ipc("cc-open", &["calendar".into()], &mut ctx);
+        ext.on_ipc(
+            "cc-open",
+            &["calendar".into(), "Virtual-1".into()],
+            &mut ctx,
+        );
+        assert_eq!(ext.surfaces()[0].output.as_deref(), Some("Virtual-1"));
+        assert_eq!(ext.surfaces()[0].layer, Layer::Overlay);
         assert_eq!(
             ctx.actions
                 .iter()

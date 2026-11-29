@@ -221,28 +221,28 @@ impl HyprClient {
         }
     }
 
-    fn main_keyboard(&self) -> Option<serde_json::Value> {
+    fn keyboards(&self) -> Option<Vec<serde_json::Value>> {
         let raw = self.request("j/devices").ok()?;
         let mut devices: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let keyboards = devices.get_mut("keyboards")?.as_array_mut()?;
-        let index = keyboards
-            .iter()
-            .position(|k| k["main"].as_bool() == Some(true))
-            .unwrap_or(0);
-        keyboards.get_mut(index).map(serde_json::Value::take)
+        let mut keyboards = std::mem::take(devices.get_mut("keyboards")?.as_array_mut()?);
+        keyboards.sort_by_key(|k| k["main"].as_bool() != Some(true));
+        Some(keyboards)
     }
 
-    pub fn active_keyboard_layout(&self) -> Option<String> {
-        let keyboard = self.main_keyboard()?;
-        keyboard["active_keymap"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+    pub fn active_keyboard_layouts(&self) -> Vec<(String, String)> {
+        self.keyboards()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|k| {
+                let name = k["name"].as_str()?.trim();
+                let layout = k["active_keymap"].as_str()?.trim();
+                (!name.is_empty() && !layout.is_empty()).then(|| (name.into(), layout.into()))
+            })
+            .collect()
     }
 
     pub fn active_lock_keys(&self) -> Option<(bool, bool)> {
-        let keyboard = self.main_keyboard()?;
+        let keyboard = self.keyboards()?.into_iter().next()?;
         let enabled = |key: &str| {
             let value = &keyboard[key];
             value

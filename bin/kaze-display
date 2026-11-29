@@ -643,11 +643,12 @@ local function enable_managed_dnd(state)
 end
 
 local function restore_dnd_if_managed(state)
-    if display.should_restore_dnd(state) and cmd_exists("kaze-shell") then
-        os.execute("kaze-shell msg dnd-off >/dev/null 2>&1 || true")
+    if display.should_restore_dnd(state) and not os.execute("kaze-shell msg dnd-off >/dev/null 2>&1") then
+        return false
     end
     state.dnd_managed = nil
     state.dnd_was_active = nil
+    return true
 end
 
 local function hide_bar_on(state, monitor_name)
@@ -1167,8 +1168,14 @@ if not pick_only and cmd ~= "--list" then
         if no_confirm then
             mut_argv[#mut_argv + 1] = "--no-confirm"
         end
-        local st = run_locked_subcmd(mutation_lock_path(), nil, "KAZE_DISPLAY_LOCKED", mut_argv, false)
+        -- DND becomes visible before present finishes saving state. Stop must wait for that state.
+        local stopping = cmd == "stop-present" or cmd == "stop-mirror"
+        local st = run_locked_subcmd(mutation_lock_path(), stopping and 5 or nil, "KAZE_DISPLAY_LOCKED", mut_argv, false)
         if st == 75 then
+            if stopping then
+                io.stderr:write("kaze-display: display busy; retry stopping presentation\n")
+                os.exit(1)
+            end
             os.exit(0)
         elseif st ~= nil then
             os.exit(st)
@@ -1745,13 +1752,17 @@ local function run_stop_present(is_mirror_stop)
     state.control_on_laptop = nil
     state.saved_laptop_workspace = nil
     restore_bars(state)
-    restore_dnd_if_managed(state)
+    local dnd_restored = restore_dnd_if_managed(state)
     state.present_workspace = nil
     if state.mode == "present" or state.mode == "mirror" or state.mode == "mirror-scaled" then
         state.mode = (ext_mon ~= nil and ext_mon ~= internal) and "extend-right" or (state.virtual_monitor and "virtual-share" or nil)
     end
     save_state(state)
     refresh_present_indicator(state)
+    if not dnd_restored then
+        io.stderr:write("kaze-display: could not restore DND; retry stop-present\n")
+        os.exit(1)
+    end
     if is_mirror_stop then
         notify("Mirror stopped", "Returned to extended display; DND restored", "low")
     else

@@ -1299,7 +1299,7 @@ mod tests {
     }
 
     #[test]
-    fn dock_excludes_kaze_share_and_merges_pinned_with_running() {
+    fn dock_merges_apps_and_opens_desktop_actions_only_on_eligible_outputs() {
         let mut cfg = Config::default();
         cfg.dock.enabled = true;
         cfg.dock.pinned_apps = vec!["foot.desktop".into()];
@@ -1349,6 +1349,38 @@ mod tests {
             .hit_targets
             .iter()
             .any(|t| t.id == "dock:item:firefox"));
+
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: "dock:DP-1".into(),
+                target_id: "dock:item:foot.desktop".into(),
+                button: PointerButton::Right,
+            },
+            &mut ctx,
+        );
+        let specs = ext.surfaces();
+        let menu = specs
+            .iter()
+            .find(|spec| spec.id == "dock:menu")
+            .expect("desktop actions menu");
+        assert!(menu
+            .hit_targets
+            .iter()
+            .any(|hit| hit.id == "dockmenu:act:new-window"));
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: "dock:menu".into(),
+                target_id: "dockmenu:act:new-window".into(),
+                button: PointerButton::Left,
+            },
+            &mut ctx,
+        );
+        assert!(ctx.actions.contains(&ShellAction::SpawnDetachedApp {
+            program: "foot".into(),
+            args: vec![]
+        }));
+        assert!(ext.surfaces().iter().all(|spec| spec.id != "dock:menu"));
     }
 
     #[test]
@@ -1368,12 +1400,27 @@ mod tests {
     }
 
     #[test]
-    fn smart_auto_hide_dodges_overlapping_window_and_reveals_after_delay() {
-        let mut cfg = Config::default();
-        cfg.dock.enabled = true;
-        cfg.dock.smart_auto_hide = true;
-        cfg.dock.reveal_delay_ms = 150;
-        cfg.dock.pinned_apps = vec!["foot.desktop".into()];
+    fn dock_auto_hide_can_be_explicitly_disabled() {
+        for setting in [
+            "hide_mode = 'never'",
+            "auto_hide = false",
+            "auto_hide = 'never'",
+        ] {
+            let config = Config::parse_toml(&format!("[dock]\nenabled = true\n{setting}"))
+                .expect("dock config");
+            assert_eq!(
+                DockExtension::effective_hide_mode(&AppState::new(config)),
+                DockHideMode::Never
+            );
+        }
+    }
+
+    #[test]
+    fn default_dock_dodges_an_overlapping_floating_window_and_waits_to_reveal() {
+        let cfg = Config::parse_toml(
+            "[dock]\nenabled = true\nreveal_delay_ms = 250\npinned_apps = ['foot.desktop']\n",
+        )
+        .expect("dock enabled without an explicit hide mode");
 
         let mut state = AppState::new(cfg);
         let mut output = virtual_out("DP-1");
@@ -1411,6 +1458,7 @@ mod tests {
             w: 1920,
             h: 1080,
             focused: true,
+            floating: true,
             ..WindowGeometry::default()
         };
         {
@@ -1444,8 +1492,9 @@ mod tests {
             );
             assert!(ctx.actions.contains(&ShellAction::ScheduleTimer {
                 id: "dock:reveal:DP-1".into(),
-                after_ms: 150,
+                after_ms: 250,
             }));
+            assert_eq!(ext.surfaces()[0].id, "dock:trigger:DP-1");
             ext.on_event(
                 &SystemEvent::TimerFired {
                     id: "dock:reveal:DP-1".into(),

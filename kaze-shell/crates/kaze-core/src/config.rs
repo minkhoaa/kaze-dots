@@ -215,9 +215,9 @@ impl Default for BarConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DockHideMode {
-    #[default]
     Never,
     Always,
+    #[default]
     DodgeActive,
     DodgeAny,
 }
@@ -251,7 +251,7 @@ impl Default for DockConfig {
             monitor: String::new(),
             icon_size: 40,
             magnification: 1.45,
-            hide_mode: DockHideMode::Never,
+            hide_mode: DockHideMode::default(),
             smart_auto_hide: false,
             reveal_delay_ms: 180,
             margin_edge: 8,
@@ -1443,6 +1443,16 @@ fn parse_config_table(raw: &str) -> Result<toml::Table, toml::de::Error> {
             if let Some(style) = widget.remove("style") {
                 widget.entry("visualizer_style").or_insert(style);
             }
+        }
+    }
+    if let Some(dock) = table.get_mut("dock").and_then(toml::Value::as_table_mut) {
+        if let Some(mode) = dock.remove("auto_hide") {
+            let mode = match mode {
+                toml::Value::Boolean(true) => "dodge_active".into(),
+                toml::Value::Boolean(false) => "never".into(),
+                mode => mode,
+            };
+            dock.entry("hide_mode").or_insert(mode);
         }
     }
     normalize_corners(&mut table);

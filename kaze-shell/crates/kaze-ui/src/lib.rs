@@ -666,11 +666,14 @@ impl UiState {
             }
         }
 
-        // Compositors may withhold callbacks on covered layers. Only animation waits for one.
+        // A covered layer can be waiting for a frame; explicit renderer changes must still commit.
+        let force_redraw = dirty.contains(DirtyFlags::THEME);
         let ids_to_draw: Vec<String> = self
             .surfaces
             .iter()
-            .filter(|(_, s)| s.configured && s.dirty && (!s.spec.animating || !s.frame_in_flight))
+            .filter(|(_, s)| {
+                s.configured && s.dirty && (force_redraw || !s.spec.animating || !s.frame_in_flight)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids_to_draw {

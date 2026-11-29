@@ -64,8 +64,9 @@
 - `[widget.<id>]` defines a named instance; `inspect.widget_instances` lists those IDs.
   Explicit `[[bar.bars]]` instances keep their own edges and slots across layout presets; slot aliases
   (`widgets_left`, `widgets_center`, `widgets_right`) normalize per config layer before merging.
-  Named clocks open Calendar; the default notification slot toggles DND. `layer = "auto"` returns to
-  Top after its popover closes. Reflow stretched bars to the compositor-configured length before
+  Named clocks open Calendar on their bar's output; the default notification slot toggles DND.
+  `layer = "auto"` returns to Top after its popover closes. For multi-bar layouts, horizontal
+  bars own the corners. Reflow stretched bars to the compositor-configured length before
   painting or hit testing. Middle-click a bar or widget to open Settings.
   Even the stock Swiss text bar renders individual tray items, with separate SNI click targets.
 - Canvas edit fits the compositor-configured logical layer size and takes exclusive keyboard input.
@@ -84,12 +85,14 @@
   layer; card actions use the D-Bus action key and critical toasts ignore expiry. Route both explicit
   `osd-show` and hardware OSD events through the same Island absorption rules. Keyboard layout
   OSDs stay standalone so they follow `osd.position`; the initial compositor layout snapshot is silent.
+  Track Hyprland layout events per keyboard so a duplicate report from another device cannot mask a switch.
   `island.absorb_notify = true` allows transient
   Island notifications outside its preset, while critical alerts and explicit grouping stay standalone.
   Keep Expanded Island's centered playback controls below progress and at fixed logical coordinates
   during morphs. Active recording is allowed on the presentation output, never on `kaze-share`.
-- Dock dodge drops its panel immediately; the separate `kaze-edge-trigger-*` layer owns the reveal
-  dwell. Hyprland refreshes geometry on compositor events, with two one-shot settle reads after
+- The enabled dock defaults to `hide_mode = "dodge_active"`; set `hide_mode = "never"` to opt out.
+  Dodge drops the panel immediately; the separate `kaze-edge-trigger-*` layer owns the reveal dwell.
+  Hyprland refreshes geometry on compositor events, with two one-shot settle reads after
   open/float events while dodge is enabled. Stock socket2 cannot report later geometry-only changes.
 
 ## Wallpaper and templates

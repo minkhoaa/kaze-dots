@@ -71,7 +71,15 @@ impl SpectrumMonitor {
             let source = format!("{sink}.monitor");
             let events = events.clone();
             self.task = Some(tokio::spawn(async move {
-                match open_monitor(&source, fps).await {
+                // A native playback event can precede creation of the Pulse monitor node.
+                let monitor = match open_monitor(&source, fps).await {
+                    Ok(monitor) => Ok(monitor),
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        open_monitor(&source, fps).await
+                    }
+                };
+                match monitor {
                     Ok((conn, channel)) => {
                         let _ = read_spectrum(conn, channel, fps, &events).await;
                         let _ = events.send(SystemEvent::AudioSpectrum(Vec::new()));
@@ -148,9 +156,11 @@ async fn open_monitor(source: &str, fps: u32) -> io::Result<(PulseConn, u32)> {
     .await??;
     // PipeWire can hold the create reply while a passive sink is suspended.
     // The owning task is cancelled when the visualizer is hidden or the sink changes.
-    let reply = conn
-        .call(CREATE_RECORD_STREAM, |w| record_request(w, source, fps))
-        .await?;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(2),
+        conn.call(CREATE_RECORD_STREAM, |w| record_request(w, source, fps)),
+    )
+    .await??;
     let channel = record_channel(&reply, source).ok_or_else(|| {
         io::Error::other("record reply did not select the requested playback monitor")
     })?;
@@ -341,6 +351,41 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a private PipeWire server playing a tone on its default sink"]
+    async fn private_pipewire() -> io::Result<()> {
+        let path = pulse_socket_path().expect("private Pulse socket");
+        let (audio, ..) = PulseConn::connect_at(&path).await?.fetch_state().await?;
+        assert!(audio.available);
+        let source = format!("{}.monitor", audio.sink_name);
+        let (conn, channel) =
+            tokio::time::timeout(Duration::from_secs(3), open_monitor(&source, 30)).await??;
+        let (events, received) = calloop::channel::channel();
+        let read = tokio::spawn(async move { read_spectrum(conn, channel, 30, &events).await });
+        let mut frames = 0;
+        for _ in 0..100 {
+            if matches!(received.try_recv(), Ok(SystemEvent::AudioSpectrum(bars)) if !bars.is_empty())
+            {
+                frames += 1;
+                if frames == 8 {
+                    read.abort();
+                    return Ok(());
+                }
+            }
+            if read.is_finished() {
+                read.await??;
+                return Err(io::Error::other(
+                    "monitor ended before sending eight frames",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        read.abort();
+        Err(io::Error::other(format!(
+            "only {frames} nonzero PCM frames from {source}"
+        )))
     }
 
     #[test]

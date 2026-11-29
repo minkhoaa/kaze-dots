@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn font_scale_changes_pixels_on_the_default_bar_without_settings_open() {
+    fn font_scale_override_changes_pixels_on_vertical_and_horizontal_bars() {
         use kaze_core::{KazeExtension, OutputInfo};
         let mut renderer = kaze_ui::render::Renderer::new("DejaVu Sans");
         let mut bar = kaze_ext_bar::BarExtension::new();
@@ -324,9 +324,16 @@ mod tests {
             },
         );
         bar.on_init(&mut ShellContext::new(&mut state));
-        let mut draw = |scale| {
-            state.config.accessibility.font_scale = scale;
+        let dir = std::env::temp_dir().join(format!("kaze-bar-scale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        let base = dir.join("config.toml");
+        let overlay = dir.join("settings.toml");
+        let mut draw = |raw, expected| {
+            SettingsStore::set_override(&base, &overlay, "accessibility.font_scale", raw)
+                .expect("set override");
+            state.config = Config::load_layered(&base, Some(&overlay)).expect("reload override");
             state.effective_font_scale = AppState::compute_effective_font_scale(&state.config);
+            assert_eq!(state.effective_font_scale, expected);
             renderer.set_accessibility(state.effective_font_scale, false);
             bar.on_event(
                 &SystemEvent::ConfigReloaded,
@@ -335,15 +342,25 @@ mod tests {
             let spec = &bar.surfaces()[0];
             let width = if spec.width == 0 { 1920 } else { spec.width };
             let height = if spec.height == 0 { 1080 } else { spec.height };
-            assert!(width <= 1920 && height <= 1080);
+            assert!((1..=1920).contains(&width) && (1..=1080).contains(&height));
             let mut pixels = vec![0; (width * height * 4) as usize];
             renderer.render_spec(spec, width, height, 1, &mut pixels);
             (width, height, pixels)
         };
-        let (width, height, small) = draw(0.75);
-        let (large_width, large_height, large) = draw(2.0);
-        assert_eq!((width, height), (large_width, large_height));
-        assert!(small != large, "font scale must alter the bar buffer");
+        for position in ["left", "top"] {
+            std::fs::write(&base, format!("[bar]\nposition = '{position}'\n"))
+                .expect("base config");
+            let (width, height, small) = draw("0.75", 0.75);
+            let (large_width, large_height, large) = draw("2.0", 2.0);
+            assert_eq!((width, height), (large_width, large_height));
+            assert!(
+                small != large,
+                "font scale must alter the {position} bar buffer"
+            );
+            draw("0.05", 0.75);
+            draw("10.0", 2.0);
+        }
+        std::fs::remove_dir_all(dir).expect("remove fixtures");
     }
 
     #[test]

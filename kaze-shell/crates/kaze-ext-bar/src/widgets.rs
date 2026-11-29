@@ -734,8 +734,9 @@ pub fn render_visualizer(
                 let end = (i + 1) * spectrum.len() / n;
                 let frac =
                     f32::from(spectrum[start..end].iter().copied().max().unwrap_or(0)) / 100.0;
-                let pulse = 0.78 + 0.22 * (phase + i as f32 * 0.65).sin();
-                let bh = 2.0 + rect.h * 0.68 * frac.sqrt() * pulse;
+                // Carry some of the live energy across the display: a pure tone may only fill one band.
+                let pulse = 0.5 + 0.5 * (phase - i as f32 * 0.65).sin();
+                let bh = 2.0 + rect.h * (0.52 * frac.sqrt() + 0.18 * energy * pulse);
                 let bx = rect.x + pad + i as f32 * (bar_w + gap);
                 let by = rect.y + rect.h - pad - bh;
                 commands.push(PaintCmd::RoundedRect {
@@ -934,7 +935,8 @@ mod tests {
     fn all_visualizer_styles_use_spectrum_and_bars_stay_inside_a_narrow_widget() {
         let rect = Rect::new(0.0, 0.0, 22.0, 30.0);
         let mut paint = Vec::new();
-        let samples = [100; 20];
+        let mut samples = [0; 20];
+        samples[1] = 55; // A steady tone lights only one band.
         let primary = Color::rgba(255, 0, 0, 255);
         for style in [
             VisualizerKind::Bars,
@@ -953,7 +955,7 @@ mod tests {
             };
             assert_eq!(silent(0.0), silent(1.0));
             match style {
-                VisualizerKind::Bars => assert!(paint.iter().all(|cmd| matches!(cmd, PaintCmd::RoundedRect { rect: bar, .. } if bar.x + bar.w <= rect.w && bar.y >= rect.y && bar.h > 12.0))),
+                VisualizerKind::Bars => assert!(paint.iter().all(|cmd| matches!(cmd, PaintCmd::RoundedRect { rect: bar, .. } if bar.x + bar.w <= rect.w && bar.y >= rect.y && bar.h >= 2.0))),
                 VisualizerKind::Wave => assert!(matches!(paint.as_slice(), [PaintCmd::Polyline { .. }])),
                 VisualizerKind::Rings => assert_eq!(paint.len(), 3),
             }

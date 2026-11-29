@@ -5,10 +5,11 @@ use calloop::{Interest, Mode, PostAction};
 use kaze_core::{DockHideMode, MonitorState, SystemEvent, WindowGeometry};
 use kaze_hypr::{HyprClient, ReconnectBackoff};
 use kaze_wm::{Capabilities, CompositorBackend, Kind, Snapshot, Update, WmAction};
+use std::collections::HashMap;
 use std::time::Duration;
 
 pub(super) const DOCK_SETTLE_TIMERS: [(&str, u64); 2] =
-    [("wm:dock-settle-start", 150), ("wm:dock-settle-end", 400)];
+    [("wm:dock-settle-start", 150), ("wm:dock-settle-end", 850)];
 
 pub(super) struct WmRuntime {
     pub backend: Box<dyn CompositorBackend>,
@@ -16,6 +17,7 @@ pub(super) struct WmRuntime {
     reconnecting: bool,
     backoff: ReconnectBackoff,
     native: Option<Snapshot>,
+    keyboard_layouts: HashMap<String, String>,
 }
 
 impl WmRuntime {
@@ -33,8 +35,22 @@ impl WmRuntime {
             reconnecting: false,
             backoff: ReconnectBackoff::default(),
             native: None,
+            keyboard_layouts: HashMap::new(),
         }
     }
+}
+
+fn track_layout(
+    layouts: &mut HashMap<String, String>,
+    keyboard: String,
+    layout: String,
+    current: &str,
+) -> Option<String> {
+    if layout.is_empty() {
+        return None;
+    }
+    let previous = layouts.insert(keyboard, layout.clone());
+    (previous.as_deref().unwrap_or(current) != layout).then_some(layout)
 }
 
 impl Daemon {
@@ -129,12 +145,28 @@ impl Daemon {
     }
 
     fn sync_wm_keyboard(&mut self, initial: bool) {
-        if let Some(raw) = self.wm.backend.keyboard_layout() {
-            if self.state.keyboard.layout_raw != raw {
-                self.wm_keyboard(raw, initial);
-            }
-        }
+        let layouts = self.wm.backend.keyboard_layouts();
+        let changed = if initial {
+            let primary = layouts.first().map(|(_, raw)| raw.clone());
+            self.wm.keyboard_layouts = layouts.into_iter().collect();
+            primary
+        } else {
+            layouts
+                .into_iter()
+                .fold(None, |changed, (keyboard, layout)| {
+                    let next = track_layout(
+                        &mut self.wm.keyboard_layouts,
+                        keyboard,
+                        layout,
+                        &self.state.keyboard.layout_raw,
+                    );
+                    changed.or(next)
+                })
+        };
         self.sync_wm_lock_keys();
+        if let Some(raw) = changed {
+            self.wm_keyboard(raw, initial);
+        }
     }
 
     fn sync_wm_lock_keys(&mut self) {
@@ -188,7 +220,8 @@ impl Daemon {
         let mut windows = false;
         let mut config = false;
         let mut settling = false;
-        let mut layout_event = None;
+        let mut layout_change = None;
+        let mut missing_layout_name = false;
         for update in updates {
             match update {
                 Update::Snapshot(snapshot) => {
@@ -229,9 +262,19 @@ impl Daemon {
                     });
                 }
                 Update::KeyboardLayout(raw) => {
-                    // Virtual keyboards can report an empty name alongside the real layout.
-                    if !raw.is_empty() || layout_event.is_none() {
-                        layout_event = Some(raw);
+                    if !raw.is_empty() {
+                        layout_change = Some(raw);
+                    }
+                }
+                Update::DeviceKeyboardLayout { keyboard, layout } => {
+                    missing_layout_name |= layout.is_empty();
+                    if let Some(changed) = track_layout(
+                        &mut self.wm.keyboard_layouts,
+                        keyboard,
+                        layout,
+                        &self.state.keyboard.layout_raw,
+                    ) {
+                        layout_change = Some(changed);
                     }
                 }
                 Update::LockKeysChanged => self.sync_wm_lock_keys(),
@@ -244,11 +287,9 @@ impl Daemon {
                 Update::ConfigReloaded => config = true,
             }
         }
-        let layout_event_seen = layout_event.is_some();
-        if let Some(raw) = layout_event.filter(|raw| !raw.is_empty()) {
-            // An explicit switch may come from a keyboard other than the one in the snapshot.
+        if let Some(raw) = layout_change {
             self.wm_keyboard(raw, false);
-        } else if config || layout_event_seen {
+        } else if config || missing_layout_name {
             self.sync_wm_keyboard(false);
         }
         if resync {
@@ -488,6 +529,28 @@ fn same_workspace(left: &kaze_core::WorkspaceState, right: &kaze_core::Workspace
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_switch_is_not_lost_behind_duplicate_events_from_other_keyboards() {
+        let mut layouts = HashMap::from([
+            ("at".into(), "English (US)".into()),
+            ("qemu".into(), "English (US)".into()),
+        ]);
+        let current = "English (US)";
+        for (keyboard, layout, expected) in [
+            ("at", current, None), // Reconfiguring us -> us,de does not change the active group.
+            ("qemu", "German", Some("German")),
+            ("at", current, None),
+            ("qemu", "", None),
+            ("qemu", "German", None),
+            ("qemu", current, Some(current)),
+        ] {
+            assert_eq!(
+                track_layout(&mut layouts, keyboard.into(), layout.into(), current).as_deref(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn sway_and_scroll_expose_native_targets_instead_of_foreign_handle_ids() {
