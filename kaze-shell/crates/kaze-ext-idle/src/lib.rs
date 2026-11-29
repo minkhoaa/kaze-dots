@@ -18,6 +18,7 @@ pub struct IdleExtension {
     dpms_off: bool,
     custom_active: HashSet<String>,
     waiting_sleep_lock: bool,
+    native_playback_active: bool,
 }
 
 impl Default for IdleExtension {
@@ -35,12 +36,13 @@ impl IdleExtension {
             dpms_off: false,
             custom_active: HashSet::new(),
             waiting_sleep_lock: false,
+            native_playback_active: false,
         }
     }
 
-    fn desired_stages(state: &AppState) -> Vec<(String, u64)> {
+    fn desired_stages(&self, state: &AppState) -> Vec<(String, u64)> {
         let idle = &state.config.idle;
-        if !idle.enabled || Self::is_inhibited(state) {
+        if !idle.enabled || self.is_inhibited(state) {
             return Vec::new();
         }
         let prof = Self::active_profile(state);
@@ -73,7 +75,7 @@ impl IdleExtension {
     }
 
     fn sync_stages(&mut self, ctx: &mut ShellContext) {
-        let next = Self::desired_stages(ctx.state);
+        let next = self.desired_stages(ctx.state);
         if next != self.configured_stages {
             self.restore_after_resume(ctx);
             self.configured_stages = next.clone();
@@ -81,7 +83,7 @@ impl IdleExtension {
         }
     }
 
-    fn is_inhibited(state: &AppState) -> bool {
+    fn is_inhibited(&self, state: &AppState) -> bool {
         state.caffeine_enabled
             || (state.config.idle.inhibit_on_fullscreen
                 && !state.fullscreen_outputs.is_empty()
@@ -93,7 +95,7 @@ impl IdleExtension {
                                 && w.workspace_id == state.active_workspace_for_output(&w.monitor)))
                 }))
             || (state.config.idle.inhibit_on_audio
-                && state.audio.streams.iter().any(|s| !s.corked && !s.muted))
+                && (self.native_playback_active || state.audio.streams.iter().any(|s| !s.corked)))
     }
 
     fn restore_after_resume(&mut self, ctx: &mut ShellContext) {
@@ -143,6 +145,11 @@ impl KazeExtension for IdleExtension {
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         match event {
+            SystemEvent::NativePlaybackActive(active) => {
+                self.native_playback_active = *active;
+                self.sync_stages(ctx);
+                DirtyFlags::NONE
+            }
             SystemEvent::ConfigReloaded
             | SystemEvent::BatteryChanged(_)
             | SystemEvent::CaffeineChanged(_)
@@ -284,7 +291,6 @@ mod tests {
     fn idle_lock_rearms_only_after_the_last_inhibitor_releases() {
         let mut cfg = Config::default();
         cfg.idle.lock_secs = Some(2);
-        cfg.idle.inhibit_on_audio = true;
         let mut state = AppState::new(cfg);
         state.caffeine_enabled = true;
         state.fullscreen_outputs.insert("DP-1".into());
@@ -319,6 +325,7 @@ mod tests {
         );
         assert!(ctx.actions.is_empty());
 
+        ext.on_event(&SystemEvent::NativePlaybackActive(true), &mut ctx);
         ctx.state.audio.streams[0].corked = true;
         ext.on_event(
             &SystemEvent::AudioChanged {
@@ -327,6 +334,12 @@ mod tests {
             },
             &mut ctx,
         );
+        ext.on_event(&lock, &mut ctx);
+        assert!(
+            ctx.actions.is_empty(),
+            "native playback does not require a Pulse sink input"
+        );
+        ext.on_event(&SystemEvent::NativePlaybackActive(false), &mut ctx);
         assert!(
             matches!(ctx.actions.as_slice(), [ShellAction::ConfigureIdleTimeouts(stages)]
             if stages.contains(&("lock".into(), 2000)))

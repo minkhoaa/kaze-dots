@@ -66,8 +66,13 @@ enum WatchNotice {
     Config,
     Backlight,
     AudioSocket,
+    PipewireSocket,
     Applications,
     Plugins,
+}
+
+fn can_map_while_locking(id: &str, mode: kaze_core::KeyboardMode) -> bool {
+    mode == kaze_core::KeyboardMode::None || id == kaze_core::surface::SETTINGS_SURFACE
 }
 
 struct Daemon {
@@ -394,6 +399,7 @@ impl Daemon {
                     );
                 }
             }
+            SystemEvent::NativePlaybackActive(_) => {}
             SystemEvent::AudioChanged { state, .. } => {
                 self.state.audio = state.clone();
             }
@@ -535,6 +541,16 @@ impl Daemon {
                     if let Err(err) = self.perform_wm_action(WmAction::Focus(address.clone())) {
                         eprintln!("kaze-shell: switcher focus: {err}");
                     }
+                }
+                return;
+            }
+            SystemEvent::PolkitBegin(request)
+                if self.lock_spawn_pending || self.active_lock_pid.is_some() =>
+            {
+                if let Some(sys) = &self.sys {
+                    sys.send(SysCommand::PolkitCancel {
+                        cookie: request.cookie.clone(),
+                    });
                 }
                 return;
             }
@@ -788,10 +804,7 @@ impl Daemon {
             specs.extend(ext.surfaces());
         }
         if self.lock_spawn_pending || self.active_lock_pid.is_some() {
-            specs.retain(|s| {
-                s.keyboard_interactivity == kaze_core::KeyboardMode::None
-                    || s.id == kaze_core::surface::SETTINGS_SURFACE
-            });
+            specs.retain(|s| can_map_while_locking(&s.id, s.keyboard_interactivity));
         }
         let has_capture_surface = specs
             .iter()
@@ -1493,11 +1506,8 @@ impl Daemon {
         }
         self.lock_spawn_pending = true;
         self.lock_hook_depth = self.hook_depth;
-        if self.ui.release_keyboard_layers_for_lock(&self.wayland_conn) {
-            let _ = self.wayland_conn.flush();
-        } else {
-            self.finish_lock_request();
-        }
+        self.ui.release_keyboard_layers_for_lock(&self.wayland_conn);
+        let _ = self.wayland_conn.flush();
     }
 
     fn finish_lock_request(&mut self) {
@@ -3186,7 +3196,12 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
                             }
                         }
                         if let Some(sys) = &daemon.sys {
-                            sys.send(SysCommand::AudioSocketChanged);
+                            sys.send(SysCommand::AudioSocketChanged { core: false });
+                        }
+                    }
+                    WatchNotice::PipewireSocket => {
+                        if let Some(sys) = &daemon.sys {
+                            sys.send(SysCommand::AudioSocketChanged { core: true });
                         }
                     }
                     WatchNotice::Plugins => daemon.schedule_plugin_refresh(),
@@ -3274,6 +3289,7 @@ fn start_shared_watcher(
     let bl_dir_owned = backlight_dir.map(Path::to_path_buf);
     let audio_path = kaze_sys::pulse_native::pulse_socket_path();
     let audio_socket = audio_path.clone();
+    let pipewire_socket = kaze_sys::pipewire_privacy::pipewire_socket_path();
     let app_dirs_owned: Vec<PathBuf> = app_dirs.to_vec();
     let plugin_dir_owned = plugin_dir.map(Path::to_path_buf);
 
@@ -3291,6 +3307,10 @@ fn start_shared_watcher(
             }
             let symlink_target = watched_config_target.lock().ok().and_then(|g| g.clone());
             for path in &ev.paths {
+                if pipewire_socket.as_ref() == Some(path) {
+                    let _ = tx.send(WatchNotice::PipewireSocket);
+                    continue;
+                }
                 if audio_socket
                     .as_deref()
                     .is_some_and(|socket| path == socket || Some(path.as_path()) == socket.parent())
@@ -3383,4 +3403,29 @@ fn start_shared_watcher(
         let _ = watcher.watch(dir, RecursiveMode::Recursive);
     }
     Some(watcher)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use kaze_core::KeyboardMode;
+
+    #[test]
+    fn competing_keyboard_layers_cannot_remap_during_lock_handoff() {
+        for id in [
+            "polkit:modal",
+            "session:main",
+            "capture:editor",
+            "switcher",
+            "launcher",
+        ] {
+            assert!(!can_map_while_locking(id, KeyboardMode::Exclusive));
+            assert!(!can_map_while_locking(id, KeyboardMode::OnDemand));
+        }
+        assert!(can_map_while_locking("bar:main", KeyboardMode::None));
+        assert!(can_map_while_locking(
+            kaze_core::surface::SETTINGS_SURFACE,
+            KeyboardMode::OnDemand
+        ));
+    }
 }

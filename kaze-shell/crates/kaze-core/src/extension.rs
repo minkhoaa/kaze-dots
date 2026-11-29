@@ -255,6 +255,7 @@ pub enum SystemEvent {
     NetworkChanged(NetworkState),
     BluetoothChanged(BluetoothState),
     BatteryChanged(BatteryState),
+    NativePlaybackActive(bool),
     AudioChanged {
         state: AudioState,
         trigger_osd: Option<OsdKind>,

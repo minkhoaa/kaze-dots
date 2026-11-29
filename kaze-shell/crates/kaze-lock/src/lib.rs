@@ -69,7 +69,8 @@ use wayland_protocols::wp::viewporter::client::{
 use zeroize::Zeroizing;
 
 pub const LOCK_COMMITTED: &[u8] = b"LOCKED_FRAME_COMMITTED\n";
-const SHAKE_DURATION_MS: u32 = 480;
+const SHAKE_DURATION: Duration = Duration::from_millis(280);
+const SHAKE_FALLBACK: Duration = Duration::from_millis(33);
 const SCALE_DENOMINATOR: u32 = 120;
 
 #[derive(Debug)]
@@ -123,9 +124,10 @@ impl Default for LockWorkerConfig {
     }
 }
 
-pub enum LockAsyncMsg {
+enum LockAsyncMsg {
     PamResult(PamOutcome),
     Fingerprint(FingerprintEvent),
+    Assets(Option<RgbaImage>, Option<(u32, Arc<[u8]>)>),
 }
 
 struct LockOutputSurface {
@@ -138,7 +140,7 @@ struct LockOutputSurface {
     configured: bool,
     dirty: bool,
     frame_pending: bool,
-    shake: Option<Shake>,
+    last_shake_draw: Option<Instant>,
 }
 
 struct FractionalSurface {
@@ -163,25 +165,51 @@ fn scaled_size((w, h): (u32, u32), scale: u32) -> (u32, u32) {
     (dimension(w), dimension(h))
 }
 
-#[derive(Default)]
-struct Shake {
-    elapsed_ms: u32,
-    last_frame_ms: Option<u32>,
+struct LockBufferLayout {
+    pixels: (u32, u32),
+    stride: i32,
+    render_scale: f32,
+    buffer_scale: i32,
+    destination: Option<(i32, i32)>,
 }
 
-impl Shake {
-    fn advance(&mut self, time_ms: u32) -> bool {
-        let elapsed = self
-            .last_frame_ms
-            .replace(time_ms)
-            .map_or(16, |last| time_ms.wrapping_sub(last));
-        self.elapsed_ms += elapsed.clamp(1, 33);
-        self.elapsed_ms < SHAKE_DURATION_MS
+fn lock_buffer_layout(
+    logical: (u32, u32),
+    integer_scale: i32,
+    viewport_scale: Option<Option<u32>>,
+) -> Option<LockBufferLayout> {
+    let (lw, lh) = (
+        i32::try_from(logical.0).ok()?,
+        i32::try_from(logical.1).ok()?,
+    );
+    if lw == 0 || lh == 0 {
+        return None;
     }
+    let scale = viewport_scale
+        .flatten()
+        .unwrap_or_else(|| (integer_scale as u32).saturating_mul(SCALE_DENOMINATOR));
+    let pixels = scaled_size(logical, scale);
+    let width = i32::try_from(pixels.0).ok()?;
+    let height = i32::try_from(pixels.1).ok()?;
+    let stride = width.checked_mul(4)?;
+    stride.checked_mul(height)?;
+    Some(LockBufferLayout {
+        pixels,
+        stride,
+        render_scale: scale as f32 / SCALE_DENOMINATOR as f32,
+        buffer_scale: if viewport_scale.is_some() {
+            1
+        } else {
+            integer_scale
+        },
+        destination: viewport_scale.map(|_| (lw, lh)),
+    })
+}
 
-    fn offset(&self) -> f32 {
-        compute_shake_offset(self.elapsed_ms as f32 / 1000.0)
-    }
+struct LockKeyboard {
+    proxy: wl_keyboard::WlKeyboard,
+    focus: Option<ObjectId>,
+    modifiers: KeyModifiers,
 }
 
 #[derive(Clone)]
@@ -194,11 +222,11 @@ struct CachedWallpaper {
 pub fn compute_shake_offset(elapsed_secs: f32) -> f32 {
     if !elapsed_secs.is_finite()
         || elapsed_secs <= 0.0
-        || elapsed_secs >= SHAKE_DURATION_MS as f32 / 1000.0
+        || elapsed_secs >= SHAKE_DURATION.as_secs_f32()
     {
         return 0.0;
     }
-    (elapsed_secs * 42.0).sin() * (-elapsed_secs * 9.0).exp() * 26.0
+    (elapsed_secs * std::f32::consts::TAU / 0.14).sin() * (-elapsed_secs * 7.0).exp() * 28.0
 }
 
 pub fn is_within_grace(locked_at: Instant, now: Instant, grace_secs: u64) -> bool {
@@ -293,18 +321,14 @@ fn box_blur_rgba(img: &mut RgbaImage, radius: usize) {
 }
 
 fn cover_scale_premul(base: &RgbaImage, out_w: u32, out_h: u32) -> Arc<[u8]> {
-    let bw = base.width().max(1);
-    let bh = base.height().max(1);
-    let scale = (out_w as f32 / bw as f32).max(out_h as f32 / bh as f32);
-    let sw = ((bw as f32 * scale).ceil() as u32).max(out_w);
-    let sh = ((bh as f32 * scale).ceil() as u32).max(out_h);
-    let scaled = DynamicImage::ImageRgba8(base.clone())
-        .resize_exact(sw, sh, FilterType::Triangle)
-        .to_rgba8();
-    let ox = (sw - out_w) / 2;
-    let oy = (sh - out_h) / 2;
-    let cropped = image::imageops::crop_imm(&scaled, ox, oy, out_w, out_h).to_image();
-    Arc::<[u8]>::from(cropped.into_raw())
+    let (bw, bh) = base.dimensions();
+    // Crop before scaling so a portrait output never needs a huge off-screen landscape buffer.
+    let w = (u64::from(bh) * u64::from(out_w) / u64::from(out_h)).clamp(1, u64::from(bw)) as u32;
+    let h = (u64::from(bw) * u64::from(out_h) / u64::from(out_w)).clamp(1, u64::from(bh)) as u32;
+    let crop = image::imageops::crop_imm(base, (bw - w) / 2, (bh - h) / 2, w, h);
+    image::imageops::resize(&*crop, out_w, out_h, FilterType::Triangle)
+        .into_raw()
+        .into()
 }
 
 pub fn load_circular_avatar(path: &Path, size: u32) -> Option<Arc<[u8]>> {
@@ -381,14 +405,13 @@ struct LockWorkerState {
     unlock_pending: bool,
     outputs: HashMap<ObjectId, wl_output::WlOutput>,
     lock_surfaces: HashMap<ObjectId, LockOutputSurface>,
-    keyboard: Option<wl_keyboard::WlKeyboard>,
-    keyboard_focus: Option<ObjectId>,
+    keyboards: HashMap<ObjectId, LockKeyboard>,
+    shake_started: Option<Instant>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_pos: Option<(f64, f64)>,
     media_children: Vec<Child>,
     caps_lock: bool,
     layout_idx: u32,
-    modifiers: KeyModifiers,
     input: TextInputState,
     keybinds: InputKeybindsConfig,
     authenticating: bool,
@@ -448,7 +471,7 @@ impl LockWorkerState {
                     configured: false,
                     dirty: true,
                     frame_pending: false,
-                    shake: None,
+                    last_shake_draw: None,
                 },
             );
         }
@@ -473,7 +496,11 @@ impl LockWorkerState {
         let lh = logical_h as f32;
         let mut commands = Vec::new();
 
-        if let Some(ref base) = self.wallpaper_base {
+        if let Some(base) = self
+            .wallpaper_base
+            .as_ref()
+            .filter(|_| output_name != "kaze-share")
+        {
             let key = (px_w, px_h);
             let cached = self
                 .wallpaper_cache
@@ -595,7 +622,7 @@ impl LockWorkerState {
             .enumerate()
             .filter_map(|(idx, (oid, wl_out))| {
                 let s = self.lock_surfaces.get(oid)?;
-                if !(s.configured && s.dirty && !s.frame_pending) {
+                if !(s.configured && s.dirty) {
                     return None;
                 }
                 let info = self.output_state.info(wl_out);
@@ -621,58 +648,76 @@ impl LockWorkerState {
                 continue;
             };
             let logical_size = (s.logical_w, s.logical_h);
-            let preferred = s.fractional.as_ref().and_then(|f| f.preferred);
-            let scale =
-                preferred.unwrap_or_else(|| (s.scale as u32).saturating_mul(SCALE_DENOMINATOR));
-            let pixels = scaled_size(logical_size, scale);
-            let (Ok(width), Ok(height)) = (i32::try_from(pixels.0), i32::try_from(pixels.1)) else {
+            let Some(layout) = lock_buffer_layout(
+                logical_size,
+                s.scale,
+                s.fractional.as_ref().map(|f| f.preferred),
+            ) else {
                 continue;
             };
-            let Some(stride) = width
-                .checked_mul(4)
-                .filter(|stride| stride.checked_mul(height).is_some())
-            else {
-                continue;
-            };
-            let dx = s.shake.as_ref().map_or(0.0, Shake::offset);
-            let spec = self.build_spec(logical_size, pixels, &mid, &out_name, is_primary, dx);
+            let (width, height) = (layout.pixels.0 as i32, layout.pixels.1 as i32);
+            let now = Instant::now();
+            let elapsed = self
+                .shake_started
+                .map(|start| now.saturating_duration_since(start));
+            let dx = elapsed.map_or(0.0, |elapsed| compute_shake_offset(elapsed.as_secs_f32()));
+            let spec =
+                self.build_spec(logical_size, layout.pixels, &mid, &out_name, is_primary, dx);
             let Some(s) = self.lock_surfaces.get_mut(&oid) else {
                 continue;
             };
             let Ok((buf, canvas)) =
                 s.pool
-                    .create_buffer(width, height, stride, wl_shm::Format::Argb8888)
+                    .create_buffer(width, height, layout.stride, wl_shm::Format::Argb8888)
             else {
                 eprintln!("kaze-lock: could not allocate buffer for {out_name} ({width}x{height})");
                 continue;
             };
-            self.renderer.render_spec_scaled(
-                &spec,
-                pixels,
-                scale as f32 / SCALE_DENOMINATOR as f32,
-                canvas,
-            );
+            self.renderer
+                .render_spec_scaled(&spec, layout.pixels, layout.render_scale, canvas);
             let wl_surf = s.lock_surface.wl_surface();
-            if let Some(fractional) = &s.fractional {
-                fractional
-                    .viewport
-                    .set_destination(s.logical_w as i32, s.logical_h as i32);
+            if let Some((fractional, (w, h))) = s.fractional.as_ref().zip(layout.destination) {
+                fractional.viewport.set_destination(w, h);
             }
             // Keep the buffer upright; the compositor applies its output transform.
-            wl_surf.set_buffer_scale(if s.fractional.is_some() { 1 } else { s.scale });
+            wl_surf.set_buffer_scale(layout.buffer_scale);
             if let Err(err) = buf.attach_to(wl_surf) {
                 eprintln!("kaze-lock: could not attach buffer for {out_name}: {err}");
                 continue;
             }
             wl_surf.damage_buffer(0, 0, width, height);
-            if s.shake.is_some() {
-                wl_surf.frame(qh, wl_surf.clone());
-                s.frame_pending = true;
+            if elapsed.is_some_and(|elapsed| elapsed < SHAKE_DURATION) {
+                if !s.frame_pending {
+                    wl_surf.frame(qh, wl_surf.clone());
+                    s.frame_pending = true;
+                }
+                s.last_shake_draw = Some(now);
             }
             wl_surf.commit();
             s.dirty = false;
         }
         let _ = conn.flush();
+    }
+
+    fn advance_shake(&mut self, started: Instant, now: Instant) -> TimeoutAction {
+        if self.shake_started != Some(started) {
+            return TimeoutAction::Drop;
+        }
+        if now.saturating_duration_since(started) >= SHAKE_DURATION {
+            self.shake_started = None;
+            self.mark_all_dirty(); // Commit the exact rest position once.
+            return TimeoutAction::Drop;
+        }
+        // Some compositors withhold frame callbacks from session lock surfaces.
+        for surface in self.lock_surfaces.values_mut() {
+            if surface
+                .last_shake_draw
+                .is_none_or(|last| now.saturating_duration_since(last) >= SHAKE_FALLBACK)
+            {
+                surface.dirty = true;
+            }
+        }
+        TimeoutAction::ToInstant((now + SHAKE_FALLBACK).min(started + SHAKE_DURATION))
     }
 
     fn submit_password(&mut self) {
@@ -742,19 +787,6 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         .zip(globals.bind(&qh, 1..=1, ()).ok());
 
     let bg_color = Color::from_hex(&cfg.background_color).unwrap_or(Color::rgba(31, 31, 40, 255));
-    let wallpaper_base = cfg
-        .wallpaper_path
-        .as_deref()
-        .and_then(|p| prepare_blurred_base(p, cfg.blur));
-    let avatar_premul = cfg
-        .avatar_path
-        .as_deref()
-        .and_then(|p| load_circular_avatar(p, 96))
-        .or_else(|| {
-            let face = PathBuf::from(std::env::var_os("HOME")?).join(".face");
-            load_circular_avatar(&face, 96)
-        })
-        .map(|rgba| (96, rgba));
     let display_name = if cfg.real_name.trim().is_empty() {
         cfg.username.as_str()
     } else {
@@ -773,9 +805,9 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
     let mut state = LockWorkerState {
         cfg,
         bg_color,
-        wallpaper_base,
+        wallpaper_base: None,
         wallpaper_cache: HashMap::new(),
-        avatar_premul,
+        avatar_premul: None,
         initials,
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -789,14 +821,13 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         unlock_pending: false,
         outputs: HashMap::new(),
         lock_surfaces: HashMap::new(),
-        keyboard: None,
-        keyboard_focus: None,
+        keyboards: HashMap::new(),
+        shake_started: None,
         pointer: None,
         pointer_pos: None,
         media_children: Vec::new(),
         caps_lock: false,
         layout_idx: 0,
-        modifiers: KeyModifiers::default(),
         input: TextInputState::new(true),
         keybinds: InputKeybindsConfig::default(),
         authenticating: false,
@@ -834,9 +865,10 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         })
         .map_err(|e| format!("failed child reaper: {e}"))?;
 
-    // Async PAM + fprintd channel
+    // PAM, fingerprint, and optional lock-screen artwork complete off the input loop.
+    let shake_loop = loop_handle.clone();
     loop_handle
-        .insert_source(async_rx, |ev, _, st| match ev {
+        .insert_source(async_rx, move |ev, _, st| match ev {
             channel::Event::Msg(LockAsyncMsg::PamResult(PamOutcome::Authenticated))
             | channel::Event::Msg(LockAsyncMsg::Fingerprint(FingerprintEvent::Matched)) => {
                 st.authenticating = false;
@@ -846,10 +878,22 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
                 st.authenticating = false;
                 st.input.clear();
                 st.error_message = Some(msg);
-                for surface in st.lock_surfaces.values_mut() {
-                    surface.shake = Some(Shake::default());
-                    surface.dirty = true;
+                let started = Instant::now();
+                st.shake_started = Some(started);
+                st.mark_all_dirty();
+                if shake_loop
+                    .insert_source(Timer::from_duration(SHAKE_FALLBACK), move |_, _, st| {
+                        st.advance_shake(started, Instant::now())
+                    })
+                    .is_err()
+                {
+                    st.shake_started = None;
                 }
+            }
+            channel::Event::Msg(LockAsyncMsg::Assets(wallpaper, avatar)) => {
+                st.wallpaper_base = wallpaper;
+                st.avatar_premul = avatar;
+                st.mark_all_dirty();
             }
             channel::Event::Msg(LockAsyncMsg::Fingerprint(FingerprintEvent::NoMatch)) => {
                 st.error_message = Some("Fingerprint not recognized".to_string());
@@ -878,6 +922,27 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         .extend(state.output_state.outputs().map(|out| (out.id(), out)));
     state.ensure_surfaces(&qh);
     let _ = conn.flush();
+
+    let wallpaper = state.cfg.wallpaper_path.clone();
+    let avatar = state.cfg.avatar_path.clone();
+    let face = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".face"));
+    let blur = state.cfg.blur;
+    let assets_tx = async_tx.clone();
+    if wallpaper.is_some() || avatar.is_some() || face.as_ref().is_some_and(|p| p.is_file()) {
+        let _ = std::thread::Builder::new()
+            .name("kaze-lock-art".into())
+            .spawn(move || {
+                let wallpaper = wallpaper
+                    .as_deref()
+                    .and_then(|p| prepare_blurred_base(p, blur));
+                let avatar = avatar
+                    .as_deref()
+                    .and_then(|p| load_circular_avatar(p, 96))
+                    .or_else(|| face.as_deref().and_then(|p| load_circular_avatar(p, 96)))
+                    .map(|rgba| (96, rgba));
+                let _ = assets_tx.send(LockAsyncMsg::Assets(wallpaper, avatar));
+            });
+    }
 
     if state.cfg.fprintd {
         spawn_fprintd_listener(
@@ -949,7 +1014,7 @@ impl CompositorHandler for LockWorkerState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         surface: &wl_surface::WlSurface,
-        time: u32,
+        _time: u32,
     ) {
         if let Some(s) = self
             .lock_surfaces
@@ -957,10 +1022,9 @@ impl CompositorHandler for LockWorkerState {
             .find(|s| s.lock_surface.wl_surface() == surface)
         {
             s.frame_pending = false;
-            if let Some(mut shake) = s.shake.take() {
-                s.shake = shake.advance(time).then_some(shake);
-                s.dirty = true;
-            }
+            s.dirty |= self
+                .shake_started
+                .is_some_and(|start| start.elapsed() < SHAKE_DURATION);
         }
     }
 
@@ -1034,8 +1098,10 @@ impl OutputHandler for LockWorkerState {
         self.outputs.remove(&id);
         if let Some(s) = self.lock_surfaces.remove(&id) {
             let wl_id = s.lock_surface.wl_surface().id();
-            if self.keyboard_focus.as_ref() == Some(&wl_id) {
-                self.keyboard_focus = None;
+            for keyboard in self.keyboards.values_mut() {
+                if keyboard.focus.as_ref() == Some(&wl_id) {
+                    keyboard.focus = None;
+                }
             }
             self.pointer_pos = None;
         }
@@ -1065,9 +1131,17 @@ impl SeatHandler for LockWorkerState {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if capability == Capability::Keyboard && self.keyboard.is_none() {
-            if let Ok(kb) = self.seat_state.get_keyboard(qh, &seat, None) {
-                self.keyboard = Some(kb);
+        if capability == Capability::Keyboard {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.keyboards.entry(seat.id())
+            {
+                if let Ok(proxy) = self.seat_state.get_keyboard(qh, &seat, None) {
+                    entry.insert(LockKeyboard {
+                        proxy,
+                        focus: None,
+                        modifiers: KeyModifiers::default(),
+                    });
+                }
             }
         }
         if capability == Capability::Pointer && self.pointer.is_none() {
@@ -1084,18 +1158,12 @@ impl SeatHandler for LockWorkerState {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if capability == Capability::Keyboard
-            && self.keyboard.as_ref().is_some_and(|kb| {
-                kb.data::<smithay_client_toolkit::seat::keyboard::KeyboardData<Self>>()
-                    .is_some_and(|data| data.seat() == &seat)
-            })
-        {
-            if let Some(kb) = self.keyboard.take() {
-                if kb.version() >= 3 {
-                    kb.release();
+        if capability == Capability::Keyboard {
+            if let Some(keyboard) = self.keyboards.remove(&seat.id()) {
+                if keyboard.proxy.version() >= 3 {
+                    keyboard.proxy.release();
                 }
             }
-            self.keyboard_focus = None;
         }
         if capability == Capability::Pointer
             && self.pointer.as_ref().is_some_and(|pt| {
@@ -1123,30 +1191,35 @@ impl KeyboardHandler for LockWorkerState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _keyboard: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         surface: &wl_surface::WlSurface,
         _serial: u32,
         _raw: &[u32],
         _keysyms: &[Keysym],
     ) {
-        self.keyboard_focus = self
+        let focus = self
             .lock_surfaces
             .values()
             .any(|s| s.lock_surface.wl_surface() == surface)
             .then(|| surface.id());
+        if let Some(kb) = self.keyboards.values_mut().find(|kb| kb.proxy == *keyboard) {
+            kb.focus = focus;
+        }
     }
 
     fn leave(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _keyboard: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         surface: &wl_surface::WlSurface,
         _serial: u32,
     ) {
-        if self.keyboard_focus.as_ref() == Some(&surface.id()) {
-            self.keyboard_focus = None;
-            self.modifiers = KeyModifiers::default();
+        if let Some(kb) = self.keyboards.values_mut().find(|kb| kb.proxy == *keyboard) {
+            if kb.focus.as_ref() == Some(&surface.id()) {
+                kb.focus = None;
+                kb.modifiers = KeyModifiers::default();
+            }
         }
     }
 
@@ -1154,11 +1227,18 @@ impl KeyboardHandler for LockWorkerState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _keyboard: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         _serial: u32,
         event: SctkKeyEvent,
     ) {
-        if self.keyboard_focus.is_none() || self.unlock_pending || self.finished {
+        let Some(kb) = self
+            .keyboards
+            .values()
+            .find(|kb| kb.proxy == *keyboard && kb.focus.is_some())
+        else {
+            return;
+        };
+        if self.unlock_pending || self.finished {
             return;
         }
         if let Some((program, args)) = media_command(event.keysym) {
@@ -1185,7 +1265,7 @@ impl KeyboardHandler for LockWorkerState {
         let key = KeyEvent {
             keysym: event.keysym.raw(),
             utf8: event.utf8,
-            modifiers: self.modifiers,
+            modifiers: kb.modifiers,
             pressed: true,
         };
         match self.input.handle_key(&key, &self.keybinds) {
@@ -1230,23 +1310,26 @@ impl KeyboardHandler for LockWorkerState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _keyboard: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         _serial: u32,
         modifiers: Modifiers,
         _raw_modifiers: RawModifiers,
         layout: u32,
     ) {
-        let prev_caps = self.caps_lock;
-        let prev_layout = self.layout_idx;
-        self.caps_lock = modifiers.caps_lock;
-        self.layout_idx = layout;
-        self.modifiers = KeyModifiers {
+        let Some(kb) = self.keyboards.values_mut().find(|kb| kb.proxy == *keyboard) else {
+            return;
+        };
+        kb.modifiers = KeyModifiers {
             ctrl: modifiers.ctrl,
             alt: modifiers.alt,
             shift: modifiers.shift,
             logo: modifiers.logo,
         };
-        if prev_caps != self.caps_lock || prev_layout != self.layout_idx {
+        if kb.focus.is_some()
+            && (self.caps_lock != modifiers.caps_lock || self.layout_idx != layout)
+        {
+            self.caps_lock = modifiers.caps_lock;
+            self.layout_idx = layout;
             self.mark_all_dirty();
         }
     }
@@ -1391,31 +1474,68 @@ mod tests {
 
     #[test]
     fn shake_has_multiple_visible_frames_then_stops_at_exact_rest() {
-        let mut shake = Shake::default();
-        assert_eq!(shake.offset(), 0.0);
-        // A delayed first callback still starts the animation rather than skipping it.
-        assert!(shake.advance(500));
-        let first = shake.offset();
-        assert!(first > 5.0);
-        assert!(shake.advance(516));
-        assert!(shake.offset() > first + 2.0);
-        assert!(shake.advance(600));
-        assert!(shake.advance(633));
-        assert!(shake.offset() < -5.0);
-        for time in (649..).step_by(16).take(40) {
-            if !shake.advance(time) {
-                break;
-            }
-        }
-        assert!(shake.elapsed_ms >= SHAKE_DURATION_MS);
-        assert_eq!(shake.offset(), 0.0);
+        let card_x = |ms: u64| {
+            let mut commands = Vec::new();
+            paint_auth(
+                &mut commands,
+                AuthView {
+                    width: 1080.0,
+                    height: 1920.0,
+                    corner_radius: 20.0,
+                    dx: compute_shake_offset(Duration::from_millis(ms).as_secs_f32()),
+                    clock: ClockTime::now_and_duration_to_next_minute().0,
+                    display_name: "test",
+                    initials: "T",
+                    avatar: None,
+                    input: &TextInputState::new(true),
+                    placeholder: "Password",
+                    message: "Incorrect password",
+                    error: true,
+                    colors: &Default::default(),
+                },
+            )
+            .x
+        };
+        let samples = [0, 45, 90, 135, 180, 225, 270, 315].map(card_x);
+        assert!(
+            samples
+                .windows(2)
+                .filter(|pair| (pair[1] - pair[0]).abs() >= 3.0)
+                .count()
+                >= 2
+        );
+        assert_eq!(samples[0], samples[7]);
+        assert_eq!(card_x(280), card_x(600));
     }
 
     #[test]
     fn fractional_pixels_use_upright_lock_configure_without_screen_offsets() {
-        assert_eq!(scaled_size((864, 1536), 150), (1080, 1920));
+        let portrait = lock_buffer_layout((1080, 1920), 1, None).expect("rotated output");
+        assert_eq!(portrait.pixels, (1080, 1920));
+        assert!(portrait.destination.is_none());
+        let fractional =
+            lock_buffer_layout((1536, 864), 2, Some(Some(150))).expect("fractional output");
+        assert_eq!(fractional.pixels, (1920, 1080));
+        assert_eq!(fractional.stride, 1920 * 4);
+        assert_eq!(fractional.buffer_scale, 1);
+        assert_eq!(fractional.destination, Some((1536, 864)));
+        let fallback = lock_buffer_layout((865, 1537), 2, Some(None))
+            .expect("initial viewport before preferred scale");
+        assert_eq!(fallback.pixels, (1730, 3074));
+        assert_eq!(fallback.destination, Some((865, 1537)));
         assert_eq!(scaled_size((865, 1537), 150), (1081, 1921));
-        assert_eq!(scaled_size((864, 1536), 240), (1728, 3072));
+        assert!(lock_buffer_layout((0, 1920), 1, None).is_none());
+        assert!(lock_buffer_layout((65_536, 65_536), 2, None).is_none());
+    }
+
+    #[test]
+    fn portrait_wallpaper_scales_only_the_visible_center_crop() {
+        let base = RgbaImage::from_fn(8, 4, |x, _| image::Rgba([x as u8, 0, 0, 255]));
+        let pixels = cover_scale_premul(&base, 2, 4);
+        assert_eq!(pixels.len(), 2 * 4 * 4);
+        for row in pixels.as_chunks::<8>().0 {
+            assert_eq!((row[0], row[4]), (3, 4));
+        }
     }
 
     #[test]

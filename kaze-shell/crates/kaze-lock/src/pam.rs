@@ -1,6 +1,7 @@
 #![deny(clippy::unwrap_used)]
 
 use std::ffi::{CStr, CString};
+use std::io::{self, BufRead, Read, Write};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::Path;
 use std::ptr;
@@ -301,9 +302,55 @@ fn authenticate_with_service(
     }
 }
 
+fn read_polkit_password(input: impl Read) -> Option<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    io::BufReader::new(input.take(512))
+        .read_until(b'\n', &mut bytes)
+        .ok()?;
+    if bytes.pop() != Some(b'\n') || bytes.len() > 510 || bytes.contains(&0) {
+        return None;
+    }
+    Some(Zeroizing::new(std::str::from_utf8(&bytes).ok()?.to_owned()))
+}
+
+/// Short-lived PAM child for a same-user private Polkit authority, never the system authority.
+pub fn run_private_polkit_pam_worker(user: &str) -> bool {
+    let mut output = io::stdout().lock();
+    if writeln!(output, "PAM_PROMPT_ECHO_OFF Password:")
+        .and_then(|()| output.flush())
+        .is_err()
+    {
+        return false;
+    }
+    let success = read_polkit_password(io::stdin().lock()).is_some_and(|password| {
+        default_pam_service_exists("polkit-1")
+            && matches!(
+                authenticate_with_service("polkit-1", user, &password),
+                Ok(PamOutcome::Authenticated)
+            )
+    });
+    let _ = writeln!(output, "{}", if success { "SUCCESS" } else { "FAILURE" });
+    let _ = output.flush();
+    success
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polkit_pam_worker_requires_a_bounded_complete_password_line() {
+        assert_eq!(
+            read_polkit_password(&b"secret\n"[..])
+                .as_deref()
+                .map(String::as_str),
+            Some("secret")
+        );
+        assert!(read_polkit_password(&b"truncated"[..]).is_none());
+        assert!(read_polkit_password(&b"bad\0data\n"[..]).is_none());
+        let too_long = format!("{}\n", "x".repeat(511));
+        assert!(read_polkit_password(too_long.as_bytes()).is_none());
+    }
 
     #[test]
     fn resolve_service_uses_preferred_when_present_else_login() {

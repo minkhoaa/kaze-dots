@@ -6,7 +6,6 @@ use kaze_core::{
     Layer, PaintCmd, PointerButton, PolkitRequest, Rect, ShellAction, ShellContext, SurfaceSpec,
     SystemEvent, TextAlign,
 };
-use std::collections::VecDeque;
 use unicode_segmentation::UnicodeSegmentation;
 
 const SURFACE_ID: &str = "polkit:modal";
@@ -28,7 +27,6 @@ struct PolkitSessionState {
 
 pub struct PolkitExtension {
     active: Option<PolkitSessionState>,
-    queue: VecDeque<PolkitRequest>,
     input: TextInputState,
     cached_spec: Option<SurfaceSpec>,
 }
@@ -43,7 +41,6 @@ impl PolkitExtension {
     pub fn new() -> Self {
         Self {
             active: None,
-            queue: VecDeque::new(),
             input: TextInputState::new(true),
             cached_spec: None,
         }
@@ -53,24 +50,11 @@ impl PolkitExtension {
         self.active.as_ref().map(|a| a.request.cookie.as_str())
     }
 
-    pub fn queued_len(&self) -> usize {
-        self.queue.len()
-    }
-
-    fn activate_next(&mut self, locale: kaze_core::Locale) {
+    fn close(&mut self) -> DirtyFlags {
+        self.active = None;
         self.input.clear();
-        if let Some(req) = self.queue.pop_front() {
-            self.active = Some(PolkitSessionState {
-                selected_identity: 0,
-                prompt: t(locale, I18nKey::LockPasswordPlaceholder).to_string(),
-                echo: false,
-                error: None,
-                submitting: false,
-                request: req,
-            });
-        } else {
-            self.active = None;
-        }
+        self.cached_spec = None;
+        DirtyFlags::POLKIT | DirtyFlags::LAYOUT
     }
 
     fn current_user(sess: &PolkitSessionState) -> Option<&str> {
@@ -111,9 +95,7 @@ impl PolkitExtension {
         ctx.push_action(ShellAction::PolkitCancel {
             cookie: sess.request.cookie,
         });
-        self.activate_next(ctx.state.locale);
-        self.rebuild(ctx.state);
-        DirtyFlags::POLKIT | DirtyFlags::LAYOUT
+        self.close()
     }
 
     fn next_identity(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
@@ -329,7 +311,7 @@ impl PolkitExtension {
             hit_targets,
             animating: false,
             input_regions: None,
-            ime_cursor_rect: Some(Rect::new(32.0, 140.0, w - 64.0, 28.0)),
+            ime_cursor_rect: None, // Never offer credentials to a third-party input method.
             track_pointer_motion: false,
         });
     }
@@ -345,19 +327,17 @@ impl KazeExtension for PolkitExtension {
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         match event {
             SystemEvent::PolkitBegin(req) => {
-                if req.identities.is_empty() {
+                if req.identities.is_empty() || self.active.is_some() {
                     return DirtyFlags::NONE;
                 }
-                if let Some(ref cur) = self.active {
-                    if cur.request.cookie != req.cookie
-                        && !self.queue.iter().any(|q| q.cookie == req.cookie)
-                    {
-                        self.queue.push_back(req.clone());
-                    }
-                    return DirtyFlags::NONE;
-                }
-                self.queue.push_back(req.clone());
-                self.activate_next(ctx.state.locale);
+                self.active = Some(PolkitSessionState {
+                    request: req.clone(),
+                    selected_identity: 0,
+                    prompt: t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).into(),
+                    echo: false,
+                    error: None,
+                    submitting: false,
+                });
                 self.rebuild(ctx.state);
                 DirtyFlags::POLKIT | DirtyFlags::LAYOUT
             }
@@ -367,12 +347,8 @@ impl KazeExtension for PolkitExtension {
                     .as_ref()
                     .is_some_and(|a| &a.request.cookie == cookie)
                 {
-                    self.active = None;
-                    self.activate_next(ctx.state.locale);
-                    self.rebuild(ctx.state);
-                    return DirtyFlags::POLKIT | DirtyFlags::LAYOUT;
+                    return self.close();
                 }
-                self.queue.retain(|q| &q.cookie != cookie);
                 DirtyFlags::NONE
             }
             SystemEvent::PolkitPrompt {
@@ -411,10 +387,7 @@ impl KazeExtension for PolkitExtension {
                 if let Some(ref mut a) = self.active {
                     if &a.request.cookie == cookie {
                         if *success {
-                            self.active = None;
-                            self.activate_next(ctx.state.locale);
-                            self.rebuild(ctx.state);
-                            return DirtyFlags::POLKIT | DirtyFlags::LAYOUT;
+                            return self.close();
                         }
                         // Wrong password or helper error: keep modal open for retry with clear error.
                         a.submitting = false;
@@ -508,15 +481,13 @@ mod tests {
     }
 
     #[test]
-    fn fifo_queue_and_escape_cancel_drops_surface_immediately() {
+    fn escape_releases_surface_before_the_coordinator_presents_the_next_cookie() {
         let mut state = AppState::new(Config::default());
         let mut ext = PolkitExtension::new();
         {
             let mut ctx = ShellContext::new(&mut state);
             ext.on_event(&SystemEvent::PolkitBegin(make_req("c1")), &mut ctx);
-            ext.on_event(&SystemEvent::PolkitBegin(make_req("c2")), &mut ctx);
             assert_eq!(ext.active_cookie(), Some("c1"));
-            assert_eq!(ext.queued_len(), 1);
             assert_eq!(ext.surfaces().len(), 1);
 
             ext.on_event(
@@ -534,8 +505,15 @@ mod tests {
             assert!(ctx.actions.contains(&ShellAction::PolkitCancel {
                 cookie: "c1".into(),
             }));
+            assert!(ext.surfaces().is_empty());
+            ext.on_event(&SystemEvent::PolkitBegin(make_req("c2")), &mut ctx);
+            ext.on_event(
+                &SystemEvent::PolkitCancel {
+                    cookie: "c1".into(),
+                },
+                &mut ctx,
+            );
             assert_eq!(ext.active_cookie(), Some("c2"));
-            assert_eq!(ext.queued_len(), 0);
 
             ext.on_event(
                 &SystemEvent::PolkitComplete {

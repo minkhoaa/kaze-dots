@@ -5,7 +5,7 @@ use kaze_core::{PolkitRequest, SystemEvent};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -263,6 +263,69 @@ struct PendingEntry {
     reply: oneshot::Sender<Result<(), PolkitDBusError>>,
 }
 
+enum HelperBackend<'a> {
+    System {
+        socket: &'a Path,
+        executable: &'a Path,
+    },
+    Private(PrivateAuthority),
+}
+
+struct PrivateAuthority {
+    conn: Connection,
+    owner: OwnedUniqueName,
+    uid: u32,
+    user: String,
+    executable: PathBuf,
+}
+
+fn private_bus_allowed(address: Option<&str>, uid: u32, owner_uid: u32) -> bool {
+    uid != 0
+        && owner_uid == uid
+        && address.is_some_and(|addr| addr.starts_with("unix:") && !addr.contains(';'))
+}
+
+impl PrivateAuthority {
+    async fn resolve(conn: &Connection, owner: &OwnedUniqueName) -> Option<Self> {
+        let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").ok()?;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let dbus = zbus::fdo::DBusProxy::new(conn).await.ok()?;
+        let owner_uid = dbus
+            .get_connection_unix_user(owner.clone().into())
+            .await
+            .ok()?;
+        if !private_bus_allowed(Some(&address), uid, owner_uid) {
+            return None;
+        }
+        Some(Self {
+            conn: conn.clone(),
+            owner: owner.clone(),
+            uid,
+            user: resolve_uid_username(uid)?,
+            executable: std::env::current_exe().ok()?,
+        })
+    }
+
+    async fn respond(&self, cookie: &str) -> bool {
+        let identity = ("unix-user", HashMap::from([("uid", Value::from(self.uid))]));
+        matches!(
+            tokio::time::timeout(
+                HELPER_IO_TIMEOUT,
+                self.conn.call_method(
+                    Some(self.owner.as_str()),
+                    AUTHORITY_PATH,
+                    Some(AUTHORITY_IFACE),
+                    "AuthenticationAgentResponse2",
+                    &(self.uid, cookie, identity),
+                )
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+}
+
 type HelperRead = Box<dyn AsyncRead + Send + Unpin>;
 type HelperWrite = Box<dyn AsyncWrite + Send + Unpin>;
 
@@ -276,12 +339,30 @@ struct ActiveHelper {
 }
 
 impl ActiveHelper {
-    async fn open(socket: &Path, executable: &Path, user: &str, cookie: &str) -> io::Result<Self> {
+    async fn open(backend: &HelperBackend<'_>, user: &str, cookie: &str) -> io::Result<Self> {
         if user.starts_with('-') || !valid_helper_line(user, 4096) {
             return Err(io::Error::other("Invalid authentication identity"));
         }
-        let stream = tokio::time::timeout(HELPER_IO_TIMEOUT, UnixStream::connect(socket)).await;
-        let (child, input, output): (_, HelperWrite, HelperRead) = if let Ok(Ok(stream)) = stream {
+        let (stream, mut command) = match backend {
+            HelperBackend::System { socket, executable } => (
+                tokio::time::timeout(HELPER_IO_TIMEOUT, UnixStream::connect(socket))
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+                Command::new(executable),
+            ),
+            HelperBackend::Private(authority) if user == authority.user => {
+                let mut cmd = Command::new(&authority.executable);
+                cmd.arg("polkit-pam-worker");
+                (None, cmd)
+            }
+            HelperBackend::Private(_) => {
+                return Err(io::Error::other(
+                    "Private authority requires the current user",
+                ))
+            }
+        };
+        let (child, input, output): (_, HelperWrite, HelperRead) = if let Some(stream) = stream {
             if stream.peer_cred()?.uid() != 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -291,7 +372,7 @@ impl ActiveHelper {
             let (output, input) = stream.into_split();
             (None, Box::new(input), Box::new(output))
         } else {
-            let mut child = Command::new(executable)
+            let mut child = command
                 .arg(user)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -313,11 +394,14 @@ impl ActiveHelper {
             queued_password: None,
         };
         let result = async {
-            // Newer Polkit reads the identity on its per-request socket; legacy helpers take argv[1].
-            if helper.child.is_none() {
-                helper.send_line(user).await?;
+            if matches!(backend, HelperBackend::System { .. }) {
+                // Socket helpers read the identity on stdin; legacy helpers take argv[1].
+                if helper.child.is_none() {
+                    helper.send_line(user).await?;
+                }
+                helper.send_line(cookie).await?;
             }
-            helper.send_line(cookie).await
+            Ok(())
         }
         .await;
         if let Err(err) = result {
@@ -345,18 +429,12 @@ impl ActiveHelper {
     }
 
     async fn stop(mut self) {
-        // Close stdin first. A socket-activated helper is not our child; wait for its EOF.
+        // Closing both halves cancels a socket-activated conversation; it is not our process.
         drop(self.input);
+        drop(self.lines);
         if let Some(ref mut child) = self.child {
-            drop(self.lines);
             let _ = child.start_kill();
             let _ = child.wait().await;
-        } else {
-            let _ = tokio::time::timeout(
-                HELPER_IO_TIMEOUT,
-                tokio::io::copy(&mut self.lines.into_inner(), &mut tokio::io::sink()),
-            )
-            .await;
         }
     }
 }
@@ -400,14 +478,26 @@ pub async fn run_polkit_task(
     .unwrap_or(false);
     let _ = event_tx.send(SystemEvent::PolkitBusOwned(registered));
     if registered {
-        run_polkit_coordinator(
-            Path::new(HELPER_SOCKET),
-            Path::new(DEFAULT_HELPER_PATH),
-            event_tx,
-            cmd_rx,
-            internal_rx,
-        )
-        .await;
+        // System helpers sanitize the environment (or run under systemd) and answer on
+        // the real system bus. Only an explicitly selected same-UID authority can use
+        // our unprivileged PAM worker and receive a response directly on its private bus.
+        let private = match authority.get() {
+            Some(owner) => {
+                tokio::time::timeout(HELPER_IO_TIMEOUT, PrivateAuthority::resolve(&conn, owner))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
+        let backend = private.map_or(
+            HelperBackend::System {
+                socket: Path::new(HELPER_SOCKET),
+                executable: Path::new(DEFAULT_HELPER_PATH),
+            },
+            HelperBackend::Private,
+        );
+        run_polkit_coordinator(backend, event_tx, cmd_rx, internal_rx).await;
     }
     let _ = conn
         .object_server()
@@ -460,13 +550,12 @@ async fn register_with_authority(conn: &Connection, authority: &OnceLock<OwnedUn
 }
 
 async fn start_helper(
-    socket: &Path,
-    executable: &Path,
+    backend: &HelperBackend<'_>,
     user: &str,
     cookie: &str,
     tx: &CalloopSender<SystemEvent>,
 ) -> Option<ActiveHelper> {
-    match ActiveHelper::open(socket, executable, user, cookie).await {
+    match ActiveHelper::open(backend, user, cookie).await {
         Ok(helper) => Some(helper),
         Err(err) => {
             let _ = tx.send(SystemEvent::PolkitError {
@@ -483,8 +572,7 @@ async fn start_helper(
 }
 
 async fn run_polkit_coordinator(
-    socket: &Path,
-    executable: &Path,
+    backend: HelperBackend<'_>,
     event_tx: CalloopSender<SystemEvent>,
     mut cmd_rx: mpsc::UnboundedReceiver<PolkitCmd>,
     mut internal_rx: mpsc::UnboundedReceiver<InternalMsg>,
@@ -497,11 +585,8 @@ async fn run_polkit_coordinator(
         if active.is_none() {
             active = queue.pop_front();
             if let Some(entry) = &active {
-                if let Some(user) = entry.request.identities.first() {
-                    helper =
-                        start_helper(socket, executable, user, &entry.request.cookie, &event_tx)
-                            .await;
-                }
+                // Only publish the head. A new cookie gets a fresh surface and keyboard focus.
+                let _ = event_tx.send(SystemEvent::PolkitBegin(entry.request.clone()));
             }
         }
         let msg = tokio::select! {
@@ -519,7 +604,16 @@ async fn run_polkit_coordinator(
             break;
         };
         match msg {
-            CoordinatorEvent::Authority(InternalMsg::Begin { request, reply }) => {
+            CoordinatorEvent::Authority(InternalMsg::Begin { mut request, reply }) => {
+                if let HelperBackend::Private(authority) = &backend {
+                    request.identities.retain(|user| *user == authority.user);
+                    if request.identities.is_empty() {
+                        let _ = reply.send(Err(PolkitDBusError::Failed(
+                            "Private authority requires the current user".into(),
+                        )));
+                        continue;
+                    }
+                }
                 let duplicate = active
                     .iter()
                     .chain(&queue)
@@ -529,7 +623,6 @@ async fn run_polkit_coordinator(
                         "Duplicate authentication cookie".into(),
                     )));
                 } else {
-                    let _ = event_tx.send(SystemEvent::PolkitBegin(request.clone()));
                     queue.push_back(PendingEntry { request, reply });
                 }
             }
@@ -555,9 +648,7 @@ async fn run_polkit_coordinator(
                     let _ = entry.reply.send(Err(PolkitDBusError::Cancelled(
                         "Authentication cancelled".into(),
                     )));
-                    if done.is_some() {
-                        let _ = event_tx.send(SystemEvent::PolkitCancel { cookie });
-                    }
+                    let _ = event_tx.send(SystemEvent::PolkitCancel { cookie });
                 }
                 if let Some(done) = done {
                     let _ = done.send(());
@@ -588,7 +679,7 @@ async fn run_polkit_coordinator(
                 }
                 if helper.as_ref().is_none_or(|h| h.user != user) {
                     stop_helper(&mut helper).await;
-                    helper = start_helper(socket, executable, &user, &cookie, &event_tx).await;
+                    helper = start_helper(&backend, &user, &cookie, &event_tx).await;
                 }
                 if let Some(h) = &mut helper {
                     if h.answer(password).await.is_err() {
@@ -605,14 +696,14 @@ async fn run_polkit_coordinator(
                     continue;
                 };
                 let cookie = entry.request.cookie.clone();
-                let success = line == HelperLine::Success;
+                let helper_succeeded = line == HelperLine::Success;
                 match line {
                     HelperLine::Prompt { msg, echo } => {
                         let Some(h) = &mut helper else {
                             continue;
                         };
                         h.waiting_for_response = true;
-                        if let Some(secret) = h.queued_password.take() {
+                        if let Some(secret) = h.queued_password.take().filter(|_| !echo) {
                             if h.answer(secret).await.is_ok() {
                                 continue;
                             }
@@ -633,14 +724,24 @@ async fn run_polkit_coordinator(
                     HelperLine::Success | HelperLine::Failure | HelperLine::Unknown => {}
                 }
                 stop_helper(&mut helper).await;
+                let success = helper_succeeded
+                    && match &backend {
+                        // System helpers send the privileged response before printing SUCCESS.
+                        HelperBackend::System { .. } => true,
+                        HelperBackend::Private(authority) => authority.respond(&cookie).await,
+                    };
+                if helper_succeeded && !success {
+                    let _ = event_tx.send(SystemEvent::PolkitError {
+                        cookie: cookie.clone(),
+                        message: "Polkit authority rejected the authentication response".into(),
+                    });
+                }
+                let _ = event_tx.send(SystemEvent::PolkitComplete { cookie, success });
                 if success {
-                    // The trusted PAM helper already sent the authority's response before SUCCESS
-                    // (Response2 for the executable, Response3 for the systemd socket on Polkit 127+).
                     if let Some(done) = active.take() {
                         let _ = done.reply.send(Ok(()));
                     }
                 }
-                let _ = event_tx.send(SystemEvent::PolkitComplete { cookie, success });
             }
         }
     }
@@ -685,6 +786,209 @@ mod tests {
         assert!(!valid_helper_line("before\0after", 510));
     }
 
+    #[test]
+    fn private_bus_mode_never_handles_the_system_or_root_authority() {
+        assert!(private_bus_allowed(
+            Some("unix:path=/tmp/test-bus"),
+            1000,
+            1000
+        ));
+        assert!(!private_bus_allowed(None, 1000, 1000));
+        assert!(!private_bus_allowed(
+            Some("unix:path=/tmp/test-bus"),
+            1000,
+            0
+        ));
+        assert!(!private_bus_allowed(Some("unix:path=/tmp/test-bus"), 0, 0));
+        assert!(!private_bus_allowed(Some("tcp:host=other"), 1000, 1000));
+    }
+
+    struct TestAuthority(mpsc::UnboundedSender<(u32, String, u32)>);
+
+    #[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+    impl TestAuthority {
+        #[zbus(name = "AuthenticationAgentResponse2")]
+        async fn response(
+            &self,
+            uid: u32,
+            cookie: String,
+            identity: (String, HashMap<String, OwnedValue>),
+        ) {
+            let (kind, details) = identity;
+            assert_eq!(kind, "unix-user");
+            let identity = u32::try_from(details["uid"].clone()).expect("identity UID");
+            self.0
+                .send((uid, cookie, identity))
+                .expect("record authority response");
+        }
+    }
+
+    #[tokio::test]
+    async fn private_bus_receives_response2_after_retry_then_advances_fifo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("kaze-polkit-bus-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("private fixture directory");
+        let worker = dir.join("pam-worker");
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+[ "$1" = polkit-pam-worker ] || exit 1
+printf 'PAM_PROMPT_ECHO_OFF Password:\n'
+IFS= read -r password || exit 1
+if [ "$password" = correct ]; then printf 'SUCCESS\n'; else printf 'FAILURE\n'; fi
+"#,
+        )
+        .expect("PAM helper protocol fixture");
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700))
+            .expect("executable worker");
+        let mut bus = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .arg(format!("--address=unix:path={}", dir.join("bus").display()))
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start private bus");
+        let mut stdout = BufReader::new(bus.stdout.take().expect("bus stdout"));
+        let mut address = String::new();
+        tokio::time::timeout(Duration::from_secs(3), stdout.read_line(&mut address))
+            .await
+            .expect("bus ready")
+            .expect("read address");
+        let address = address.trim();
+        let (response_tx, mut responses) = mpsc::unbounded_channel();
+        let authority = zbus::connection::Builder::address(address)
+            .expect("address")
+            .name(AUTHORITY_DEST)
+            .expect("own authority name")
+            .serve_at(AUTHORITY_PATH, TestAuthority(response_tx))
+            .expect("export authority")
+            .build()
+            .await
+            .expect("authority connection");
+        let agent = zbus::connection::Builder::address(address)
+            .expect("address")
+            .build()
+            .await
+            .expect("agent connection");
+        let (int_tx, int_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = calloop::channel::channel();
+        let owner = authority
+            .unique_name()
+            .expect("authority unique name")
+            .clone();
+        let registered = Arc::new(OnceLock::new());
+        registered.set(owner.clone()).expect("register sender");
+        agent
+            .object_server()
+            .at(
+                AGENT_OBJECT_PATH,
+                PolkitAgentInterface {
+                    tx: int_tx,
+                    authority: registered,
+                },
+            )
+            .await
+            .expect("export agent");
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let user = resolve_uid_username(uid).expect("current account");
+        let handle = tokio::spawn(run_polkit_coordinator(
+            HelperBackend::Private(PrivateAuthority {
+                conn: agent.clone(),
+                owner,
+                uid,
+                user: user.clone(),
+                executable: worker,
+            }),
+            ev_tx,
+            cmd_rx,
+            int_rx,
+        ));
+        let sender = |cookie: &'static str| {
+            let conn = authority.clone();
+            let dest = agent.unique_name().expect("agent unique name").to_owned();
+            tokio::spawn(async move {
+                conn.call_method(
+                    Some(dest.as_str()),
+                    AGENT_OBJECT_PATH,
+                    Some("org.freedesktop.PolicyKit1.AuthenticationAgent"),
+                    "BeginAuthentication",
+                    &(
+                        "org.example.test",
+                        "Authenticate",
+                        "",
+                        HashMap::<String, String>::new(),
+                        cookie,
+                        vec![("unix-user", HashMap::from([("uid", Value::from(uid))]))],
+                    ),
+                )
+                .await
+            })
+        };
+        let first = sender("first");
+        next_event(
+            &ev_rx,
+            |e| matches!(e, SystemEvent::PolkitBegin(r) if r.cookie == "first"),
+        )
+        .await;
+        let second = sender("second");
+        let submit = |password: &str| {
+            cmd_tx
+                .send(PolkitCmd::SubmitPassword {
+                    cookie: "first".into(),
+                    user: user.clone(),
+                    password: Zeroizing::new(password.into()),
+                })
+                .expect("submit password")
+        };
+        submit("wrong");
+        next_event(&ev_rx, |e| matches!(e, SystemEvent::PolkitComplete { cookie, success: false } if cookie == "first")).await;
+        assert!(responses.try_recv().is_err());
+        assert!(!first.is_finished());
+        submit("correct");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), responses.recv())
+                .await
+                .expect("response")
+                .expect("authority called"),
+            (uid, "first".into(), uid)
+        );
+        tokio::time::timeout(Duration::from_secs(3), first)
+            .await
+            .expect("first cookie completes")
+            .expect("task")
+            .expect("BeginAuthentication succeeds");
+        next_event(
+            &ev_rx,
+            |e| matches!(e, SystemEvent::PolkitBegin(r) if r.cookie == "second"),
+        )
+        .await;
+        authority
+            .call_method(
+                agent.unique_name().map(|name| name.as_str()),
+                AGENT_OBJECT_PATH,
+                Some("org.freedesktop.PolicyKit1.AuthenticationAgent"),
+                "CancelAuthentication",
+                &("second",),
+            )
+            .await
+            .expect("cancel while BeginAuthentication is outstanding");
+        let err = tokio::time::timeout(Duration::from_secs(3), second)
+            .await
+            .expect("second cookie completes")
+            .expect("task")
+            .expect_err("cancelled");
+        assert!(
+            matches!(err, zbus::Error::MethodError(name, _, _) if name.as_str() == "org.freedesktop.PolicyKit1.Error.Cancelled")
+        );
+        drop(cmd_tx);
+        handle.await.expect("coordinator exits");
+        bus.kill().await.expect("reap private bus");
+        std::fs::remove_dir_all(dir).expect("fixture cleanup");
+    }
+
     fn begin(
         tx: &mpsc::UnboundedSender<InternalMsg>,
         cookie: &str,
@@ -722,6 +1026,26 @@ mod tests {
         .expect("matching Polkit event");
     }
 
+    async fn helper_pid(rx: &calloop::channel::Channel<SystemEvent>, cookie: &str) -> u32 {
+        let pid = std::cell::Cell::new(None);
+        next_event(rx, |event| {
+            if let SystemEvent::PolkitPrompt {
+                cookie: actual,
+                prompt,
+                ..
+            } = event
+            {
+                if actual == cookie {
+                    pid.set(Some(prompt.parse().expect("test helper PID")));
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        pid.get().expect("helper PID")
+    }
+
     #[tokio::test]
     async fn wrong_response_retries_same_cookie_and_cancel_only_reaps_its_conversation() {
         use std::os::unix::fs::PermissionsExt;
@@ -737,6 +1061,9 @@ printf 'PAM_PROMPT_ECHO_OFF %s\n' "$$"
 IFS= read -r answer || exit 1
 if [ "$answer" = granted ]; then
     printf 'SUCCESS\n'
+elif [ "$answer" = hold ]; then
+    printf 'PAM_PROMPT_ECHO_OFF %s\n' "$$"
+    IFS= read -r next
 else
     printf 'PAM_ERROR_MSG Authentication failed\nFAILURE\n'
 fi
@@ -750,8 +1077,10 @@ fi
         let (int_tx, int_rx) = mpsc::unbounded_channel();
         let handle = tokio::spawn(async move {
             run_polkit_coordinator(
-                &fixture.with_extension("socket"),
-                &fixture,
+                HelperBackend::System {
+                    socket: &fixture.with_extension("socket"),
+                    executable: &fixture,
+                },
                 ev_tx,
                 cmd_rx,
                 int_rx,
@@ -772,9 +1101,10 @@ fi
         };
         next_event(
             &ev_rx,
-            |e| matches!(e, SystemEvent::PolkitPrompt { cookie, .. } if cookie == "first"),
+            |e| matches!(e, SystemEvent::PolkitBegin(request) if request.cookie == "first"),
         )
         .await;
+        assert!(ev_rx.try_recv().is_err()); // No second modal and no helper before submit.
         submit("first", "wrong");
         next_event(
             &ev_rx,
@@ -794,9 +1124,11 @@ fi
             .expect("success");
         next_event(
             &ev_rx,
-            |e| matches!(e, SystemEvent::PolkitPrompt { cookie, .. } if cookie == "second"),
+            |e| matches!(e, SystemEvent::PolkitBegin(request) if request.cookie == "second"),
         )
         .await;
+        submit("second", "hold");
+        let authority_helper_pid = helper_pid(&ev_rx, "second").await;
         let (done, finished) = oneshot::channel();
         int_tx
             .send(InternalMsg::Cancel {
@@ -808,6 +1140,7 @@ fi
             .await
             .expect("cleanup finishes before acknowledgement")
             .expect("cancel acknowledgement");
+        assert!(!Path::new(&format!("/proc/{authority_helper_pid}")).exists());
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(3), second)
                 .await
@@ -824,19 +1157,13 @@ fi
         for i in 0..10 {
             let cookie = format!("cancel-{i}");
             let reply = begin(&int_tx, &cookie);
-            let pid = std::cell::Cell::new(0u32);
-            next_event(&ev_rx, |event| match event {
-                SystemEvent::PolkitPrompt {
-                    cookie: actual,
-                    prompt,
-                    ..
-                } if *actual == cookie => {
-                    pid.set(prompt.parse().expect("test helper PID"));
-                    true
-                }
-                _ => false,
-            })
+            next_event(
+                &ev_rx,
+                |e| matches!(e, SystemEvent::PolkitBegin(r) if r.cookie == cookie),
+            )
             .await;
+            submit(&cookie, "hold");
+            let pid = helper_pid(&ev_rx, &cookie).await;
             cmd_tx.send(PolkitCmd::Cancel { cookie }).expect("cancel");
             assert!(matches!(
                 tokio::time::timeout(Duration::from_secs(3), reply)
@@ -846,7 +1173,7 @@ fi
                 Err(PolkitDBusError::Cancelled(_))
             ));
             assert!(
-                !Path::new(&format!("/proc/{}", pid.get())).exists(),
+                !Path::new(&format!("/proc/{pid}")).exists(),
                 "own helper not reaped"
             );
         }

@@ -125,6 +125,13 @@ fn main() -> ExitCode {
         "greeter-sync" => greeter::run(&args[1..], true),
         "daemon" => run_daemon_cmd(&args[1..]),
         "lock-worker" => run_lock_worker_cmd(&args[1..]),
+        "polkit-pam-worker" if args.len() == 2 => {
+            if kaze_lock::pam::run_private_polkit_pam_worker(&args[1]) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         "dmenu" => run_dmenu_cmd(&args[1..]),
         "switcher" | "kaze-switcher" => run_msg_cmd(&args),
         "msg" => run_msg_cmd(&args[1..]),

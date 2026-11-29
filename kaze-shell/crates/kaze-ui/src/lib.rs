@@ -68,6 +68,7 @@ const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 const DEFAULT_REFRESH_MHZ: i32 = 60_000;
+const RAW_KEYBOARD_MODALS: &[&str] = &["polkit:modal", "session:main"];
 
 enum InputRelease {
     Lock,
@@ -566,7 +567,7 @@ impl UiState {
         true
     }
 
-    pub fn release_keyboard_layers_for_lock(&mut self, conn: &Connection) -> bool {
+    pub fn release_keyboard_layers_for_lock(&mut self, conn: &Connection) {
         let ids: Vec<_> = self
             .surfaces
             .iter()
@@ -576,17 +577,13 @@ impl UiState {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        if ids.is_empty() {
-            return false;
-        }
         for id in ids {
             self.remove_surface(&id);
             self.pending_events
                 .push(SystemEvent::SurfaceClosed { surface_id: id });
         }
-        // The worker uses another connection; these releases must reach the compositor first.
+        // Also fence layers destroyed earlier in this dispatch (e.g. the session menu).
         conn.display().sync(&self.qh, InputRelease::Lock);
-        true
     }
 
     pub fn wait_for_switcher_release(&self, conn: &Connection, address: String) {
@@ -956,6 +953,14 @@ impl UiState {
             .is_some_and(|s| s.spec.keyboard_interactivity != KeyboardMode::None)
     }
 
+    fn surface_accepts_ime(&self, obj_id: &ObjectId) -> bool {
+        self.surface_accepts_keyboard(obj_id)
+            && self
+                .surface_key_by_obj
+                .get(obj_id)
+                .is_some_and(|id| !RAW_KEYBOARD_MODALS.contains(&id.as_str()))
+    }
+
     fn enable_ime(&self) {
         if let Some(ref ti) = self.text_input {
             let (rx, ry, rw, rh) = self
@@ -1025,12 +1030,13 @@ impl UiState {
             .keyboard_surface
             .as_ref()
             .and_then(|id| self.surface_key_by_obj.get(id));
-        // A focus handoff must not lose Escape; never route credential input without enter.
+        // During a focus handoff, allow Escape (but never text) to dismiss a new modal.
         let surface_id = if pressed && event.keysym == Keysym::Escape {
-            self.surfaces
-                .get("polkit:modal")
-                .map(|s| &s.spec.id)
-                .or(surface_id)
+            surface_id.or_else(|| {
+                RAW_KEYBOARD_MODALS
+                    .iter()
+                    .find_map(|id| self.surfaces.get(*id).map(|s| &s.spec.id))
+            })
         } else {
             surface_id
         };
@@ -1481,7 +1487,7 @@ impl KeyboardHandler for UiState {
         self.keyboard_surface = Some(obj_id.clone());
         let accepts_kb = self.surface_accepts_keyboard(&obj_id);
         // Only enable zwp_text_input_v3 once the compositor has sent text_input.enter on this surface.
-        if self.ime_surface.as_ref() == Some(&obj_id) && accepts_kb {
+        if self.ime_surface.as_ref() == Some(&obj_id) && self.surface_accepts_ime(&obj_id) {
             self.enable_ime();
             let _ = conn.flush();
         }
@@ -1543,7 +1549,13 @@ impl KeyboardHandler for UiState {
         _serial: u32,
         event: SctkKeyEvent,
     ) {
-        self.emit_key(event, true);
+        if event.keysym != Keysym::Escape
+            || !RAW_KEYBOARD_MODALS
+                .iter()
+                .any(|id| self.surfaces.contains_key(*id))
+        {
+            self.emit_key(event, true);
+        }
     }
 
     fn release_key(
@@ -1888,7 +1900,7 @@ impl Dispatch<ZwpTextInputV3, ()> for UiState {
             zwp_text_input_v3::Event::Enter { surface } => {
                 let obj_id = surface.id();
                 state.ime_surface = Some(obj_id.clone());
-                if state.surface_accepts_keyboard(&obj_id) {
+                if state.surface_accepts_ime(&obj_id) {
                     state.enable_ime();
                     let _ = conn.flush();
                 }
