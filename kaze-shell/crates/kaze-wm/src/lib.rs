@@ -36,6 +36,7 @@ pub enum Update {
     KeyboardLayout(String),
     DeviceKeyboardLayout { keyboard: String, layout: String },
     LockKeysChanged,
+    ShiftKey { right: bool, pressed: bool },
     Overview(bool),
     Screencast(bool),
     ConfigReloaded,

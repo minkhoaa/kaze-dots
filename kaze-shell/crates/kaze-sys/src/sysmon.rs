@@ -55,6 +55,8 @@ pub async fn run_sysmon_task(
         let _ = event_tx.send(SystemEvent::SysmonUpdated(snap));
 
         tokio::select! {
+            // Stop before sampling again if the last subscriber left at the tick boundary.
+            biased;
             maybe_count = cmd_rx.recv() => {
                 match maybe_count {
                     Some(count) => {

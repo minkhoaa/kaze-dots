@@ -916,17 +916,16 @@ impl Daemon {
             }
         }
         self.execute_actions(actions);
+        if !matches!(event, SystemEvent::ControlCenterChanged(_))
+            && self.state.cc_open != prev_cc_open
+        {
+            self.dispatch_system_event(SystemEvent::ControlCenterChanged(self.state.cc_open));
+        }
         if !dirty.is_empty() {
             self.sync_ui_surfaces(dirty);
         }
         if wallpaper_updated_palette {
             self.dispatch_system_event(SystemEvent::ThemeChanged(self.state.theme_mode));
-        }
-
-        if !matches!(event, SystemEvent::ControlCenterChanged(_))
-            && self.state.cc_open != prev_cc_open
-        {
-            self.dispatch_system_event(SystemEvent::ControlCenterChanged(self.state.cc_open));
         }
 
         if !matches!(event, SystemEvent::NotificationsCountChanged(_))
@@ -1947,11 +1946,12 @@ impl Daemon {
             actions.extend(ctx.actions);
         }
         self.execute_actions(actions);
+        if self.state.cc_open != prev_cc_open {
+            // Commit auto-layer elevations before mapping the keyboard-focusable popover.
+            self.dispatch_system_event(SystemEvent::ControlCenterChanged(self.state.cc_open));
+        }
         if !dirty.is_empty() {
             self.sync_ui_surfaces(dirty);
-        }
-        if self.state.cc_open != prev_cc_open {
-            self.dispatch_system_event(SystemEvent::ControlCenterChanged(self.state.cc_open));
         }
     }
 
@@ -3010,13 +3010,13 @@ impl Daemon {
                     }
                 }
                 self.execute_actions(actions);
-                if !dirty.is_empty() {
-                    self.sync_ui_surfaces(dirty);
-                }
                 if self.state.cc_open != prev_cc_open {
                     self.dispatch_system_event(SystemEvent::ControlCenterChanged(
                         self.state.cc_open,
                     ));
+                }
+                if !dirty.is_empty() {
+                    self.sync_ui_surfaces(dirty);
                 }
                 handled_resp
                     .unwrap_or_else(|| IpcResponse::err(format!("unknown command '{}'", req.cmd)))
@@ -3408,8 +3408,24 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
             let dispatched = queue.dispatch_pending(&mut daemon.ui)?;
             daemon.pump_clipboard_pipes();
             let events = daemon.ui.drain_events();
-            for ev in events {
-                daemon.dispatch_system_event(ev);
+            for mut ev in events {
+                if matches!(&ev, SystemEvent::PointerScroll { surface_id, .. } if surface_id.starts_with("bar:"))
+                    && daemon.wm.connected
+                    && daemon.wm.backend.kind() == kaze_wm::Kind::Hyprland
+                    && !daemon.ui.has_keyboard_focus()
+                {
+                    // Let socket2 deliver pending modifier transitions from the same input batch.
+                    daemon.loop_handle.insert_idle(move |daemon| {
+                        if let SystemEvent::PointerScroll { modifiers, .. } = &mut ev {
+                            if let Some(shift) = daemon.wm.pointer_shift() {
+                                modifiers.shift = shift;
+                            }
+                        }
+                        daemon.dispatch_system_event(ev);
+                    });
+                } else {
+                    daemon.dispatch_system_event(ev);
+                }
             }
             let _ = daemon.wayland_conn.flush();
             Ok(dispatched)

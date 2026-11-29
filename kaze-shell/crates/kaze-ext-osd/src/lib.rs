@@ -321,7 +321,7 @@ mod tests {
     use kaze_core::{AudioState, Config};
 
     #[test]
-    fn osd_starts_hidden_shows_on_volume_change_and_drops_surface_on_timer() {
+    fn volume_burst_resets_timer_on_one_surface_then_dismisses() {
         let mut state = AppState::new(Config::default());
         let mut ext = OsdExtension::new();
         {
@@ -330,17 +330,25 @@ mod tests {
         }
         assert!(ext.surfaces().is_empty());
 
-        let audio = AudioState {
-            available: true,
-            volume_pct: 65,
-            muted: false,
-            mic_muted: false,
-            sink_name: "default".into(),
-            source_name: String::new(),
-            ..AudioState::default()
-        };
-        state.audio = audio.clone();
-        {
+        for (volume_pct, muted) in [
+            (0, false),
+            (50, false),
+            (100, false),
+            (100, true),
+            (100, false),
+            (25, false),
+            (75, false),
+            (40, false),
+            (60, false),
+        ] {
+            let audio = AudioState {
+                available: true,
+                volume_pct,
+                muted,
+                sink_name: "default".into(),
+                ..AudioState::default()
+            };
+            state.audio = audio.clone();
             let mut ctx = ShellContext::new(&mut state);
             let dirty = ext.on_event(
                 &SystemEvent::AudioChanged {
@@ -354,11 +362,12 @@ mod tests {
                 ctx.actions.as_slice(),
                 [ShellAction::ScheduleTimer { id, after_ms: 1500 }] if id == OSD_TIMER_ID
             ));
+            let specs = ext.surfaces();
+            assert_eq!(specs.len(), 1);
+            assert_eq!(specs[0].id, "osd:main");
+            assert_eq!(specs[0].namespace, "kaze-osd");
+            assert_eq!(specs[0].layer, Layer::Overlay);
         }
-        let specs = ext.surfaces();
-        assert_eq!(specs.len(), 1);
-        assert_eq!(specs[0].namespace, "kaze-osd");
-        assert_eq!(specs[0].layer, Layer::Overlay);
 
         {
             let mut ctx = ShellContext::new(&mut state);

@@ -699,6 +699,7 @@ impl KazeExtension for BarExtension {
                 self.rebuild(ctx.state);
                 DirtyFlags::BAR
             }
+            SystemEvent::SysmonUpdated(_) if !self.subscribed_sysmon => DirtyFlags::NONE,
             SystemEvent::CompositorConnectionChanged { .. }
             | SystemEvent::ClockTick(_)
             | SystemEvent::NetworkChanged(_)
@@ -3031,17 +3032,22 @@ mod tests {
             }]
         );
 
-        ctx.actions.clear();
-        ext.on_event(
-            &SystemEvent::PointerScroll {
-                surface_id: "bar:Virtual-1".into(),
-                target_id: "vol".into(),
-                delta_y: -1.0,
-                modifiers: KeyModifiers::default(),
-            },
-            &mut ctx,
-        );
-        assert_eq!(ctx.actions, vec![ShellAction::AudioStepVolume(5)]);
+        for (shift, delta_y, step) in [(false, -1.0, 5), (true, -1.0, 1), (true, 1.0, -1)] {
+            ctx.actions.clear();
+            ext.on_event(
+                &SystemEvent::PointerScroll {
+                    surface_id: "bar:Virtual-1".into(),
+                    target_id: "vol".into(),
+                    delta_y,
+                    modifiers: KeyModifiers {
+                        shift,
+                        ..Default::default()
+                    },
+                },
+                &mut ctx,
+            );
+            assert_eq!(ctx.actions, vec![ShellAction::AudioStepVolume(step)]);
+        }
 
         ctx.actions.clear();
         ext.on_event(
@@ -3078,6 +3084,89 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(ctx.actions, [ShellAction::SettingsOpen("bar".into())]);
+    }
+
+    #[test]
+    fn right_clock_on_stretched_top_bar_opens_calendar() {
+        let cfg = Config::parse_toml(
+            r#"
+            [[bar.bars]]
+            id = "bar-top"
+            monitor = "Virtual-1"
+            position = "top"
+            layer = "auto"
+            widgets_right = ["clock-utc", "clock-local"]
+            [[bar.bars]]
+            id = "bar-bottom"
+            monitor = "Virtual-1"
+            position = "bottom"
+            [[bar.bars]]
+            id = "bar-left"
+            monitor = "Virtual-1"
+            position = "left"
+            [[bar.bars]]
+            id = "bar-right"
+            monitor = "Virtual-1"
+            position = "right"
+            [[bar.bars]]
+            id = "bar-v2"
+            monitor = "Virtual-2"
+            position = "top"
+            [widgets.clock-utc]
+            type = "clock"
+            timezone = "UTC"
+            [widgets.clock-local]
+            type = "clock"
+            "#,
+        )
+        .expect("bar config");
+        let mut state = AppState::new(cfg);
+        for name in ["Virtual-1", "Virtual-2"] {
+            state.outputs.insert(name.into(), virtual_out(name));
+        }
+        let id = "bar:bar-top:Virtual-1";
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = BarExtension::new();
+        ext.on_init(&mut ctx);
+        ext.on_event(
+            &SystemEvent::SurfaceResized {
+                surface_id: id.into(),
+                width: 1904,
+                height: 42,
+            },
+            &mut ctx,
+        );
+        let specs = ext.surfaces();
+        assert_eq!(specs.len(), 5);
+        assert!(specs.iter().all(|s| s.layer == Layer::Top));
+        let top = specs.iter().find(|s| s.id == id).expect("top bar");
+        assert_eq!(top.namespace, "kaze-bar-bar-top-Virtual-1");
+        let hit = top
+            .hit_targets
+            .iter()
+            .find(|hit| hit.rect.contains(1880.0, 21.0))
+            .expect("right clock hit");
+        assert_eq!(hit.id, "widget:clock-local");
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: id.into(),
+                target_id: hit.id.clone(),
+                button: PointerButton::Left,
+            },
+            &mut ctx,
+        );
+        assert_eq!(
+            ctx.actions,
+            [ShellAction::InvokeCommand {
+                cmd: "cc-open".into(),
+                args: vec!["calendar".into(), "Virtual-1".into()]
+            }]
+        );
+        for (open, layer) in [(true, Layer::Overlay), (false, Layer::Top)] {
+            ctx.state.cc_open = open;
+            ext.on_event(&SystemEvent::ControlCenterChanged(open), &mut ctx);
+            assert!(ext.surfaces().iter().all(|s| s.layer == layer));
+        }
     }
 
     #[test]

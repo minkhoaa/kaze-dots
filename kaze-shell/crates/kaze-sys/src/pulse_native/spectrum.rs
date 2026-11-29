@@ -357,7 +357,13 @@ mod tests {
     #[ignore = "requires a private PipeWire server playing a tone on its default sink"]
     async fn private_pipewire() -> io::Result<()> {
         let path = pulse_socket_path().expect("private Pulse socket");
-        let (audio, ..) = PulseConn::connect_at(&path).await?.fetch_state().await?;
+        let (audio, ..) = tokio::time::timeout(super::super::REQUEST_TIMEOUT, async {
+            PulseConn::connect_at(&path)
+                .await?
+                .fetch_state(|_, _, _| {})
+                .await
+        })
+        .await??;
         assert!(audio.available);
         let source = format!("{}.monitor", audio.sink_name);
         let (conn, channel) =

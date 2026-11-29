@@ -192,10 +192,26 @@ impl CanvasExtension {
         state
             .windows
             .iter()
-            .filter(|w| w.fullscreen && !w.monitor.is_empty())
             .filter(|w| {
+                let Some(out) = state.outputs.get(&w.monitor) else {
+                    return false;
+                };
+                let focused = state.active_window_address.as_deref() == Some(w.address.as_str());
                 let active = state.active_workspace_for_output(&w.monitor);
-                active <= 0 || w.workspace_id <= 0 || w.workspace_id == active
+                // The active window can already cover the desktop before fullscreen metadata settles.
+                let covers_output = focused
+                    && out.width > 0
+                    && out.height > 0
+                    && w.x <= out.x
+                    && w.y <= out.y
+                    && w.x.saturating_add(w.w) >= out.x.saturating_add(out.width)
+                    && w.y.saturating_add(w.h) >= out.y.saturating_add(out.height);
+                covers_output
+                    || (w.fullscreen
+                        && (focused
+                            || active <= 0
+                            || w.workspace_id <= 0
+                            || w.workspace_id == active))
             })
             .map(|w| w.monitor.clone())
             .collect()
@@ -1880,18 +1896,21 @@ mod tests {
 
         {
             let mut ctx = ShellContext::new(&mut state);
-            let fullscreen = kaze_core::WindowGeometry {
-                fullscreen: true,
+            let mut fullscreen = kaze_core::WindowGeometry {
+                address: "probe".into(),
                 monitor: "DP-1".into(),
                 workspace_id: 1,
+                w: 1920,
+                h: 1080,
                 ..Default::default()
             };
+            ctx.state.active_window_address = Some(fullscreen.address.clone());
             ctx.state.windows = vec![fullscreen.clone()];
             ext.on_event(
                 &SystemEvent::WindowsUpdated {
-                    windows: vec![fullscreen],
-                    active_address: None,
-                    fullscreen_outputs: vec!["DP-1".into()],
+                    windows: vec![fullscreen.clone()],
+                    active_address: ctx.state.active_window_address.clone(),
+                    fullscreen_outputs: vec![],
                 },
                 &mut ctx,
             );
@@ -1909,6 +1928,15 @@ mod tests {
                 } if owner == "canvas"
             )));
             ctx.actions.clear();
+            assert_eq!(
+                ext.on_event(&SystemEvent::SysmonUpdated(Default::default()), &mut ctx),
+                DirtyFlags::NONE
+            );
+            assert!(ctx.actions.is_empty());
+
+            fullscreen.fullscreen = true;
+            ctx.state.windows = vec![fullscreen];
+            ctx.state.active_window_address = None;
             ctx.state.monitors[0].active_workspace_id = 2;
             ext.on_event(
                 &SystemEvent::WorkspaceChanged {

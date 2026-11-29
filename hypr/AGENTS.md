@@ -20,6 +20,7 @@
   creating `kaze-share` must not prompt the user to configure a physical monitor.
 - Define bindings in the [shared binding data](../lua/kaze/keybinds_data.lua) so the compositor and
   [key lookup](../bin/kaze-keys) agree. Map their actions to `hl` dispatchers in [keybinds.lua](keybinds.lua).
+  Keep the lock-key and Shift socket2 bindings non-consuming so applications still receive those keys.
 - Keep `kaze-shell-no-anim` in [rules.lua](rules.lua) matched to the shell's animated layer namespaces.
   The shell drives its own frames. Overview integrations can emit custom socket2 events
   with payloads `kaze-overview:on` and `kaze-overview:off` for the backdrop.

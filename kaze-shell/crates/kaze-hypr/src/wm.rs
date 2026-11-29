@@ -171,16 +171,19 @@ impl EventStream for HyprEventStream {
                 HyprEvent::ActiveLayout { keyboard, layout } => {
                     updates.push(Update::DeviceKeyboardLayout { keyboard, layout });
                 }
-                HyprEvent::Other { kind, data } if kind == "custom" => {
-                    if data == "kaze-overview:on" {
-                        updates.push(Update::Overview(true));
+                HyprEvent::Other { kind, data } if kind == "custom" => match data.as_str() {
+                    "kaze-overview:on" => updates.push(Update::Overview(true)),
+                    "kaze-overview:off" => updates.push(Update::Overview(false)),
+                    "kaze-lock-keys" => updates.push(Update::LockKeysChanged),
+                    "kaze-shift:1:down" | "kaze-shift:1:up" | "kaze-shift:2:down"
+                    | "kaze-shift:2:up" => {
+                        updates.push(Update::ShiftKey {
+                            right: data.starts_with("kaze-shift:2:"),
+                            pressed: data.ends_with(":down"),
+                        });
                     }
-                    if data == "kaze-overview:off" {
-                        updates.push(Update::Overview(false));
-                    } else if data == "kaze-lock-keys" {
-                        updates.push(Update::LockKeysChanged);
-                    }
-                }
+                    _ => {}
+                },
                 HyprEvent::ConfigReloaded => updates.push(Update::ConfigReloaded),
                 HyprEvent::Screencast { active, .. } => updates.push(Update::Screencast(active)),
                 _ => {}
@@ -216,10 +219,20 @@ mod tests {
         assert!(matches!(EventStream::read_events(&mut stream)?.as_deref(),
             Some([Update::Resync, Update::DeviceKeyboardLayout { keyboard: qemu, layout: blank }, Update::DeviceKeyboardLayout { keyboard: at, layout: name }, Update::LockKeysChanged, Update::WindowGeometrySettling])
             if qemu == "qemu-virtual" && blank.is_empty() && at == "at-translated-set-2-keyboard" && name == "English (US, intl.)"));
-        writer.write_all(b"resizewindow>>abc\nactivewindowv2>>abc\nfullscreen>>1\n")?;
+        writer.write_all(b"custom>>kaze-shift:1:down\ncustom>>kaze-shift:2:up\nresizewindow>>abc\nactivewindowv2>>abc\nfullscreen>>1\n")?;
         assert!(matches!(
             EventStream::read_events(&mut stream)?.as_deref(),
-            Some([Update::Windows])
+            Some([
+                Update::ShiftKey {
+                    right: false,
+                    pressed: true
+                },
+                Update::ShiftKey {
+                    right: true,
+                    pressed: false
+                },
+                Update::Windows
+            ])
         ));
         writer.write_all(b"openwindow>>abc,1,example,title\nchangefloatingmode>>abc,1\n")?;
         assert!(matches!(

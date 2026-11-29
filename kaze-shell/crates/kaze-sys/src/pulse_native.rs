@@ -455,7 +455,9 @@ impl PulseConn {
         build_body(&mut w);
         self.send_packet(&w.finish()).await?;
 
-        for _ in 0..64 {
+        // A burst of subscription frames must not exhaust a reply's budget.
+        // Callers bound the request by time, not by the number of unrelated frames.
+        loop {
             let pkt = self.read_packet().await?;
             let mut r = TagReader::new(&pkt);
             let Some(opcode) = r.read_u32() else {
@@ -486,10 +488,6 @@ impl PulseConn {
                 }
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "missing pulse reply for tag",
-        ))
     }
 
     async fn handshake(&mut self) -> io::Result<()> {
@@ -631,7 +629,10 @@ impl PulseConn {
         Ok(())
     }
 
-    async fn fetch_state(&mut self) -> io::Result<(AudioState, usize, Vec<String>)> {
+    async fn fetch_state(
+        &mut self,
+        mut on_sink: impl FnMut(&str, u8, bool),
+    ) -> io::Result<(AudioState, usize, Vec<String>)> {
         let (default_sink, source_name) = self.get_server_defaults().await?;
         let mut sink = if default_sink.is_empty() {
             None
@@ -643,10 +644,16 @@ impl PulseConn {
         if sink.is_none() && default_sink != "@DEFAULT_SINK@" {
             sink = allow_missing(self.get_sink_info("@DEFAULT_SINK@").await)?;
         }
+        if let Some((_, name, cvol, muted)) = &sink {
+            on_sink(name, volume_to_pct(cvol), *muted);
+        }
         let mut sinks = parse_device_list(&self.list(PA_COMMAND_GET_SINK_INFO_LIST).await?, "");
         if let (None, [device]) = (&sink, sinks.as_slice()) {
             if device.name != default_sink {
                 sink = allow_missing(self.get_sink_info(&device.name).await)?;
+                if let Some((_, name, cvol, muted)) = &sink {
+                    on_sink(name, volume_to_pct(cvol), *muted);
+                }
             }
         }
         let (_, sink_name, cvol, muted) = sink.unwrap_or_default();
@@ -981,7 +988,7 @@ async fn observe_audio(
         let listener = socket_identity(socket);
         let connection = tokio::time::timeout(REQUEST_TIMEOUT, async {
             let mut conn = PulseConn::connect_at(socket).await?;
-            let initial = conn.fetch_state().await?;
+            let initial = conn.fetch_state(|_, _, _| {}).await?;
             Ok::<_, io::Error>((conn, initial))
         })
         .await;
@@ -1016,7 +1023,24 @@ async fn observe_audio(
                             Err(_) => break,
                             Ok(true) => conn.state_changed = false,
                         }
-                        let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
+                        let fetch = conn.fetch_state(|name, volume, muted| {
+                            // Publish the sampled default sink without waiting for stream/device lists.
+                            if last_state.available && name == last_state.sink_name
+                                && (last_state.volume_pct != volume || last_state.muted != muted)
+                            {
+                                last_state.volume_pct = volume;
+                                last_state.muted = muted;
+                                if let Some(sink) = last_state.sinks.iter_mut().find(|s| s.is_default) {
+                                    sink.volume_pct = volume;
+                                    sink.muted = muted;
+                                }
+                                let _ = event_tx.send(SystemEvent::AudioChanged {
+                                    trigger_osd: volume_osd(&mut last_volume, &last_state),
+                                    state: last_state.clone(),
+                                });
+                            }
+                        });
+                        let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, fetch).await else { break; };
                         sink_channels = ch;
                         let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
                         spectrum.set_sink(Some(&st), &event_tx);
@@ -1085,7 +1109,7 @@ async fn observe_audio(
                         {
                             break;
                         }
-                        let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state()).await else { break; };
+                        let Ok(Ok((st, ch, mic_apps))) = tokio::time::timeout(REQUEST_TIMEOUT, conn.fetch_state(|_, _, _| {})).await else { break; };
                         sink_channels = ch;
                         let _ = privacy_tx.send(PrivacyUpdate::PulseMicApps(mic_apps));
                         spectrum.set_sink(Some(&st), &event_tx);
@@ -1229,6 +1253,7 @@ mod tests {
 
     enum SinkChange {
         Volume(u8),
+        BurstOnQuery(oneshot::Receiver<()>),
         Remove,
         New { index: u32, volume: u8 },
         TerminateOnList,
@@ -1246,6 +1271,8 @@ mod tests {
         let mut sink = Some((index, volume));
         let mut default = "test-sink";
         let mut terminated = false;
+        let mut burst = None;
+        let mut hold_list = None;
         loop {
             let (cmd, tag, name) = tokio::select! {
                 result = conn.read_packet() => {
@@ -1265,6 +1292,12 @@ mod tests {
                             let (index, volume) = sink.as_mut().expect("live sink");
                             *volume = pct;
                             (0x10, *index) // sink CHANGE
+                        }
+                        SinkChange::BurstOnQuery(release) => {
+                            burst = Some(release);
+                            let (index, volume) = sink.as_mut().expect("live sink");
+                            *volume = 0;
+                            (0x10, *index)
                         }
                         SinkChange::Remove => (0x20, sink.take().expect("old sink").0),
                         SinkChange::New { index, volume } => {
@@ -1353,6 +1386,33 @@ mod tests {
                 }
                 24 | 30 | 32 => {}
                 _ => panic!("unexpected test command {cmd}"),
+            }
+            if cmd == PA_COMMAND_GET_SINK_INFO {
+                if let Some(release) = burst.take() {
+                    // Arrive while the client is still waiting for the now-stale sink reply.
+                    let (index, volume) = sink.as_mut().expect("live sink");
+                    for pct in [50, 100, 25, 75, 40, 60] {
+                        *volume = pct;
+                        for _ in 0..12 {
+                            let mut event = TagWriter::default();
+                            for field in [PA_COMMAND_SUBSCRIBE_EVENT, u32::MAX, 0x10, *index] {
+                                event.put_u32(field);
+                            }
+                            conn.send_packet(&event.finish())
+                                .await
+                                .expect("interleaved change");
+                        }
+                    }
+                    hold_list = Some((false, release));
+                }
+            } else if cmd == PA_COMMAND_GET_SINK_INFO_LIST {
+                match hold_list.take() {
+                    Some((false, release)) => hold_list = Some((true, release)),
+                    Some((true, release)) => {
+                        release.await.expect("test releases delayed list");
+                    }
+                    None => {}
+                }
             }
             if conn.send_packet(&w.finish()).await.is_err() {
                 break;
@@ -1466,6 +1526,24 @@ mod tests {
             .expect("change re-indexed sink");
         let (next, osd) = audio_event(&ev_rx).await;
         assert_eq!((next.volume_pct, osd), (55, Some(OsdKind::Volume)));
+
+        let (release, held) = oneshot::channel();
+        changes
+            .send(SinkChange::BurstOnQuery(held))
+            .expect("burst sink changes");
+        let (first, osd) = audio_event(&ev_rx).await;
+        assert_eq!((first.volume_pct, osd), (0, Some(OsdKind::Volume)));
+        loop {
+            let (state, osd) = audio_event(&ev_rx).await;
+            assert!(state.available, "burst must not break the subscription");
+            if state.volume_pct == 60 {
+                assert_eq!(osd, Some(OsdKind::Volume));
+                break;
+            }
+        }
+        release
+            .send(())
+            .expect("release final topology reply after OSD");
 
         changes
             .send(SinkChange::TerminateOnList)

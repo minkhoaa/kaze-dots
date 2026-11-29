@@ -77,6 +77,14 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
 
         assert_eq(by_chord["SUPER + SPACE"].cmd, "kaze-shell msg launcher-toggle")
         assert_eq(by_chord["SUPER + SUPER_L"].release, true)
+        for side, chord in ipairs({ "Shift_L", "Shift_R" }) do
+            for _, released in ipairs({ false, true }) do
+                local bind = by_chord[released and ("SHIFT + " .. chord) or chord]
+                assert_eq(bind.release, released)
+                assert_eq(bind.args.event, "kaze-shift:" .. side .. (released and ":up" or ":down"))
+                assert_true(bind.non_consuming and bind.ignore_mods)
+            end
+        end
         assert_eq(by_chord["SUPER + A"].cmd, "kaze-shell msg cc-toggle")
         assert_eq(by_chord["SUPER + N"].cmd, "kaze-shell msg cc-toggle")
         assert_eq(by_chord["SUPER + I"].cmd, "kaze-shell msg cc-toggle")

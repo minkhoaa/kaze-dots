@@ -37,6 +37,8 @@
   native PipeWire registry and later sink additions trigger fresh Pulse subscriptions. If the advertised
   default is temporarily missing, try Pulse's default alias, then a sole sink. Keep the last known
   volume for the same sink across reconnects so a change in the recovered snapshot can trigger the OSD.
+  Publish a changed default-sink sample before waiting for the remaining Pulse lists; notifications
+  seen during a tagged request keep the snapshot dirty for the next read.
 - [Weather](crates/kaze-sys/src/weather.rs) and [calendar](crates/kaze-sys/src/calendar.rs) use the
   existing system-service runtime. Calendar source lists enable it unless `[calendar].enabled` is
   explicitly false. Optional `ca_cert`, `client_cert` and `client_key` configure verified TLS for
@@ -68,13 +70,16 @@
   Explicit `[[bar.bars]]` instances keep their own edges and slots across layout presets; slot aliases
   (`widgets_left`, `widgets_center`, `widgets_right`) normalize per config layer before merging.
   Named clocks open Calendar on their bar's output; the default notification slot toggles DND.
-  `layer = "auto"` returns to Top after its popover closes. For multi-bar layouts, horizontal
+  Commit `layer = "auto"` elevations before mapping the Control Center; closing it returns them to
+  Top. Shift-scroll falls back to Hyprland's Shift transitions when the shell has no keyboard focus.
+  For multi-bar layouts, horizontal
   bars own the corners. Reflow stretched bars to the compositor-configured length before
   painting or hit testing. Middle-click a bar or widget to open Settings.
   Even the stock Swiss text bar renders individual tray items, with separate SNI click targets.
 - Canvas edit fits the compositor-configured logical layer size and takes exclusive keyboard input.
   Return or Done unmaps the edit layers and saves through the Layer 2 settings transaction;
-  Escape, lock or sleep discard uncommitted changes.
+  Escape, lock or sleep discard uncommitted changes. Occluded desktops unmap and unsubscribe from
+  sysmon when no other canvas widget needs it; minute ticks do not redraw hidden canvas surfaces.
 - `kaze-share` keeps a flush, non-exclusive bar unless hidden with `bar-hide kaze-share`.
   Do not attach wallpaper, Island, dock or corner surfaces to that output; shell capture still excludes it.
 - Align visible `%S`, `%T` and `%r` clocks to second boundaries; otherwise use the shared minute clock.

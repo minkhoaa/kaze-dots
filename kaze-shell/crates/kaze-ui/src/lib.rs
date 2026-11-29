@@ -942,6 +942,10 @@ impl UiState {
             .unwrap_or(DEFAULT_REFRESH_MHZ)
     }
 
+    pub fn has_keyboard_focus(&self) -> bool {
+        self.keyboard_surface.is_some()
+    }
+
     fn surface_accepts_keyboard(&self, obj_id: &ObjectId) -> bool {
         self.surface_key_by_obj
             .get(obj_id)
@@ -1461,6 +1465,7 @@ impl SeatHandler for UiState {
                 keyboard.release();
             }
             self.keyboard_surface = None;
+            self.modifiers = KeyModifiers::default();
             self.disable_ime();
         }
     }

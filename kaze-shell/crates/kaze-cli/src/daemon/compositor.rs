@@ -18,6 +18,7 @@ pub(super) struct WmRuntime {
     backoff: ReconnectBackoff,
     native: Option<Snapshot>,
     keyboard_layouts: HashMap<String, String>,
+    shift_keys: [Option<bool>; 2],
 }
 
 impl WmRuntime {
@@ -36,7 +37,15 @@ impl WmRuntime {
             backoff: ReconnectBackoff::default(),
             native: None,
             keyboard_layouts: HashMap::new(),
+            shift_keys: [None; 2],
         }
+    }
+
+    pub fn pointer_shift(&self) -> Option<bool> {
+        self.shift_keys
+            .into_iter()
+            .flatten()
+            .reduce(|left, right| left || right)
     }
 }
 
@@ -105,6 +114,7 @@ impl Daemon {
     fn compositor_disconnected(&mut self) {
         self.wm.connected = false;
         self.wm.native = None;
+        self.wm.shift_keys = [None; 2];
         for (id, _) in DOCK_SETTLE_TIMERS {
             self.cancel_named_timer(id);
         }
@@ -278,13 +288,19 @@ impl Daemon {
                     }
                 }
                 Update::LockKeysChanged => self.sync_wm_lock_keys(),
+                Update::ShiftKey { right, pressed } => {
+                    self.wm.shift_keys[usize::from(right)] = Some(pressed);
+                }
                 Update::Overview(open) => self.set_overview_backdrop(open),
                 Update::Screencast(active) => {
                     if let Some(sys) = &self.sys {
                         sys.send(kaze_sys::SysCommand::HyprScreencastUpdate(active));
                     }
                 }
-                Update::ConfigReloaded => config = true,
+                Update::ConfigReloaded => {
+                    self.wm.shift_keys = [None; 2];
+                    config = true;
+                }
             }
         }
         if let Some(raw) = layout_change {

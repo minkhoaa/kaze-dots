@@ -912,6 +912,18 @@ function M.build(cfg)
         }
     end
 
+    -- A pointer-only layer may not receive wl_keyboard modifier updates.
+    for side, chord in ipairs({ "Shift_L", "Shift_R" }) do
+        for _, release in ipairs({ false, true }) do
+            entries[#entries + 1] = {
+                group = "Desktop", chord = release and ("SHIFT + " .. chord) or chord,
+                display = false, desc = "Track Shift for shell scrolling",
+                kind = "event", args = { event = "kaze-shift:" .. side .. (release and ":up" or ":down") },
+                release = release, non_consuming = true, ignore_mods = true, locked = true,
+            }
+        end
+    end
+
     return entries
 end
 

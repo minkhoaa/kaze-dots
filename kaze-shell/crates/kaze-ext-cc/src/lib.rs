@@ -1050,6 +1050,20 @@ mod tests {
                 .count(),
             1
         );
+        ext.on_event(
+            &SystemEvent::KeyInput {
+                surface_id: SURFACE_ID.into(),
+                key: kaze_core::KeyEvent {
+                    keysym: KEY_ESCAPE,
+                    utf8: None,
+                    modifiers: Default::default(),
+                    pressed: true,
+                },
+            },
+            &mut ctx,
+        );
+        assert!(!ctx.state.cc_open);
+        assert!(ext.surfaces().is_empty());
     }
 
     #[test]
