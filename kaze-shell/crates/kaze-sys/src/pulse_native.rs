@@ -590,7 +590,10 @@ impl PulseConn {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid server info"))
     }
 
-    async fn get_sink_info(&mut self, sink_name: &str) -> io::Result<(u32, Vec<u32>, bool)> {
+    async fn get_sink_info(
+        &mut self,
+        sink_name: &str,
+    ) -> io::Result<(u32, String, Vec<u32>, bool)> {
         let body = self
             .call(PA_COMMAND_GET_SINK_INFO, |w| {
                 w.put_u32(PA_INVALID_INDEX);
@@ -601,7 +604,10 @@ impl PulseConn {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid sink info"))
     }
 
-    async fn get_source_info(&mut self, source_name: &str) -> io::Result<(u32, Vec<u32>, bool)> {
+    async fn get_source_info(
+        &mut self,
+        source_name: &str,
+    ) -> io::Result<(u32, String, Vec<u32>, bool)> {
         let body = self
             .call(PA_COMMAND_GET_SOURCE_INFO, |w| {
                 w.put_u32(PA_INVALID_INDEX);
@@ -646,23 +652,20 @@ impl PulseConn {
     }
 
     async fn fetch_state(&mut self) -> io::Result<(AudioState, usize, Vec<String>)> {
-        let (sink_name, source_name) = self.get_server_defaults().await?;
-        let mut channels = 2usize;
-        let (volume_pct, muted) = if !sink_name.is_empty() {
-            match self.get_sink_info(&sink_name).await {
-                Ok((_idx, cvol, m)) => {
-                    channels = cvol.len().max(1);
-                    (volume_to_pct(&cvol), m)
-                }
-                Err(_) => (0, false),
-            }
+        let (default_sink, source_name) = self.get_server_defaults().await?;
+        // PipeWire may advertise @DEFAULT_SINK@ rather than a node name. Only a
+        // resolved sink name can be used to address its monitor source.
+        let (_, sink_name, cvol, muted) = if default_sink.is_empty() {
+            Default::default()
         } else {
-            (0, false)
+            self.get_sink_info(&default_sink).await.unwrap_or_default()
         };
+        let channels = cvol.len().max(1);
+        let volume_pct = volume_to_pct(&cvol);
         let mic_muted = if !source_name.is_empty() {
             self.get_source_info(&source_name)
                 .await
-                .map(|(_, _, m)| m)
+                .map(|(_, _, _, m)| m)
                 .unwrap_or(false)
         } else {
             false
@@ -863,17 +866,17 @@ fn parse_server_info(body: &[u8]) -> Option<(String, String)> {
     Some((default_sink, default_source))
 }
 
-fn parse_device_volume_mute(body: &[u8]) -> Option<(u32, Vec<u32>, bool)> {
+fn parse_device_volume_mute(body: &[u8]) -> Option<(u32, String, Vec<u32>, bool)> {
     let mut r = TagReader::new(body);
     let index = r.read_u32()?;
-    let _name = r.read_string()?;
+    let name = r.read_string()??;
     let _desc = r.read_string()?;
     r.skip_sample_spec()?;
     r.skip_channel_map()?;
     let _owner_module = r.read_u32()?;
     let cvol = r.read_cvolume()?;
     let mute = r.read_bool()?;
-    Some((index, cvol, mute))
+    Some((index, name, cvol, mute))
 }
 
 pub fn pulse_socket_path() -> Option<PathBuf> {
@@ -1372,10 +1375,10 @@ mod tests {
         sw.put_string("shell-bench");
         sw.buf.push(TAG_SAMPLE_SPEC);
         sw.buf.extend_from_slice(&[5, 2, 0, 0, 0xbb, 0x80]);
-        sw.put_string("alsa_output.default");
+        sw.put_string("@DEFAULT_SINK@");
         sw.put_string("alsa_input.default");
         let (sink, source) = parse_server_info(&sw.finish()).expect("server info");
-        assert_eq!(sink, "alsa_output.default");
+        assert_eq!(sink, "@DEFAULT_SINK@");
         assert_eq!(source, "alsa_input.default");
 
         let mut dw = TagWriter::default();
@@ -1389,7 +1392,8 @@ mod tests {
         dw.put_u32(0);
         dw.put_cvolume(&[pct_to_pa_volume(65), pct_to_pa_volume(65)]);
         dw.put_bool(true);
-        let (idx, vols, muted) = parse_device_volume_mute(&dw.finish()).expect("sink info");
+        let (idx, name, vols, muted) = parse_device_volume_mute(&dw.finish()).expect("sink info");
+        assert_eq!(name, "alsa_output.default");
         assert_eq!(idx, 42);
         assert_eq!(volume_to_pct(&vols), 65);
         assert!(muted);

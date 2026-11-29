@@ -348,6 +348,10 @@ function M.format_monitor(m)
     return string.format("%s  (%s, %s%s)", m.name, geom, state, tag)
 end
 
+function M.can_present_in_place(monitors, output)
+    return #monitors == 1 and output ~= nil and not output.disabled
+end
+
 -- Returns { eval_cmds = { "hl.monitor({ ... })", ... }, needs_reload = bool, summary = "...", target_ext = ... } or nil, err
 function M.plan(mode, monitors, opts)
     if type(monitors) ~= "table" or #monitors == 0 then
@@ -360,6 +364,13 @@ function M.plan(mode, monitors, opts)
     end
     if not internal then
         return nil, "no usable monitors detected"
+    end
+    if mode == "present" and M.can_present_in_place(monitors, internal)
+        and (not opts.target or opts.target == "" or opts.target == internal.name) then
+        return {
+            eval_cmds = {}, needs_reload = false,
+            summary = "Presenting on " .. internal.name, target_ext = internal.name,
+        }
     end
     local keep_kaze_share = has_kaze_share(virtuals)
 

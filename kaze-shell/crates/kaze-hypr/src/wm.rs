@@ -195,6 +195,43 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     #[test]
+    fn socket_events_forward_layout_lock_keys_and_floating_geometry_changes() -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("kaze-hypr-keyboard-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path)?;
+        let mut stream = HyprEventStream::connect(&path).expect("event stream");
+        let (mut writer, _) = listener.accept()?;
+        writer.write_all(b"activelayout>>keyboard,\nactivelayout>>keyboard, English (US, intl.) \ncustom>>kaze-lock-keys\nchangefloatingmode>>abc,1\n")?;
+        assert!(matches!(EventStream::read_events(&mut stream)?.as_deref(),
+            Some([Update::Resync, Update::KeyboardLayout(name), Update::LockKeysChanged])
+            if name == "English (US, intl.)"));
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn lock_key_snapshot_reads_the_main_keyboard() -> io::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("kaze-hypr-devices-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path)?;
+        let client = HyprClient::new(HyprPaths {
+            command_sock: path.clone(),
+            event_sock: path.clone(),
+        });
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let mut request = String::new();
+            stream.read_to_string(&mut request)?;
+            assert_eq!(request, "j/devices");
+            stream.write_all(br#"{"keyboards":[{"capsLock":false,"numLock":true},{"main":true,"capsLock":1,"numLock":false}]}"#)
+        });
+        assert_eq!(client.lock_keys(), Some((true, false)));
+        server.join().expect("mock socket server")?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
     fn window_focus_and_close_prefer_lua_and_fall_back_to_legacy_dispatch() -> io::Result<()> {
         let path =
             std::env::temp_dir().join(format!("kaze-hypr-actions-{}.sock", std::process::id()));

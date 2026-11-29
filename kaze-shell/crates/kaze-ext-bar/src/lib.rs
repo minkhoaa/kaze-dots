@@ -71,6 +71,7 @@ pub struct BarExtension {
     spectrum_fps: Option<u32>,
     subscribed_sysmon: bool,
     seconds_clock: bool,
+    lock_keys: (bool, bool, bool),
     scheduled_exec_timers: BTreeMap<String, u64>,
 }
 
@@ -94,6 +95,7 @@ impl BarExtension {
             spectrum_fps: None,
             subscribed_sysmon: false,
             seconds_clock: false,
+            lock_keys: (false, false, false),
             scheduled_exec_timers: BTreeMap::new(),
         }
     }
@@ -402,6 +404,8 @@ impl BarExtension {
     }
 
     fn rebuild(&mut self, state: &AppState) {
+        let keyboard = &state.keyboard;
+        self.lock_keys = (keyboard.caps_lock, keyboard.num_lock, keyboard.scroll_lock);
         self.cached_specs.clear();
         if !has_win_menu_actions(&state.capabilities) {
             self.win_menu = None;
@@ -619,6 +623,15 @@ impl KazeExtension for BarExtension {
                 } else {
                     DirtyFlags::NONE
                 }
+            }
+            SystemEvent::ModifiersChanged {
+                caps_lock,
+                num_lock,
+                scroll_lock,
+                ..
+            } if self.lock_keys != (*caps_lock, *num_lock, *scroll_lock) => {
+                self.rebuild(ctx.state);
+                DirtyFlags::BAR
             }
             SystemEvent::CompositorConnectionChanged { .. }
             | SystemEvent::ClockTick(_)
@@ -1005,17 +1018,18 @@ impl KazeExtension for BarExtension {
                     }
                     "media" => match button {
                         PointerButton::Left => {
-                            ctx.push_action(ShellAction::MediaCommand("PlayPause".into()));
+                            ctx.push_action(ShellAction::MediaCommand("play-pause".into()));
                         }
                         PointerButton::Right => {
-                            ctx.push_action(ShellAction::MediaCommand("Next".into()));
+                            ctx.push_action(ShellAction::MediaCommand("next".into()));
                         }
                         PointerButton::Middle => {}
                     },
                     "notifications" => match button {
-                        PointerButton::Left => {
-                            ctx.push_action(ShellAction::SetDnd(!ctx.state.dnd));
-                        }
+                        PointerButton::Left => ctx.push_action(ShellAction::InvokeCommand {
+                            cmd: "cc-open".into(),
+                            args: vec!["notifications".into()],
+                        }),
                         PointerButton::Right => {
                             ctx.push_action(ShellAction::ClearNotifications);
                         }
@@ -2991,7 +3005,7 @@ mod tests {
                 section_mode: "pills".into(),
                 start_slots: vec!["launcher".into()],
                 center_slots: vec!["clock-utc".into()],
-                end_slots: vec!["keyboard_layout".into(), "cc".into()],
+                end_slots: vec!["keyboard_layout".into(), "control-center".into()],
                 ..BarInstanceConfig::default()
             },
             BarInstanceConfig {
@@ -3056,10 +3070,54 @@ mod tests {
         assert_eq!(regs.len(), 3);
         assert!(!regs.iter().any(|r| r.contains(500.0, 20.0)));
         assert_eq!(top.layer, Layer::Top);
+        let mut ctx = ShellContext::new(&mut state);
+        for (bar, target, expected) in [
+            ("bar:top-pills:DP-1", "cc", ShellAction::ToggleControlCenter),
+            (
+                "bar:bottom-bar:DP-1",
+                "notifications",
+                ShellAction::InvokeCommand {
+                    cmd: "cc-open".into(),
+                    args: vec!["notifications".into()],
+                },
+            ),
+        ] {
+            let spec = specs.iter().find(|s| s.id == bar).expect("named bar");
+            assert!(spec.hit_targets.iter().any(|hit| hit.id == target));
+            ext.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: bar.into(),
+                    target_id: target.into(),
+                    button: PointerButton::Left,
+                },
+                &mut ctx,
+            );
+            assert_eq!(std::mem::take(&mut ctx.actions), [expected]);
+        }
+        for (open, expected) in [(true, Layer::Overlay), (false, Layer::Top)] {
+            ctx.state.cc_open = open;
+            ext.on_event(&SystemEvent::ControlCenterChanged(open), &mut ctx);
+            assert_eq!(
+                ext.surfaces()
+                    .iter()
+                    .find(|s| s.id == top.id)
+                    .map(|s| s.layer),
+                Some(expected)
+            );
+        }
         for (open, expected) in [(true, Layer::Overlay), (false, Layer::Top)] {
             state.tray_menu_open = open;
-            ext.on_event(&SystemEvent::TrayMenuVisibility(open), &mut ShellContext::new(&mut state));
-            assert_eq!(ext.surfaces().iter().find(|s| s.id == top.id).map(|s| s.layer), Some(expected));
+            ext.on_event(
+                &SystemEvent::TrayMenuVisibility(open),
+                &mut ShellContext::new(&mut state),
+            );
+            assert_eq!(
+                ext.surfaces()
+                    .iter()
+                    .find(|s| s.id == top.id)
+                    .map(|s| s.layer),
+                Some(expected)
+            );
         }
 
         // TabularText used for clock widget
@@ -3134,6 +3192,32 @@ mod tests {
             .format = "%R".into();
         ext.on_ipc("bar-show", &["DP-1".into()], &mut ctx);
         assert!(!ext.seconds_clock && ctx.actions.is_empty());
+    }
+
+    #[test]
+    fn wayland_caps_lock_changes_repaint_without_rebuilding_for_plain_modifiers() {
+        let mut state = AppState::new(Config::default());
+        state.config.bar.position = BarPosition::Top;
+        state.config.bar.end_slots = vec!["lock_keys".into()];
+        state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+        let mut ext = BarExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_init(&mut ctx);
+        let caps = |caps_lock| SystemEvent::ModifiersChanged {
+            surface_id: "launcher".into(),
+            modifiers: Default::default(),
+            caps_lock,
+            num_lock: false,
+            scroll_lock: false,
+            layout_idx: 0,
+        };
+        for (on, label) in [(true, "C"), (false, "LK")] {
+            ctx.state.keyboard.caps_lock = on;
+            assert_eq!(ext.on_event(&caps(on), &mut ctx), DirtyFlags::BAR);
+            assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd,
+                PaintCmd::Text { text, .. } if text == label)));
+            assert_eq!(ext.on_event(&caps(on), &mut ctx), DirtyFlags::NONE);
+        }
     }
 
     #[test]

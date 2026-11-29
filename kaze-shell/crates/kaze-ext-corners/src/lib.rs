@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 const DWELL_PREFIX: &str = "corners:dwell:";
+const SENSOR_SIZE: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CornerDescriptor {
@@ -41,7 +42,7 @@ const CORNERS: [CornerDescriptor; 4] = [
 ];
 
 /// Hot Corners (`kaze-hot-corner-*`) + Screen Corners (`kaze-screen-corner-*`) extension:
-/// - Hot Corners spawn minimal 4x4 `Layer::Overlay` edge sensors only when configured, with
+/// - Hot Corners spawn small `Layer::Overlay` edge sensors only when configured, with
 ///   dwell timer cancellation on early leave, cooldown throttling, and fullscreen awareness.
 /// - Screen Corners render pure concave bezel overlays with empty `wl_region` (`Some(vec![])`)
 ///   for 100% click-through input transparency.
@@ -134,7 +135,10 @@ impl CornersExtension {
             if corners_cfg.hot_enabled {
                 for c in &CORNERS {
                     let act = Self::action_for_corner(state, c.key);
-                    if !Self::corner_has_action(act) {
+                    if !Self::corner_has_action(act)
+                        || (act.disable_in_fullscreen
+                            && state.fullscreen_outputs.contains(&output.name))
+                    {
                         continue;
                     }
                     self.cached_specs.push(build_hot_corner_surface(output, *c));
@@ -155,7 +159,11 @@ impl KazeExtension for CornersExtension {
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         match event {
-            SystemEvent::OutputAdded(_)
+            SystemEvent::WindowsUpdated { .. } if !ctx.state.config.corners.hot_enabled => {
+                DirtyFlags::NONE
+            }
+            SystemEvent::WindowsUpdated { .. }
+            | SystemEvent::OutputAdded(_)
             | SystemEvent::OutputUpdated(_)
             | SystemEvent::OutputRemoved { .. }
             | SystemEvent::ConfigReloaded
@@ -164,6 +172,7 @@ impl KazeExtension for CornersExtension {
             | SystemEvent::SessionUnlockRequested
             | SystemEvent::LockWorkerCommitted
             | SystemEvent::LockWorkerExited => {
+                let previous = std::mem::take(&mut self.cached_specs);
                 self.rebuild(ctx.state);
                 self.pending_dwell.retain(|rest| {
                     let keep = !matches!(event, SystemEvent::ConfigReloaded)
@@ -182,7 +191,11 @@ impl KazeExtension for CornersExtension {
                     rest.split_once(':')
                         .is_some_and(|(_, out)| ctx.state.outputs.contains_key(out))
                 });
-                DirtyFlags::CORNERS
+                if previous == self.cached_specs {
+                    DirtyFlags::NONE
+                } else {
+                    DirtyFlags::CORNERS
+                }
             }
             SystemEvent::PointerEnter { surface_id, .. } => {
                 let Some(rest) = surface_id.strip_prefix("corners:hot:") else {
@@ -212,8 +225,7 @@ impl KazeExtension for CornersExtension {
                 }
                 if act.dwell_ms == 0 {
                     self.execute_corner_action(rest, &act, ctx);
-                } else {
-                    self.pending_dwell.insert(rest.to_string());
+                } else if self.pending_dwell.insert(rest.to_string()) {
                     ctx.push_action(ShellAction::ScheduleTimer {
                         id: format!("{DWELL_PREFIX}{rest}"),
                         after_ms: act.dwell_ms,
@@ -271,8 +283,8 @@ fn build_hot_corner_surface(output: &OutputInfo, corner: CornerDescriptor) -> Su
         keyboard_interactivity: KeyboardMode::None,
         anchor: corner.anchor,
         exclusive_zone: -1,
-        width: 4,
-        height: 4,
+        width: SENSOR_SIZE,
+        height: SENSOR_SIZE,
         margin: EdgeInsets::default(),
         corner_radius: 0.0,
         background: Color::TRANSPARENT,
@@ -427,21 +439,37 @@ mod tests {
             assert!(ctx.actions.is_empty());
         }
 
-        // Fullscreen suppresses enter
-        state.fullscreen_outputs.insert("DP-1".into());
-        {
-            let mut ctx = ShellContext::new(&mut state);
-            ext.on_event(
-                &SystemEvent::PointerEnter {
-                    surface_id: "corners:hot:tl:DP-1".into(),
-                    x: 1.0,
-                    y: 1.0,
-                },
-                &mut ctx,
-            );
-            assert!(ctx.actions.is_empty());
-        }
-        state.fullscreen_outputs.clear();
+        // A fullscreen change removes the sensor and cancels an in-flight dwell.
+        let fullscreen = |active| SystemEvent::WindowsUpdated {
+            windows: vec![],
+            active_address: None,
+            fullscreen_outputs: if active { vec!["DP-1".into()] } else { vec![] },
+        };
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_event(
+            &SystemEvent::PointerEnter {
+                surface_id: "corners:hot:tl:DP-1".into(),
+                x: 6.0,
+                y: 6.0,
+            },
+            &mut ctx,
+        );
+        ctx.actions.clear();
+        ctx.state.fullscreen_outputs.insert("DP-1".into());
+        ext.on_event(&fullscreen(true), &mut ctx);
+        assert!(
+            ext.surfaces().is_empty(),
+            "fullscreen corner must be click-through"
+        );
+        assert_eq!(
+            ctx.actions,
+            [ShellAction::CancelTimer {
+                id: "corners:dwell:tl:DP-1".into()
+            }]
+        );
+        ctx.state.fullscreen_outputs.clear();
+        ext.on_event(&fullscreen(false), &mut ctx);
+        assert_eq!(ext.surfaces()[0].width, SENSOR_SIZE);
 
         // Successful dwell fires once then respects cooldown
         {

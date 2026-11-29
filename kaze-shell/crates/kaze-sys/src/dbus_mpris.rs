@@ -22,17 +22,6 @@ pub async fn run_mpris_task(
         return;
     };
 
-    let mut active_player = find_active_player(&dbus, &conn).await;
-    let mut last_state = MediaState::default();
-    if let Some(ref player) = active_player {
-        if let Some(st) = query_player(&conn, player).await {
-            if st != last_state {
-                let _ = event_tx.send(SystemEvent::MediaChanged(st.clone()));
-                last_state = st;
-            }
-        }
-    }
-
     let Ok(mut owner_stream) = dbus.receive_name_owner_changed().await else {
         return;
     };
@@ -48,6 +37,18 @@ pub async fn run_mpris_task(
         Some(r) => MessageStream::for_match_rule(r, &conn, Some(32)).await.ok(),
         None => None,
     };
+
+    // Listen before discovery so a player starting during the initial query isn't missed.
+    let mut active_player = find_active_player(&dbus, &conn).await;
+    let mut last_state = MediaState::default();
+    if let Some(ref player) = active_player {
+        if let Some(st) = query_player(&conn, player).await {
+            if st != last_state {
+                let _ = event_tx.send(SystemEvent::MediaChanged(st.clone()));
+                last_state = st;
+            }
+        }
+    }
 
     loop {
         tokio::select! {

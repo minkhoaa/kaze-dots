@@ -75,6 +75,7 @@ impl Daemon {
                     connected: true,
                 });
                 self.refresh_compositor();
+                self.sync_wm_keyboard();
                 self.process_wm_updates(initial);
             }
             Err(_) => self.schedule_compositor_reconnect(),
@@ -118,8 +119,25 @@ impl Daemon {
             Err(error) => eprintln!("kaze-shell: compositor snapshot: {error}"),
         }
         self.sync_compositor();
+    }
+
+    fn sync_wm_keyboard(&mut self) {
         if let Some(raw) = self.wm.backend.keyboard_layout() {
             self.wm_keyboard(raw);
+        }
+        self.sync_wm_lock_keys();
+    }
+
+    fn sync_wm_lock_keys(&mut self) {
+        if let Some((caps_lock, num_lock)) = self.wm.backend.lock_keys() {
+            let keyboard = &self.state.keyboard;
+            if (keyboard.caps_lock, keyboard.num_lock) != (caps_lock, num_lock) {
+                self.dispatch_system_event(SystemEvent::LockKeysChanged {
+                    caps_lock,
+                    num_lock,
+                    scroll_lock: keyboard.scroll_lock,
+                });
+            }
         }
     }
 
@@ -136,6 +154,7 @@ impl Daemon {
         let mut resync = false;
         let mut windows = false;
         let mut config = false;
+        let mut layout_event = false;
         for update in updates {
             match update {
                 Update::Snapshot(snapshot) => {
@@ -173,20 +192,11 @@ impl Daemon {
                         workspace_id,
                     });
                 }
-                Update::KeyboardLayout(raw) => self.wm_keyboard(raw),
-                Update::LockKeysChanged
-                    if let Some((caps_lock, num_lock)) = self.wm.backend.lock_keys() =>
-                {
-                    let keyboard = &self.state.keyboard;
-                    if (keyboard.caps_lock, keyboard.num_lock) != (caps_lock, num_lock) {
-                        self.dispatch_system_event(SystemEvent::LockKeysChanged {
-                            caps_lock,
-                            num_lock,
-                            scroll_lock: keyboard.scroll_lock,
-                        });
-                    }
+                Update::KeyboardLayout(raw) => {
+                    layout_event = true;
+                    self.wm_keyboard(raw);
                 }
-                Update::LockKeysChanged => {}
+                Update::LockKeysChanged => self.sync_wm_lock_keys(),
                 Update::Overview(open) => self.set_overview_backdrop(open),
                 Update::Screencast(active) => {
                     if let Some(sys) = &self.sys {
@@ -208,6 +218,9 @@ impl Daemon {
             }
         }
         if config {
+            if !layout_event {
+                self.sync_wm_keyboard();
+            }
             let colors = self.state.palette.for_mode(self.state.theme_mode);
             self.wm.backend.theme_borders(colors);
             if self.state.layout_preset != kaze_core::LayoutPreset::Omarchy

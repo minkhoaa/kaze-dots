@@ -150,8 +150,8 @@ impl DockExtension {
                 .hide_springs
                 .entry(output.name.clone())
                 .or_insert_with(|| Spring::snappy(hide_target));
-            // A fullscreen client can prevent a covered Top layer from receiving any frame.
-            if snap || (hide_target > 0.0 && state.fullscreen_outputs.contains(&output.name)) {
+            // A covered surface may not receive the frame callback needed to finish hiding.
+            if snap || hide_target > 0.0 {
                 hsp.snap(hide_target);
             } else {
                 hsp.set_target(hide_target);
@@ -480,9 +480,7 @@ impl DockExtension {
             id: format!("dock:{}", output.name),
             namespace,
             output: Some(output.name.clone()),
-            layer: if self.revealed_outputs.contains(&output.name)
-                && state.fullscreen_outputs.contains(&output.name)
-            {
+            layer: if self.revealed_outputs.contains(&output.name) {
                 Layer::Overlay
             } else {
                 Layer::Top
@@ -1456,19 +1454,8 @@ mod tests {
                 },
                 &mut ctx,
             );
-            for _ in 0..90 {
-                if ext.surfaces()[0].namespace == "kaze-dock-trigger-DP-1" {
-                    break;
-                }
-                ext.on_event(
-                    &SystemEvent::FrameTick {
-                        surface_id: "dock:DP-1".into(),
-                        dt_secs: 1.0 / 60.0,
-                    },
-                    &mut ctx,
-                );
-            }
         }
+        // No compositor frame is needed to unmap the covered panel.
         assert_eq!(ext.surfaces()[0].namespace, "kaze-dock-trigger-DP-1");
         assert_eq!(ext.surfaces()[0].exclusive_zone, -1);
         assert!(!ext.surfaces()[0].animating);
@@ -1498,7 +1485,7 @@ mod tests {
         assert!(ext
             .surfaces()
             .iter()
-            .any(|spec| spec.namespace == "kaze-dock-DP-1"));
+            .any(|spec| spec.namespace == "kaze-dock-DP-1" && spec.layer == Layer::Overlay));
         assert!(ext
             .surfaces()
             .iter()

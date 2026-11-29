@@ -30,8 +30,11 @@ refreshes the session account. The lock screen uses the AccountsService icon, th
 `~/.face`, then initials. A missing or unreadable avatar never blocks the fallback.
 
 `[widget.clock]` customizes the implicit bar clock, for example `format = "%H:%M:%S"`.
-Named bars use their own slot lists. Grouped notifications keep a standalone surface
-even when Island is visible. To use a standalone OSD with Island, set `island.absorb_osd = false`.
+Named bars use their own slot lists. The bar notification button opens Control Center's
+Notifications tab; right-click clears notifications. Grouped toasts stay separate from Island.
+Set `island.absorb_osd = true` to route volume and brightness OSDs to Island even when it
+isn't always visible, or `false` for standalone OSDs. If omitted, absorption follows the
+Island preset or `island.enabled`. Keyboard layout OSDs follow `osd.position`.
 
 ## Session hooks
 

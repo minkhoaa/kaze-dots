@@ -1618,6 +1618,24 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         assert_true(st2.mode ~= "present", "stop-present must clear mode='present'")
       end
 
+      -- A single-output session presents in place without changing monitor geometry.
+      sb:set_monitors({ mon_ext("Virtual-1", { id = 0, x = 0 }) })
+      sb:clear_logs()
+      assert_eq(sb:run({ "present", "3" }).code, 0, "single-output presentation failed")
+      assert_eq(sb:get_dnd(), "on")
+      assert_contains(sb:noctalia_log(), "msg bar-hide Virtual-1")
+      assert_true(not sb:hypr_ops():find("hl.monitor({", 1, true), "must not reposition the only output")
+      assert_eq(sb:run({ "stop-present" }).code, 0)
+      assert_eq(sb:get_dnd(), "off")
+      assert_contains(sb:noctalia_log(), "msg bar-show Virtual-1")
+      sb:set_monitors({ mon_edp(), mon_ext("HDMI-A-1") })
+
+      sb:set_dnd("unavailable")
+      sb:clear_logs()
+      assert_eq(sb:run({ "present", "3" }).code, 1, "must not present without known DND state")
+      assert_true(not sb:noctalia_log():find("msg bar-hide", 1, true), "bar must stay visible")
+      sb:set_dnd("off")
+
       -- Default workspace argument omitted: `present` opens workspace picker dmenu
       sb:set_dmenu_responses({ "<<CANCEL>>" })
       sb:clear_logs()
@@ -1652,6 +1670,11 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(st ~= nil, "state must exist")
       assert_eq(st.mode, "present", "state.mode must be present")
       assert_eq(st.dnd_was_active, true, "state.dnd_was_active must record true when DND was already on")
+
+      sb:set_dnd("off")
+      assert_eq(sb:run({ "present", "4" }).code, 0, "re-enter presentation with DND off")
+      assert_eq(sb:get_dnd(), "on", "re-entering should reacquire DND")
+      assert_eq(sb:read_state().dnd_was_active, true, "must keep the first presentation's DND baseline")
 
       sb:clear_logs()
       r = sb:run({ "stop-present" })

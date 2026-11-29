@@ -965,8 +965,13 @@ impl AppState {
         self.layout_preset == LayoutPreset::Island || self.config.island.enabled
     }
 
-    pub fn island_absorbs_osd(&self) -> bool {
-        self.island_always_visible() && self.config.island.absorb_osd
+    pub fn island_absorbs_osd(&self, kind: crate::OsdKind) -> bool {
+        kind != crate::OsdKind::KeyboardLayout
+            && self
+                .config
+                .island
+                .absorb_osd
+                .unwrap_or_else(|| self.island_always_visible())
     }
 
     pub fn island_absorbs_notify(&self) -> bool {

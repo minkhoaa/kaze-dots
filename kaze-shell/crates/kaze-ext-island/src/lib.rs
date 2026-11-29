@@ -90,10 +90,10 @@ impl IslandExtension {
     }
 
     fn visual_mode(&self, state: &AppState) -> IslandMode {
-        if self.expanded {
-            IslandMode::Expanded
-        } else if self.absorbed_osd.is_some() {
+        if self.absorbed_osd.is_some() {
             IslandMode::AbsorbedOsd
+        } else if self.expanded {
+            IslandMode::Expanded
         } else if self.absorbed_notify.is_some() {
             IslandMode::AbsorbedNotify
         } else if Self::has_live_activity(state) {
@@ -207,7 +207,7 @@ impl IslandExtension {
             return;
         };
         let mode = self.visual_mode(state);
-        self.cached_spec = Some(build_island_surface(
+        let mut spec = build_island_surface(
             state,
             &target_output,
             mode,
@@ -217,7 +217,11 @@ impl IslandExtension {
             self.is_animating(),
             self.absorbed_osd,
             self.absorbed_notify.as_ref(),
-        ));
+        );
+        if self.expanded {
+            spec.keyboard_interactivity = KeyboardMode::OnDemand;
+        }
+        self.cached_spec = Some(spec);
     }
 
     fn collapse(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
@@ -446,8 +450,8 @@ impl IslandExtension {
         match target_id {
             "island:pill" => {
                 self.expanded = !self.expanded;
+                self.absorbed_osd = None;
                 if self.expanded {
-                    self.absorbed_osd = None;
                     self.absorbed_notify = None;
                 }
                 self.sync_timers(ctx);
@@ -538,7 +542,7 @@ impl KazeExtension for IslandExtension {
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         if let Some(kind) = event.osd_kind(&ctx.state.config.osd, &mut self.last_lock_bits) {
-            if ctx.state.island_absorbs_osd() && !ctx.state.session_locked {
+            if ctx.state.island_absorbs_osd(kind) && !ctx.state.session_locked {
                 self.absorbed_osd = Some(kind);
                 ctx.push_action(ShellAction::ScheduleTimer {
                     id: TIMER_OSD_EXPIRE.to_string(),
@@ -584,9 +588,10 @@ impl KazeExtension for IslandExtension {
                     self.expanded = false;
                     self.force_visible = false;
                 }
-                if (!ctx.state.config.osd.enabled || !ctx.state.island_absorbs_osd())
-                    && self.absorbed_osd.take().is_some()
-                {
+                if self.absorbed_osd.is_some_and(|kind| {
+                    !ctx.state.config.osd.enabled || !ctx.state.island_absorbs_osd(kind)
+                }) {
+                    self.absorbed_osd = None;
                     ctx.push_action(ShellAction::CancelTimer {
                         id: TIMER_OSD_EXPIRE.into(),
                     });
@@ -1577,11 +1582,7 @@ fn build_island_surface(
         namespace: NAMESPACE.to_string(),
         output: Some(output_name.to_string()),
         layer: Layer::Overlay,
-        keyboard_interactivity: if mode == IslandMode::Expanded {
-            KeyboardMode::OnDemand
-        } else {
-            KeyboardMode::None
-        },
+        keyboard_interactivity: KeyboardMode::None,
         anchor: Anchor::TOP,
         // -1 ignores the split top bar's exclusive zone so notch mode anchors flush at y=0
         // and floating mode sits cleanly at margin.top (8px).
@@ -1695,6 +1696,99 @@ mod tests {
             .commands
             .iter()
             .any(|c| matches!(c, PaintCmd::NotchPill { .. })));
+    }
+
+    #[test]
+    fn expanded_transport_icon_hits_play_pause_at_each_morph_size() {
+        let mut state = state_with_outputs();
+        state.media.active = true;
+        let mut ext = IslandExtension::new();
+        for (status, icon) in [
+            (MediaPlayback::Playing, IconKind::Pause),
+            (MediaPlayback::Paused, IconKind::Play),
+        ] {
+            state.media.status = status;
+            for (width, animating) in [(320.0, true), (420.0, false)] {
+                let spec = build_island_surface(
+                    &state,
+                    "Virtual-1",
+                    IslandMode::Expanded,
+                    width,
+                    112.0,
+                    17.0,
+                    animating,
+                    None,
+                    None,
+                );
+                let glyph = spec
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        PaintCmd::Icon { kind, rect, .. } if *kind == icon => Some(rect),
+                        _ => None,
+                    })
+                    .expect("playback glyph");
+                let (x, y) = (glyph.x + glyph.w / 2.0, glyph.y + glyph.h / 2.0);
+                assert!(spec
+                    .input_regions
+                    .as_ref()
+                    .is_none_or(|regions| regions.iter().any(|r| r.contains(x, y))));
+                let target = spec
+                    .hit_targets
+                    .iter()
+                    .find(|t| t.rect.contains(x, y))
+                    .expect("button hit");
+                assert_eq!(target.id, "island:media:play");
+                let mut ctx = ShellContext::new(&mut state);
+                ext.handle_click(&target.id, PointerButton::Left, &mut ctx);
+                assert!(ctx
+                    .actions
+                    .contains(&ShellAction::MediaCommand("play-pause".into())));
+            }
+        }
+    }
+
+    #[test]
+    fn explicitly_absorbs_hardware_osd_without_an_always_visible_island() {
+        let mut state = state_with_outputs();
+        state.layout_preset = kaze_core::LayoutPreset::Omarchy;
+        state.config.island.enabled = false;
+        state.config.island.absorb_osd = Some(true);
+        let mut ext = IslandExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_init(&mut ctx);
+        assert!(ext.surfaces().is_empty());
+        ext.on_event(
+            &SystemEvent::BacklightChanged {
+                state: ctx.state.backlight.clone(),
+                trigger_osd: true,
+            },
+            &mut ctx,
+        );
+        assert_eq!(ext.visual_mode(ctx.state), IslandMode::AbsorbedOsd);
+        assert_eq!(ext.surfaces()[0].namespace, "kaze-island");
+        ext.on_event(
+            &SystemEvent::TimerFired {
+                id: TIMER_OSD_EXPIRE.into(),
+            },
+            &mut ctx,
+        );
+        assert!(ext.surfaces().is_empty());
+
+        ext.on_ipc("island-toggle", &[], &mut ctx);
+        ext.on_event(&SystemEvent::OsdRequested(OsdKind::Volume), &mut ctx);
+        assert_eq!(ext.visual_mode(ctx.state), IslandMode::AbsorbedOsd);
+        assert_eq!(
+            ext.surfaces()[0].keyboard_interactivity,
+            KeyboardMode::OnDemand
+        );
+        ext.on_event(
+            &SystemEvent::TimerFired {
+                id: TIMER_OSD_EXPIRE.into(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(ext.visual_mode(ctx.state), IslandMode::Expanded);
     }
 
     #[test]

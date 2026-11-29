@@ -86,7 +86,7 @@ fn record_request(w: &mut TagWriter, source: &str, fps: u32) {
     w.put_bool(true); // adjust latency
     w.put_proplist(&[
         ("media.name", "kaze-spectrum-fft"),
-        ("application.name", "kaze-spectrum"),
+        ("application.name", "kaze-shell"),
         ("stream.capture.sink", "true"),
         ("node.dont-fallback", "true"),
     ]);
@@ -117,7 +117,7 @@ async fn open_monitor(source: &str, fps: u32) -> io::Result<(PulseConn, u32)> {
             ));
         }
         conn.call(PA_COMMAND_SET_CLIENT_NAME, |w| {
-            w.put_proplist(&[("application.name", "kaze-spectrum")])
+            w.put_proplist(&[("application.name", "kaze-shell")])
         })
         .await?;
         Ok(conn)
@@ -252,6 +252,32 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn unsubscribing_terminates_an_idle_record_socket() -> io::Result<()> {
+        use tokio::io::AsyncReadExt;
+
+        let (stream, mut server) = UnixStream::pair()?;
+        let (events, received) = calloop::channel::channel();
+        let monitor_events = events.clone();
+        let mut monitor = SpectrumMonitor {
+            sink: Some("sink".into()),
+            fps: Some(30),
+            task: Some(tokio::spawn(async move {
+                let _ = read_spectrum(PulseConn::new(stream), 7, 30, &monitor_events).await;
+            })),
+        };
+        monitor.set_demand(0, 30, &events);
+        assert!(monitor.task.is_none());
+        assert!(
+            matches!(received.try_recv(), Ok(SystemEvent::AudioSpectrum(bars)) if bars.is_empty())
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), server.read(&mut [0])).await??,
+            0
+        );
+        Ok(())
+    }
+
     #[test]
     fn record_reply_rejects_microphone_fallback() {
         fn reply(source: &str) -> Vec<u8> {
@@ -293,6 +319,8 @@ mod tests {
             assert_eq!(r.read_bool(), Some(expected));
         }
         let props = r.read_proplist().expect("record properties");
+        assert_eq!(props["application.name"], "kaze-shell");
+        assert_eq!(props["media.name"], "kaze-spectrum-fft");
         assert_eq!(props["stream.capture.sink"], "true");
         assert_eq!(props["node.dont-fallback"], "true");
         assert_eq!(r.read_u32(), Some(PA_INVALID_INDEX));

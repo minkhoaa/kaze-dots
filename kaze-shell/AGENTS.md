@@ -51,13 +51,15 @@
 - `kaze-share` keeps a flush, non-exclusive bar unless hidden with `bar-hide kaze-share`.
   Do not attach wallpaper, Island, dock or corner surfaces to that output; shell capture still excludes it.
 - Align visible `%S`, `%T` and `%r` clocks to second boundaries; otherwise use the shared minute clock.
-  Open the [passive sink-monitor stream](crates/kaze-sys/src/pulse_native/spectrum.rs) only on spectrum demand.
+  Open the [passive sink-monitor stream](crates/kaze-sys/src/pulse_native/spectrum.rs) only on spectrum demand,
+  using the resolved sink name rather than PipeWire's `@DEFAULT_SINK@` placeholder.
 - `kaze-shell msg switcher-open --help` lists layout and scope options. Use keyboard text or
   `switcher-filter` to filter; release a held modifier or press Enter to commit, Escape to cancel.
 - Keep a grouped notification stack (`notifications.group_by_app`) on one stable `kaze-notify-group`
   layer; card actions use the D-Bus action key and critical toasts ignore expiry. Route both explicit
-  `osd-show` and hardware OSD events through the same Island absorption rules.
-  Explicit grouping uses the standalone notification surface even in Island mode.
+  `osd-show` and hardware OSD events through the same Island absorption rules. Keyboard layout
+  OSDs stay standalone so they follow `osd.position`. Explicit grouping uses the standalone
+  notification surface even in Island mode.
 
 ## Wallpaper and templates
 
