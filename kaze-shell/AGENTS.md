@@ -55,6 +55,11 @@
 - Keep a `SlotPool` per managed surface in the [UI backend](crates/kaze-ui/src/lib.rs).
   Keep layout and hit testing in logical coordinates; scale buffer dimensions and damage in pixels.
 - Draw configured, dirty surfaces. Drive animation with frame callbacks and stop requesting frames at rest.
+  Use the unit/effect springs in [`anim.rs`](crates/kaze-core/src/anim.rs) for normalized values and spatial springs for pixels.
+  The [Wayland backend](crates/kaze-ui/src/lib.rs) owns layer overlay presence, while extensions close logical state immediately.
+  A closing overlay releases keyboard, pointer and IME before fading. The daemon schedules one deadline
+  for blocked frame callbacks; compositor teardown, lock handoff, authentication prompts and committing
+  the switcher bypass visual retention. Keep raster transforms and pointer hit coordinates in sync.
   The lock shake starts on PAM rejection, before any PAM retry delay has elapsed, and uses a bounded
   timer because compositors can withhold session-lock frame callbacks.
 - Paint directly into the SHM slot and convert to Wayland channel order in place. On close or output
@@ -62,6 +67,10 @@
   rich-text engine when no rich-text surface stays mapped, and trim renderer scratch and free glibc
   pages. Keep base font mappings reusable. Check retained PSS after repeated popup or hotplug cycles,
   not just after the first draw.
+- Build tonal panels and controls with the display-free [M3 helpers](crates/kaze-core/src/ui.rs).
+  `UiText` uses lazily mapped sans faces for single-line ASCII; keep numbers tabular. Rich text stays
+  lazy, with bounded shaped-layout and glyph caches. [Material Symbols](crates/kaze-ui/src/icons.rs)
+  are embedded and parsed on demand, not loaded via icon fonts or the network.
 - [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.
   Normalize SHM row order and transform at the UI boundary. Use the panel mode to recognize exact
   already-upright quarter turns; use fresh Hyprland transform and scale when available.
@@ -104,7 +113,8 @@
   `island.absorb_notify = true` allows transient
   Island notifications outside its preset, while critical alerts and explicit grouping stay standalone.
   Keep Expanded Island's centered playback controls below progress and at fixed logical coordinates
-  during morphs. Active recording is allowed on the presentation output, never on `kaze-share`.
+  during morphs. Enable scrubbing only when MPRIS advertises a seekable track; preview locally during
+  drag and send one track-scoped `SetPosition` on release. Active recording is allowed on the presentation output, never on `kaze-share`.
 - The enabled dock defaults to `hide_mode = "dodge_active"`; set `hide_mode = "never"` to opt out.
   Dodge drops the panel immediately; the separate `kaze-edge-trigger-*` layer owns the reveal dwell.
   Hyprland refreshes geometry on compositor events, with two one-shot settle reads after
@@ -130,6 +140,10 @@
 - Use the [validated overlay transaction](crates/kaze-core/src/config/settings.rs) for GUI edits,
   reset and undo. Reuse it for `config-set` and `config-unset`. Never write `config.toml`;
   slider previews stay in memory until the 150 ms timer.
+- Use typed keys from the [i18n catalog](crates/kaze-core/locales/en.tsv) for translated shell labels.
+  Keep translations in the UTF-8 TSV catalogs, not in view code. The build checks that catalogs have
+  matching keys. An omitted `[general].locale` defaults to English; an explicit empty value follows
+  the system. Store locale codes rather than translated labels and leave app-supplied text unchanged.
 
 ## Plugins and greeter
 
@@ -147,5 +161,8 @@
 - From this directory, use `cargo fmt --all -- --check` and `cargo check --workspace --frozen`.
 - Run the workspace tests and all-target Clippy commands in the [root gates](../AGENTS.md#local-verification);
   a passing leaf-crate test does not check consumers of shared state or protocol changes.
+- For renderer timing, run `cargo test --release -p kaze-cli --test render_budget --frozen -- --ignored --nocapture`.
+  This measures warm Control Center and Launcher rasterization, not Wayland presentation or the VM idle budget.
+  Optimize the CLI release target for throughput too: its final LTO pass affects the linked software renderer.
 - `--frozen` requires the existing [lockfile](Cargo.lock) and cached dependencies. Use the
   [pinned toolchain](rust-toolchain.toml); do not regenerate the lockfile to get a lint run to pass.

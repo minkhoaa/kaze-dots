@@ -63,8 +63,8 @@ Switch live anytime with `Super + Alt + L` (`kaze-shell msg layout-next`), `Supe
 
 | Preset | Summary |
 | --- | --- |
-| `island` *(Installer default)* | Centered Dynamic Island pill expanding on media, record & share; `12px` corners & compositor blur |
-| `omarchy` *(Config default)* | Flush left `42px` industrial rail, `0px` corners, `2px` borders, `0` shadows |
+| `island` *(New installs)* | Centered Dynamic Island pill expanding on media, record & share; `12px` corners & compositor blur |
+| `omarchy` | Flush left `42px` rail with `8px` shell corners; square Hyprland windows |
 | `swiss` | Warm paper-light `30px` text strip, `1px` hairline borders, `0px` corners |
 | `ghost` | Auto-hide zero-chrome edge-to-edge workspace (`Super` hold-to-peek) |
 

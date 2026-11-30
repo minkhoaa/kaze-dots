@@ -110,3 +110,13 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Keep the per-pixel software renderer optimized for throughput, not binary size.
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.kaze-ui]
+opt-level = 3
+
+[profile.release.package.kaze-cli]
+opt-level = 3

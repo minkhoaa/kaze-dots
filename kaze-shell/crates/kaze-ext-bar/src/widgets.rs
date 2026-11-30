@@ -89,7 +89,7 @@ pub fn build_widget_visuals(
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
     let surface_container = colors.surface_container_color();
-    let surface_variant = colors.surface_variant_color();
+    let surface_variant = colors.surface_container_high_color();
 
     let make_base = |target_id: String, icon: Option<IconKind>| WidgetVisual {
         target_id,

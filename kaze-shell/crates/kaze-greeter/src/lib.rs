@@ -26,10 +26,10 @@ use std::sync::{mpsc::SyncSender, Arc};
 use zeroize::Zeroizing;
 
 type Pixels = (u32, u32, Arc<[u8]>);
-const POWERS: [(&str, &str); 3] = [
-    ("Suspend", "suspend"),
-    ("Reboot", "reboot"),
-    ("Power off", "poweroff"),
+const POWERS: [(I18nKey, &str); 3] = [
+    (I18nKey::PowerSuspend, "suspend"),
+    (I18nKey::PowerReboot, "reboot"),
+    (I18nKey::GreeterPowerOff, "poweroff"),
 ];
 
 pub fn run(cache: &Path, sessions_dir: &Path) -> Result<(), String> {
@@ -439,11 +439,10 @@ impl Greeter {
                 id: id.into(),
             });
         };
-        let label = |en, vi| if locale == Locale::Vi { vi } else { en };
         let half = (card.w - 12.0) * 0.5;
         button(
             "user",
-            format!("{}: {}  >", label("User", "Người dùng"), user.username),
+            format!("{}: {}  >", t(locale, I18nKey::GreeterUser), user.username),
             Rect::new(card.x, card.y - 44.0, half, 34.0),
             false,
         );
@@ -455,7 +454,7 @@ impl Greeter {
         );
         button(
             "login",
-            label("Log in", "Đăng nhập").into(),
+            t(locale, I18nKey::GreeterLogin).into(),
             Rect::new(
                 card.x + card.w * 0.25,
                 card.y + card.h + 7.0,
@@ -468,11 +467,15 @@ impl Greeter {
             let y = (h - 50.0).max(card.y + card.h + 47.0);
             button(
                 &format!("power:{i}"),
-                if self.confirm == Some(i) {
-                    label("Confirm", "Xác nhận").into()
-                } else {
-                    (*title).into()
-                },
+                t(
+                    locale,
+                    if self.confirm == Some(i) {
+                        I18nKey::GreeterConfirm
+                    } else {
+                        *title
+                    },
+                )
+                .into(),
                 Rect::new(
                     card.x + i as f32 * card.w / 3.0,
                     y,
@@ -504,7 +507,7 @@ impl Greeter {
             ime_cursor_rect: None,
             track_pointer_motion: false,
         };
-        self.ui.sync_surfaces(vec![spec], DirtyFlags::ALL);
+        self.ui.sync_surfaces(vec![spec], DirtyFlags::ALL, false);
         let _ = self.connection.flush();
     }
 }

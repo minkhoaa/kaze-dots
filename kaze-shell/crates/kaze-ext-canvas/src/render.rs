@@ -164,6 +164,7 @@ pub fn render_widget_group(
 
     PaintCmd::TransformedGroup {
         rect: Rect::new(widget.x, widget.y, w, h),
+        scale: 1.0,
         rotation_deg: widget.rotation_deg,
         flip_x: widget.flip_x,
         flip_y: widget.flip_y,

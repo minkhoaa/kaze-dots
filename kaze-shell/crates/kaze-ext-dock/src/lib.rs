@@ -1,10 +1,11 @@
 #![deny(clippy::unwrap_used)]
 
+use kaze_core::ui::{self, M3Theme, TonalLevel, SHADOW_PAD};
 use kaze_core::{
-    find_desktop_app_for_class, Anchor, AppState, BarPosition, Color, DesktopApp, DirtyFlags,
-    DockHideMode, EdgeInsets, HitTarget, IpcResult, KazeExtension, KeyboardMode, Layer, OutputInfo,
-    PaintCmd, PointerButton, Rect, ShellAction, ShellContext, Spring, SurfaceSpec, SystemEvent,
-    TextAlign, WindowGeometry,
+    find_desktop_app_for_class, Anchor, AppState, BarPosition, Color, CornerRadii, DesktopApp,
+    DirtyFlags, DockHideMode, EdgeInsets, FontWeight, HitTarget, IpcResult, KazeExtension,
+    KeyboardMode, Layer, OutputInfo, PaintCmd, PointerButton, Rect, ShellAction, ShellContext,
+    Spring, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -42,8 +43,9 @@ struct DragState {
 /// context menu, and smart auto-hide (`dodge_active` / `dodge_any`) with reveal delay.
 pub struct DockExtension {
     cached_specs: Vec<SurfaceSpec>,
-    pointer_axis: HashMap<String, f32>,
+    pointer_axis: HashMap<String, (f32, bool)>,
     mag_springs: HashMap<String, Spring>,
+    focus_springs: HashMap<String, HashMap<String, Spring>>,
     revealed_outputs: BTreeSet<String>,
     pending_reveal: BTreeSet<String>,
     manually_hidden: bool,
@@ -63,6 +65,7 @@ impl DockExtension {
             cached_specs: Vec::new(),
             pointer_axis: HashMap::new(),
             mag_springs: HashMap::new(),
+            focus_springs: HashMap::new(),
             revealed_outputs: BTreeSet::new(),
             pending_reveal: BTreeSet::new(),
             manually_hidden: false,
@@ -115,7 +118,11 @@ impl DockExtension {
             return;
         }
         for output in state.outputs.values() {
-            let mag_target = if self.pointer_axis.contains_key(&output.name) {
+            let mag_target = if self
+                .pointer_axis
+                .get(&output.name)
+                .is_some_and(|(_, inside)| *inside)
+            {
                 1.0
             } else {
                 0.0
@@ -123,7 +130,7 @@ impl DockExtension {
             let msp = self
                 .mag_springs
                 .entry(output.name.clone())
-                .or_insert_with(|| Spring::snappy(mag_target));
+                .or_insert_with(|| Spring::unit_expressive(mag_target));
             if snap {
                 msp.snap(mag_target);
             } else {
@@ -134,6 +141,7 @@ impl DockExtension {
 
     fn clear_hover(&mut self, output: &str, ctx: &mut ShellContext) {
         self.pointer_axis.remove(output);
+        self.focus_springs.remove(output);
         for (prefix, set) in [
             (DOCK_REVEAL_TIMER_PREFIX, &mut self.pending_reveal),
             (DOCK_HIDE_TIMER_PREFIX, &mut self.revealed_outputs),
@@ -157,10 +165,12 @@ impl DockExtension {
     fn rebuild(&mut self, state: &AppState) {
         self.cached_specs.clear();
         if !state.config.dock.enabled || self.manually_hidden || state.session_locked {
+            self.focus_springs.clear();
             return;
         }
         let entries = build_dock_entries(state);
         if entries.is_empty() {
+            self.focus_springs.clear();
             return;
         }
 
@@ -174,19 +184,32 @@ impl DockExtension {
                 .mag_springs
                 .get(&output.name)
                 .copied()
-                .unwrap_or_else(|| Spring::snappy(0.0));
-            let ptr = self.pointer_axis.get(&output.name).copied();
+                .unwrap_or_else(|| Spring::unit_expressive(0.0));
+            let ptr = self.pointer_axis.get(&output.name).map(|&(axis, _)| axis);
             let hidden = self.should_hide_on_output(state, output, &entries);
 
             if hidden {
                 // Wayland need not send Leave after the hovered panel is destroyed.
                 self.pointer_axis.remove(&output.name);
+                self.focus_springs.remove(&output.name);
+                if let Some(spring) = self.mag_springs.get_mut(&output.name) {
+                    spring.snap(0.0);
+                }
             }
             if hidden || self.revealed_outputs.contains(&output.name) {
                 self.cached_specs
                     .push(build_dock_trigger_strip(state, output, entries.len()));
             }
             if !hidden {
+                let focus = self.focus_springs.entry(output.name.clone()).or_default();
+                focus.retain(|id, _| entries.iter().any(|entry| &entry.app_id == id));
+                for entry in &entries {
+                    let target = if entry.focused { 1.0 } else { 0.0 };
+                    focus
+                        .entry(entry.app_id.clone())
+                        .or_insert_with(|| Spring::unit_expressive(target))
+                        .set_target(target);
+                }
                 let spec = self.build_dock_surface(state, output, &entries, ptr, mag_sp);
                 self.cached_specs.push(spec);
             }
@@ -209,12 +232,13 @@ impl DockExtension {
         mag_sp: Spring,
     ) -> SurfaceSpec {
         let dock = &state.config.dock;
-        let colors = state.palette.for_mode(state.theme_mode);
-        let bg = colors.surface_color().with_opacity(
-            state
+        let theme = M3Theme {
+            opacity: state
                 .layout_preset
                 .overlay_bg_opacity(dock.background_opacity),
-        );
+            ..M3Theme::from_state(state)
+        };
+        let colors = theme.colors;
         let border = colors.outline_variant_color();
         let primary = colors.primary_color();
         let secondary = colors.secondary_color();
@@ -225,10 +249,13 @@ impl DockExtension {
         let pad = 10.0f32;
         let max_mag = dock.magnification.clamp(1.0, 2.2);
         let mag_headroom = (icon_sz * (max_mag - 1.0)).ceil();
-        let depth = icon_sz + pad * 2.0 + mag_headroom;
-        let main_len = dock_length(state, entries.len());
-
+        let panel_h = icon_sz + pad * 2.0;
         let is_vertical = dock.position.is_vertical();
+        let inner_space =
+            (mag_headroom * 1.85 + 30.0).max(if is_vertical { 134.0 } else { SHADOW_PAD });
+        let depth = panel_h + inner_space;
+        let panel_len = dock_length(state, entries.len());
+        let main_len = panel_len + 2 * SHADOW_PAD as u32;
         let (width, height) = if is_vertical {
             (depth.ceil() as u32, main_len)
         } else {
@@ -262,20 +289,30 @@ impl DockExtension {
 
         let mut commands = Vec::new();
         let mut hit_targets = Vec::new();
-        let panel_h = icon_sz + pad * 2.0;
         let panel_rect = match dock.position {
-            BarPosition::Bottom => Rect::new(0.0, mag_headroom, width as f32, panel_h),
-            BarPosition::Top => Rect::new(0.0, 0.0, width as f32, panel_h),
-            BarPosition::Left => Rect::new(0.0, 0.0, panel_h, height as f32),
-            BarPosition::Right => Rect::new(mag_headroom, 0.0, panel_h, height as f32),
+            BarPosition::Bottom => Rect::new(
+                SHADOW_PAD,
+                height as f32 - panel_h,
+                panel_len as f32,
+                panel_h,
+            ),
+            BarPosition::Top => Rect::new(SHADOW_PAD, 0.0, panel_len as f32, panel_h),
+            BarPosition::Left => Rect::new(0.0, SHADOW_PAD, panel_h, panel_len as f32),
+            BarPosition::Right => Rect::new(
+                width as f32 - panel_h,
+                SHADOW_PAD,
+                panel_h,
+                panel_len as f32,
+            ),
         };
-        commands.push(PaintCmd::RoundedRect {
-            rect: panel_rect,
-            radius: dock.corner_radius,
-            fill: Some(bg),
-            stroke: Some(border),
-            stroke_width: 1.5,
-        });
+        ui::panel_shell(
+            &mut commands,
+            panel_rect,
+            CornerRadii::uniform(dock.corner_radius),
+            theme,
+            true,
+        );
+        let focus = self.focus_springs.get(&output.name);
 
         let mag_radius = icon_sz * 2.4;
         let colorize = if dock.app_icon_colorize {
@@ -285,14 +322,22 @@ impl DockExtension {
         };
         let saturation = dock.icon_saturation.clamp(0.0, 1.0);
 
+        let mut tooltip = None;
+        let mag = mag_sp.value.clamp(0.0, 1.0);
         for (idx, entry) in entries.iter().enumerate() {
-            let center_axis =
-                pad + mag_headroom * 0.25 + idx as f32 * (icon_sz + spacing) + icon_sz * 0.5;
+            let center_axis = SHADOW_PAD
+                + pad
+                + mag_headroom * 0.25
+                + idx as f32 * (icon_sz + spacing)
+                + icon_sz * 0.5;
             let scale = if let Some(px) = pointer_axis {
                 let d = (px - center_axis).abs();
-                if d < mag_radius && mag_sp.value > 0.01 {
+                if d < (icon_sz + spacing) * 0.5 && mag > 0.02 {
+                    tooltip = Some((entry.title.as_str(), center_axis));
+                }
+                if d < mag_radius && mag > 0.01 {
                     let bell = 0.5 * (1.0 + (std::f32::consts::PI * d / mag_radius).cos());
-                    1.0 + (max_mag - 1.0) * bell * mag_sp.value
+                    1.0 + (max_mag - 1.0) * bell * mag
                 } else {
                     1.0
                 }
@@ -366,32 +411,81 @@ impl DockExtension {
                 });
             }
 
-            // Running indicator dots along outer dock edge
-            let win_count = entry.window_addrs.len();
-            if win_count > 0 {
-                let dot_col = if entry.focused { primary } else { secondary };
-                let dots = win_count.min(3);
-                for di in 0..dots {
-                    let offset = (di as f32 - (dots as f32 - 1.0) * 0.5) * 6.0;
-                    let (cx, cy) = match dock.position {
-                        BarPosition::Bottom => (center_axis + offset, height as f32 - 4.0),
-                        BarPosition::Top => (center_axis + offset, 4.0),
-                        BarPosition::Left => (4.0, center_axis + offset),
-                        BarPosition::Right => (width as f32 - 4.0, center_axis + offset),
-                    };
-                    commands.push(PaintCmd::Circle {
-                        cx,
-                        cy,
-                        radius: if entry.focused { 2.8 } else { 2.2 },
-                        fill: dot_col,
-                    });
-                }
+            if !entry.window_addrs.is_empty() {
+                let t = focus
+                    .and_then(|springs| springs.get(&entry.app_id))
+                    .map_or(0.0, |spring| spring.value.clamp(0.0, 1.0));
+                let size = 4.0 + 10.0 * t;
+                let along = center_axis - size * 0.5;
+                let rect = match dock.position {
+                    BarPosition::Bottom => Rect::new(along, height as f32 - 5.0, size, 3.0),
+                    BarPosition::Top => Rect::new(along, 2.0, size, 3.0),
+                    BarPosition::Left => Rect::new(2.0, along, 3.0, size),
+                    BarPosition::Right => Rect::new(width as f32 - 5.0, along, 3.0, size),
+                };
+                commands.push(PaintCmd::RoundedRect {
+                    rect,
+                    radius: 1.5,
+                    fill: Some(secondary.lerp(primary, t)),
+                    stroke: None,
+                    stroke_width: 0.0,
+                });
             }
 
+            // The pointer stays over the same logical slot while the icon lifts out of it.
+            let cell = icon_sz + spacing;
+            let along = center_axis - cell * 0.5;
+            let rect = if is_vertical {
+                Rect::new(panel_rect.x, along, panel_rect.w, cell)
+            } else {
+                Rect::new(along, panel_rect.y, cell, panel_rect.h)
+            };
             hit_targets.push(HitTarget {
-                rect: item_rect,
+                rect,
                 id: format!("dock:item:{}", entry.app_id),
             });
+        }
+
+        if let Some((title, axis)) = tooltip {
+            let tip_w = if is_vertical {
+                116.0
+            } else {
+                (width as f32 - 4.0).min(148.0)
+            };
+            let tip_h = 24.0;
+            let rect = match dock.position {
+                BarPosition::Bottom => Rect::new(
+                    (axis - tip_w * 0.5).clamp(2.0, width as f32 - tip_w - 2.0),
+                    2.0,
+                    tip_w,
+                    tip_h,
+                ),
+                BarPosition::Top => Rect::new(
+                    (axis - tip_w * 0.5).clamp(2.0, width as f32 - tip_w - 2.0),
+                    height as f32 - tip_h - 2.0,
+                    tip_w,
+                    tip_h,
+                ),
+                BarPosition::Left => Rect::new(
+                    width as f32 - tip_w - 2.0,
+                    (axis - tip_h * 0.5).clamp(2.0, height as f32 - tip_h - 2.0),
+                    tip_w,
+                    tip_h,
+                ),
+                BarPosition::Right => Rect::new(
+                    2.0,
+                    (axis - tip_h * 0.5).clamp(2.0, height as f32 - tip_h - 2.0),
+                    tip_w,
+                    tip_h,
+                ),
+            };
+            ui::badge_chip(
+                &mut commands,
+                rect,
+                title,
+                colors.surface_container_highest_color().with_opacity(mag),
+                on_surface.with_opacity(mag),
+            );
         }
 
         let exclusive_zone = if Self::effective_hide_mode(state) == DockHideMode::Never {
@@ -434,7 +528,8 @@ impl DockExtension {
             border_width: 0.0,
             commands,
             hit_targets,
-            animating: !mag_sp.is_settled(),
+            animating: !mag_sp.is_settled()
+                || focus.is_some_and(|springs| springs.values().any(|s| !s.is_settled())),
             input_regions: Some(vec![panel_rect]),
             ime_cursor_rect: None,
             track_pointer_motion: true,
@@ -498,6 +593,19 @@ impl KazeExtension for DockExtension {
                         changed = true;
                     }
                 }
+                if let Some(springs) = self.focus_springs.get_mut(out) {
+                    for spring in springs.values_mut().filter(|spring| !spring.is_settled()) {
+                        spring.step(*dt_secs);
+                        changed = true;
+                    }
+                }
+                if self
+                    .mag_springs
+                    .get(out)
+                    .is_some_and(|sp| sp.is_settled() && sp.value == 0.0)
+                {
+                    self.pointer_axis.remove(out);
+                }
                 if changed {
                     self.rebuild(ctx.state);
                     DirtyFlags::DOCK
@@ -537,7 +645,7 @@ impl KazeExtension for DockExtension {
                 } else {
                     *x
                 };
-                self.pointer_axis.insert(out.to_string(), axis);
+                self.pointer_axis.insert(out.to_string(), (axis, true));
                 self.sync_springs(ctx.state, false);
                 self.rebuild(ctx.state);
                 DirtyFlags::DOCK
@@ -550,7 +658,9 @@ impl KazeExtension for DockExtension {
                 else {
                     return DirtyFlags::NONE;
                 };
-                self.pointer_axis.remove(out);
+                if let Some((_, inside)) = self.pointer_axis.get_mut(out) {
+                    *inside = false;
+                }
                 if self.pending_reveal.remove(out) {
                     ctx.push_action(ShellAction::CancelTimer {
                         id: format!("{DOCK_REVEAL_TIMER_PREFIX}{out}"),
@@ -946,7 +1056,7 @@ fn find_pin_drop_index(state: &AppState, axis: f32, pin_count: usize) -> Option<
     let icon_sz = state.config.dock.icon_size.max(24) as f32;
     let step = icon_sz + 8.0;
     let max_mag = state.config.dock.magnification.clamp(1.0, 2.2);
-    let pad = 10.0 + (icon_sz * (max_mag - 1.0)).ceil() * 0.25;
+    let pad = SHADOW_PAD + 10.0 + (icon_sz * (max_mag - 1.0)).ceil() * 0.25;
     let idx = ((axis - pad) / step).floor().max(0.0) as usize;
     Some(idx.min(pin_count - 1))
 }
@@ -1135,10 +1245,11 @@ fn build_dock_menu_surface(
     output: &OutputInfo,
     menu: &DockMenuState,
 ) -> SurfaceSpec {
-    let colors = state.palette.for_mode(state.theme_mode);
-    let bg = colors.surface_color().with_opacity(0.96);
-    let border = colors.outline_variant_color();
-    let hover = colors.surface_container_color();
+    let theme = M3Theme {
+        opacity: 0.96,
+        ..M3Theme::from_state(state)
+    };
+    let colors = theme.colors;
     let on_surface = colors.on_surface_color();
     let primary = colors.primary_color();
     let error = colors.error_color();
@@ -1177,23 +1288,24 @@ fn build_dock_menu_surface(
     let h = 12 + rows.len() as u32 * 28;
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();
+    ui::panel_shell(
+        &mut commands,
+        Rect::new(0.0, 0.0, w as f32, h as f32),
+        CornerRadii::uniform(theme.shapes.card),
+        theme,
+        false,
+    );
     for (idx, (id, label, col)) in rows.into_iter().enumerate() {
         let rect = Rect::new(6.0, 6.0 + idx as f32 * row_h, w as f32 - 12.0, row_h - 2.0);
-        commands.push(PaintCmd::RoundedRect {
-            rect,
-            radius: 6.0,
-            fill: Some(hover),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-        commands.push(PaintCmd::Text {
-            rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
-            text: label,
-            color: col,
-            size: 12.0,
-            bold: false,
-            align: TextAlign::Left,
-        });
+        ui::tonal_card(&mut commands, rect, 10.0, TonalLevel::Container, 0.0, theme);
+        commands.push(ui::label(
+            Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
+            label,
+            col,
+            12.0,
+            FontWeight::Medium,
+            TextAlign::Left,
+        ));
         hit_targets.push(HitTarget { rect, id });
     }
 
@@ -1233,10 +1345,10 @@ fn build_dock_menu_surface(
         width: w,
         height: h,
         margin,
-        corner_radius: 10.0,
-        background: bg,
-        border_color: border,
-        border_width: 1.0,
+        corner_radius: 0.0,
+        background: Color::TRANSPARENT,
+        border_color: Color::TRANSPARENT,
+        border_width: 0.0,
         commands,
         hit_targets,
         animating: false,
@@ -1259,6 +1371,55 @@ mod tests {
             scale: 1,
             ..OutputInfo::default()
         }
+    }
+
+    #[test]
+    fn tooltip_and_magnification_ease_out_without_expanding_the_input_region() {
+        let mut cfg = Config::default();
+        cfg.dock.enabled = true;
+        cfg.dock.pinned_apps = vec!["foot.desktop".into()];
+        let mut state = AppState::new(cfg);
+        state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+        let mut ext = DockExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_init(&mut ctx);
+        let spec = &ext.surfaces()[0];
+        let hit = spec.hit_targets[0].rect;
+        let regions = spec.input_regions.clone();
+        let surface_id = spec.id.clone();
+        ext.on_event(
+            &SystemEvent::PointerEnter {
+                surface_id: surface_id.clone(),
+                x: hit.x + hit.w * 0.5,
+                y: hit.y + hit.h * 0.5,
+            },
+            &mut ctx,
+        );
+        let tick = SystemEvent::FrameTick {
+            surface_id: surface_id.clone(),
+            dt_secs: 1.0 / 60.0,
+        };
+        for _ in 0..60 {
+            ext.on_event(&tick, &mut ctx);
+        }
+        assert_eq!(ext.surfaces()[0].hit_targets[0].rect, hit);
+        assert_eq!(ext.surfaces()[0].input_regions, regions);
+        assert!(ext.surfaces()[0]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::UiText { .. })));
+        ext.on_event(&SystemEvent::PointerLeave { surface_id }, &mut ctx);
+        ext.on_event(&tick, &mut ctx);
+        assert!(ext.surfaces()[0].animating);
+        for _ in 0..60 {
+            ext.on_event(&tick, &mut ctx);
+        }
+        assert_eq!(ext.surfaces()[0].hit_targets[0].rect, hit);
+        assert!(!ext.surfaces()[0].animating);
+        assert!(!ext.surfaces()[0]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::UiText { .. })));
     }
 
     #[test]

@@ -80,6 +80,7 @@ pub struct SwitcherExtension {
     layout_override: Option<SwitcherLayout>,
     request_counter: u64,
     previews: HashMap<String, PreviewBuf>,
+    indicator: [kaze_core::Spring; 2],
     cached_spec: Option<SurfaceSpec>,
 }
 
@@ -100,6 +101,7 @@ impl SwitcherExtension {
             layout_override: None,
             request_counter: 0,
             previews: HashMap::new(),
+            indicator: [kaze_core::Spring::expressive_fast(0.0); 2],
             cached_spec: None,
         }
     }
@@ -329,7 +331,7 @@ impl SwitcherExtension {
             }
         }
 
-        self.cached_spec = Some(build_switcher_surface(
+        let mut spec = build_switcher_surface(
             state,
             windows,
             self.selected - start,
@@ -337,7 +339,36 @@ impl SwitcherExtension {
             &self.previews,
             &resolved_icons,
             &self.query,
-        ));
+        );
+        if let Some(win) = windows.get(self.selected - start) {
+            let id = format!("switcher:item:{}", win.address);
+            if let Some(hit) = spec.hit_targets.iter().find(|hit| hit.id == id) {
+                let snap = self.cached_spec.as_ref().is_none_or(|old| {
+                    old.width != spec.width
+                        || old.height != spec.height
+                        || !old.hit_targets.iter().any(|hit| hit.id == id)
+                });
+                let mut rect = hit.rect;
+                for (spring, target) in self.indicator.iter_mut().zip([rect.x, rect.y]) {
+                    if snap {
+                        spring.snap(target);
+                    } else {
+                        spring.set_target(target);
+                    }
+                }
+                rect.x = self.indicator[0].value;
+                rect.y = self.indicator[1].value;
+                spec.commands.push(PaintCmd::RoundedRect {
+                    rect,
+                    radius: 13.0,
+                    fill: None,
+                    stroke: Some(state.palette.for_mode(state.theme_mode).primary_color()),
+                    stroke_width: 2.0,
+                });
+                spec.animating = self.indicator.iter().any(|spring| !spring.is_settled());
+            }
+        }
+        self.cached_spec = Some(spec);
     }
 }
 
@@ -350,6 +381,16 @@ impl KazeExtension for SwitcherExtension {
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         match event {
+            SystemEvent::FrameTick {
+                surface_id,
+                dt_secs,
+            } if surface_id == SURFACE_ID && self.open => {
+                for spring in &mut self.indicator {
+                    spring.step(*dt_secs);
+                }
+                self.rebuild(ctx.state);
+                DirtyFlags::SWITCHER
+            }
             SystemEvent::WindowPreviewReady {
                 request_id,
                 address,
@@ -602,7 +643,7 @@ fn build_switcher_surface(
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
     let card_bg = colors.surface_container_color();
-    let card_sel = colors.surface_variant_color();
+    let card_sel = colors.primary_container_color();
     let radius = bar
         .corner_radius
         .max(state.layout_preset.overlay_corner_radius())
@@ -658,7 +699,7 @@ fn build_switcher_surface(
                     radius: 8.0,
                     fill: Some(if is_sel { card_sel } else { card_bg }),
                     stroke: Some(if is_sel { primary } else { border }),
-                    stroke_width: if is_sel { 2.0 } else { 1.0 },
+                    stroke_width: 1.0,
                 });
                 let icon_rect = Rect::new(rect.x + 8.0, rect.y + 8.0, 24.0, 24.0);
                 draw_icon_or_monogram(
@@ -753,7 +794,7 @@ fn build_switcher_surface(
                     radius: 12.0,
                     fill: Some(if is_sel { card_sel } else { card_bg }),
                     stroke: Some(if is_sel { primary } else { border }),
-                    stroke_width: if is_sel { 2.0 } else { 1.0 },
+                    stroke_width: 1.0,
                 });
                 draw_icon_or_monogram(
                     &mut commands,
@@ -806,7 +847,7 @@ fn build_switcher_surface(
         surf_h += 24;
     }
 
-    SurfaceSpec {
+    let mut spec = SurfaceSpec {
         id: SURFACE_ID.to_string(),
         namespace: NAMESPACE.to_string(),
         output: None,
@@ -826,8 +867,10 @@ fn build_switcher_surface(
         animating: false,
         input_regions: None,
         ime_cursor_rect: None,
-        track_pointer_motion: false,
-    }
+        track_pointer_motion: true,
+    };
+    kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
+    spec
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -851,18 +894,23 @@ fn draw_preview_card(
         rect,
         radius: 10.0,
         fill: Some(if is_sel { card_sel } else { card_bg }),
-        stroke: Some(if is_sel { primary } else { border }),
-        stroke_width: if is_sel { 2.0 } else { 1.0 },
+        stroke: Some(border),
+        stroke_width: 1.0,
     });
 
     let media_rect = Rect::new(rect.x + 8.0, rect.y + 8.0, rect.w - 16.0, rect.h - 46.0);
     if let Some((pw, ph, rgba)) = preview {
+        commands.push(PaintCmd::ClipPush {
+            rect: media_rect,
+            radii: kaze_core::CornerRadii::uniform(12.0),
+        });
         commands.push(PaintCmd::Image {
             rect: media_rect,
             width: *pw,
             height: *ph,
             rgba_premul: Arc::clone(rgba),
         });
+        commands.push(PaintCmd::ClipPop);
     } else {
         let icon_side = 44.0f32.min(media_rect.h);
         let icon_rect = Rect::new(
@@ -889,14 +937,19 @@ fn draw_preview_card(
     });
 
     if let Some(color) = close_color {
-        let close_rect = Rect::new(rect.x + rect.w - 26.0, rect.y + 10.0, 18.0, 18.0);
-        commands.push(PaintCmd::Icon {
-            rect: close_rect,
-            kind: IconKind::Close,
-            color,
-            stroke_width: 1.5,
-            level: None,
+        let close_rect = Rect::new(rect.x + rect.w - 32.0, rect.y + 12.0, 22.0, 22.0);
+        commands.push(PaintCmd::Circle {
+            cx: close_rect.x + 11.0,
+            cy: close_rect.y + 11.0,
+            radius: 11.0,
+            fill: Color::rgba(18, 18, 24, 225),
         });
+        commands.push(kaze_core::ui::icon(
+            Rect::new(close_rect.x + 4.0, close_rect.y + 4.0, 14.0, 14.0),
+            IconKind::Close,
+            Color::rgba(255, 255, 255, color.a),
+            true,
+        ));
         hit_targets.push(HitTarget {
             rect: close_rect,
             id: format!("switcher:close:{}", win.address),

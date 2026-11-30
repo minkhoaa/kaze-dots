@@ -64,6 +64,8 @@ def plugins():
         until(lambda: subprocess.run(["kaze-shell", "msg", "launcher-accept"], capture_output=True).returncode == 0,
               "plugin launcher result did not activate")
         msg("cc-open", "home")
+        until(lambda: "kaze-cc" in inspect()["namespaces"] and inspect()["animating_surfaces"] == 0,
+              "plugin panel did not settle")
         run("grim", "-o", "Virtual-1", "/tmp/shot-5n-plugin.png")
         msg("cc-close")
 
@@ -102,6 +104,10 @@ def plugins():
         msg("launcher-close")
         until(lambda: len(list((proc / "task").iterdir())) == original_threads, "VM worker did not park")
         run("kaze-shell", "plugin", "remove", "sample")
+        def overlays_released():
+            status = inspect()
+            return status["animating_surfaces"] == 0 and not {"kaze-cc", "kaze-launcher"}.intersection(status["namespaces"])
+        until(overlays_released, "closed overlay retained its layer or frame clock", 0.75)
         print(f"    plugin resources after disable: {read_pss_kib(pid)} KiB PSS; {original_threads} threads")
         before, ticks = read_stat(pid)
         began = time.monotonic()
@@ -120,8 +126,9 @@ def sync_assets():
     (ROOT / "clipboard.json").write_text(secret)
     (ROOT / "notifications").write_text(secret)
     config.write_text(f'[wallpaper]\npath = "color:#1A2B3C"\n[calendar]\ncaldav_urls = ["{secret}"]\n')
-    run("kaze-shell", "greeter-sync", "--config", str(config), "--target", str(cache))
+    run("env", "LC_ALL=vi_VN.UTF-8", "kaze-shell", "greeter-sync", "--config", str(config), "--target", str(cache))
     bundle = tomllib.loads((cache / "greeter.toml").read_text())
+    require(bundle["locale"] == "en", "greeter must default to English regardless of the system locale")
     require(bundle["colors"] and bundle["font"] and bundle["wallpaper"] and bundle["avatar"], "greeter bundle incomplete")
     require({entry.name for entry in cache.iterdir()} == {"greeter.toml", bundle["wallpaper"], bundle["avatar"]}, "unexpected public paths")
     for entry in cache.iterdir():

@@ -1,0 +1,245 @@
+AnnotateSaved	Screenshot saved
+BrightnessLabel	Brightness
+CalendarApril	April
+CalendarAugust	August
+CalendarDecember	December
+CalendarFebruary	February
+CalendarFriday	Fri
+CalendarJanuary	January
+CalendarJuly	July
+CalendarJune	June
+CalendarMarch	March
+CalendarMay	May
+CalendarMonday	Mon
+CalendarNovember	November
+CalendarOctober	October
+CalendarSaturday	Sat
+CalendarSeptember	September
+CalendarSunday	Sun
+CalendarThursday	Thu
+CalendarTuesday	Tue
+CalendarWednesday	Wed
+CaptureHint	Drag to select | Enter to confirm | Esc to cancel
+CcAudio	Audio
+CcCalendar	Calendar
+CcHome	Home
+CcNetwork	Network
+CcNotifications	Notify
+CcScreenTime	Screen
+CcSysmon	Sysmon
+CcWeather	Weather
+ClipboardEmpty	Clipboard history is empty
+ClipboardPinned	Pinned
+ColorCopied	Color copied
+ConfirmPrompt	Click again to confirm
+ControlCenterTitle	CONTROL CENTER
+EmojiAngry	angry mad
+EmojiBell	bell notification
+EmojiBlush	blush smile friendly
+EmojiBrokenHeart	broken heart
+EmojiBug	bug debug
+EmojiBulb	idea bulb light
+EmojiCamera	camera photo
+EmojiCelebrate	party celebrate
+EmojiCheck	check done pass
+EmojiClap	clap applause
+EmojiClipboard	clipboard paste
+EmojiCoffee	coffee caffeine
+EmojiConfetti	party popper confetti
+EmojiCopyHint	Press Enter to copy
+EmojiCross	cross error wrong cancel
+EmojiCry	cry sob
+EmojiDesktop	desktop monitor
+EmojiFamily	family parents children
+EmojiFile	file document
+EmojiFire	fire hot lit
+EmojiFolder	folder directory
+EmojiGame	game controller
+EmojiGear	gear settings config
+EmojiGrateful	grateful touched
+EmojiGrin	grin smile happy
+EmojiHandshake	handshake deal
+EmojiHeadphones	headphones music
+EmojiHeart	red heart love
+EmojiHeartEyes	heart eyes love
+EmojiJoy	joy laugh tear haha
+EmojiKey	key
+EmojiKeyboard	keyboard
+EmojiLaptop	laptop computer dev code
+EmojiLightning	lightning flash fast power
+EmojiLock	lock security password
+EmojiLove	love hearts
+EmojiMicrophone	microphone mic audio
+EmojiMoon	moon night dark
+EmojiMouse	mouse
+EmojiMusic	music note
+EmojiMute	mute silence
+EmojiNoodles	noodle pho ramen
+EmojiPeace	peace victory
+EmojiPhone	phone mobile
+EmojiPizza	pizza food
+EmojiRain	rain weather
+EmojiRainbow	rainbow
+EmojiRocket	rocket launch fast
+EmojiSalute	salute
+EmojiShock	mind blown shock
+EmojiSleep	sleep tired
+EmojiSparkles	sparkles magic shine
+EmojiSpeaker	speaker volume sound
+EmojiStar	star favorite
+EmojiSun	sun day light
+EmojiSunglasses	cool sunglasses
+EmojiTea	tea matcha
+EmojiThanks	pray thanks
+EmojiThink	think hmm
+EmojiThumbsDown	thumbs down no dislike
+EmojiThumbsUp	thumbs up ok like
+EmojiTools	tools wrench fix
+EmojiUnlock	unlock
+EmojiVideo	video record camera
+EmojiVietnam	vietnam flag
+EmojiWarning	warning alert
+GreeterConfirm	Confirm
+GreeterLogin	Log in
+GreeterPowerOff	Power off
+GreeterUser	User
+LanguageEnglish	English
+LanguageSystem	Follow system
+LanguageVietnamese	Vietnamese
+LauncherNoMatches	No matches
+LauncherPanelClipboard	Clipboard History
+LauncherPanelControlCenter	Control Center
+LauncherPanelLayout	Cycle Bar Layout Preset
+LauncherPanelOffline	Toggle Offline Mode
+LauncherPanelSession	Session Power Menu
+LauncherPanelSettings	Open Settings
+LauncherPanelTheme	Toggle Light / Dark Theme
+LauncherPlaceholderApps	Type to launch (= calc, /emoji, /pan, /wall)...
+LauncherPlaceholderClip	Filter clipboard (Shift+Del removes)...
+LauncherPlaceholderFilter	Type to filter...
+LauncherPromptApps	Apps >
+LauncherPromptClip	Clip >
+LockPasswordPlaceholder	Password...
+LockUnlocking	Verifying...
+LockWrongPassword	Authentication failed
+NotificationsClearAll	Clear All
+NotificationsEmpty	No notifications
+NotificationsHeader	Notifications
+OpDisplay	Display
+OpLayout	Layout
+OpRecord	Record
+OpSettings	Settings
+PolkitAuthenticate	Authenticate
+PolkitCancel	Cancel
+PolkitCapsLock	Caps Lock is ON
+PowerHibernate	Hibernate
+PowerLock	Lock
+PowerLogout	Logout
+PowerReboot	Reboot
+PowerRebootUefi	Reboot to UEFI
+PowerShutdown	Shutdown
+PowerSuspend	Suspend
+QuickBluetooth	Bluetooth
+QuickCaffeine	Caffeine
+QuickDnd	Do Not Disturb
+QuickNightLight	Night Light
+QuickTheme	Theme
+QuickWifi	Wi-Fi
+SessionMenuTitle	Session
+SettingsAbsorbNotifications	Absorb notifications
+SettingsAbsorbOsd	Absorb OSD
+SettingsAddItem	+ Add item
+SettingsAppearance	Appearance & Theme
+SettingsAppTemplates	App templates
+SettingsAuto	Auto / unset
+SettingsAutoNightLight	Automatic night light
+SettingsBack	< Back
+SettingsBackgroundColor	Background color
+SettingsBackgroundOpacity	Background opacity
+SettingsBars	Bars & Widgets
+SettingsBasicWayland	basic Wayland
+SettingsBrowseWallpapers	Browse wallpapers
+SettingsCalendarSync	Test calendar sync
+SettingsCancel	Cancel
+SettingsCapabilities	Capabilities
+SettingsCanvas	Desktop & Lock Canvas
+SettingsCenterSlots	Center slots
+SettingsCompositorBackend	Compositor backend
+SettingsDetails	Details
+SettingsDiagnostics	Diagnostics
+SettingsDirectory	Directory
+SettingsDisable	Disable
+SettingsDisplay	Display, Night Light & Corners
+SettingsDock	Dock & Switcher
+SettingsDuration	Duration (ms)
+SettingsDynamicPalette	Dynamic palette
+SettingsEnable	Enable
+SettingsEnabled	Enabled
+SettingsEndSlots	End slots
+SettingsEnterValue	Enter value
+SettingsFailed	Failed
+SettingsFillMode	Fill mode
+SettingsFontScale	Font scale
+SettingsGrant	Grant
+SettingsGrantAndEnable	Grant & Enable
+SettingsGreeterAvatar	Greeter avatar
+SettingsGridLayout	Grid layout
+SettingsGroupByApp	Group by app
+SettingsHighContrast	High contrast
+SettingsIdle	Idle, Lockscreen & Power
+SettingsIgnoredMimeTypes	Ignored MIME types
+SettingsIsland	Dynamic Island
+SettingsLanguage	Language
+SettingsLauncher	Launcher & Clipboard
+SettingsLayoutPreset	Layout preset
+SettingsLiveActivities	Live activities
+SettingsManageDisplays	Manage displays
+SettingsMode	Mode
+SettingsNoMatches	No matching settings
+SettingsNoPlugins	No plugins installed
+SettingsNoWallpaperPreviews	No wallpaper previews available
+SettingsNoWarnings	No config or template warnings
+SettingsNotifications	Notifications & OSD
+SettingsOfflineMode	Offline mode
+SettingsPalette	Color palette
+SettingsPath	Path
+SettingsPauseOnFullscreen	Pause in fullscreen
+SettingsPeek	Peek in fullscreen
+SettingsPinnedApps	Pinned apps
+SettingsPluginManager	Plugin Manager
+SettingsPosition	Position
+SettingsProviders	Providers
+SettingsReload	Reload
+SettingsRemove	Remove
+SettingsReset	Reset
+SettingsRetry	Retry
+SettingsRounding	Rounding
+SettingsSave	Save
+SettingsSearch	Search settings (Ctrl+F)
+SettingsSearchResults	Search results
+SettingsServices	Services & Privacy
+SettingsSessionMenu	Session menu
+SettingsSlideshowInterval	Slideshow interval (s)
+SettingsStartSlots	Start slots
+SettingsStorageHint	Reset inherits config.toml or the default value. Changes go to settings.toml.
+SettingsSyncGreeter	Sync greeter
+SettingsSyncTextScale	Sync GNOME text scale
+SettingsSystem	Plugins, Greeter & System
+SettingsThickness	Thickness
+SettingsTimeZone	Time zone
+SettingsTitle	Kaze Settings
+SettingsToggleBackdrop	Toggle backdrop
+SettingsToggleEditMode	Toggle edit mode
+SettingsTransition	Transition
+SettingsUndo	Undo last change
+SettingsWallpaper	Wallpaper & Backdrop
+SettingsWallpaperLibrary	Wallpaper library
+SettingsWarnings	Warnings
+SettingsWarningsAndDiagnostics	Warnings and diagnostics
+SettingsWidgetKind	Widget kind
+StateDark	Dark
+StateLight	Light
+StateOff	Off
+StateOn	On
+StateUnavailable	N/A
+VolumeLabel	Volume

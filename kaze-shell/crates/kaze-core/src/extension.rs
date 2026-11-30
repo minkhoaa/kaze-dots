@@ -124,6 +124,7 @@ pub enum SystemEvent {
     },
     LayoutPresetChanged(LayoutPreset),
     ConfigReloaded,
+    IslandStyleChanged,
     ThemeChanged(ThemeMode),
     PointerClick {
         surface_id: String,
@@ -450,6 +451,13 @@ pub struct PolkitRequest {
     pub details: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaSeek {
+    pub player: String,
+    pub track_id: String,
+    pub position_us: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShellAction {
     Wm(WmAction),
@@ -479,6 +487,8 @@ pub enum ShellAction {
     BacklightStep(i32),
     BacklightSet(u8),
     MediaCommand(String),
+    MediaSeek(MediaSeek),
+    IslandStyleChanged,
     WifiToggle,
     BluetoothToggle,
     SetNightLight {

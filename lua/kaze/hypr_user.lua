@@ -48,8 +48,8 @@ local DEFAULTS = {
     border_override = nil,
     blur = {
         enabled = true,
-        size = 3,
-        passes = 1,
+        size = 6,
+        passes = 2,
         xray = true,
     },
     opacity = {
@@ -125,8 +125,8 @@ function M.visual_config(cfg)
             inactive_opacity = tonumber(op.inactive) or 1.0,
             blur = {
                 enabled = blur.enabled ~= false,
-                size = blur.size or 3,
-                passes = blur.passes or 1,
+                size = blur.size or DEFAULTS.blur.size,
+                passes = blur.passes or DEFAULTS.blur.passes,
                 xray = blur.xray ~= false,
             },
             shadow = shadow_tbl,

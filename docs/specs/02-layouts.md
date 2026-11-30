@@ -1,19 +1,19 @@
 # Spec 02 — Bar Layout & Geometry (`kaze-shell` Native)
 
-## 1. Visual System (Omarchy-Inspired Flat Geometry)
+## 1. Visual System
 
 Layout geometry is unified across `kaze-shell` (`config/kaze-shell/config.toml` + `LayoutPreset`) and Hyprland (`hypr/core.lua`, `hypr/rules.lua`):
 
-- **Default (`omarchy`) sharp corners (`0px`):** `corner_radius = 0.0` in `config/kaze-shell/config.toml`; `rounding = 0` in `hypr/core.lua`. Switching presets live updates Hyprland geometry via `LayoutPreset::hypr_geometry()`.
-- **Crisp `2px` borders, zero shadows:** `border_width = 2.0` in `config/kaze-shell/config.toml`; `border_size = 2`, `decoration.shadow.enabled = false` in `hypr/core.lua`.
+- **New installs default to `island`:** the top bar has two tonal pills and a Dynamic Island at the center. The optional notch style replaces the floating treatment with a continuous top bezel.
+- **Bar styling is separate from window styling:** the seeded rail uses `corner_radius = 8.0`. `LayoutPreset::hypr_geometry()` still controls Hyprland gaps, borders, rounding and blur separately from shell styling.
 - **No double animations:** `hypr/rules.lua` applies `no_anim = true` to `kaze-shell` animated layer namespaces (`^kaze-(bar|island|notify|notify-group|osd|launcher|cc|session|dock|switcher|lock|greeter|capture|canvas|corners).*$`).
 - **Hyprland framing grid:** `gaps_in = 4`, `gaps_out = 8` matching `margin_edge = 8`, `margin_ends = 8`. Optional native single-window smart gaps (`smart_gaps = true` in `user.lua`) collapse gaps/borders on `w[tv1]` and `f[1]`.
 
-## 2. Config Default: Vertical Left Rail (`omarchy`, `42px`)
+## 2. Optional Vertical Left Rail (`omarchy`, `42px`)
 
 ```text
  ┌────┐
- │ 󰀻  │  start:   launcher, workspaces (1..5, square capsules, 0px radius)
+ │ 󰀻  │  start:   launcher, workspaces (1..5, spring-animated pills)
  │ 1  │
  │[2] │
  │ 3  │
@@ -53,8 +53,8 @@ Layout geometry is unified across `kaze-shell` (`config/kaze-shell/config.toml` 
 
 | Preset ID | Legacy Aliases | Bar / Dock / Hyprland Geometry |
 |---|---|---|
-| `island` *(Installer default)* | `dynamic-island`, `hardware-notch`, `glass-studio`, `concave-notch`, `glass`, `macos` | Centered Dynamic Island pill expanding on media, record & share; `gaps_in = 6`, `gaps_out = 10`, `border_size = 2`, `rounding = 12`, `blur_enabled = true`, overlay radius `14px` |
-| `omarchy` *(Config default)* | `omarchy-rail`, `rail`, `brutalist`, `tui-hacker`, `floating-rail` | Flush left `42px` industrial rail, `gaps_in = 4`, `gaps_out = 8`, `border_size = 2`, `rounding = 0`, `blur_enabled = false`, solid `>= 0.96` overlay opacity |
+| `island` *(New installs)* | `dynamic-island`, `hardware-notch`, `glass-studio`, `concave-notch`, `glass`, `macos` | Centered Dynamic Island pill expanding on media, record & share; `gaps_in = 6`, `gaps_out = 10`, `border_size = 2`, `rounding = 12`, `blur_enabled = true`; overlays use the shared tonal styling in all presets |
+| `omarchy` | `omarchy-rail`, `rail`, `brutalist`, `tui-hacker`, `floating-rail` | Flush left `42px` industrial rail, `gaps_in = 4`, `gaps_out = 8`, `border_size = 2`, `rounding = 0`, `blur_enabled = false`, solid `>= 0.96` overlay opacity |
 | `swiss` | `swiss-grid`, `notion`, `corner-hud`, `floating-islands`, `retro-90s`, `cinema-frame` | `30px` paper-light text strip, `gaps_in = 6`, `gaps_out = 12`, `border_size = 1`, `rounding = 0`, `blur_enabled = false`, `1px` overlay borders |
 | `ghost` | `ghost-zero`, `zero-bar` | Auto-hide zero-chrome edge-to-edge workspace (`gaps_in = 0`, `gaps_out = 0`, `border_size = 1`, `rounding = 0`, `blur_enabled = false`) |
 

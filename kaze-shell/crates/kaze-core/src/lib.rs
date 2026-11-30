@@ -17,8 +17,11 @@ pub mod state;
 pub mod surface;
 pub mod text_input;
 pub mod theme;
+pub mod ui;
 
-pub use anim::{Spring, SPRING_MAX_DT_SECS, SPRING_POS_EPSILON, SPRING_VEL_EPSILON};
+pub use anim::{
+    Presence, PresenceSpring, Spring, SPRING_MAX_DT_SECS, SPRING_POS_EPSILON, SPRING_VEL_EPSILON,
+};
 pub use canvas::{
     normalize_angle_deg, snap_rotation_15, CanvasLayer, CanvasWidget, CanvasWidgetKind, UndoStack,
     CANVAS_MIN_DIM, CANVAS_UNDO_CAP,
@@ -41,7 +44,8 @@ pub use desktop::{
 };
 pub use extension::{
     CapturedOutputFrame, DirtyFlags, ImeEvent, IpcResult, KazeExtension, KeyEvent, KeyModifiers,
-    OsdKind, PointerButton, PolkitRequest, ShellAction, ShellContext, SystemEvent, WindowGeometry,
+    MediaSeek, OsdKind, PointerButton, PolkitRequest, ShellAction, ShellContext, SystemEvent,
+    WindowGeometry,
 };
 pub use i18n::{t, I18nKey, Locale};
 pub use layout::{
@@ -60,8 +64,8 @@ pub use state::{
     WifiApInfo, WorkspaceState,
 };
 pub use surface::{
-    Anchor, Color, CornerPos, EdgeInsets, HitTarget, IconKind, KeyboardMode, Layer, PaintCmd, Rect,
-    SurfaceSpec, TextAlign,
+    Anchor, Color, CornerPos, CornerRadii, EdgeInsets, FontWeight, HitTarget, IconKind,
+    KeyboardMode, Layer, PaintCmd, Rect, SurfaceSpec, TextAlign,
 };
 pub use text_input::{TextDirection, TextInputOutcome, TextInputState};
 pub use theme::{GeneratedTheme, PaletteColors, ResolvedPalette, TerminalColors, ThemePaths};

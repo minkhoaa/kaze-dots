@@ -1013,7 +1013,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
       -- kaze-shell/config.toml seeded cleanly and zero noctalia artifacts created
       local kshell_cfg = read_file(sb.config .. "/kaze-shell/config.toml") or ""
-      assert_contains(kshell_cfg, '[layout]\npreset = "omarchy"\n', "kaze-shell/config.toml must seed default layout preset")
+      assert_contains(kshell_cfg, '[layout]\npreset = "island"\n', "kaze-shell/config.toml must seed default layout preset")
       assert_true(not lexists(sb.config .. "/noctalia/config.toml"), "apply.sh must not seed noctalia/config.toml")
       assert_true(not lexists(sb.config .. "/noctalia/palettes/Kaze-Swiss.json"), "apply.sh must not seed noctalia palettes")
 
@@ -1068,7 +1068,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(is_dir(b1), "1st backup dir must exist")
 
       -- Make user edits to all editable/user-owned files
-      local edit_kshell = (read_file(sb.config .. "/kaze-shell/config.toml") or "") .. "\n# kaze-bb-user-kshell-edit\n"
+      local edit_kshell, locale_edits = (read_file(sb.config .. "/kaze-shell/config.toml") or "")
+        :gsub('locale = "en"', 'locale = "vi"')
+      assert_eq(locale_edits, 1, "apply.sh must seed the English locale once")
       local edit_accels = (read_file(sb.config .. "/Thunar/accels.scm") or "") .. "\n; kaze-bb-user-accels-edit\n"
       local edit_user_lua = "-- kaze-bb-user-lua-edit\nreturn { smart_gaps = true }\n"
       local edit_user_zsh = "# kaze-bb-user-zsh-edit\nexport KAZE_BB_ZSH=1\n"
@@ -1129,7 +1131,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(is_symlink(sb.data .. "/kaze-dots/lua/kaze"), "lua/kaze symlink must exist in spaced XDG_DATA_HOME")
 
       local kshell_cfg = read_file(sb.config .. "/kaze-shell/config.toml") or ""
-      assert_contains(kshell_cfg, '[layout]\npreset = "omarchy"\n', "spaced XDG_CONFIG_HOME must seed kaze-shell/config.toml")
+      assert_contains(kshell_cfg, '[layout]\npreset = "island"\n', "spaced XDG_CONFIG_HOME must seed kaze-shell/config.toml")
 
       -- Reapply in spaced paths to verify spaced baseline preservation
       local r2 = run_apply(sb, { "--yes" })

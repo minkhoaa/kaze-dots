@@ -250,7 +250,7 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
         if item.enabled {
             commands.push(PaintCmd::RoundedRect {
                 rect,
-                radius: if radius > 0.0 { 4.0 } else { 0.0 },
+                radius: 10.0,
                 fill: Some(surface_container.with_opacity(0.65)),
                 stroke: None,
                 stroke_width: 0.0,
@@ -297,7 +297,7 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
         ),
     };
 
-    SurfaceSpec {
+    let mut spec = SurfaceSpec {
         id: SURFACE_ID.to_string(),
         namespace: NAMESPACE.to_string(),
         output: None,
@@ -317,8 +317,10 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
         animating: false,
         input_regions: None,
         ime_cursor_rect: None,
-        track_pointer_motion: false,
-    }
+        track_pointer_motion: true,
+    };
+    kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
+    spec
 }
 
 #[cfg(test)]

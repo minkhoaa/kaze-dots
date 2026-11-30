@@ -16,6 +16,10 @@ use kaze_core::{
     KazeExtension, KeyEvent, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction,
     ShellContext, SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
 };
+use kaze_core::{
+    ui::{self, Control, M3Theme},
+    CornerRadii, FontWeight, Spring,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -64,52 +68,44 @@ struct FilteredItem {
 #[derive(Debug, Clone, Copy)]
 struct PanelItem {
     id: &'static str,
-    title_en: &'static str,
-    title_vi: &'static str,
+    title: I18nKey,
     subtitle: &'static str,
 }
 
 const PANELS: &[PanelItem] = &[
     PanelItem {
         id: "cc",
-        title_en: "Control Center",
-        title_vi: "Trung tâm điều khiển",
+        title: I18nKey::LauncherPanelControlCenter,
         subtitle: "Open quick toggles, sliders & notifications",
     },
     PanelItem {
         id: "clip",
-        title_en: "Clipboard History",
-        title_vi: "Lịch sử bảng tạm",
+        title: I18nKey::LauncherPanelClipboard,
         subtitle: "Browse pinned & encrypted clipboard entries",
     },
     PanelItem {
         id: "session",
-        title_en: "Session Power Menu",
-        title_vi: "Menu nguồn phiên",
+        title: I18nKey::LauncherPanelSession,
         subtitle: "Lock, Suspend, Hibernate, Logout, Reboot, Shutdown",
     },
     PanelItem {
         id: "theme",
-        title_en: "Toggle Light / Dark Theme",
-        title_vi: "Đổi giao diện Sáng / Tối",
+        title: I18nKey::LauncherPanelTheme,
         subtitle: "Switch active kaze-shell color mode & apply templates",
     },
     PanelItem {
         id: "layout",
-        title_en: "Cycle Bar Layout Preset",
-        title_vi: "Chuyển bố cục thanh Bar",
+        title: I18nKey::LauncherPanelLayout,
         subtitle: "Cycle Omarchy -> Island -> Swiss -> Ghost",
     },
     PanelItem {
         id: "offline",
-        title_en: "Toggle Offline Mode",
-        title_vi: "Bật / Tắt Chế độ Ngoại tuyến",
+        title: I18nKey::LauncherPanelOffline,
         subtitle: "Block all outbound network queries globally",
     },
     PanelItem {
         id: "settings",
-        title_en: "Open Settings",
-        title_vi: "Mở cài đặt",
+        title: I18nKey::LauncherPanelSettings,
         subtitle: "Edit settings.toml without changing config.toml",
     },
 ];
@@ -141,6 +137,8 @@ pub struct LauncherExtension {
     plugin_query: Option<(String, String)>,
     plugin_matches: Vec<kaze_core::plugin::PluginCard>,
     selected: usize,
+    selection: [Spring; 2],
+    hover: Option<String>,
     scroll_offset: usize,
     cached_spec: Option<SurfaceSpec>,
 }
@@ -186,6 +184,8 @@ impl LauncherExtension {
             plugin_query: None,
             plugin_matches: Vec::new(),
             selected: 0,
+            selection: [Spring::expressive_fast(0.0); 2],
+            hover: None,
             scroll_offset: 0,
             cached_spec: None,
         }
@@ -392,11 +392,13 @@ impl LauncherExtension {
                         .strip_prefix(':')
                         .map(|q| q.trim_end_matches(':'))
                         .unwrap_or(tail);
-                    for (entry, score) in search_emojis(query.trim(), &self.recent_emojis) {
+                    for (glyph, label, score) in
+                        search_emojis(query, &self.recent_emojis, state.locale)
+                    {
                         self.filtered.push(FilteredItem {
-                            kind: ItemKind::Emoji(entry.glyph.to_string()),
-                            title: format!("{}  {}", entry.glyph, entry.keywords),
-                            subtitle: "Enter copy emoji".into(),
+                            kind: ItemKind::Emoji(glyph.into()),
+                            title: format!("{glyph}  {label}"),
+                            subtitle: t(state.locale, I18nKey::EmojiCopyHint).into(),
                             icon: String::new(),
                             fallback_icon: None,
                             score,
@@ -405,10 +407,7 @@ impl LauncherExtension {
                 } else if prefix == "/pan" && enabled(LauncherProvider::Panels) {
                     let sub_q = tail.trim();
                     for p in PANELS {
-                        let title = match state.locale {
-                            kaze_core::Locale::Vi => p.title_vi,
-                            kaze_core::Locale::En => p.title_en,
-                        };
+                        let title = t(state.locale, p.title);
                         if let Some(score) = fuzzy_score(sub_q, &format!("{title} {}", p.id)) {
                             let panel_icon = match p.id {
                                 "cc" => IconKind::Sliders,
@@ -588,6 +587,7 @@ impl LauncherExtension {
         self.selected = 0;
         self.scroll_offset = 0;
         self.cached_spec = None;
+        self.hover = None;
         self.plugin_query = None;
         self.plugin_matches.clear();
         self.wall_mode_active = false;
@@ -875,7 +875,7 @@ impl LauncherExtension {
             self.cached_spec = None;
             return;
         }
-        self.cached_spec = Some(build_launcher_surface(
+        let (mut spec, selection_layer) = build_launcher_surface(
             state,
             &self.mode,
             self.category,
@@ -886,7 +886,51 @@ impl LauncherExtension {
             &self.filtered,
             self.selected,
             self.scroll_offset,
-        ));
+        );
+        let theme = M3Theme::from_state(state);
+        let target_id = format!("launcher:row:{}", self.selected);
+        if let Some(hit) = spec.hit_targets.iter().find(|hit| hit.id == target_id) {
+            let mut r = hit.rect;
+            let snap = self.cached_spec.as_ref().is_none_or(|old| {
+                old.height != spec.height
+                    || old.width != spec.width
+                    || !old.hit_targets.iter().any(|hit| hit.id == target_id)
+            });
+            for (spring, pos) in self.selection.iter_mut().zip([r.x, r.y]) {
+                if snap {
+                    spring.snap(pos);
+                } else {
+                    spring.set_target(pos);
+                }
+            }
+            r.x = self.selection[0].value;
+            r.y = self.selection[1].value;
+            spec.commands.insert(
+                selection_layer,
+                PaintCmd::RoundedRect {
+                    rect: r,
+                    radius: 14.0,
+                    fill: Some(theme.colors.primary_container_color()),
+                    stroke: None,
+                    stroke_width: 0.0,
+                },
+            );
+            spec.animating = self.selection.iter().any(|s| !s.is_settled());
+        }
+        if let Some(hit) = self.hover.as_deref().and_then(|id| {
+            spec.hit_targets
+                .iter()
+                .find(|hit| hit.id == id && hit.id != target_id)
+        }) {
+            spec.commands.push(ui::state_layer(
+                hit.rect,
+                12.0,
+                theme.colors.on_surface_color(),
+                1.0,
+            ));
+        }
+        ui::frame_surface(&mut spec, theme);
+        self.cached_spec = Some(spec);
     }
 }
 
@@ -899,6 +943,48 @@ impl KazeExtension for LauncherExtension {
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         match event {
+            SystemEvent::FrameTick {
+                surface_id,
+                dt_secs,
+            } if surface_id == SURFACE_ID && self.is_open() => {
+                for s in &mut self.selection {
+                    s.step(*dt_secs);
+                }
+                self.rebuild(ctx.state);
+                DirtyFlags::LAUNCHER
+            }
+            SystemEvent::PointerEnter { surface_id, x, y }
+            | SystemEvent::PointerMotion { surface_id, x, y }
+                if surface_id == SURFACE_ID && self.is_open() =>
+            {
+                let next = self
+                    .cached_spec
+                    .as_ref()
+                    .and_then(|spec| {
+                        spec.hit_targets
+                            .iter()
+                            .find(|hit| hit.rect.contains(*x, *y))
+                    })
+                    .map(|hit| hit.id.as_str());
+                if next == self.hover.as_deref() {
+                    return DirtyFlags::NONE;
+                }
+                self.hover = next.map(str::to_owned);
+                if let Some(index) = next
+                    .and_then(|id| id.strip_prefix("launcher:row:"))
+                    .and_then(|id| id.parse::<usize>().ok())
+                {
+                    self.selected = index;
+                }
+                self.rebuild(ctx.state);
+                DirtyFlags::LAUNCHER
+            }
+            SystemEvent::PointerLeave { surface_id }
+                if surface_id == SURFACE_ID && self.hover.take().is_some() =>
+            {
+                self.rebuild(ctx.state);
+                DirtyFlags::LAUNCHER
+            }
             SystemEvent::KeyInput { surface_id, key } if surface_id == SURFACE_ID => {
                 self.handle_key(key, ctx)
             }
@@ -1295,7 +1381,7 @@ fn build_launcher_surface(
     filtered: &[FilteredItem],
     selected: usize,
     scroll_offset: usize,
-) -> SurfaceSpec {
+) -> (SurfaceSpec, usize) {
     let cfg = &state.config.launcher;
     let bar = &state.config.bar;
     let colors = state.palette.for_mode(state.theme_mode);
@@ -1307,7 +1393,7 @@ fn build_launcher_surface(
             .overlay_bg_opacity(bar.background_opacity),
     );
     let primary = colors.primary_color();
-    let on_primary = colors.on_primary_color();
+    let theme = M3Theme::from_state(state);
     let tertiary = colors.tertiary_color();
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
@@ -1362,9 +1448,14 @@ fn build_launcher_surface(
 
     // 1. Input bar
     commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(border_w, border_w, w - border_w * 2.0, input_h),
-        radius: 0.0,
-        fill: Some(surface_container),
+        rect: Rect::new(
+            border_w + 8.0,
+            border_w + 4.0,
+            w - border_w * 2.0 - 16.0,
+            input_h - 6.0,
+        ),
+        radius: 22.0,
+        fill: Some(colors.surface_container_high_color()),
         stroke: None,
         stroke_width: 0.0,
     });
@@ -1378,17 +1469,25 @@ fn build_launcher_surface(
     let prompt_w = ((prompt.chars().count() as f32) * 8.4 + 8.0).clamp(44.0, 180.0);
     let input_y = border_w + 10.0;
 
-    commands.push(PaintCmd::RichText {
-        rect: Rect::new(pad_x, input_y, prompt_w, 24.0),
+    commands.push(ui::icon(
+        Rect::new(pad_x + 1.0, input_y + 3.0, 17.0, 17.0),
+        IconKind::Search,
+        primary,
+        false,
+    ));
+    commands.push(PaintCmd::UiText {
+        rect: Rect::new(pad_x + 24.0, input_y, prompt_w, 24.0),
         text: prompt,
         color: primary,
         size: 13.5,
-        bold: true,
+        weight: FontWeight::Bold,
         align: TextAlign::Left,
         max_lines: 1,
+        ellipsize: true,
+        mono: false,
     });
 
-    let query_x = pad_x + prompt_w + 4.0;
+    let query_x = pad_x + prompt_w + 28.0;
     let query_w = (w - query_x - count_w - pad_x - 6.0).max(80.0);
     let placeholder = if is_apps {
         t(loc, I18nKey::LauncherPlaceholderApps)
@@ -1414,14 +1513,13 @@ fn build_launcher_surface(
     let caret_x = (query_x + (chars_before as f32) * 8.0).min(query_x + query_w - 4.0);
     let ime_cursor_rect = Some(Rect::new(caret_x, input_y, 2.0, 24.0));
 
-    commands.push(PaintCmd::Text {
-        rect: Rect::new(w - pad_x - count_w, border_w, count_w, input_h),
-        text: count_text,
-        color: muted,
-        size: 11.0,
-        bold: false,
-        align: TextAlign::Right,
-    });
+    ui::badge_chip(
+        &mut commands,
+        Rect::new(w - pad_x - count_w, border_w + 10.0, count_w, 24.0),
+        &count_text,
+        colors.surface_container_highest_color(),
+        muted,
+    );
 
     // Optional Category & List/Grid bar in Apps mode, or Dark/Light/Dynamic toggles in /wall
     let mut div_y = border_w + input_h;
@@ -1460,26 +1558,15 @@ fn build_launcher_surface(
             let pw = if id.ends_with("dynamic") { 72.0 } else { 54.0 };
             let rx = px_right - pw;
             let prect = Rect::new(rx, div_y + 3.0, pw, cat_bar_h - 6.0);
-            commands.push(PaintCmd::RoundedRect {
-                rect: prect,
-                radius: 4.0,
-                fill: Some(if active { primary } else { surface_variant }),
-                stroke: None,
-                stroke_width: 0.0,
-            });
-            commands.push(PaintCmd::RichText {
-                rect: prect,
-                text: label.to_string(),
-                color: if active { on_primary } else { on_surface },
-                size: 10.5,
-                bold: active,
-                align: TextAlign::Center,
-                max_lines: 1,
-            });
-            hit_targets.push(HitTarget {
-                rect: prect,
-                id: id.into(),
-            });
+            ui::filter_chip(
+                &mut commands,
+                &mut hit_targets,
+                Control { rect: prect, id },
+                label,
+                active,
+                0.0,
+                theme,
+            );
             px_right = rx - 6.0;
         }
         div_y += cat_bar_h;
@@ -1489,27 +1576,19 @@ fn build_launcher_surface(
             let active = *cat == category;
             let tab_w = 50.0f32;
             let tab_rect = Rect::new(cx, div_y + 3.0, tab_w, cat_bar_h - 6.0);
-            if active {
-                commands.push(PaintCmd::RoundedRect {
+            let id = format!("launcher:cat:{idx}");
+            ui::filter_chip(
+                &mut commands,
+                &mut hit_targets,
+                Control {
                     rect: tab_rect,
-                    radius: 4.0,
-                    fill: Some(surface_variant),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-            }
-            commands.push(PaintCmd::Text {
-                rect: tab_rect,
-                text: cat.label().to_string(),
-                color: if active { primary } else { muted },
-                size: 10.5,
-                bold: active,
-                align: TextAlign::Center,
-            });
-            hit_targets.push(HitTarget {
-                rect: tab_rect,
-                id: format!("launcher:cat:{idx}"),
-            });
+                    id: &id,
+                },
+                cat.label(),
+                active,
+                0.0,
+                theme,
+            );
             cx += tab_w + 4.0;
         }
         let view_rect = Rect::new(w - pad_x - 56.0, div_y + 3.0, 56.0, cat_bar_h - 6.0);
@@ -1544,15 +1623,18 @@ fn build_launcher_surface(
     });
 
     let list_y = div_y + divider_h + list_pad_y;
+    let mut selection_layer = commands.len();
     if filtered.is_empty() {
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: Rect::new(pad_x, list_y + 6.0, w - pad_x * 2.0, row_h - 8.0),
             text: t(loc, I18nKey::LauncherNoMatches).to_string(),
             color: muted,
             size: 12.5,
-            bold: false,
+            weight: FontWeight::Regular,
             align: TextAlign::Center,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
     } else if grid_active {
         let cap = eff_grid_rows * 3;
@@ -1568,31 +1650,34 @@ fn build_launcher_surface(
             let ty = list_y + row as f32 * tile_h;
             let tile_rect = Rect::new(tx, ty, tile_w, tile_h - 6.0);
             let is_sel = item_idx == selected;
-            commands.push(PaintCmd::RoundedRect {
-                rect: tile_rect,
-                radius: 6.0,
-                fill: Some(if is_sel {
-                    surface_variant
-                } else {
-                    surface_container
-                }),
-                stroke: if is_sel {
-                    Some(primary)
-                } else {
-                    Some(outline_variant)
-                },
-                stroke_width: if is_sel { 1.5 } else { 0.8 },
-            });
+            if !is_sel {
+                commands.insert(
+                    selection_layer,
+                    PaintCmd::RoundedRect {
+                        rect: tile_rect,
+                        radius: 14.0,
+                        fill: Some(surface_container),
+                        stroke: None,
+                        stroke_width: 0.0,
+                    },
+                );
+                selection_layer += 1;
+            }
             if wall_mode {
                 let thumb_rect = Rect::new(tx + 8.0, ty + 6.0, tile_w - 16.0, 74.0);
                 if let ItemKind::Wallpaper(ref wp) = item.kind {
                     if let Some((iw, ih, rgba)) = wall_thumbs.get(wp) {
+                        commands.push(PaintCmd::ClipPush {
+                            rect: thumb_rect,
+                            radii: CornerRadii::uniform(10.0),
+                        });
                         commands.push(PaintCmd::Image {
                             rect: thumb_rect,
                             width: *iw,
                             height: *ih,
                             rgba_premul: Arc::clone(rgba),
                         });
+                        commands.push(PaintCmd::ClipPop);
                     } else {
                         commands.push(PaintCmd::RoundedRect {
                             rect: thumb_rect,
@@ -1615,14 +1700,20 @@ fn build_launcher_surface(
                         });
                     }
                 }
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(tx + 6.0, ty + 84.0, tile_w - 12.0, 20.0),
                     text: item.title.clone(),
                     color: if is_sel { primary } else { on_surface },
                     size: 11.0,
-                    bold: is_sel,
+                    weight: if is_sel {
+                        FontWeight::Bold
+                    } else {
+                        FontWeight::Regular
+                    },
                     align: TextAlign::Center,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
             } else {
                 let icon_rect = Rect::new(tx + (tile_w - 36.0) * 0.5, ty + 6.0, 36.0, 36.0);
@@ -1642,24 +1733,32 @@ fn build_launcher_surface(
                         level: None,
                     });
                 }
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(tx + 8.0, ty + 45.0, tile_w - 16.0, 18.0),
                     text: item.title.clone(),
                     color: on_surface,
                     size: 11.5,
-                    bold: is_sel,
+                    weight: if is_sel {
+                        FontWeight::Bold
+                    } else {
+                        FontWeight::Regular
+                    },
                     align: TextAlign::Center,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
                 if !item.subtitle.is_empty() {
-                    commands.push(PaintCmd::RichText {
+                    commands.push(PaintCmd::UiText {
                         rect: Rect::new(tx + 8.0, ty + 62.0, tile_w - 16.0, 14.0),
                         text: item.subtitle.clone(),
                         color: muted,
                         size: 9.0,
-                        bold: false,
+                        weight: FontWeight::Regular,
                         align: TextAlign::Center,
                         max_lines: 1,
+                        ellipsize: true,
+                        mono: false,
                     });
                 }
             }
@@ -1675,23 +1774,6 @@ fn build_launcher_surface(
             let ry = list_y + vis_idx as f32 * row_h;
             let row_rect = Rect::new(border_w + 4.0, ry, w - border_w * 2.0 - 8.0, row_h - 2.0);
             let is_sel = item_idx == selected;
-
-            if is_sel {
-                commands.push(PaintCmd::RoundedRect {
-                    rect: row_rect,
-                    radius: if bar.corner_radius > 0.0 { 4.0 } else { 0.0 },
-                    fill: Some(surface_variant),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(row_rect.x, row_rect.y, 3.0, row_rect.h),
-                    radius: 0.0,
-                    fill: Some(primary),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-            }
 
             let mut text_x = row_rect.x + 12.0;
             if !item.icon.is_empty() {
@@ -1725,34 +1807,48 @@ fn build_launcher_surface(
             }
             let text_w = (row_rect.x + row_rect.w - text_x - 10.0).max(80.0);
             if is_apps && !item.subtitle.is_empty() {
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(text_x, ry + 4.0, text_w, 19.0),
                     text: item.title.clone(),
                     color: on_surface,
                     size: 13.0,
-                    bold: is_sel,
+                    weight: if is_sel {
+                        FontWeight::Bold
+                    } else {
+                        FontWeight::Regular
+                    },
                     align: TextAlign::Left,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(text_x, ry + 23.0, text_w, 16.0),
                     text: item.subtitle.clone(),
                     color: muted,
                     size: 10.5,
-                    bold: false,
+                    weight: FontWeight::Regular,
                     align: TextAlign::Left,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
             } else {
                 let text_y = ry + (row_rect.h - 20.0) * 0.5;
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(text_x, text_y, text_w, 22.0),
                     text: item.title.clone(),
                     color: on_surface,
                     size: 13.0,
-                    bold: is_sel,
+                    weight: if is_sel {
+                        FontWeight::Bold
+                    } else {
+                        FontWeight::Regular
+                    },
                     align: TextAlign::Left,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
             }
 
@@ -1763,33 +1859,36 @@ fn build_launcher_surface(
         }
     }
 
-    SurfaceSpec {
-        id: SURFACE_ID.to_string(),
-        namespace: NAMESPACE.to_string(),
-        output: None,
-        layer: Layer::Overlay,
-        keyboard_interactivity: KeyboardMode::Exclusive,
-        anchor: Anchor::TOP,
-        exclusive_zone: 0,
-        width: cfg.width.clamp(420, 960),
-        height: total_h,
-        margin: EdgeInsets {
-            top: cfg.offset_y,
-            ..EdgeInsets::default()
+    (
+        SurfaceSpec {
+            id: SURFACE_ID.to_string(),
+            namespace: NAMESPACE.to_string(),
+            output: None,
+            layer: Layer::Overlay,
+            keyboard_interactivity: KeyboardMode::Exclusive,
+            anchor: Anchor::TOP,
+            exclusive_zone: 0,
+            width: cfg.width.clamp(420, 960),
+            height: total_h,
+            margin: EdgeInsets {
+                top: cfg.offset_y,
+                ..EdgeInsets::default()
+            },
+            corner_radius: bar
+                .corner_radius
+                .max(state.layout_preset.overlay_corner_radius()),
+            background: bg,
+            border_color: outline_variant,
+            border_width: border_w,
+            commands,
+            hit_targets,
+            animating: false,
+            input_regions: None,
+            ime_cursor_rect,
+            track_pointer_motion: true,
         },
-        corner_radius: bar
-            .corner_radius
-            .max(state.layout_preset.overlay_corner_radius()),
-        background: bg,
-        border_color: outline_variant,
-        border_width: border_w,
-        commands,
-        hit_targets,
-        animating: false,
-        input_regions: None,
-        ime_cursor_rect,
-        track_pointer_motion: false,
-    }
+        selection_layer,
+    )
 }
 
 #[cfg(test)]
@@ -2035,7 +2134,7 @@ mod tests {
         ext.on_ipc("launcher-open", &[], &mut ctx);
         let has_prompt = |ext: &LauncherExtension, locale| {
             ext.surfaces()[0].commands.iter().any(|cmd| {
-            matches!(cmd, PaintCmd::RichText { text, .. } if text == t(locale, I18nKey::LauncherPromptApps))
+            matches!(cmd, PaintCmd::UiText { text, .. } if text == t(locale, I18nKey::LauncherPromptApps))
         })
         };
         assert!(has_prompt(&ext, kaze_core::Locale::En));

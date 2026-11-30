@@ -840,7 +840,7 @@ fn build_clipboard_surface(
     let muted = colors.on_surface_variant_color();
     let outline_variant = colors.outline_variant_color();
     let surface_container = colors.surface_container_color();
-    let surface_variant = colors.surface_variant_color();
+    let surface_variant = colors.surface_container_high_color();
     let selection_color = colors.secondary_color().with_opacity(0.35);
 
     let border_w = state.layout_preset.overlay_border_width();
@@ -861,9 +861,14 @@ fn build_clipboard_surface(
     let mut hit_targets = Vec::with_capacity(visible_rows * 2 + 6);
 
     commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(border_w, border_w, w - border_w * 2.0, input_h),
-        radius: 0.0,
-        fill: Some(surface_container),
+        rect: Rect::new(
+            border_w + 8.0,
+            border_w + 4.0,
+            w - border_w * 2.0 - 16.0,
+            input_h - 6.0,
+        ),
+        radius: 22.0,
+        fill: Some(colors.surface_container_high_color()),
         stroke: None,
         stroke_width: 0.0,
     });
@@ -1168,7 +1173,7 @@ fn build_clipboard_surface(
         }
     }
 
-    SurfaceSpec {
+    let mut spec = SurfaceSpec {
         id: SURFACE_ID.to_string(),
         namespace: NAMESPACE.to_string(),
         output: None,
@@ -1193,8 +1198,10 @@ fn build_clipboard_surface(
         animating: false,
         input_regions: None,
         ime_cursor_rect,
-        track_pointer_motion: false,
-    }
+        track_pointer_motion: true,
+    };
+    kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
+    spec
 }
 
 #[cfg(test)]

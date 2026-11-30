@@ -201,7 +201,7 @@ impl PolkitExtension {
         let input_rect = Rect::new(22.0, 134.0, w - 44.0, 40.0);
         commands.push(PaintCmd::RoundedRect {
             rect: input_rect,
-            radius: 10.0,
+            radius: 20.0,
             fill: Some(surface_alt),
             stroke: Some(if error.is_some() { urgent } else { border }),
             stroke_width: 1.5,
@@ -298,7 +298,7 @@ impl PolkitExtension {
             });
         }
 
-        self.cached_spec = Some(SurfaceSpec {
+        let mut spec = SurfaceSpec {
             id: SURFACE_ID.into(),
             namespace: NAMESPACE.into(),
             output: None,
@@ -318,8 +318,14 @@ impl PolkitExtension {
             animating: false,
             input_regions: None,
             ime_cursor_rect: None, // Never offer credentials to a third-party input method.
-            track_pointer_motion: false,
-        });
+            track_pointer_motion: true,
+        };
+        let theme = kaze_core::ui::M3Theme {
+            opacity: 0.96,
+            ..kaze_core::ui::M3Theme::from_state(state)
+        };
+        kaze_core::ui::frame_surface(&mut spec, theme);
+        self.cached_spec = Some(spec);
     }
 }
 

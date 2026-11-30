@@ -1,0 +1,245 @@
+AnnotateSaved	Đã lưu ảnh chụp
+BrightnessLabel	Độ sáng
+CalendarApril	Tháng 4
+CalendarAugust	Tháng 8
+CalendarDecember	Tháng 12
+CalendarFebruary	Tháng 2
+CalendarFriday	T6
+CalendarJanuary	Tháng 1
+CalendarJuly	Tháng 7
+CalendarJune	Tháng 6
+CalendarMarch	Tháng 3
+CalendarMay	Tháng 5
+CalendarMonday	T2
+CalendarNovember	Tháng 11
+CalendarOctober	Tháng 10
+CalendarSaturday	T7
+CalendarSeptember	Tháng 9
+CalendarSunday	CN
+CalendarThursday	T5
+CalendarTuesday	T3
+CalendarWednesday	T4
+CaptureHint	Kéo để chọn | Enter xác nhận | Esc hủy
+CcAudio	Âm thanh
+CcCalendar	Lịch
+CcHome	Trang chủ
+CcNetwork	Mạng
+CcNotifications	Thông báo
+CcScreenTime	Màn hình
+CcSysmon	Hệ thống
+CcWeather	Thời tiết
+ClipboardEmpty	Lịch sử bộ nhớ tạm trống
+ClipboardPinned	Đã ghim
+ColorCopied	Đã chép mã màu
+ConfirmPrompt	Bấm lần nữa để xác nhận
+ControlCenterTitle	TRUNG TÂM ĐIỀU KHIỂN
+EmojiAngry	gian du tuc
+EmojiBell	chuong thong bao
+EmojiBlush	mim cuoi de thuong
+EmojiBrokenHeart	that tinh tan vo
+EmojiBug	loi sau
+EmojiBulb	y tuong bong den
+EmojiCamera	chup anh may anh
+EmojiCelebrate	an mung sinh nhat
+EmojiCheck	hoan thanh dung xong
+EmojiClap	vo tay khen ngoi
+EmojiClipboard	bang tam nho
+EmojiCoffee	ca phe
+EmojiConfetti	chuc mung
+EmojiCopyHint	Nhấn Enter để sao chép
+EmojiCross	sai loi huy
+EmojiCry	khoc buon
+EmojiDesktop	man hinh
+EmojiFamily	gia dinh
+EmojiFile	tap tin tai lieu
+EmojiFire	lua chay nong
+EmojiFolder	thu muc
+EmojiGame	tro choi
+EmojiGear	cai dat cau hinh
+EmojiGrateful	cam dong
+EmojiGrin	vui cuoi
+EmojiHandshake	bat tay hop tac
+EmojiHeadphones	tai nghe nhac
+EmojiHeart	trai tim yeu
+EmojiHeartEyes	yeu thich me
+EmojiJoy	cuoi ra nuoc mat
+EmojiKey	chia khoa
+EmojiKeyboard	ban phim
+EmojiLaptop	may tinh lap trinh
+EmojiLightning	set nhanh dien
+EmojiLock	khoa bao mat mat khau
+EmojiLove	yeu thuong am ap
+EmojiMicrophone	micro thu am
+EmojiMoon	mat trang dem toi
+EmojiMouse	con chuot
+EmojiMusic	am nhac
+EmojiMute	tat tieng im lang
+EmojiNoodles	mi bun
+EmojiPeace	chien thang
+EmojiPhone	dien thoai
+EmojiPizza	banh
+EmojiRain	mua thoi tiet
+EmojiRainbow	cau vong
+EmojiRocket	ten lua phong nhanh
+EmojiSalute	chao tuan lenh
+EmojiShock	bat ngo no nao
+EmojiSleep	ngu buon ngu
+EmojiSparkles	lap lanh
+EmojiSpeaker	loa am luong
+EmojiStar	ngoi sao yeu thich
+EmojiSun	mat troi ngay nang
+EmojiSunglasses	ngau kinh ram
+EmojiTea	tra
+EmojiThanks	cam on xin chao
+EmojiThink	suy nghi ban khoan
+EmojiThumbsDown	khong thich
+EmojiThumbsUp	dong y tot
+EmojiTools	cong cu sua chua
+EmojiUnlock	mo khoa
+EmojiVideo	quay phim
+EmojiVietnam	co viet nam
+EmojiWarning	canh bao
+GreeterConfirm	Xác nhận
+GreeterLogin	Đăng nhập
+GreeterPowerOff	Tắt máy
+GreeterUser	Người dùng
+LanguageEnglish	Tiếng Anh
+LanguageSystem	Theo hệ thống
+LanguageVietnamese	Tiếng Việt
+LauncherNoMatches	Không tìm thấy kết quả
+LauncherPanelClipboard	Lịch sử bảng tạm
+LauncherPanelControlCenter	Trung tâm điều khiển
+LauncherPanelLayout	Chuyển bố cục thanh Bar
+LauncherPanelOffline	Bật / Tắt Chế độ Ngoại tuyến
+LauncherPanelSession	Menu nguồn phiên
+LauncherPanelSettings	Mở cài đặt
+LauncherPanelTheme	Đổi giao diện Sáng / Tối
+LauncherPlaceholderApps	Gõ để mở (= tính toán, /emoji, /pan, /wall)...
+LauncherPlaceholderClip	Lọc bộ nhớ tạm (Shift+Del xóa)...
+LauncherPlaceholderFilter	Gõ để lọc...
+LauncherPromptApps	Ứng dụng >
+LauncherPromptClip	Nhớ tạm >
+LockPasswordPlaceholder	Mật khẩu...
+LockUnlocking	Đang xác thực...
+LockWrongPassword	Sai mật khẩu
+NotificationsClearAll	Xóa tất cả
+NotificationsEmpty	Không có thông báo
+NotificationsHeader	Thông báo
+OpDisplay	Màn hình
+OpLayout	Bố cục
+OpRecord	Ghi hình
+OpSettings	Cài đặt
+PolkitAuthenticate	Xác thực
+PolkitCancel	Hủy
+PolkitCapsLock	Đang bật Caps Lock
+PowerHibernate	Ngủ đông
+PowerLock	Khóa
+PowerLogout	Đăng xuất
+PowerReboot	Khởi động lại
+PowerRebootUefi	Vào UEFI
+PowerShutdown	Tắt máy
+PowerSuspend	Ngủ
+QuickBluetooth	Bluetooth
+QuickCaffeine	Giữ màn hình
+QuickDnd	Không làm phiền
+QuickNightLight	Ánh sáng đêm
+QuickTheme	Giao diện
+QuickWifi	Wi-Fi
+SessionMenuTitle	Phiên làm việc
+SettingsAbsorbNotifications	Gộp thông báo
+SettingsAbsorbOsd	Gộp OSD
+SettingsAddItem	+ Thêm mục
+SettingsAppearance	Giao diện & chủ đề
+SettingsAppTemplates	Mẫu giao diện ứng dụng
+SettingsAuto	Tự động / chưa đặt
+SettingsAutoNightLight	Lọc ánh sáng đêm tự động
+SettingsBack	< Quay lại
+SettingsBackgroundColor	Màu nền
+SettingsBackgroundOpacity	Độ đục nền
+SettingsBars	Thanh & tiện ích
+SettingsBasicWayland	Wayland cơ bản
+SettingsBrowseWallpapers	Chọn hình nền
+SettingsCalendarSync	Thử đồng bộ lịch
+SettingsCancel	Hủy
+SettingsCapabilities	Khả năng
+SettingsCanvas	Desktop & bố cục khóa
+SettingsCenterSlots	Vị trí giữa thanh
+SettingsCompositorBackend	Backend compositor
+SettingsDetails	Chi tiết
+SettingsDiagnostics	Chẩn đoán
+SettingsDirectory	Thư mục
+SettingsDisable	Tắt
+SettingsDisplay	Màn hình, lọc ánh sáng & góc
+SettingsDock	Dock & chuyển cửa sổ
+SettingsDuration	Thời lượng (ms)
+SettingsDynamicPalette	Bảng màu động
+SettingsEnable	Bật
+SettingsEnabled	Bật
+SettingsEndSlots	Vị trí cuối thanh
+SettingsEnterValue	Nhập giá trị
+SettingsFailed	Lỗi
+SettingsFillMode	Kiểu lấp đầy
+SettingsFontScale	Tỷ lệ chữ
+SettingsGrant	Cấp quyền
+SettingsGrantAndEnable	Cấp & Bật
+SettingsGreeterAvatar	Ảnh đại diện màn hình đăng nhập
+SettingsGridLayout	Bố cục lưới
+SettingsGroupByApp	Nhóm theo ứng dụng
+SettingsHighContrast	Độ tương phản cao
+SettingsIdle	Chờ, khóa & nguồn điện
+SettingsIgnoredMimeTypes	Bỏ qua loại MIME
+SettingsIsland	Đảo động
+SettingsLanguage	Ngôn ngữ
+SettingsLauncher	Launcher & bộ nhớ tạm
+SettingsLayoutPreset	Bố cục có sẵn
+SettingsLiveActivities	Hoạt động trực tiếp
+SettingsManageDisplays	Quản lý màn hình
+SettingsMode	Chế độ
+SettingsNoMatches	Không có cài đặt phù hợp
+SettingsNoPlugins	Chưa cài plugin
+SettingsNoWallpaperPreviews	Chưa có ảnh xem trước
+SettingsNoWarnings	Không có cảnh báo cấu hình hoặc mẫu
+SettingsNotifications	Thông báo & OSD
+SettingsOfflineMode	Chế độ ngoại tuyến
+SettingsPalette	Bảng màu
+SettingsPath	Đường dẫn
+SettingsPauseOnFullscreen	Dừng khi toàn màn hình
+SettingsPeek	Hiện nhanh khi toàn màn hình
+SettingsPinnedApps	Ứng dụng ghim
+SettingsPluginManager	Quản lý plugin
+SettingsPosition	Vị trí
+SettingsProviders	Nguồn kết quả
+SettingsReload	Tải lại
+SettingsRemove	Gỡ bỏ
+SettingsReset	Đặt lại
+SettingsRetry	Thử lại
+SettingsRounding	Bo góc
+SettingsSave	Lưu
+SettingsSearch	Tìm cài đặt (Ctrl+F)
+SettingsSearchResults	Kết quả tìm kiếm
+SettingsServices	Dịch vụ & quyền riêng tư
+SettingsSessionMenu	Tùy chọn phiên
+SettingsSlideshowInterval	Đổi hình sau (giây)
+SettingsStartSlots	Vị trí đầu thanh
+SettingsStorageHint	Đặt lại dùng config.toml hoặc mặc định. Thay đổi lưu trong settings.toml.
+SettingsSyncGreeter	Đồng bộ đăng nhập
+SettingsSyncTextScale	Đồng bộ cỡ chữ GNOME
+SettingsSystem	Plugin, đăng nhập & hệ thống
+SettingsThickness	Độ dày
+SettingsTimeZone	Múi giờ
+SettingsTitle	Cài đặt Kaze
+SettingsToggleBackdrop	Bật/tắt phông nền
+SettingsToggleEditMode	Bật/tắt sửa bố cục
+SettingsTransition	Chuyển cảnh
+SettingsUndo	Hoàn tác
+SettingsWallpaper	Hình nền & phông nền
+SettingsWallpaperLibrary	Thư viện hình nền
+SettingsWarnings	Cảnh báo
+SettingsWarningsAndDiagnostics	Cảnh báo và chẩn đoán
+SettingsWidgetKind	Loại tiện ích
+StateDark	Tối
+StateLight	Sáng
+StateOff	Tắt
+StateOn	Bật
+StateUnavailable	Không có
+VolumeLabel	Âm lượng

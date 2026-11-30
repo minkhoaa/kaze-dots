@@ -145,6 +145,7 @@ struct Daemon {
 
 const CAPTURE_TIMEOUT: &str = "capture:screencopy-timeout";
 const RESUME_CANVAS_TIMEOUT: &str = "canvas:resume-timeout";
+const OVERLAY_CLOSE_TIMER: &str = "ui:overlay-close";
 const CALENDAR_REMINDER: &str = "cal:reminder";
 
 fn opens_canvas(cmd: &str) -> bool {
@@ -377,6 +378,12 @@ impl Daemon {
     }
 
     fn dispatch_system_event(&mut self, event: SystemEvent) {
+        if matches!(&event, SystemEvent::TimerFired { id } if id == OVERLAY_CLOSE_TIMER) {
+            self.ui.expire_closing_overlays();
+            self.sync_overlay_close_timer();
+            let _ = self.wayland_conn.flush();
+            return;
+        }
         if matches!(
             event,
             SystemEvent::ScreencopyReady { .. } | SystemEvent::ScreencopyFailed { .. }
@@ -870,6 +877,7 @@ impl Daemon {
             | SystemEvent::PointerRelease { .. }
             | SystemEvent::WindowPreviewReady { .. }
             | SystemEvent::OsdRequested(_)
+            | SystemEvent::IslandStyleChanged
             | SystemEvent::OutputsPowerChanged
             | SystemEvent::ScreencopyReady { .. }
             | SystemEvent::ScreencopyFailed { .. } => {}
@@ -1005,6 +1013,19 @@ impl Daemon {
         }
     }
 
+    fn sync_overlay_close_timer(&mut self) {
+        if let Some(deadline) = self.ui.overlay_deadline() {
+            if !self.timers.contains_key(OVERLAY_CLOSE_TIMER) {
+                self.schedule_named_timer(
+                    OVERLAY_CLOSE_TIMER.into(),
+                    deadline.saturating_duration_since(Instant::now()),
+                );
+            }
+        } else {
+            self.cancel_named_timer(OVERLAY_CLOSE_TIMER);
+        }
+    }
+
     fn sync_ui_surfaces(&mut self, dirty: DirtyFlags) {
         let mut specs = Vec::new();
         for ext in &self.extensions {
@@ -1016,7 +1037,15 @@ impl Daemon {
         let has_capture_surface = specs
             .iter()
             .any(|s| s.id.starts_with("capture:") || s.id.starts_with("picker:"));
-        self.ui.sync_surfaces(specs, dirty);
+        self.ui.sync_surfaces(
+            specs,
+            dirty,
+            !self.lock_spawn_pending
+                && self.active_lock_pid.is_none()
+                && !self.state.session_locked
+                && !self.state.preparing_for_sleep,
+        );
+        self.sync_overlay_close_timer();
         let _ = self.wayland_conn.flush();
         if dirty.contains(DirtyFlags::CAPTURE) && !has_capture_surface {
             kaze_core::trim_glibc_heap();
@@ -1086,6 +1115,14 @@ impl Daemon {
                     if let Some(ref sys) = self.sys {
                         sys.send(SysCommand::MediaCommand(cmd));
                     }
+                }
+                ShellAction::MediaSeek(seek) => {
+                    if let Some(ref sys) = self.sys {
+                        sys.send(SysCommand::MediaSeek(seek));
+                    }
+                }
+                ShellAction::IslandStyleChanged => {
+                    self.dispatch_system_event(SystemEvent::IslandStyleChanged)
                 }
                 ShellAction::WifiToggle => {
                     if let Some(ref sys) = self.sys {

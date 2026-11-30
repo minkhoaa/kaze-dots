@@ -1,6 +1,10 @@
 use kaze_core::{
-    t, AppState, ClockTime, Color, HitTarget, I18nKey, IconKind, Locale, MediaPlayback,
-    NetworkKind, PaintCmd, Rect, TextAlign, TextInputState,
+    t, AppState, ClockTime, Color, HitTarget, I18nKey, IconKind, MediaPlayback, NetworkKind,
+    PaintCmd, Rect, TextAlign, TextInputState,
+};
+use kaze_core::{
+    ui::{self, Control, M3Theme, Segment, Tile, TonalLevel},
+    CornerRadii, FontWeight, Spring,
 };
 use std::sync::OnceLock;
 
@@ -22,24 +26,22 @@ pub enum CcTab {
 }
 
 impl CcTab {
-    pub const ALL: &'static [(Self, &'static str, &'static str, IconKind)] = &[
-        (Self::Home, "home", "Home", IconKind::Sliders),
-        (Self::Network, "network", "Network", IconKind::Wifi),
+    pub const ALL: &'static [(Self, I18nKey, IconKind)] = &[
+        (Self::Home, I18nKey::CcHome, IconKind::Sliders),
+        (Self::Network, I18nKey::CcNetwork, IconKind::Wifi),
         (
             Self::Bluetooth,
-            "bluetooth",
-            "Bluetooth",
+            I18nKey::QuickBluetooth,
             IconKind::Bluetooth,
         ),
-        (Self::Audio, "audio", "Audio", IconKind::Volume),
-        (Self::Sysmon, "sysmon", "Sysmon", IconKind::Cpu),
-        (Self::Weather, "weather", "Weather", IconKind::Weather),
-        (Self::ScreenTime, "screentime", "Screen", IconKind::Clock),
-        (Self::Calendar, "calendar", "Calendar", IconKind::Calendar),
+        (Self::Audio, I18nKey::CcAudio, IconKind::Volume),
+        (Self::Sysmon, I18nKey::CcSysmon, IconKind::Cpu),
+        (Self::Weather, I18nKey::CcWeather, IconKind::Weather),
+        (Self::ScreenTime, I18nKey::CcScreenTime, IconKind::Clock),
+        (Self::Calendar, I18nKey::CcCalendar, IconKind::Calendar),
         (
             Self::Notifications,
-            "notifications",
-            "Notify",
+            I18nKey::CcNotifications,
             IconKind::Bell,
         ),
     ];
@@ -120,16 +122,6 @@ pub struct PaletteTheme {
 impl PaletteTheme {
     pub fn from_state(state: &AppState) -> Self {
         let colors = state.palette.for_mode(state.theme_mode);
-        let radius = state
-            .config
-            .bar
-            .corner_radius
-            .max(state.layout_preset.overlay_corner_radius());
-        let tile_r = if radius > 0.0 {
-            (radius * 0.55).min(10.0)
-        } else {
-            0.0
-        };
         Self {
             primary: colors.primary_color(),
             on_primary: colors.on_primary_color(),
@@ -139,13 +131,14 @@ impl PaletteTheme {
             on_surface: colors.on_surface_color(),
             muted: colors.on_surface_variant_color(),
             surface_container: colors.surface_container_color(),
-            surface_variant: colors.surface_variant_color(),
+            surface_variant: colors.surface_container_highest_color(),
             outline_variant: colors.outline_variant_color(),
-            tile_r,
+            tile_r: 16.0,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_sidebar(
     commands: &mut Vec<PaintCmd>,
     hit_targets: &mut Vec<HitTarget>,
@@ -153,46 +146,40 @@ pub fn render_sidebar(
     active_tab: CcTab,
     pal: &PaletteTheme,
     total_h: f32,
+    indicator_y: f32,
+    panel_radius: f32,
 ) -> f32 {
     let sb_w = sidebar_width(state);
     if sb_w <= 0.0 {
         return 0.0;
     }
     let compact = sb_w < 70.0;
-    commands.push(PaintCmd::RoundedRect {
+    commands.push(PaintCmd::RoundedRectEx {
         rect: Rect::new(0.0, 0.0, sb_w, total_h),
-        radius: 0.0,
+        radii: CornerRadii {
+            tl: panel_radius,
+            bl: panel_radius,
+            ..CornerRadii::default()
+        },
         fill: Some(pal.surface_container.with_opacity(0.65)),
         stroke: None,
         stroke_width: 0.0,
     });
-    commands.push(PaintCmd::Line {
-        x1: sb_w - 0.5,
-        y1: 0.0,
-        x2: sb_w - 0.5,
-        y2: total_h,
-        color: pal.outline_variant,
-        width: 1.0,
+    let colors = state.palette.for_mode(state.theme_mode);
+    commands.push(PaintCmd::RoundedRect {
+        rect: Rect::new(6.0, indicator_y, sb_w - 12.0, 30.0),
+        radius: 15.0,
+        fill: Some(colors.primary_container_color()),
+        stroke: None,
+        stroke_width: 0.0,
     });
-
-    let mut y = 12.0f32;
-    let btn_h = 30.0f32;
-    for &(tab, id, label, icon) in CcTab::ALL {
+    let mut y = 12.0;
+    let btn_h = 30.0;
+    for &(tab, label, icon) in CcTab::ALL {
         let is_sel = tab == active_tab;
         let rect = Rect::new(6.0, y, sb_w - 12.0, btn_h);
-        commands.push(PaintCmd::RoundedRect {
-            rect,
-            radius: pal.tile_r.min(7.0),
-            fill: Some(if is_sel {
-                pal.primary
-            } else {
-                Color::TRANSPARENT
-            }),
-            stroke: None,
-            stroke_width: 0.0,
-        });
         let fg = if is_sel {
-            pal.on_primary
+            colors.on_primary_container_color()
         } else {
             pal.on_surface
         };
@@ -209,38 +196,97 @@ pub fn render_sidebar(
             level: None,
         });
         if !compact {
-            let label = if state.locale == Locale::Vi {
-                match tab {
-                    CcTab::Home => "Trang chủ",
-                    CcTab::Network => "Mạng",
-                    CcTab::Bluetooth => label,
-                    CcTab::Audio => "Âm thanh",
-                    CcTab::Sysmon => "Hệ thống",
-                    CcTab::Weather => "Thời tiết",
-                    CcTab::ScreenTime => "Màn hình",
-                    CcTab::Calendar => "Lịch",
-                    CcTab::Notifications => "Thông báo",
-                }
-            } else {
-                label
-            };
-            commands.push(PaintCmd::RichText {
+            commands.push(PaintCmd::UiText {
                 rect: Rect::new(rect.x + 28.0, y, rect.w - 32.0, btn_h),
-                text: label.to_string(),
+                text: t(state.locale, label).into(),
                 color: fg,
                 size: 11.0,
-                bold: is_sel,
+                weight: if is_sel {
+                    FontWeight::Bold
+                } else {
+                    FontWeight::Regular
+                },
                 align: TextAlign::Left,
                 max_lines: 1,
+                ellipsize: true,
+                mono: false,
             });
         }
         hit_targets.push(HitTarget {
             rect,
-            id: format!("cc:tab:{id}"),
+            id: format!("cc:tab:{}", tab.id_str()),
         });
         y += btn_h + 4.0;
     }
     sb_w
+}
+
+pub(crate) struct CcMotion {
+    pub tab: Spring,
+    pub volume: Spring,
+    pub brightness: Spring,
+    pub tiles: [Spring; 6],
+}
+
+impl Default for CcMotion {
+    fn default() -> Self {
+        Self {
+            tab: Spring::expressive_fast(12.0),
+            volume: Spring::effects_fast(0.0),
+            brightness: Spring::effects_fast(0.0),
+            tiles: [Spring::effects_fast(0.0); 6],
+        }
+    }
+}
+
+impl CcMotion {
+    pub fn retarget(&mut self, state: &AppState, tab: CcTab, snap: bool) {
+        let tab_y =
+            12.0 + CcTab::ALL.iter().position(|(t, ..)| *t == tab).unwrap_or(0) as f32 * 34.0;
+        let update = |spring: &mut Spring, target| {
+            if snap {
+                spring.snap(target)
+            } else {
+                spring.set_target(target)
+            }
+        };
+        update(&mut self.tab, tab_y);
+        update(
+            &mut self.volume,
+            f32::from(state.audio.volume_pct.min(100)) / 100.0,
+        );
+        update(
+            &mut self.brightness,
+            f32::from(state.backlight.percentage.min(100)) / 100.0,
+        );
+        let targets = [
+            state.network.connected,
+            state.bluetooth.available && state.bluetooth.powered,
+            state.dnd,
+            state.nightlight_enabled,
+            state.caffeine_enabled,
+            state.theme_mode == kaze_core::ThemeMode::Light,
+        ];
+        for (spring, target) in self.tiles.iter_mut().zip(targets) {
+            update(spring, f32::from(u8::from(target)));
+        }
+    }
+
+    pub fn animating(&self) -> bool {
+        [&self.tab, &self.volume, &self.brightness]
+            .into_iter()
+            .chain(self.tiles.iter())
+            .any(|s| !s.is_settled())
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        for spring in [&mut self.tab, &mut self.volume, &mut self.brightness]
+            .into_iter()
+            .chain(self.tiles.iter_mut())
+        {
+            spring.step(dt);
+        }
+    }
 }
 
 struct ToggleTile {
@@ -248,7 +294,6 @@ struct ToggleTile {
     icon: IconKind,
     title: &'static str,
     subtitle: String,
-    active: bool,
 }
 
 fn local_hostname() -> &'static str {
@@ -266,11 +311,15 @@ fn live_uptime_secs(sysmon_secs: u64) -> u64 {
     if sysmon_secs > 0 {
         return sysmon_secs;
     }
-    std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-        .map(|v| v.max(0.0) as u64)
-        .unwrap_or(0)
+    static UPTIME: OnceLock<(u64, std::time::Instant)> = OnceLock::new();
+    let (baseline, sampled_at) = UPTIME.get_or_init(|| {
+        let seconds = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .map_or(0, |s| s.max(0.0) as u64);
+        (seconds, std::time::Instant::now())
+    });
+    baseline.saturating_add(sampled_at.elapsed().as_secs())
 }
 
 fn format_uptime(secs: u64) -> String {
@@ -293,30 +342,31 @@ pub fn render_home_tab(
     state: &AppState,
     pal: &PaletteTheme,
     pending_power: Option<&str>,
+    motion: &CcMotion,
     x0: f32,
     inner_w: f32,
     mut y: f32,
 ) -> f32 {
     let loc = state.locale;
     let gap = 8.0f32;
+    let theme = M3Theme::from_state(state);
 
     // Lightweight User + Uptime + Host hero card
     let hero_rect = Rect::new(x0, y, inner_w, 44.0);
-    commands.push(PaintCmd::RoundedRect {
-        rect: hero_rect,
-        radius: pal.tile_r,
-        fill: Some(pal.surface_container),
-        stroke: Some(pal.outline_variant),
-        stroke_width: 1.0,
-    });
+    ui::tonal_card(commands, hero_rect, 16.0, TonalLevel::Container, 0.0, theme);
     let h_av_rect = Rect::new(x0 + 10.0, y + 8.0, 28.0, 28.0);
     if let Some((aw, ah, pixels)) = &state.user_account.avatar {
+        commands.push(PaintCmd::ClipPush {
+            rect: h_av_rect,
+            radii: CornerRadii::uniform(14.0),
+        });
         commands.push(PaintCmd::Image {
             rect: h_av_rect,
             width: *aw,
             height: *ah,
             rgba_premul: pixels.clone(),
         });
+        commands.push(PaintCmd::ClipPop);
     } else {
         commands.push(PaintCmd::Circle {
             cx: h_av_rect.x + 14.0,
@@ -324,14 +374,16 @@ pub fn render_home_tab(
             radius: 14.0,
             fill: pal.primary,
         });
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: h_av_rect,
             text: state.user_account.initials.clone(),
             color: pal.on_primary,
             size: 11.5,
-            bold: true,
+            weight: FontWeight::Bold,
             align: TextAlign::Center,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
     }
     let display_name = if !state.user_account.real_name.trim().is_empty() {
@@ -347,17 +399,19 @@ pub fn render_home_tab(
         state.user_account.username.as_str()
     };
     let up_str = format_uptime(live_uptime_secs(state.sysmon.uptime_secs));
-    commands.push(PaintCmd::RichText {
-        rect: Rect::new(x0 + 46.0, y + 6.0, inner_w - 56.0, 17.0),
+    commands.push(PaintCmd::UiText {
+        rect: Rect::new(x0 + 46.0, y + 6.0, (inner_w - 122.0).max(25.0), 17.0),
         text: display_name.to_string(),
         color: pal.on_surface,
         size: 12.0,
-        bold: true,
+        weight: FontWeight::Bold,
         align: TextAlign::Left,
         max_lines: 1,
+        ellipsize: true,
+        mono: false,
     });
-    commands.push(PaintCmd::RichText {
-        rect: Rect::new(x0 + 46.0, y + 23.0, inner_w - 56.0, 15.0),
+    commands.push(PaintCmd::UiText {
+        rect: Rect::new(x0 + 46.0, y + 23.0, (inner_w - 122.0).max(25.0), 15.0),
         text: format!(
             "{user_handle}@{} · {up_str} · {}",
             local_hostname(),
@@ -365,10 +419,28 @@ pub fn render_home_tab(
         ),
         color: pal.muted,
         size: 10.0,
-        bold: false,
+        weight: FontWeight::Regular,
         align: TextAlign::Left,
         max_lines: 1,
+        ellipsize: true,
+        mono: false,
     });
+    let actions = [
+        ("cc:op:settings", IconKind::Settings),
+        ("cc:op:session", IconKind::PowerOff),
+    ];
+    for (i, (id, kind)) in actions.into_iter().enumerate() {
+        let rect = Rect::new(x0 + inner_w - 70.0 + i as f32 * 32.0, y + 7.0, 30.0, 30.0);
+        ui::icon_button(
+            commands,
+            hit_targets,
+            Control { rect, id },
+            kind,
+            false,
+            0.0,
+            theme,
+        );
+    }
     y += 52.0;
     let wifi_sub = if !state.network.available {
         t(loc, I18nKey::StateUnavailable).to_string()
@@ -406,14 +478,12 @@ pub fn render_home_tab(
             },
             title: t(loc, I18nKey::QuickWifi),
             subtitle: wifi_sub,
-            active: state.network.connected,
         },
         ToggleTile {
             id: "cc:toggle:bt",
             icon: IconKind::Bluetooth,
             title: t(loc, I18nKey::QuickBluetooth),
             subtitle: bt_sub,
-            active: state.bluetooth.available && state.bluetooth.powered,
         },
         ToggleTile {
             id: "cc:toggle:dnd",
@@ -428,7 +498,6 @@ pub fn render_home_tab(
             } else {
                 t(loc, I18nKey::StateOff).into()
             },
-            active: state.dnd,
         },
         ToggleTile {
             id: "cc:toggle:nightlight",
@@ -439,7 +508,6 @@ pub fn render_home_tab(
             } else {
                 t(loc, I18nKey::StateOff).into()
             },
-            active: state.nightlight_enabled,
         },
         ToggleTile {
             id: "cc:toggle:caffeine",
@@ -450,7 +518,6 @@ pub fn render_home_tab(
             } else {
                 t(loc, I18nKey::StateOff).into()
             },
-            active: state.caffeine_enabled,
         },
         ToggleTile {
             id: "cc:toggle:theme",
@@ -461,69 +528,30 @@ pub fn render_home_tab(
             } else {
                 t(loc, I18nKey::StateDark).into()
             },
-            active: state.theme_mode == kaze_core::ThemeMode::Light,
         },
     ];
 
-    let tile_w = (inner_w - gap * 2.0) / 3.0;
-    let tile_h = 48.0f32;
+    let tile_w = (inner_w - gap) * 0.5;
+    let tile_h = 48.0;
     for (idx, tile) in tiles.iter().enumerate() {
-        let col = (idx % 3) as f32;
-        let row = (idx / 3) as f32;
-        let tx = x0 + col * (tile_w + gap);
-        let ty = y + row * (tile_h + gap);
+        let tx = x0 + (idx % 2) as f32 * (tile_w + gap);
+        let ty = y + (idx / 2) as f32 * (tile_h + gap);
         let rect = Rect::new(tx, ty, tile_w, tile_h);
-        let (fill, fg, sub_fg) = if tile.active {
-            (
-                pal.primary,
-                pal.on_primary,
-                pal.on_primary.with_opacity(0.82),
-            )
-        } else {
-            (pal.surface_container, pal.on_surface, pal.muted)
-        };
-        commands.push(PaintCmd::RoundedRect {
-            rect,
-            radius: pal.tile_r,
-            fill: Some(fill),
-            stroke: if tile.active {
-                None
-            } else {
-                Some(pal.outline_variant)
+        ui::expressive_tile(
+            commands,
+            hit_targets,
+            Tile {
+                control: Control { rect, id: tile.id },
+                title: tile.title,
+                subtitle: &tile.subtitle,
+                icon: tile.icon,
             },
-            stroke_width: if tile.active { 0.0 } else { 1.0 },
-        });
-        commands.push(PaintCmd::Icon {
-            rect: Rect::new(tx + 8.0, ty + 9.0, 14.0, 14.0),
-            kind: tile.icon,
-            color: fg,
-            stroke_width: 1.5,
-            level: None,
-        });
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(tx + 26.0, ty + 8.0, tile_w - 30.0, 16.0),
-            text: tile.title.to_string(),
-            color: fg,
-            size: 10.5,
-            bold: true,
-            align: TextAlign::Left,
-            max_lines: 1,
-        });
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(tx + 8.0, ty + 27.0, tile_w - 14.0, 15.0),
-            text: tile.subtitle.clone(),
-            color: sub_fg,
-            size: 9.5,
-            bold: false,
-            align: TextAlign::Left,
-            max_lines: 1,
-        });
-        hit_targets.push(HitTarget {
-            rect,
-            id: tile.id.to_string(),
-        });
+            0.0,
+            motion.tiles[idx].value,
+            theme,
+        );
     }
-    y += tile_h * 2.0 + gap + 10.0;
+    y += tile_h * 3.0 + gap * 2.0 + 10.0;
 
     let (track_x, track_w) = slider_bounds(state);
     y = push_slider_row(
@@ -546,6 +574,7 @@ pub fn render_home_tab(
         Some("cc:mute"),
         "cc:slider:vol",
         state.audio.volume_pct,
+        Some(motion.volume.value),
         if state.audio.muted {
             pal.error
         } else {
@@ -566,6 +595,7 @@ pub fn render_home_tab(
             None,
             "cc:slider:bright",
             state.backlight.percentage,
+            Some(motion.brightness.value),
             pal.secondary,
             pal,
         );
@@ -585,38 +615,25 @@ pub fn render_home_tab(
             t(loc, I18nKey::OpSettings),
         ),
     ];
-    let op_w = (inner_w - gap * 3.0) / 4.0;
-    let op_h = 32.0f32;
-    for (idx, (id, icon, label)) in ops.iter().enumerate() {
-        let ox = x0 + idx as f32 * (op_w + gap);
-        let rect = Rect::new(ox, y, op_w, op_h);
-        commands.push(PaintCmd::RoundedRect {
-            rect,
-            radius: pal.tile_r,
-            fill: Some(pal.surface_container),
-            stroke: Some(pal.outline_variant),
-            stroke_width: 1.0,
-        });
-        commands.push(PaintCmd::Icon {
-            rect: Rect::new(ox + 6.0, y + 9.0, 14.0, 14.0),
-            kind: *icon,
-            color: pal.on_surface,
-            stroke_width: 1.5,
-            level: None,
-        });
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(ox + 22.0, y, op_w - 26.0, op_h),
-            text: (*label).to_string(),
-            color: pal.on_surface,
-            size: 10.0,
-            bold: false,
-            align: TextAlign::Center,
-            max_lines: 1,
-        });
-        hit_targets.push(HitTarget {
-            rect,
-            id: (*id).to_string(),
-        });
+    let op_gap = 3.0;
+    let op_w = (inner_w - op_gap * 3.0) / 4.0;
+    let op_h = 32.0;
+    for (idx, (id, icon, text)) in ops.iter().enumerate() {
+        let rect = Rect::new(x0 + idx as f32 * (op_w + op_gap), y, op_w, op_h);
+        ui::segmented_button(
+            commands,
+            hit_targets,
+            Segment {
+                control: Control { rect, id },
+                first: idx == 0,
+                last: idx == ops.len() - 1,
+                active: 0.0,
+                label: text,
+                icon: (op_w > 69.0).then_some(*icon),
+            },
+            0.0,
+            theme,
+        );
     }
     y += op_h + 10.0;
 
@@ -634,14 +651,16 @@ pub fn render_home_tab(
         } else {
             state.media.title.as_str()
         };
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: Rect::new(x0 + 10.0, y + 5.0, inner_w - 104.0, 18.0),
             text: title.to_string(),
             color: pal.on_surface,
             size: 11.0,
-            bold: true,
+            weight: FontWeight::Bold,
             align: TextAlign::Left,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
         let btns = [
             ("cc:media:prev", IconKind::Prev),
@@ -733,14 +752,16 @@ pub fn render_home_tab(
             stroke_width: if confirming { 0.0 } else { 1.0 },
         });
         if confirming {
-            commands.push(PaintCmd::RichText {
+            commands.push(PaintCmd::UiText {
                 rect,
                 text: t(loc, I18nKey::ConfirmPrompt).to_string(),
                 color: fg,
                 size: 10.0,
-                bold: true,
+                weight: FontWeight::Bold,
                 align: TextAlign::Center,
                 max_lines: 1,
+                ellipsize: true,
+                mono: false,
             });
         } else {
             commands.push(PaintCmd::Icon {
@@ -750,14 +771,16 @@ pub fn render_home_tab(
                 stroke_width: 1.5,
                 level: None,
             });
-            commands.push(PaintCmd::RichText {
+            commands.push(PaintCmd::UiText {
                 rect: Rect::new(px + 22.0, y, pw - 24.0, ph),
                 text: (*label).to_string(),
                 color: fg,
                 size: 10.0,
-                bold: false,
+                weight: FontWeight::Regular,
                 align: TextAlign::Center,
                 max_lines: 1,
+                ellipsize: true,
+                mono: false,
             });
         }
         hit_targets.push(HitTarget {
@@ -821,7 +844,7 @@ pub fn render_network_tab(
         y + 16.0,
         state.network.wifi_enabled,
         "cc:toggle:wifi",
-        pal,
+        M3Theme::from_state(state),
     );
     y += 38.0;
     if state.network.connected && state.network.kind == NetworkKind::Wifi {
@@ -889,14 +912,20 @@ pub fn render_network_tab(
             ap.strength,
             if ap.secured { " 🔒" } else { "" }
         );
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: Rect::new(x0 + 8.0, y + 6.0, inner_w - 72.0, 18.0),
             text: tag,
             color: pal.on_surface,
             size: 11.0,
-            bold: ap.active,
+            weight: if ap.active {
+                FontWeight::Bold
+            } else {
+                FontWeight::Regular
+            },
             align: TextAlign::Left,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
         if ap.saved {
             let frect = Rect::new(x0 + inner_w - 58.0, y + 4.0, 52.0, 22.0);
@@ -981,7 +1010,7 @@ pub fn render_bluetooth_tab(
         y + 11.0,
         state.bluetooth.powered,
         "cc:toggle:bt",
-        pal,
+        M3Theme::from_state(state),
     );
     y += 30.0;
     if state.bluetooth.devices.is_empty() {
@@ -1020,14 +1049,20 @@ pub fn render_bluetooth_tab(
         } else {
             dev.name.clone()
         };
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: Rect::new(x0 + 8.0, y + 8.0, inner_w - 134.0, 18.0),
             text: format!("{title}{bat}"),
             color: pal.on_surface,
             size: 11.0,
-            bold: dev.connected,
+            weight: if dev.connected {
+                FontWeight::Bold
+            } else {
+                FontWeight::Regular
+            },
             align: TextAlign::Left,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
         let act_label = if dev.connected {
             "Disc"
@@ -1064,6 +1099,7 @@ pub fn render_bluetooth_tab(
     y + 8.0
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_audio_tab(
     commands: &mut Vec<PaintCmd>,
     hit_targets: &mut Vec<HitTarget>,
@@ -1071,6 +1107,7 @@ pub fn render_audio_tab(
     pal: &PaletteTheme,
     x0: f32,
     inner_w: f32,
+    volume: f32,
     mut y: f32,
 ) -> f32 {
     let (track_x, track_w) = slider_bounds(state);
@@ -1094,6 +1131,7 @@ pub fn render_audio_tab(
         Some("cc:mute"),
         "cc:slider:vol",
         state.audio.volume_pct,
+        Some(volume),
         if state.audio.muted {
             pal.error
         } else {
@@ -1126,14 +1164,16 @@ pub fn render_audio_tab(
             stroke: Some(pal.outline_variant),
             stroke_width: 1.0,
         });
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: Rect::new(x0 + 8.0, y + 5.0, inner_w - 16.0, 18.0),
             text: label.to_string(),
             color: pal.on_surface,
             size: 10.5,
-            bold: false,
+            weight: FontWeight::Regular,
             align: TextAlign::Left,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
         y += 34.0;
     } else {
@@ -1172,7 +1212,7 @@ pub fn render_audio_tab(
         y + 8.0,
         !state.audio.mic_muted,
         "cc:audio:mic_mute",
-        pal,
+        M3Theme::from_state(state),
     );
     y += 20.0;
     if state.audio.sources.is_empty() {
@@ -1189,14 +1229,16 @@ pub fn render_audio_tab(
             stroke: Some(pal.outline_variant),
             stroke_width: 1.0,
         });
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: Rect::new(x0 + 8.0, y + 5.0, inner_w - 16.0, 18.0),
             text: label.to_string(),
             color: pal.on_surface,
             size: 10.5,
-            bold: false,
+            weight: FontWeight::Regular,
             align: TextAlign::Left,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
         y += 34.0;
     } else {
@@ -1244,14 +1286,16 @@ pub fn render_audio_tab(
         } else {
             stream.app_name.as_str()
         };
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: Rect::new(x0, y, inner_w, 16.0),
             text: name.to_string(),
             color: pal.on_surface,
             size: 10.5,
-            bold: true,
+            weight: FontWeight::Bold,
             align: TextAlign::Left,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
         y += 16.0;
         y = push_slider_row(
@@ -1274,6 +1318,7 @@ pub fn render_audio_tab(
             Some(&format!("cc:audio:stream_mute:{}", stream.index)),
             &format!("cc:slider:stream:{}", stream.index),
             stream.volume_pct,
+            None,
             if stream.muted {
                 pal.error
             } else {
@@ -1302,49 +1347,68 @@ pub fn render_sysmon_tab(
         .checked_div(sm.swap_total_mib)
         .unwrap_or(0)
         .min(100) as f32;
+    let theme = M3Theme::from_state(state);
     let rows = [
-        (format!("CPU {:.1}%", sm.cpu_pct), sm.cpu_pct, pal.primary),
         (
-            format!("RAM {}/{} MiB", sm.ram_used_mib, sm.ram_total_mib),
+            "CPU",
+            format!("{:.1}%", sm.cpu_pct),
+            sm.cpu_pct,
+            pal.primary,
+        ),
+        (
+            "RAM",
+            format!("{}/{} MiB", sm.ram_used_mib, sm.ram_total_mib),
             ram_pct,
             pal.secondary,
         ),
         (
-            format!("Swap {}/{} MiB", sm.swap_used_mib, sm.swap_total_mib),
+            "Swap",
+            format!("{}/{} MiB", sm.swap_used_mib, sm.swap_total_mib),
             swap_pct,
             pal.secondary,
         ),
     ];
-    for (label, pct, col) in rows {
+    let card_w = (inner_w - 8.0) * 0.5;
+    for (i, (label, value, percent, ink)) in rows.into_iter().enumerate() {
+        let x = x0 + (i % 2) as f32 * (card_w + 8.0);
+        let top = y + (i / 2) as f32 * 74.0;
+        let rect = Rect::new(x, top, card_w, 66.0);
+        ui::tonal_card(commands, rect, 16.0, TonalLevel::Container, 0.0, theme);
+        let (cx, cy) = (x + 25.0, top + 33.0);
+        for (sweep_deg, color) in [
+            (360.0, pal.surface_variant),
+            (percent.clamp(0.0, 100.0) * 3.6, ink),
+        ] {
+            if sweep_deg > 0.0 {
+                commands.push(PaintCmd::Arc {
+                    cx,
+                    cy,
+                    radius: 13.0,
+                    start_deg: -90.0,
+                    sweep_deg,
+                    color,
+                    width: 4.5,
+                });
+            }
+        }
+        commands.push(ui::label(
+            Rect::new(x + 47.0, top + 12.0, card_w - 54.0, 22.0),
+            label,
+            pal.on_surface,
+            13.0,
+            FontWeight::Medium,
+            TextAlign::Left,
+        ));
         commands.push(PaintCmd::TabularText {
-            rect: Rect::new(x0, y, inner_w, 16.0),
-            text: label,
-            color: pal.on_surface,
-            size: 11.0,
-            bold: true,
+            rect: Rect::new(x + 47.0, top + 34.0, card_w - 51.0, 18.0),
+            text: value,
+            color: pal.muted,
+            size: 9.5,
+            bold: false,
             align: TextAlign::Left,
         });
-        y += 17.0;
-        let track = Rect::new(x0, y, inner_w, 8.0);
-        commands.push(PaintCmd::RoundedRect {
-            rect: track,
-            radius: 4.0,
-            fill: Some(pal.surface_container),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-        let fw = (inner_w * (pct.clamp(0.0, 100.0) / 100.0)).round();
-        if fw >= 1.0 {
-            commands.push(PaintCmd::RoundedRect {
-                rect: Rect::new(x0, y, fw, 8.0),
-                radius: 4.0,
-                fill: Some(col),
-                stroke: None,
-                stroke_width: 0.0,
-            });
-        }
-        y += 14.0;
     }
+    y += 148.0;
     let rx_kb = sm.net_rx_bps / 1024;
     let tx_kb = sm.net_tx_bps / 1024;
     let info_lines = [
@@ -1598,33 +1662,31 @@ pub fn render_calendar_tab(
             id: id.into(),
         });
     }
-    let month_names_en = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
+    let months = [
+        I18nKey::CalendarJanuary,
+        I18nKey::CalendarFebruary,
+        I18nKey::CalendarMarch,
+        I18nKey::CalendarApril,
+        I18nKey::CalendarMay,
+        I18nKey::CalendarJune,
+        I18nKey::CalendarJuly,
+        I18nKey::CalendarAugust,
+        I18nKey::CalendarSeptember,
+        I18nKey::CalendarOctober,
+        I18nKey::CalendarNovember,
+        I18nKey::CalendarDecember,
     ];
-    let month_title = if state.locale == Locale::Vi {
-        format!("Tháng {month} / {year}")
-    } else {
-        format!("{} {year}", month_names_en[(month - 1).min(11) as usize])
-    };
-    commands.push(PaintCmd::RichText {
+    let month_title = format!("{} {year}", t(state.locale, months[(month - 1) as usize]));
+    commands.push(PaintCmd::UiText {
         rect: title_rect,
         text: month_title,
         color: pal.primary,
         size: 12.0,
-        bold: true,
+        weight: FontWeight::Bold,
         align: TextAlign::Center,
         max_lines: 1,
+        ellipsize: true,
+        mono: false,
     });
     hit_targets.push(HitTarget {
         rect: title_rect,
@@ -1634,15 +1696,19 @@ pub fn render_calendar_tab(
     let col_w = (inner_w - 16.0) / 7.0;
     let grid_x0 = x0 + 8.0;
     let dow_y = y + 32.0;
-    let dows = if state.locale == Locale::Vi {
-        ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
-    } else {
-        ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-    };
-    for (ci, lbl) in dows.iter().enumerate() {
+    let weekdays = [
+        I18nKey::CalendarMonday,
+        I18nKey::CalendarTuesday,
+        I18nKey::CalendarWednesday,
+        I18nKey::CalendarThursday,
+        I18nKey::CalendarFriday,
+        I18nKey::CalendarSaturday,
+        I18nKey::CalendarSunday,
+    ];
+    for (ci, key) in weekdays.into_iter().enumerate() {
         commands.push(PaintCmd::Text {
             rect: Rect::new(grid_x0 + ci as f32 * col_w, dow_y, col_w, 16.0),
-            text: (*lbl).to_string(),
+            text: t(state.locale, key).into(),
             color: if ci >= 5 {
                 pal.primary.with_opacity(0.8)
             } else {
@@ -1714,21 +1780,31 @@ pub fn render_calendar_tab(
     }
     for ev in state.calendar.events.iter().take(6) {
         let card = Rect::new(x0, y, inner_w, 30.0);
+        ui::tonal_card(
+            commands,
+            card,
+            12.0,
+            TonalLevel::Container,
+            0.0,
+            M3Theme::from_state(state),
+        );
         commands.push(PaintCmd::RoundedRect {
-            rect: card,
-            radius: pal.tile_r.min(6.0),
-            fill: Some(pal.surface_container),
-            stroke: Some(pal.outline_variant),
-            stroke_width: 1.0,
+            rect: Rect::new(x0 + 7.0, y + 7.0, 3.0, 16.0),
+            radius: 1.5,
+            fill: Some(pal.primary),
+            stroke: None,
+            stroke_width: 0.0,
         });
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(x0 + 8.0, y + 6.0, inner_w - 16.0, 18.0),
+        commands.push(PaintCmd::UiText {
+            rect: Rect::new(x0 + 16.0, y + 6.0, inner_w - 24.0, 18.0),
             text: ev.title.clone(),
             color: pal.on_surface,
             size: 11.0,
-            bold: true,
+            weight: FontWeight::Bold,
             align: TextAlign::Left,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
         y += 34.0;
     }
@@ -1754,7 +1830,7 @@ pub fn render_notif_list(
     } else {
         x0 + inner_w
     };
-    commands.push(PaintCmd::RichText {
+    commands.push(PaintCmd::UiText {
         rect: Rect::new(x0, y, (dnd_x_right - x0 - 76.0).max(80.0), 18.0),
         text: format!(
             "{} ({hist_count})",
@@ -1762,9 +1838,11 @@ pub fn render_notif_list(
         ),
         color: pal.muted,
         size: 10.0,
-        bold: true,
+        weight: FontWeight::Bold,
         align: TextAlign::Left,
         max_lines: 1,
+        ellipsize: true,
+        mono: false,
     });
     commands.push(PaintCmd::Text {
         rect: Rect::new(dnd_x_right - 72.0, y, 30.0, 18.0),
@@ -1781,7 +1859,7 @@ pub fn render_notif_list(
         y + 9.0,
         state.dnd,
         "cc:toggle:dnd",
-        pal,
+        M3Theme::from_state(state),
     );
     if has_clear {
         let clear_rect = Rect::new(x0 + inner_w - 70.0, y - 2.0, 70.0, 20.0);
@@ -1792,14 +1870,16 @@ pub fn render_notif_list(
             stroke: Some(pal.outline_variant),
             stroke_width: 1.0,
         });
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: clear_rect,
             text: t(loc, I18nKey::NotificationsClearAll).to_string(),
             color: pal.primary,
             size: 10.0,
-            bold: true,
+            weight: FontWeight::Bold,
             align: TextAlign::Center,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
         hit_targets.push(HitTarget {
             rect: clear_rect,
@@ -1817,14 +1897,16 @@ pub fn render_notif_list(
             stroke: None,
             stroke_width: 0.0,
         });
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: empty_rect,
             text: t(loc, I18nKey::NotificationsEmpty).to_string(),
             color: pal.muted,
             size: 10.5,
-            bold: false,
+            weight: FontWeight::Regular,
             align: TextAlign::Center,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
         return y + 34.0;
     }
@@ -1843,23 +1925,27 @@ pub fn render_notif_list(
         } else {
             item.summary.as_str()
         };
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: Rect::new(x0 + 8.0, y + 4.0, inner_w - 34.0, 15.0),
             text: title.to_string(),
             color: pal.on_surface,
             size: 10.5,
-            bold: true,
+            weight: FontWeight::Bold,
             align: TextAlign::Left,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
-        commands.push(PaintCmd::RichText {
+        commands.push(PaintCmd::UiText {
             rect: Rect::new(x0 + 8.0, y + 18.0, inner_w - 34.0, 13.0),
             text: item.body.trim().to_string(),
             color: pal.muted,
             size: 9.5,
-            bold: false,
+            weight: FontWeight::Regular,
             align: TextAlign::Left,
             max_lines: 1,
+            ellipsize: true,
+            mono: false,
         });
         let x_rect = Rect::new(x0 + inner_w - 24.0, y + 5.0, 20.0, 22.0);
         commands.push(PaintCmd::Icon {
@@ -1891,6 +1977,7 @@ fn push_slider_row(
     icon_target: Option<&str>,
     slider_target: &str,
     pct: u8,
+    value: Option<f32>,
     fill_color: Color,
     pal: &PaletteTheme,
 ) -> f32 {
@@ -1917,42 +2004,14 @@ fn push_slider_row(
         });
     }
 
-    let track_h = 8.0f32;
-    let track_y = y + (row_h - track_h) * 0.5;
-    let track_rect = Rect::new(track_x, track_y, track_w, track_h);
-    let track_r = pal.tile_r.min(4.0);
-    commands.push(PaintCmd::RoundedRect {
-        rect: track_rect,
-        radius: track_r,
-        fill: Some(pal.surface_variant),
-        stroke: None,
-        stroke_width: 0.0,
-    });
     let clamped = pct.min(100);
-    let fill_w = track_w * (f32::from(clamped) / 100.0);
-    if fill_w > 1.0 {
-        commands.push(PaintCmd::RoundedRect {
-            rect: Rect::new(track_x, track_y, fill_w, track_h),
-            radius: track_r,
-            fill: Some(fill_color),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-    }
-    let knob_x = (track_x + fill_w).clamp(track_x + 5.0, track_x + track_w - 5.0);
-    let knob_y = y + row_h * 0.5;
-    commands.push(PaintCmd::Circle {
-        cx: knob_x,
-        cy: knob_y,
-        radius: 6.5,
-        fill: fill_color,
-    });
-    commands.push(PaintCmd::Circle {
-        cx: knob_x,
-        cy: knob_y,
-        radius: 2.8,
-        fill: pal.on_primary,
-    });
+    ui::slider_track(
+        commands,
+        Rect::new(track_x, y + 2.0, track_w, row_h - 4.0),
+        value.unwrap_or(f32::from(clamped) / 100.0),
+        fill_color,
+        pal.surface_variant,
+    );
     hit_targets.push(HitTarget {
         rect: Rect::new(track_x - 4.0, y, track_w + 8.0, row_h),
         id: slider_target.to_string(),
@@ -2050,37 +2109,15 @@ fn push_toggle_switch(
     center_y: f32,
     active: bool,
     id: &str,
-    pal: &PaletteTheme,
+    theme: M3Theme<'_>,
 ) {
-    let w = 36.0f32;
-    let h = 20.0f32;
-    let x = x_right - w;
-    let y = center_y - h * 0.5;
-    let track = Rect::new(x, y, w, h);
-    commands.push(PaintCmd::RoundedRect {
-        rect: track,
-        radius: h * 0.5,
-        fill: Some(if active {
-            pal.primary
-        } else {
-            pal.surface_variant
-        }),
-        stroke: if active {
-            None
-        } else {
-            Some(pal.outline_variant)
-        },
-        stroke_width: if active { 0.0 } else { 1.0 },
-    });
-    let knob_cx = if active { x + w - 10.0 } else { x + 10.0 };
-    commands.push(PaintCmd::Circle {
-        cx: knob_cx,
-        cy: center_y,
-        radius: 6.8,
-        fill: if active { pal.on_primary } else { pal.muted },
-    });
-    hit_targets.push(HitTarget {
-        rect: Rect::new(x - 4.0, y - 4.0, w + 8.0, h + 8.0),
-        id: id.to_string(),
-    });
+    let rect = Rect::new(x_right - 38.0, center_y - 11.0, 38.0, 22.0);
+    ui::expressive_switch(
+        commands,
+        hit_targets,
+        Control { rect, id },
+        f32::from(u8::from(active)),
+        0.0,
+        theme,
+    );
 }

@@ -191,7 +191,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             end
             assert_eq(fs.read_file(prof_file), "full\n")
             assert_contains(assert(fs.read_file(layout_state_file)), 'preset = "island"\n')
-            assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), '[layout]\npreset = "omarchy"\n')
+            assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), '[layout]\npreset = "island"\n')
             assert_true(not fs.file_exists(cfg .. "/noctalia/config.toml"), "must not seed noctalia/config.toml")
 
             local backup_dir = assert(fs.read_file(cfg .. "/kaze/last-backup")):gsub("\n$", "")
@@ -1413,7 +1413,7 @@ fi
 
         -- Simulated older user config missing [corners], [canvas], corner_radius, and "display" end_slot
         local older = tpl
-            :gsub('corner_radius = 0.0\n', '')
+            :gsub('corner_radius = 8.0\n', '')
             :gsub('"tray", "display", "net"', '"tray", "net"')
             :gsub('%[corners%].-%[control_center%]', '[control_center]')
         local drifted = toml_diff.diff(tpl, older)
@@ -1426,7 +1426,7 @@ fi
         local report = toml_diff.format_report(drifted)
         assert_contains(report, "[corners]")
         assert_contains(report, "hot_enabled = false")
-        assert_contains(report, "[bar] corner_radius = 0.0")
+        assert_contains(report, "[bar] corner_radius = 8.0")
         assert_contains(report, '[bar] end_slots: missing "display"')
 
         -- End-to-end CLI test for kaze-doctor --diff and normal [WARN] hint

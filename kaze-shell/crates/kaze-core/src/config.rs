@@ -777,10 +777,18 @@ impl Default for ThemingConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
     pub locale: String,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            locale: crate::Locale::En.as_str().into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

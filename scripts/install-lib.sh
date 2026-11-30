@@ -534,7 +534,7 @@ kaze_shell_needs_build() {
     fi
     local newer=""
     newer="$(find "$repo_dir/kaze-shell" -path "$repo_dir/kaze-shell/target" -prune -o \
-        -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
+        -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' -o -path '*/locales/*.tsv' \) \
         -newer "$bin" -print -quit 2>/dev/null || true)"
     [[ -n "$newer" ]]
 }

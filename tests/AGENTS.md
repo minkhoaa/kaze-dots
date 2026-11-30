@@ -16,23 +16,29 @@
 - Use [common.sh](vm/common.sh): `require_vm_off` before creating a disposable qcow2 CoW overlay with `make_overlay`.
   Boot **only** the overlay with its own EFI variables. Never boot, stage into, or commit changes to the backing image.
 - Keep the [launcher's Intel iGPU pinning](../scripts/launch-vm.sh) for comparable 1920×1080 samples.
+  Staging masks `systemd-time-wait-sync.service` only in the overlay so the <20s SSH gate does not depend on an external NTP reply.
   On success, failure or interrupt, power off the guest and wait for its PID to exit before discarding the overlay.
 - Let `wait_session` establish readiness. Run the [T0 sampler](vm/idle_sampler.py) on cold idle **before** interactive probes.
   Check PSS, CPU, context switches and early portals (processes **and** boot journal); never activate a portal to test for it.
 - `--samples 0` skips the cold resource sample, not the functional checks. Don't report T0 budgets from that run.
 - The default verifier runs the Hyprland stress/lock regression. It uses QMP and a throwaway
   PAM password on the overlay's `bench` account to unlock the surviving lock worker.
+  `--screenshot PATH` exports preset, Island and Dock shots and the overlay gallery from Gates 5–8.
+  Gallery fixtures use English; the dmenu and emoji probes still exercise Unicode input and aliases.
+  Hotplug PSS compares retained memory after wallpaper decoding and animations drain. Missed CPU or PSS
+  limits still fail the run; the verifier reports the values and continues independent probes.
   Run the stage-specific probes separately so they start in a clean guest session.
 - Run `tests/vm/verify-kaze-shell.sh --stage 5L --screenshot PATH` for the cold
   sample and [wallpaper and theming probes](vm/stage_5l.py). The probe uses
-  guest-only `grim` after the cold sample and exports its screenshots beside `PATH`.
+  guest-only `grim` after the cold sample, samples below the Island bar, and exports its screenshots beside `PATH`.
 - `--stage 5M --screenshot PATH` uses [QMP input](vm/stage_5m.sh) to exercise the real
   Settings window, atomic writes and PSS/memfd cleanup after closing it.
 - `--stage 5N --screenshot PATH` runs [plugin fault isolation and mock greetd](vm/stage_5n.py)
   inside the overlay, drives the real greeter via QMP, and inspects the exported public assets.
 - `--stage 5O --screenshot PATH` runs [compositor probes](vm/stage_5o.py) on Hyprland and
   nested Niri/Sway/Labwc/Mango; it also exercises the shared Scroll path, mock Umbriel IPC
-  and [mock dwl tag activation](vm/dwl_fixture.py).
+  and [mock dwl tag activation](vm/dwl_fixture.py). The preview probe keeps the colored window off-center
+  to rule out bleed-through and checks for the source color with and without the Switcher's hover tint.
 - Repeat the cold gate with `--wallpaper` for the 80 MiB shell limit. It stages a 1920×1080
   image plus one enabled test plugin before boot; check residency only after the cold sample.
 

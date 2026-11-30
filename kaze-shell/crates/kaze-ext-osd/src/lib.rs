@@ -1,17 +1,19 @@
 #![deny(clippy::unwrap_used)]
 
 use kaze_core::{
-    Anchor, AppState, DirtyFlags, EdgeInsets, IconKind, IpcResult, KazeExtension, KeyboardMode,
-    Layer, OsdKind, PaintCmd, Rect, ShellAction, ShellContext, SurfaceSpec, SystemEvent, TextAlign,
+    ui::{self, M3Theme, Slider, SHADOW_PAD},
+    Anchor, AppState, Color, CornerRadii, DirtyFlags, EdgeInsets, FontWeight, IconKind, IpcResult,
+    KazeExtension, KeyboardMode, Layer, OsdKind, Rect, ShellAction, ShellContext, Spring,
+    SurfaceSpec, SystemEvent, TextAlign,
 };
 
 const OSD_TIMER_ID: &str = "osd:hide";
 
 /// Ephemeral Overlay OSD (`kaze-osd`) for volume, mic mute, and screen brightness.
-/// Returns `Vec::new()` when hidden so `kaze-ui` immediately drops the layer surface
-/// and frees its SHM `SlotPool` down to 0 KiB.
+/// Timeout removes the interactive spec; the Wayland backend owns the visual exit.
 pub struct OsdExtension {
     active_kind: Option<OsdKind>,
+    value: Spring,
     cached_spec: Option<SurfaceSpec>,
     last_lock_bits: Option<(bool, bool, bool)>,
 }
@@ -26,6 +28,7 @@ impl OsdExtension {
     pub fn new() -> Self {
         Self {
             active_kind: None,
+            value: Spring::effects_fast(0.0),
             cached_spec: None,
             last_lock_bits: None,
         }
@@ -38,8 +41,15 @@ impl OsdExtension {
         {
             return self.hide(ctx);
         }
+        let (_, pct, _, _) = osd_content(ctx.state, kind);
+        let target = f32::from(pct.min(100)) / 100.0;
+        if self.active_kind == Some(kind) {
+            self.value.set_target(target);
+        } else {
+            self.value.snap(target);
+        }
         self.active_kind = Some(kind);
-        self.cached_spec = Some(build_osd_surface(ctx.state, kind));
+        self.cached_spec = Some(build_osd_surface(ctx.state, kind, self.value));
         ctx.push_action(ShellAction::ScheduleTimer {
             id: OSD_TIMER_ID.to_string(),
             after_ms: ctx.state.config.osd.timeout_ms.max(250),
@@ -73,13 +83,24 @@ impl KazeExtension for OsdExtension {
         }
         match event {
             SystemEvent::TimerFired { id } if id == OSD_TIMER_ID => self.hide(ctx),
-            SystemEvent::LockWorkerCommitted => self.hide(ctx),
+            SystemEvent::SessionLockRequested | SystemEvent::LockWorkerCommitted => self.hide(ctx),
+            SystemEvent::FrameTick {
+                surface_id,
+                dt_secs,
+            } if surface_id == "osd:main" => {
+                if let Some(kind) = self.active_kind.filter(|_| !self.value.is_settled()) {
+                    self.value.step(*dt_secs);
+                    self.cached_spec = Some(build_osd_surface(ctx.state, kind, self.value));
+                    return DirtyFlags::OSD;
+                }
+                DirtyFlags::NONE
+            }
             SystemEvent::ConfigReloaded
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::LayoutPresetChanged(_) => {
                 if let Some(kind) = self.active_kind {
                     if ctx.state.config.osd.enabled && !ctx.state.island_absorbs_osd(kind) {
-                        self.cached_spec = Some(build_osd_surface(ctx.state, kind));
+                        self.cached_spec = Some(build_osd_surface(ctx.state, kind, self.value));
                         return DirtyFlags::OSD | DirtyFlags::THEME;
                     }
                     return self.hide(ctx);
@@ -153,23 +174,11 @@ fn resolve_osd_anchor(position: &str, ox: i32, oy: i32) -> (Anchor, EdgeInsets) 
     }
 }
 
-fn build_osd_surface(state: &AppState, kind: OsdKind) -> SurfaceSpec {
-    let osd = &state.config.osd;
-    let bar = &state.config.bar;
+fn osd_content(state: &AppState, kind: OsdKind) -> (IconKind, u8, Color, String) {
     let colors = state.palette.for_mode(state.theme_mode);
-
-    let bg = colors.surface_color().with_opacity(
-        state
-            .layout_preset
-            .overlay_bg_opacity(bar.background_opacity),
-    );
-    let border_color = colors.outline_variant_color();
     let primary = colors.primary_color();
     let error_col = colors.error_color();
-    let on_surface = colors.on_surface_color();
-    let track_bg = colors.surface_container_color();
-
-    let (icon, pct, accent, label) = match kind {
+    match kind {
         OsdKind::Volume if !state.audio.available => (IconKind::Volume, 0, error_col, "N/A".into()),
         OsdKind::Mic if state.audio.source_name.is_empty() => {
             (IconKind::MicMuted, 0, error_col, "N/A".into())
@@ -212,85 +221,70 @@ fn build_osd_surface(state: &AppState, kind: OsdKind) -> SurfaceSpec {
             };
             (IconKind::LockKey, 100u8, primary, txt.to_string())
         }
-    };
+    }
+}
 
+fn build_osd_surface(state: &AppState, kind: OsdKind, value: Spring) -> SurfaceSpec {
+    let osd = &state.config.osd;
+    let theme = M3Theme::from_state(state);
+    let (icon, _, accent, status) = osd_content(state, kind);
     let w = osd.width.max(160) as f32;
-    let h = osd.height.max(36) as f32;
-    let pad = 12.0f32;
-    let icon_size = 18.0f32;
-    let label_w = 50.0f32;
-    let bar_x = pad + icon_size + 10.0;
-    let bar_w = (w - bar_x - label_w - pad - 6.0).max(40.0);
-    let bar_h = 8.0f32;
-    let bar_y = (h - bar_h) * 0.5;
-    let radius = bar
-        .corner_radius
-        .max(state.layout_preset.overlay_corner_radius());
-    let border_w = state.layout_preset.overlay_border_width();
-    let inner_r = if radius > 0.0 { 4.0 } else { 0.0 };
-
-    let mut commands = Vec::with_capacity(4);
-    commands.push(PaintCmd::Icon {
-        rect: Rect::new(pad, (h - icon_size) * 0.5, icon_size, icon_size),
-        kind: icon,
-        color: accent,
-        stroke_width: 1.7,
-        level: Some(pct.min(100)),
-    });
-
+    let h = osd.height.max(52) as f32;
+    let panel = Rect::new(SHADOW_PAD, SHADOW_PAD, w, h);
+    let mut commands = Vec::with_capacity(10);
+    ui::panel_shell(
+        &mut commands,
+        panel,
+        CornerRadii::uniform(h * 0.5),
+        theme,
+        true,
+    );
+    let row = Rect::new(panel.x + 10.0, panel.y + (h - 30.0) * 0.5, w - 20.0, 30.0);
     if kind == OsdKind::KeyboardLayout {
         let name = state.keyboard.layout_raw.trim();
         let text = if name.is_empty() {
-            label.clone()
-        } else if label.is_empty() || name.eq_ignore_ascii_case(&label) {
+            status
+        } else if status.is_empty() || name.eq_ignore_ascii_case(&status) {
             name.to_owned()
         } else {
-            format!("{label} · {name}")
+            format!("{status} · {name}")
         };
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(bar_x, 0.0, w - bar_x - pad, h),
+        commands.push(ui::icon(
+            Rect::new(row.x, row.y + 4.0, 22.0, 22.0),
+            icon,
+            accent,
+            true,
+        ));
+        commands.push(ui::label(
+            Rect::new(row.x + 33.0, row.y, row.w - 33.0, row.h),
             text,
-            color: on_surface,
-            size: 12.0,
-            bold: true,
-            align: TextAlign::Left,
-            max_lines: 1,
-        });
+            theme.colors.on_surface_color(),
+            14.0,
+            FontWeight::Medium,
+            TextAlign::Left,
+        ));
     } else {
-        // Progress track
-        commands.push(PaintCmd::RoundedRect {
-            rect: Rect::new(bar_x, bar_y, bar_w, bar_h),
-            radius: inner_r,
-            fill: Some(track_bg),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-
-        // Progress fill
-        let fill_frac = f32::from(pct.min(100)) / 100.0;
-        let fill_w = (bar_w * fill_frac).round();
-        if fill_w >= 1.0 {
-            commands.push(PaintCmd::RoundedRect {
-                rect: Rect::new(bar_x, bar_y, fill_w, bar_h),
-                radius: inner_r,
-                fill: Some(accent),
-                stroke: None,
-                stroke_width: 0.0,
-            });
-        }
-
-        // Numeric / status label
-        commands.push(PaintCmd::Text {
-            rect: Rect::new(w - pad - label_w, 0.0, label_w, h),
-            text: label,
-            color: on_surface,
-            size: 12.0,
-            bold: true,
-            align: TextAlign::Right,
-        });
+        ui::thick_slider(
+            &mut commands,
+            &mut Vec::new(),
+            Slider {
+                rect: row,
+                id: None,
+                icon,
+                label: &status,
+                accent,
+            },
+            value.value,
+            0.0,
+            theme,
+        );
     }
-
-    let (anchor, margin) = resolve_osd_anchor(&osd.position, osd.offset_x, osd.offset_y);
+    let pad = SHADOW_PAD as i32;
+    let (anchor, margin) = resolve_osd_anchor(
+        &osd.position,
+        osd.offset_x.saturating_sub(pad),
+        osd.offset_y.saturating_sub(pad),
+    );
     SurfaceSpec {
         id: "osd:main".to_string(),
         namespace: "kaze-osd".to_string(),
@@ -303,16 +297,16 @@ fn build_osd_surface(state: &AppState, kind: OsdKind) -> SurfaceSpec {
         keyboard_interactivity: KeyboardMode::None,
         anchor,
         exclusive_zone: -1,
-        width: osd.width.max(160),
-        height: osd.height.max(36),
+        width: (w + SHADOW_PAD * 2.0) as u32,
+        height: (h + SHADOW_PAD * 2.0) as u32,
         margin,
-        corner_radius: radius,
-        background: bg,
-        border_color,
-        border_width: border_w,
+        corner_radius: 0.0,
+        background: Color::TRANSPARENT,
+        border_color: Color::TRANSPARENT,
+        border_width: 0.0,
         commands,
         hit_targets: Vec::new(),
-        animating: false,
+        animating: !value.is_settled(),
         input_regions: Some(Vec::new()),
         ime_cursor_rect: None,
         track_pointer_motion: false,
@@ -322,7 +316,7 @@ fn build_osd_surface(state: &AppState, kind: OsdKind) -> SurfaceSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kaze_core::{AudioState, Config};
+    use kaze_core::{AudioState, Config, PaintCmd};
 
     #[test]
     fn volume_burst_resets_timer_on_one_surface_then_dismisses() {
@@ -440,7 +434,7 @@ mod tests {
         assert!(ext.surfaces()[0]
             .commands
             .iter()
-            .any(|cmd| matches!(cmd, PaintCmd::RichText { text, .. } if text == "DE · German")));
+            .any(|cmd| matches!(cmd, PaintCmd::UiText { text, .. } if text == "DE · German")));
         assert!(
             matches!(ctx.actions.as_slice(), [ShellAction::ScheduleTimer { id, .. }] if id == OSD_TIMER_ID)
         );
@@ -480,7 +474,7 @@ mod tests {
         assert!(spec[0]
             .commands
             .iter()
-            .any(|c| matches!(c, PaintCmd::RichText { text, .. } if text == "VI · bamboo")));
+            .any(|c| matches!(c, PaintCmd::UiText { text, .. } if text == "VI · bamboo")));
 
         state.keyboard.caps_lock = true;
         {
@@ -497,6 +491,6 @@ mod tests {
         assert!(ext.surfaces()[0]
             .commands
             .iter()
-            .any(|c| matches!(c, PaintCmd::Text { text, .. } if text == "CAPS")));
+            .any(|c| matches!(c, PaintCmd::TabularText { text, .. } if text == "CAPS")));
     }
 }

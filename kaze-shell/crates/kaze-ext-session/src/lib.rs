@@ -406,11 +406,7 @@ fn build_session_surface(
     let radius = bar
         .corner_radius
         .max(state.layout_preset.overlay_corner_radius());
-    let inner_r = if radius > 0.0 {
-        (radius * 0.6).clamp(6.0, 10.0)
-    } else {
-        4.0
-    };
+    let inner_r = 16.0;
     let count = actions.len().max(1);
     let pad = border_w + 16.0;
     let header_h = 34.0f32;
@@ -448,11 +444,11 @@ fn build_session_surface(
             rect,
             radius: inner_r,
             fill: Some(if is_confirm {
-                error.with_opacity(0.24)
-            } else if is_sel {
-                surface_variant
+                colors.error_container_color().blend_over(error, 0.12)
             } else if is_danger {
-                error.with_opacity(0.10)
+                colors.error_container_color()
+            } else if is_sel {
+                colors.primary_container_color()
             } else {
                 surface_container
             }),
@@ -498,13 +494,19 @@ fn build_session_surface(
         } else {
             on_surface
         };
-        commands.push(PaintCmd::Icon {
-            rect: Rect::new(cx + (card_w - 28.0) * 0.5, card_y + 28.0, 28.0, 28.0),
-            kind: act.icon_kind(),
-            color: icon_color,
-            stroke_width: 1.8,
-            level: None,
+        let badge = Rect::new(cx + (card_w - 28.0) * 0.5, card_y + 28.0, 28.0, 28.0);
+        commands.push(PaintCmd::Circle {
+            cx: badge.x + 14.0,
+            cy: badge.y + 14.0,
+            radius: 21.0,
+            fill: surface_variant,
         });
+        commands.push(kaze_core::ui::icon(
+            badge,
+            act.icon_kind(),
+            icon_color,
+            is_sel || is_danger,
+        ));
 
         commands.push(PaintCmd::RichText {
             rect: Rect::new(cx + 6.0, card_y + 66.0, card_w - 12.0, 36.0),
@@ -567,7 +569,7 @@ fn build_session_surface(
         });
     }
 
-    SurfaceSpec {
+    let mut spec = SurfaceSpec {
         id: SURFACE_ID.to_string(),
         namespace: NAMESPACE.to_string(),
         output: None,
@@ -587,8 +589,10 @@ fn build_session_surface(
         animating: false,
         input_regions: None,
         ime_cursor_rect: None,
-        track_pointer_motion: false,
-    }
+        track_pointer_motion: true,
+    };
+    kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
+    spec
 }
 
 #[cfg(test)]

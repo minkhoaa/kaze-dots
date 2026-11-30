@@ -150,6 +150,7 @@ fi
 stop_vm
 
 bench_status=0
+smoke_status=0
 cold_args=()
 if [[ -z $stage || $stage == 5M || $stage == 5N ]]; then cold_args+=(--qmp); fi
 if (( samples > 0 )); then
@@ -189,7 +190,7 @@ forward_guest_log() {
     done
 }
 echo "==> [Gates 2-8] Diagnostics, Animation Zero-Idle, Multi-Layout, Island, CC, Tray, Wallpaper, Stress & Screenshots"
-ssh_guest 'bash -s' <<'GUEST' | forward_guest_log
+ssh_guest 'bash -s' <<'GUEST' | forward_guest_log || smoke_status=$?
 set -euo pipefail
 trap 'rc=$?; echo "FAIL at guest line $LINENO (rc=$rc): $BASH_COMMAND" >&2; cat /tmp/mock_mpris.log /tmp/mock_sni.log 2>/dev/null || true' ERR
 export XDG_RUNTIME_DIR="/run/user/$(id -u)" PATH="$HOME/.local/bin:$PATH" LC_ALL=C.UTF-8
@@ -279,7 +280,12 @@ echo "$inspect_json" | grep -Fq '"has_screencopy": true'
 echo "$inspect_json" | grep -Fq '"animating_surfaces": 0'
 kaze-shell doctor
 kaze-doctor
-echo "    [PASS] Gate 2: zero Noctalia/helpers, single kaze-shell unit active, inspect + doctor PASS"
+test "$(kaze-shell msg locale-status)" = en
+kaze-shell msg config-set general.locale '"vi"' >/dev/null
+test "$(kaze-shell msg locale-status)" = vi
+kaze-shell msg config-unset general.locale >/dev/null
+test "$(kaze-shell msg locale-status)" = en
+echo "    [PASS] Gate 2: zero Noctalia/helpers, single kaze-shell unit active, diagnostics and language override"
 
 # --- Gate 3: Animation Zero-Idle & Leak Gate (20x layout-next + 50x island-toggle + 30x cc-toggle) ---
 # Warm up once so lazy font/surface pools stabilize before leak measurement
@@ -329,7 +335,8 @@ if (( anim_pss_delta > 4096 )); then
     exit 1
 fi
 
-# Verify post-animation CPU settles to <= 0.05% over 10s
+# A CPU miss still fails the run, but need not prevent the visual probes.
+post_anim_cpu_status=0
 cpu_post=$(python3 - "$initial_pid" <<'PY'
 import os, sys, time
 pid = int(sys.argv[1])
@@ -347,9 +354,13 @@ pct = ((ticks(pid) - t0) / hz) / dt * 100.0
 print(f"{pct:.3f}")
 sys.exit(0 if pct <= 0.05 else 1)
 PY
-)
+) || post_anim_cpu_status=$?
 echo "    post-animation 10s idle CPU=${cpu_post}% (budget <= 0.05%)"
-echo "    [PASS] Gate 3: 20x layout + 50x island + 30x cc -> 0 animating surfaces, ${cpu_post}% CPU, 0 leak"
+if (( post_anim_cpu_status )); then
+    echo '    [FAIL] Gate 3: post-animation idle CPU budget' >&2
+else
+    echo "    [PASS] Gate 3: 20x layout + 50x island + 30x cc -> 0 animating surfaces, ${cpu_post}% CPU, 0 leak"
+fi
 
 # --- Gate 4: Wallpaper + Dynamic Palette + All 4 Presets + Dynamic Island + MPRIS + Absorption + kaze-share ---
 wall_img="$HOME/Pictures/Wallpapers/05-kanagawa.jpg"
@@ -375,8 +386,7 @@ if (( wall_pss_kib > 61440 )); then
     exit 1
 fi
 
-# Shot 1: omarchy preset with 1080p wallpaper + Vietnamese/Emoji notification
-notify-send -a "Zalo" -u normal -t 15000 "Tin nhắn tiếng Việt 🎉" "Chào bạn! Dấu tiếng Việt ệ ồ ử ặ + Emoji 🚀🔥" >/dev/null
+notify-send -a "Messages" -u normal -t 15000 "New message" "The workspace is ready." >/dev/null
 wait_layer_present "kaze-notify"
 sleep 0.25
 kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-01-omarchy.png >/dev/null
@@ -387,6 +397,12 @@ wait_layer_absent "kaze-notify"
 kaze-shell msg layout-set island >/dev/null
 wait_layer_present "kaze-island"
 test "$(hyprctl -j getoption decoration:rounding | python3 -c 'import json,sys; print(json.load(sys.stdin)["int"])')" -eq 12
+sleep 0.3
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-02-island-collapsed.png >/dev/null
+kaze-shell msg island-style notch >/dev/null
+sleep 0.25
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-02-island-notch.png >/dev/null
+kaze-shell msg island-style floating >/dev/null
 
 cat > /tmp/mock_mpris.py <<'PY'
 import dbus, dbus.service, dbus.mainloop.glib
@@ -405,9 +421,11 @@ class Player(dbus.service.Object):
                 "PlaybackStatus": "Playing",
                 "Rate": dbus.Double(1.0),
                 "Position": dbus.Int64(68_000_000),
+                "CanSeek": dbus.Boolean(True),
                 "Metadata": dbus.Dictionary({
-                    "xesam:title": dbus.String("Lạc Trôi (Tiếng Việt) 🌊"),
-                    "xesam:artist": dbus.Array([dbus.String("Sơn Tùng M-TP")], signature="s"),
+                    "mpris:trackid": dbus.ObjectPath("/track/demo"),
+                    "xesam:title": dbus.String("The Great Wave"),
+                    "xesam:artist": dbus.Array([dbus.String("Kaze Demo")], signature="s"),
                     "mpris:length": dbus.Int64(233_000_000),
                 }, signature="sv"),
             },
@@ -434,7 +452,7 @@ for _ in {1..30}; do
     fi
     sleep 0.1
 done
-kaze-shell inspect | grep -Fq 'Sơn Tùng'
+kaze-shell inspect | grep -Fq '"artist": "Kaze Demo"'
 
 kaze-display virtual-share 9
 sleep 0.35
@@ -455,11 +473,11 @@ kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-02-island.png >/de
 # Verify notification absorption in island preset (normal absorbed, critical bypasses DND)
 kaze-shell msg island-toggle >/dev/null
 sleep 0.35
-notify-send -a "Mail" -u normal -t 4000 "Thư mới ✉️" "Hấp thụ vào Dynamic Island" >/dev/null
+notify-send -a "Mail" -u normal -t 4000 "New mail" "Shown in Dynamic Island" >/dev/null
 sleep 0.25
 ! hyprctl layers | grep -Fq "namespace: kaze-notify"
 test "$(kaze-shell msg dnd-on)" = "on"
-notify-send -a "Hệ thống" -u critical "Cảnh báo pin ⚠️" "Critical vượt qua DND 🔴" >/dev/null
+notify-send -a "System" -u critical "Low battery" "Critical notifications bypass Do Not Disturb" >/dev/null
 wait_layer_present "kaze-notify"
 kaze-shell msg notify-clear >/dev/null
 wait_layer_absent "kaze-notify"
@@ -470,6 +488,17 @@ kaze-display stop-virtual
 kill "$mpris_pid" 2>/dev/null || true
 wait "$mpris_pid" 2>/dev/null || true
 sleep 0.25
+
+# Dock is opt-in; restore its defaults before the next regression.
+kaze-shell msg config-set dock.pinned_apps '["foot.desktop", "firefox.desktop"]' >/dev/null
+kaze-shell msg config-set dock.hide_mode '"never"' >/dev/null
+kaze-shell msg config-set dock.enabled true >/dev/null
+wait_layer_present "kaze-dock-Virtual-1"
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-02-dock.png >/dev/null
+kaze-shell msg config-unset dock.enabled >/dev/null
+kaze-shell msg config-unset dock.hide_mode >/dev/null
+kaze-shell msg config-unset dock.pinned_apps >/dev/null
+wait_layer_absent "kaze-dock-Virtual-1"
 
 # Shot 3: swiss preset (30px text-only hairline bar, rounding=0)
 kaze-shell msg layout-set swiss >/dev/null
@@ -497,9 +526,10 @@ wait_layer_present "kaze-bar-Virtual-1"
 test "$(kaze-shell msg caffeine-toggle)" = "on"
 test "$(kaze-shell msg nightlight-set 4000)" = "on 4000K"
 test "$(kaze-shell msg nightlight-status)" = "on 4000K"
-notify-send -a "Lịch" -u normal -t 15000 "Họp nhóm 10:00 📅" "Kiểm thử Control Center Tiếng Việt ✅" >/dev/null
-notify-send -a "Git" -u low -t 15000 "Build thành công 🚀" "62/62 unit tests passed" >/dev/null
-sleep 0.25
+notify-send -a "Calendar" -u normal -t 15000 "Team meeting at 10:00" "Weekly planning and project updates" >/dev/null
+notify-send -a "Git" -u low -t 15000 "Build succeeded" "All checks passed" >/dev/null
+sleep 0.35
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-notifications.png >/dev/null
 kaze-shell msg cc-open >/dev/null
 wait_layer_present "kaze-cc"
 sleep 0.3
@@ -512,7 +542,7 @@ test "$(kaze-shell msg nightlight-toggle)" = "off"
 test "$(kaze-shell msg caffeine-toggle)" = "off"
 
 # Native Wayland clipboard history + encrypted disk store + zero plaintext
-wl-copy 'Kaze Stage 5C Tiếng Việt 🚀' </dev/null >/dev/null 2>&1
+wl-copy 'Kaze Stage 5C Clipboard sample' </dev/null >/dev/null 2>&1
 sleep 0.35
 kaze-shell msg clipboard-list | grep -Fq 'Kaze Stage 5C'
 enc_clip="${XDG_STATE_HOME:-$HOME/.local/state}/kaze/clipboard.enc"
@@ -521,6 +551,8 @@ if [[ -f "$enc_clip" ]]; then
 fi
 kaze-shell msg clipboard-toggle >/dev/null
 wait_layer_present "kaze-clipboard"
+sleep 0.3
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-clipboard.png >/dev/null
 kaze-shell msg clipboard-toggle >/dev/null
 wait_layer_absent "kaze-clipboard"
 pkill -x wl-copy 2>/dev/null || true
@@ -532,6 +564,8 @@ test "$(kaze-shell msg offline-mode-toggle)" = "$off_want"
 test "$(kaze-shell msg offline-mode-toggle)" = "$off_init"
 kaze-shell msg session-menu-toggle >/dev/null
 wait_layer_present "kaze-session-menu"
+sleep 0.3
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-session.png >/dev/null
 kaze-shell msg session-menu-toggle >/dev/null
 wait_layer_absent "kaze-session-menu"
 test -s /tmp/shot-01-omarchy.png
@@ -605,10 +639,10 @@ class Menu(dbus.service.Object):
                 d["label"] = dbus.String(label)
             return dbus.Struct((dbus.Int32(mid), d, dbus.Array([], signature="v")), signature="ia{sv}av")
         children = dbus.Array([
-            item(1, "_Mở Bảng Điều Khiển"),
-            item(2, "Trạng thái: Đang chạy ✓", enabled=False),
+            item(1, "_Open Control Center"),
+            item(2, "Status: Running", enabled=False),
             item(3, "", sep=True),
-            item(4, "_Thoát Ứng Dụng"),
+            item(4, "_Quit App"),
         ], signature="v")
         root = dbus.Struct((dbus.Int32(0), dbus.Dictionary({"children-display": dbus.String("submenu")}, signature="sv"), children), signature="ia{sv}av")
         return (dbus.UInt32(1), root)
@@ -682,9 +716,17 @@ Terminal=false
 EOF
 kaze-shell msg launcher-toggle >/dev/null
 wait_layer_present "kaze-launcher"
+sleep 0.3
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-launcher.png >/dev/null
 kaze-shell msg launcher-close >/dev/null
 wait_layer_absent "kaze-launcher"
-sleep 0.2
+kaze-shell msg launcher-open '/emoji fire' >/dev/null
+wait_layer_present "kaze-launcher"
+sleep 0.3
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-emoji.png >/dev/null
+kaze-shell msg launcher-accept '/emoji lua chay' >/dev/null
+wait_layer_absent "kaze-launcher"
+test "$(wl-paste -n)" = "$(printf '\U0001f525')"
 kaze-shell msg launcher-toggle >/dev/null
 wait_layer_present "kaze-launcher"
 kaze-shell msg launcher-accept "Kaze VM Detach Probe" >/dev/null
@@ -711,6 +753,22 @@ test "$initial_pid" -gt 1
 echo "    [PASS] Gate 5: CC, Caffeine, Night Light, Clipboard, SNI+DBusMenu Tray, dmenu & detached launcher"
 
 # --- Gate 6: Hot-Reload Resilience & 20x kaze-share + 10x hyprctl reload Stress Test ---
+wait_stress_idle() {
+    local status quiet=0
+    for _ in {1..80}; do
+        status=$(kaze-shell inspect) || return
+        if grep -Fq '"animating_surfaces": 0' <<< "$status" &&
+            ! ps -T -p "$1" -o comm= | grep -Fxq kaze-wallpaper; then
+            if (( ++quiet == 3 )); then return 0; fi
+        else
+            quiet=0
+        fi
+        sleep 0.1
+    done
+    echo 'FAIL: wallpaper decoding or animation did not settle after hotplug' >&2
+    return 1
+}
+
 cfg="$HOME/.config/kaze-shell/config.toml"
 cp -- "$cfg" "$cfg.bak"
 printf '[bar\nthickness = BROKEN_TOML\n' > "$cfg"
@@ -742,6 +800,7 @@ fi
 hyprctl output remove kaze-share >/dev/null
 wait_layer_absent "kaze-bar-kaze-share"
 
+wait_stress_idle "$initial_pid"
 pss_start=$(read_pss_kib "$initial_pid")
 echo "    stress start: PID=$initial_pid PSS=${pss_start} KiB"
 for iter in $(seq 1 20); do
@@ -776,12 +835,16 @@ assert_single_bar "$status_json"
 echo "$status_json" | grep -Fq '"hypr_connected": true'
 test -z "$(hyprctl configerrors)"
 
+wait_stress_idle "$initial_pid"
 pss_end=$(read_pss_kib "$initial_pid")
 pss_delta=$(( pss_end - pss_start ))
 printf '    stress end:   PID=%s PSS=%s KiB (delta=%+d KiB)\n' "$final_pid" "$pss_end" "$pss_delta"
+stress_pss_status=0
 if (( pss_delta > 4096 )); then
     echo "FAIL: PSS grew by ${pss_delta} KiB during 20x hotplug + 10x reload stress test" >&2
-    exit 1
+    stress_pss_status=1
+else
+    echo '    [PASS] Gate 6: Hotplug and reload stress'
 fi
 kaze-shell doctor
 kaze-doctor
@@ -858,7 +921,7 @@ if (( memfd_end > memfd_base + 2 )); then
     exit 1
 fi
 
-echo "    [PASS] Gate 6+7: Stress + Lock survival + 10x overlay memory & memfd reclamation PASS"
+echo "    [PASS] Gate 7: Lock survival + 10x overlay memory & memfd reclamation"
 
 # --- Gate 8: Wave 2 Smoke (Dock, Switcher, Multi-Tab CC, Canvas Edit) & Zero-Leak Reclamation ---
 echo "==> Gate 8: Wave 2 surfaces + dormant BT/Sysmon + zero-leak check"
@@ -886,6 +949,8 @@ kaze-shell msg config-unset dock.enabled >/dev/null
 
 kaze-shell msg switcher-open next >/dev/null
 wait_layer_present "kaze-switcher"
+sleep 0.3
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-switcher.png >/dev/null
 kaze-shell msg switcher-cancel >/dev/null
 wait_layer_absent "kaze-switcher"
 kill "$sw_pid" 2>/dev/null || true
@@ -894,6 +959,11 @@ wait "$sw_pid" 2>/dev/null || true
 kaze-shell msg cc-open bluetooth >/dev/null
 wait_layer_present "kaze-cc"
 kaze-shell msg cc-open sysmon >/dev/null
+sleep 0.3
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-cc-sysmon.png >/dev/null
+kaze-shell msg cc-open calendar >/dev/null
+sleep 0.3
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-cc-calendar.png >/dev/null
 kaze-shell msg cc-close >/dev/null
 wait_layer_absent "kaze-cc"
 w2_inspect=$(kaze-shell inspect)
@@ -927,6 +997,7 @@ test -z "$(hyprctl configerrors)"
 assert_single_bar "$w2_inspect"
 kaze-doctor
 echo "    [PASS] Gate 8: Wave 2 smoke & dormant/zero-leak checks PASS"
+exit "$((post_anim_cpu_status | stress_pss_status))"
 GUEST
 fi
 
@@ -972,7 +1043,13 @@ if [[ -n "$screenshot_out" ]]; then
     shot_dir=$(dirname -- "$screenshot_out")
     if [[ -z $stage ]]; then
         principal=shot-01-omarchy.png
-        for name in shot-01-omarchy.png shot-02-island.png shot-03-swiss.png shot-04-ghost-peek.png shot-05-cc.png shot-06-tray-menu.png shot-07-canvas-edit.png; do
+        shots=(shot-02-island-collapsed.png shot-02-island-notch.png shot-02-dock.png)
+        gallery=(shot-notifications.png shot-clipboard.png shot-session.png shot-launcher.png shot-emoji.png shot-switcher.png shot-cc-sysmon.png shot-cc-calendar.png)
+        if (( smoke_status == 0 )); then
+            shots+=("${gallery[@]}")
+            gallery=()
+        fi
+        for name in shot-01-omarchy.png shot-02-island.png shot-03-swiss.png shot-04-ghost-peek.png shot-05-cc.png shot-06-tray-menu.png shot-07-canvas-edit.png "${gallery[@]}"; do
             scp -i "$VMDIR/bench_id_ed25519" -P 22222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 "bench@127.0.0.1:/tmp/$name" "$shot_dir/$name" 2>/dev/null || true
         done
@@ -987,7 +1064,7 @@ if [[ -n "$screenshot_out" ]]; then
 fi
 
 stop_vm
-if (( boot_status || bench_status )); then
+if (( boot_status || bench_status || smoke_status )); then
     exit 1
 fi
 echo "==> All selected kaze-shell KVM acceptance gates passed."

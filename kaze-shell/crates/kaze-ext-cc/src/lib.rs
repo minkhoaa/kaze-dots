@@ -4,13 +4,14 @@ mod tabs;
 
 use kaze_core::{
     t, Anchor, AppState, DirtyFlags, EdgeInsets, I18nKey, IpcResult, KazeExtension, KeyboardMode,
-    Layer, LayoutPreset, PaintCmd, PointerButton, Rect, ShellAction, ShellContext, SurfaceSpec,
-    SystemEvent, TextAlign, TextInputOutcome, TextInputState,
+    Layer, LayoutPreset, PaintCmd, PointerButton, Rect, ShellAction, ShellContext, Spring,
+    SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
 };
 use tabs::{
     render_audio_tab, render_bluetooth_tab, render_calendar_tab, render_home_tab,
     render_network_tab, render_notif_list, render_screentime_tab, render_sidebar,
-    render_sysmon_tab, render_weather_tab, slider_bounds, surface_width, CcTab, PaletteTheme,
+    render_sysmon_tab, render_weather_tab, slider_bounds, surface_width, CcMotion, CcTab,
+    PaletteTheme,
 };
 
 const SURFACE_ID: &str = "cc:main";
@@ -39,6 +40,9 @@ pub struct ControlCenterExtension {
     bt_discovery_active: bool,
     sysmon_active: bool,
     cached_spec: Option<SurfaceSpec>,
+    motion: CcMotion,
+    hover: Option<String>,
+    hover_fade: Spring,
 }
 
 impl Default for ControlCenterExtension {
@@ -61,6 +65,9 @@ impl ControlCenterExtension {
             bt_discovery_active: false,
             sysmon_active: false,
             cached_spec: None,
+            motion: CcMotion::default(),
+            hover: None,
+            hover_fade: Spring::effects_fast(0.0),
         }
     }
 
@@ -107,6 +114,8 @@ impl ControlCenterExtension {
                 id: POWER_CONFIRM_TIMER.to_string(),
             });
             self.cached_spec = None;
+            self.hover = None;
+            self.hover_fade.snap(0.0);
         } else {
             self.refresh_calendar_tab(ctx);
             self.rebuild(ctx.state);
@@ -146,6 +155,8 @@ impl ControlCenterExtension {
             self.cached_spec = None;
             return;
         }
+        self.motion
+            .retarget(state, self.active_tab, self.cached_spec.is_none());
         let mut spec = build_cc_surface(
             state,
             self.active_tab,
@@ -153,6 +164,7 @@ impl ControlCenterExtension {
             self.pending_power_confirm.as_deref(),
             self.wifi_prompt_ssid.as_deref(),
             &self.wifi_password,
+            &self.motion,
         );
         spec.output.clone_from(&self.output);
         append_plugin_cards(
@@ -161,6 +173,21 @@ impl ControlCenterExtension {
             self.active_tab,
             self.plugin_panel.as_deref(),
         );
+        if let Some(target) = self
+            .hover
+            .as_ref()
+            .and_then(|id| spec.hit_targets.iter().find(|target| target.id == *id))
+        {
+            let ink = state.palette.for_mode(state.theme_mode).on_surface_color();
+            spec.commands.push(kaze_core::ui::state_layer(
+                target.rect,
+                12.0,
+                ink,
+                self.hover_fade.value,
+            ));
+        }
+        spec.animating = self.motion.animating() || !self.hover_fade.is_settled();
+        kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
         self.cached_spec = Some(spec);
     }
 
@@ -396,6 +423,14 @@ impl ControlCenterExtension {
                 });
                 self.set_open(false, ctx)
             }
+            "cc:op:session" => {
+                let dirty = self.set_open(false, ctx);
+                ctx.push_action(ShellAction::InvokeCommand {
+                    cmd: "session-menu-toggle".into(),
+                    args: Vec::new(),
+                });
+                dirty
+            }
             "cc:op:settings" => {
                 ctx.push_action(ShellAction::SettingsOpen("control_center".to_string()));
                 self.set_open(false, ctx)
@@ -494,6 +529,53 @@ impl KazeExtension for ControlCenterExtension {
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         match event {
+            SystemEvent::FrameTick {
+                surface_id,
+                dt_secs,
+            } if surface_id == SURFACE_ID && self.open => {
+                self.motion.step(*dt_secs);
+                self.hover_fade.step(*dt_secs);
+                if self.hover_fade.value == 0.0 {
+                    self.hover = None;
+                }
+                self.rebuild(ctx.state);
+                DirtyFlags::CC
+            }
+            SystemEvent::PointerEnter { surface_id, x, y }
+            | SystemEvent::PointerMotion { surface_id, x, y }
+                if surface_id == SURFACE_ID && self.open =>
+            {
+                let next = self
+                    .cached_spec
+                    .as_ref()
+                    .and_then(|s| {
+                        s.hit_targets
+                            .iter()
+                            .find(|target| target.rect.contains(*x, *y))
+                    })
+                    .map(|target| target.id.as_str());
+                if next == self.hover.as_deref() && self.hover_fade.target > 0.0 {
+                    return DirtyFlags::NONE;
+                }
+                if let Some(next) = next {
+                    if self.hover.as_deref() != Some(next) {
+                        self.hover_fade.snap(0.0);
+                    }
+                    self.hover = Some(next.to_string());
+                    self.hover_fade.set_target(1.0);
+                } else {
+                    self.hover_fade.set_target(0.0);
+                }
+                self.rebuild(ctx.state);
+                DirtyFlags::CC
+            }
+            SystemEvent::PointerLeave { surface_id }
+                if surface_id == SURFACE_ID && self.hover.is_some() =>
+            {
+                self.hover_fade.set_target(0.0);
+                self.rebuild(ctx.state);
+                DirtyFlags::CC
+            }
             SystemEvent::PointerClick {
                 surface_id,
                 target_id,
@@ -830,6 +912,7 @@ fn build_cc_surface(
     pending_power: Option<&str>,
     wifi_prompt_ssid: Option<&str>,
     wifi_input: &TextInputState,
+    motion: &CcMotion,
 ) -> SurfaceSpec {
     let colors = state.palette.for_mode(state.theme_mode);
     let bg = colors.surface_color().with_opacity(
@@ -842,7 +925,8 @@ fn build_cc_surface(
         .config
         .bar
         .corner_radius
-        .max(state.layout_preset.overlay_corner_radius());
+        .max(state.layout_preset.overlay_corner_radius())
+        .max(24.0);
     let border_w = state.layout_preset.overlay_border_width();
 
     let total_w = surface_width(state);
@@ -920,6 +1004,7 @@ fn build_cc_surface(
             state,
             &pal,
             pending_power,
+            motion,
             x0,
             inner_w,
             y,
@@ -938,9 +1023,16 @@ fn build_cc_surface(
         CcTab::Bluetooth => {
             render_bluetooth_tab(&mut commands, &mut hit_targets, state, &pal, x0, inner_w, y)
         }
-        CcTab::Audio => {
-            render_audio_tab(&mut commands, &mut hit_targets, state, &pal, x0, inner_w, y)
-        }
+        CcTab::Audio => render_audio_tab(
+            &mut commands,
+            &mut hit_targets,
+            state,
+            &pal,
+            x0,
+            inner_w,
+            motion.volume.value,
+            y,
+        ),
         CcTab::Sysmon => render_sysmon_tab(&mut commands, state, &pal, x0, inner_w, y),
         CcTab::Weather => {
             render_weather_tab(&mut commands, &mut hit_targets, state, &pal, x0, inner_w, y)
@@ -977,6 +1069,8 @@ fn build_cc_surface(
         active_tab,
         &pal,
         total_h as f32,
+        motion.tab.value,
+        radius,
     );
 
     let (anchor, margin) = match state.layout_preset {
@@ -1018,7 +1112,7 @@ fn build_cc_surface(
         animating: false,
         input_regions: None,
         ime_cursor_rect: None,
-        track_pointer_motion: false,
+        track_pointer_motion: true,
     }
 }
 
@@ -1124,14 +1218,21 @@ mod tests {
         ext.on_ipc("cc-open", &[], &mut ctx);
         let has_text = |ext: &ControlCenterExtension, expected: &str| {
             ext.surfaces()[0].commands.iter().any(
-                |command| matches!(command, PaintCmd::RichText { text, .. } if text == expected),
+                |command| matches!(command, PaintCmd::Text { text, .. } | PaintCmd::UiText { text, .. } | PaintCmd::RichText { text, .. } if text == expected),
             )
         };
         assert!(has_text(&ext, "Home"));
         ctx.state.locale = kaze_core::Locale::Vi;
         ext.on_event(&SystemEvent::LocaleChanged(kaze_core::Locale::Vi), &mut ctx);
-        assert!(has_text(&ext, "Trang chủ"));
+        assert!(has_text(&ext, "Trang ch\u{1ee7}"));
         assert!(!has_text(&ext, "Home"));
+
+        ext.on_ipc("cc-open", &["calendar".into()], &mut ctx);
+        assert!(has_text(&ext, "T2"));
+        ctx.state.locale = kaze_core::Locale::En;
+        ext.on_event(&SystemEvent::LocaleChanged(kaze_core::Locale::En), &mut ctx);
+        assert!(has_text(&ext, "Mon"));
+        assert!(!has_text(&ext, "T2"));
     }
 
     #[test]

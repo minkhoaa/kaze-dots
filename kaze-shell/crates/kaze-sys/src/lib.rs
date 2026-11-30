@@ -25,7 +25,9 @@ pub mod sysmon;
 pub mod weather;
 
 use calloop::channel::Sender as CalloopSender;
-use kaze_core::{BrightnessConfig, CalendarConfig, MasterKey, SystemEvent, WeatherConfig};
+use kaze_core::{
+    BrightnessConfig, CalendarConfig, MasterKey, MediaSeek, SystemEvent, WeatherConfig,
+};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -77,6 +79,7 @@ pub enum SysCommand {
         cookie: String,
     },
     MediaCommand(String),
+    MediaSeek(MediaSeek),
     WifiToggle,
     NetworkRequestScan,
     WifiConnect {
@@ -429,7 +432,10 @@ fn run_sys_thread(
                     let _ = polkit_cmd_tx.send(dbus_polkit::PolkitCmd::Cancel { cookie });
                 }
                 SysCommand::MediaCommand(action) => {
-                    let _ = media_cmd_tx.send(action);
+                    let _ = media_cmd_tx.send(dbus_mpris::MprisCommand::Transport(action));
+                }
+                SysCommand::MediaSeek(seek) => {
+                    let _ = media_cmd_tx.send(dbus_mpris::MprisCommand::Seek(seek));
                 }
                 SysCommand::WifiToggle => {
                     let _ = net_cmd_tx.send(dbus_net::NetCmd::ToggleWifi);

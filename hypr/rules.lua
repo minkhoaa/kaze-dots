@@ -167,7 +167,7 @@ hl.layer_rule({
 hl.layer_rule({
     name = "kaze-shell-blur",
     match = {
-        namespace = "^(kaze-island|kaze-cc|kaze-launcher|kaze-clipboard|kaze-notify(-group)?|kaze-osd|kaze-tray-menu|kaze-polkit|kaze-session-menu|kaze-switcher|kaze-dock-.+)$",
+        namespace = "^(kaze-bar-.+|kaze-island|kaze-cc|kaze-launcher|kaze-clipboard|kaze-notify(-group)?|kaze-osd|kaze-tray-menu|kaze-polkit|kaze-session-menu|kaze-switcher|kaze-dock-.+)$",
     },
     blur = true,
     ignore_alpha = 0.25,

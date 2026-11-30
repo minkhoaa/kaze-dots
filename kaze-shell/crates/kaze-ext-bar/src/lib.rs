@@ -14,6 +14,8 @@ use widgets::{
 };
 
 use kaze_core::compositor::{CompositorKind, WmAction};
+use kaze_core::ui::{label, panel_shell, state_layer, M3Theme};
+use kaze_core::{CornerRadii, FontWeight, PaletteColors};
 
 const GHOST_PEEK_TIMER_ID: &str = "bar:ghost-peek-hide";
 const GHOST_PEEK_MS: u64 = 2500;
@@ -62,7 +64,7 @@ struct EffectiveBar {
 pub struct BarExtension {
     cached_specs: Vec<SurfaceSpec>,
     configured_lengths: HashMap<String, (BarPosition, u32)>,
-    ws_springs: HashMap<String, Spring>,
+    ws_springs: HashMap<String, HashMap<i32, Spring>>,
     peek_springs: HashMap<String, Spring>,
     hovered_targets: HashMap<String, String>,
     peeked_outputs: BTreeSet<String>,
@@ -366,18 +368,25 @@ impl BarExtension {
             self.ghost_spring.snap(hide_offset);
         }
 
+        let bars = self.effective_bars(state);
         self.ws_springs
-            .retain(|name, _| state.outputs.contains_key(name));
-        for output in state.outputs.values() {
-            let target_idx = workspace_focus_index(state, &output.name) as f32;
-            let entry = self
-                .ws_springs
-                .entry(output.name.clone())
-                .or_insert_with(|| Spring::snappy(target_idx));
-            if snap {
-                entry.snap(target_idx);
-            } else {
-                entry.set_target(target_idx);
+            .retain(|id, _| bars.iter().any(|bar| &bar.surface_id == id));
+        self.hovered_targets
+            .retain(|id, _| bars.iter().any(|bar| &bar.surface_id == id));
+        for bar in bars.iter().filter(|bar| bar.style != LayoutPreset::Swiss) {
+            let workspaces = collect_workspaces(state, &bar.output_name);
+            let springs = self.ws_springs.entry(bar.surface_id.clone()).or_default();
+            springs.retain(|id, _| workspaces.iter().any(|(ws, _, _)| id == ws));
+            for (id, focused, occupied) in workspaces {
+                let target = workspace_target(focused, occupied);
+                let entry = springs
+                    .entry(id)
+                    .or_insert_with(|| Spring::unit_expressive(target));
+                if snap {
+                    entry.snap(target);
+                } else {
+                    entry.set_target(target);
+                }
             }
         }
 
@@ -398,15 +407,19 @@ impl BarExtension {
             let sp = self
                 .peek_springs
                 .entry(key)
-                .or_insert_with(|| Spring::snappy(0.0));
+                .or_insert_with(|| Spring::effects_fast(0.0));
             if snap {
                 sp.snap(1.0);
             } else {
                 sp.set_target(1.0);
             }
         }
-        self.peek_springs
-            .retain(|_, sp| sp.value > 0.01 || !sp.is_settled());
+        self.peek_springs.retain(|key, sp| {
+            (sp.value > 0.0 || !sp.is_settled())
+                && key
+                    .split_once('|')
+                    .is_some_and(|(id, _)| bars.iter().any(|bar| bar.surface_id == id))
+        });
     }
 
     fn is_visible(&self, bar: &EffectiveBar, state: &AppState) -> bool {
@@ -439,7 +452,7 @@ impl BarExtension {
             let Some(output) = state.outputs.get(&bar.output_name) else {
                 continue;
             };
-            let ws_spring = self.ws_springs.get(&output.name).copied();
+            let ws_springs = self.ws_springs.get(&bar.surface_id);
             let menu_open_for_bar = self
                 .win_menu
                 .as_ref()
@@ -462,24 +475,45 @@ impl BarExtension {
                     state,
                     output,
                     bar,
-                    ws_spring,
+                    ws_springs,
                     None,
                     &self.peek_springs,
                     length,
                 ),
-                LayoutPreset::Island => build_island_bar_surface(state, output, bar),
+                LayoutPreset::Island => build_island_bar_surface(state, output, bar, ws_springs),
                 LayoutPreset::Swiss => build_swiss_bar_surface(state, output, bar),
                 LayoutPreset::Ghost => build_bar_surface(
                     state,
                     output,
                     bar,
-                    ws_spring,
+                    ws_springs,
                     Some(&self.ghost_spring),
                     &self.peek_springs,
                     length,
                 ),
             };
             spec.layer = layer;
+            spec.track_pointer_motion = true;
+            spec.animating |=
+                ws_springs.is_some_and(|springs| springs.values().any(|s| !s.is_settled()));
+            let colors = state.palette.for_mode(state.theme_mode);
+            for (key, spring) in &self.peek_springs {
+                if let Some((_, target)) = key.split_once('|').filter(|(id, _)| *id == spec.id) {
+                    spec.animating |= !spring.is_settled();
+                    if let Some(hit) = spec
+                        .hit_targets
+                        .iter()
+                        .find(|hit| hit.id == target && spring.value > 0.0)
+                    {
+                        spec.commands.push(state_layer(
+                            hit.rect,
+                            8.0,
+                            colors.on_surface_color(),
+                            spring.value,
+                        ));
+                    }
+                }
+            }
             if spec.height == 0 && bar.position.is_vertical() {
                 // Non-exclusive bars use the full output rather than the compositor's usable area.
                 for horizontal in &self.cached_specs {
@@ -581,12 +615,10 @@ impl KazeExtension for BarExtension {
                     return DirtyFlags::NONE;
                 }
                 let mut changed = false;
-                if let Some(out_name) = surface_id.rsplit(':').next() {
-                    if let Some(sp) = self.ws_springs.get_mut(out_name) {
-                        if !sp.is_settled() {
-                            sp.step(*dt_secs);
-                            changed = true;
-                        }
+                if let Some(springs) = self.ws_springs.get_mut(surface_id) {
+                    for sp in springs.values_mut().filter(|sp| !sp.is_settled()) {
+                        sp.step(*dt_secs);
+                        changed = true;
                     }
                 }
                 if ctx.state.layout_preset == LayoutPreset::Ghost && !self.ghost_spring.is_settled()
@@ -605,6 +637,8 @@ impl KazeExtension for BarExtension {
                     }
                 }
                 if changed {
+                    self.peek_springs
+                        .retain(|_, sp| sp.value > 0.0 || !sp.is_settled());
                     self.rebuild(ctx.state);
                     DirtyFlags::BAR
                 } else {
@@ -663,8 +697,15 @@ impl KazeExtension for BarExtension {
                     DirtyFlags::NONE
                 }
             }
+            SystemEvent::IslandStyleChanged => {
+                self.rebuild(ctx.state);
+                DirtyFlags::BAR | DirtyFlags::LAYOUT
+            }
             SystemEvent::LayoutPresetChanged(_) => {
                 self.win_menu = None;
+                self.hovered_targets.clear();
+                self.peek_springs.clear();
+                self.ws_springs.clear();
                 self.ghost_peeking = false;
                 ctx.push_action(ShellAction::CancelTimer {
                     id: GHOST_PEEK_TIMER_ID.to_string(),
@@ -1675,14 +1716,14 @@ fn push_widget_visual(
                     align,
                 });
             } else {
-                commands.push(PaintCmd::Text {
-                    rect: lrect,
-                    text: txt.clone(),
-                    color: slot.text_color,
-                    size: 11.5,
-                    bold: false,
+                commands.push(label(
+                    lrect,
+                    txt.clone(),
+                    slot.text_color,
+                    11.5,
+                    FontWeight::Regular,
                     align,
-                });
+                ));
             }
         }
     }
@@ -1714,11 +1755,57 @@ fn push_widget_visual(
     }
 }
 
-fn workspace_focus_index(state: &AppState, output_name: &str) -> usize {
-    collect_workspaces(state, output_name)
-        .iter()
-        .position(|(_, focused, _)| *focused)
-        .unwrap_or(0)
+fn workspace_target(focused: bool, occupied: bool) -> f32 {
+    if focused {
+        1.0
+    } else if occupied {
+        0.25
+    } else {
+        0.0
+    }
+}
+
+fn workspace_morph(
+    springs: Option<&HashMap<i32, Spring>>,
+    id: i32,
+    focused: bool,
+    occupied: bool,
+) -> f32 {
+    springs.and_then(|springs| springs.get(&id)).map_or_else(
+        || workspace_target(focused, occupied),
+        |s| s.value.clamp(0.0, 1.0),
+    )
+}
+
+fn workspace_pill(
+    cmds: &mut Vec<PaintCmd>,
+    rect: Rect,
+    amount: f32,
+    label: String,
+    colors: &PaletteColors,
+) {
+    let active = ((amount - 0.25) / 0.75).max(0.0);
+    let idle = colors.surface_container_color().lerp(
+        colors.surface_container_highest_color(),
+        (amount * 4.0).min(1.0),
+    );
+    cmds.push(PaintCmd::RoundedRect {
+        rect,
+        radius: rect.w.min(rect.h) * 0.5,
+        fill: Some(idle.lerp(colors.primary_color(), active)),
+        stroke: None,
+        stroke_width: 0.0,
+    });
+    cmds.push(PaintCmd::TabularText {
+        rect,
+        text: label,
+        color: colors
+            .on_surface_color()
+            .lerp(colors.on_primary_color(), active),
+        size: 11.5,
+        bold: active > 0.5,
+        align: TextAlign::Center,
+    });
 }
 
 fn widget_horizontal_width(
@@ -1754,7 +1841,7 @@ fn build_bar_surface(
     state: &AppState,
     output: &OutputInfo,
     bar: &EffectiveBar,
-    ws_spring: Option<Spring>,
+    ws_springs: Option<&HashMap<i32, Spring>>,
     ghost_spring: Option<&Spring>,
     peek_springs: &HashMap<String, Spring>,
     configured_length: Option<u32>,
@@ -1929,21 +2016,16 @@ fn build_bar_surface(
     let start_slots = collect_slot_visuals(state, &bar.start_slots, &output.name);
     let center_slots = collect_slot_visuals(state, &bar.center_slots, &output.name);
     let end_slots = collect_end_slots(state, bar, &output.name);
-    let has_peek = start_slots
-        .iter()
-        .chain(center_slots.iter())
-        .chain(end_slots.iter())
-        .any(|s| s.peek);
-
-    let bg = colors.surface_color().with_opacity(bar.background_opacity);
-    let border_color = colors.outline_variant_color();
+    let bg = colors
+        .surface_container_low_color()
+        .with_opacity(bar.background_opacity);
+    let border_color = colors
+        .outline_variant_color()
+        .blend_over(colors.on_surface_color(), 0.08);
     let primary = colors.primary_color();
-    let on_primary = colors.on_primary_color();
     let secondary = colors.secondary_color();
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
-    let surface_container = colors.surface_container_color();
-    let surface_variant = colors.surface_variant_color();
 
     let pad = 6.0f32;
     let spacing = 5.0f32;
@@ -2067,38 +2149,25 @@ fn build_bar_surface(
         }
 
         // Start cluster: Workspaces + start_slots
-        let ws_start_y = pad + bar.border_width;
-        let mut cur_y = ws_start_y;
+        let mut cur_y = pad + bar.border_width;
         let start_cluster_top = cur_y - pad;
         for (ws_id, focused, occupied) in &workspaces {
-            let rect = Rect::new(pad + shift_x, cur_y, cell_w, cell_h);
-            let (fill, text_col, stroke) = if *focused {
-                (Some(primary), on_primary, None)
-            } else if *occupied {
-                (Some(surface_variant), on_surface, Some(secondary))
-            } else {
-                (Some(surface_container), muted, None)
-            };
-            commands.push(PaintCmd::RoundedRect {
+            let morph = workspace_morph(ws_springs, *ws_id, *focused, *occupied);
+            let len = 20.0 + 16.0 * morph;
+            let rect = Rect::new(pad + shift_x, cur_y, cell_w.min(26.0), len);
+            let rect = Rect::new(rect.x + (cell_w - rect.w) * 0.5, rect.y, rect.w, rect.h);
+            workspace_pill(
+                &mut commands,
                 rect,
-                radius: inner_radius,
-                fill,
-                stroke,
-                stroke_width: if stroke.is_some() { 1.0 } else { 0.0 },
-            });
-            commands.push(PaintCmd::TabularText {
-                rect,
-                text: workspace_label(state, *ws_id),
-                color: text_col,
-                size: 12.0,
-                bold: *focused,
-                align: TextAlign::Center,
-            });
+                morph,
+                workspace_label(state, *ws_id),
+                colors,
+            );
             hit_targets.push(HitTarget {
                 rect,
                 id: format!("ws:{ws_id}"),
             });
-            cur_y += cell_h + spacing;
+            cur_y += len + spacing;
         }
         for slot in &start_slots {
             let slot_rect = Rect::new(pad + shift_x, cur_y, cell_w, cell_h);
@@ -2119,22 +2188,6 @@ fn build_bar_surface(
                 },
             );
             regs.push(pill);
-        }
-
-        if let Some(sp) = ws_spring {
-            let ind_y = ws_start_y + sp.value * (cell_h + spacing) + 4.0;
-            commands.push(PaintCmd::RoundedRect {
-                rect: Rect::new(
-                    shift_x + bar.border_width,
-                    ind_y,
-                    2.5,
-                    (cell_h - 8.0).max(8.0),
-                ),
-                radius: inner_radius.min(1.5),
-                fill: Some(primary),
-                stroke: None,
-                stroke_width: 0.0,
-            });
         }
 
         // Center cluster
@@ -2224,7 +2277,9 @@ fn build_bar_surface(
         let bw = logical_w as f32;
         let bh = logical_h as f32;
         let cell_h = (bh - pad * 2.0).max(16.0);
-        let ws_w = cell_h.min(28.0);
+        let ws_len = |id, focused, occupied| {
+            20.0 + 16.0 * workspace_morph(ws_springs, id, focused, occupied)
+        };
 
         let metrics = |slot: &WidgetVisual| {
             let key = format!("{}|{}", bar.surface_id, slot.target_id);
@@ -2234,8 +2289,11 @@ fn build_bar_surface(
 
         // Start cluster
         let start_metrics: Vec<_> = start_slots.iter().map(metrics).collect();
-        let ws_total_w =
-            workspaces.len() as f32 * ws_w + workspaces.len().saturating_sub(1) as f32 * spacing;
+        let ws_total_w = workspaces
+            .iter()
+            .map(|&(id, focused, occupied)| ws_len(id, focused, occupied))
+            .sum::<f32>()
+            + workspaces.len().saturating_sub(1) as f32 * spacing;
         let start_extra_w: f32 = start_metrics.iter().map(|(w, _)| *w + spacing).sum();
         if let Some(ref mut regs) = input_regions {
             let pill = Rect::new(
@@ -2255,35 +2313,21 @@ fn build_bar_surface(
         }
 
         let mut cur_x = pad + bar.border_width;
-        for (ws_id, focused, occupied) in &workspaces {
-            let rect = Rect::new(cur_x, pad, ws_w, cell_h);
-            let (fill, text_col, stroke) = if *focused {
-                (Some(primary), on_primary, None)
-            } else if *occupied {
-                (Some(surface_variant), on_surface, Some(secondary))
-            } else {
-                (Some(surface_container), muted, None)
-            };
-            commands.push(PaintCmd::RoundedRect {
+        for &(ws_id, focused, occupied) in &workspaces {
+            let rect = Rect::new(cur_x, pad, ws_len(ws_id, focused, occupied), cell_h);
+            let morph = workspace_morph(ws_springs, ws_id, focused, occupied);
+            workspace_pill(
+                &mut commands,
                 rect,
-                radius: inner_radius,
-                fill,
-                stroke,
-                stroke_width: if stroke.is_some() { 1.0 } else { 0.0 },
-            });
-            commands.push(PaintCmd::TabularText {
-                rect,
-                text: workspace_label(state, *ws_id),
-                color: text_col,
-                size: 12.0,
-                bold: *focused,
-                align: TextAlign::Center,
-            });
+                morph,
+                workspace_label(state, ws_id),
+                colors,
+            );
             hit_targets.push(HitTarget {
                 rect,
                 id: format!("ws:{ws_id}"),
             });
-            cur_x += ws_w + spacing;
+            cur_x += rect.w + spacing;
         }
         for (slot, &(w, label_w)) in start_slots.iter().zip(&start_metrics) {
             let slot_rect = Rect::new(cur_x, pad, w, cell_h);
@@ -2373,13 +2417,7 @@ fn build_bar_surface(
         }
     }
 
-    let surface_prefix = format!("{}|", bar.surface_id);
-    let peek_animating = peek_springs
-        .iter()
-        .any(|(k, s)| k.starts_with(&surface_prefix) && !s.is_settled());
-    let animating = ws_spring.is_some_and(|s| !s.is_settled())
-        || ghost_spring.is_some_and(|s| !s.is_settled())
-        || peek_animating;
+    let animating = ghost_spring.is_some_and(|s| !s.is_settled());
 
     SurfaceSpec {
         id: bar.surface_id.clone(),
@@ -2426,7 +2464,7 @@ fn build_bar_surface(
         animating,
         input_regions,
         ime_cursor_rect: None,
-        track_pointer_motion: has_peek || state.fullscreen_outputs.contains(&output.name),
+        track_pointer_motion: true,
     }
 }
 
@@ -2435,22 +2473,17 @@ fn build_island_bar_surface(
     state: &AppState,
     output: &OutputInfo,
     bar: &EffectiveBar,
+    ws_springs: Option<&HashMap<i32, Spring>>,
 ) -> SurfaceSpec {
-    let colors = state.palette.for_mode(state.theme_mode);
-    let is_notch = state.config.island.style == kaze_core::IslandStyle::Notch;
-    let bg = if is_notch {
-        colors.surface_color()
-    } else {
-        colors.surface_color().with_opacity(bar.background_opacity)
+    let theme = M3Theme {
+        opacity: bar.background_opacity,
+        ..M3Theme::from_state(state)
     };
+    let colors = theme.colors;
+    let is_notch = state.config.island.style == kaze_core::IslandStyle::Notch;
+    let bg = colors.surface_color();
     let border_color = colors.outline_variant_color();
     let primary = colors.primary_color();
-    let on_primary = colors.on_primary_color();
-    let secondary = colors.secondary_color();
-    let on_surface = colors.on_surface_color();
-    let muted = colors.on_surface_variant_color();
-    let surface_container = colors.surface_container_color();
-    let surface_variant = colors.surface_variant_color();
 
     let bar_h = if is_notch { 30u32 } else { 34u32 };
     let margin_x = if is_notch { 0i32 } else { 10i32 };
@@ -2488,52 +2521,42 @@ fn build_island_bar_surface(
     }
 
     let ws_size = if is_notch { 22.0f32 } else { 24.0f32 };
+    let morph = |id, focused, occupied| workspace_morph(ws_springs, id, focused, occupied);
     let left_w = pad * 2.0
-        + workspaces.len() as f32 * ws_size
+        + workspaces
+            .iter()
+            .map(|&(id, focused, occupied)| 20.0 + 16.0 * morph(id, focused, occupied))
+            .sum::<f32>()
         + workspaces.len().saturating_sub(1) as f32 * spacing;
     let left_pill = Rect::new(0.0, 0.0, left_w, bh);
     if !is_notch {
-        commands.push(PaintCmd::RoundedRect {
-            rect: left_pill,
-            radius: pill_r,
-            fill: Some(bg),
-            stroke: Some(border_color),
-            stroke_width: 1.5,
-        });
+        panel_shell(
+            &mut commands,
+            left_pill,
+            CornerRadii::uniform(pill_r),
+            theme,
+            false,
+        );
     }
     input_regions.push(left_pill);
 
     let mut cur_x = pad;
     let cell_y = (bh - ws_size) * 0.5;
-    for (ws_id, focused, occupied) in &workspaces {
-        let rect = Rect::new(cur_x, cell_y, ws_size, ws_size);
-        let (fill, text_col, stroke) = if *focused {
-            (Some(primary), on_primary, None)
-        } else if *occupied {
-            (Some(surface_variant), on_surface, Some(secondary))
-        } else {
-            (Some(surface_container), muted, None)
-        };
-        commands.push(PaintCmd::RoundedRect {
+    for &(ws_id, focused, occupied) in &workspaces {
+        let amount = morph(ws_id, focused, occupied);
+        let rect = Rect::new(cur_x, cell_y, 20.0 + 16.0 * amount, ws_size);
+        workspace_pill(
+            &mut commands,
             rect,
-            radius: ws_size * 0.5,
-            fill,
-            stroke,
-            stroke_width: if stroke.is_some() { 1.0 } else { 0.0 },
-        });
-        commands.push(PaintCmd::TabularText {
-            rect,
-            text: workspace_label(state, *ws_id),
-            color: text_col,
-            size: 11.5,
-            bold: *focused,
-            align: TextAlign::Center,
-        });
+            amount,
+            workspace_label(state, ws_id),
+            colors,
+        );
         hit_targets.push(HitTarget {
             rect,
             id: format!("ws:{ws_id}"),
         });
-        cur_x += ws_size + spacing;
+        cur_x += rect.w + spacing;
     }
 
     let slot_size = if is_notch { 22.0f32 } else { 24.0f32 };
@@ -2543,13 +2566,13 @@ fn build_island_bar_surface(
     let right_x = (logical_w - right_w).max(left_w + 160.0);
     let right_pill = Rect::new(right_x, 0.0, right_w, bh);
     if !is_notch {
-        commands.push(PaintCmd::RoundedRect {
-            rect: right_pill,
-            radius: pill_r,
-            fill: Some(bg),
-            stroke: Some(border_color),
-            stroke_width: 1.5,
-        });
+        panel_shell(
+            &mut commands,
+            right_pill,
+            CornerRadii::uniform(pill_r),
+            theme,
+            false,
+        );
     }
     input_regions.push(right_pill);
 
@@ -2997,6 +3020,80 @@ mod tests {
     }
 
     #[test]
+    fn notch_style_switch_repaints_the_split_bar_as_a_flush_bezel() {
+        let mut state = AppState::new(Config::default());
+        state.layout_preset = LayoutPreset::Island;
+        state
+            .outputs
+            .insert("Virtual-1".into(), virtual_out("Virtual-1"));
+        let mut ctx = ShellContext::new(&mut state);
+        let mut ext = BarExtension::new();
+        ext.on_init(&mut ctx);
+        assert!(ext.surfaces()[0].margin.top > 0);
+        ctx.state.config.island.style = kaze_core::IslandStyle::Notch;
+        ext.on_event(&SystemEvent::IslandStyleChanged, &mut ctx);
+        assert_eq!(ext.surfaces()[0].margin.top, 0);
+        assert!(ext.surfaces()[0].commands.iter().any(
+            |cmd| matches!(cmd, PaintCmd::RoundedRect { rect, radius: 0.0, .. } if rect.w == 1920.0)
+        ));
+    }
+
+    #[test]
+    fn workspace_geometry_and_hit_targets_morph_together_and_settle() {
+        for (preset, position) in [
+            (LayoutPreset::Island, BarPosition::Top),
+            (LayoutPreset::Omarchy, BarPosition::Left),
+            (LayoutPreset::Omarchy, BarPosition::Top),
+        ] {
+            let mut state = AppState::new(Config::default());
+            state.compositor = CompositorKind::Hyprland;
+            state.layout_preset = preset;
+            state.config.bar.position = position;
+            state
+                .outputs
+                .insert("Virtual-1".into(), virtual_out("Virtual-1"));
+            let mut ctx = ShellContext::new(&mut state);
+            let mut ext = BarExtension::new();
+            ext.on_init(&mut ctx);
+            let length = |ext: &BarExtension| {
+                let spec = &ext.surfaces()[0];
+                let r = spec
+                    .hit_targets
+                    .iter()
+                    .find(|hit| hit.id == "ws:2")
+                    .expect("workspace hit")
+                    .rect;
+                if position.is_vertical() {
+                    r.h
+                } else {
+                    r.w
+                }
+            };
+            assert_eq!(length(&ext), 20.0);
+            ctx.state.active_workspace_id = 2;
+            ext.on_event(
+                &SystemEvent::WorkspaceChanged {
+                    id: 2,
+                    name: "2".into(),
+                },
+                &mut ctx,
+            );
+            assert!(ext.surfaces()[0].animating);
+            let tick = SystemEvent::FrameTick {
+                surface_id: "bar:Virtual-1".into(),
+                dt_secs: 1.0 / 60.0,
+            };
+            ext.on_event(&tick, &mut ctx);
+            assert!((20.0..36.0).contains(&length(&ext)));
+            for _ in 0..60 {
+                ext.on_event(&tick, &mut ctx);
+            }
+            assert_eq!(length(&ext), 36.0);
+            assert!(!ext.surfaces()[0].animating);
+        }
+    }
+
+    #[test]
     fn share_bar_is_flush_to_the_edge_and_stays_hidden_only_by_output_request() {
         let mut state = AppState::new(Config::default());
         state
@@ -3406,7 +3503,7 @@ mod tests {
         assert!(top
             .commands
             .iter()
-            .any(|c| matches!(c, PaintCmd::Text { text, .. } if text == "VI")));
+            .any(|c| matches!(c, PaintCmd::UiText { text, .. } if text == "VI")));
 
         // Fullscreen + pointer enter elevates layer = "auto" to Overlay
         state.fullscreen_outputs.insert("DP-1".into());
@@ -3491,7 +3588,7 @@ mod tests {
             ctx.state.keyboard.caps_lock = on;
             assert_eq!(ext.on_event(&caps(on), &mut ctx), DirtyFlags::BAR);
             assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd,
-                PaintCmd::Text { text, .. } if text == label)));
+                PaintCmd::UiText { text, .. } if text == label)));
             assert_eq!(ext.on_event(&caps(on), &mut ctx), DirtyFlags::NONE);
         }
     }

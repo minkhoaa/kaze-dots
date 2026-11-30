@@ -117,6 +117,7 @@ if systemctl --user is-active --quiet kaze-session.target; then
     "$HOME/.local/bin/kaze-session" stop
 fi
 sudo systemctl stop getty@tty1.service
+sudo systemctl mask systemd-time-wait-sync.service
 mkdir -p ~/kaze-dots
 GUEST
     # Stage source files and the executable. Directory metadata and ignored build

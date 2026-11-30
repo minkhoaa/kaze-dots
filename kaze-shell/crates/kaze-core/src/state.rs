@@ -488,6 +488,8 @@ pub enum MediaPlayback {
 pub struct MediaState {
     pub active: bool,
     pub player: String,
+    /// A track object path is exposed only for players that support SetPosition.
+    pub seek_track: Option<String>,
     pub title: String,
     pub artist: String,
     pub status: MediaPlayback,

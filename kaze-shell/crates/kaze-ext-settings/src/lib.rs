@@ -27,6 +27,8 @@ struct SettingsView {
     width: u32,
     height: u32,
     page: usize,
+    sidebar: kaze_core::Spring,
+    hovered: Option<String>,
     focus: Vec<String>,
     scroll: usize,
     query: TextInputState,
@@ -68,6 +70,8 @@ impl SettingsView {
             width: 980,
             height: 680,
             page: 0,
+            sidebar: kaze_core::Spring::expressive_fast(60.0),
+            hovered: None,
             focus: Vec::new(),
             scroll: 0,
             query: TextInputState::new(false),
@@ -294,6 +298,22 @@ impl SettingsView {
         if let Some(page) = number(id, "settings:page:") {
             self.navigate(page, Vec::new());
             self.sync(ctx.state);
+        } else if let Some((index, choice)) = id
+            .strip_prefix("settings:choice:")
+            .and_then(|s| s.split_once(':'))
+        {
+            if let (Ok(index), Ok(choice)) = (index.parse::<usize>(), choice.parse::<usize>()) {
+                if let Some(field) = self.fields.get(index) {
+                    if let Some(value) = field.choices().get(choice) {
+                        self.set(
+                            ctx,
+                            field.key.clone(),
+                            Some(Value::String((*value).into())),
+                            false,
+                        );
+                    }
+                }
+            }
         } else if let Some(index) = number(id, "settings:field:") {
             let Some(field) = self.fields.get(index).cloned() else {
                 return;
@@ -701,6 +721,28 @@ impl KazeExtension for SettingsExtension {
                 view.images.clone_from(images)
             }
             SystemEvent::TimerFired { id } if id == WRITE_TIMER => view.flush(ctx),
+            SystemEvent::FrameTick {
+                surface_id,
+                dt_secs,
+            } if surface_id == SETTINGS_SURFACE && !view.sidebar.is_settled() => {
+                view.sidebar.step(*dt_secs);
+            }
+            SystemEvent::PointerEnter { surface_id, x, y }
+            | SystemEvent::PointerMotion { surface_id, x, y }
+                if surface_id == SETTINGS_SURFACE =>
+            {
+                let hit = view
+                    .spec
+                    .as_ref()
+                    .and_then(|s| s.hit_targets.iter().find(|hit| hit.rect.contains(*x, *y)))
+                    .map(|hit| hit.id.as_str());
+                if hit == view.hovered.as_deref() {
+                    return DirtyFlags::NONE;
+                }
+                view.hovered = hit.map(str::to_owned);
+            }
+            SystemEvent::PointerLeave { surface_id }
+                if surface_id == SETTINGS_SURFACE && view.hovered.take().is_some() => {}
             SystemEvent::PointerClickAt {
                 surface_id,
                 target_id,
@@ -870,7 +912,9 @@ mod tests {
         spec.commands
             .iter()
             .filter_map(|cmd| match cmd {
-                PaintCmd::Text { text, .. } | PaintCmd::RichText { text, .. } => Some(text.clone()),
+                PaintCmd::UiText { text, .. }
+                | PaintCmd::Text { text, .. }
+                | PaintCmd::RichText { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect()
@@ -1087,6 +1131,29 @@ mod tests {
         assert_eq!(reset.compositor.backend, None);
         assert!(Config::validate_file(&settings_cfg).ok);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn language_setting_displays_a_localized_name_not_a_code() {
+        for (code, locale, label) in [
+            ("en", kaze_core::Locale::En, "English"),
+            (
+                "vi_VN.UTF-8",
+                kaze_core::Locale::Vi,
+                "Ti\u{1ebf}ng Vi\u{1ec7}t",
+            ),
+            ("", kaze_core::Locale::En, "Follow system"),
+        ] {
+            let mut state = AppState::new(Config::default());
+            state.locale = locale;
+            state.config.general.locale = code.into();
+            let mut ext = SettingsExtension::default();
+            ext.open("general:locale", &mut ShellContext::new(&mut state))
+                .expect("open language");
+            assert!(rendered_texts(&ext.surfaces()[0])
+                .iter()
+                .any(|text| text == label));
+        }
     }
 
     #[test]
