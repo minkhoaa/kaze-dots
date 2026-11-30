@@ -8,7 +8,7 @@ overlay_text_color = c0caf5
 overlay_background_color = 1a1b26
 overlay_background_alpha = e6
 overlay_position_bottom = true
-overlay_text = "$imv_current_file [$imv_width×$imv_height] ($imv_current_index/$imv_file_count) $imv_scale%"
+overlay_text = "$imv_current_file [$imv_width x $imv_height] ($imv_current_index/$imv_file_count) $imv_scale%"
 scaling_mode = shrink
 
 [binds]

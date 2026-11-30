@@ -14,7 +14,7 @@ use kaze_core::desktop::{scan_applications_in, DesktopApp};
 use kaze_core::greeter::GreeterBundle;
 use kaze_core::surface::GREETER_SURFACE;
 use kaze_core::{
-    t, ClockTime, Color, DirtyFlags, HitTarget, I18nKey, KeyEvent, KeyboardMode, Locale, PaintCmd,
+    t, ClockTime, Color, DirtyFlags, HitTarget, I18nKey, KeyEvent, KeyboardMode, PaintCmd,
     PointerButton, Rect, SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
     UserAccountState,
 };
@@ -368,7 +368,6 @@ impl Greeter {
                 stroke_width: 0.0,
             });
         }
-        let locale = Locale::from_code(&self.bundle.locale).unwrap_or_default();
         let user = &self.users[self.user];
         let name = if user.real_name.is_empty() {
             &user.username
@@ -376,9 +375,9 @@ impl Greeter {
             &user.real_name
         };
         let placeholder = if self.waiting {
-            t(locale, I18nKey::LockUnlocking)
+            t(I18nKey::LockUnlocking)
         } else if self.prompt.is_empty() {
-            t(locale, I18nKey::LockPasswordPlaceholder)
+            t(I18nKey::LockPasswordPlaceholder)
         } else {
             &self.prompt
         };
@@ -442,7 +441,7 @@ impl Greeter {
         let half = (card.w - 12.0) * 0.5;
         button(
             "user",
-            format!("{}: {}  >", t(locale, I18nKey::GreeterUser), user.username),
+            format!("{}: {}  >", t(I18nKey::GreeterUser), user.username),
             Rect::new(card.x, card.y - 44.0, half, 34.0),
             false,
         );
@@ -454,7 +453,7 @@ impl Greeter {
         );
         button(
             "login",
-            t(locale, I18nKey::GreeterLogin).into(),
+            t(I18nKey::GreeterLogin).into(),
             Rect::new(
                 card.x + card.w * 0.25,
                 card.y + card.h + 7.0,
@@ -467,14 +466,11 @@ impl Greeter {
             let y = (h - 50.0).max(card.y + card.h + 47.0);
             button(
                 &format!("power:{i}"),
-                t(
-                    locale,
-                    if self.confirm == Some(i) {
-                        I18nKey::GreeterConfirm
-                    } else {
-                        *title
-                    },
-                )
+                t(if self.confirm == Some(i) {
+                    I18nKey::GreeterConfirm
+                } else {
+                    *title
+                })
                 .into(),
                 Rect::new(
                     card.x + i as f32 * card.w / 3.0,

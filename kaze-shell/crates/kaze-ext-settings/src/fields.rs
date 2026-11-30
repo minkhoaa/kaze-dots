@@ -1,4 +1,4 @@
-use kaze_core::{t, AppState, I18nKey, Locale, WidgetInstanceConfig};
+use kaze_core::{t, AppState, I18nKey, WidgetInstanceConfig};
 use std::collections::BTreeSet;
 use toml::{Table, Value};
 
@@ -75,14 +75,7 @@ pub(crate) const PAGES: &[Page] = &[
     Page {
         id: "system",
         title: I18nKey::SettingsSystem,
-        sections: &[
-            "general",
-            "accessibility",
-            "input",
-            "plugins",
-            "greeter",
-            "compositor",
-        ],
+        sections: &["accessibility", "input", "plugins", "greeter", "compositor"],
     },
 ];
 
@@ -98,24 +91,17 @@ impl Field {
         self.key.last().map(String::as_str).unwrap_or("")
     }
 
-    pub fn title(&self, locale: Locale) -> String {
-        label_key(self.name()).map_or_else(
-            || self.name().replace('_', " "),
-            |key| t(locale, key).into(),
-        )
+    pub fn title(&self) -> String {
+        label_key(self.name()).map_or_else(|| self.name().replace('_', " "), |key| t(key).into())
     }
 
     pub fn matches(&self, query: &str) -> bool {
-        let mut labels = self.key.join(" ");
-        for &locale in Locale::ALL {
-            labels.push(' ');
-            labels.push_str(t(locale, PAGES[self.page].title));
-            if let Some(key) = label_key(self.name()) {
-                labels.push(' ');
-                labels.push_str(t(locale, key));
-            }
-        }
-        let text = fold(&labels);
+        let text = fold(&format!(
+            "{} {} {}",
+            self.key.join(" "),
+            t(PAGES[self.page].title),
+            self.title()
+        ));
         fold(query)
             .split_whitespace()
             .all(|word| text.contains(word))
@@ -166,7 +152,6 @@ impl Field {
             ["island", "style"] => &["floating", "notch"],
             ["dock", "hide_mode"] => &["never", "always", "dodge_active", "dodge_any"],
             ["switcher", "layout"] => &["carousel", "compact", "grid", "icons"],
-            ["general", "locale"] => &["", "en", "vi"],
             [.., "position"]
                 if self
                     .value
@@ -224,7 +209,6 @@ fn label_key(key: &str) -> Option<I18nKey> {
         "templates" => SettingsAppTemplates,
         "preset" => SettingsLayoutPreset,
         "mode" => SettingsMode,
-        "locale" => SettingsLanguage,
         "backend" => SettingsCompositorBackend,
         "avatar" => SettingsGreeterAvatar,
         _ => return None,
@@ -232,23 +216,7 @@ fn label_key(key: &str) -> Option<I18nKey> {
 }
 
 fn fold(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .filter_map(|ch| {
-            Some(match ch {
-                '\u{e0}'..='\u{e3}' | '\u{103}' | '\u{1ea0}'..='\u{1eb7}' => 'a',
-                '\u{e8}'..='\u{ea}' | '\u{1eb8}'..='\u{1ec7}' => 'e',
-                '\u{ec}' | '\u{ed}' | '\u{129}' | '\u{1ec8}'..='\u{1ecb}' => 'i',
-                '\u{f2}'..='\u{f5}' | '\u{1a1}' | '\u{1ecc}'..='\u{1ee3}' => 'o',
-                '\u{f9}' | '\u{fa}' | '\u{169}' | '\u{1b0}' | '\u{1ee4}'..='\u{1ef1}' => 'u',
-                '\u{fd}' | '\u{1ef2}'..='\u{1ef9}' => 'y',
-                '\u{111}' => 'd',
-                '\u{300}'..='\u{36f}' => return None,
-                '_' | '-' | '.' => ' ',
-                ch => ch,
-            })
-        })
-        .collect()
+    text.to_lowercase().replace(['_', '-', '.'], " ")
 }
 
 pub(crate) fn target(raw: &str) -> Result<(usize, Vec<String>), String> {
@@ -415,15 +383,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_vietnamese_and_english_settings_and_named_widget() {
+    fn finds_english_settings_and_named_widget() {
         let (page, key) = target("widget:clock-local").expect("widget deep link");
         let fields = fields(&AppState::new(Default::default()), &key);
         assert!(fields.iter().any(|field| field.page == page
             && field.key.starts_with(&key)
-            && field.matches("m\u{fa}i gi\u{1edd}")));
-        assert!(fields
-            .iter()
-            .any(|field| field.matches("bo goc") && field.matches("rounding")));
+            && field.matches("Time zone")));
+        assert!(fields.iter().any(|field| field.matches("rounding")));
+        assert!(target("general:locale").is_err());
         assert!(target("missing").is_err());
     }
 
@@ -451,8 +418,7 @@ mod tests {
                 "generic"
             ]
         );
-        assert_eq!(backend.title(Locale::En), "Compositor backend");
-        assert_eq!(backend.title(Locale::Vi), "Backend compositor");
+        assert_eq!(backend.title(), "Compositor backend");
 
         let avatar = all
             .iter()
@@ -460,10 +426,6 @@ mod tests {
             .expect("greeter.avatar field");
         assert_eq!(avatar.page, greeter_page);
         assert_eq!(avatar.value, Value::String(String::new()));
-        assert_eq!(avatar.title(Locale::En), "Greeter avatar");
-        assert_eq!(
-            avatar.title(Locale::Vi),
-            t(Locale::Vi, I18nKey::SettingsGreeterAvatar)
-        );
+        assert_eq!(avatar.title(), "Greeter avatar");
     }
 }

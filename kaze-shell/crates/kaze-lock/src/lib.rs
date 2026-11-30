@@ -4,7 +4,7 @@ pub mod auth_view;
 pub mod fprintd;
 pub mod pam;
 
-pub use auth_view::mask_password_bullets;
+pub use auth_view::mask_password;
 use auth_view::{paint_auth, AuthView};
 
 use calloop::channel::{self, Sender as CalloopSender};
@@ -19,7 +19,7 @@ use kaze_core::config::InputKeybindsConfig;
 use kaze_core::text_input::{TextInputOutcome, TextInputState};
 use kaze_core::{
     t, Anchor, AppState, CanvasWidget, ClockTime, Color, Config, EdgeInsets, I18nKey, KeyEvent,
-    KeyModifiers, KeyboardMode, Layer, Locale, PaintCmd, Rect, SurfaceSpec,
+    KeyModifiers, KeyboardMode, Layer, PaintCmd, Rect, SurfaceSpec,
 };
 use kaze_ext_canvas::{render_lockscreen_widgets, ImageCache};
 use kaze_ui::render::Renderer;
@@ -90,7 +90,6 @@ pub struct LockWorkerConfig {
     pub font: String,
     pub font_scale: f32,
     pub high_contrast: bool,
-    pub locale: Locale,
     pub canvas_widgets: Vec<CanvasWidget>,
     pub canvas_theme: kaze_core::config::ThemeConfig,
     pub canvas_primary: Option<String>,
@@ -115,7 +114,6 @@ impl Default for LockWorkerConfig {
             font: "JetBrainsMono Nerd Font".to_string(),
             font_scale: 1.0,
             high_contrast: false,
-            locale: Locale::En,
             canvas_widgets: Vec::new(),
             canvas_theme: Default::default(),
             canvas_primary: None,
@@ -545,13 +543,13 @@ impl LockWorkerState {
             &self.cfg.real_name
         };
         let placeholder = if self.password_attempt == PasswordAttempt::Authenticating {
-            t(self.cfg.locale, I18nKey::LockUnlocking)
+            t(I18nKey::LockUnlocking)
         } else {
-            t(self.cfg.locale, I18nKey::LockPasswordPlaceholder)
+            t(I18nKey::LockPasswordPlaceholder)
         };
         let mut flags = self.error_message.iter().cloned().collect::<Vec<_>>();
         if self.caps_lock {
-            flags.push(t(self.cfg.locale, I18nKey::PolkitCapsLock).to_string());
+            flags.push(t(I18nKey::PolkitCapsLock).to_string());
         }
         if self.layout_idx > 0 {
             flags.push(format!("Layout #{}", self.layout_idx + 1));
@@ -559,7 +557,7 @@ impl LockWorkerState {
         if self.cfg.fprintd && self.error_message.is_none() {
             flags.push("PAM / Fingerprint".to_string());
         }
-        let status_text = flags.join("  •  ");
+        let status_text = flags.join(" | ");
         paint_auth(
             &mut commands,
             AuthView {
@@ -889,10 +887,7 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
             }
             channel::Event::Msg(LockAsyncMsg::PamRejected) => {
                 st.password_attempt = PasswordAttempt::Rejected { retry: false };
-                st.show_rejection(
-                    t(st.cfg.locale, I18nKey::LockWrongPassword).into(),
-                    &shake_loop,
-                );
+                st.show_rejection(t(I18nKey::LockWrongPassword).into(), &shake_loop);
             }
             channel::Event::Msg(LockAsyncMsg::PamResult(PamOutcome::Failed(msg))) => {
                 match std::mem::replace(&mut st.password_attempt, PasswordAttempt::Idle) {
@@ -1435,9 +1430,12 @@ mod tests {
 
     #[test]
     fn password_bullets_match_grapheme_count() {
-        assert_eq!(mask_password_bullets("abc"), "•••");
-        assert_eq!(mask_password_bullets("Tiếng"), "•••••");
-        assert_eq!(mask_password_bullets("a👨‍👩‍👧b"), "•••");
+        assert_eq!(mask_password("abc"), "***");
+        assert_eq!(mask_password("Ti\u{1ebf}ng"), "*****");
+        assert_eq!(
+            mask_password("a\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}b"),
+            "***"
+        );
     }
 
     #[test]
@@ -1560,8 +1558,8 @@ mod tests {
     fn password_text_input_clears_and_never_exposes_plaintext_when_masked() {
         let mut st = TextInputState::new(true);
         st.set_text("super-secret");
-        assert_eq!(mask_password_bullets(&st.text), "••••••••••••");
-        assert!(!mask_password_bullets(&st.text).contains("secret"));
+        assert_eq!(mask_password(&st.text), "************");
+        assert!(!mask_password(&st.text).contains("secret"));
         st.clear();
         assert!(st.text.is_empty());
     }

@@ -10,7 +10,7 @@ format = "$directory$git_branch$git_status$cmd_duration$character"
 [directory]
 style = "bold blue"
 truncation_length = 3
-truncation_symbol = "…/"
+truncation_symbol = ".../"
 
 [git_branch]
 symbol = ""
@@ -21,15 +21,15 @@ style = "magenta"
 format = "([$all_status$ahead_behind]($style) )"
 style = "cyan"
 conflicted = "="
-ahead = "⇡${count}"
-behind = "⇣${count}"
-diverged = "⇕⇡${ahead_count}⇣${behind_count}"
+ahead = "ahead ${count} "
+behind = "behind ${count} "
+diverged = "ahead ${ahead_count}, behind ${behind_count} "
 untracked = "?"
 stashed = "*"
 modified = "!"
 staged = "+"
-renamed = "»"
-deleted = "✘"
+renamed = "R"
+deleted = "D"
 
 [cmd_duration]
 min_time = 2_000
@@ -37,9 +37,12 @@ format = "[$duration]($style) "
 style = "yellow"
 
 [character]
-success_symbol = "[❯](green)"
-error_symbol = "[❯](red)"
-vimcmd_symbol = "[❮](bright-black)"
+success_symbol = "[>](green)"
+error_symbol = "[>](red)"
+vimcmd_symbol = "[<](bright-black)"
+vimcmd_replace_one_symbol = "[<](magenta)"
+vimcmd_replace_symbol = "[<](magenta)"
+vimcmd_visual_symbol = "[<](yellow)"
 
 # Disable slow or noisy cloud/container/orchestration modules
 [aws]

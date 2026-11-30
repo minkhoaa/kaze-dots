@@ -11,7 +11,9 @@ fn ipc_help_is_available_without_a_runtime_directory() {
         assert!(help.status.success());
         let text = String::from_utf8(help.stdout).expect("UTF-8 help");
         assert!(text.contains("IPC Commands"));
-        assert!(text.contains("locale-set <en|vi>"));
+        assert!(text.contains("locale-status"));
+        assert!(!text.contains("locale-set"));
+        assert!(text.is_ascii());
         assert!(text.contains("clipboard-clear [--all]"));
     }
 }

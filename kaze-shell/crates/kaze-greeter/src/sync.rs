@@ -23,7 +23,6 @@ impl SyncSource {
                 &state.config.bar.font,
                 state.effective_font_scale,
                 state.layout_preset,
-                state.locale,
                 state.palette.for_mode(state.theme_mode),
             ),
             wallpaper: state
@@ -249,7 +248,7 @@ pub fn verify(target: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kaze_core::{LayoutPreset, Locale, PaletteColors, ThemeMode};
+    use kaze_core::{LayoutPreset, PaletteColors, ThemeMode};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -292,7 +291,6 @@ mod tests {
                 "JetBrainsMono Nerd Font",
                 1.25,
                 LayoutPreset::Omarchy,
-                Locale::En,
                 &PaletteColors::default(),
             ),
             wallpaper,

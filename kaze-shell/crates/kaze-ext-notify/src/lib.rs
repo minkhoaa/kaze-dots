@@ -1258,7 +1258,7 @@ mod tests {
             id,
             app_name: "kaze-test".into(),
             summary: summary.into(),
-            body: "Nội dung tiếng Việt có dấu 🔔".into(),
+            body: "N\u{1ed9}i dung ti\u{1ebf}ng Vi\u{1ec7}t c\u{f3} d\u{1ea5}u \u{1f514}".into(),
             app_icon: String::new(),
             urgency,
             actions: Vec::new(),
@@ -1281,7 +1281,11 @@ mod tests {
         }
         assert!(ext.surfaces().is_empty());
 
-        let n1 = sample_notif(1, NotificationUrgency::Normal, "Xin chào Việt Nam");
+        let n1 = sample_notif(
+            1,
+            NotificationUrgency::Normal,
+            "Xin ch\u{e0}o Vi\u{1ec7}t Nam",
+        );
         {
             let mut ctx = ShellContext::new(&mut state);
             let dirty = ext.on_event(&SystemEvent::NotificationReceived(n1), &mut ctx);
@@ -1335,7 +1339,11 @@ mod tests {
         assert_eq!(ext.history_items().len(), 1);
         assert_eq!(state.unread_notifications, 1);
 
-        let mut crit = sample_notif(11, NotificationUrgency::Critical, "Pin yếu 5% ⚠️");
+        let mut crit = sample_notif(
+            11,
+            NotificationUrgency::Critical,
+            "Pin y\u{1ebf}u 5% \u{26a0}\u{fe0f}",
+        );
         crit.expire_timeout_ms = 250;
         {
             let mut ctx = ShellContext::new(&mut state);
@@ -1411,15 +1419,19 @@ mod tests {
         let mut state = AppState::new(Config::default());
         let mut ext = NotifyExtension::new();
 
-        let mut n1 = sample_notif(20, NotificationUrgency::Normal, "Có tin nhắn mới");
+        let mut n1 = sample_notif(
+            20,
+            NotificationUrgency::Normal,
+            "C\u{f3} tin nh\u{1eaf}n m\u{1edb}i",
+        );
         n1.actions = vec![
             NotificationAction {
                 key: "default".into(),
-                label: "Mở".into(),
+                label: "M\u{1edf}".into(),
             },
             NotificationAction {
                 key: "reply".into(),
-                label: "Trả lời".into(),
+                label: "Tr\u{1ea3} l\u{1edd}i".into(),
             },
         ];
         let n2 = sample_notif(21, NotificationUrgency::Low, "Background done");

@@ -1635,14 +1635,12 @@ function M.select_prunable_backups(base_name, filenames, keep_n)
     return prune, matched
 end
 
-function M.format_mbps_bar(mbps, max_mbps, width, ascii_only)
+function M.format_mbps_bar(mbps, max_mbps, width)
     width = width or 14
     local denom = (type(max_mbps) == "number" and max_mbps > 0) and max_mbps or 1.0
     local ratio = math.max(0.0, math.min(1.0, (tonumber(mbps) or 0) / denom))
     local filled = math.floor(ratio * width + 0.5)
-    local full_ch = ascii_only and "#" or "█"
-    local empty_ch = ascii_only and "." or "░"
-    return string.rep(full_ch, filled) .. string.rep(empty_ch, width - filled)
+    return string.rep("#", filled) .. string.rep(".", width - filled)
 end
 
 function M.format_group_table(group, rank_res)
@@ -1696,16 +1694,16 @@ function M.menu_entries(opts)
     opts = opts or {}
     local entries = {}
     if opts.active_running then
-        entries[#entries + 1] = { id = "focus", label = "󰆍  Focus Active Mirror Optimizer" }
+        entries[#entries + 1] = { id = "focus", label = "Focus Active Mirror Optimizer" }
     end
-    entries[#entries + 1] = { id = "tui",      label = "󰆍  Open Mirror Optimizer (TUI)" }
-    entries[#entries + 1] = { id = "fast-dry", label = "󰓅  Quick Mirror Scan & Auto-Apply (Fast)" }
-    entries[#entries + 1] = { id = "deep-dry", label = "󰑓  Deep Saturation Scan & Auto-Apply" }
-    entries[#entries + 1] = { id = "bench",    label = "󰔟  Full Benchmark & Auto-Apply (Mirrors + ParallelDownloads)" }
+    entries[#entries + 1] = { id = "tui",      label = "Open Mirror Optimizer (TUI)" }
+    entries[#entries + 1] = { id = "fast-dry", label = "Quick Mirror Scan & Auto-Apply (Fast)" }
+    entries[#entries + 1] = { id = "deep-dry", label = "Deep Saturation Scan & Auto-Apply" }
+    entries[#entries + 1] = { id = "bench",    label = "Full Benchmark & Auto-Apply (Mirrors + ParallelDownloads)" }
     local bak_n = tonumber(opts.backup_count) or 0
     local rb_label = bak_n > 0
-        and string.format("󰕌  Rollback Mirror Backup… (%d available)", bak_n)
-        or "󰕌  Rollback Mirror Backup…"
+        and string.format("Rollback Mirror Backup (%d available)", bak_n)
+        or "Rollback Mirror Backup"
     entries[#entries + 1] = { id = "rollback", label = rb_label }
     return entries
 end

@@ -77,10 +77,10 @@ fn summarize_entry(
     if mime.starts_with("image/") {
         let label = match thumb {
             Some((tw, th, _)) => format!(
-                "Image ({mime} · {tw}×{th} · {} KiB)",
+                "Image ({mime}, {tw}x{th}, {} KiB)",
                 (bytes.len() / 1024).max(1)
             ),
-            None => format!("Image ({mime} · {} KiB)", (bytes.len() / 1024).max(1)),
+            None => format!("Image ({mime}, {} KiB)", (bytes.len() / 1024).max(1)),
         };
         (true, label)
     } else {
@@ -88,7 +88,7 @@ fn summarize_entry(
         let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
         let preview = if collapsed.chars().count() > 120 {
             let truncated: String = collapsed.chars().take(120).collect();
-            format!("{truncated}…")
+            format!("{truncated}...")
         } else {
             collapsed
         };
@@ -605,7 +605,6 @@ impl KazeExtension for ClipboardExtension {
                 self.close_overlay()
             }
             SystemEvent::ConfigReloaded
-            | SystemEvent::LocaleChanged(_)
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::LayoutPresetChanged(_) => {
                 if !ctx.state.config.clipboard.enabled {
@@ -825,7 +824,6 @@ fn build_clipboard_surface(
     let cfg = &state.config.launcher;
     let bar = &state.config.bar;
     let colors = state.palette.for_mode(state.theme_mode);
-    let loc = state.locale;
 
     let bg = colors.surface_color().with_opacity(
         state
@@ -873,7 +871,7 @@ fn build_clipboard_surface(
         stroke_width: 0.0,
     });
 
-    let prompt = t(loc, I18nKey::LauncherPromptClip).to_string();
+    let prompt = t(I18nKey::LauncherPromptClip).to_string();
     let prompt_w = ((prompt.chars().count() as f32) * 8.4 + 8.0).clamp(52.0, 140.0);
     let count_w = 64.0f32;
     let input_y = border_w + 10.0;
@@ -896,7 +894,7 @@ fn build_clipboard_surface(
         preedit: input.preedit.clone(),
         cursor_byte: input.cursor,
         selection: input.selection_range(),
-        placeholder: t(loc, I18nKey::LauncherPlaceholderClip).to_string(),
+        placeholder: t(I18nKey::LauncherPlaceholderClip).to_string(),
         password_mode: false,
         color: on_surface,
         preedit_color: tertiary,
@@ -931,7 +929,7 @@ fn build_clipboard_surface(
     if filtered.is_empty() {
         commands.push(PaintCmd::RichText {
             rect: Rect::new(pad_x, list_y + 10.0, w - pad_x * 2.0, row_h - 12.0),
-            text: t(loc, I18nKey::ClipboardEmpty).to_string(),
+            text: t(I18nKey::ClipboardEmpty).to_string(),
             color: muted,
             size: 12.5,
             bold: false,
@@ -1004,7 +1002,7 @@ fn build_clipboard_surface(
             });
             commands.push(PaintCmd::Text {
                 rect: Rect::new(text_x, ry + 26.0, text_w, 14.0),
-                text: format!("#{} · {}", entry.id, entry.mime),
+                text: format!("#{} - {}", entry.id, entry.mime),
                 color: muted,
                 size: 9.5,
                 bold: false,
@@ -1020,7 +1018,7 @@ fn build_clipboard_surface(
             commands.push(PaintCmd::Text {
                 rect: pin_rect,
                 text: if entry.pinned {
-                    t(loc, I18nKey::ClipboardPinned).to_string()
+                    t(I18nKey::ClipboardPinned).to_string()
                 } else {
                     "PIN".to_string()
                 },
@@ -1109,11 +1107,11 @@ fn build_clipboard_surface(
             commands.push(PaintCmd::Text {
                 rect: Rect::new(prev_x, meta_y, prev_w, 16.0),
                 text: format!(
-                    "#{} · {} · {} B{}",
+                    "#{} - {} - {} B{}",
                     entry.id,
                     entry.mime,
                     entry.payload.len(),
-                    if entry.pinned { " · Pinned" } else { "" }
+                    if entry.pinned { " - Pinned" } else { "" }
                 ),
                 color: muted,
                 size: 10.0,

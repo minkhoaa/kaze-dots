@@ -3,10 +3,6 @@
 # Shared helper library for scripts/install.sh.
 # Pure Bash functions designed for standalone unit testing without touching the host.
 
-KAZE_LOG_ACTIVE=false
-KAZE_LOG_FIFO_DIR=""
-KAZE_LOG_TEE_PID=""
-KAZE_LOG_SED_PID=""
 KAZE_SUDO_KEEPALIVE_PID=""
 KAZE_AUR_TMPDIR=""
 
@@ -59,60 +55,6 @@ _kaze_msg_warn() {
         log_warn "$1"
     else
         printf '  [WARN] %s\n' "$1" >&2
-    fi
-}
-
-kaze_default_log_path() {
-    local state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
-    printf '%s/kaze/install-%s.log\n' "$state_home" "$(date +%Y%m%d-%H%M%S)"
-}
-
-kaze_start_logging() {
-    local log_file="$1"
-    if [[ -z "$log_file" || "$KAZE_LOG_ACTIVE" == true ]]; then
-        return 0
-    fi
-    mkdir -p -- "$(dirname -- "$log_file")"
-    : > "$log_file"
-
-    local fifo_dir fifo_raw fifo_clean esc bel cr
-    fifo_dir="$(mktemp -d "${TMPDIR:-/tmp}/kaze-log.XXXXXX")"
-    fifo_raw="$fifo_dir/raw.fifo"
-    fifo_clean="$fifo_dir/clean.fifo"
-    mkfifo -m 600 -- "$fifo_raw" "$fifo_clean"
-
-    esc=$'\033'
-    bel=$'\007'
-    cr=$'\r'
-
-    exec 3>&1 4>&2
-    LC_ALL=C sed -u -E "s|${esc}\\[[0-9;?]*[ -/]*[@-~]||g; s|${esc}\\][^${bel}]*${bel}||g; s|${cr}||g" < "$fifo_clean" >> "$log_file" &
-    KAZE_LOG_SED_PID=$!
-    tee "$fifo_clean" < "$fifo_raw" >&3 &
-    KAZE_LOG_TEE_PID=$!
-    exec > "$fifo_raw" 2>&1
-
-    KAZE_LOG_FIFO_DIR="$fifo_dir"
-    KAZE_LOG_ACTIVE=true
-}
-
-kaze_stop_logging() {
-    if [[ "$KAZE_LOG_ACTIVE" != true ]]; then
-        return 0
-    fi
-    KAZE_LOG_ACTIVE=false
-    exec 1>&3 2>&4 3>&- 4>&-
-    if [[ -n "$KAZE_LOG_TEE_PID" ]]; then
-        wait "$KAZE_LOG_TEE_PID" 2>/dev/null || true
-        KAZE_LOG_TEE_PID=""
-    fi
-    if [[ -n "$KAZE_LOG_SED_PID" ]]; then
-        wait "$KAZE_LOG_SED_PID" 2>/dev/null || true
-        KAZE_LOG_SED_PID=""
-    fi
-    if [[ -n "$KAZE_LOG_FIFO_DIR" && -d "$KAZE_LOG_FIFO_DIR" ]]; then
-        rm -rf -- "$KAZE_LOG_FIFO_DIR"
-        KAZE_LOG_FIFO_DIR=""
     fi
 }
 

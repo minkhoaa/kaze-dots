@@ -33,79 +33,10 @@ ClipboardPinned	Pinned
 ColorCopied	Color copied
 ConfirmPrompt	Click again to confirm
 ControlCenterTitle	CONTROL CENTER
-EmojiAngry	angry mad
-EmojiBell	bell notification
-EmojiBlush	blush smile friendly
-EmojiBrokenHeart	broken heart
-EmojiBug	bug debug
-EmojiBulb	idea bulb light
-EmojiCamera	camera photo
-EmojiCelebrate	party celebrate
-EmojiCheck	check done pass
-EmojiClap	clap applause
-EmojiClipboard	clipboard paste
-EmojiCoffee	coffee caffeine
-EmojiConfetti	party popper confetti
-EmojiCopyHint	Press Enter to copy
-EmojiCross	cross error wrong cancel
-EmojiCry	cry sob
-EmojiDesktop	desktop monitor
-EmojiFamily	family parents children
-EmojiFile	file document
-EmojiFire	fire hot lit
-EmojiFolder	folder directory
-EmojiGame	game controller
-EmojiGear	gear settings config
-EmojiGrateful	grateful touched
-EmojiGrin	grin smile happy
-EmojiHandshake	handshake deal
-EmojiHeadphones	headphones music
-EmojiHeart	red heart love
-EmojiHeartEyes	heart eyes love
-EmojiJoy	joy laugh tear haha
-EmojiKey	key
-EmojiKeyboard	keyboard
-EmojiLaptop	laptop computer dev code
-EmojiLightning	lightning flash fast power
-EmojiLock	lock security password
-EmojiLove	love hearts
-EmojiMicrophone	microphone mic audio
-EmojiMoon	moon night dark
-EmojiMouse	mouse
-EmojiMusic	music note
-EmojiMute	mute silence
-EmojiNoodles	noodle pho ramen
-EmojiPeace	peace victory
-EmojiPhone	phone mobile
-EmojiPizza	pizza food
-EmojiRain	rain weather
-EmojiRainbow	rainbow
-EmojiRocket	rocket launch fast
-EmojiSalute	salute
-EmojiShock	mind blown shock
-EmojiSleep	sleep tired
-EmojiSparkles	sparkles magic shine
-EmojiSpeaker	speaker volume sound
-EmojiStar	star favorite
-EmojiSun	sun day light
-EmojiSunglasses	cool sunglasses
-EmojiTea	tea matcha
-EmojiThanks	pray thanks
-EmojiThink	think hmm
-EmojiThumbsDown	thumbs down no dislike
-EmojiThumbsUp	thumbs up ok like
-EmojiTools	tools wrench fix
-EmojiUnlock	unlock
-EmojiVideo	video record camera
-EmojiVietnam	vietnam flag
-EmojiWarning	warning alert
 GreeterConfirm	Confirm
 GreeterLogin	Log in
 GreeterPowerOff	Power off
 GreeterUser	User
-LanguageEnglish	English
-LanguageSystem	Follow system
-LanguageVietnamese	Vietnamese
 LauncherNoMatches	No matches
 LauncherPanelClipboard	Clipboard History
 LauncherPanelControlCenter	Control Center
@@ -114,7 +45,7 @@ LauncherPanelOffline	Toggle Offline Mode
 LauncherPanelSession	Session Power Menu
 LauncherPanelSettings	Open Settings
 LauncherPanelTheme	Toggle Light / Dark Theme
-LauncherPlaceholderApps	Type to launch (= calc, /emoji, /pan, /wall)...
+LauncherPlaceholderApps	Type to launch (= calc, /pan, /wall)...
 LauncherPlaceholderClip	Filter clipboard (Shift+Del removes)...
 LauncherPlaceholderFilter	Type to filter...
 LauncherPromptApps	Apps >
@@ -189,7 +120,6 @@ SettingsHighContrast	High contrast
 SettingsIdle	Idle, Lockscreen & Power
 SettingsIgnoredMimeTypes	Ignored MIME types
 SettingsIsland	Dynamic Island
-SettingsLanguage	Language
 SettingsLauncher	Launcher & Clipboard
 SettingsLayoutPreset	Layout preset
 SettingsLiveActivities	Live activities

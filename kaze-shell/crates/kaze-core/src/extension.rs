@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use crate::compositor::WmAction;
 use crate::config::SettingEdit;
-use crate::i18n::Locale;
 use crate::layout::LayoutPreset;
 use crate::plugin::PluginCard;
 use crate::state::{
@@ -308,7 +307,6 @@ pub enum SystemEvent {
     ApplicationsChanged,
     UserAccountChanged(UserAccountState),
     OfflineModeChanged(bool),
-    LocaleChanged(Locale),
     ClipboardTextPasted {
         surface_id: String,
         text: String,

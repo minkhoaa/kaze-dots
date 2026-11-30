@@ -13,6 +13,8 @@ The [session target](config/systemd/user/kaze-session.target) starts [kaze-shell
 - Never modify, reload, restart or kill the live host compositor or shell. Never use `pkill -f`.
 - No host `sudo`, package changes or writes to `/etc` or `/usr`. Never apply to host dotfiles without an explicit request.
 - Preserve user overrides on apply, reapply and rollback. Keep generated theme and display state separate from repository files.
+- Do not write comments in code (inline, block or doc comments); only keep required interpreter shebangs.
+- Do not use icons, emojis or decorative/non-ASCII symbols (Nerd Font glyphs, arrows, bullets or box-drawing characters) when writing code; use plain ASCII.
 
 ## Read by scope
 

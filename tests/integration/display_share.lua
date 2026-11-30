@@ -2241,7 +2241,6 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
   -- =========================================================================
   test("bb.display.interactive_menu_adaptation_and_cancel", function()
     with_sandbox(function(sb)
-      -- State 1: Dual monitor idle -> shows Extend / Layout… submenu; Esc cancel exits 0 without mutating
       sb:set_dmenu_responses({ "<<CANCEL>>" })
       sb:clear_logs()
       local r = sb:run({ "--menu" })
@@ -2249,12 +2248,11 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local menu1 = sb:dmenu_stdin(1)
       assert_true(
         menu1:find("Extend / Layout", 1, true) ~= nil,
-        "dual-monitor --menu must offer 'Extend / Layout…' submenu; got:\n" .. menu1
+        "dual-monitor --menu must offer 'Extend / Layout...' submenu; got:\n" .. menu1
       )
       assert_true(not file_exists(sb:monitors_lua_path()), "Esc cancel must not write monitors.lua")
       assert_eq(sb:hypr_ops(), "", "Esc cancel must not run mutating hyprctl ops")
 
-      -- Navigate Extend / Layout… submenu
       local layout_line
       for _, line in ipairs(log_lines(menu1)) do
         if line:find("Extend / Layout", 1, true) then
@@ -2268,7 +2266,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       r = sb:run({ "--menu" })
       assert_eq(r.code, 0, "--menu submenu Esc cancel must exit 0")
       local submenu = sb:dmenu_stdin(2)
-      assert_true(#submenu > 0, "selecting Extend / Layout… must open layout submenu")
+      assert_true(#submenu > 0, "selecting Extend / Layout... must open layout submenu")
 
       -- State 2: Active mirror -> menu shows Stop Mirror, selecting it un-mirrors
       sb:set_monitors({ mon_edp(), mon_ext("HDMI-A-1", { mirrorOf = "eDP-1" }) })

@@ -79,12 +79,9 @@ impl SpectrumMonitor {
                         open_monitor(&source, fps).await
                     }
                 };
-                match monitor {
-                    Ok((conn, channel)) => {
-                        let _ = read_spectrum(conn, channel, fps, &events).await;
-                        let _ = events.send(SystemEvent::AudioSpectrum(Vec::new()));
-                    }
-                    Err(err) => eprintln!("kaze-sys: opening playback monitor {source}: {err}"),
+                if let Ok((conn, channel)) = monitor {
+                    let _ = read_spectrum(conn, channel, fps, &events).await;
+                    let _ = events.send(SystemEvent::AudioSpectrum(Vec::new()));
                 }
             }));
         }

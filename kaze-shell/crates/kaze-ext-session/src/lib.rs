@@ -52,16 +52,16 @@ impl SessionActionKind {
         }
     }
 
-    pub fn label(self, loc: kaze_core::Locale) -> &'static str {
-        match self {
-            Self::Lock => t(loc, I18nKey::PowerLock),
-            Self::Suspend => t(loc, I18nKey::PowerSuspend),
-            Self::Hibernate => t(loc, I18nKey::PowerHibernate),
-            Self::Logout => t(loc, I18nKey::PowerLogout),
-            Self::Reboot => t(loc, I18nKey::PowerReboot),
-            Self::RebootUefi => t(loc, I18nKey::PowerRebootUefi),
-            Self::Shutdown => t(loc, I18nKey::PowerShutdown),
-        }
+    pub fn label(self) -> &'static str {
+        t(match self {
+            Self::Lock => I18nKey::PowerLock,
+            Self::Suspend => I18nKey::PowerSuspend,
+            Self::Hibernate => I18nKey::PowerHibernate,
+            Self::Logout => I18nKey::PowerLogout,
+            Self::Reboot => I18nKey::PowerReboot,
+            Self::RebootUefi => I18nKey::PowerRebootUefi,
+            Self::Shutdown => I18nKey::PowerShutdown,
+        })
     }
 
     pub fn is_supported(self, state: &AppState) -> bool {
@@ -342,9 +342,7 @@ impl KazeExtension for SessionMenuExtension {
                 self.rebuild(ctx.state);
                 DirtyFlags::SESSION | DirtyFlags::LAYOUT
             }
-            SystemEvent::LocaleChanged(_)
-            | SystemEvent::ThemeChanged(_)
-            | SystemEvent::ConfigReloaded => {
+            SystemEvent::ThemeChanged(_) | SystemEvent::ConfigReloaded => {
                 if self.open {
                     self.rebuild(ctx.state);
                     DirtyFlags::SESSION | DirtyFlags::THEME
@@ -386,7 +384,6 @@ fn build_session_surface(
 ) -> SurfaceSpec {
     let actions = SessionMenuExtension::visible_actions(state);
     let colors = state.palette.for_mode(state.theme_mode);
-    let loc = state.locale;
     let bar = &state.config.bar;
 
     let bg = colors.surface_color().with_opacity(
@@ -425,7 +422,7 @@ fn build_session_surface(
 
     commands.push(PaintCmd::RichText {
         rect: Rect::new(pad, border_w + 8.0, w as f32 - pad * 2.0, 22.0),
-        text: t(loc, I18nKey::SessionMenuTitle).to_string(),
+        text: t(I18nKey::SessionMenuTitle).to_string(),
         color: primary,
         size: 13.0,
         bold: true,
@@ -510,7 +507,7 @@ fn build_session_surface(
 
         commands.push(PaintCmd::RichText {
             rect: Rect::new(cx + 6.0, card_y + 66.0, card_w - 12.0, 36.0),
-            text: act.label(loc).to_string(),
+            text: act.label().to_string(),
             color: if is_confirm || is_danger {
                 error
             } else {
@@ -546,9 +543,9 @@ fn build_session_surface(
                 20.0,
             ),
             text: format!(
-                "{} — {} ([{}])",
-                pending.label(loc),
-                t(loc, I18nKey::ConfirmPrompt),
+                "{} - {} ([{}])",
+                pending.label(),
+                t(I18nKey::ConfirmPrompt),
                 pending.shortcut_char().to_ascii_uppercase()
             ),
             color: error,
@@ -560,7 +557,7 @@ fn build_session_surface(
     } else {
         commands.push(PaintCmd::RichText {
             rect: footer_rect,
-            text: "L Lock · S Suspend · H Hibernate · E Logout · R Reboot · U UEFI · P Shutdown · Esc Close".to_string(),
+            text: "L Lock | S Suspend | H Hibernate | E Logout | R Reboot | U UEFI | P Shutdown | Esc Close".to_string(),
             color: muted,
             size: 10.5,
             bold: false,

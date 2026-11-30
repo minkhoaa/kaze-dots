@@ -1,4 +1,4 @@
-use crate::{Color, LayoutPreset, Locale, PaletteColors};
+use crate::{Color, LayoutPreset, PaletteColors};
 use serde::{Deserialize, Serialize};
 
 pub const CACHE_DIR: &str = "/var/cache/kaze-greeter";
@@ -32,13 +32,7 @@ impl Default for GreeterBundle {
 }
 
 impl GreeterBundle {
-    pub fn new(
-        font: &str,
-        scale: f32,
-        layout: LayoutPreset,
-        locale: Locale,
-        colors: &PaletteColors,
-    ) -> Self {
+    pub fn new(font: &str, scale: f32, layout: LayoutPreset, colors: &PaletteColors) -> Self {
         let font = font.trim();
         Self {
             font: if !font.is_empty()
@@ -57,7 +51,7 @@ impl GreeterBundle {
                 1.0
             },
             layout,
-            locale: locale.as_str().into(),
+            locale: "en".into(),
             colors: GreeterColors::from(colors),
             wallpaper: None,
             avatar: None,

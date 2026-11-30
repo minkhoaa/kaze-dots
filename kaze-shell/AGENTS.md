@@ -140,10 +140,10 @@
 - Use the [validated overlay transaction](crates/kaze-core/src/config/settings.rs) for GUI edits,
   reset and undo. Reuse it for `config-set` and `config-unset`. Never write `config.toml`;
   slider previews stay in memory until the 150 ms timer.
-- Use typed keys from the [i18n catalog](crates/kaze-core/locales/en.tsv) for translated shell labels.
-  Keep translations in the UTF-8 TSV catalogs, not in view code. The build checks that catalogs have
-  matching keys. An omitted `[general].locale` defaults to English; an explicit empty value follows
-  the system. Store locale codes rather than translated labels and leave app-supplied text unchanged.
+- Keep built-in labels in plain English; use typed keys from the [English catalog](crates/kaze-core/locales/en.tsv)
+  for shared labels. The build rejects non-ASCII labels. Ignore legacy `[general].locale` and `emoji`
+  launcher entries when reading config, without rewriting either layer. Leave app-supplied labels and Unicode input unchanged.
+  Use Material Symbols for native controls rather than emoji or font glyphs.
 
 ## Plugins and greeter
 

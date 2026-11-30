@@ -2,12 +2,10 @@
 
 pub mod calc;
 pub mod desktop;
-pub mod emoji;
 pub mod frecency;
 
 use calc::{evaluate_calculator, looks_like_math_expression};
 use desktop::{scan_applications, AppCategory, DesktopApp};
-use emoji::{load_recent_emojis, recent_emoji_path, record_recent_emoji, search_emojis};
 use frecency::FrecencyStore;
 use kaze_core::config::LauncherProvider;
 use kaze_core::text_input::matches_binding;
@@ -49,7 +47,6 @@ enum ItemKind {
     App(usize),
     Dmenu(usize),
     Calc { copy_value: String, is_error: bool },
-    Emoji(String),
     Panel(&'static str),
     Wallpaper(PathBuf),
     Plugin { id: String, action: String },
@@ -110,7 +107,6 @@ const PANELS: &[PanelItem] = &[
     },
 ];
 
-/// Unified multi-provider Launcher (`Apps`, `Calculator`, `Emoji`, `Panels`, `Wallpaper`, `dmenu`).
 ///
 /// Zero T0 overhead: `.desktop` scanning, wallpaper discovery, and Wayland surface creation
 /// remain completely dormant until opened; closing drops the surface down to 0 KiB SHM.
@@ -127,8 +123,6 @@ pub struct LauncherExtension {
     wall_thumbnails: HashMap<PathBuf, (u32, u32, Arc<[u8]>)>,
     frecency: FrecencyStore,
     frecency_path: Option<PathBuf>,
-    recent_emojis: Vec<String>,
-    recent_emoji_path: Option<PathBuf>,
     category: AppCategory,
     grid_mode: bool,
     input: TextInputState,
@@ -156,11 +150,6 @@ impl LauncherExtension {
             .as_deref()
             .map(FrecencyStore::load)
             .unwrap_or_default();
-        let recent_emoji_path = recent_emoji_path();
-        let recent_emojis = recent_emoji_path
-            .as_deref()
-            .map(load_recent_emojis)
-            .unwrap_or_default();
         Self {
             mode: LauncherMode::Closed,
             apps: Vec::new(),
@@ -174,8 +163,6 @@ impl LauncherExtension {
             wall_thumbnails: HashMap::new(),
             frecency,
             frecency_path,
-            recent_emojis,
-            recent_emoji_path,
             category: AppCategory::All,
             grid_mode: false,
             input: TextInputState::new(false),
@@ -385,29 +372,10 @@ impl LauncherExtension {
                             fallback_icon: Some(IconKind::Plus),
                             score: 0,
                         }));
-                } else if (prefix == "/emoji" || trimmed.starts_with(':'))
-                    && enabled(LauncherProvider::Emoji)
-                {
-                    let query = trimmed
-                        .strip_prefix(':')
-                        .map(|q| q.trim_end_matches(':'))
-                        .unwrap_or(tail);
-                    for (glyph, label, score) in
-                        search_emojis(query, &self.recent_emojis, state.locale)
-                    {
-                        self.filtered.push(FilteredItem {
-                            kind: ItemKind::Emoji(glyph.into()),
-                            title: format!("{glyph}  {label}"),
-                            subtitle: t(state.locale, I18nKey::EmojiCopyHint).into(),
-                            icon: String::new(),
-                            fallback_icon: None,
-                            score,
-                        });
-                    }
                 } else if prefix == "/pan" && enabled(LauncherProvider::Panels) {
                     let sub_q = tail.trim();
                     for p in PANELS {
-                        let title = t(state.locale, p.title);
+                        let title = t(p.title);
                         if let Some(score) = fuzzy_score(sub_q, &format!("{title} {}", p.id)) {
                             let panel_icon = match p.id {
                                 "cc" => IconKind::Sliders,
@@ -464,7 +432,7 @@ impl LauncherExtension {
                             subtitle: if calc.is_error {
                                 "Calculator error".into()
                             } else {
-                                "Calculator · Enter copies result".into()
+                                "Calculator - Enter copies result".into()
                             },
                             icon: String::new(),
                             fallback_icon: Some(IconKind::Sliders),
@@ -664,16 +632,6 @@ impl LauncherExtension {
                     },
                     args: vec![chosen.title],
                 });
-                self.close_cancel(ctx)
-            }
-            ItemKind::Emoji(glyph) => {
-                self.recent_emojis.retain(|g| g != &glyph);
-                self.recent_emojis.insert(0, glyph.clone());
-                self.recent_emojis.truncate(24);
-                if let Some(ref p) = self.recent_emoji_path {
-                    record_recent_emoji(p, &glyph);
-                }
-                ctx.push_action(ShellAction::SetClipboardText(glyph));
                 self.close_cancel(ctx)
             }
             ItemKind::Panel(id) => {
@@ -1138,7 +1096,6 @@ impl KazeExtension for LauncherExtension {
                 dirty
             }
             SystemEvent::ConfigReloaded
-            | SystemEvent::LocaleChanged(_)
             | SystemEvent::OfflineModeChanged(_)
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::LayoutPresetChanged(_) => {
@@ -1385,7 +1342,6 @@ fn build_launcher_surface(
     let cfg = &state.config.launcher;
     let bar = &state.config.bar;
     let colors = state.palette.for_mode(state.theme_mode);
-    let loc = state.locale;
 
     let bg = colors.surface_color().with_opacity(
         state
@@ -1404,7 +1360,7 @@ fn build_launcher_surface(
 
     let is_apps = matches!(mode, LauncherMode::Apps);
     let prompt = match mode {
-        LauncherMode::Apps => t(loc, I18nKey::LauncherPromptApps).to_string(),
+        LauncherMode::Apps => t(I18nKey::LauncherPromptApps).to_string(),
         LauncherMode::Dmenu { prompt, .. } => prompt.clone(),
         LauncherMode::Closed => String::new(),
     };
@@ -1490,9 +1446,9 @@ fn build_launcher_surface(
     let query_x = pad_x + prompt_w + 28.0;
     let query_w = (w - query_x - count_w - pad_x - 6.0).max(80.0);
     let placeholder = if is_apps {
-        t(loc, I18nKey::LauncherPlaceholderApps)
+        t(I18nKey::LauncherPlaceholderApps)
     } else {
-        t(loc, I18nKey::LauncherPlaceholderFilter)
+        t(I18nKey::LauncherPlaceholderFilter)
     };
     commands.push(PaintCmd::TextInputField {
         rect: Rect::new(query_x, input_y, query_w, 24.0),
@@ -1543,12 +1499,12 @@ fn build_launcher_surface(
         let pills = [
             (
                 "launcher:wall:dark",
-                t(loc, I18nKey::StateDark),
+                t(I18nKey::StateDark),
                 state.theme_mode == kaze_core::ThemeMode::Dark,
             ),
             (
                 "launcher:wall:light",
-                t(loc, I18nKey::StateLight),
+                t(I18nKey::StateLight),
                 state.theme_mode == kaze_core::ThemeMode::Light,
             ),
             ("launcher:wall:dynamic", "Dynamic", is_dynamic),
@@ -1627,7 +1583,7 @@ fn build_launcher_surface(
     if filtered.is_empty() {
         commands.push(PaintCmd::UiText {
             rect: Rect::new(pad_x, list_y + 6.0, w - pad_x * 2.0, row_h - 8.0),
-            text: t(loc, I18nKey::LauncherNoMatches).to_string(),
+            text: t(I18nKey::LauncherNoMatches).to_string(),
             color: muted,
             size: 12.5,
             weight: FontWeight::Regular,
@@ -1979,7 +1935,7 @@ mod tests {
                 "dmenu-open",
                 &[
                     "Display > ".into(),
-                    "󰍹  Extend Right\n󰐕  New clean workspace (WS 2)\n󰈈  Tiếng Việt có dấu\n".into(),
+                    "Extend Right\nNew clean workspace (WS 2)\nTi\u{1ebf}ng Vi\u{1ec7}t c\u{f3} d\u{1ea5}u\n".into(),
                 ],
                 &mut ctx,
             );
@@ -1991,7 +1947,7 @@ mod tests {
             ext.on_event(
                 &SystemEvent::ImeInput {
                     surface_id: SURFACE_ID.into(),
-                    ime: ImeEvent::Commit("việt".into()),
+                    ime: ImeEvent::Commit("vi\u{1ec7}t".into()),
                 },
                 &mut ctx,
             );
@@ -1999,7 +1955,7 @@ mod tests {
             assert_eq!(
                 ctx.actions,
                 vec![ShellAction::DmenuReply {
-                    selected: Some("󰈈  Tiếng Việt có dấu".into()),
+                    selected: Some("Ti\u{1ebf}ng Vi\u{1ec7}t c\u{f3} d\u{1ea5}u".into()),
                 }]
             );
         }
@@ -2060,7 +2016,7 @@ mod tests {
         ext.on_event(
             &SystemEvent::ClipboardTextPasted {
                 surface_id: SURFACE_ID.into(),
-                text: "xpear 👩\u{200d}💻".into(),
+                text: "xpear \u{1f469}\u{200d}\u{1f4bb}".into(),
             },
             &mut ctx,
         );
@@ -2072,12 +2028,11 @@ mod tests {
     }
 
     #[test]
-    fn launcher_queries_activate_panels_emoji_and_wallpapers_without_external_ipc() {
+    fn launcher_queries_activate_panels_and_wallpapers_without_external_ipc() {
         let mut state = AppState::new(Config::default());
         let mut ctx = ShellContext::new(&mut state);
         let mut ext = LauncherExtension::new();
         ext.set_apps_for_test(Vec::new());
-        ext.recent_emoji_path = None;
         let open = |ext: &mut LauncherExtension, ctx: &mut ShellContext, args: &[&str]| {
             ext.on_ipc(
                 "launcher-open",
@@ -2098,15 +2053,8 @@ mod tests {
                 args: vec![]
             })
         );
-        open(&mut ext, &mut ctx, &[":smile"]);
-        let ItemKind::Emoji(glyph) = ext.filtered[0].kind.clone() else {
-            panic!("emoji query")
-        };
-        ext.on_event(&key(KEY_RETURN, None, false), &mut ctx);
-        assert_eq!(
-            ctx.actions.pop(),
-            Some(ShellAction::SetClipboardText(glyph))
-        );
+        open(&mut ext, &mut ctx, &["/emoji", "fire"]);
+        assert!(ext.filtered.is_empty());
         let path = PathBuf::from("/photos/Sunrise.jpg");
         open(&mut ext, &mut ctx, &[]);
         ext.set_wallpapers_for_test(vec![path.clone()]);
@@ -2125,27 +2073,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_relabels_an_open_surface_after_locale_change() {
-        let mut state = AppState::new(Config::default());
-        let mut ctx = ShellContext::new(&mut state);
-        let mut ext = LauncherExtension::new();
-        ext.set_apps_for_test(Vec::new());
-        ctx.state.locale = kaze_core::Locale::En;
-        ext.on_ipc("launcher-open", &[], &mut ctx);
-        let has_prompt = |ext: &LauncherExtension, locale| {
-            ext.surfaces()[0].commands.iter().any(|cmd| {
-            matches!(cmd, PaintCmd::UiText { text, .. } if text == t(locale, I18nKey::LauncherPromptApps))
-        })
-        };
-        assert!(has_prompt(&ext, kaze_core::Locale::En));
-        ctx.state.locale = kaze_core::Locale::Vi;
-        ext.on_event(&SystemEvent::LocaleChanged(kaze_core::Locale::Vi), &mut ctx);
-        assert!(has_prompt(&ext, kaze_core::Locale::Vi));
-        assert!(!has_prompt(&ext, kaze_core::Locale::En));
-    }
-
-    #[test]
-    fn app_launcher_supports_categories_grid_toggle_calculator_and_emoji() {
+    fn app_launcher_supports_categories_grid_toggle_and_calculator() {
         let mut state = AppState::new(Config::default());
         state.offline_mode = true;
         let mut ext = LauncherExtension::new();
@@ -2154,7 +2082,6 @@ mod tests {
             first.icon = "firefox".into();
         }
         ext.set_apps_for_test(apps);
-        ext.recent_emoji_path = None;
 
         {
             let mut ctx = ShellContext::new(&mut state);
@@ -2202,23 +2129,6 @@ mod tests {
             }
         }
         assert!(ext.surfaces().is_empty());
-
-        // Emoji provider opened via `launcher-open /emoji` copies selected glyph.
-        {
-            let mut ctx = ShellContext::new(&mut state);
-            ext.on_ipc("launcher-open", &["/emoji".into()], &mut ctx);
-            ext.on_event(
-                &SystemEvent::ImeInput {
-                    surface_id: SURFACE_ID.into(),
-                    ime: ImeEvent::Commit("lua".into()),
-                },
-                &mut ctx,
-            );
-            ext.on_event(&key(KEY_RETURN, None, false), &mut ctx);
-            assert!(ctx
-                .actions
-                .contains(&ShellAction::SetClipboardText("🔥".into())));
-        }
     }
 
     #[test]

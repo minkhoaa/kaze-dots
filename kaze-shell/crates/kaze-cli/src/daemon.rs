@@ -16,8 +16,8 @@ use kaze_core::layout::{layout_state_path, load_persisted_preset, save_persisted
 use kaze_core::solar::evaluate_solar_now;
 use kaze_core::{
     resolve_keyboard_alias, AppState, ClockTime, Config, DirtyFlags, IpcResult, KazeExtension,
-    LayoutPreset, Locale, NotificationItem, NotificationUrgency, OsdKind, ResolvedPalette,
-    SettingsStore, ShellAction, ShellContext, SystemEvent,
+    LayoutPreset, NotificationItem, NotificationUrgency, OsdKind, ResolvedPalette, SettingsStore,
+    ShellAction, ShellContext, SystemEvent,
 };
 use kaze_ext_bar::BarExtension;
 use kaze_ext_canvas::CanvasExtension;
@@ -650,9 +650,6 @@ impl Daemon {
                 }
                 let _ = self.plugin_command(PluginCommand::Offline(*offline));
                 self.sync_wave2_services();
-            }
-            SystemEvent::LocaleChanged(locale) => {
-                self.state.locale = *locale;
             }
             SystemEvent::ClipboardTextPasted { .. } => {}
             SystemEvent::ClipboardOfferCaptured {
@@ -1777,8 +1774,6 @@ impl Daemon {
             self.state.config.bar.font.clone(),
             "--font-scale".to_string(),
             format!("{:.2}", self.state.effective_font_scale),
-            "--locale".to_string(),
-            self.state.locale.as_str().to_string(),
         ];
         args.extend(["--config".into(), self.config_path.display().to_string()]);
         if self.state.config.canvas.enabled && self.state.config.canvas.show_lockscreen_widgets {
@@ -2120,13 +2115,6 @@ impl Daemon {
                 let offline = new_cfg.network.offline_mode;
                 let plugin_mode_changed = self.state.config.plugins != new_cfg.plugins;
                 let offline_changed = self.state.offline_mode != offline;
-                let prev_locale = self.state.locale;
-                // `locale-set` is session-local; unrelated settings writes must not reset it.
-                let new_locale = if self.state.config.general.locale == new_cfg.general.locale {
-                    prev_locale
-                } else {
-                    Locale::resolve(&new_cfg.general.locale)
-                };
                 let new_font_scale = AppState::compute_effective_font_scale(&new_cfg);
                 let high_contrast = new_cfg.accessibility.high_contrast;
                 let theme_changed = self.state.config.theme.palette != new_cfg.theme.palette
@@ -2157,7 +2145,6 @@ impl Daemon {
                 self.state.config = new_cfg;
                 self.state.offline_mode = offline;
                 self.configure_calendar();
-                self.state.locale = new_locale;
                 self.state.effective_font_scale = new_font_scale;
                 if mode_changed {
                     self.dispatch_system_event(SystemEvent::ThemeChanged(mode));
@@ -2212,9 +2199,6 @@ impl Daemon {
                 if let Err(err) = self.apply_templates() {
                     eprintln!("kaze-shell: template regeneration after reload failed: {err}");
                 }
-                if prev_locale != new_locale {
-                    self.dispatch_system_event(SystemEvent::LocaleChanged(new_locale));
-                }
                 self.dispatch_system_event(SystemEvent::ConfigReloaded);
                 self.sync_ui_surfaces(DirtyFlags::ALL);
                 self.sync_solar_schedule(false);
@@ -2222,10 +2206,7 @@ impl Daemon {
                 kaze_core::trim_glibc_heap();
                 Ok(())
             }
-            Err(err) => {
-                eprintln!("kaze-shell: config reload warning (keeping active config): {err}");
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
 
@@ -2899,13 +2880,10 @@ impl Daemon {
                 }
                 _ => IpcResponse::err("usage: offline-mode-set <on|off>"),
             },
-            "locale-status" => IpcResponse::ok(self.state.locale.as_str()),
+            "locale-status" => IpcResponse::ok("en"),
             "locale-set" => match req.args.as_slice() {
-                [code] if let Some(next) = Locale::from_code(code) => {
-                    self.dispatch_system_event(SystemEvent::LocaleChanged(next));
-                    IpcResponse::ok(next.as_str())
-                }
-                _ => IpcResponse::err("usage: locale-set <en|vi>"),
+                [code] if code == "en" => IpcResponse::ok("en"),
+                _ => IpcResponse::err("the shell only supports English"),
             },
             "config-set" => {
                 let (Some(key), Some(val)) = (req.args.first(), req.args.get(1)) else {
@@ -3017,10 +2995,7 @@ impl Daemon {
                     })).collect::<Vec<_>>(),
                 });
                 if let Some(obj) = data.as_object_mut() {
-                    obj.insert(
-                        "locale".into(),
-                        serde_json::json!(self.state.locale.as_str()),
-                    );
+                    obj.insert("locale".into(), serde_json::json!("en"));
                     obj.insert(
                         "effective_font_scale".into(),
                         serde_json::json!(self.state.effective_font_scale),

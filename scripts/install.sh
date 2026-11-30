@@ -45,7 +45,6 @@ AUTO_HYBRID_GPU=true
 REPLACE_CONFLICTS=false
 SNAPSHOT="auto"
 SNAPSHOT_EXPLICIT=false
-NO_LOG=false
 PACMAN_NOCONFIRM=false
 USE_TUI="auto"
 
@@ -73,7 +72,6 @@ Options:
   --replace-conflicts           In --yes mode, replace hard conflicts (pulseaudio) atomically via pacman --ask=4
   --snapshot                    Require a Snapper pre/post Btrfs snapshot around system changes
   --no-snapshot                 Skip automatic Snapper pre/post snapshot even if configured
-  --no-log                      Do not write \$XDG_STATE_HOME/kaze/install-*.log
   --dry-run, --check            Print installation plan without writing any files
   --skip-packages               Skip pacman package installation and apply dotfiles only
   --no-zsh                      Do not change the default login shell to Zsh
@@ -175,7 +173,6 @@ while (( $# > 0 )); do
             shift
             ;;
         --no-log)
-            NO_LOG=true
             shift
             ;;
         --dry-run|--check)
@@ -358,10 +355,6 @@ BIN_HOME="$HOME/.local/bin"
 PROFILE_FILE="$CONFIG_HOME/kaze/profile"
 LAYOUT_STATE_FILE="$STATE_HOME/kaze/layout-state.toml"
 LAST_BACKUP="$CONFIG_HOME/kaze/last-backup"
-LOG_FILE=""
-if [[ "$NO_LOG" == false ]]; then
-    LOG_FILE="$(kaze_default_log_path)"
-fi
 
 if [[ "$DRY_RUN" == true ]]; then
     HAS_ARCH=false
@@ -421,11 +414,6 @@ if [[ "$DRY_RUN" == true ]]; then
     else
         echo "Hybrid GPU seed: inactive (mode=$GPU_MODE, auto=$AUTO_HYBRID_GPU)"
     fi
-    if [[ "$NO_LOG" == true ]]; then
-        echo "Install log: (disabled via --no-log)"
-    else
-        echo "Install log: $LOG_FILE (skipped in --dry-run)"
-    fi
     echo "Apply plan: $REPO_DIR/scripts/apply.sh${APPLY_FLAGS[*]:+ ${APPLY_FLAGS[*]}}"
     echo "  CONFIG_HOME=$CONFIG_HOME"
     echo "  DATA_HOME=$DATA_HOME"
@@ -436,9 +424,6 @@ if [[ "$DRY_RUN" == true ]]; then
     fi
     if [[ "$REBOOT" == "yes" ]]; then
         echo "Post-install: sudo systemctl reboot"
-    fi
-    if [[ "$PROFILE" == "full" ]]; then
-        echo "Note: fcitx5-configtool is an optional on-demand Qt GUI if you want a GUI to switch Bamboo between Telex and VNI."
     fi
     exit 0
 fi
@@ -455,7 +440,6 @@ cleanup() {
     [[ -n "$ADDED_PKGS_TMP" && -f "$ADDED_PKGS_TMP" ]] && rm -f -- "$ADDED_PKGS_TMP"
     kaze_stop_sudo_keepalive
     kaze_cleanup_aur_tmp
-    kaze_stop_logging
 }
 
 on_signal_exit() {
@@ -469,7 +453,6 @@ trap 'cleanup' EXIT
 trap 'on_signal_exit 130' INT
 trap 'on_signal_exit 143' TERM
 
-# ── Host Detection (Read-Only) ───────────────────────────────────────────────
 HAS_ARCH=false
 HAS_PACMAN=false
 HAS_EXISTING_BACKUP=false
@@ -491,7 +474,6 @@ detect_host() {
     kaze_detect_snapper
 }
 
-# ── Main Flow ────────────────────────────────────────────────────────────────
 init_style
 detect_host
 
@@ -551,10 +533,6 @@ TOTAL_STEPS=3 # Preflight + Deploy + Doctor
 [[ "$AUR_HELPER" != "none" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$SET_ZSH" == "true" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 STEP_NUM=1
-
-if [[ "$NO_LOG" == false && -n "$LOG_FILE" ]]; then
-    kaze_start_logging "$LOG_FILE"
-fi
 
 log_exec_header
 
@@ -741,7 +719,6 @@ if [[ "$HAD_PREINSTALL_USER_LUA" == false && "$GPU_MODE" == "hybrid-laptop" && "
     fi
 fi
 
-# Step 6: Optional Display Manager (kaze / ly / greetd) — runs after deploy so kaze-shell & config are ready
 if [[ "$DM_CHOICE" != "none" ]]; then
     echo ""
     log_step "$STEP_NUM" "$TOTAL_STEPS" "Configuring Display Manager ($DM_CHOICE)"
@@ -770,7 +747,6 @@ if [[ "$SET_ZSH" == "true" ]]; then
     fi
 fi
 
-# Step 7: Opt-in AUR Helper (yay-bin / paru-bin) — runs after core dotfiles so AUR outages never block desktop deploy
 AUR_FAILED=false
 if [[ "$AUR_HELPER" != "none" ]]; then
     echo ""
@@ -821,8 +797,8 @@ if [[ "$PRINT_STYLED" == true ]]; then
     tui_repeat "$G_H" 64
     rule_line="$REPLY"
     printf '%s%s%s\n' "$C_GREEN" "$rule_line" "$C_RESET"
-    printf '  %s%s Installed kaze-dots (profile: %s, style: %s)%s\n' \
-        "${C_BOLD}${C_GREEN}" "$G_CHECK" "$PROFILE" "$STYLE" "$C_RESET"
+    printf '  %sInstalled kaze-dots (profile: %s, style: %s)%s\n' \
+        "${C_BOLD}${C_GREEN}" "$PROFILE" "$STYLE" "$C_RESET"
     if [[ -f "$LAST_BACKUP" ]]; then
         printf '  %sRollback:%s %s/rollback.sh (add --system for shell/services/DM)\n' \
             "$C_MUTED" "$C_RESET" "$(<"$LAST_BACKUP")"
@@ -830,9 +806,6 @@ if [[ "$PRINT_STYLED" == true ]]; then
     if [[ -n "$KAZE_SNAPSHOT_PRE_NUM" && -n "$KAZE_SNAPSHOT_POST_NUM" ]]; then
         printf '  %sSnapshot:%s sudo snapper -c %s undochange %s..%s\n' \
             "$C_MUTED" "$C_RESET" "$SNAPPER_CONFIG" "$KAZE_SNAPSHOT_PRE_NUM" "$KAZE_SNAPSHOT_POST_NUM"
-    fi
-    if [[ "$NO_LOG" == false && -n "$LOG_FILE" ]]; then
-        printf '  %sLog:%s      %s\n' "$C_MUTED" "$C_RESET" "$LOG_FILE"
     fi
     if [[ -n "$DOCTOR_SUMMARY" ]]; then
         printf '  %sDoctor:%s   %s\n' "$C_MUTED" "$C_RESET" "${DOCTOR_SUMMARY#Doctor summary: }"
@@ -847,16 +820,13 @@ else
     if [[ -n "$KAZE_SNAPSHOT_PRE_NUM" && -n "$KAZE_SNAPSHOT_POST_NUM" ]]; then
         echo "Snapper undo: sudo snapper -c $SNAPPER_CONFIG undochange ${KAZE_SNAPSHOT_PRE_NUM}..${KAZE_SNAPSHOT_POST_NUM}"
     fi
-    if [[ "$NO_LOG" == false && -n "$LOG_FILE" ]]; then
-        echo "Install log: $LOG_FILE"
-    fi
     if [[ -n "$DOCTOR_SUMMARY" ]]; then
         echo "$DOCTOR_SUMMARY"
     fi
 fi
 
 if [[ "$AUR_FAILED" == true ]]; then
-    echo "Note: Opt-in AUR helper '$AUR_HELPER' did not complete; retry later or inspect $LOG_FILE."
+    echo "Note: Opt-in AUR helper '$AUR_HELPER' did not complete; retry later."
 fi
 if [[ "$HYBRID_GPU_SEEDED" == true ]]; then
     echo "Note: Hybrid GPU seeded in $CONFIG_HOME/hypr/user.lua (${GPU_IGPU_CARD}, prefer_mesa_egl = true). If card0/card1 swap across reboots, pin a colon-free udev symlink (Aquamarine splits AQ_DRM_DEVICES on ':')."
@@ -864,11 +834,6 @@ fi
 if (( ${#CONFLICT_SOFT[@]} > 0 )); then
     echo "Note: Optional soft conflict cleanup: sudo pacman -Rns ${CONFLICT_SOFT[*]}"
 fi
-if [[ "$PROFILE" == "full" ]]; then
-    echo "Note: fcitx5-configtool is an optional on-demand Qt GUI if you want a GUI to switch Bamboo between Telex and VNI."
-fi
-
-kaze_stop_logging
 kaze_stop_sudo_keepalive
 
 if [[ "$REBOOT" == "yes" ]]; then

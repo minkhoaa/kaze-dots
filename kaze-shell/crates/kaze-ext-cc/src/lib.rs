@@ -721,7 +721,6 @@ impl KazeExtension for ControlCenterExtension {
             | SystemEvent::UserAccountChanged(_)
             | SystemEvent::LayoutPresetChanged(_)
             | SystemEvent::ThemeChanged(_)
-            | SystemEvent::LocaleChanged(_)
             | SystemEvent::ConfigReloaded => {
                 if self.open {
                     self.rebuild(ctx.state);
@@ -938,7 +937,6 @@ fn build_cc_surface(
     let mut hit_targets = Vec::with_capacity(40);
 
     let mut y = border_w + 12.0;
-    let loc = state.locale;
     let avatar_rect = Rect::new(x0, y, 20.0, 20.0);
     if let Some((width, height, pixels)) = &state.user_account.avatar {
         commands.push(PaintCmd::Image {
@@ -965,8 +963,8 @@ fn build_cc_surface(
         });
     }
     let header_left = format!(
-        "{} · {}",
-        t(loc, I18nKey::ControlCenterTitle),
+        "{} - {}",
+        t(I18nKey::ControlCenterTitle),
         active_tab.id_str().to_uppercase()
     );
     commands.push(PaintCmd::RichText {
@@ -980,7 +978,7 @@ fn build_cc_surface(
     });
     let header_right = if state.battery.present {
         format!(
-            "{} · {}%",
+            "{} / {}%",
             state.clock.format_hh_mm(),
             state.battery.percentage
         )
@@ -1210,29 +1208,16 @@ mod tests {
     }
 
     #[test]
-    fn live_locale_switch_rebuilds_open_control_center_labels() {
-        let mut state = AppState::new(Config::default());
+    fn calendar_uses_english_with_a_legacy_locale_setting() {
+        let config = Config::parse_toml("[general]\nlocale = 'vi'").expect("legacy config");
+        let mut state = AppState::new(config);
         let mut ext = ControlCenterExtension::new();
         let mut ctx = ShellContext::new(&mut state);
-        ctx.state.locale = kaze_core::Locale::En;
-        ext.on_ipc("cc-open", &[], &mut ctx);
-        let has_text = |ext: &ControlCenterExtension, expected: &str| {
-            ext.surfaces()[0].commands.iter().any(
-                |command| matches!(command, PaintCmd::Text { text, .. } | PaintCmd::UiText { text, .. } | PaintCmd::RichText { text, .. } if text == expected),
-            )
-        };
-        assert!(has_text(&ext, "Home"));
-        ctx.state.locale = kaze_core::Locale::Vi;
-        ext.on_event(&SystemEvent::LocaleChanged(kaze_core::Locale::Vi), &mut ctx);
-        assert!(has_text(&ext, "Trang ch\u{1ee7}"));
-        assert!(!has_text(&ext, "Home"));
-
         ext.on_ipc("cc-open", &["calendar".into()], &mut ctx);
-        assert!(has_text(&ext, "T2"));
-        ctx.state.locale = kaze_core::Locale::En;
-        ext.on_event(&SystemEvent::LocaleChanged(kaze_core::Locale::En), &mut ctx);
-        assert!(has_text(&ext, "Mon"));
-        assert!(!has_text(&ext, "T2"));
+        assert!(ext.surfaces()[0]
+            .commands
+            .iter()
+            .any(|command| matches!(command, PaintCmd::Text { text, .. } if text == "Mon")));
     }
 
     #[test]
@@ -1372,8 +1357,8 @@ mod tests {
         state.notification_history.push(NotificationItem {
             id: 42,
             app_name: "kaze".into(),
-            summary: "Thông báo mới 🔔".into(),
-            body: "Xin chào".into(),
+            summary: "Th\u{f4}ng b\u{e1}o m\u{1edb}i \u{1f514}".into(),
+            body: "Xin ch\u{e0}o".into(),
             app_icon: String::new(),
             urgency: NotificationUrgency::Normal,
             actions: Vec::new(),
@@ -1395,6 +1380,43 @@ mod tests {
             .hit_targets
             .iter()
             .any(|t| t.id == "cc:notif:dismiss:42"));
+    }
+
+    #[test]
+    fn secured_wifi_uses_a_material_lock_without_changing_the_ssid() {
+        let mut state = AppState::new(Config::default());
+        state
+            .network
+            .access_points
+            .push(kaze_core::state::WifiApInfo {
+                ssid: "Caf\u{e9}".into(),
+                strength: 75,
+                secured: true,
+                ..Default::default()
+            });
+        let mut ext = ControlCenterExtension::new();
+        ext.on_ipc(
+            "cc-open",
+            &["network".into()],
+            &mut ShellContext::new(&mut state),
+        );
+        let surfaces = ext.surfaces();
+        let spec = &surfaces[0];
+        assert!(spec.commands.iter().any(|cmd| matches!(
+            cmd,
+            PaintCmd::Icon {
+                kind: kaze_core::IconKind::Lock,
+                ..
+            }
+        )));
+        assert!(spec
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::UiText { text, .. } if text == "Caf\u{e9} (75%)")));
+        assert!(spec
+            .hit_targets
+            .iter()
+            .any(|target| target.id == "cc:net:ap:Caf\u{e9}"));
     }
 
     #[test]

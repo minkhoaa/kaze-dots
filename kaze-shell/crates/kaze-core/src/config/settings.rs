@@ -104,6 +104,9 @@ fn update(
     if key.is_empty() || key.iter().any(|part| part.is_empty()) {
         return Err("empty setting path".into());
     }
+    if value.is_some() && key == ["general", "locale"] {
+        return Err("the shell only supports English; general.locale is no longer used".into());
+    }
     if config == path
         || fs::canonicalize(config)
             .is_ok_and(|base| fs::canonicalize(path).is_ok_and(|target| target == base))
@@ -257,6 +260,41 @@ mod tests {
             key: key.iter().map(|part| (*part).into()).collect(),
             value,
         }
+    }
+
+    #[test]
+    fn layered_legacy_options_do_not_disable_other_settings() {
+        let dir = std::env::temp_dir().join(format!("kaze-legacy-options-{}", std::process::id()));
+        fs::create_dir(&dir).expect("private test directory");
+        let base = dir.join("config.toml");
+        let overlay = dir.join("settings.toml");
+        let base_text = "[general]\nlocale = 'vi'\n[launcher]\nproviders = ['emoji', 'apps']\n";
+        let overlay_text =
+            "[general]\nlocale = ''\n[launcher]\nproviders = ['calculator', 'emoji']\n";
+        fs::write(&base, base_text).expect("legacy config");
+        fs::write(&overlay, overlay_text).expect("legacy overrides");
+        let report = Config::validate_file(&base);
+        assert!(report.ok && report.warnings.is_empty(), "{report:?}");
+        let config = Config::load_layered(&base, Some(&overlay)).expect("load legacy config");
+        assert_eq!(
+            config.launcher.providers,
+            [crate::config::LauncherProvider::Calculator]
+        );
+        assert!(SettingsStore::edit(
+            &base,
+            &overlay,
+            edit(&["general", "locale"], Some(Value::String("vi".into()))),
+        )
+        .is_err());
+        assert_eq!(
+            fs::read_to_string(&base).expect("base unchanged"),
+            base_text
+        );
+        assert_eq!(
+            fs::read_to_string(&overlay).expect("overrides unchanged"),
+            overlay_text
+        );
+        fs::remove_dir_all(dir).expect("test cleanup");
     }
 
     #[test]

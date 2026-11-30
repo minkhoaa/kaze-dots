@@ -9,5 +9,5 @@ else
     zstyle ':vcs_info:git:*' actionformats ' %F{magenta}(%b|%a)%f'
     add-zsh-hook precmd vcs_info
 
-    PROMPT='%F{blue}%~%f${vcs_info_msg_0_} %(?.%F{green}❯%f.%F{red}❯%f) '
+    PROMPT='%F{blue}%~%f${vcs_info_msg_0_} %(?.%F{green}>%f.%F{red}>%f) '
 fi

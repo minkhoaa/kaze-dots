@@ -104,15 +104,15 @@ For the native shell, see the [controls and settings](docs/kaze-shell-controls.m
 - **`kaze-shell` & Greeter:** Native Rust Wayland shell (`kaze-shell`, software `wl_shm` renderer, offline/zero-telemetry) plus **`kaze-shell greeter`** (via `greetd`, 0 Qt/GTK/Xorg) pre-seeded with the **Kanagawa** theme & 4K wallpaper. Built-in templates live-theme Hyprland, Foot, GTK3/4, and `btop`.
 - **Palettes & 10 Curated 4K Wallpapers:** Built-in schemes (default **Kanagawa**) + 8 bundled Version-2 custom palettes (`Kaze-Swiss`, `Kaze-Phosphor`, `Kaze-Amber`, `Kaze-Retro90s`, `Kaze-RosePine`, `Kaze-Everforest`, `Kaze-Monochrome`, `Kaze-Sakura`) + Material 3 dynamic wallpaper palettes + 10 MIT-licensed 4K wallpapers in [assets/wallpapers/](assets/wallpapers/) linked into `~/Pictures/Wallpapers/` (`Super + Shift + W`).
 - **Terminal & Shell:** Foot (`foot --server` + live-themed `kaze-footclient`), modular Zsh (`~/.zprofile`, `~/.zshrc`, `conf.d/*.zsh`), and pure-ANSI single-line Starship prompt.
-- **Vietnamese IME (`full` profile):** `fcitx5` + `fcitx5-bamboo` (Telex) pre-configured with `Ctrl + Shift` and `Ctrl + Space` toggle and shared input state across apps.
-- **Safe, Coexistence-Aware Installer:** Syncs via `pacman -Syu --needed`, resolves hard audio conflicts (`pulseaudio` / `pipewire-media-session`) **atomically** inside one `pacman` transaction via `--ask=4` (zero `pacman -Rdd`), refuses to overwrite existing Display Managers (`sddm`, `gdm`, `lightdm`, etc.) or active network stacks (`systemd-networkd`, `iwd`, `dhcpcd`, `netctl`), creates optional Snapper pre/post snapshots, records system changes for `rollback.sh --system`, builds `kaze-shell` and **`yay-bin`** cleanly, logs ANSI-clean output to `~/.local/state/kaze/install-*.log`, and verifies with `kaze-doctor --offline`.
+- **Input methods (`full` profile):** Fcitx5 supports user-configured input methods. `Ctrl + Shift` and `Ctrl + Space` toggle the active input method.
+- **Safe, Coexistence-Aware Installer:** Syncs via `pacman -Syu --needed`, resolves hard audio conflicts (`pulseaudio` / `pipewire-media-session`) **atomically** inside one `pacman` transaction via `--ask=4` (zero `pacman -Rdd`), refuses to overwrite existing Display Managers (`sddm`, `gdm`, `lightdm`, etc.) or active network stacks (`systemd-networkd`, `iwd`, `dhcpcd`, `netctl`), creates optional Snapper pre/post snapshots, records system changes for `rollback.sh --system`, builds `kaze-shell` and **`yay-bin`** cleanly, and verifies with `kaze-doctor --offline`. Progress and errors go to the terminal; the installer does not write log files.
 
 ## Profiles
 
 | Profile | Official Packages | Included |
 | --- | --- | --- |
 | `minimal` | 26 core + add-ons | Hyprland, Foot, Zsh (+ plugins), PipeWire/WirePlumber, NetworkManager, BlueZ, `btop`, JetBrainsMono Nerd Font, Noto CJK font collection, Lua, XDG portals (+ `kaze-shell` built from `kaze-shell/`) |
-| `full` | 51 core + add-ons | Everything in `minimal` + Thunar, `papirus-icon-theme`, `xdg-user-dirs`, Yazi (Sixel), Zathura, `imv`, `wf-recorder`/`ffmpeg`/`wl-mirror`, `gnome-keyring`, `fcitx5-bamboo`, Noto fonts (Latin/Emoji), `fzf`, `zoxide`, `eza`, `bat`, `ripgrep`, `fd`, `starship`, `fastfetch` |
+| `full` | 50 core + add-ons | Everything in `minimal` + Thunar, `papirus-icon-theme`, `xdg-user-dirs`, Yazi (Sixel), Zathura, `imv`, `wf-recorder`/`ffmpeg`/`wl-mirror`, `gnome-keyring`, `fcitx5`, Noto fonts (Latin/Emoji), `fzf`, `zoxide`, `eza`, `bat`, `ripgrep`, `fd`, `starship`, `fastfetch` |
 
 *(Default add-ons: `greetd` + `kaze-shell greeter` for login screen and `base-devel` + `git` for `yay-bin`; disable with `--dm none --aur none`.)*
 
@@ -179,7 +179,7 @@ Press `Super + /` anytime to search all bindings (`kaze-keys`).
 | `Super + /` | Search keybinds |
 | `Super + Shift + P` | Display / Present Workspace / Virtual Share (1080p) menu |
 | `Ctrl + Super + P` / `Super + Alt + P` | Toggle control on presented workspace / Push-pull window to share |
-| `Ctrl + Shift` / `Ctrl + Space` | Toggle Vietnamese IME (`fcitx5-bamboo`, `full` profile) |
+| `Ctrl + Shift` / `Ctrl + Space` | Toggle the configured input method (Fcitx5, `full` profile) |
 | `Ctrl + Shift + Esc` | Floating `btop` |
 | `Ctrl + Alt + M` | Mirror Optimizer TUI (`kaze-mirror --tui-window`) |
 | `Print` / `Super + Shift + S` / `Super + Shift + Alt + S` | Full / Region / Window screenshot |

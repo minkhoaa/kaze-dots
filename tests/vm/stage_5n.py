@@ -125,10 +125,10 @@ def sync_assets():
     (ROOT / "master.key").write_text(secret)
     (ROOT / "clipboard.json").write_text(secret)
     (ROOT / "notifications").write_text(secret)
-    config.write_text(f'[wallpaper]\npath = "color:#1A2B3C"\n[calendar]\ncaldav_urls = ["{secret}"]\n')
+    config.write_text(f'[general]\nlocale = "vi"\n[wallpaper]\npath = "color:#1A2B3C"\n[calendar]\ncaldav_urls = ["{secret}"]\n')
     run("env", "LC_ALL=vi_VN.UTF-8", "kaze-shell", "greeter-sync", "--config", str(config), "--target", str(cache))
     bundle = tomllib.loads((cache / "greeter.toml").read_text())
-    require(bundle["locale"] == "en", "greeter must default to English regardless of the system locale")
+    require(bundle["locale"] == "en", "greeter must use English regardless of legacy config and system locale")
     require(bundle["colors"] and bundle["font"] and bundle["wallpaper"] and bundle["avatar"], "greeter bundle incomplete")
     require({entry.name for entry in cache.iterdir()} == {"greeter.toml", bundle["wallpaper"], bundle["avatar"]}, "unexpected public paths")
     for entry in cache.iterdir():

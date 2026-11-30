@@ -30,7 +30,7 @@ fn warm_overlay_frame_budget() {
     state.desktop_apps = (0..12)
         .map(|i| DesktopApp {
             id: format!("fixture-{i}.desktop"),
-            name: format!("Trình phát nhạc {i}"),
+            name: format!("Tr\u{ec}nh ph\u{e1}t nh\u{1ea1}c {i}"),
             generic_name: String::new(),
             comment: String::new(),
             keywords: String::new(),
@@ -63,7 +63,7 @@ fn warm_overlay_frame_budget() {
         .map(|spec| {
             let p95 = render_p95(spec);
             eprintln!(
-                "{} {}×{}: warm render p95 {:.3} ms",
+                "{} {}x{}: warm render p95 {:.3} ms",
                 spec.namespace,
                 spec.width,
                 spec.height,

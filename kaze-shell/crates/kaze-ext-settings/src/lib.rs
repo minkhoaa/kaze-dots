@@ -145,7 +145,7 @@ impl SettingsView {
             return choices;
         }
         if field.key == ["launcher", "providers"] {
-            return ["apps", "calculator", "emoji", "panels", "wallpaper"]
+            return ["apps", "calculator", "panels", "wallpaper"]
                 .map(String::from)
                 .to_vec();
         }
@@ -692,7 +692,6 @@ impl KazeExtension for SettingsExtension {
             SystemEvent::ConfigReloaded
             | SystemEvent::LayoutPresetChanged(_)
             | SystemEvent::ThemeChanged(_)
-            | SystemEvent::LocaleChanged(_)
             | SystemEvent::WallpaperReady { .. } => view.sync(ctx.state),
             SystemEvent::PluginsChanged => view.plugin_count = ctx.state.plugin_info.len(),
             SystemEvent::CompositorConnectionChanged { .. }
@@ -1134,29 +1133,6 @@ mod tests {
     }
 
     #[test]
-    fn language_setting_displays_a_localized_name_not_a_code() {
-        for (code, locale, label) in [
-            ("en", kaze_core::Locale::En, "English"),
-            (
-                "vi_VN.UTF-8",
-                kaze_core::Locale::Vi,
-                "Ti\u{1ebf}ng Vi\u{1ec7}t",
-            ),
-            ("", kaze_core::Locale::En, "Follow system"),
-        ] {
-            let mut state = AppState::new(Config::default());
-            state.locale = locale;
-            state.config.general.locale = code.into();
-            let mut ext = SettingsExtension::default();
-            ext.open("general:locale", &mut ShellContext::new(&mut state))
-                .expect("open language");
-            assert!(rendered_texts(&ext.surfaces()[0])
-                .iter()
-                .any(|text| text == label));
-        }
-    }
-
-    #[test]
     fn diagnostics_renders_non_hyprland_compositors_and_capabilities() {
         let mut ext = SettingsExtension::default();
         let mut state = AppState::new(Default::default());
@@ -1171,7 +1147,7 @@ mod tests {
             click(&mut ext, "settings:details", &mut ctx);
         }
         let texts = rendered_texts(&ext.surfaces()[0]);
-        assert!(texts.iter().any(|t| t == "Wayland · Niri IPC connected"));
+        assert!(texts.iter().any(|t| t == "Wayland - Niri IPC connected"));
         assert!(texts
             .iter()
             .any(|t| t.contains("workspaces") && t.contains("toplevels")));
@@ -1187,7 +1163,7 @@ mod tests {
         let texts = rendered_texts(&ext.surfaces()[0]);
         assert!(texts
             .iter()
-            .any(|t| t == "Wayland · Niri (IPC disconnected)"));
+            .any(|t| t == "Wayland - Niri (IPC disconnected)"));
 
         state.compositor = CompositorKind::Labwc;
         state.capabilities = Default::default();
@@ -1199,7 +1175,7 @@ mod tests {
             );
         }
         let texts = rendered_texts(&ext.surfaces()[0]);
-        assert!(texts.iter().any(|t| t == "Wayland · Labwc"));
+        assert!(texts.iter().any(|t| t == "Wayland - Labwc"));
     }
 
     #[test]

@@ -34,10 +34,6 @@ pub(crate) async fn run_queue(mut queue: tokio::sync::mpsc::Receiver<HookRequest
 async fn run_hook(req: HookRequest) {
     let cur_depth = inherited_depth().max(req.depth);
     if cur_depth >= MAX_HOOK_DEPTH {
-        eprintln!(
-            "kaze-sys: skipping hook '{}' (KAZE_HOOK_DEPTH={} >= {MAX_HOOK_DEPTH})",
-            req.event, cur_depth
-        );
         return;
     }
 

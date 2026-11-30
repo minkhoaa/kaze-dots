@@ -447,11 +447,8 @@ impl ResolvedPalette {
         if let Some(d) = custom_dir {
             search_dirs.push(d.to_path_buf());
         }
-        match xdg_config_home() {
-            Ok(home) => {
-                search_dirs.push(home.join("kaze-shell").join("palettes"));
-            }
-            Err(err) => eprintln!("kaze-shell: skipping user palette directories: {err}"),
+        if let Ok(home) = xdg_config_home() {
+            search_dirs.push(home.join("kaze-shell").join("palettes"));
         }
         search_dirs
     }
@@ -463,34 +460,19 @@ impl ResolvedPalette {
         let file_name = format!("{name}.json");
         for dir in search_dirs {
             let candidate = dir.join(&file_name);
-            let raw = match fs::read_to_string(&candidate) {
-                Ok(raw) => raw,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    eprintln!(
-                        "kaze-shell: cannot read palette {}: {err}",
-                        candidate.display()
-                    );
-                    continue;
-                }
+            let Ok(raw) = fs::read_to_string(&candidate) else {
+                continue;
             };
-            match serde_json::from_str::<Self>(&raw) {
-                Ok(mut parsed) => {
-                    if parsed.name.is_empty() {
-                        parsed.name = name.to_string();
-                    }
-                    parsed.dark.complete_material_roles(ThemeMode::Dark);
-                    parsed.light.complete_material_roles(ThemeMode::Light);
-                    return parsed;
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+                if parsed.name.is_empty() {
+                    parsed.name = name.to_string();
                 }
-                Err(err) => eprintln!("kaze-shell: invalid palette {}: {err}", candidate.display()),
+                parsed.dark.complete_material_roles(ThemeMode::Dark);
+                parsed.light.complete_material_roles(ThemeMode::Light);
+                return parsed;
             }
         }
-        if let Some(palette) = material::builtin(name) {
-            return palette;
-        }
-        eprintln!("kaze-shell: no usable {name:?} palette; using built-in Kanagawa");
-        Self::kanagawa()
+        material::builtin(name).unwrap_or_else(Self::kanagawa)
     }
 }
 

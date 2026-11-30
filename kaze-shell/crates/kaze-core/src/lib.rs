@@ -30,10 +30,10 @@ pub use config::{
     AccessibilityConfig, AudioConfig, BarConfig, BarInstanceConfig, BarLayerMode,
     BarMonitorOverride, BarPosition, BrightnessConfig, CalendarConfig, CanvasConfig, CaptureConfig,
     ClipboardConfig, Config, ControlCenterConfig, CornersConfig, DisplayConfig, DockConfig,
-    DockHideMode, GeneralConfig, HooksConfig, HotCornerActionConfig, IdleConfig, InputConfig,
-    InputKeybindsConfig, IslandConfig, IslandStyle, LauncherConfig, LayoutConfig, LocationConfig,
-    LockscreenConfig, NetworkConfig, NotifyConfig, OsdConfig, PrivacyConfig, ScreenTimeConfig,
-    SessionConfig, SettingsStore, SwitcherConfig, ThemeConfig, ValidationIssue, ValidationReport,
+    DockHideMode, HooksConfig, HotCornerActionConfig, IdleConfig, InputConfig, InputKeybindsConfig,
+    IslandConfig, IslandStyle, LauncherConfig, LayoutConfig, LocationConfig, LockscreenConfig,
+    NetworkConfig, NotifyConfig, OsdConfig, PrivacyConfig, ScreenTimeConfig, SessionConfig,
+    SettingsStore, SwitcherConfig, ThemeConfig, ValidationIssue, ValidationReport,
     ValidationSeverity, WallpaperConfig, WeatherConfig, WidgetInstanceConfig,
 };
 pub use crypto::{check_network_allowed, EncryptedRecordStore, MasterKey};
@@ -47,7 +47,7 @@ pub use extension::{
     MediaSeek, OsdKind, PointerButton, PolkitRequest, ShellAction, ShellContext, SystemEvent,
     WindowGeometry,
 };
-pub use i18n::{t, I18nKey, Locale};
+pub use i18n::{t, I18nKey};
 pub use layout::{
     layout_state_path, load_persisted_preset, save_persisted_preset, xdg_state_home,
     HyprGeometrySpec, LayoutPreset,

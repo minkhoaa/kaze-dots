@@ -11,28 +11,10 @@ Layout geometry is unified across `kaze-shell` (`config/kaze-shell/config.toml` 
 
 ## 2. Optional Vertical Left Rail (`omarchy`, `42px`)
 
-```text
- ┌────┐
- │ 󰀻  │  start:   launcher, workspaces (1..5, spring-animated pills)
- │ 1  │
- │[2] │
- │ 3  │
- │ 4  │
- │ 5  │
- │    │
- │ 14 │  center:  clock (stacked 24h vertical clock)
- │ 32 │
- │    │
- │ 󰍹  │  end:     tray, display, net, vol, bat, notifications, cc
- │ 󰤨  │
- │ 󰕾  │
- │ 󰁹  │
- │ 󰂚  │
- │ 󰒓  │
- └────┘
-  position = "left", thickness = 42, margin_edge = 8, margin_ends = 8,
-  background_opacity = 0.94
-```
+- Start: launcher and workspaces (1 through 5, spring-animated pills).
+- Center: stacked 24-hour clock.
+- End: tray, display, network, volume, battery, notifications and Control Center.
+- Geometry: `position = "left"`, `thickness = 42`, `margin_edge = 8`, `margin_ends = 8`, `background_opacity = 0.94`.
 
 ### Display Slot (`[display]`)
 - `left_click_cmd = ["kaze-display", "--menu"]` (Mirror / Present Workspace / Virtual Share 1080p / Extend & Layout)

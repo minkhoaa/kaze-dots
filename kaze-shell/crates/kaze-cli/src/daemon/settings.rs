@@ -430,7 +430,7 @@ mod tests {
             "kaze-shell greeter-sync: permission denied on /var/cache/kaze-greeter"
         );
 
-        let long_utf8 = "Lỗi ".repeat(60);
+        let long_utf8 = "L\u{1ed7}i ".repeat(60);
         let truncated = truncate_chars(&long_utf8, 40);
         assert_eq!(truncated.chars().count(), 40);
         assert!(truncated.ends_with("..."));

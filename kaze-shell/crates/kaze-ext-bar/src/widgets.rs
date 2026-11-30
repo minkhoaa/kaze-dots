@@ -260,9 +260,9 @@ pub fn build_widget_visuals(
             );
             w.tabular = true;
             w.label = Some(if state.weather.available {
-                format!("{:.0}°", state.weather.temp_c)
+                format!("{:.0}C", state.weather.temp_c)
             } else if state.offline_mode {
-                "--°".into()
+                "--C".into()
             } else {
                 "...".into()
             });
@@ -293,8 +293,8 @@ pub fn build_widget_visuals(
                 "temp" => state
                     .sysmon
                     .temp_c
-                    .map(|t| format!("{t:.0}°C"))
-                    .unwrap_or_else(|| "--°C".into()),
+                    .map(|t| format!("{t:.0}C"))
+                    .unwrap_or_else(|| "--C".into()),
                 "net" => format!("{}K", state.sysmon.net_rx_bps / 1024),
                 "disk" => state
                     .sysmon
@@ -354,7 +354,7 @@ pub fn build_widget_visuals(
                         .chars()
                         .chain(item.id.chars())
                         .find(|c| !c.is_whitespace())
-                        .unwrap_or('•')
+                        .unwrap_or('?')
                         .to_ascii_uppercase();
                     Some(ch.to_string())
                 } else {
@@ -834,16 +834,20 @@ fn parse_icon_kind(raw: &str) -> Option<IconKind> {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else if max_chars <= 1 {
-        "…".to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
+    if s.chars().count() <= max_chars {
+        return s.to_string();
     }
+    let suffix = &"..."[..max_chars.min(3)];
+    let mut out: String = s.chars().take(max_chars - suffix.len()).collect();
+    out.push_str(suffix);
+    out
+}
+
+#[test]
+fn truncated_label_keeps_unicode_intact_and_fits() {
+    assert_eq!(truncate_chars("a\u{e9}bcdef", 5), "a\u{e9}...");
+    assert_eq!(truncate_chars("abc", 0), "");
+    assert_eq!(truncate_chars("abc", 2), "..");
 }
 
 fn epoch_secs() -> u64 {

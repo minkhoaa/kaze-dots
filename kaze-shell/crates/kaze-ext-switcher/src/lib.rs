@@ -710,7 +710,7 @@ fn build_switcher_surface(
                     primary,
                     on_surface,
                 );
-                let label = format!("{} — {}", win.class, win.title);
+                let label = format!("{} - {}", win.class, win.title);
                 commands.push(PaintCmd::RichText {
                     rect: Rect::new(rect.x + 40.0, rect.y + 10.0, rect.w - 76.0, 22.0),
                     text: label,

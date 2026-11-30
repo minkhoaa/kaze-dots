@@ -146,10 +146,8 @@ impl Daemon {
     }
 
     fn refresh_compositor(&mut self) {
-        match self.wm.backend.snapshot() {
-            Ok(Some(snapshot)) => self.wm.native = Some(snapshot),
-            Ok(None) => {}
-            Err(error) => eprintln!("kaze-shell: compositor snapshot: {error}"),
+        if let Ok(Some(snapshot)) = self.wm.backend.snapshot() {
+            self.wm.native = Some(snapshot);
         }
         self.sync_compositor();
     }

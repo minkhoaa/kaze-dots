@@ -45,7 +45,7 @@ In the `minimal` profile, `kaze-session.target` runs **2 resident native daemons
 | `foot-server.service` + `foot-server.socket` | `foot --server=3` | Shared terminal daemon for instant `kaze-footclient` and `kaze-tui` windows | Uses Arch's packaged unit via systemd drop-ins; never restarted on theme switches |
 
 Optional / on-demand units:
-- `kaze-fcitx5.service`: enabled via `ExecCondition` when `profile = "full"` (or `fcitx5 = true` in `user.lua`), running `fcitx5` + `fcitx5-bamboo` (`XMODIFIERS=@im=fcitx`; native Wayland `text-input-v3` preferred without forcing global `GTK_IM_MODULE`/`QT_IM_MODULE`). Seeds `fcitx5/profile` (`keyboard-us` + `bamboo`) and `fcitx5/config` (`Ctrl+Space` & `Ctrl+Shift` toggle, `ShareInputState=All`) when absent. Adds `0 MiB` in `minimal`.
+- `kaze-fcitx5.service`: enabled via `ExecCondition` when `profile = "full"` (or `fcitx5 = true` in `user.lua`). Fcitx5 uses native Wayland `text-input-v3` where supported and `XMODIFIERS=@im=fcitx` for X11. It seeds `fcitx5/config` (`Ctrl+Space` and `Ctrl+Shift` toggle, `ShareInputState=All`) only when absent. The choice of input method stays with the user. Adds `0 MiB` in `minimal`.
 - `kaze-record.service`: on-demand `wf-recorder` unit started/stopped by `bin/kaze-record`, bound to `kaze-session.target` and finalized gracefully with `SIGINT` on logout.
 - Portal services (`xdg-desktop-portal`, `xdg-desktop-portal-hyprland`, `xdg-desktop-portal-gtk`): strictly D-Bus-activatable on demand (`0` early portals at `T0`). Hyprland sets `HYPRLAND_NO_SD_VARS=1` so `kaze-session start` exports only the minimal Wayland activation variables (`WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP=Hyprland`, `HYPRLAND_INSTANCE_SIGNATURE`) to `systemd --user` / D-Bus.
 
@@ -112,5 +112,4 @@ lua/kaze/
 | `$XDG_CONFIG_HOME/systemd/user/` | Symlinks → `<repo>/config/systemd/user/` units and `foot-server` drop-ins |
 | `~/.local/bin/kaze-*` | Symlinks → `<repo>/bin/kaze-*` (12 helper CLIs) + `<repo>/kaze-shell/target/release/kaze-shell` |
 | `$XDG_CONFIG_HOME/kaze/profile` & `$XDG_STATE_HOME/kaze/layout-state.toml` | Active profile (`minimal`/`full`) and active `kaze-shell` layout preset (`island`, `omarchy`, `swiss`, `ghost`) |
-| `$XDG_STATE_HOME/kaze/install-*.log` | ANSI-stripped installation logs written by `scripts/install.sh` |
 | `$XDG_RUNTIME_DIR/kaze/` | Private (`0700`) per-session runtime state (`session.env`, `display-state.json`, `monitors.lua`, `record.*`) |

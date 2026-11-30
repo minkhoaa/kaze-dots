@@ -7,8 +7,8 @@ use kaze_core::{
     surface::{TextAlign, SETTINGS_SURFACE},
     t,
     ui::{self, Control, M3Theme, Segment},
-    AppState, Color, FontWeight, HitTarget, I18nKey, IconKind, KeyboardMode, Locale, PaintCmd,
-    Rect, SurfaceSpec, TextInputState,
+    AppState, Color, FontWeight, HitTarget, I18nKey, IconKind, KeyboardMode, PaintCmd, Rect,
+    SurfaceSpec, TextInputState,
 };
 use toml::Value;
 
@@ -22,7 +22,6 @@ struct Ui<'a> {
     panel: Color,
     row: Color,
     error: Color,
-    locale: Locale,
     font_scale: f32,
 }
 
@@ -60,13 +59,8 @@ impl<'a> Ui<'a> {
             panel: colors.surface_container_color(),
             row: colors.surface_container_high_color(),
             error: colors.error_color(),
-            locale: state.locale,
             font_scale: state.effective_font_scale,
         }
-    }
-
-    fn translate(&self, key: I18nKey) -> &'static str {
-        t(self.locale, key)
     }
 
     fn rect(&mut self, rect: Rect, color: Color, radius: f32) {
@@ -132,7 +126,7 @@ impl<'a> Ui<'a> {
         if input.text.is_empty() && input.preedit.is_empty() {
             self.text(
                 area,
-                self.translate(placeholder),
+                t(placeholder),
                 self.muted,
                 14.0,
                 false,
@@ -146,7 +140,7 @@ impl<'a> Ui<'a> {
             preedit: input.preedit.clone(),
             cursor_byte: input.cursor,
             selection: focused.then(|| input.selection_range()).flatten(),
-            placeholder: self.translate(placeholder).into(),
+            placeholder: t(placeholder).into(),
             password_mode: false,
             color: self.fg,
             preedit_color: self.accent,
@@ -167,7 +161,7 @@ impl<'a> Ui<'a> {
         };
         self.text(
             Rect::new(left, rect.y + 1.0, label_width, rect.h * 0.54),
-            field.title(self.locale),
+            field.title(),
             self.fg,
             14.0,
             true,
@@ -190,7 +184,7 @@ impl<'a> Ui<'a> {
                 34.0,
             ),
             format!("settings:reset:{index}"),
-            self.translate(SettingsReset),
+            t(SettingsReset),
             false,
         );
         if result {
@@ -244,7 +238,7 @@ impl<'a> Ui<'a> {
             );
             self.text(
                 Rect::new(control.x, control.y, (control.w - 50.0).max(0.0), control.h),
-                self.translate(if enabled { StateOn } else { StateOff }),
+                t(if enabled { StateOn } else { StateOff }),
                 self.muted,
                 12.0,
                 false,
@@ -286,16 +280,7 @@ impl<'a> Ui<'a> {
         } else {
             let summary = match value {
                 Value::Array(values) => format!("{}  >", values.len()),
-                Value::String(text) if field.key == ["general", "locale"] => {
-                    match Locale::from_code(text) {
-                        Some(Locale::En) => self.translate(LanguageEnglish),
-                        Some(Locale::Vi) => self.translate(LanguageVietnamese),
-                        None if text.trim().is_empty() => self.translate(LanguageSystem),
-                        None => text,
-                    }
-                    .into()
-                }
-                Value::String(text) if text.is_empty() => self.translate(SettingsAuto).into(),
+                Value::String(text) if text.is_empty() => t(SettingsAuto).into(),
                 Value::String(text) => text.clone(),
                 value => value.to_string(),
             };
@@ -321,7 +306,7 @@ impl SettingsView {
         ui.rect(Rect::new(0.0, 0.0, side, h), ui.panel, 0.0);
         ui.text(
             Rect::new(18.0, 12.0, side - 30.0, 43.0),
-            ui.translate(SettingsTitle),
+            t(SettingsTitle),
             ui.fg,
             22.0,
             true,
@@ -366,7 +351,7 @@ impl SettingsView {
             ));
             ui.text(
                 Rect::new(r.x + 31.0, r.y, r.w - 38.0, r.h),
-                ui.translate(page.title),
+                t(page.title),
                 if selected { ui.accent } else { ui.fg },
                 12.5,
                 selected,
@@ -386,7 +371,7 @@ impl SettingsView {
             ui.button(
                 Rect::new(w - 176.0, 15.0, 114.0, 36.0),
                 "settings:undo",
-                ui.translate(SettingsUndo),
+                t(SettingsUndo),
                 false,
             );
         }
@@ -398,19 +383,19 @@ impl SettingsView {
         );
         let page = &PAGES[self.page];
         let title = if self.show_images {
-            ui.translate(SettingsWallpaperLibrary).into()
+            t(SettingsWallpaperLibrary).into()
         } else if self.show_plugins {
-            ui.translate(SettingsPluginManager).into()
+            t(SettingsPluginManager).into()
         } else if self.details {
-            ui.translate(SettingsWarningsAndDiagnostics).into()
+            t(SettingsWarningsAndDiagnostics).into()
         } else if let Some(items) = &self.items {
-            items.field.title(ui.locale)
+            items.field.title()
         } else if searching {
-            ui.translate(SettingsSearchResults).into()
+            t(SettingsSearchResults).into()
         } else if self.focus.is_empty() {
-            ui.translate(page.title).into()
+            t(page.title).into()
         } else {
-            format!("{} / {}", ui.translate(page.title), self.focus.join(" / "))
+            format!("{} / {}", t(page.title), self.focus.join(" / "))
         };
         ui.text(
             Rect::new(x, 59.0, content_w - 5.0, 36.0),
@@ -446,7 +431,7 @@ impl SettingsView {
             ui.button(
                 Rect::new(x, y, 91.0, 32.0),
                 "settings:back",
-                ui.translate(SettingsBack),
+                t(SettingsBack),
                 false,
             );
             if self
@@ -458,7 +443,7 @@ impl SettingsView {
                 ui.button(
                     Rect::new(x + 100.0, y, 108.0, 32.0),
                     "settings:list-add",
-                    ui.translate(SettingsAddItem),
+                    t(SettingsAddItem),
                     true,
                 );
             }
@@ -493,7 +478,7 @@ impl SettingsView {
                 ui.button(
                     Rect::new(x + index as f32 * button_w, y, button_w - 8.0, 32.0),
                     *id,
-                    ui.translate(*title),
+                    t(*title),
                     false,
                 );
             }
@@ -520,7 +505,7 @@ impl SettingsView {
                     .filter(|name| *name != "kaze-share")
                     .map(|name| state.monitor_id(name))
                     .collect::<Vec<_>>()
-                    .join(" · ");
+                    .join(" / ");
                 ui.text(
                     Rect::new(x, y, content_w, 24.0),
                     monitors,
@@ -533,11 +518,7 @@ impl SettingsView {
             }
             if page.id == "services" {
                 for source in state.calendar.sources.iter().take(3) {
-                    let status = if source.ok {
-                        "OK"
-                    } else {
-                        ui.translate(SettingsFailed)
-                    };
+                    let status = if source.ok { "OK" } else { t(SettingsFailed) };
                     ui.text(
                         Rect::new(x, y, content_w, 23.0),
                         format!("{}: {status}", source.name),
@@ -550,9 +531,9 @@ impl SettingsView {
                 }
             }
             if page.id == "island" {
-                let active = state.active_live_activity_ids().join(" · ");
+                let active = state.active_live_activity_ids().join(", ");
                 if !active.is_empty() {
-                    let label = ui.translate(SettingsLiveActivities);
+                    let label = t(SettingsLiveActivities);
                     ui.text(
                         Rect::new(x, y, content_w, 28.0),
                         format!("{label}: {active}"),
@@ -596,11 +577,7 @@ impl SettingsView {
                 ui.error.with_opacity(0.13),
                 5.0,
             );
-            let warning = format!(
-                "{} ({})",
-                ui.translate(SettingsWarnings),
-                self.warnings.len()
-            );
+            let warning = format!("{} ({})", t(SettingsWarnings), self.warnings.len());
             ui.text(
                 Rect::new(x + 10.0, y, content_w - 190.0, 34.0),
                 warning,
@@ -612,13 +589,13 @@ impl SettingsView {
             ui.button(
                 Rect::new(x + content_w - 165.0, y + 3.0, 75.0, 28.0),
                 "settings:details",
-                ui.translate(SettingsDetails),
+                t(SettingsDetails),
                 false,
             );
             ui.button(
                 Rect::new(x + content_w - 84.0, y + 3.0, 75.0, 28.0),
                 "settings:retry",
-                ui.translate(SettingsRetry),
+                t(SettingsRetry),
                 false,
             );
             y += 42.0;
@@ -629,7 +606,7 @@ impl SettingsView {
         if let Some(editor) = &self.edit {
             ui.text(
                 Rect::new(x, y, content_w, row_h),
-                editor.field.title(ui.locale),
+                editor.field.title(),
                 ui.fg,
                 17.0,
                 true,
@@ -640,13 +617,13 @@ impl SettingsView {
             ui.button(
                 Rect::new(x, input.y + 53.0, 94.0, 35.0),
                 "settings:save",
-                ui.translate(SettingsSave),
+                t(SettingsSave),
                 true,
             );
             ui.button(
                 Rect::new(x + 103.0, input.y + 53.0, 94.0, 35.0),
                 "settings:cancel",
-                ui.translate(SettingsCancel),
+                t(SettingsCancel),
                 false,
             );
             if editor.field.color() {
@@ -709,7 +686,7 @@ impl SettingsView {
             if self.images.is_empty() {
                 ui.text(
                     Rect::new(x, y, content_w, 37.0),
-                    ui.translate(SettingsNoWallpaperPreviews),
+                    t(SettingsNoWallpaperPreviews),
                     ui.muted,
                     13.0,
                     false,
@@ -748,7 +725,7 @@ impl SettingsView {
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
-                    format!("{status} · perms: {perms}")
+                    format!("{status} - perms: {perms}")
                 };
                 let needs_grant = !plugin.permissions.is_subset(&plugin.granted);
                 let mut right = x + content_w;
@@ -757,7 +734,7 @@ impl SettingsView {
                 ui.button(
                     Rect::new(right, at, remove_w, 34.0),
                     format!("settings:plugin:remove:{id}"),
-                    ui.translate(SettingsRemove),
+                    t(SettingsRemove),
                     false,
                 );
                 right -= 6.0;
@@ -766,7 +743,7 @@ impl SettingsView {
                 ui.button(
                     Rect::new(right, at, reload_w, 34.0),
                     format!("settings:plugin:reload:{id}"),
-                    ui.translate(SettingsReload),
+                    t(SettingsReload),
                     false,
                 );
                 right -= 6.0;
@@ -775,7 +752,7 @@ impl SettingsView {
                 ui.button(
                     Rect::new(right, at, toggle_w, 34.0),
                     format!("settings:plugin:{verb}:{id}"),
-                    ui.translate(if verb == "enable" {
+                    t(if verb == "enable" {
                         SettingsEnable
                     } else {
                         SettingsDisable
@@ -793,7 +770,7 @@ impl SettingsView {
                     ui.button(
                         Rect::new(right, at, grant_w, 34.0),
                         format!("settings:plugin:grant:{id}"),
-                        ui.translate(label),
+                        t(label),
                         true,
                     );
                 }
@@ -818,7 +795,7 @@ impl SettingsView {
             if self.plugin_count == 0 {
                 ui.text(
                     Rect::new(x, y, content_w, 33.0),
-                    ui.translate(SettingsNoPlugins),
+                    t(SettingsNoPlugins),
                     ui.muted,
                     13.0,
                     false,
@@ -835,7 +812,7 @@ impl SettingsView {
                 true,
                 TextAlign::Left,
             );
-            let caps = compositor_capabilities(state, ui.locale);
+            let caps = compositor_capabilities(state);
             ui.spec.commands.push(PaintCmd::RichText {
                 rect: Rect::new(x, y + 21.0, content_w, 28.0),
                 text: caps,
@@ -849,7 +826,7 @@ impl SettingsView {
             if self.warnings.is_empty() && self.diagnostics.is_empty() {
                 ui.text(
                     Rect::new(x, y, content_w, 34.0),
-                    ui.translate(SettingsNoWarnings),
+                    t(SettingsNoWarnings),
                     ui.muted,
                     13.0,
                     false,
@@ -953,7 +930,7 @@ impl SettingsView {
             if self.count() == 0 {
                 ui.text(
                     Rect::new(x, y, content_w, 38.0),
-                    ui.translate(SettingsNoMatches),
+                    t(SettingsNoMatches),
                     ui.muted,
                     13.0,
                     false,
@@ -963,7 +940,7 @@ impl SettingsView {
         }
         ui.text(
             Rect::new(x, h - 31.0, content_w, 26.0),
-            ui.translate(SettingsStorageHint),
+            t(SettingsStorageHint),
             ui.muted,
             10.5,
             false,
@@ -1005,15 +982,15 @@ fn compositor_status(state: &AppState) -> String {
     use kaze_core::compositor::CompositorKind::*;
     let name = compositor_name(state.compositor);
     if state.compositor_connected {
-        format!("Wayland · {name} IPC connected")
+        format!("Wayland - {name} IPC connected")
     } else if matches!(state.compositor, Hyprland | Niri | Sway | Scroll | Umbriel) {
-        format!("Wayland · {name} (IPC disconnected)")
+        format!("Wayland - {name} (IPC disconnected)")
     } else {
-        format!("Wayland · {name}")
+        format!("Wayland - {name}")
     }
 }
 
-fn compositor_capabilities(state: &AppState, locale: Locale) -> String {
+fn compositor_capabilities(state: &AppState) -> String {
     let c = &state.capabilities;
     let list: Vec<&str> = [
         (c.workspaces, "workspaces"),
@@ -1033,9 +1010,9 @@ fn compositor_capabilities(state: &AppState, locale: Locale) -> String {
     .into_iter()
     .filter_map(|(enabled, name)| enabled.then_some(name))
     .collect();
-    let label = t(locale, SettingsCapabilities);
+    let label = t(SettingsCapabilities);
     if list.is_empty() {
-        format!("{label}: {}", t(locale, SettingsBasicWayland))
+        format!("{label}: {}", t(SettingsBasicWayland))
     } else {
         format!("{label}: {}", list.join(", "))
     }

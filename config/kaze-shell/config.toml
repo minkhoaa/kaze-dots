@@ -1,9 +1,6 @@
 # Kaze Shell defaults: Island preset; [bar] also configures the optional Omarchy rail.
 # Hot-reloaded automatically on save; syntax errors keep the active config running.
 
-[general]
-locale = "en"
-
 [layout]
 preset = "island"
 
@@ -81,7 +78,7 @@ width = 560
 max_rows = 9
 offset_y = 120
 grid_mode = false
-providers = ["apps", "calculator", "emoji", "panels", "wallpaper"]
+providers = ["apps", "calculator", "panels", "wallpaper"]
 
 [display]
 left_click_cmd = ["kaze-display", "--menu"]

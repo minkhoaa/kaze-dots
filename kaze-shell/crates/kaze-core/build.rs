@@ -16,6 +16,7 @@ fn catalog(path: &str) -> BTreeMap<String, String> {
             key.starts_with(|ch: char| ch.is_ascii_uppercase())
                 && key.bytes().all(|byte| byte.is_ascii_alphanumeric())
                 && !message.trim().is_empty()
+                && message.is_ascii()
                 && !message.contains('\t'),
             "{path}:{line_no}: invalid key or message"
         );
@@ -29,11 +30,7 @@ fn catalog(path: &str) -> BTreeMap<String, String> {
 
 fn main() {
     let en = catalog("locales/en.tsv");
-    let vi = catalog("locales/vi.tsv");
-    assert!(
-        !en.is_empty() && en.keys().eq(vi.keys()),
-        "i18n catalog keys must match"
-    );
+    assert!(!en.is_empty(), "English labels must not be empty");
 
     let mut code =
         String::from("#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\npub enum I18nKey {\n");
@@ -44,11 +41,11 @@ fn main() {
     for key in en.keys() {
         writeln!(code, "Self::{key},").expect("write message list");
     }
-    code.push_str("    ];\n}\npub fn t(locale: Locale, key: I18nKey) -> &'static str {\nlet (en, vi) = match key {\n");
+    code.push_str("    ];\n}\npub fn t(key: I18nKey) -> &'static str {\nmatch key {\n");
     for (key, text) in &en {
-        writeln!(code, "I18nKey::{key} => ({text:?}, {:?}),", vi[key]).expect("write message");
+        writeln!(code, "I18nKey::{key} => {text:?},").expect("write message");
     }
-    code.push_str("};\nmatch locale { Locale::En => en, Locale::Vi => vi }\n}\n");
+    code.push_str("}\n}\n");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build output directory"));
     fs::write(out.join("catalog.rs"), code).expect("write i18n catalog");
 }

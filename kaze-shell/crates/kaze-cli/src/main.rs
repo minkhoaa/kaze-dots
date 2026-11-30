@@ -82,7 +82,7 @@ IPC Commands (via `kaze-shell msg`):\n\
   switcher-filter [TEXT] | switcher-next | switcher-prev\n\
   switcher-commit | switcher-cancel | switcher-close-selected\n\
   offline-mode-status | offline-mode-toggle | offline-mode-set <on|off>\n\
-  locale-status | locale-set <en|vi>  Read or change the live shell language\n\
+  locale-status                 Read the shell language (English)\n\
   settings-open [section[:target]]  Open desktop settings at the specified page\n\
   settings-toggle                   Open or close desktop settings\n\
   config-set <key> <value>          Write Layer-2 override in settings.toml\n\
@@ -743,7 +743,7 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: kaze-shell lock-worker [--config PATH] [--ipc-fd FD] [--pam-service SVC] [--grace-secs N] [--no-fprintd] [--no-media-keys] [--no-blur] [--bg HEX] [--wallpaper PATH] [--username USER] [--real-name NAME] [--avatar PATH] [--font FONT] [--font-scale SCALE] [--high-contrast] [--locale CODE]"
+                    "Usage: kaze-shell lock-worker [--config PATH] [--ipc-fd FD] [--pam-service SVC] [--grace-secs N] [--no-fprintd] [--no-media-keys] [--no-blur] [--bg HEX] [--wallpaper PATH] [--username USER] [--real-name NAME] [--avatar PATH] [--font FONT] [--font-scale SCALE] [--high-contrast]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -836,12 +836,11 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
                 },
                 Err(code) => return code,
             },
-            "--locale" => match next_val(i, "--locale") {
-                Ok(v) => {
-                    cfg.locale = kaze_core::Locale::from_code(&v).unwrap_or(kaze_core::Locale::En);
+            "--locale" => {
+                if let Err(code) = next_val(i, "--locale") {
+                    return code;
                 }
-                Err(code) => return code,
-            },
+            }
             "--no-fprintd" => {
                 cfg.fprintd = false;
                 i += 1;

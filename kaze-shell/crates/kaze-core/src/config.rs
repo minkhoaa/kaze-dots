@@ -516,7 +516,6 @@ impl Default for CornersConfig {
 pub enum LauncherProvider {
     Apps,
     Calculator,
-    Emoji,
     Panels,
     Wallpaper,
 }
@@ -543,7 +542,6 @@ impl Default for LauncherConfig {
             providers: vec![
                 LauncherProvider::Apps,
                 LauncherProvider::Calculator,
-                LauncherProvider::Emoji,
                 LauncherProvider::Panels,
                 LauncherProvider::Wallpaper,
             ],
@@ -773,20 +771,6 @@ impl Default for ThemingConfig {
                 .map(String::from)
                 .collect(),
             firefox: FirefoxThemeConfig::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GeneralConfig {
-    pub locale: String,
-}
-
-impl Default for GeneralConfig {
-    fn default() -> Self {
-        Self {
-            locale: crate::Locale::En.as_str().into(),
         }
     }
 }
@@ -1237,7 +1221,6 @@ pub struct CompositorConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
-    pub general: GeneralConfig,
     pub network: NetworkConfig,
     pub layout: LayoutConfig,
     pub theme: ThemeConfig,
@@ -1406,6 +1389,19 @@ fn parse_dotted_key(dotted_key: &str) -> Result<Vec<String>, String> {
 
 fn parse_config_table(raw: &str) -> Result<toml::Table, toml::de::Error> {
     let mut table = raw.parse::<toml::Table>()?;
+    if let Some(general) = table.get_mut("general").and_then(toml::Value::as_table_mut) {
+        general.remove("locale");
+        if general.is_empty() {
+            table.remove("general");
+        }
+    }
+    if let Some(providers) = table
+        .get_mut("launcher")
+        .and_then(|launcher| launcher.get_mut("providers"))
+        .and_then(toml::Value::as_array_mut)
+    {
+        providers.retain(|provider| provider.as_str() != Some("emoji"));
+    }
     // Normalize each layer before merging so an override can use either spelling.
     if let Some(offline) = table.remove("offline_mode") {
         let network = table
@@ -1702,20 +1698,14 @@ impl Config {
         if !self.bar.background_opacity.is_finite() {
             return Err("bar.background_opacity must be finite".to_string());
         }
-        if !(0.0..=1.0).contains(&self.bar.background_opacity) {
-            eprintln!("kaze-shell: clamping bar.background_opacity to 0..=1");
-            self.bar.background_opacity = self.bar.background_opacity.clamp(0.0, 1.0);
-        }
+        self.bar.background_opacity = self.bar.background_opacity.clamp(0.0, 1.0);
         if !self.bar.corner_radius.is_finite() || self.bar.corner_radius < 0.0 {
             return Err("bar.corner_radius must be finite and >= 0".to_string());
         }
         if !self.bar.border_width.is_finite() || self.bar.border_width < 0.0 {
             return Err("bar.border_width must be finite and >= 0".to_string());
         }
-        if !(1..=20).contains(&self.bar.persistent_workspaces) {
-            eprintln!("kaze-shell: clamping bar.persistent_workspaces to 1..=20");
-            self.bar.persistent_workspaces = self.bar.persistent_workspaces.clamp(1, 20);
-        }
+        self.bar.persistent_workspaces = self.bar.persistent_workspaces.clamp(1, 20);
         if !self.accessibility.font_scale.is_finite()
             || !(0.75..=2.0).contains(&self.accessibility.font_scale)
         {

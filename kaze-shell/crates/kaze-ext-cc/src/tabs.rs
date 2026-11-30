@@ -198,7 +198,7 @@ pub fn render_sidebar(
         if !compact {
             commands.push(PaintCmd::UiText {
                 rect: Rect::new(rect.x + 28.0, y, rect.w - 32.0, btn_h),
-                text: t(state.locale, label).into(),
+                text: t(label).into(),
                 color: fg,
                 size: 11.0,
                 weight: if is_sel {
@@ -347,7 +347,6 @@ pub fn render_home_tab(
     inner_w: f32,
     mut y: f32,
 ) -> f32 {
-    let loc = state.locale;
     let gap = 8.0f32;
     let theme = M3Theme::from_state(state);
 
@@ -413,7 +412,7 @@ pub fn render_home_tab(
     commands.push(PaintCmd::UiText {
         rect: Rect::new(x0 + 46.0, y + 23.0, (inner_w - 122.0).max(25.0), 15.0),
         text: format!(
-            "{user_handle}@{} · {up_str} · {}",
+            "{user_handle}@{} | {up_str} | {}",
             local_hostname(),
             state.layout_preset.as_str()
         ),
@@ -443,25 +442,25 @@ pub fn render_home_tab(
     }
     y += 52.0;
     let wifi_sub = if !state.network.available {
-        t(loc, I18nKey::StateUnavailable).to_string()
+        t(I18nKey::StateUnavailable).to_string()
     } else if state.network.connected {
         match state.network.kind {
             NetworkKind::Wifi if !state.network.ssid.is_empty() => state.network.ssid.clone(),
             NetworkKind::Wifi => format!("{}%", state.network.strength),
             NetworkKind::Ethernet => "Ethernet".to_string(),
-            NetworkKind::Disconnected => t(loc, I18nKey::StateOff).to_string(),
+            NetworkKind::Disconnected => t(I18nKey::StateOff).to_string(),
         }
     } else {
-        t(loc, I18nKey::StateOff).to_string()
+        t(I18nKey::StateOff).to_string()
     };
     let bt_sub = if !state.bluetooth.available {
-        t(loc, I18nKey::StateUnavailable).to_string()
+        t(I18nKey::StateUnavailable).to_string()
     } else if !state.bluetooth.powered {
-        t(loc, I18nKey::StateOff).to_string()
+        t(I18nKey::StateOff).to_string()
     } else if !state.bluetooth.connected_device.is_empty() {
         state.bluetooth.connected_device.clone()
     } else {
-        t(loc, I18nKey::StateOn).to_string()
+        t(I18nKey::StateOn).to_string()
     };
 
     let tiles = [
@@ -476,13 +475,13 @@ pub fn render_home_tab(
             } else {
                 IconKind::WifiOff
             },
-            title: t(loc, I18nKey::QuickWifi),
+            title: t(I18nKey::QuickWifi),
             subtitle: wifi_sub,
         },
         ToggleTile {
             id: "cc:toggle:bt",
             icon: IconKind::Bluetooth,
-            title: t(loc, I18nKey::QuickBluetooth),
+            title: t(I18nKey::QuickBluetooth),
             subtitle: bt_sub,
         },
         ToggleTile {
@@ -492,42 +491,45 @@ pub fn render_home_tab(
             } else {
                 IconKind::Bell
             },
-            title: t(loc, I18nKey::QuickDnd),
-            subtitle: if state.dnd {
-                t(loc, I18nKey::StateOn).into()
+            title: t(I18nKey::QuickDnd),
+            subtitle: t(if state.dnd {
+                I18nKey::StateOn
             } else {
-                t(loc, I18nKey::StateOff).into()
-            },
+                I18nKey::StateOff
+            })
+            .into(),
         },
         ToggleTile {
             id: "cc:toggle:nightlight",
             icon: IconKind::NightLight,
-            title: t(loc, I18nKey::QuickNightLight),
+            title: t(I18nKey::QuickNightLight),
             subtitle: if state.nightlight_enabled {
                 format!("{}K", state.nightlight_temp_k)
             } else {
-                t(loc, I18nKey::StateOff).into()
+                t(I18nKey::StateOff).into()
             },
         },
         ToggleTile {
             id: "cc:toggle:caffeine",
             icon: IconKind::Caffeine,
-            title: t(loc, I18nKey::QuickCaffeine),
-            subtitle: if state.caffeine_enabled {
-                t(loc, I18nKey::StateOn).into()
+            title: t(I18nKey::QuickCaffeine),
+            subtitle: t(if state.caffeine_enabled {
+                I18nKey::StateOn
             } else {
-                t(loc, I18nKey::StateOff).into()
-            },
+                I18nKey::StateOff
+            })
+            .into(),
         },
         ToggleTile {
             id: "cc:toggle:theme",
             icon: IconKind::ThemeMode,
-            title: t(loc, I18nKey::QuickTheme),
-            subtitle: if state.theme_mode == kaze_core::ThemeMode::Light {
-                t(loc, I18nKey::StateLight).into()
+            title: t(I18nKey::QuickTheme),
+            subtitle: t(if state.theme_mode == kaze_core::ThemeMode::Light {
+                I18nKey::StateLight
             } else {
-                t(loc, I18nKey::StateDark).into()
-            },
+                I18nKey::StateDark
+            })
+            .into(),
         },
     ];
 
@@ -602,18 +604,10 @@ pub fn render_home_tab(
     }
 
     let ops = [
-        ("cc:op:layout", IconKind::Layout, t(loc, I18nKey::OpLayout)),
-        (
-            "cc:op:display",
-            IconKind::Display,
-            t(loc, I18nKey::OpDisplay),
-        ),
-        ("cc:op:record", IconKind::Record, t(loc, I18nKey::OpRecord)),
-        (
-            "cc:op:settings",
-            IconKind::Settings,
-            t(loc, I18nKey::OpSettings),
-        ),
+        ("cc:op:layout", IconKind::Layout, t(I18nKey::OpLayout)),
+        ("cc:op:display", IconKind::Display, t(I18nKey::OpDisplay)),
+        ("cc:op:record", IconKind::Record, t(I18nKey::OpRecord)),
+        ("cc:op:settings", IconKind::Settings, t(I18nKey::OpSettings)),
     ];
     let op_gap = 3.0;
     let op_w = (inner_w - op_gap * 3.0) / 4.0;
@@ -708,25 +702,25 @@ pub fn render_home_tab(
             "cc:power:lock",
             "lock",
             IconKind::Lock,
-            t(loc, I18nKey::PowerLock),
+            t(I18nKey::PowerLock),
         ),
         (
             "cc:power:suspend",
             "suspend",
             IconKind::Suspend,
-            t(loc, I18nKey::PowerSuspend),
+            t(I18nKey::PowerSuspend),
         ),
         (
             "cc:power:reboot",
             "reboot",
             IconKind::Reboot,
-            t(loc, I18nKey::PowerReboot),
+            t(I18nKey::PowerReboot),
         ),
         (
             "cc:power:poweroff",
             "poweroff",
             IconKind::PowerOff,
-            t(loc, I18nKey::PowerShutdown),
+            t(I18nKey::PowerShutdown),
         ),
     ];
     let pw = (inner_w - gap * 3.0) / 4.0;
@@ -754,7 +748,7 @@ pub fn render_home_tab(
         if confirming {
             commands.push(PaintCmd::UiText {
                 rect,
-                text: t(loc, I18nKey::ConfirmPrompt).to_string(),
+                text: t(I18nKey::ConfirmPrompt).to_string(),
                 color: fg,
                 size: 10.0,
                 weight: FontWeight::Bold,
@@ -877,7 +871,7 @@ pub fn render_network_tab(
             stroke: Some(pal.primary),
             stroke_width: 1.5,
         });
-        let masked = "•".repeat(wifi_input.text.chars().count());
+        let masked = "*".repeat(wifi_input.text.chars().count());
         commands.push(PaintCmd::Text {
             rect: Rect::new(x0 + 8.0, y, inner_w - 16.0, 28.0),
             text: masked,
@@ -906,15 +900,21 @@ pub fn render_network_tab(
             }),
             stroke_width: 1.0,
         });
-        let tag = format!(
-            "{} ({}%{})",
-            ap.ssid,
-            ap.strength,
-            if ap.secured { " 🔒" } else { "" }
-        );
+        let label_x = if ap.secured {
+            commands.push(PaintCmd::Icon {
+                rect: Rect::new(x0 + 8.0, y + 8.0, 14.0, 14.0),
+                kind: IconKind::Lock,
+                color: pal.muted,
+                stroke_width: 1.5,
+                level: None,
+            });
+            26.0
+        } else {
+            8.0
+        };
         commands.push(PaintCmd::UiText {
-            rect: Rect::new(x0 + 8.0, y + 6.0, inner_w - 72.0, 18.0),
-            text: tag,
+            rect: Rect::new(x0 + label_x, y + 6.0, inner_w - 64.0 - label_x, 18.0),
+            text: format!("{} ({}%)", ap.ssid, ap.strength),
             color: pal.on_surface,
             size: 11.0,
             weight: if ap.active {
@@ -963,7 +963,7 @@ pub fn render_network_tab(
                 hit_targets,
                 Rect::new(x0, y, inner_w, 28.0),
                 &format!(
-                    "{} ({}) — {}",
+                    "{} ({}) - {}",
                     vpn.name,
                     vpn.kind,
                     if vpn.active { "Connected" } else { "Off" }
@@ -989,9 +989,9 @@ pub fn render_bluetooth_tab(
     commands.push(PaintCmd::Text {
         rect: Rect::new(x0, y, inner_w - 50.0, 22.0),
         text: format!(
-            "Bluetooth · {}",
+            "Bluetooth - {}",
             if state.bluetooth.discovering {
-                "Scanning…"
+                "Scanning..."
             } else if state.bluetooth.powered {
                 "On"
             } else {
@@ -1043,7 +1043,7 @@ pub fn render_bluetooth_tab(
         });
         let bat = dev
             .battery_pct
-            .map_or_else(String::new, |p| format!(" · {p}%"));
+            .map_or_else(String::new, |p| format!(" / {p}%"));
         let title = if dev.name.is_empty() {
             dev.address.clone()
         } else {
@@ -1413,9 +1413,9 @@ pub fn render_sysmon_tab(
     let tx_kb = sm.net_tx_bps / 1024;
     let info_lines = [
         format!(
-            "Temp: {}   Net: ↓{rx_kb} KB/s  ↑{tx_kb} KB/s",
+            "Temp: {}   RX {rx_kb} KB/s  TX {tx_kb} KB/s",
             sm.temp_c
-                .map_or_else(|| "--".into(), |t| format!("{t:.0}°C"))
+                .map_or_else(|| "--".into(), |t| format!("{t:.0} C"))
         ),
         format!("OS: {} ({})", sm.distro, sm.kernel),
         format!("CPU: {}", sm.cpu_model),
@@ -1464,7 +1464,7 @@ pub fn render_weather_tab(
         commands.push(PaintCmd::Text {
             rect: Rect::new(x0, y, inner_w, 28.0),
             text: if w.offline_blocked {
-                "Offline mode active — network weather disabled".into()
+                "Offline mode is on; weather updates are disabled".into()
             } else {
                 w.error
                     .clone()
@@ -1480,7 +1480,7 @@ pub fn render_weather_tab(
     commands.push(PaintCmd::TabularText {
         rect: Rect::new(x0, y, inner_w, 26.0),
         text: format!(
-            "{:.1}°C  ·  {}  {}",
+            "{:.1} C  |  {}  {}",
             w.temp_c,
             w.condition,
             if w.stale { "(cached)" } else { "" }
@@ -1494,7 +1494,7 @@ pub fn render_weather_tab(
     commands.push(PaintCmd::TabularText {
         rect: Rect::new(x0, y, inner_w, 16.0),
         text: format!(
-            "Feels {:.1}°C · Humidity {}% · Wind {:.1} km/h",
+            "Feels {:.1} C | Humidity {}% | Wind {:.1} km/h",
             w.feels_like_c, w.humidity_pct, w.wind_kph
         ),
         color: pal.muted,
@@ -1507,7 +1507,7 @@ pub fn render_weather_tab(
         commands.push(PaintCmd::TabularText {
             rect: Rect::new(x0, y, inner_w, 16.0),
             text: format!(
-                "{}   {:.0}° / {:.0}°   {}",
+                "{}   {:.0} / {:.0} C   {}",
                 day.date_label, day.min_c, day.max_c, day.condition
             ),
             color: pal.on_surface,
@@ -1553,7 +1553,7 @@ pub fn render_screentime_tab(
         let m = app.seconds / 60;
         commands.push(PaintCmd::TabularText {
             rect: Rect::new(x0, y, inner_w, 15.0),
-            text: format!("{} — {}m {:02}s", app.app_id, m, app.seconds % 60),
+            text: format!("{} - {}m {:02}s", app.app_id, m, app.seconds % 60),
             color: pal.on_surface,
             size: 10.5,
             bold: false,
@@ -1676,7 +1676,7 @@ pub fn render_calendar_tab(
         I18nKey::CalendarNovember,
         I18nKey::CalendarDecember,
     ];
-    let month_title = format!("{} {year}", t(state.locale, months[(month - 1) as usize]));
+    let month_title = format!("{} {year}", t(months[(month - 1) as usize]));
     commands.push(PaintCmd::UiText {
         rect: title_rect,
         text: month_title,
@@ -1708,7 +1708,7 @@ pub fn render_calendar_tab(
     for (ci, key) in weekdays.into_iter().enumerate() {
         commands.push(PaintCmd::Text {
             rect: Rect::new(grid_x0 + ci as f32 * col_w, dow_y, col_w, 16.0),
-            text: t(state.locale, key).into(),
+            text: t(key).into(),
             color: if ci >= 5 {
                 pal.primary.with_opacity(0.8)
             } else {
@@ -1822,7 +1822,6 @@ pub fn render_notif_list(
     mut y: f32,
     limit: usize,
 ) -> f32 {
-    let loc = state.locale;
     let hist_count = state.notification_history.len();
     let has_clear = hist_count > 0 || state.unread_notifications > 0;
     let dnd_x_right = if has_clear {
@@ -1834,7 +1833,7 @@ pub fn render_notif_list(
         rect: Rect::new(x0, y, (dnd_x_right - x0 - 76.0).max(80.0), 18.0),
         text: format!(
             "{} ({hist_count})",
-            t(loc, I18nKey::NotificationsHeader).to_uppercase()
+            t(I18nKey::NotificationsHeader).to_uppercase()
         ),
         color: pal.muted,
         size: 10.0,
@@ -1872,7 +1871,7 @@ pub fn render_notif_list(
         });
         commands.push(PaintCmd::UiText {
             rect: clear_rect,
-            text: t(loc, I18nKey::NotificationsClearAll).to_string(),
+            text: t(I18nKey::NotificationsClearAll).to_string(),
             color: pal.primary,
             size: 10.0,
             weight: FontWeight::Bold,
@@ -1899,7 +1898,7 @@ pub fn render_notif_list(
         });
         commands.push(PaintCmd::UiText {
             rect: empty_rect,
-            text: t(loc, I18nKey::NotificationsEmpty).to_string(),
+            text: t(I18nKey::NotificationsEmpty).to_string(),
             color: pal.muted,
             size: 10.5,
             weight: FontWeight::Regular,

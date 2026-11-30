@@ -1371,7 +1371,7 @@ fn build_island_surface(
                 let label = if state.media.artist.is_empty() {
                     state.media.title.clone()
                 } else {
-                    format!("{} — {}", state.media.title, state.media.artist)
+                    format!("{} - {}", state.media.title, state.media.artist)
                 };
                 commands.push(PaintCmd::UiText {
                     rect: Rect::new(inner_x + 38.0, (pill_h - 18.0) * 0.5, inner_w - 98.0, 20.0),
@@ -1564,7 +1564,7 @@ fn build_island_surface(
                     "{} {} {}",
                     if rec.gif { "GIF" } else { "REC" },
                     format_mm_ss(elapsed),
-                    if rec.audio { "· AUDIO" } else { "" }
+                    if rec.audio { "| AUDIO" } else { "" }
                 );
                 commands.push(PaintCmd::Text {
                     rect: Rect::new(content_x + 26.0, y, content_w - 110.0, 34.0),
@@ -1611,7 +1611,7 @@ fn build_island_surface(
                     describe_display_activity(state, primary, secondary, tertiary);
                 commands.push(PaintCmd::Text {
                     rect: Rect::new(content_x + 8.0, y, content_w - 16.0, 18.0),
-                    text: format!("{badge} · {detail}"),
+                    text: format!("{badge} | {detail}"),
                     color: col,
                     size: 11.5,
                     bold: true,
@@ -1785,7 +1785,7 @@ fn build_island_surface(
                 let title = if custom.subtitle.is_empty() {
                     custom.title.clone()
                 } else {
-                    format!("{} · {}", custom.title, custom.subtitle)
+                    format!("{} - {}", custom.title, custom.subtitle)
                 };
                 commands.push(ui::label(
                     Rect::new(card.x + 74.0, y, card.w - 82.0, card.h),
@@ -1881,7 +1881,7 @@ fn describe_display_activity(
             .ws
             .map(|w| format!("WS {w}"))
             .unwrap_or_else(|| "Screen".into());
-        let suffix = if act.control { " · CTRL" } else { "" };
+        let suffix = if act.control { " | CTRL" } else { "" };
         match act.mode.as_str() {
             "present" | "live" => ("LIVE".into(), primary, format!("{ws_label}{suffix}")),
             "virtual-control" | "control" => ("CTRL".into(), tertiary, ws_label),
@@ -2326,8 +2326,8 @@ mod tests {
         st.media = MediaState {
             active: true,
             player: "spotify".into(),
-            title: "Nhạc Việt Nam 🎵".into(),
-            artist: "Nghệ sĩ".into(),
+            title: "Nh\u{1ea1}c Vi\u{1ec7}t Nam \u{1f3b5}".into(),
+            artist: "Ngh\u{1ec7} s\u{129}".into(),
             status: MediaPlayback::Playing,
             position_us: 30_000_000,
             length_us: 180_000_000,
@@ -2412,8 +2412,8 @@ mod tests {
         let notif = NotificationItem {
             id: 7,
             app_name: "Zalo".into(),
-            summary: "Tiếng Việt 🚀".into(),
-            body: "Nội dung tin nhắn".into(),
+            summary: "Ti\u{1ebf}ng Vi\u{1ec7}t \u{1f680}".into(),
+            body: "N\u{1ed9}i dung tin nh\u{1eaf}n".into(),
             app_icon: String::new(),
             urgency: NotificationUrgency::Normal,
             actions: vec![],

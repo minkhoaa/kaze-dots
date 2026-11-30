@@ -247,7 +247,7 @@ fn build_osd_surface(state: &AppState, kind: OsdKind, value: Spring) -> SurfaceS
         } else if status.is_empty() || name.eq_ignore_ascii_case(&status) {
             name.to_owned()
         } else {
-            format!("{status} · {name}")
+            format!("{status} - {name}")
         };
         commands.push(ui::icon(
             Rect::new(row.x, row.y + 4.0, 22.0, 22.0),
@@ -434,7 +434,7 @@ mod tests {
         assert!(ext.surfaces()[0]
             .commands
             .iter()
-            .any(|cmd| matches!(cmd, PaintCmd::UiText { text, .. } if text == "DE · German")));
+            .any(|cmd| matches!(cmd, PaintCmd::UiText { text, .. } if text == "DE - German")));
         assert!(
             matches!(ctx.actions.as_slice(), [ShellAction::ScheduleTimer { id, .. }] if id == OSD_TIMER_ID)
         );
@@ -474,7 +474,7 @@ mod tests {
         assert!(spec[0]
             .commands
             .iter()
-            .any(|c| matches!(c, PaintCmd::UiText { text, .. } if text == "VI · bamboo")));
+            .any(|c| matches!(c, PaintCmd::UiText { text, .. } if text == "VI - bamboo")));
 
         state.keyboard.caps_lock = true;
         {

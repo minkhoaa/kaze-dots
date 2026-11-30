@@ -519,14 +519,15 @@ mod tests {
     fn grapheme_backspace_deletes_whole_zwj_emoji_and_bidi_mixed_text() {
         let mut ti = TextInputState::new(false);
         let kb = InputKeybindsConfig::default();
-        let sample = "Xin chào مرحبا 👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let sample = "Xin ch\u{e0}o \u{645}\u{631}\u{62d}\u{628}\u{627} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}";
+        let without_emoji = "Xin ch\u{e0}o \u{645}\u{631}\u{62d}\u{628}\u{627} ";
         assert!(ti.handle_ime(&ImeEvent::Commit(sample.into())));
         assert_eq!(ti.text, sample);
 
         // 1 Backspace must delete the entire ZWJ family emoji cluster cleanly without splitting!
         let out = ti.handle_key(&key(KEY_BACKSPACE, None, KeyModifiers::default()), &kb);
         assert_eq!(out, TextInputOutcome::Changed);
-        assert_eq!(ti.text, "Xin chào مرحبا ");
+        assert_eq!(ti.text, without_emoji);
 
         // Select all + Copy preserves exact UTF-8 bytes.
         ti.handle_key(
@@ -551,7 +552,7 @@ mod tests {
             ),
             &kb,
         );
-        assert_eq!(copy_out, TextInputOutcome::Copy("Xin chào مرحبا ".into()));
+        assert_eq!(copy_out, TextInputOutcome::Copy(without_emoji.into()));
     }
 
     #[test]
@@ -559,11 +560,11 @@ mod tests {
         let mut ti = TextInputState::new(false);
         let kb = InputKeybindsConfig::default();
         let plain = KeyModifiers::default();
-        ti.set_text("a👩👩b");
+        ti.set_text("a\u{1f469}\u{1f469}b");
         ti.handle_key(&key(KEY_LEFT, None, plain), &kb);
         ti.handle_key(&key(KEY_LEFT, None, plain), &kb);
         assert!(ti.paste_text("\u{200d}"));
-        assert_eq!(ti.cursor, "a👩\u{200d}👩".len());
+        assert_eq!(ti.cursor, "a\u{1f469}\u{200d}\u{1f469}".len());
         ti.handle_key(&key(KEY_BACKSPACE, None, plain), &kb);
         assert_eq!(ti.text, "ab");
         ti.handle_key(&key(KEY_HOME, None, plain), &kb);
@@ -577,11 +578,11 @@ mod tests {
         let kb = InputKeybindsConfig::default();
         ti.set_text("hello vietnam");
         ti.handle_ime(&ImeEvent::Preedit {
-            text: "đang".into(),
+            text: "\u{111}ang".into(),
             cursor_begin: 0,
             cursor_end: 4,
         });
-        assert_eq!(ti.preedit, "đang");
+        assert_eq!(ti.preedit, "\u{111}ang");
         let cancel = ti.handle_key(&key(KEY_ESCAPE, None, KeyModifiers::default()), &kb);
         assert_eq!(cancel, TextInputOutcome::Cancel);
         assert!(ti.preedit.is_empty());

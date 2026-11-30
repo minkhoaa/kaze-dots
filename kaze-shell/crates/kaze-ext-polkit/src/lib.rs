@@ -105,7 +105,7 @@ impl PolkitExtension {
             .filter(|s| !s.submitting && s.request.identities.len() > 1)
         {
             sess.selected_identity = (sess.selected_identity + 1) % sess.request.identities.len();
-            sess.prompt = t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).into();
+            sess.prompt = t(I18nKey::LockPasswordPlaceholder).into();
             sess.echo = false;
             sess.error = None;
             self.input.clear();
@@ -132,7 +132,6 @@ impl PolkitExtension {
         let surface_alt = colors.surface_container_color();
         let border = colors.surface_variant_color();
         let on_accent = colors.on_primary_color();
-        let loc = state.locale;
         let w = PANEL_W as f32;
         let h = PANEL_H as f32;
 
@@ -141,7 +140,7 @@ impl PolkitExtension {
 
         commands.push(PaintCmd::RichText {
             rect: Rect::new(22.0, 18.0, w - 44.0, 28.0),
-            text: t(loc, I18nKey::PolkitAuthenticate).to_string(),
+            text: t(I18nKey::PolkitAuthenticate).to_string(),
             color: fg,
             size: 17.0,
             bold: true,
@@ -167,9 +166,9 @@ impl PolkitExtension {
         let user = Self::current_user(sess);
         let id_label = match user {
             Some(user) if sess.request.identities.len() > 1 => {
-                format!("{user}  ▾  ({})", sess.request.action_id)
+                format!("{user} > ({})", sess.request.action_id)
             }
-            Some(user) => format!("{user}  •  {}", sess.request.action_id),
+            Some(user) => format!("{user} - {}", sess.request.action_id),
             None => sess.request.action_id.clone(),
         };
         let id_rect = Rect::new(22.0, 96.0, w - 44.0, 26.0);
@@ -224,7 +223,7 @@ impl PolkitExtension {
             cursor_byte,
             selection: None,
             placeholder: if sess.submitting {
-                t(loc, I18nKey::LockUnlocking).to_string()
+                t(I18nKey::LockUnlocking).to_string()
             } else {
                 sess.prompt.clone()
             },
@@ -263,7 +262,7 @@ impl PolkitExtension {
         });
         commands.push(PaintCmd::RichText {
             rect: cancel_rect,
-            text: t(loc, I18nKey::PolkitCancel).to_string(),
+            text: t(I18nKey::PolkitCancel).to_string(),
             color: fg,
             size: 13.0,
             bold: true,
@@ -284,7 +283,7 @@ impl PolkitExtension {
         });
         commands.push(PaintCmd::RichText {
             rect: ok_rect,
-            text: t(loc, I18nKey::PolkitAuthenticate).to_string(),
+            text: t(I18nKey::PolkitAuthenticate).to_string(),
             color: if user.is_some() { on_accent } else { muted },
             size: 13.0,
             bold: true,
@@ -348,7 +347,7 @@ impl KazeExtension for PolkitExtension {
                     prompt: if req.identities.is_empty() {
                         String::new()
                     } else {
-                        t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).into()
+                        t(I18nKey::LockPasswordPlaceholder).into()
                     },
                     echo: false,
                     error: req
@@ -378,7 +377,7 @@ impl KazeExtension for PolkitExtension {
                 if let Some(ref mut a) = self.active {
                     if &a.request.cookie == cookie {
                         a.prompt = if prompt.is_empty() {
-                            t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).into()
+                            t(I18nKey::LockPasswordPlaceholder).into()
                         } else {
                             prompt.clone()
                         };
@@ -411,10 +410,9 @@ impl KazeExtension for PolkitExtension {
                         // Wrong password or helper error: keep modal open for retry with clear error.
                         a.submitting = false;
                         a.echo = false;
-                        a.prompt = t(ctx.state.locale, I18nKey::LockPasswordPlaceholder).into();
+                        a.prompt = t(I18nKey::LockPasswordPlaceholder).into();
                         if a.error.is_none() {
-                            a.error =
-                                Some(t(ctx.state.locale, I18nKey::LockWrongPassword).to_string());
+                            a.error = Some(t(I18nKey::LockWrongPassword).to_string());
                         }
                         self.input.clear();
                         self.rebuild(ctx.state);
@@ -466,11 +464,7 @@ impl KazeExtension for PolkitExtension {
             SystemEvent::SurfaceClosed { surface_id } if surface_id == SURFACE_ID => {
                 self.cancel_active(ctx)
             }
-            SystemEvent::ConfigReloaded
-            | SystemEvent::ThemeChanged(_)
-            | SystemEvent::LocaleChanged(_)
-                if self.active.is_some() =>
-            {
+            SystemEvent::ConfigReloaded | SystemEvent::ThemeChanged(_) if self.active.is_some() => {
                 self.rebuild(ctx.state);
                 DirtyFlags::POLKIT
             }

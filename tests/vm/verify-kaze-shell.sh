@@ -281,11 +281,12 @@ echo "$inspect_json" | grep -Fq '"animating_surfaces": 0'
 kaze-shell doctor
 kaze-doctor
 test "$(kaze-shell msg locale-status)" = en
-kaze-shell msg config-set general.locale '"vi"' >/dev/null
-test "$(kaze-shell msg locale-status)" = vi
-kaze-shell msg config-unset general.locale >/dev/null
+if kaze-shell msg locale-set vi >/dev/null 2>&1 || kaze-shell msg config-set general.locale '"vi"' >/dev/null 2>&1; then
+    echo 'FAIL: language change should be rejected' >&2
+    exit 1
+fi
 test "$(kaze-shell msg locale-status)" = en
-echo "    [PASS] Gate 2: zero Noctalia/helpers, single kaze-shell unit active, diagnostics and language override"
+echo "    [PASS] Gate 2: zero Noctalia/helpers, single kaze-shell unit active, diagnostics and English UI"
 
 # --- Gate 3: Animation Zero-Idle & Leak Gate (20x layout-next + 50x island-toggle + 30x cc-toggle) ---
 # Warm up once so lazy font/surface pools stabilize before leak measurement
@@ -696,12 +697,13 @@ set -e
 trap 'rc=$?; echo "FAIL at guest line $LINENO (rc=$rc): $BASH_COMMAND" >&2; cat /tmp/mock_mpris.log /tmp/mock_sni.log 2>/dev/null || true' ERR
 test "$rc_bad" -eq 2
 
-printf '󰍹  Extend Right\n󰈈  Tiếng Việt 🚀\n' | kaze-shell dmenu --prompt "Display > " > /tmp/kaze-dmenu.out &
+unicode_label=$'Ti\u1ebfng Vi\u1ec7t \U0001f680'
+printf 'Extend Right\n%s\n' "$unicode_label" | kaze-shell dmenu --prompt "Display > " > /tmp/kaze-dmenu.out &
 dm_pid=$!
 wait_layer_present "kaze-launcher"
-kaze-shell msg launcher-accept "Tiếng Việt" >/dev/null
+kaze-shell msg launcher-accept "${unicode_label% *}" >/dev/null
 wait "$dm_pid"
-test "$(cat /tmp/kaze-dmenu.out)" = "󰈈  Tiếng Việt 🚀"
+test "$(< /tmp/kaze-dmenu.out)" = "$unicode_label"
 wait_layer_absent "kaze-launcher"
 rm -f /tmp/kaze-dmenu.out
 
@@ -722,11 +724,12 @@ kaze-shell msg launcher-close >/dev/null
 wait_layer_absent "kaze-launcher"
 kaze-shell msg launcher-open '/emoji fire' >/dev/null
 wait_layer_present "kaze-launcher"
-sleep 0.3
-kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-emoji.png >/dev/null
-kaze-shell msg launcher-accept '/emoji lua chay' >/dev/null
+if kaze-shell msg launcher-accept >/dev/null 2>&1; then
+    echo 'FAIL: built-in emoji picker should not return results' >&2
+    exit 1
+fi
+kaze-shell msg launcher-close >/dev/null
 wait_layer_absent "kaze-launcher"
-test "$(wl-paste -n)" = "$(printf '\U0001f525')"
 kaze-shell msg launcher-toggle >/dev/null
 wait_layer_present "kaze-launcher"
 kaze-shell msg launcher-accept "Kaze VM Detach Probe" >/dev/null
@@ -1044,7 +1047,7 @@ if [[ -n "$screenshot_out" ]]; then
     if [[ -z $stage ]]; then
         principal=shot-01-omarchy.png
         shots=(shot-02-island-collapsed.png shot-02-island-notch.png shot-02-dock.png)
-        gallery=(shot-notifications.png shot-clipboard.png shot-session.png shot-launcher.png shot-emoji.png shot-switcher.png shot-cc-sysmon.png shot-cc-calendar.png)
+        gallery=(shot-notifications.png shot-clipboard.png shot-session.png shot-launcher.png shot-switcher.png shot-cc-sysmon.png shot-cc-calendar.png)
         if (( smoke_status == 0 )); then
             shots+=("${gallery[@]}")
             gallery=()

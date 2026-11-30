@@ -85,7 +85,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             assert_true(full_ok, "full --dry-run exit 0")
             for _, pkg in ipairs({
                 "wf-recorder", "ffmpeg",
-                "thunar", "adw-gtk-theme", "yazi", "zathura", "zathura-pdf-poppler", "fcitx5", "fcitx5-bamboo",
+                "thunar", "adw-gtk-theme", "yazi", "zathura", "zathura-pdf-poppler", "fcitx5",
                 "fzf", "zoxide", "eza", "bat", "ripgrep", "fd", "starship", "wl-mirror",
             }) do
                 assert_contains(full_out, "  " .. pkg .. "\n", "full includes " .. pkg)
@@ -414,7 +414,7 @@ if [ "${ORPHAN_NOC:-0}" = 1 ]; then printf '  299 noctalia /usr/bin/noctalia\n';
         assert_eq(wss[1].id, 1)
         assert_eq(#wss[1].apps, 2)
         assert_eq(display.format_workspace_entry(wss[1]), "WS 1  [firefox, foot]  (on eDP-1)")
-        assert_eq(display.format_workspace_entry(wss[1], 1), "★ WS 1  [firefox, foot]  (current, on eDP-1)")
+        assert_eq(display.format_workspace_entry(wss[1], 1), "WS 1  [firefox, foot]  (current, on eDP-1)")
         assert_eq(display.format_workspace_entry({ id = 2, monitor = "Virtual-2", windows = 0, apps = {} }, 1), "WS 2  [empty]  (on Virtual-2)")
         assert_eq(display.format_workspace_entry({ id = 9, windows = 0, apps = {} }), "WS 9  [new empty workspace]")
         assert_eq(display.format_workspace_brief(1, wss), "WS 1: firefox, foot")
@@ -869,9 +869,10 @@ fi
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " --menu >/dev/null 2>&1"))
             local menu_dump = assert(fs.read_file(home .. "/dmenu-items"))
             assert_contains(menu_dump, "Mirror Full Screen\n")
-            assert_contains(menu_dump, "Present Workspace…\n")
-            assert_contains(menu_dump, "Virtual Share (Meet / Discord 1080p)…\n")
-            assert_contains(menu_dump, "Extend / Layout…\n")
+            assert_contains(menu_dump, "Present Workspace...\n")
+            assert_contains(menu_dump, "Virtual Share (Meet / Discord 1080p)...\n")
+            assert_contains(menu_dump, "Extend / Layout...\n")
+            assert_true(not menu_dump:find("[\128-\255]"), "built-in display labels are ASCII")
             assert_true(not menu_dump:find("Share Window", 1, true), "menu must omit Share Window / Region")
             assert_true(not menu_dump:find("Laptop Only", 1, true), "top menu keeps Laptop Only inside Layout submenu")
             assert_true(not menu_dump:find("External Only", 1, true), "top menu keeps External Only inside Layout submenu")
@@ -883,13 +884,13 @@ fi
             fs.write_atomic(home .. "/dmenu-all", "")
             fs.write_atomic(home .. "/hypr-calls", "")
             os.remove(home .. "/dmenu-seq")
-            assert_true(os.execute(cli_env .. " TEST_DMENU_SELECT='Extend / Layout…' TEST_DMENU_SELECT_2='Extend Right' " .. kdisplay .. " --menu >/dev/null 2>&1"))
+            assert_true(os.execute(cli_env .. " TEST_DMENU_SELECT='Extend / Layout...' TEST_DMENU_SELECT_2='Extend Right' " .. kdisplay .. " --menu >/dev/null 2>&1"))
             local ext_sub = assert(fs.read_file(home .. "/dmenu-items"))
-            assert_contains(ext_sub, "Extend Right  (eDP-1 → HDMI-A-1)")
-            assert_contains(ext_sub, "Extend Left   (HDMI-A-1 ← eDP-1)")
-            assert_contains(ext_sub, "Extend Above  (HDMI-A-1 ↑ eDP-1)")
+            assert_contains(ext_sub, "Extend Right (HDMI-A-1 to the right of eDP-1)")
+            assert_contains(ext_sub, "Extend Left (HDMI-A-1 to the left of eDP-1)")
+            assert_contains(ext_sub, "Extend Above (HDMI-A-1 above eDP-1)")
             assert_contains(ext_sub, "External Only (HDMI-A-1)")
-            assert_contains(ext_sub, "Laptop Only   (eDP-1)")
+            assert_contains(ext_sub, "Laptop Only (eDP-1)")
             assert_contains(ext_sub, "Auto Reset All Monitors")
             assert_contains(assert(fs.read_file(home .. "/hypr-calls")), 'position = "auto-right"')
 
@@ -897,7 +898,7 @@ fi
             fs.write_atomic(home .. "/hypr-calls", "")
             os.remove(home .. "/dmenu-seq")
             os.remove(home .. "/dmenu-seq-2")
-            assert_true(os.execute(cli_env .. " TEST_DMENU_SELECT='Extend / Layout…' TEST_DMENU_SELECT_2='External Only' TEST_DMENU_SELECT_3='Keep External Only' " .. kdisplay .. " --menu >/dev/null 2>&1"))
+            assert_true(os.execute(cli_env .. " TEST_DMENU_SELECT='Extend / Layout...' TEST_DMENU_SELECT_2='External Only' TEST_DMENU_SELECT_3='Keep External Only' " .. kdisplay .. " --menu >/dev/null 2>&1"))
             assert_contains(assert(fs.read_file(home .. "/hypr-calls")), 'output = "eDP-1", disabled = true')
             local ext_conf_items = assert(fs.read_file(home .. "/dmenu-items"))
             local p_rev = assert(ext_conf_items:find("Revert to Laptop (eDP-1)", 1, true))
@@ -907,18 +908,17 @@ fi
             fs.write_atomic(home .. "/hypr-calls", "")
             os.remove(home .. "/dmenu-seq")
             os.remove(home .. "/dmenu-seq-2")
-            assert_true(os.execute(cli_env .. " TEST_DMENU_SELECT='Extend / Layout…' TEST_DMENU_SELECT_2='Laptop Only' " .. kdisplay .. " --menu >/dev/null 2>&1"))
+            assert_true(os.execute(cli_env .. " TEST_DMENU_SELECT='Extend / Layout...' TEST_DMENU_SELECT_2='Laptop Only' " .. kdisplay .. " --menu >/dev/null 2>&1"))
             assert_contains(assert(fs.read_file(home .. "/hypr-calls")), 'output = "HDMI-A-1", disabled = true')
 
-            -- Present Workspace... opens ascending picker (WS 1 -> WS 2 -> ★ WS 3 -> New clean) and presents WS 3
             fs.write_atomic(home .. "/dmenu-all", "")
             fs.write_atomic(home .. "/noc-calls", "")
             os.remove(home .. "/dmenu-seq")
-            assert_true(os.execute(cli_env .. " TEST_DND=off TEST_DMENU_SELECT='Present Workspace…' TEST_DMENU_SELECT_2='★ WS 3' " .. kdisplay .. " --menu >/dev/null 2>&1"))
+            assert_true(os.execute(cli_env .. " TEST_DND=off TEST_DMENU_SELECT='Present Workspace...' TEST_DMENU_SELECT_2='WS 3' " .. kdisplay .. " --menu >/dev/null 2>&1"))
             local picker_dump = assert(fs.read_file(home .. "/dmenu-items"))
             local p_ws1 = assert(picker_dump:find("WS 1  [foot]  (on eDP-1)", 1, true))
             local p_ws2 = assert(picker_dump:find("WS 2  [empty]  (on HDMI-A-1)", 1, true))
-            local p_ws3 = assert(picker_dump:find("★ WS 3  [chromium, nvim]  (current, on eDP-1)", 1, true))
+            local p_ws3 = assert(picker_dump:find("WS 3  [chromium, nvim]  (current, on eDP-1)", 1, true))
             local p_new = assert(picker_dump:find("New clean workspace (WS ", 1, true))
             assert_true(p_ws1 < p_ws2 and p_ws2 < p_ws3 and p_ws3 < p_new, "picker must sort strictly ascending 1 -> 2 -> 3 -> new")
             local m_st = json.decode(assert(fs.read_file(runtime .. "/kaze/display-state.json")))
@@ -954,7 +954,7 @@ fi
             os.remove(home .. "/dmenu-seq")
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " --menu >/dev/null 2>&1"))
             local single_menu = assert(fs.read_file(home .. "/dmenu-items"))
-            assert_contains(single_menu, "Virtual Share (Meet / Discord 1080p)…")
+            assert_contains(single_menu, "Virtual Share (Meet / Discord 1080p)...")
             assert_contains(single_menu, "Auto Reset Monitors")
 
             -- 9. toggle-control, toggle-preview, and toggle-window-share during HDMI present mode
@@ -1004,7 +1004,7 @@ fi
             -- Menu shows Back to Private Laptop when control_on_laptop is active
             fs.write_atomic(home .. "/dmenu-items", "")
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " --menu >/dev/null 2>&1"))
-            assert_contains(assert(fs.read_file(home .. "/dmenu-items")), "Back to Private Laptop (return WS 3 → HDMI-A-1)")
+            assert_contains(assert(fs.read_file(home .. "/dmenu-items")), "Back to Private Laptop (return WS 3 to HDMI-A-1)")
 
             -- toggle-control exit: reloads to clear mirror, re-hides bar, returns WS 3 to HDMI-A-1, restores WS 1
             fs.write_atomic(home .. "/hypr-calls", "")
@@ -1377,7 +1377,7 @@ fi
             return table.concat(list, "\n"), #list
         end
 
-        for _, prof in ipairs({ { name = "minimal", count = 26 }, { name = "full", count = 51 } }) do
+        for _, prof in ipairs({ { name = "minimal", count = 26 }, { name = "full", count = 50 } }) do
             local p_out, p_ok = read_all(pkg_script .. " --profile " .. prof.name .. " --dry-run 2>&1")
             local i_out, i_ok = read_all(inst_script .. " --profile " .. prof.name .. " --dry-run 2>&1")
             assert_true(p_ok, "install-packages.sh --dry-run failed for " .. prof.name .. ": " .. p_out)
@@ -1665,7 +1665,7 @@ Include = /etc/pacman.d/mirror*
         local _, eff1 = mirror_tui.reduce(tstate, { type = "key", key = "1" })
         assert_eq(tstate.screen, "progress")
         assert_eq(eff1.kind, "start_scan")
-        mirror_tui.reduce(tstate, { type = "progress", pct = 50, phase = "Phase 2A", log_line = "fast.example: 420 Mbps" })
+        mirror_tui.reduce(tstate, { type = "progress", pct = 50, phase = "Phase 2A" })
         -- Guard against malformed non-numeric pct (regression for Stage 3 table-vs-number crash)
         mirror_tui.reduce(tstate, { type = "progress", pct = { phase = "bad", pct = 80 }, phase = "Stage 3" })
         assert_eq(tstate.progress.pct, 50)
@@ -1709,7 +1709,7 @@ Include = /etc/pacman.d/mirror*
             raw_groups = {},
             pd_result = { ok = true, current_pd = 5, recommended_pd = 8, best_mbps = 500, changed = true, results = { { pd = 8, mbps = 500 } } },
         })
-        local _, auto_frame = mirror_tui.render(auto_state, { cols = 100, rows = 32 }, { no_color = true, ascii_only = true })
+        local _, auto_frame = mirror_tui.render(auto_state, { cols = 100, rows = 32 }, { no_color = true })
         assert_contains(auto_frame, "v 3 Results")
         assert_contains(auto_frame, "v 4 Applied")
         assert_contains(auto_frame, "[1:ParallelDL*]")
@@ -1725,24 +1725,24 @@ Include = /etc/pacman.d/mirror*
             type = "scan_complete",
             auto_applied = false,
             auto_done = true,
-            msg = "Scan complete — already optimal (no file changes needed).",
+            msg = "Scan complete; already optimal (no file changes needed).",
             kind = "ok",
             raw_groups = {},
             pd_result = { ok = true, current_pd = 5, recommended_pd = 5, best_mbps = 500, changed = false, results = { { pd = 5, mbps = 500 } } },
         })
-        local _, opt_frame = mirror_tui.render(opt_state, { cols = 100, rows = 32 }, { no_color = true, ascii_only = true })
+        local _, opt_frame = mirror_tui.render(opt_state, { cols = 100, rows = 32 }, { no_color = true })
         assert_contains(opt_frame, "v 4 Up-to-date")
 
         local dry_state = mirror_tui.initial_state({ groups = {} })
         mirror_tui.reduce(dry_state, {
             type = "scan_complete",
             sudo_skipped = true,
-            msg = "Dry-run complete (sudo skipped — no system files modified).",
+            msg = "Dry-run complete (sudo skipped; no system files modified).",
             kind = "warn",
             raw_groups = {},
             pd_result = { ok = true, current_pd = 5, recommended_pd = 8, best_mbps = 500, changed = true, results = { { pd = 8, mbps = 500 } } },
         })
-        local _, dry_frame = mirror_tui.render(dry_state, { cols = 100, rows = 32 }, { no_color = true, ascii_only = true })
+        local _, dry_frame = mirror_tui.render(dry_state, { cols = 100, rows = 32 }, { no_color = true })
         assert_contains(dry_frame, "o 4 Dry-run")
         assert_contains(dry_frame, "sudo skipped")
         -- Pressing 'f' re-ranks in memory immediately without re-probing!
@@ -1756,18 +1756,19 @@ Include = /etc/pacman.d/mirror*
 
         -- Render invariant checks across all 3 breakpoints (wide, medium, compact)
         for _, dim in ipairs({ { cols = 140, rows = 42 }, { cols = 84, rows = 30 }, { cols = 64, rows = 24 } }) do
-            local flushed, raw_frame = mirror_tui.render(tstate, dim, { no_color = false, ascii_only = false })
+            local flushed, raw_frame = mirror_tui.render(tstate, dim, { no_color = false })
             assert_contains(flushed, "\27[?2026h\27[H")
             assert_contains(flushed, "\27[J\27[?2026l")
             assert_true(not raw_frame:find("\27%[38;") and not raw_frame:find("\27%[48;"), "16-color ANSI only (no 24-bit/256)")
             local expected_w = nil
             for line in raw_frame:gmatch("[^\n]+") do
                 local w = mirror_tui.display_width(line)
-                if not expected_w then expected_w = w else assert_eq(w, expected_w, "exact UTF-8 box width alignment") end
+                if not expected_w then expected_w = w else assert_eq(w, expected_w, "exact box width alignment") end
             end
-            local _, plain_ascii = mirror_tui.render(tstate, dim, { no_color = true, ascii_only = true })
+            local _, plain_ascii = mirror_tui.render(tstate, dim, { no_color = true })
             assert_true(not plain_ascii:find("\27%["), "NO_COLOR has zero ANSI escapes")
-            assert_true(not plain_ascii:find("[\128-\255]"), "ASCII fallback has zero non-ASCII bytes")
+            assert_true(not raw_frame:find("[\128-\255]"), "styled TUI uses ASCII")
+            assert_true(not plain_ascii:find("[\128-\255]"), "plain TUI uses ASCII")
         end
 
         -- 9. End-to-end CLI tests in isolated --test-root: atomic commit, symlink/db.lck refusal, rollback & double-rollback, --menu, --tui-window
@@ -1982,7 +1983,7 @@ elif [ "$1" = "-j" ] && [ "$2" = "activewindow" ]; then printf '{}\n'; fi
         if not ok_test then error(err_test, 0) end
     end)
 
-    test("install.sh: conflict detection, system setup, DM (ly/greetd), opt-in AUR, ANSI-clean logging & kaze-doctor", function()
+    test("install.sh: conflict detection, system setup, DM (ly/greetd), opt-in AUR and the terminal health report", function()
         local tmp = make_tmp_dir()
         local ok_test, err_test = pcall(function()
             local stub_bin = tmp .. "/bin"
@@ -2121,7 +2122,6 @@ exit 0
             assert_contains(snap_fail_out, "--snapshot")
             assert_true(not fs.file_exists(home .. "/pacman-calls"), "failed --snapshot must not run pacman -Syu")
 
-            -- 2. --yes --replace-conflicts + --dm ly + --aur yay-bin runs atomic pacman --ask=4 (zero -Rdd), Snapper pre/post, system-changes.env, logs cleanly
             local ok_out, ok_st = read_all(env .. " KAZE_SNAPPER_CONFIG=" .. q(snapper_cfg) .. " TEST_PACMAN_QQ='pulseaudio\nxdg-desktop-portal-wlr\ndunst' " .. installer .. " --profile minimal --dm ly --aur yay-bin --replace-conflicts --yes 2>&1")
             assert_true(ok_st, "full stubbed install failed:\n" .. ok_out)
 
@@ -2183,13 +2183,8 @@ exit 0
             assert_contains(rb_sys, "systemctl disable bluetooth.service\n")
             assert_eq(fs.read_file(home .. "/pacman-calls"), pac_before_rb, "rollback --system must never auto-remove packages")
 
-            -- Log file exists, is ANSI-free, and includes kaze-doctor --offline output
-            local log_path = assert(fs.capture("ls -1 " .. q(state .. "/kaze") .. "/install-*.log 2>/dev/null | head -n1")):gsub("\n$", "")
-            assert_true(log_path ~= "", "install log file must be created")
-            local log_txt = assert(fs.read_file(log_path))
-            assert_true(not log_txt:find("\27%["), "install log must have zero ANSI CSI escapes")
-            assert_contains(log_txt, "Doctor summary:")
-            assert_contains(log_txt, "sudo pacman -Rns xdg-desktop-portal-wlr dunst")
+            assert_contains(ok_out, "Doctor summary:")
+            assert_contains(ok_out, "sudo pacman -Rns xdg-desktop-portal-wlr dunst")
 
             -- 3. Existing network stack (systemd-networkd) skips NetworkManager.service; existing DM (sddm) refuses overwrite; --no-snapshot skips snapper
             fs.write_atomic(home .. "/systemctl-calls", "")

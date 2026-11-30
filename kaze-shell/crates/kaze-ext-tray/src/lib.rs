@@ -261,7 +261,7 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
             });
         }
         let label = if item.toggle_state == 1 {
-            format!("✓ {}", item.label)
+            format!("[x] {}", item.label)
         } else {
             item.label.clone()
         };

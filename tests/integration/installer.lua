@@ -200,7 +200,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         "wf-recorder", "ffmpeg", "wl-mirror",
         "thunar", "adw-gtk-theme", "papirus-icon-theme", "xdg-user-dirs",
         "yazi", "imv", "zathura", "zathura-pdf-poppler", "gnome-keyring",
-        "fcitx5", "fcitx5-bamboo", "fcitx5-gtk", "noto-fonts",
+        "fcitx5", "fcitx5-gtk", "noto-fonts",
         "noto-fonts-emoji", "fzf", "zoxide", "eza", "bat", "ripgrep", "fd",
         "starship", "fastfetch",
     }
@@ -1422,7 +1422,7 @@ exit 0
             end)
         end)
 
-        test("bb.pkg.full_manifest_exact_55", function()
+        test("bb.pkg.full_manifest_exact", function()
             with_sandbox({}, function(sb)
                 for _, args in ipairs({
                     { "--profile", "full", "--dry-run" },
@@ -1639,7 +1639,7 @@ exit 0
                             assert_no_bare_pacman_S(r.combined, ctx)
                             assert_contains(r.combined, prof, ctx .. " mentions profile")
                             assert_contains(r.combined, "pacman -Syu --needed", ctx .. " prints pacman -Syu --needed")
-                            assert_contains(r.combined, "install-", ctx .. " mentions install log path")
+                            assert_true(not r.combined:find("Install log:", 1, true), ctx .. " does not advertise log files")
 
                             local expected = {}
                             for i = 1, #base_pkgs do expected[#expected + 1] = base_pkgs[i] end
@@ -2978,7 +2978,7 @@ exit 0
         -- DOMAIN 9: Logging, Keepalive, Post-Install Doctor, Audio Matrix & PTY TUI
         -- =====================================================================
 
-        test("bb.log.sanitized_utf8_c_and_spaces", function()
+        test("bb.install.no_log_files_and_paths_with_spaces", function()
             for _, locale in ipairs({ "C", "en_US.UTF-8" }) do
                 with_sandbox({
                     home_rel = "my home",
@@ -2990,18 +2990,13 @@ exit 0
                     local r = sb:run({ INSTALL_SH, "--skip-packages", "--yes" }, {
                         env = { LC_ALL = locale, LANG = locale, NO_COLOR = false, TERM = "xterm-256color" },
                     })
-                    assert_eq(r.rc, 0, "logged install with spaces (" .. locale .. ") exit 0: " .. r.combined)
+                    assert_eq(r.rc, 0, "install with spaces (" .. locale .. ") exit 0: " .. r.combined)
                     assert_true(path_exists(sb.xdg_config .. "/hypr/hyprland.lua"), "dotfiles deployed into spaced XDG_CONFIG_HOME")
-                    local log_path = trim(capture_sh(
-                        "find " .. sh_quote(sb.xdg_state .. "/kaze") .. " -maxdepth 1 -type f -name 'install-*.log' 2>/dev/null | head -n1"
+                    local found = trim(capture_sh(
+                        "find " .. sh_quote(sb.xdg_state .. "/kaze") .. " -maxdepth 1 -type f -name 'install-*.log' 2>/dev/null || true"
                     ))
-                    assert_true(log_path ~= "", "created install-*.log in path with spaces (" .. locale .. ")")
-                    local log_data = read_file(log_path) or ""
-                    assert_true(#log_data > 50, "log file is non-empty")
-                    assert_true(not log_data:find("\27%[", 1, false), "log MUST contain ZERO ANSI CSI escapes (" .. locale .. ")")
-                    assert_true(not log_data:find("\27%]", 1, false), "log MUST contain ZERO ANSI OSC escapes (" .. locale .. ")")
-                    assert_true(not log_data:find("\r", 1, true), "log MUST contain ZERO \\r characters (" .. locale .. ")")
-                    assert_contains(log_data, "Doctor summary:", "log contains Doctor summary:")
+                    assert_eq(found, "", "default install must not write log files (" .. locale .. ")")
+                    assert_contains(r.combined, "Doctor summary:", "health report is still printed")
                 end)
             end
 
@@ -3433,7 +3428,8 @@ finally:
                         "80x24 Review screen exceeded 24 rows (used=" .. tostring(used_rows) .. "):\n" .. viewport
                     )
                     -- Confirm Review screen top title, dense sections, and bottom footer ALL fit inside 24 rows
-                    assert_contains(viewport, "KAZE", "Top title bar must NOT be scrolled/clipped off row 1")
+                    assert_contains(viewport, "Kaze installer", "Top title bar must not scroll off row 1")
+                    assert_true(not viewport:find("[\128-\255]"), "Installer uses plain ASCII")
                     assert_contains(viewport, "Review", "Review header visible inside 24 rows")
                     assert_contains(viewport, "greetd", "DM selection visible inside 24 rows")
                     assert_contains(viewport, "yay-bin", "AUR selection visible inside 24 rows")

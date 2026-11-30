@@ -71,7 +71,7 @@ fn material_roles_render_with_all_color_formats_and_validate_expressions() {
             "{source}"
         );
     }
-    palette.dark.primary = "aé123".into();
+    palette.dark.primary = "a\u{e9}123".into();
     assert!(render_template("{{primary.hex}}", &palette, ThemeMode::Dark).is_err());
 }
 

@@ -72,7 +72,7 @@ Options:
   --tui                    Launch interactive TUI (upfront sudo + auto-apply; add --dry-run to preview)
   --tui-window             Open/focus/toggle floating kaze-mirror-tui Foot window
   --auto-run MODE          Auto-start TUI action (fast-dry|deep-dry|bench|rollback)
-  --json                   Emit structured JSON report to stdout (logs to stderr)
+  --json                   Emit structured JSON report to stdout
   --force                  Bypass 10% improvement hysteresis (or external-edit guard)
   --pacman-conf PATH       Override /etc/pacman.conf path (testing)
   -h, --help               Show this help message
@@ -1462,9 +1462,7 @@ local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_r
         if on_progress then
             on_progress(
                 78 + r * 2,
-                string.format("Stage 3: Pre-baseline pacman -Sw (%d/%d)", r, rounds),
-                nil,
-                string.format("Stage 3: pre-baseline round %d/%d (PD=%d)", r, rounds, cur_pd)
+                string.format("Stage 3: Pre-baseline pacman -Sw (%d/%d)", r, rounds)
             )
         end
         local ok, dt, bytes, cnt = run_pacman_trial("pre_" .. r, cur_pd, nil, false)
@@ -1493,9 +1491,6 @@ local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_r
     local samples_by_pd = {}
     for _, pd in ipairs(candidates) do samples_by_pd[pd] = {} end
 
-    log("\n[Bench] ParallelDownloads A/B: %d real pkgs (%.1f MiB, startup=%.2fs), candidates={%s}",
-        #batch, expected_bytes / (1024 * 1024), t_startup, table.concat(candidates, ", "))
-
     local step_i, total_steps = 0, rounds * #candidates
     for r = 1, rounds do
         local order = {}
@@ -1516,15 +1511,7 @@ local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_r
                 local net_dt = math.max(0.05, dt - t_startup)
                 local mbps = (bytes * 8.0) / (net_dt * 1e6)
                 samples_by_pd[pd][#samples_by_pd[pd] + 1] = mbps
-                log("  round %d | PD=%-2d -> %.1f Mbps net (%.2fs wall)", r, pd, mbps, dt)
-                if on_progress then
-                    on_progress(bench_pct, bench_phase, nil, string.format("PD=%-2d (round %d/%d): %.1f Mbps", pd, r, rounds, mbps))
-                end
-            else
-                log("  round %d | PD=%-2d -> failed", r, pd)
-                if on_progress then
-                    on_progress(bench_pct, bench_phase, nil, string.format("PD=%-2d (round %d/%d): failed", pd, r, rounds))
-                end
+
             end
         end
     end
@@ -1680,22 +1667,14 @@ local function execute_scan(scan_opts, on_progress)
         group_status[i] = { name = grp.basename, state = "pending", detail = "" }
     end
 
-    local function emit_prog(pct, phase, leaders, log_line)
+    local function emit_prog(pct, phase, leaders)
         if not on_progress then return end
-        if type(pct) == "table" then
-            local evt = pct
-            pct = evt.pct
-            phase = evt.phase
-            leaders = evt.leaders
-            log_line = evt.log_line
-        end
         on_progress({
             pct = pct,
             phase = phase,
             elapsed = monotonic_now() - t_start,
             group_status = group_status,
             leaders = leaders,
-            log_line = log_line,
         })
     end
 
@@ -1711,8 +1690,8 @@ local function execute_scan(scan_opts, on_progress)
             local base_pct = math.floor(((gi - 1) / n_groups) * (do_bench and 75 or 95))
             local span_pct = math.floor((1 / n_groups) * (do_bench and 75 or 95))
             group_status[gi].state = "active"
-            group_status[gi].detail = "fetching feed…"
-            emit_prog(base_pct + 1, grp.basename .. " — Fetching official HTTPS mirror feed…", nil, grp.basename .. ": fetching HTTPS mirror feed")
+            group_status[gi].detail = "Fetching feed"
+            emit_prog(base_pct + 1, grp.basename .. ": Fetching official HTTPS mirror feed")
 
             local current_text = fs.read_file(grp.path) or ""
             local cur_active, cur_commented = mirror.parse_mirrorlist_servers(current_text)
@@ -1722,7 +1701,6 @@ local function execute_scan(scan_opts, on_progress)
             local feed_urls = {}
             if grp.kind == "arch" and grp.base_arch == "x86_64" then
                 if arch_feed_cache == nil then
-                    log("[%s] Fetching official Arch HTTPS mirror feed...", grp.basename)
                     local raw = fetch_feed(mirror.ARCH_FEED_URL, ipv4_only)
                     arch_feed_cache = raw and mirror.parse_arch_feed(raw) or false
                 end
@@ -1733,7 +1711,6 @@ local function execute_scan(scan_opts, on_progress)
                 end
             elseif grp.kind == "cachyos" then
                 if cachy_feed_cache == nil then
-                    log("[%s] Fetching official CachyOS HTTPS mirror feed...", grp.basename)
                     cachy_feed_cache = fetch_feed(mirror.CACHYOS_FEED_URL, ipv4_only) or false
                 end
                 if cachy_feed_cache then
@@ -1744,48 +1721,40 @@ local function execute_scan(scan_opts, on_progress)
             end
 
             local candidates = mirror.merge_candidates(cur_active, feed_urls, pacnew_active, pacnew_commented, cur_commented)
-            log("[%s] Phase 1A: screening %d HTTPS mirrors (128 KiB, single curl -Z)...", grp.basename, #candidates)
-            emit_prog(base_pct + 2, grp.basename .. " — Phase 1A: 128 KiB screen", nil, grp.basename .. ": screening " .. #candidates .. " mirrors")
+            emit_prog(base_pct + 2, grp.basename .. ": Phase 1A: 128 KiB screen")
 
             local screened = screen_phase1a(work_dir, grp, candidates, ipv4_only, function(done_n, tot_n, val_n)
                 group_status[gi].detail = string.format("1A %d/%d (%d ok)", done_n, tot_n, val_n)
                 emit_prog(base_pct + math.floor((done_n / math.max(tot_n, 1)) * (span_pct * 0.25)),
-                    string.format("%s — Phase 1A (%d/%d)", grp.basename, done_n, tot_n))
+                    string.format("%s: Phase 1A (%d/%d)", grp.basename, done_n, tot_n))
             end)
 
             local wide_n = fast_mode and (grp.kind == "arch" and 12 or 8) or (grp.kind == "arch" and 24 or 12)
             local force_inc = {}
             if cur_active[1] then force_inc[#force_inc + 1] = cur_active[1] end
             if cur_active[2] then force_inc[#force_inc + 1] = cur_active[2] end
-            local wide_list, meta = mirror.filter_and_shortlist(screened, {
+            local wide_list = mirror.filter_and_shortlist(screened, {
                 shortlist = wide_n,
                 force_include = force_inc,
             })
 
-            log("[%s] Phase 1A: %d eligible (%d stale, %d size-outlier) -> wide shortlist %d",
-                grp.basename, meta.eligible_count or 0, meta.rejected_stale or 0, meta.rejected_size or 0, #wide_list)
-
             -- Fetch fresh <rep_repo>.db once & select real large stable packages
-            group_status[gi].detail = "selecting probe pkgs…"
+            group_status[gi].detail = "Selecting probe packages"
             emit_prog(base_pct + math.floor(span_pct * 0.25),
-                grp.basename .. " — Selecting real large probe packages…",
-                nil, grp.basename .. ": fetching " .. grp.representative_repo .. ".db")
+                grp.basename .. ": Selecting probe packages")
             local _, repo_pkgs = fetch_repo_db_and_packages(work_dir, grp, wide_list, ipv4_only)
             if repo_pkgs and #repo_pkgs > 0 then
                 pkgs_by_repo[grp.representative_repo] = repo_pkgs
             end
             local probe_pkgs = mirror.select_probe_packages(repo_pkgs or {})
             local p_single_1 = probe_pkgs.singles[1]
-            if p_single_1 then
-                log("[%s] Selected dynamic probe pkg: %s (%.1f MiB)", grp.basename, p_single_1.filename, p_single_1.csize / (1024 * 1024))
-            end
 
             -- Phase 1B: warm-up slice on real large package (sequential, 8 MiB / 4 MiB)
             local warm_scores = {}
             for wi, url in ipairs(wide_list) do
                 group_status[gi].detail = string.format("1B warmup %d/%d", wi, #wide_list)
                 emit_prog(base_pct + math.floor(span_pct * (0.25 + 0.20 * (wi / math.max(#wide_list, 1)))),
-                    string.format("%s — Phase 1B: warm-up (%d/%d)", grp.basename, wi, #wide_list))
+                    string.format("%s: Phase 1B: warm-up (%d/%d)", grp.basename, wi, #wide_list))
                 local ws = probe_warmup_pkg(work_dir, grp, url, p_single_1, warmup_bytes, ipv4_only)
                 if ws then
                     warm_scores[#warm_scores + 1] = { url = url, wire_mbps = ws.wire_mbps, ttfb_ms = ws.ttfb_ms }
@@ -1832,9 +1801,8 @@ local function execute_scan(scan_opts, on_progress)
                         table.sort(leaders, function(a, b) return a.mbps > b.mbps end)
                         while #leaders > 3 do leaders[#leaders] = nil end
                         emit_prog(base_pct + math.floor(span_pct * (0.45 + 0.35 * (p2a_step / p2a_total))),
-                            string.format("%s — Phase 2A: sustained (%d/%d)", grp.basename, p2a_step, p2a_total),
-                            leaders,
-                            string.format("%s: %.1f Mbps steady (%.0fms%s)", h, s.steady_mbps or s.mbps, s.ttfb_ms, s.burst_throttled and ", BURST" or ""))
+                            string.format("%s: Phase 2A: sustained (%d/%d)", grp.basename, p2a_step, p2a_total),
+                            leaders)
                     end
                 end
             end
@@ -1871,17 +1839,15 @@ local function execute_scan(scan_opts, on_progress)
                     if b4 then
                         multi_by_url[url][#multi_by_url[url] + 1] = b4
                         emit_prog(base_pct + math.floor(span_pct * (0.80 + 0.15 * (p2b_step / p2b_total))),
-                            string.format("%s — Phase 2B: 4x saturation (%d/%d)", grp.basename, p2b_step, p2b_total),
-                            nil, string.format("%s: 4x aggregate %.1f Mbps", mirror.canonical_host(url), b4))
+                            string.format("%s: Phase 2B: 4x saturation (%d/%d)", grp.basename, p2b_step, p2b_total))
                     end
                 end
             end
 
             -- Verify secondary repos (freshness + median size)
-            group_status[gi].detail = "verifying repos…"
+            group_status[gi].detail = "Verifying repositories"
             emit_prog(base_pct + math.floor(span_pct * 0.95),
-                grp.basename .. " — Verifying secondary repos…",
-                nil, grp.basename .. ": checking secondary repo freshness")
+                grp.basename .. ": Verifying secondary repositories")
             local sec_ok = verify_secondary_repos_batch(work_dir, grp, finalists, ipv4_only)
             local verified_deep = {}
             for url, runs in pairs(deep_by_url) do
@@ -2089,7 +2055,7 @@ if opts.tui then
                 return {
                     applied = false,
                     done = true,
-                    msg = "Scan complete — already optimal (no file changes needed).",
+                    msg = "Scan complete; already optimal (no file changes needed).",
                     kind = "ok",
                 }
             end
@@ -2098,7 +2064,7 @@ if opts.tui then
                 return { applied = false, msg = "Auto-apply plan failed: " .. tostring(plan_or_err), kind = "err" }
             end
             if #(plan_or_err.files or {}) == 0 then
-                return { applied = false, done = true, msg = "Scan complete — nothing to write.", kind = "ok" }
+                return { applied = false, done = true, msg = "Scan complete; nothing to write.", kind = "ok" }
             end
 
             local prompted = false

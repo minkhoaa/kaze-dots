@@ -7,8 +7,8 @@ use kaze_core::{
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub fn mask_password_bullets(input: &str) -> String {
-    "•".repeat(input.graphemes(true).count())
+pub fn mask_password(input: &str) -> String {
+    "*".repeat(input.graphemes(true).count())
 }
 
 pub struct AuthView<'a> {
@@ -132,7 +132,7 @@ pub fn paint_auth(commands: &mut Vec<PaintCmd>, view: AuthView<'_>) -> Rect {
         stroke_width: 1.5,
     });
     let masked = if view.input.password_mode {
-        mask_password_bullets(&view.input.text)
+        mask_password(&view.input.text)
     } else {
         view.input.text.clone()
     };
@@ -143,7 +143,6 @@ pub fn paint_auth(commands: &mut Vec<PaintCmd>, view: AuthView<'_>) -> Rect {
             .unwrap_or_default()
             .graphemes(true)
             .count()
-            * 3
     } else {
         view.input.cursor
     };

@@ -758,7 +758,9 @@ mod clipboard_pipe_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn clipboard_pipe_transfers_larger_than_one_buffer_without_truncation() {
         let (read, write) = std::io::pipe().expect("clipboard pipe");
-        let bytes = "Clipboard 👩\u{200d}💻\n".as_bytes().repeat(16_384);
+        let bytes = "Clipboard \u{1f469}\u{200d}\u{1f4bb}\n"
+            .as_bytes()
+            .repeat(16_384);
         let (received, ()) = tokio::join!(
             read_nonblocking_pipe_bounded(read.into(), bytes.len()),
             write_nonblocking_pipe(write.into(), &bytes),

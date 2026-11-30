@@ -15,7 +15,7 @@ pub fn validate_dimensions(width: u32, height: u32) -> Result<(), String> {
         || u64::from(width) * u64::from(height) * 4 > MAX_IMAGE_BYTES
     {
         return Err(format!(
-            "unsupported wallpaper dimensions: {width}×{height}"
+            "unsupported wallpaper dimensions: {width}x{height}"
         ));
     }
     Ok(())

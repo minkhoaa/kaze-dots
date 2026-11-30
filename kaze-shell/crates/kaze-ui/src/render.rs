@@ -531,7 +531,7 @@ impl RichTextEngine {
                 if idx == sel_end_orig {
                     d_sel_e = display.len();
                 }
-                display.push('•');
+                display.push('*');
             }
             if sel_start_orig == safe_cursor {
                 d_sel_s = display.len();
@@ -541,19 +541,18 @@ impl RichTextEngine {
             }
             pre_start_disp = display.len();
             for _ in preedit.chars() {
-                display.push('•');
+                display.push('*');
             }
             pre_end_disp = display.len();
-            let post_base = display.len();
             for (rel_idx, _) in text[safe_cursor..].char_indices() {
                 let orig = safe_cursor + rel_idx;
                 if orig == sel_start_orig {
-                    d_sel_s = post_base + rel_idx * '•'.len_utf8();
+                    d_sel_s = display.len();
                 }
                 if orig == sel_end_orig {
                     d_sel_e = display.len();
                 }
-                display.push('•');
+                display.push('*');
             }
             if sel_start_orig >= safe_cursor && sel_start_orig == text.len() {
                 d_sel_s = display.len();
@@ -1941,7 +1940,7 @@ impl Renderer {
         };
         let pixels = pixmap.data_mut();
         let mut prev = None;
-        for ch in text.chars().chain(suffix) {
+        for ch in text.chars().chain(suffix.chars()) {
             let id = scaled.glyph_id(ch);
             pen += kern(prev, id);
             prev = Some(id);
@@ -2046,13 +2045,18 @@ fn fit_label(
     width: f32,
     ellipsize: bool,
     advance: impl Fn(Option<char>, char) -> f32,
-) -> (&str, Option<char>, f32) {
+) -> (&str, &'static str, f32) {
     let mut previous = None;
     let mut total = 0.0;
-    let mut best = (0, advance(None, '…'));
+    let dots = if ellipsize {
+        advance(Some('.'), '.') * 2.0
+    } else {
+        0.0
+    };
+    let mut best = (0, f32::INFINITY);
     for (offset, ch) in text.char_indices() {
         if ellipsize {
-            let end = total + advance(previous, '…');
+            let end = total + advance(previous, '.') + dots;
             if end <= width {
                 best = (offset, end);
             }
@@ -2061,11 +2065,11 @@ fn fit_label(
         previous = Some(ch);
     }
     if !ellipsize || total <= width {
-        (text, None, total)
+        (text, "", total)
     } else if best.1 <= width {
-        (&text[..best.0], Some('…'), best.1)
+        (&text[..best.0], "...", best.1)
     } else {
-        ("", None, 0.0)
+        ("", "", 0.0)
     }
 }
 
@@ -2860,20 +2864,20 @@ mod tests {
     #[test]
     fn ui_label_uses_measured_advances_to_fit_ellipsis() {
         let advances = |previous, ch| match (previous, ch) {
-            (_, '…') => 5.0,
-            (Some('A'), 'V') => 6.0, // Kerning cancels two pixels of advance.
+            (Some('V'), '.') => 1.0,
+            (Some('A'), 'V') => 6.0,
             (_, 'W' | 'A' | 'V') => 8.0,
             _ => 2.0,
         };
         assert_eq!(
             fit_label("AVWWW", 19.0, true, advances),
-            ("AV", Some('…'), 19.0)
+            ("AV", "...", 19.0)
         );
         assert_eq!(
             fit_label("iiiiiii", 19.0, true, advances),
-            ("iiiiiii", None, 14.0)
+            ("iiiiiii", "", 14.0)
         );
-        assert_eq!(fit_label("WWWW", 4.0, true, advances), ("", None, 0.0));
+        assert_eq!(fit_label("WWWW", 4.0, true, advances), ("", "", 0.0));
         let mut renderer = Renderer::new("monospace");
         let spec = make_spec(vec![PaintCmd::UiText {
             rect: Rect::new(6.0, 4.0, 32.0, 16.0),
@@ -2925,7 +2929,7 @@ mod tests {
         let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
         let spec = make_spec(vec![PaintCmd::RichText {
             rect: Rect::new(8.0, 8.0, 224.0, 44.0),
-            text: "󰐕  Thông báo tiếng Việt ệ ơ ư đ 🔔✅".into(),
+            text: "Th\u{f4}ng b\u{e1}o ti\u{1ebf}ng Vi\u{1ec7}t \u{1ec7} \u{1a1} \u{1b0} \u{111} \u{1f514}\u{2705}".into(),
             color: Color::rgba(0xdc, 0xd7, 0xba, 0xff),
             size: 14.0,
             bold: false,
@@ -3030,9 +3034,9 @@ mod tests {
             buf
         };
         let tofu = draw("\u{fffd}\u{fffd}\u{fffd}");
-        let han = draw("漢字文");
-        let kana = draw("かな語");
-        let hangul = draw("안녕하세요");
+        let han = draw("\u{6f22}\u{5b57}\u{6587}");
+        let kana = draw("\u{304b}\u{306a}\u{8a9e}");
+        let hangul = draw("\u{c548}\u{b155}\u{d558}\u{c138}\u{c694}");
         for rendered in [&han, &kana, &hangul] {
             assert!(rendered
                 .as_chunks::<4>()
@@ -3041,7 +3045,7 @@ mod tests {
                 .any(|pixel| pixel[0] > 0x60));
             assert_ne!(*rendered, tofu);
         }
-        assert_ne!(han, draw("山水風"));
+        assert_ne!(han, draw("\u{5c71}\u{6c34}\u{98a8}"));
     }
 
     #[test]
@@ -3086,7 +3090,7 @@ mod tests {
                 },
                 PaintCmd::RichText {
                     rect: Rect::new(4.0, 30.0, 220.0, 26.0),
-                    text: "Tiếng Việt".into(),
+                    text: "Ti\u{1ebf}ng Vi\u{1ec7}t".into(),
                     color: Color::rgba(0xdc, 0xd7, 0xba, 0xff),
                     size: 14.0,
                     bold: false,
@@ -3112,8 +3116,8 @@ mod tests {
         let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
         let spec = make_spec(vec![PaintCmd::TextInputField {
             rect: Rect::new(8.0, 14.0, 224.0, 28.0),
-            text: "Xin chào مرحبا 👨\u{200d}👩\u{200d}👧\u{200d}👦 123".into(),
-            preedit: "đang".into(),
+            text: "Xin ch\u{e0}o \u{645}\u{631}\u{62d}\u{628}\u{627} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466} 123".into(),
+            preedit: "\u{111}ang".into(),
             cursor_byte: 4,
             selection: Some((0, 3)),
             placeholder: "Type...".into(),
@@ -3252,7 +3256,7 @@ mod tests {
         let pwd_y = mean_fg_y(
             PaintCmd::TextInputField {
                 rect: Rect::new(20.0, 10.0, 160.0, 40.0),
-                text: "••••••".into(),
+                text: "******".into(),
                 preedit: String::new(),
                 cursor_byte: 18,
                 selection: None,
@@ -3277,7 +3281,7 @@ mod tests {
         let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
         let ascii_spec = make_spec(vec![PaintCmd::RichText {
             rect: Rect::new(4.0, 4.0, 180.0, 28.0),
-            text: "dmenu item Việt".into(),
+            text: "dmenu item Vi\u{1ec7}t".into(),
             color: Color::rgba(255, 255, 255, 255),
             size: 13.0,
             bold: false,
@@ -3299,7 +3303,7 @@ mod tests {
 
         let intl_spec = make_spec(vec![PaintCmd::RichText {
             rect: Rect::new(4.0, 4.0, 180.0, 28.0),
-            text: "مرحبا 🚀".into(),
+            text: "\u{645}\u{631}\u{62d}\u{628}\u{627} \u{1f680}".into(),
             color: Color::rgba(255, 255, 255, 255),
             size: 13.0,
             bold: false,

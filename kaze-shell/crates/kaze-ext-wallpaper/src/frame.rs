@@ -406,7 +406,7 @@ mod tests {
             [("DP-1".into(), 3, 2, [0x3c, 0x2b, 0x1a, 255].repeat(6))]
         );
         for invalid in [
-            "color:#αβff",
+            "color:#\u{3b1}\u{3b2}ff",
             "color:#aabbccdd",
             "color:AABBCC",
             "color:#am0def",

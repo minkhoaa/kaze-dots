@@ -2,20 +2,14 @@
 
 `kaze-shell msg --help` lists the IPC commands without connecting to the shell.
 
-- The shell defaults to English even when the system locale differs. Set `[general].locale`
-  to `"vi"` to opt into Vietnamese or `""` to follow the system. Change the saved value in
-  Settings (`kaze-shell msg settings-open general:locale`) or with
-  `kaze-shell msg config-set general.locale '"en"'`.
-  `kaze-shell msg locale-set en` (or `vi`) changes only the running shell and survives
-  unrelated reloads. `locale-status` and `inspect` show the live locale.
-  Shell translations are compiled from the [English](../kaze-shell/crates/kaze-core/locales/en.tsv)
-  and [Vietnamese](../kaze-shell/crates/kaze-core/locales/vi.tsv) catalogs. The shell does not
-  translate app names, media metadata, notification text, or user input.
+- The shell, lock screen, and greeter use English regardless of the system locale.
+  The shell ignores legacy `[general].locale` settings without rewriting user files.
+  `locale-status` and `inspect` report `en`. App names, media metadata, notifications,
+  and user input retain their original Unicode text.
 - In the launcher, `Ctrl+G` (also `Tab`) switches between list and grid. Start a
-  query with `=` for arithmetic or a unit conversion (`= 10 km to mi`), `:smile`
-  or `/emoji` for emoji, `/pan` for shell panels, or `/wall` for wallpaper files.
-  Enter activates the selected result or copies the calculator result or emoji.
-  Emoji search matches aliases from both catalogs, but result labels use only the selected language.
+  query with `=` for arithmetic or a unit conversion (`= 10 km to mi`), `/pan` for
+  shell panels, or `/wall` for wallpaper files. Enter activates the selected result
+  or copies the calculator result. Legacy `emoji` provider entries are ignored.
 - In `dmenu`, `Ctrl+A` selects the filter text, `Ctrl+C` copies it, and `Ctrl+V`
   pastes the current clipboard. Home/End move the caret when editing; Delete and
   Backspace remove whole characters, including joined emoji. Escape cancels.

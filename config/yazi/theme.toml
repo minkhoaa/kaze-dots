@@ -17,7 +17,7 @@ count_copied = { fg = "black", bg = "green", bold = true }
 count_cut = { fg = "black", bg = "red", bold = true }
 count_selected = { fg = "black", bg = "yellow", bold = true }
 
-border_symbol = "│"
+border_symbol = "|"
 border_style = { fg = "darkgray" }
 
 [tabs]
@@ -73,7 +73,7 @@ mask = { bg = "black" }
 cand = { fg = "cyan", bold = true }
 rest = { fg = "darkgray" }
 desc = { fg = "gray" }
-separator = " → "
+separator = " > "
 separator_style = { fg = "darkgray" }
 
 [help]

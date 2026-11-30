@@ -1068,9 +1068,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(is_dir(b1), "1st backup dir must exist")
 
       -- Make user edits to all editable/user-owned files
-      local edit_kshell, locale_edits = (read_file(sb.config .. "/kaze-shell/config.toml") or "")
-        :gsub('locale = "en"', 'locale = "vi"')
-      assert_eq(locale_edits, 1, "apply.sh must seed the English locale once")
+      local edit_kshell = assert(read_file(sb.config .. "/kaze-shell/config.toml"))
+        .. '\n[general]\nlocale = "vi"\n'
       local edit_accels = (read_file(sb.config .. "/Thunar/accels.scm") or "") .. "\n; kaze-bb-user-accels-edit\n"
       local edit_user_lua = "-- kaze-bb-user-lua-edit\nreturn { smart_gaps = true }\n"
       local edit_user_zsh = "# kaze-bb-user-zsh-edit\nexport KAZE_BB_ZSH=1\n"
