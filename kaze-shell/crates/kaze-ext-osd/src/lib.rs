@@ -279,11 +279,10 @@ fn build_osd_surface(state: &AppState, kind: OsdKind, value: Spring) -> SurfaceS
             theme,
         );
     }
-    let pad = SHADOW_PAD as i32;
     let (anchor, margin) = resolve_osd_anchor(
         &osd.position,
-        osd.offset_x.saturating_sub(pad),
-        osd.offset_y.saturating_sub(pad),
+        ui::shadow_margin(osd.offset_x),
+        ui::shadow_margin(osd.offset_y),
     );
     SurfaceSpec {
         id: "osd:main".to_string(),
@@ -365,6 +364,7 @@ mod tests {
             assert_eq!(specs[0].id, "osd:main");
             assert_eq!(specs[0].namespace, "kaze-osd");
             assert_eq!(specs[0].layer, Layer::Overlay);
+            assert_eq!(specs[0].margin, EdgeInsets::default());
         }
 
         {

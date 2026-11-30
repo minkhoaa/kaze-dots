@@ -7,6 +7,10 @@ use crate::{
 
 pub const SHADOW_PAD: f32 = 14.0;
 
+pub fn shadow_margin(offset: i32) -> i32 {
+    offset.saturating_sub(SHADOW_PAD as i32).max(0)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ShapeScale {
     pub panel: f32,

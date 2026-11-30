@@ -876,6 +876,15 @@ fn build_notify_surface(
             theme,
             true,
         );
+        if item.urgency == NotificationUrgency::Critical {
+            commands.push(PaintCmd::RoundedRect {
+                rect: card_rect,
+                radius,
+                fill: None,
+                stroke: Some(accent_col),
+                stroke_width: 2.0,
+            });
+        }
         commands.push(PaintCmd::ClipPush {
             rect: card_rect,
             radii: CornerRadii::uniform(radius),
@@ -1169,11 +1178,10 @@ fn build_notify_surface(
         target_height
     };
     stack.previous_height = total_h;
-    let pad = SHADOW_PAD as i32;
     let (anchor, margin) = resolve_notify_anchor(
         &cfg.position,
-        cfg.offset_x.saturating_sub(pad),
-        cfg.offset_y.saturating_sub(pad),
+        ui::shadow_margin(cfg.offset_x),
+        ui::shadow_margin(cfg.offset_y),
     );
     Some(SurfaceSpec {
         id: SURFACE_ID.to_string(),
@@ -1188,7 +1196,7 @@ fn build_notify_surface(
         keyboard_interactivity: KeyboardMode::None,
         anchor,
         exclusive_zone: 0,
-        width: cfg.width.clamp(220, 640),
+        width: (card_w + SHADOW_PAD * 2.0) as u32,
         height: total_h,
         margin,
         corner_radius: 0.0,
@@ -1629,6 +1637,32 @@ mod tests {
                 ShellAction::ScheduleTimer { id, after_ms }
                     if id == "notify:expire:3" && *after_ms <= 3800 && *after_ms >= 3700
             )));
+        }
+    }
+
+    #[test]
+    fn toast_fits_its_surface_and_only_critical_has_an_error_outline() {
+        let mut state = AppState::new(Config::default());
+        let width = state.config.notifications.width;
+        state.config.notifications.offset_x = 12;
+        state.config.notifications.offset_y = 12;
+        let error = Color::rgba(230, 25, 25, 255);
+        for urgency in [NotificationUrgency::Normal, NotificationUrgency::Critical] {
+            let mut ext = NotifyExtension::new();
+            ext.on_event(
+                &SystemEvent::NotificationReceived(sample_notif(1, urgency, "New message")),
+                &mut ShellContext::new(&mut state),
+            );
+            let spec = ext.surfaces().pop().expect("notify surface");
+            assert_eq!(spec.margin.top, 0);
+            assert_eq!(spec.margin.right, 0);
+            let card = spec.input_regions.as_ref().expect("input regions")[0];
+            assert_eq!(card.w, width as f32);
+            assert!(card.x + card.w <= spec.width as f32);
+            let has_error_outline = card_commands(&spec).iter().any(|cmd| {
+                matches!(cmd, PaintCmd::RoundedRect { fill: None, stroke: Some(color), .. } if *color == error)
+            });
+            assert_eq!(has_error_outline, urgency == NotificationUrgency::Critical);
         }
     }
 

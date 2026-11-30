@@ -24,6 +24,7 @@
 - The default verifier runs the Hyprland stress/lock regression. It uses QMP and a throwaway
   PAM password on the overlay's `bench` account to unlock the surviving lock worker.
   `--screenshot PATH` exports preset, Island and Dock shots and the overlay gallery from Gates 5–8.
+  Gate 4 checks the standalone notification and OSD bounds on the 1920x1080 guest output.
   Gallery fixtures use English. The dmenu probe exercises app-supplied Unicode, and the Launcher probe
   checks that the removed emoji provider returns no results.
   Hotplug PSS compares retained memory after wallpaper decoding and animations drain. Missed CPU or PSS

@@ -391,6 +391,20 @@ notify-send -a "Messages" -u normal -t 15000 "New message" "The workspace is rea
 wait_layer_present "kaze-notify"
 sleep 0.25
 kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-01-omarchy.png >/dev/null
+kaze-shell msg osd-show volume >/dev/null
+wait_layer_present "kaze-osd"
+hyprctl -j layers | python3 -c '
+import json, sys
+expected = {"kaze-notify", "kaze-osd"}
+levels = json.load(sys.stdin)["Virtual-1"]["levels"]
+layers = [layer for group in levels.values() for layer in group if layer["namespace"] in expected]
+assert {layer["namespace"] for layer in layers} == expected, layers
+for layer in layers:
+    assert 0 <= layer["x"] < layer["x"] + layer["w"] <= 1920, layer
+    assert 0 <= layer["y"] < layer["y"] + layer["h"] <= 1080, layer
+'
+kaze-shell msg osd-hide >/dev/null
+wait_layer_absent "kaze-osd"
 kaze-shell msg notify-clear >/dev/null
 wait_layer_absent "kaze-notify"
 
