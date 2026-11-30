@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034
-# Single source of truth for official Arch Linux [core]/[extra] packages (0 AUR).
+# Single source of truth for official Arch Linux [core]/[extra] and AUR packages.
 # Sourced by scripts/install.sh and scripts/install-packages.sh.
 
 PKG_MIN_DESKTOP=(hyprland)
@@ -8,7 +8,7 @@ PKG_MIN_PORTALS=(xdg-desktop-portal xdg-desktop-portal-hyprland xdg-desktop-port
 PKG_MIN_TERM=(foot zsh zsh-autosuggestions zsh-syntax-highlighting zsh-completions)
 PKG_MIN_AUDIO=(pipewire pipewire-pulse pipewire-alsa wireplumber)
 PKG_MIN_SYS=(wl-clipboard xdg-utils playerctl networkmanager bluez bluez-utils btop)
-PKG_MIN_FONTS=(ttf-jetbrains-mono-nerd noto-fonts-cjk adwaita-cursors lua)
+PKG_MIN_FONTS=(ttf-cascadia-code-nerd noto-fonts-cjk adwaita-cursors lua)
 
 MINIMAL_PACKAGES=(
     "${PKG_MIN_DESKTOP[@]}"
@@ -24,6 +24,7 @@ PKG_DM_KAZE=(greetd)
 PKG_DM_LY=(ly)
 PKG_DM_GREETD=(greetd greetd-tuigreet)
 PKG_AUR_PREREQS=(base-devel git)
+PKG_AUR_FONTS=(ttf-rubik-vf)
 PKG_SHELL_BUILD=(rust gcc pkgconf)
 
 PKG_FULL_CAPTURE=(wf-recorder ffmpeg wl-mirror)
@@ -44,4 +45,5 @@ get_packages_for_profile() {
     if [[ "$prof" == "full" ]]; then
         PACKAGES+=("${FULL_EXTRA_PACKAGES[@]}")
     fi
+    AUR_PACKAGES=("${PKG_AUR_FONTS[@]}")
 }

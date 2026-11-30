@@ -1,5 +1,5 @@
 use crate::icons::draw_material_icon;
-use ab_glyph::{point, Font, FontRef, GlyphId, ScaleFont};
+use ab_glyph::{point, Font, FontRef, GlyphId, ScaleFont, VariableFont};
 use cosmic_text::{
     fontdb, Align as CosmicAlign, Attrs, Buffer as CosmicBuffer, Ellipsize, EllipsizeHeightLimit,
     Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap,
@@ -21,10 +21,14 @@ use tiny_skia::{
 };
 
 const KAPPA: f32 = 0.552_284_8;
+const DEFAULT_UI_FONT: &str = "Rubik";
+const ARCH_RUBIK_VF: &str = "/usr/share/fonts/TTF/Rubik%5Bwght%5D.ttf";
 const ARCH_CJK_FONT: &str = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc";
 const ARCH_NOTO_REGULAR: &str = "/usr/share/fonts/noto/NotoSans-Regular.ttf";
 const ARCH_NOTO_MEDIUM: &str = "/usr/share/fonts/noto/NotoSans-Medium.ttf";
 const ARCH_NOTO_BOLD: &str = "/usr/share/fonts/noto/NotoSans-Bold.ttf";
+const ARCH_CASKAYDIA_REGULAR: &str = "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Regular.ttf";
+const ARCH_CASKAYDIA_BOLD: &str = "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Bold.ttf";
 const ARCH_JETBRAINS_REGULAR: &str = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf";
 const ARCH_JETBRAINS_BOLD: &str = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf";
 const ARCH_EMOJI_FONT: &str = "/usr/share/fonts/noto/NotoColorEmoji.ttf";
@@ -72,7 +76,61 @@ fn resolve_static_or_fc(static_path: &str, query: &str) -> Option<PathBuf> {
     resolve_font_path(query)
 }
 
-fn resolve_rich_base_font_paths(font_hint: &str) -> Vec<PathBuf> {
+fn resolve_named_font_spec(hint: &str, weight_idx: usize) -> Option<(String, PathBuf)> {
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("Rubik") {
+        let p = FsPath::new(ARCH_RUBIK_VF);
+        if p.is_file() {
+            return Some(("Rubik".to_string(), p.to_path_buf()));
+        }
+    } else if trimmed.eq_ignore_ascii_case("Noto Sans") {
+        let (path, _) = [
+            (ARCH_NOTO_REGULAR, "Noto Sans"),
+            (ARCH_NOTO_MEDIUM, "Noto Sans:weight=medium"),
+            (ARCH_NOTO_BOLD, "Noto Sans:weight=bold"),
+        ][weight_idx];
+        let p = FsPath::new(path);
+        if p.is_file() {
+            return Some(("Noto Sans".to_string(), p.to_path_buf()));
+        }
+    } else if trimmed.eq_ignore_ascii_case("CaskaydiaCove Nerd Font")
+        || trimmed.eq_ignore_ascii_case("CaskaydiaCove NF")
+    {
+        let path = if weight_idx == 2 {
+            ARCH_CASKAYDIA_BOLD
+        } else {
+            ARCH_CASKAYDIA_REGULAR
+        };
+        let p = FsPath::new(path);
+        if p.is_file() {
+            return Some(("CaskaydiaCove Nerd Font".to_string(), p.to_path_buf()));
+        }
+    } else if trimmed.eq_ignore_ascii_case("JetBrainsMono Nerd Font") {
+        let path = if weight_idx == 2 {
+            ARCH_JETBRAINS_BOLD
+        } else {
+            ARCH_JETBRAINS_REGULAR
+        };
+        let p = FsPath::new(path);
+        if p.is_file() {
+            return Some(("JetBrainsMono Nerd Font".to_string(), p.to_path_buf()));
+        }
+    }
+    let query = match weight_idx {
+        1 => format!("{trimmed}:weight=medium"),
+        2 => format!("{trimmed}:weight=bold"),
+        _ => trimmed.to_string(),
+    };
+    resolve_font_spec(&query)
+}
+
+fn resolve_rich_base_font_paths(
+    font_hint: &str,
+    sans_hint: &str,
+) -> (String, String, Vec<PathBuf>) {
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |p: PathBuf| {
@@ -80,6 +138,19 @@ fn resolve_rich_base_font_paths(font_hint: &str) -> Vec<PathBuf> {
             paths.push(p);
         }
     };
+
+    let mut sans_family = String::new();
+    for idx in 0..=2 {
+        if let Some((fam, p)) = resolve_named_font_spec(sans_hint, idx) {
+            if sans_family.is_empty() && !fam.is_empty() {
+                sans_family = fam;
+            }
+            push(p);
+        }
+    }
+    if sans_family.is_empty() {
+        sans_family = "Noto Sans".to_string();
+    }
 
     if let Some(p) = resolve_static_or_fc(ARCH_NOTO_REGULAR, "Noto Sans") {
         push(p);
@@ -90,44 +161,64 @@ fn resolve_rich_base_font_paths(font_hint: &str) -> Vec<PathBuf> {
     if let Some(p) = resolve_static_or_fc(ARCH_NOTO_BOLD, "Noto Sans:weight=bold") {
         push(p);
     }
-    if let Some(p) = resolve_static_or_fc(ARCH_JETBRAINS_REGULAR, "JetBrainsMono Nerd Font") {
-        push(p);
+
+    let mut mono_family = String::new();
+    for idx in [0usize, 2usize] {
+        if let Some((fam, p)) = resolve_named_font_spec(font_hint, idx) {
+            if mono_family.is_empty() && !fam.is_empty() {
+                mono_family = fam;
+            }
+            push(p);
+        }
+    }
+    if mono_family.is_empty() {
+        mono_family = font_hint.trim().to_string();
+    }
+
+    if FsPath::new(ARCH_CASKAYDIA_REGULAR).is_file() {
+        push(PathBuf::from(ARCH_CASKAYDIA_REGULAR));
+    }
+    if FsPath::new(ARCH_CASKAYDIA_BOLD).is_file() {
+        push(PathBuf::from(ARCH_CASKAYDIA_BOLD));
+    }
+    if FsPath::new(ARCH_JETBRAINS_REGULAR).is_file() {
+        push(PathBuf::from(ARCH_JETBRAINS_REGULAR));
     }
     if FsPath::new(ARCH_JETBRAINS_BOLD).is_file() {
         push(PathBuf::from(ARCH_JETBRAINS_BOLD));
     }
-    let hint_trimmed = font_hint.trim();
-    if !hint_trimmed.is_empty()
-        && !hint_trimmed.eq_ignore_ascii_case("Noto Sans")
-        && !hint_trimmed.eq_ignore_ascii_case("JetBrainsMono Nerd Font")
-    {
-        if let Some(p) = resolve_font_path(hint_trimmed) {
-            push(p);
-        }
-    }
     if paths.is_empty() && FsPath::new(ARCH_DEJAVU_REGULAR).is_file() {
         paths.push(PathBuf::from(ARCH_DEJAVU_REGULAR));
     }
-    paths
+    (sans_family, mono_family, paths)
 }
 
 /// Read-only memory-mapped TTF/OTF font: zero eager outline unpacking and shared
 /// clean file-backed pages so Nerd Fonts add <1 MiB PSS at T0.
+#[derive(Clone)]
 struct MmappedFont {
-    mmap: Mmap,
+    mmap: Arc<Mmap>,
+    wght: Option<f32>,
 }
 
 impl MmappedFont {
-    fn open(path: &PathBuf) -> Option<Self> {
+    fn open(path: &PathBuf, wght: Option<f32>) -> Option<Self> {
         let file = File::open(path).ok()?;
         // SAFETY: system font files under `/usr/share/fonts` are immutable read-only assets.
         let mmap = unsafe { Mmap::map(&file).ok()? };
         FontRef::try_from_slice(&mmap).ok()?;
-        Some(Self { mmap })
+        Some(Self {
+            mmap: Arc::new(mmap),
+            wght,
+        })
     }
 
     fn as_font_ref(&self) -> Option<FontRef<'_>> {
-        FontRef::try_from_slice(&self.mmap).ok()
+        let mut font = FontRef::try_from_slice(&self.mmap).ok()?;
+        if let Some(w) = self.wght {
+            let _ = font.set_variation(b"wght", w);
+        }
+        Some(font)
     }
 }
 
@@ -188,13 +279,13 @@ struct RichTextEngine {
 }
 
 impl RichTextEngine {
-    fn from_paths(font_hint: &str, base_paths: &[PathBuf]) -> Self {
+    fn from_paths(sans_family: &str, mono_family: &str, base_paths: &[PathBuf]) -> Self {
         let mut db = fontdb::Database::new();
         for path in base_paths {
             let _ = db.load_font_file(path);
         }
-        db.set_sans_serif_family("Noto Sans");
-        db.set_monospace_family(font_hint);
+        db.set_sans_serif_family(sans_family);
+        db.set_monospace_family(mono_family);
 
         Self {
             font_system: FontSystem::new_with_locale_and_db("en-US".to_string(), db),
@@ -791,15 +882,18 @@ const THEME_ICON_CACHE_CAP: usize = 48;
 
 pub struct Renderer {
     font_hint: String,
+    sans_hint: String,
+    clock_hint: String,
     regular_font: Option<MmappedFont>,
     bold_font: Option<MmappedFont>,
     glyph_cache: HashMap<(FastFace, GlyphId, u16), CachedGlyph>,
     sans: Option<[Option<MmappedFont>; 3]>,
+    clock: Option<[Option<MmappedFont>; 3]>,
     scratch_pixmaps: Vec<Pixmap>,
     scratch_masks: Vec<Mask>,
     theme_icon_cache: HashMap<(String, u32), CachedThemeIcon>,
     theme_icon_use_seq: u64,
-    rich_base_fonts: Option<Vec<PathBuf>>,
+    rich_base_fonts: Option<(String, String, Vec<PathBuf>)>,
     rich_text: Option<RichTextEngine>,
     font_scale: f32,
     high_contrast: bool,
@@ -807,14 +901,21 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(font_hint: &str) -> Self {
+        Self::with_fonts(font_hint, DEFAULT_UI_FONT, DEFAULT_UI_FONT)
+    }
+
+    pub fn with_fonts(font_hint: &str, sans_hint: &str, clock_hint: &str) -> Self {
         let regular_font = load_system_font(font_hint, false);
         let bold_font = load_system_font(font_hint, true);
         Self {
             font_hint: font_hint.to_string(),
+            sans_hint: sans_hint.to_string(),
+            clock_hint: clock_hint.to_string(),
             regular_font,
             bold_font,
             glyph_cache: HashMap::new(),
             sans: None,
+            clock: None,
             scratch_pixmaps: Vec::new(),
             scratch_masks: Vec::new(),
             theme_icon_cache: HashMap::new(),
@@ -828,11 +929,12 @@ impl Renderer {
 
     fn rich_text_engine(&mut self) -> &mut RichTextEngine {
         let hint = &self.font_hint;
-        let paths = self
+        let sans_hint = &self.sans_hint;
+        let (sans_family, mono_family, paths) = self
             .rich_base_fonts
-            .get_or_insert_with(|| resolve_rich_base_font_paths(hint));
+            .get_or_insert_with(|| resolve_rich_base_font_paths(hint, sans_hint));
         self.rich_text
-            .get_or_insert_with(|| RichTextEngine::from_paths(hint, paths))
+            .get_or_insert_with(|| RichTextEngine::from_paths(sans_family, mono_family, paths))
     }
 
     pub fn set_accessibility(&mut self, font_scale: f32, high_contrast: bool) -> bool {
@@ -852,7 +954,7 @@ impl Renderer {
     }
 
     pub(crate) fn for_settings(&self) -> Self {
-        let mut renderer = Self::new(&self.font_hint);
+        let mut renderer = Self::with_fonts(&self.font_hint, &self.sans_hint, &self.clock_hint);
         renderer.set_accessibility(self.font_scale, self.high_contrast);
         renderer
     }
@@ -884,16 +986,35 @@ impl Renderer {
         }
     }
 
-    pub fn reload_font_if_needed(&mut self, font_hint: &str) {
-        if self.font_hint == font_hint {
-            return;
+    pub fn reload_fonts_if_needed(
+        &mut self,
+        font_hint: &str,
+        sans_hint: &str,
+        clock_hint: &str,
+    ) -> bool {
+        if self.font_hint == font_hint
+            && self.sans_hint == sans_hint
+            && self.clock_hint == clock_hint
+        {
+            return false;
         }
-        self.font_hint = font_hint.to_string();
-        self.regular_font = load_system_font(font_hint, false);
-        self.bold_font = load_system_font(font_hint, true);
+        if self.font_hint != font_hint {
+            self.font_hint = font_hint.to_string();
+            self.regular_font = load_system_font(font_hint, false);
+            self.bold_font = load_system_font(font_hint, true);
+        }
+        if self.sans_hint != sans_hint {
+            self.sans_hint = sans_hint.to_string();
+            self.sans = None;
+        }
+        if self.clock_hint != clock_hint {
+            self.clock_hint = clock_hint.to_string();
+            self.clock = None;
+        }
         self.glyph_cache.clear();
         self.rich_base_fonts = None;
         self.rich_text = None;
+        true
     }
 
     pub fn render_spec(
@@ -1495,7 +1616,11 @@ impl Renderer {
                             eff_size,
                             *align,
                             FastFace {
-                                sans: !*mono,
+                                family: if *mono {
+                                    FastFamily::Mono
+                                } else {
+                                    FastFamily::Sans
+                                },
                                 weight: *weight,
                             },
                             *mono,
@@ -1796,6 +1921,39 @@ impl Renderer {
         self.recycle_pixmap(local);
     }
 
+    fn select_fast_font(&mut self, face: FastFace) -> Option<MmappedFont> {
+        let legacy = if face.weight == FontWeight::Bold {
+            self.bold_font.as_ref().or(self.regular_font.as_ref())
+        } else {
+            self.regular_font.as_ref()
+        };
+        let font = match face.family {
+            FastFamily::Mono => legacy,
+            FastFamily::Sans => {
+                let hint = &self.sans_hint;
+                let fonts = self.sans.get_or_insert_with(|| load_family_fonts(hint));
+                fonts[face.weight as usize]
+                    .as_ref()
+                    .or(fonts[0].as_ref())
+                    .or(legacy)
+            }
+            FastFamily::Clock => {
+                let fonts = if self.clock_hint == self.sans_hint {
+                    let hint = &self.sans_hint;
+                    self.sans.get_or_insert_with(|| load_family_fonts(hint))
+                } else {
+                    let hint = &self.clock_hint;
+                    self.clock.get_or_insert_with(|| load_family_fonts(hint))
+                };
+                fonts[face.weight as usize]
+                    .as_ref()
+                    .or(fonts[0].as_ref())
+                    .or(legacy)
+            }
+        };
+        font.cloned()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_text(
         &mut self,
@@ -1809,7 +1967,7 @@ impl Renderer {
         tabular: bool,
         scale: f32,
     ) {
-        if contains_cjk(text) {
+        if !text.is_ascii() {
             self.rich_text_engine().draw(
                 pixmap,
                 rect,
@@ -1827,7 +1985,7 @@ impl Renderer {
                 color,
                 px_size,
                 align,
-                FastFace::legacy(bold),
+                FastFace::legacy(bold, tabular),
                 tabular,
                 None,
                 scale,
@@ -1858,21 +2016,8 @@ impl Renderer {
             rect.w * scale,
             rect.h * scale,
         );
-        let legacy = if face.weight == FontWeight::Bold {
-            self.bold_font.as_ref().or(self.regular_font.as_ref())
-        } else {
-            self.regular_font.as_ref()
-        };
-        let selected = if face.sans {
-            let fonts = self.sans.get_or_insert_with(load_sans_fonts);
-            fonts[face.weight as usize]
-                .as_ref()
-                .or(fonts[0].as_ref())
-                .or(legacy)
-        } else {
-            legacy
-        };
-        let Some(font) = selected.and_then(MmappedFont::as_font_ref) else {
+        let selected = self.select_fast_font(face);
+        let Some(font) = selected.as_ref().and_then(MmappedFont::as_font_ref) else {
             if ellipsize.is_some() {
                 self.rich_text_engine().draw(
                     pixmap,
@@ -1885,7 +2030,7 @@ impl Renderer {
                         align,
                         max_lines: 1,
                         ellipsize: ellipsize == Some(true),
-                        mono: !face.sans,
+                        mono: face.family == FastFamily::Mono,
                     },
                     scale,
                 );
@@ -1968,12 +2113,8 @@ impl Renderer {
     }
 
     pub fn measure_tabular_width(&mut self, text: &str, px_size: f32, bold: bool) -> f32 {
-        let font = if bold {
-            self.bold_font.as_ref().or(self.regular_font.as_ref())
-        } else {
-            self.regular_font.as_ref()
-        };
-        let Some(font) = font.and_then(MmappedFont::as_font_ref) else {
+        let selected = self.select_fast_font(FastFace::legacy(bold, true));
+        let Some(font) = selected.as_ref().and_then(MmappedFont::as_font_ref) else {
             return 0.0;
         };
         let scaled = font.as_scaled(f32::from(glyph_size_key(px_size)) * 0.25);
@@ -1991,15 +2132,26 @@ impl Renderer {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FastFamily {
+    Mono,
+    Sans,
+    Clock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FastFace {
-    sans: bool,
+    family: FastFamily,
     weight: FontWeight,
 }
 
 impl FastFace {
-    fn legacy(bold: bool) -> Self {
+    fn legacy(bold: bool, tabular: bool) -> Self {
         Self {
-            sans: false,
+            family: if tabular {
+                FastFamily::Clock
+            } else {
+                FastFamily::Sans
+            },
             weight: if bold {
                 FontWeight::Bold
             } else {
@@ -2013,20 +2165,50 @@ pub(crate) fn ui_text_fast(text: &str, max_lines: u8) -> bool {
     max_lines == 1 && text.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
 }
 
-fn load_sans_fonts() -> [Option<MmappedFont>; 3] {
-    [
-        (ARCH_NOTO_REGULAR, "Noto Sans", "DejaVu Sans"),
-        (ARCH_NOTO_MEDIUM, "Noto Sans:weight=medium", "DejaVu Sans"),
+fn load_family_fonts(hint: &str) -> [Option<MmappedFont>; 3] {
+    let specs = [
         (
+            0usize,
+            400.0f32,
+            ARCH_NOTO_REGULAR,
+            "Noto Sans",
+            "DejaVu Sans",
+        ),
+        (
+            1usize,
+            500.0f32,
+            ARCH_NOTO_MEDIUM,
+            "Noto Sans:weight=medium",
+            "DejaVu Sans",
+        ),
+        (
+            2usize,
+            700.0f32,
             ARCH_NOTO_BOLD,
             "Noto Sans:weight=bold",
             "DejaVu Sans:weight=bold",
         ),
-    ]
-    .map(|(path, name, fallback)| {
-        resolve_static_or_fc(path, name)
-            .and_then(|path| MmappedFont::open(&path))
-            .or_else(|| resolve_font_path(fallback).and_then(|path| MmappedFont::open(&path)))
+    ];
+    let mut opened: Vec<(PathBuf, Arc<Mmap>)> = Vec::new();
+    let mut open_cached = |path: &PathBuf, wght: f32| -> Option<MmappedFont> {
+        if let Some((_, mmap)) = opened.iter().find(|(p, _)| p == path) {
+            return Some(MmappedFont {
+                mmap: Arc::clone(mmap),
+                wght: Some(wght),
+            });
+        }
+        let font = MmappedFont::open(path, Some(wght))?;
+        opened.push((path.clone(), Arc::clone(&font.mmap)));
+        Some(font)
+    };
+    specs.map(|(idx, wght, noto_path, noto_query, dejavu_query)| {
+        resolve_named_font_spec(hint, idx)
+            .map(|(_, p)| p)
+            .and_then(|p| open_cached(&p, wght))
+            .or_else(|| {
+                resolve_static_or_fc(noto_path, noto_query).and_then(|p| open_cached(&p, wght))
+            })
+            .or_else(|| resolve_font_path(dejavu_query).and_then(|p| open_cached(&p, wght)))
     })
 }
 
@@ -2638,43 +2820,55 @@ fn decode_icon_file(path: &FsPath, target_px: u32) -> Option<DecodedBitmap> {
     Some((rw, rh, Arc::<[u8]>::from(raw)))
 }
 
-fn resolve_font_path(query: &str) -> Option<PathBuf> {
+fn resolve_font_spec(query: &str) -> Option<(String, PathBuf)> {
     let out = Command::new("fc-match")
-        .args(["-f", "%{file}", query])
+        .args(["-f", "%{family}\n%{file}", query])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let family = lines
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let p = lines.next().unwrap_or("").trim();
     if p.is_empty() {
         None
     } else {
-        Some(PathBuf::from(p))
+        Some((family, PathBuf::from(p)))
     }
+}
+
+fn resolve_font_path(query: &str) -> Option<PathBuf> {
+    resolve_font_spec(query).map(|(_, p)| p)
 }
 
 fn load_system_font(hint: &str, bold: bool) -> Option<MmappedFont> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    let query = if bold {
-        format!("{hint}:weight=bold")
-    } else {
-        hint.to_string()
-    };
-    if let Some(p) = resolve_font_path(&query) {
+    let weight_idx = if bold { 2 } else { 0 };
+    if let Some((_, p)) = resolve_named_font_spec(hint, weight_idx) {
         candidates.push(p);
     }
 
     let static_paths = if bold {
         [
-            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
+            ARCH_CASKAYDIA_BOLD,
+            ARCH_JETBRAINS_BOLD,
             "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
             "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
             "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
         ]
     } else {
         [
-            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+            ARCH_CASKAYDIA_REGULAR,
+            ARCH_JETBRAINS_REGULAR,
             "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
             "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -2684,8 +2878,9 @@ fn load_system_font(hint: &str, bold: bool) -> Option<MmappedFont> {
         candidates.push(PathBuf::from(p));
     }
 
+    let wght = Some(if bold { 700.0 } else { 400.0 });
     for path in candidates {
-        if let Some(font) = MmappedFont::open(&path) {
+        if let Some(font) = MmappedFont::open(&path, wght) {
             return Some(font);
         }
     }
@@ -3317,5 +3512,35 @@ mod tests {
             .expect("rich text reinitialized");
         assert!(rt2.emoji_checked);
         assert!(rt2.rtl_checked);
+    }
+
+    #[test]
+    fn variable_sans_weight_and_reload_produce_distinct_glyphs() {
+        let mut renderer = Renderer::with_fonts("CaskaydiaCove Nerd Font", "Rubik", "Rubik");
+        let draw_sample = |r: &mut Renderer, bold: bool| {
+            let mut spec = make_spec(vec![PaintCmd::TabularText {
+                rect: Rect::new(4.0, 4.0, 140.0, 40.0),
+                text: "12:34".into(),
+                color: Color::rgba(255, 255, 255, 255),
+                size: 24.0,
+                bold,
+                align: TextAlign::Center,
+            }]);
+            spec.border_width = 0.0;
+            let mut buf = vec![0u8; 160 * 48 * 4];
+            r.render_spec(&spec, 160, 48, 1, &mut buf);
+            buf
+        };
+        let reg = draw_sample(&mut renderer, false);
+        let bold = draw_sample(&mut renderer, true);
+        assert_ne!(reg, bold);
+        assert!(!renderer.reload_fonts_if_needed("CaskaydiaCove Nerd Font", "Rubik", "Rubik"));
+        assert!(renderer.reload_fonts_if_needed(
+            "CaskaydiaCove Nerd Font",
+            "Rubik",
+            "CaskaydiaCove Nerd Font"
+        ));
+        let clock_mono = draw_sample(&mut renderer, true);
+        assert_ne!(bold, clock_mono);
     }
 }

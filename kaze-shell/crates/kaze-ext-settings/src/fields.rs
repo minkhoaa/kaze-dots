@@ -210,6 +210,7 @@ fn label_key(key: &str) -> Option<I18nKey> {
         "preset" => SettingsLayoutPreset,
         "mode" => SettingsMode,
         "backend" => SettingsCompositorBackend,
+        "clock_font" => SettingsClockFont,
         "avatar" => SettingsGreeterAvatar,
         _ => return None,
     })

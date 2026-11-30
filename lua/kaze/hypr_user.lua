@@ -22,7 +22,7 @@ local DEFAULT_SCRATCHPADS = {
 
 local DEFAULTS = {
     profile = "minimal",
-    font = "JetBrainsMono Nerd Font",
+    font = "CaskaydiaCove Nerd Font",
     terminal = "kaze-footclient",
     browser = "xdg-open https://",
     editor = "nvim",

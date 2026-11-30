@@ -68,7 +68,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             assert_contains(min_out, "Display manager: kaze\n", "defaults display manager to kaze")
             assert_contains(min_out, "AUR helper: yay-bin\n", "defaults AUR helper to yay-bin")
             assert_contains(min_out, "greetd base-devel git", "default dry-run includes greetd + AUR prereqs")
-            assert_contains(min_out, "0 AUR", "zero AUR at core")
+            assert_contains(min_out, "ttf-rubik-vf", "includes AUR font ttf-rubik-vf")
 
             local function has_word(text, word)
                 local pat = "%f[%w_-]" .. word:gsub("%-", "%%-") .. "%f[^%w_-]"
@@ -1387,7 +1387,8 @@ fi
             assert_eq(p_n, prof.count, "expected exact package count for " .. prof.name)
             assert_eq(p_n, i_n, "package count mismatch for " .. prof.name)
             assert_eq(p_list, i_list, "package list mismatch for " .. prof.name)
-            assert_contains(p_out, "0 AUR", "install-packages.sh reports 0 AUR")
+            assert_contains(p_out, "ttf-rubik-vf", "install-packages.sh includes ttf-rubik-vf AUR font")
+            assert_contains(p_out, "base-devel git", "install-packages.sh includes AUR prereqs")
             assert_contains(p_out, "sudo pacman -Syu", "install-packages.sh uses pacman -Syu")
         end
 

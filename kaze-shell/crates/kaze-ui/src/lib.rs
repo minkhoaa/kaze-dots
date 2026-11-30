@@ -298,18 +298,26 @@ pub struct UiState {
 }
 
 impl UiState {
-    pub fn connect(font_hint: &str) -> Result<(Connection, EventQueue<Self>, Self), String> {
-        Self::connect_mode(font_hint, false)
+    pub fn connect(
+        font_hint: &str,
+        sans_hint: &str,
+        clock_hint: &str,
+    ) -> Result<(Connection, EventQueue<Self>, Self), String> {
+        Self::connect_mode(font_hint, sans_hint, clock_hint, false)
     }
 
     pub fn connect_greeter(
         font_hint: &str,
+        sans_hint: &str,
+        clock_hint: &str,
     ) -> Result<(Connection, EventQueue<Self>, Self), String> {
-        Self::connect_mode(font_hint, true)
+        Self::connect_mode(font_hint, sans_hint, clock_hint, true)
     }
 
     fn connect_mode(
         font_hint: &str,
+        sans_hint: &str,
+        clock_hint: &str,
         greeter: bool,
     ) -> Result<(Connection, EventQueue<Self>, Self), String> {
         let conn = Connection::connect_to_env()
@@ -394,7 +402,7 @@ impl UiState {
             bar_pool: None,
             wallpapers: WallpaperBackgrounds::new(viewporter),
             anim_clock: AnimationClock::default(),
-            renderer: Renderer::new(font_hint),
+            renderer: Renderer::with_fonts(font_hint, sans_hint, clock_hint),
             data_control,
             idle_power,
             screencopy,
@@ -406,10 +414,17 @@ impl UiState {
         Ok((conn, event_queue, state))
     }
 
-    pub fn set_font(&mut self, font_hint: &str) {
-        self.renderer.reload_font_if_needed(font_hint);
-        if let Some(renderer) = self.settings_renderer() {
-            renderer.reload_font_if_needed(font_hint);
+    pub fn set_fonts(&mut self, font_hint: &str, sans_hint: &str, clock_hint: &str) {
+        if self
+            .renderer
+            .reload_fonts_if_needed(font_hint, sans_hint, clock_hint)
+        {
+            for surface in self.surfaces.values_mut() {
+                if let SurfaceRole::Window(_, renderer) = &mut surface.role {
+                    renderer.reload_fonts_if_needed(font_hint, sans_hint, clock_hint);
+                }
+                surface.dirty = true;
+            }
         }
     }
 
@@ -421,17 +436,6 @@ impl UiState {
                 }
                 surface.dirty = true;
             }
-        }
-    }
-
-    fn settings_renderer(&mut self) -> Option<&mut Renderer> {
-        let surface = self
-            .surfaces
-            .get_mut(kaze_core::surface::SETTINGS_SURFACE)?;
-        if let SurfaceRole::Window(_, renderer) = &mut surface.role {
-            Some(renderer)
-        } else {
-            None
         }
     }
 

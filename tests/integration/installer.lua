@@ -193,7 +193,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         "pipewire", "pipewire-pulse", "pipewire-alsa", "wireplumber",
         "wl-clipboard", "xdg-utils", "playerctl",
         "networkmanager", "bluez", "bluez-utils", "btop",
-        "ttf-jetbrains-mono-nerd", "noto-fonts-cjk", "adwaita-cursors", "lua",
+        "ttf-cascadia-code-nerd", "noto-fonts-cjk", "adwaita-cursors", "lua",
     }
 
     local FULL_EXTRA_PKGS = {
@@ -212,6 +212,16 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
     for i = 1, #FULL_EXTRA_PKGS do
         FULL_PKGS[#FULL_PKGS + 1] = FULL_EXTRA_PKGS[i]
     end
+
+    local AUR_PREREQS = { "base-devel", "git" }
+    local function with_aur_prereqs(base)
+        local out = {}
+        for i = 1, #base do out[#out + 1] = base[i] end
+        for i = 1, #AUR_PREREQS do out[#out + 1] = AUR_PREREQS[i] end
+        return out
+    end
+    local MINIMAL_PACMAN_PKGS = with_aur_prereqs(MINIMAL_PKGS)
+    local FULL_PACMAN_PKGS = with_aur_prereqs(FULL_PKGS)
 
     local LEGACY_BANNED_PKGS = {
         "noctalia", "waybar", "swaybg", "fuzzel", "fnott",
@@ -1402,7 +1412,8 @@ exit 0
                     assert_no_bare_pacman_S(r.combined, "minimal dry-run " .. table.concat(args, " "))
                     assert_contains(r.combined, "pacman -Syu --needed", "must use pacman -Syu --needed")
                     local pkgs = extract_pacman_pkgs_from_text(r.combined)
-                    assert_pkg_set_eq(pkgs, MINIMAL_PKGS, "install-packages minimal " .. table.concat(args, " "))
+                    assert_pkg_set_eq(pkgs, MINIMAL_PACMAN_PKGS, "install-packages minimal " .. table.concat(args, " "))
+                    assert_contains(r.combined, "ttf-rubik-vf", "minimal dry-run lists ttf-rubik-vf")
                     if args[#args] == "--yes" or args[#args] == "-y" then
                         assert_contains(r.combined, "--noconfirm", "--yes/-y adds --noconfirm")
                     else
@@ -1418,7 +1429,9 @@ exit 0
                 assert_true(flags["--needed"], "live run passed --needed")
                 assert_true(flags["--noconfirm"], "live --yes passed --noconfirm")
                 assert_contains(sb:calls(), "SUDO pacman -Syu", "pacman invoked via sudo")
-                assert_pkg_set_eq(pkgs, MINIMAL_PKGS, "live minimal pacman argv")
+                assert_pkg_set_eq(pkgs, MINIMAL_PACMAN_PKGS, "live minimal pacman argv")
+                assert_contains(sb:calls(), "ttf-rubik-vf.git", "live minimal builds ttf-rubik-vf")
+                assert_contains(sb:calls(), "MAKEPKG -si --needed --noconfirm", "live minimal builds AUR via makepkg")
             end)
         end)
 
@@ -1435,7 +1448,8 @@ exit 0
                     assert_no_bare_pacman_S(r.combined, "full dry-run")
                     assert_contains(r.combined, "pacman -Syu --needed", "full dry-run uses -Syu --needed")
                     local pkgs = extract_pacman_pkgs_from_text(r.combined)
-                    assert_pkg_set_eq(pkgs, FULL_PKGS, "install-packages full dry-run")
+                    assert_pkg_set_eq(pkgs, FULL_PACMAN_PKGS, "install-packages full dry-run")
+                    assert_contains(r.combined, "ttf-rubik-vf", "full dry-run lists ttf-rubik-vf")
                 end
 
                 local r = sb:run({ INSTALL_PKGS_SH, "--profile", "full" })
@@ -1444,14 +1458,15 @@ exit 0
                 assert_true(line ~= nil, "live full invoked pacman -Syu")
                 assert_true(flags["--needed"], "live full passed --needed")
                 assert_true(not flags["--noconfirm"], "live full without --yes must NOT pass --noconfirm")
-                assert_pkg_set_eq(pkgs, FULL_PKGS, "live full pacman argv")
+                assert_pkg_set_eq(pkgs, FULL_PACMAN_PKGS, "live full pacman argv")
+                assert_contains(sb:calls(), "ttf-rubik-vf.git", "live full builds ttf-rubik-vf")
             end)
         end)
 
         test("bb.pkg.parity_with_install_sh", function()
             with_sandbox({}, function(sb)
                 for _, prof in ipairs({ "minimal", "full" }) do
-                    local expected = prof == "minimal" and MINIMAL_PKGS or FULL_PKGS
+                    local expected = prof == "minimal" and MINIMAL_PACMAN_PKGS or FULL_PACMAN_PKGS
                     local r_pkg = sb:run({ INSTALL_PKGS_SH, "--profile", prof, "--dry-run" })
                     local r_ins_none = sb:run({ INSTALL_SH, "--profile", prof, "--dm", "none", "--aur", "none", "--dry-run" })
                     local r_ins_def = sb:run({ INSTALL_SH, "--profile", prof, "--dry-run" })
@@ -1464,18 +1479,17 @@ exit 0
                     local expected_def = {}
                     for i = 1, #expected do expected_def[#expected_def + 1] = expected[i] end
                     expected_def[#expected_def + 1] = "greetd"
-                    expected_def[#expected_def + 1] = "base-devel"
-                    expected_def[#expected_def + 1] = "git"
                     assert_pkg_set_eq(p1, expected, "install-packages " .. prof)
                     assert_pkg_set_eq(p2, expected, "install.sh --dm none --aur none " .. prof)
                     assert_eq(#p1, #p2, "exact count parity for " .. prof)
                     assert_pkg_set_eq(p_def, expected_def, "install.sh default includes greetd + base-devel + git for " .. prof)
+                    assert_contains(r_ins_def.combined, "ttf-rubik-vf", "default dry-run includes ttf-rubik-vf for " .. prof)
                     assert_contains(r_ins_def.combined, "Display manager: kaze", "default DM is kaze for " .. prof)
                     assert_contains(r_ins_def.combined, "AUR helper: yay-bin", "default AUR helper is yay-bin for " .. prof)
                 end
             end)
 
-            -- Also verify live install.sh passes exact 55 pkgs for full + greetd + paru-bin
+            -- Also verify live install.sh passes exact 54 pkgs for full + greetd + paru-bin
             with_sandbox({}, function(sb)
                 local r = sb:run({
                     INSTALL_SH, "--profile", "full", "--dm", "greetd", "--aur", "paru-bin",
@@ -1485,12 +1499,12 @@ exit 0
                 local pkgs, flags = extract_pacman_syu_from_calls(sb:call_lines())
                 assert_true(flags and flags["--needed"] and flags["--noconfirm"], "live pacman flags")
                 local expected = {}
-                for i = 1, #FULL_PKGS do expected[#expected + 1] = FULL_PKGS[i] end
+                for i = 1, #FULL_PACMAN_PKGS do expected[#expected + 1] = FULL_PACMAN_PKGS[i] end
                 expected[#expected + 1] = "greetd"
                 expected[#expected + 1] = "greetd-tuigreet"
-                expected[#expected + 1] = "base-devel"
-                expected[#expected + 1] = "git"
                 assert_pkg_set_eq(pkgs, expected, "live install.sh full+greetd+paru-bin pacman argv")
+                assert_contains(sb:calls(), "paru-bin.git", "builds paru-bin")
+                assert_contains(sb:calls(), "ttf-rubik-vf.git", "builds ttf-rubik-vf")
             end)
         end)
 
@@ -1651,10 +1665,8 @@ exit 0
                                 expected[#expected + 1] = "greetd"
                                 expected[#expected + 1] = "greetd-tuigreet"
                             end
-                            if aur ~= "none" then
-                                expected[#expected + 1] = "base-devel"
-                                expected[#expected + 1] = "git"
-                            end
+                            expected[#expected + 1] = "base-devel"
+                            expected[#expected + 1] = "git"
 
                             local actual_pkgs = extract_pacman_pkgs_from_text(r.combined)
                             assert_pkg_set_eq(actual_pkgs, expected, ctx)
@@ -1722,11 +1734,9 @@ exit 0
                 assert_contains(r_build.combined, "Shell build: cargo build --release --locked", "plans cargo build")
                 local pkgs_build = extract_pacman_pkgs_from_text(r_build.combined)
                 local expected_build = {}
-                for i = 1, #FULL_PKGS do expected_build[#expected_build + 1] = FULL_PKGS[i] end
+                for i = 1, #FULL_PACMAN_PKGS do expected_build[#expected_build + 1] = FULL_PACMAN_PKGS[i] end
                 expected_build[#expected_build + 1] = "rust"
-                expected_build[#expected_build + 1] = "gcc"
-                expected_build[#expected_build + 1] = "pkgconf"
-                assert_pkg_set_eq(pkgs_build, expected_build, "fresh shell build adds rust, gcc, pkgconf when missing from PATH")
+                assert_pkg_set_eq(pkgs_build, expected_build, "fresh shell build adds rust alongside base-devel when missing from PATH")
             end)
 
             with_sandbox({ skip_xdg_mkdir = true, installed_pkgs = { "rustup" } }, function(sb)
@@ -1778,7 +1788,7 @@ exit 0
                     "--reboot", "--no-reboot", "--dry-run",
                 })
                 assert_eq(r_ov.rc, 0, "contradictory flags resolved cleanly")
-                assert_pkg_set_eq(extract_pacman_pkgs_from_text(r_ov.combined), MINIMAL_PKGS, "last-wins overrides")
+                assert_pkg_set_eq(extract_pacman_pkgs_from_text(r_ov.combined), MINIMAL_PACMAN_PKGS, "last-wins overrides")
                 assert_eq(sb:xdg_snapshot(), before, "dry-run/check flags wrote zero files")
             end)
         end)
@@ -2871,13 +2881,20 @@ exit 0
 
         test("bb.aur.none_no_side_effects", function()
             with_sandbox({}, function(sb)
+                local r_skip = sb:run({ INSTALL_SH, "--yes", "--skip-packages", "--skip-system-setup", "--no-zsh", "--no-log", "--aur", "none" })
+                assert_eq(r_skip.rc, 0, "--skip-packages --aur none exit 0")
+                assert_true(not sb:calls():find("GIT ", 1, true), "--skip-packages --aur none invokes zero git")
+                assert_true(not sb:calls():find("MAKEPKG", 1, true), "--skip-packages --aur none invokes zero makepkg")
+
+                sb:clear_calls()
                 local r = sb:run({ INSTALL_SH, "--yes", "--skip-system-setup", "--no-zsh", "--no-log", "--aur", "none" })
                 assert_eq(r.rc, 0, "--aur none exit 0")
-                assert_true(not sb:calls():find("GIT ", 1, true), "--aur none invokes zero git")
-                assert_true(not sb:calls():find("MAKEPKG", 1, true), "--aur none invokes zero makepkg")
+                assert_true(not sb:calls():find("yay-bin.git", 1, true), "--aur none does not clone yay-bin")
+                assert_true(not sb:calls():find("paru-bin.git", 1, true), "--aur none does not clone paru-bin")
+                assert_contains(sb:calls(), "ttf-rubik-vf.git", "--aur none still builds ttf-rubik-vf")
                 local pkgs = extract_pacman_syu_from_calls(sb:call_lines())
                 local pset = set_from_list(pkgs or {})
-                assert_true(not pset["base-devel"], "--aur none does not add base-devel")
+                assert_true(pset["base-devel"], "--aur none includes base-devel for AUR packages")
             end)
         end)
 

@@ -81,7 +81,7 @@ fn warm_overlay_frame_budget() {
 }
 
 fn render_p95(spec: &SurfaceSpec) -> Duration {
-    let mut renderer = Renderer::new("JetBrainsMono Nerd Font");
+    let mut renderer = Renderer::with_fonts("CaskaydiaCove Nerd Font", "Rubik", "Rubik");
     let mut dst = vec![0; (spec.width * spec.height * 4) as usize];
     for _ in 0..8 {
         renderer.render_spec_scaled(spec, (spec.width, spec.height), 1.0, &mut dst);

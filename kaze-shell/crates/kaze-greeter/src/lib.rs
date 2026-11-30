@@ -44,7 +44,8 @@ pub fn run(cache: &Path, sessions_dir: &Path) -> Result<(), String> {
         return Err(format!("no usable sessions in {}", sessions_dir.display()));
     }
     let (bundle, wall, avatar) = sync::load(cache).unwrap_or_default();
-    let (connection, mut queue, mut ui) = UiState::connect_greeter(&bundle.font)?;
+    let (connection, mut queue, mut ui) =
+        UiState::connect_greeter(&bundle.font, &bundle.sans_font, &bundle.clock_font)?;
     if !ui.has_xdg_shell() {
         return Err("xdg-shell is not available".into());
     }

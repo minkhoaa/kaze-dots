@@ -4,7 +4,7 @@
 
 Lightweight, keyboard-first dotfiles for **Hyprland 0.57+ (Lua)** + **`kaze-shell` (native Rust Wayland shell)** + **Foot** + **Zsh** on Arch Linux / CachyOS.
 
-Built around official Arch `[core]`/`[extra]` packages (**0 AUR at core**, offline, zero-telemetry) with a clean one-command TUI installer, atomic conflict replacement, optional Btrfs/Snapper snapshots, reversible rollback, **4 native layout presets**, **built-in + 8 custom palettes + Material 3 wallpaper themes**, **10 curated 4K wallpapers**, and **`kaze-shell greeter`** (`greetd`) styled to match out of the box.
+Built around Arch `[core]`/`[extra]` packages plus **`ttf-rubik-vf` (AUR)** (offline at runtime, zero-telemetry) with a clean one-command TUI installer, atomic conflict replacement, optional Btrfs/Snapper snapshots, reversible rollback, **4 native layout presets**, **built-in + 8 custom palettes + Material 3 wallpaper themes**, **10 curated 4K wallpapers**, and **`kaze-shell greeter`** (`greetd`) styled to match out of the box.
 
 ![kaze-dots default Dynamic Island style with Kanagawa theme](assets/screenshots/dynamic-island.webp)
 
@@ -111,10 +111,10 @@ For the native shell, see the [controls and settings](docs/kaze-shell-controls.m
 
 | Profile | Official Packages | Included |
 | --- | --- | --- |
-| `minimal` | 26 core + add-ons | Hyprland, Foot, Zsh (+ plugins), PipeWire/WirePlumber, NetworkManager, BlueZ, `btop`, JetBrainsMono Nerd Font, Noto CJK font collection, Lua, XDG portals (+ `kaze-shell` built from `kaze-shell/`) |
-| `full` | 50 core + add-ons | Everything in `minimal` + Thunar, `papirus-icon-theme`, `xdg-user-dirs`, Yazi (Sixel), Zathura, `imv`, `wf-recorder`/`ffmpeg`/`wl-mirror`, `gnome-keyring`, `fcitx5`, Noto fonts (Latin/Emoji), `fzf`, `zoxide`, `eza`, `bat`, `ripgrep`, `fd`, `starship`, `fastfetch` |
+| `minimal` | 26 official + `ttf-rubik-vf` (AUR) | Hyprland, Foot, Zsh (+ plugins), PipeWire/WirePlumber, NetworkManager, BlueZ, `btop`, CaskaydiaCove Nerd Font, Rubik (UI & clock), Noto CJK font collection, Lua, XDG portals (+ `kaze-shell` built from `kaze-shell/`) |
+| `full` | 50 official + `ttf-rubik-vf` (AUR) | Everything in `minimal` + Thunar, `papirus-icon-theme`, `xdg-user-dirs`, Yazi (Sixel), Zathura, `imv`, `wf-recorder`/`ffmpeg`/`wl-mirror`, `gnome-keyring`, `fcitx5`, Noto fonts (Latin/Emoji), `fzf`, `zoxide`, `eza`, `bat`, `ripgrep`, `fd`, `starship`, `fastfetch` |
 
-*(Default add-ons: `greetd` + `kaze-shell greeter` for login screen and `base-devel` + `git` for `yay-bin`; disable with `--dm none --aur none`.)*
+*(Default add-ons: `greetd` + `kaze-shell greeter` for login screen and `base-devel` + `git` for `yay-bin` + AUR fonts; pass `--dm none --aur none` to skip the DM and AUR helper.)*
 
 ## Repo Layout
 

@@ -88,6 +88,8 @@ pub struct LockWorkerConfig {
     pub real_name: String,
     pub avatar_path: Option<PathBuf>,
     pub font: String,
+    pub sans_font: String,
+    pub clock_font: String,
     pub font_scale: f32,
     pub high_contrast: bool,
     pub canvas_widgets: Vec<CanvasWidget>,
@@ -111,7 +113,9 @@ impl Default for LockWorkerConfig {
             username: current_username(),
             real_name: String::new(),
             avatar_path: None,
-            font: "JetBrainsMono Nerd Font".to_string(),
+            font: "CaskaydiaCove Nerd Font".to_string(),
+            sans_font: "Rubik".to_string(),
+            clock_font: "Rubik".to_string(),
             font_scale: 1.0,
             high_contrast: false,
             canvas_widgets: Vec::new(),
@@ -804,7 +808,7 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         cfg.real_name.as_str()
     };
     let initials = kaze_core::state::compute_initials(display_name);
-    let mut renderer = Renderer::new(&cfg.font);
+    let mut renderer = Renderer::with_fonts(&cfg.font, &cfg.sans_font, &cfg.clock_font);
     renderer.set_accessibility(cfg.font_scale, cfg.high_contrast);
     let (clock, first_min_wait) = ClockTime::now_and_duration_to_next_minute();
     let cancel_fprintd = Arc::new(AtomicBool::new(false));

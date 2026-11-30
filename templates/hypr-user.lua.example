@@ -5,7 +5,7 @@ return {
     -- profile = "minimal", -- "minimal" or "full"
     -- kb_layout = "us",
     -- accel_profile = "flat",
-    -- font = "JetBrainsMono Nerd Font",
+    -- font = "CaskaydiaCove Nerd Font",
     -- cursor_theme = "Adwaita",
     -- cursor_size = 24,
     -- browser = "xdg-open https://",

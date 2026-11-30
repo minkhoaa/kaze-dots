@@ -19,8 +19,10 @@ pub struct SyncSource {
 impl SyncSource {
     pub fn from_state(state: &kaze_core::AppState) -> Self {
         Self {
-            bundle: GreeterBundle::new(
+            bundle: GreeterBundle::with_fonts(
                 &state.config.bar.font,
+                &state.config.theme.font,
+                &state.config.theme.clock_font,
                 state.effective_font_scale,
                 state.layout_preset,
                 state.palette.for_mode(state.theme_mode),
@@ -287,8 +289,10 @@ mod tests {
 
     fn sample_source(wallpaper: Option<PathBuf>, avatar: Option<PathBuf>) -> SyncSource {
         SyncSource {
-            bundle: GreeterBundle::new(
-                "JetBrainsMono Nerd Font",
+            bundle: GreeterBundle::with_fonts(
+                "CaskaydiaCove Nerd Font",
+                "Rubik",
+                "Rubik",
                 1.25,
                 LayoutPreset::Omarchy,
                 &PaletteColors::default(),

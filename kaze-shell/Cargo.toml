@@ -44,7 +44,7 @@ unsafe_op_in_unsafe_fn = "warn"
 unwrap_used = "deny"
 
 [workspace.dependencies]
-ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+ab_glyph = { version = "0.2", default-features = false, features = ["std", "variable-fonts", "gvar-alloc"] }
 bitflags = "2"
 calloop = { version = "0.14", features = ["signals"] }
 calloop-wayland-source = "0.4"

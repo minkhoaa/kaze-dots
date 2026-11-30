@@ -95,6 +95,7 @@ SettingsCancel	Cancel
 SettingsCapabilities	Capabilities
 SettingsCanvas	Desktop & Lock Canvas
 SettingsCenterSlots	Center slots
+SettingsClockFont	Clock font
 SettingsCompositorBackend	Compositor backend
 SettingsDetails	Details
 SettingsDiagnostics	Diagnostics

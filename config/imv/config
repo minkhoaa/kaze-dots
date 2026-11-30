@@ -3,7 +3,7 @@
 [options]
 background = 1a1b26
 overlay = false
-overlay_font = JetBrainsMono Nerd Font:10
+overlay_font = CaskaydiaCove Nerd Font:10
 overlay_text_color = c0caf5
 overlay_background_color = 1a1b26
 overlay_background_alpha = e6

@@ -33,6 +33,8 @@ pub struct ThemeConfig {
     pub mode: ThemeMode,
     pub palette: String,
     pub palettes_dir: Option<PathBuf>,
+    pub font: String,
+    pub clock_font: String,
 }
 
 impl Default for ThemeConfig {
@@ -41,6 +43,8 @@ impl Default for ThemeConfig {
             mode: ThemeMode::Dark,
             palette: "Kanagawa".to_string(),
             palettes_dir: None,
+            font: "Rubik".to_string(),
+            clock_font: "Rubik".to_string(),
         }
     }
 }
@@ -198,7 +202,7 @@ impl Default for BarConfig {
             background_opacity: 0.94,
             exclusive: true,
             persistent_workspaces: 5,
-            font: "JetBrainsMono Nerd Font".to_string(),
+            font: "CaskaydiaCove Nerd Font".to_string(),
             start_slots: Vec::new(),
             center_slots: Vec::new(),
             end_slots: Self::DEFAULT_END_SLOTS
@@ -1936,12 +1940,18 @@ impl Config {
                 message: "notifications.default_timeout_ms must be > 0".into(),
             });
         }
-        if cfg.bar.font.trim().is_empty() {
-            errors.push(ValidationIssue {
-                severity: ValidationSeverity::Error,
-                path: "bar.font".into(),
-                message: "bar.font must not be empty".into(),
-            });
+        for (path, value) in [
+            ("theme.font", cfg.theme.font.as_str()),
+            ("theme.clock_font", cfg.theme.clock_font.as_str()),
+            ("bar.font", cfg.bar.font.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                errors.push(ValidationIssue {
+                    severity: ValidationSeverity::Error,
+                    path: path.into(),
+                    message: format!("{path} must not be empty"),
+                });
+            }
         }
         if let Some(ref p) = cfg.wallpaper.path {
             if p.as_os_str().is_empty() {

@@ -708,27 +708,9 @@ EOF
     esac
 }
 
-kaze_install_aur_helper() {
-    local aur_pkg="${1:-none}"
+kaze_build_aur_pkg() {
+    local aur_pkg="$1"
     local noconfirm="${2:-false}"
-    if [[ "$aur_pkg" == "none" ]]; then
-        return 0
-    fi
-
-    local bin_name=""
-    case "$aur_pkg" in
-        yay-bin)  bin_name="yay" ;;
-        paru-bin) bin_name="paru" ;;
-        *)
-            _kaze_msg_warn "Unsupported AUR helper '$aur_pkg' (expected yay-bin or paru-bin)"
-            return 1
-            ;;
-    esac
-
-    if command -v "$bin_name" >/dev/null 2>&1; then
-        _kaze_msg_ok "AUR helper '$bin_name' already in PATH; skipping $aur_pkg"
-        return 0
-    fi
 
     if ! command -v git >/dev/null 2>&1 || ! command -v makepkg >/dev/null 2>&1; then
         _kaze_msg_warn "git and base-devel (makepkg) are required to build $aur_pkg"
@@ -755,7 +737,46 @@ kaze_install_aur_helper() {
         return 1
     fi
     kaze_cleanup_aur_tmp
-    _kaze_msg_ok "Installed opt-in AUR helper $aur_pkg ($bin_name)"
+}
+
+kaze_install_aur_helper() {
+    local aur_pkg="${1:-none}"
+    local noconfirm="${2:-false}"
+    if [[ "$aur_pkg" == "none" ]]; then
+        return 0
+    fi
+
+    local bin_name=""
+    case "$aur_pkg" in
+        yay-bin)  bin_name="yay" ;;
+        paru-bin) bin_name="paru" ;;
+        *)
+            _kaze_msg_warn "Unsupported AUR helper '$aur_pkg' (expected yay-bin or paru-bin)"
+            return 1
+            ;;
+    esac
+
+    if command -v "$bin_name" >/dev/null 2>&1; then
+        _kaze_msg_ok "AUR helper '$bin_name' already in PATH; skipping $aur_pkg"
+        return 0
+    fi
+
+    kaze_build_aur_pkg "$aur_pkg" "$noconfirm" || return 1
+    _kaze_msg_ok "Installed AUR helper $aur_pkg ($bin_name)"
+}
+
+kaze_install_aur_packages() {
+    local noconfirm="${1:-false}"
+    shift || true
+    local pkg
+    for pkg in "$@"; do
+        if command -v pacman >/dev/null 2>&1 && pacman -Qq "$pkg" >/dev/null 2>&1; then
+            _kaze_msg_ok "AUR package '$pkg' already installed; skipping"
+            continue
+        fi
+        kaze_build_aur_pkg "$pkg" "$noconfirm" || return 1
+        _kaze_msg_ok "Installed AUR package $pkg"
+    done
 }
 
 kaze_detect_snapper() {

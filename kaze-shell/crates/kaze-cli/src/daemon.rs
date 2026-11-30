@@ -1772,6 +1772,10 @@ impl Daemon {
             cfg.background_color.clone(),
             "--font".to_string(),
             self.state.config.bar.font.clone(),
+            "--sans-font".to_string(),
+            self.state.config.theme.font.clone(),
+            "--clock-font".to_string(),
+            self.state.config.theme.clock_font.clone(),
             "--font-scale".to_string(),
             format!("{:.2}", self.state.effective_font_scale),
         ];
@@ -2135,7 +2139,11 @@ impl Daemon {
                         new_cfg.theme.palettes_dir.as_deref(),
                     );
                 }
-                self.ui.set_font(&new_cfg.bar.font);
+                self.ui.set_fonts(
+                    &new_cfg.bar.font,
+                    &new_cfg.theme.font,
+                    &new_cfg.theme.clock_font,
+                );
                 self.ui.set_accessibility(new_font_scale, high_contrast);
                 self.ui.configure_clipboard(
                     new_cfg.clipboard.ignore_mimes.clone(),
@@ -3276,7 +3284,11 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     {
         std::env::set_var("WAYLAND_DISPLAY", path);
     }
-    let (wayland_conn, mut event_queue, mut ui) = UiState::connect(&config.bar.font)?;
+    let (wayland_conn, mut event_queue, mut ui) = UiState::connect(
+        &config.bar.font,
+        &config.theme.font,
+        &config.theme.clock_font,
+    )?;
     event_queue
         .roundtrip(&mut ui)
         .map_err(|e| format!("initial Wayland roundtrip failed: {e}"))?;

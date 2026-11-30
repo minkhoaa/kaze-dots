@@ -52,8 +52,8 @@ usage() {
     cat <<EOF
 Usage: $0 [OPTIONS]
 
-Installs official Arch Linux [core]/[extra] packages for the chosen Kaze + kaze-shell profile
-(zero AUR dependencies at core), builds the native Rust kaze-shell release binary if needed,
+Installs official Arch Linux [core]/[extra] and AUR packages for the chosen Kaze + kaze-shell profile,
+builds the native Rust kaze-shell release binary if needed,
 applies symlinks and default kaze-shell/Foot configs via scripts/apply.sh, configures system
 services and Display Manager, and records the active profile and visual style under
 ~/.config/kaze without overwriting existing hypr/user.lua.
@@ -282,7 +282,7 @@ compute_pacman_packages() {
     elif [[ "$DM_CHOICE" == "greetd" ]]; then
         ADDON_PACKAGES+=("${PKG_DM_GREETD[@]}")
     fi
-    if [[ "$AUR_HELPER" != "none" ]]; then
+    if [[ "$AUR_HELPER" != "none" ]] || [[ "$SKIP_PACKAGES" == false && ${#AUR_PACKAGES[@]} -gt 0 ]]; then
         ADDON_PACKAGES+=("${PKG_AUR_PREREQS[@]}")
     fi
     NEED_SHELL_BUILD=false
@@ -297,7 +297,7 @@ compute_pacman_packages() {
         if ! command -v cargo >/dev/null 2>&1 && ! { command -v pacman >/dev/null 2>&1 && pacman -Qq rustup >/dev/null 2>&1; }; then
             ADDON_PACKAGES+=(rust)
         fi
-        if [[ "$AUR_HELPER" == "none" ]]; then
+        if [[ "$AUR_HELPER" == "none" && ${#AUR_PACKAGES[@]} -eq 0 ]]; then
             if ! command -v g++ >/dev/null 2>&1; then
                 ADDON_PACKAGES+=(gcc)
             fi
@@ -384,8 +384,11 @@ if [[ "$DRY_RUN" == true ]]; then
     if (( ${#CONFLICT_SOFT[@]} > 0 )); then
         echo "Soft conflicts: ${CONFLICT_SOFT[*]}"
     fi
-    echo "kaze-dots official Arch packages (${#PACKAGES[@]} total, 0 AUR):"
+    echo "kaze-dots Arch packages (${#PACKAGES[@]} official + ${#AUR_PACKAGES[@]} AUR):"
     printf '  %s\n' "${PACKAGES[@]}"
+    if (( ${#AUR_PACKAGES[@]} > 0 )) && [[ "$SKIP_PACKAGES" == false ]]; then
+        echo "AUR packages (${#AUR_PACKAGES[@]}): ${AUR_PACKAGES[*]}"
+    fi
     if (( ${#ADDON_PACKAGES[@]} > 0 )); then
         echo "Optional add-on packages (${#ADDON_PACKAGES[@]} official): ${ADDON_PACKAGES[*]}"
     fi
@@ -530,7 +533,7 @@ TOTAL_STEPS=3 # Preflight + Deploy + Doctor
 [[ "$NEED_SHELL_BUILD" == true ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$SYSTEM_SETUP" == "true" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$DM_CHOICE" != "none" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
-[[ "$AUR_HELPER" != "none" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
+[[ "$AUR_HELPER" != "none" || ( "$SKIP_PACKAGES" == false && ${#AUR_PACKAGES[@]} -gt 0 ) ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$SET_ZSH" == "true" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 STEP_NUM=1
 
@@ -544,7 +547,7 @@ if [[ "$SKIP_PACKAGES" == false ]]; then
         echo "install.sh: Arch Linux (pacman) is required (or pass --skip-packages)." >&2
         exit 1
     fi
-    log_ok "Arch Linux & pacman verified (${#PACKAGES[@]} core + ${#ADDON_PACKAGES[@]} add-on pkgs, 0 AUR core)"
+    log_ok "Arch Linux & pacman verified (${#PACKAGES[@]} official + ${#ADDON_PACKAGES[@]} add-on + ${#AUR_PACKAGES[@]} AUR pkgs)"
 else
     log_info "Skipping package installation (--skip-packages)"
 fi
@@ -748,18 +751,29 @@ if [[ "$SET_ZSH" == "true" ]]; then
 fi
 
 AUR_FAILED=false
-if [[ "$AUR_HELPER" != "none" ]]; then
+if [[ "$AUR_HELPER" != "none" ]] || [[ "$SKIP_PACKAGES" == false && ${#AUR_PACKAGES[@]} -gt 0 ]]; then
     echo ""
-    log_step "$STEP_NUM" "$TOTAL_STEPS" "Installing opt-in AUR helper ($AUR_HELPER)"
+    log_step "$STEP_NUM" "$TOTAL_STEPS" "Installing AUR helper & AUR packages"
     STEP_NUM=$(( STEP_NUM + 1 ))
     AUR_NOCONFIRM=false
     if [[ "$AUTO_YES" == true || "$PACMAN_NOCONFIRM" == true ]]; then
         AUR_NOCONFIRM=true
     fi
-    if ! kaze_install_aur_helper "$AUR_HELPER" "$AUR_NOCONFIRM"; then
-        AUR_FAILED=true
-        kaze_cleanup_aur_tmp
-        log_warn "Opt-in AUR helper '$AUR_HELPER' failed; core kaze-dots desktop deployment is unaffected."
+    if [[ "$AUR_HELPER" != "none" ]]; then
+        if ! kaze_install_aur_helper "$AUR_HELPER" "$AUR_NOCONFIRM"; then
+            AUR_FAILED=true
+            kaze_cleanup_aur_tmp
+            log_warn "AUR helper '$AUR_HELPER' failed; core kaze-dots desktop deployment is unaffected."
+        fi
+    fi
+    if [[ "$SKIP_PACKAGES" == false && ${#AUR_PACKAGES[@]} -gt 0 ]]; then
+        if ! kaze_install_aur_packages "$AUR_NOCONFIRM" "${AUR_PACKAGES[@]}"; then
+            AUR_FAILED=true
+            kaze_cleanup_aur_tmp
+            log_warn "AUR package installation failed; kaze-shell will fall back to Noto Sans."
+        elif [[ "$SYSTEM_SETUP" == "true" ]] && command -v fc-cache >/dev/null 2>&1; then
+            fc-cache -f >/dev/null 2>&1 || true
+        fi
     fi
 fi
 
