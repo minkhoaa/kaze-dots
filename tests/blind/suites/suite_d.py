@@ -98,10 +98,14 @@ def test_d01_dbus_spec_compliance(ctx: BlindContext) -> None:
     caps = [str(c) for c in iface.GetCapabilities()]
     ctx.require("body" in caps and "actions" in caps, f"incomplete GetCapabilities: {caps}")
 
+    _, orig_preset_raw, _ = ctx.proc.kaze_msg("layout-status")
+    orig_preset = orig_preset_raw.strip() or "island"
     events: list[tuple] = []
     stop = threading.Event()
     thr = _run_signal_listener(events, stop)
     try:
+        ctx.proc.kaze_msg("layout-set", "omarchy")
+        time.sleep(0.2)
         nid = _notify_dbus(iface, "D01 Spec", ctx.nonce("d01"), timeout_ms=10000)
         ctx.require(nid > 0, f"Notify returned invalid id {nid}")
         ctx.require(
@@ -123,10 +127,13 @@ def test_d01_dbus_spec_compliance(ctx: BlindContext) -> None:
         stop.set()
         thr.join(timeout=2)
         ctx.proc.kaze_msg("notify-clear")
+        ctx.proc.kaze_msg("layout-set", orig_preset)
 
 
 def test_d02_vietnamese_cjk_emoji_anti_tofu(ctx: BlindContext) -> None:
     _, iface = _notif_iface()
+    _, orig_preset_raw, _ = ctx.proc.kaze_msg("layout-status")
+    orig_preset = orig_preset_raw.strip() or "island"
     nonce_vn = ctx.nonce("vn")
     vn_title = "Tiếng Việt 🎉"
     vn_body = f"Tiếng Việt: Ă Â Đ Ê Ô Ơ Ư — ệ ử ỡ ũ {nonce_vn}"
@@ -136,6 +143,8 @@ def test_d02_vietnamese_cjk_emoji_anti_tofu(ctx: BlindContext) -> None:
     tofu_body_cjk = "\ufffd" * len(cjk_body)
 
     try:
+        ctx.proc.kaze_msg("layout-set", "omarchy")
+        time.sleep(0.2)
         # Capture tofu baseline first
         id_tofu = _notify_dbus(iface, tofu_title, tofu_body_vn, timeout_ms=15000)
         layer_tofu = ctx.proc.wait_layer("kaze-notify", present=True, timeout=2.0)
@@ -192,11 +201,16 @@ def test_d02_vietnamese_cjk_emoji_anti_tofu(ctx: BlindContext) -> None:
     finally:
         ctx.proc.kaze_msg("notify-clear")
         ctx.proc.wait_layer("kaze-notify", present=False, timeout=2.0)
+        ctx.proc.kaze_msg("layout-set", orig_preset)
 
 
 def test_d03_replaces_id_in_place(ctx: BlindContext) -> None:
     _, iface = _notif_iface()
+    _, orig_preset_raw, _ = ctx.proc.kaze_msg("layout-status")
+    orig_preset = orig_preset_raw.strip() or "island"
     try:
+        ctx.proc.kaze_msg("layout-set", "omarchy")
+        time.sleep(0.2)
         nid = _notify_dbus(iface, "Progress", "Downloading 10%", timeout_ms=12000)
         l0 = ctx.proc.wait_layer("kaze-notify", present=True, timeout=2.0)
         ctx.require(l0 is not None, "kaze-notify did not appear")
@@ -227,11 +241,16 @@ def test_d03_replaces_id_in_place(ctx: BlindContext) -> None:
     finally:
         ctx.proc.kaze_msg("notify-clear")
         ctx.proc.wait_layer("kaze-notify", present=False, timeout=2.0)
+        ctx.proc.kaze_msg("layout-set", orig_preset)
 
 
 def test_d04_urgency_dnd_matrix(ctx: BlindContext) -> None:
     _, iface = _notif_iface()
+    _, orig_preset_raw, _ = ctx.proc.kaze_msg("layout-status")
+    orig_preset = orig_preset_raw.strip() or "island"
     try:
+        ctx.proc.kaze_msg("layout-set", "omarchy")
+        time.sleep(0.2)
         # Capture normal border/look first for comparison
         _notify_dbus(iface, "Normal Ref", ctx.nonce("norm"), urgency=1, timeout_ms=8000)
         ln = ctx.proc.wait_layer("kaze-notify", present=True, timeout=2.0)
@@ -258,14 +277,20 @@ def test_d04_urgency_dnd_matrix(ctx: BlindContext) -> None:
         ctx.require(lc is not None, "critical notification was suppressed by DND")
         time.sleep(0.2)
         img_crit = ctx.vis.capture_ppm(region=(lc["x"], lc["y"], lc["w"], min(lc["h"], 90)))
-        if (img_crit.width, img_crit.height) == (img_norm.width, img_norm.height):
-            # Check border edge pixels differ (top 3px row)
-            top_norm = ctx.vis.mean_rgb(img_norm, (0, 0, img_norm.width - 1, 2))
-            top_crit = ctx.vis.mean_rgb(img_crit, (0, 0, img_crit.width - 1, 2))
-            ctx.require(
-                sum(abs(a - b) for a, b in zip(top_norm, top_crit)) > 15.0,
-                f"critical notification border indistinguishable from normal ({top_norm} vs {top_crit})",
-            )
+        red_norm = sum(
+            1
+            for i in range(0, len(img_norm.data), 3)
+            if img_norm.data[i] >= img_norm.data[i + 1] + 35 and img_norm.data[i] >= img_norm.data[i + 2] + 35
+        )
+        red_crit = sum(
+            1
+            for i in range(0, len(img_crit.data), 3)
+            if img_crit.data[i] >= img_crit.data[i + 1] + 35 and img_crit.data[i] >= img_crit.data[i + 2] + 35
+        )
+        ctx.require(
+            red_crit >= 20 and red_crit > red_norm + 15,
+            f"critical notification missing red accent vs normal (red_norm={red_norm}, red_crit={red_crit})",
+        )
 
         time.sleep(8.5)
         ctx.require(
@@ -276,13 +301,18 @@ def test_d04_urgency_dnd_matrix(ctx: BlindContext) -> None:
         ctx.proc.kaze_msg("notify-clear")
         ctx.proc.kaze_msg("dnd-off")
         ctx.proc.wait_layer("kaze-notify", present=False, timeout=2.0)
+        ctx.proc.kaze_msg("layout-set", orig_preset)
 
 
 def test_d05_notification_storm(ctx: BlindContext) -> None:
     _, iface = _notif_iface()
+    _, orig_preset_raw, _ = ctx.proc.kaze_msg("layout-status")
+    orig_preset = orig_preset_raw.strip() or "island"
     pid0 = ctx.proc.get_shell_pid()
     base_memfd = ctx.proc.snapshot(pid0)["memfd_count"]
     try:
+        ctx.proc.kaze_msg("layout-set", "omarchy")
+        time.sleep(0.2)
         for i in range(50):
             _notify_dbus(iface, f"Storm #{i}", ctx.nonce("storm"), urgency=1, timeout_ms=2500)
             time.sleep(0.015)
@@ -309,14 +339,19 @@ def test_d05_notification_storm(ctx: BlindContext) -> None:
         )
     finally:
         ctx.proc.kaze_msg("notify-clear")
+        ctx.proc.kaze_msg("layout-set", orig_preset)
 
 
 def test_d06_action_and_mouse_clicks(ctx: BlindContext) -> None:
     _, iface = _notif_iface()
+    _, orig_preset_raw, _ = ctx.proc.kaze_msg("layout-status")
+    orig_preset = orig_preset_raw.strip() or "island"
     events: list[tuple] = []
     stop = threading.Event()
     thr = _run_signal_listener(events, stop)
     try:
+        ctx.proc.kaze_msg("layout-set", "omarchy")
+        time.sleep(0.2)
         # 1. Left-click on notification with default action -> ActionInvoked + close
         nid1 = _notify_dbus(
             iface,
@@ -360,6 +395,7 @@ def test_d06_action_and_mouse_clicks(ctx: BlindContext) -> None:
         stop.set()
         thr.join(timeout=2)
         ctx.proc.kaze_msg("notify-clear")
+        ctx.proc.kaze_msg("layout-set", orig_preset)
 
 
 def _set_drm_connector(ctx: BlindContext, name: str, state: str) -> None:

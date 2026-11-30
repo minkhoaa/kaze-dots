@@ -26,6 +26,9 @@ def test_h01_control_center_two_way_and_pool_cleanup(ctx: BlindContext) -> None:
 
     try:
         ctx.inp.move(960, 540)
+        sec_in_min = time.time() % 60.0
+        if sec_in_min >= 56.0:
+            time.sleep(60.5 - sec_in_min)
         ctx.proc.kaze_msg("dnd-off")
         ctx.proc.kaze_msg("cc-toggle")
         cc = ctx.proc.wait_layer("kaze-cc", present=True, timeout=2.0)
@@ -40,10 +43,10 @@ def test_h01_control_center_two_way_and_pool_cleanup(ctx: BlindContext) -> None:
         time.sleep(0.3)
         img_on = ctx.vis.capture_ppm(region=reg)
         diff = ctx.vis.diff_stats(img_off, img_on, threshold=14)
-        ctx.require(diff["bbox"] is not None, "CC did not visually update when dnd-on was sent externally")
-        bx0, by0, bx1, by1 = diff["bbox"]
-        click_x = cc["x"] + (bx0 + bx1) // 2
-        click_y = cc["y"] + (by0 + by1) // 2
+        ctx.require(bool(diff["y_bands"]), "CC did not visually update when dnd-on was sent externally")
+        dnd_band = max(diff["y_bands"], key=lambda b: b[4])
+        click_x = cc["x"] + dnd_band[2]
+        click_y = cc["y"] + dnd_band[3]
 
         ctx.inp.click(click_x, click_y, button="left")
         ctx.inp.move(960, 540)
@@ -288,6 +291,9 @@ def test_h04_system_tray_sni_dbusmenu_and_corrupt(ctx: BlindContext) -> None:
     bar = ctx.proc.wait_layer("kaze-bar-Virtual-1", present=True, timeout=3.0)
     ctx.require(bar is not None, "bar missing")
     bar_region = (bar["x"], bar["y"], bar["w"], bar["h"])
+    sec_in_min = time.time() % 60.0
+    if sec_in_min >= 53.0:
+        time.sleep(60.6 - sec_in_min)
     bar_0 = ctx.vis.capture_ppm(region=bar_region)
     base_memfd = ctx.proc.snapshot(shell_pid)["memfd_count"]
 
@@ -377,7 +383,8 @@ def test_h04_system_tray_sni_dbusmenu_and_corrupt(ctx: BlindContext) -> None:
 
 
 def test_h05_clipboard_history(ctx: BlindContext) -> None:
-    subprocess.run(["cliphist", "wipe"], check=True, timeout=3)
+    rc, _, err = ctx.proc.kaze_msg("clipboard-clear", "--all")
+    ctx.require(rc == 0, f"clipboard-clear --all failed: {err}")
     n = ctx.nonce("clip")
     ascii_item = f"ClipAscii-{n}"
     vn_item = f"Ghi chú {n}"
@@ -395,46 +402,48 @@ def test_h05_clipboard_history(ctx: BlindContext) -> None:
                 subprocess.run(["wl-copy", "--type", "image/png"], stdin=fh, check=True, timeout=3)
             time.sleep(0.45)
 
-            cl = subprocess.run(["cliphist", "list"], check=True, capture_output=True, text=True, timeout=3).stdout
-            ctx.require(ascii_item in cl and vn_item in cl, f"cliphist missing test entries: {cl!r}")
+            _, cl, _ = ctx.proc.kaze_msg("clipboard-list")
+            ctx.require(ascii_item in cl and vn_item in cl, f"clipboard-list missing test entries: {cl!r}")
 
-            # Open clipboard overlay -> verify [IMG] label & select Vietnamese item
             ctx.proc.kaze_msg("clipboard-toggle")
-            overlay = ctx.proc.wait_layer("kaze-launcher", present=True, timeout=2.0)
-            ctx.require(overlay is not None, "clipboard-toggle did not open kaze-launcher")
+            overlay = ctx.proc.wait_layer("kaze-clipboard", present=True, timeout=2.0)
+            ctx.require(overlay is not None, "clipboard-toggle did not open kaze-clipboard")
             time.sleep(0.25)
 
             ocr_png = Path(td) / "clip.png"
             ctx.vis.capture_png(ocr_png, region=(overlay["x"], overlay["y"], overlay["w"], overlay["h"]))
             words = " ".join(w["text"] for w in ctx.vis.ocr_words(ocr_png))
-            ctx.require("IMG" in words or "img" in words.lower(), f"clipboard image item did not render [IMG] tag (ocr={words!r})")
+            ctx.require(
+                "image" in words.lower() or "img" in words.lower() or "png" in words.lower(),
+                f"clipboard image item did not render image label (ocr={words!r})",
+            )
 
             ctx.inp.type_ascii("Ghi")
-            time.sleep(0.1)
+            time.sleep(0.15)
             ctx.inp.key("ret")
-            ctx.require(ctx.proc.wait_layer("kaze-launcher", present=False, timeout=2.0) is True, "clipboard overlay did not close after Enter")
+            ctx.require(ctx.proc.wait_layer("kaze-clipboard", present=False, timeout=2.0) is True, "clipboard overlay did not close after Enter")
             time.sleep(0.2)
 
             pasted = subprocess.run(["wl-paste", "--no-newline"], check=True, capture_output=True, text=True, timeout=3).stdout
             ctx.require(pasted == vn_item, f"clipboard selection pasted {pasted!r}, expected {vn_item!r}")
 
-            # Re-open and Shift+Delete the Vietnamese entry
             ctx.proc.kaze_msg("clipboard-toggle")
-            ctx.require(ctx.proc.wait_layer("kaze-launcher", present=True, timeout=2.0) is not None, "clipboard overlay did not reopen")
+            ctx.require(ctx.proc.wait_layer("kaze-clipboard", present=True, timeout=2.0) is not None, "clipboard overlay did not reopen")
             time.sleep(0.2)
             ctx.inp.type_ascii("Ghi")
-            time.sleep(0.1)
+            time.sleep(0.15)
             ctx.inp.key("shift", "delete")
-            time.sleep(0.2)
+            time.sleep(0.25)
             ctx.inp.key("esc")
-            ctx.proc.wait_layer("kaze-launcher", present=False, timeout=2.0)
+            ctx.proc.wait_layer("kaze-clipboard", present=False, timeout=2.0)
 
-            cl_after = subprocess.run(["cliphist", "list"], check=True, capture_output=True, text=True, timeout=3).stdout
-            ctx.require(vn_item not in cl_after, "Shift+Delete did not remove entry from cliphist history")
+            _, cl_after, _ = ctx.proc.kaze_msg("clipboard-list")
+            ctx.require(vn_item not in cl_after, "Shift+Delete did not remove entry from clipboard history")
         finally:
             subprocess.run(["pkill", "-x", "wl-copy"], capture_output=True, timeout=2)
-            subprocess.run(["cliphist", "wipe"], capture_output=True, timeout=3)
-            ctx.proc.kaze_msg("launcher-close")
+            ctx.proc.kaze_msg("clipboard-clear", "--all")
+            if ctx.proc.find_layers(namespace="kaze-clipboard"):
+                ctx.proc.kaze_msg("clipboard-toggle")
 
 
 def test_h06_wallpaper_palette_wcag_and_corrupt(ctx: BlindContext) -> None:

@@ -260,6 +260,8 @@ def test_a06_config_hot_reload_and_debounce(ctx: BlindContext) -> None:
 def test_a07_corrupt_partial_and_deleted_config(ctx: BlindContext) -> None:
     cfg_path = Path.home() / ".config" / "kaze-shell" / "config.toml"
     original = cfg_path.read_text(encoding="utf-8")
+    _, orig_preset_raw, _ = ctx.proc.kaze_msg("layout-status")
+    orig_preset = orig_preset_raw.strip() or "omarchy"
     pid0 = ctx.proc.get_shell_pid()
     start0, _ = ctx.proc.read_stat(pid0)
 
@@ -286,13 +288,16 @@ def test_a07_corrupt_partial_and_deleted_config(ctx: BlindContext) -> None:
         ctx.require(rc == 0 and out == "pong", "daemon unresponsive after config.toml deletion")
 
         # 4. Recreated valid config.toml should hot-reload again
-        cfg_path.write_text(_replace_bar_thickness(original, 44), encoding="utf-8")
+        recreated = re.sub(r'(?m)^(preset\s*=\s*)"[^"]*"', r'\1"omarchy"', original, count=1)
+        cfg_path.write_text(_replace_bar_thickness(recreated, 44), encoding="utf-8")
         ctx.require(_wait_bar_width(ctx, 44, 0.8), "hot-reload did not recover after config.toml was recreated")
         pid1 = ctx.proc.get_shell_pid()
         start1, _ = ctx.proc.read_stat(pid1)
         ctx.require(pid1 == pid0 and start1 == start0, "daemon PID/start_time changed during config fault test")
     finally:
         cfg_path.write_text(original, encoding="utf-8")
+        time.sleep(0.15)
+        ctx.proc.kaze_msg("layout-set", orig_preset)
         _wait_bar_width(ctx, 42, 1.0)
 
 

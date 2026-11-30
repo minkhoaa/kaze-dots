@@ -365,6 +365,13 @@ def hypr_dispatch(ctx: Any, name: str, *args: str, check: bool = False, timeout:
 
 
 def restore_primary_monitor(ctx: Any) -> None:
+    try:
+        cur_tr = next((m.get("transform", 0) for m in hypr_monitors(ctx) if m.get("name") == "Virtual-1"), 0)
+    except Exception:
+        cur_tr = 0
+    if cur_tr:
+        hypr_set_monitor(ctx, "Virtual-1,1920x1080@60,0x0,1.25,transform,0", check=False, timeout=8.0)
+        time.sleep(0.15)
     hypr_set_monitor(ctx, "Virtual-1,1920x1080@60,0x0,1,transform,0", check=False, timeout=8.0)
     time.sleep(0.25)
     hypr_dispatch(ctx, "workspace", "1", check=False, timeout=5.0)

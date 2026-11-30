@@ -480,6 +480,9 @@ d = Path({vdir!r}); d.mkdir(parents=True, exist_ok=True)
         cfg = f"""
 offline_mode = true
 
+[island]
+absorb_notify = false
+
 [calendar]
 vdir_paths = ["{vdir}"]
 ics_urls = ["{info['http_url']}/calendar.ics"]

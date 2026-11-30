@@ -361,7 +361,7 @@ def _case_r05(ctx: SuiteContext) -> None:
     except Exception:
         orig_kb = ""
     try:
-        write_guest_file(ctx, SET_PATH, '[osd]\nposition = "center"\n')
+        write_guest_file(ctx, SET_PATH, '[island]\nabsorb_osd = false\n[osd]\nposition = "center"\n')
         ctx.kaze_msg(["reload"])
         time.sleep(0.3)
 
