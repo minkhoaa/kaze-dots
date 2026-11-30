@@ -2150,7 +2150,6 @@ fn build_bar_surface(
 
         // Start cluster: Workspaces + start_slots
         let mut cur_y = pad + bar.border_width;
-        let start_cluster_top = cur_y - pad;
         for (ws_id, focused, occupied) in &workspaces {
             let morph = workspace_morph(ws_springs, *ws_id, *focused, *occupied);
             let slot_len = 36.0;
@@ -2181,8 +2180,10 @@ fn build_bar_surface(
             cur_y += cell_h + spacing;
         }
         if let Some(ref mut regs) = input_regions {
-            let h = (cur_y - start_cluster_top).max(cell_h + pad * 2.0);
-            let pill = Rect::new(0.0, start_cluster_top.max(0.0), bw, h);
+            let content_end = cur_y - spacing;
+            let h =
+                (content_end + pad + bar.border_width).max(cell_h + (pad + bar.border_width) * 2.0);
+            let pill = Rect::new(0.0, 0.0, bw, h);
             commands.insert(
                 0,
                 PaintCmd::RoundedRect {
@@ -2199,11 +2200,12 @@ fn build_bar_surface(
         // Center cluster
         let center_y = bh * 0.5;
         if center_slots.is_empty() {
-            let row_h = (18.0 * state.effective_font_scale).clamp(18.0, 23.0);
+            let row_h = (15.0 * state.effective_font_scale).clamp(14.0, 19.0);
             let hh_rect = Rect::new(pad + shift_x, center_y - row_h, cell_w, row_h);
             let mm_rect = Rect::new(pad + shift_x, center_y, cell_w, row_h);
             if let Some(ref mut regs) = input_regions {
-                let pill = Rect::new(0.0, center_y - 24.0, bw, 48.0);
+                let half_h = (row_h + pad + bar.border_width).max(24.0);
+                let pill = Rect::new(0.0, center_y - half_h, bw, half_h * 2.0);
                 commands.push(PaintCmd::RoundedRect {
                     rect: pill,
                     radius: pill_r,
@@ -2236,9 +2238,10 @@ fn build_bar_surface(
         } else {
             let total_ch = center_slots.len() as f32 * cell_h
                 + center_slots.len().saturating_sub(1) as f32 * spacing;
+            let pill_pad = pad + bar.border_width;
             let mut cy = (center_y - total_ch * 0.5).max(cur_y + spacing);
             if let Some(ref mut regs) = input_regions {
-                let pill = Rect::new(0.0, (cy - pad).max(0.0), bw, total_ch + pad * 2.0);
+                let pill = Rect::new(0.0, (cy - pill_pad).max(0.0), bw, total_ch + pill_pad * 2.0);
                 commands.push(PaintCmd::RoundedRect {
                     rect: pill,
                     radius: pill_r,
@@ -2261,8 +2264,14 @@ fn build_bar_surface(
             end_slots.len() as f32 * slot_h + (end_slots.len().saturating_sub(1)) as f32 * spacing;
         let mut slot_y = (bh - pad - bar.border_width - total_slots_h).max(center_y + 24.0);
         if let Some(ref mut regs) = input_regions {
+            let pill_pad = pad + bar.border_width;
             if !end_slots.is_empty() {
-                let pill = Rect::new(0.0, (slot_y - pad).max(0.0), bw, total_slots_h + pad * 2.0);
+                let pill = Rect::new(
+                    0.0,
+                    (slot_y - pill_pad).max(0.0),
+                    bw,
+                    total_slots_h + pill_pad * 2.0,
+                );
                 commands.push(PaintCmd::RoundedRect {
                     rect: pill,
                     radius: pill_r,
@@ -2300,12 +2309,19 @@ fn build_bar_surface(
             .map(|&(id, focused, occupied)| ws_len(id, focused, occupied))
             .sum::<f32>()
             + workspaces.len().saturating_sub(1) as f32 * spacing;
-        let start_extra_w: f32 = start_metrics.iter().map(|(w, _)| *w + spacing).sum();
+        let start_extra_w: f32 = start_metrics.iter().map(|(w, _)| *w).sum::<f32>()
+            + start_metrics.len().saturating_sub(1) as f32 * spacing
+            + if !workspaces.is_empty() && !start_metrics.is_empty() {
+                spacing
+            } else {
+                0.0
+            };
         if let Some(ref mut regs) = input_regions {
+            let pill_pad = pad + bar.border_width;
             let pill = Rect::new(
                 0.0,
                 0.0,
-                (pad * 2.0 + ws_total_w + start_extra_w).max(40.0),
+                (pill_pad * 2.0 + ws_total_w + start_extra_w).max(40.0),
                 bh,
             );
             commands.push(PaintCmd::RoundedRect {
@@ -2346,8 +2362,9 @@ fn build_bar_surface(
         let center_right = if center_slots.is_empty() {
             let clock_w = 56.0 * state.effective_font_scale.min(cell_h * 0.92 / 12.0);
             let clock_rect = Rect::new((bw - clock_w) * 0.5, pad, clock_w, cell_h);
+            let pill_pad = pad + bar.border_width;
             if let Some(ref mut regs) = input_regions {
-                let pill = Rect::new(clock_rect.x - pad, 0.0, clock_w + pad * 2.0, bh);
+                let pill = Rect::new(clock_rect.x - pill_pad, 0.0, clock_w + pill_pad * 2.0, bh);
                 commands.push(PaintCmd::RoundedRect {
                     rect: pill,
                     radius: pill_r,
@@ -2373,9 +2390,10 @@ fn build_bar_surface(
         } else {
             let total_cw: f32 = center_metrics.iter().map(|(w, _)| *w).sum::<f32>()
                 + center_slots.len().saturating_sub(1) as f32 * spacing;
+            let pill_pad = pad + bar.border_width;
             let mut cx = ((bw - total_cw) * 0.5).max(cur_x + 8.0);
             if let Some(ref mut regs) = input_regions {
-                let pill = Rect::new(cx - pad, 0.0, total_cw + pad * 2.0, bh);
+                let pill = Rect::new(cx - pill_pad, 0.0, total_cw + pill_pad * 2.0, bh);
                 commands.push(PaintCmd::RoundedRect {
                     rect: pill,
                     radius: pill_r,
@@ -2399,11 +2417,12 @@ fn build_bar_surface(
             + (end_slots.len().saturating_sub(1)) as f32 * spacing;
         let mut slot_x = (bw - pad - bar.border_width - total_slots_w).max(center_right + 8.0);
         if let Some(ref mut regs) = input_regions {
+            let pill_pad = pad + bar.border_width;
             if !end_slots.is_empty() {
                 let pill = Rect::new(
-                    (slot_x - pad).max(0.0),
+                    (slot_x - pill_pad).max(0.0),
                     0.0,
-                    (total_slots_w + pad * 2.0 + bar.border_width).min(bw),
+                    (total_slots_w + pill_pad * 2.0).min(bw),
                     bh,
                 );
                 commands.push(PaintCmd::RoundedRect {

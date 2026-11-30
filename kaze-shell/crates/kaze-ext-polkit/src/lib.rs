@@ -139,7 +139,7 @@ impl PolkitExtension {
         let mut hit_targets = Vec::new();
 
         commands.push(PaintCmd::RichText {
-            rect: Rect::new(22.0, 18.0, w - 44.0, 28.0),
+            rect: Rect::new(22.0, 22.0, w - 44.0, 28.0),
             text: t(I18nKey::PolkitAuthenticate).to_string(),
             color: fg,
             size: 17.0,
@@ -154,7 +154,7 @@ impl PolkitExtension {
             sess.request.message.as_str()
         };
         commands.push(PaintCmd::RichText {
-            rect: Rect::new(22.0, 48.0, w - 44.0, 44.0),
+            rect: Rect::new(22.0, 52.0, w - 44.0, 42.0),
             text: msg.to_string(),
             color: muted,
             size: 13.0,
@@ -247,7 +247,7 @@ impl PolkitExtension {
             });
         }
 
-        let btn_y = h - 54.0;
+        let btn_y = h - 22.0 - 34.0;
         let btn_w = 132.0;
         let btn_h = 34.0;
         let cancel_rect = Rect::new(w - 22.0 - btn_w * 2.0 - 10.0, btn_y, btn_w, btn_h);

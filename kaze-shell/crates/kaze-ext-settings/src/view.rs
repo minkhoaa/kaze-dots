@@ -369,14 +369,14 @@ impl SettingsView {
         ui.hit(search, "settings:search");
         if self.can_undo || self.pending.is_some() {
             ui.button(
-                Rect::new(w - 176.0, 15.0, 114.0, 36.0),
+                Rect::new(w - 174.0, 15.0, 114.0, 36.0),
                 "settings:undo",
                 t(SettingsUndo),
                 false,
             );
         }
         ui.button(
-            Rect::new(w - 53.0, 15.0, 36.0, 36.0),
+            Rect::new(w - 52.0, 15.0, 36.0, 36.0),
             "settings:close",
             "X",
             false,

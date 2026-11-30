@@ -167,7 +167,7 @@ pub fn render_sidebar(
     });
     let colors = state.palette.for_mode(state.theme_mode);
     commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(6.0, indicator_y, sb_w - 12.0, 30.0),
+        rect: Rect::new(8.0, indicator_y, sb_w - 16.0, 30.0),
         radius: 15.0,
         fill: Some(colors.primary_container_color()),
         stroke: None,
@@ -177,7 +177,7 @@ pub fn render_sidebar(
     let btn_h = 30.0;
     for &(tab, label, icon) in CcTab::ALL {
         let is_sel = tab == active_tab;
-        let rect = Rect::new(6.0, y, sb_w - 12.0, btn_h);
+        let rect = Rect::new(8.0, y, sb_w - 16.0, btn_h);
         let fg = if is_sel {
             colors.on_primary_container_color()
         } else {
@@ -609,9 +609,10 @@ pub fn render_home_tab(
         ("cc:op:record", IconKind::Record, t(I18nKey::OpRecord)),
         ("cc:op:settings", IconKind::Settings, t(I18nKey::OpSettings)),
     ];
-    let op_gap = 3.0;
+    let op_gap = 6.0;
     let op_w = (inner_w - op_gap * 3.0) / 4.0;
     let op_h = 32.0;
+    y += 4.0;
     for (idx, (id, icon, text)) in ops.iter().enumerate() {
         let rect = Rect::new(x0 + idx as f32 * (op_w + op_gap), y, op_w, op_h);
         ui::segmented_button(
@@ -691,10 +692,10 @@ pub fn render_home_tab(
             });
             bx += 30.0;
         }
-        y += 50.0;
+        y += 52.0;
     }
 
-    y = render_notif_list(commands, hit_targets, state, pal, x0, inner_w, y, 2);
+    y = render_notif_list(commands, hit_targets, state, pal, x0, inner_w, y, 2) + 8.0;
 
     // Power Bar
     let power_btns = [
@@ -782,7 +783,7 @@ pub fn render_home_tab(
             id: (*id).to_string(),
         });
     }
-    y + ph + 10.0
+    y + ph
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -928,7 +929,7 @@ pub fn render_network_tab(
             mono: false,
         });
         if ap.saved {
-            let frect = Rect::new(x0 + inner_w - 58.0, y + 4.0, 52.0, 22.0);
+            let frect = Rect::new(x0 + inner_w - 60.0, y + 4.0, 52.0, 22.0);
             push_pill_btn(
                 commands,
                 hit_targets,
@@ -974,7 +975,7 @@ pub fn render_network_tab(
             ) + 4.0;
         }
     }
-    y + 8.0
+    y
 }
 
 pub fn render_bluetooth_tab(
@@ -1022,7 +1023,7 @@ pub fn render_bluetooth_tab(
             bold: false,
             align: TextAlign::Center,
         });
-        return y + 32.0;
+        return y + 24.0;
     }
     for (idx, dev) in state.bluetooth.devices.iter().take(6).enumerate() {
         let r = Rect::new(x0, y, inner_w, 34.0);
@@ -1050,7 +1051,7 @@ pub fn render_bluetooth_tab(
             dev.name.clone()
         };
         commands.push(PaintCmd::UiText {
-            rect: Rect::new(x0 + 8.0, y + 8.0, inner_w - 134.0, 18.0),
+            rect: Rect::new(x0 + 8.0, y + 8.0, inner_w - 138.0, 18.0),
             text: format!("{title}{bat}"),
             color: pal.on_surface,
             size: 11.0,
@@ -1079,7 +1080,7 @@ pub fn render_bluetooth_tab(
         push_pill_btn(
             commands,
             hit_targets,
-            Rect::new(x0 + inner_w - 122.0, y + 5.0, 56.0, 24.0),
+            Rect::new(x0 + inner_w - 124.0, y + 5.0, 56.0, 24.0),
             act_label,
             &act_id,
             dev.connected,
@@ -1088,7 +1089,7 @@ pub fn render_bluetooth_tab(
         push_pill_btn(
             commands,
             hit_targets,
-            Rect::new(x0 + inner_w - 60.0, y + 5.0, 54.0, 24.0),
+            Rect::new(x0 + inner_w - 62.0, y + 5.0, 54.0, 24.0),
             "Forget",
             &format!("cc:bt:remove:{idx}"),
             false,
@@ -1096,7 +1097,7 @@ pub fn render_bluetooth_tab(
         );
         y += 38.0;
     }
-    y + 8.0
+    y - 4.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1278,7 +1279,7 @@ pub fn render_audio_tab(
             bold: false,
             align: TextAlign::Center,
         });
-        return y + 30.0;
+        return y + 24.0;
     }
     for stream in state.audio.streams.iter().take(6) {
         let name = if stream.app_name.is_empty() {
@@ -1327,7 +1328,7 @@ pub fn render_audio_tab(
             pal,
         );
     }
-    y + 6.0
+    y
 }
 
 pub fn render_sysmon_tab(
@@ -1347,6 +1348,9 @@ pub fn render_sysmon_tab(
         .checked_div(sm.swap_total_mib)
         .unwrap_or(0)
         .min(100) as f32;
+    let rx_kb = sm.net_rx_bps / 1024;
+    let tx_kb = sm.net_tx_bps / 1024;
+    let net_pct = ((rx_kb + tx_kb).min(1024) as f32 / 10.24).clamp(0.0, 100.0);
     let theme = M3Theme::from_state(state);
     let rows = [
         (
@@ -1367,6 +1371,7 @@ pub fn render_sysmon_tab(
             swap_pct,
             pal.secondary,
         ),
+        ("Net", format!("{rx_kb}/{tx_kb} KB/s"), net_pct, pal.primary),
     ];
     let card_w = (inner_w - 8.0) * 0.5;
     for (i, (label, value, percent, ink)) in rows.into_iter().enumerate() {
@@ -1374,7 +1379,7 @@ pub fn render_sysmon_tab(
         let top = y + (i / 2) as f32 * 74.0;
         let rect = Rect::new(x, top, card_w, 66.0);
         ui::tonal_card(commands, rect, 16.0, TonalLevel::Container, 0.0, theme);
-        let (cx, cy) = (x + 25.0, top + 33.0);
+        let (cx, cy) = (x + 26.0, top + 33.0);
         for (sweep_deg, color) in [
             (360.0, pal.surface_variant),
             (percent.clamp(0.0, 100.0) * 3.6, ink),
@@ -1392,7 +1397,7 @@ pub fn render_sysmon_tab(
             }
         }
         commands.push(ui::label(
-            Rect::new(x + 47.0, top + 12.0, card_w - 54.0, 22.0),
+            Rect::new(x + 48.0, top + 12.0, card_w - 56.0, 22.0),
             label,
             pal.on_surface,
             13.0,
@@ -1400,7 +1405,7 @@ pub fn render_sysmon_tab(
             TextAlign::Left,
         ));
         commands.push(PaintCmd::TabularText {
-            rect: Rect::new(x + 47.0, top + 34.0, card_w - 51.0, 18.0),
+            rect: Rect::new(x + 48.0, top + 34.0, card_w - 56.0, 18.0),
             text: value,
             color: pal.muted,
             size: 9.5,
@@ -1409,8 +1414,6 @@ pub fn render_sysmon_tab(
         });
     }
     y += 148.0;
-    let rx_kb = sm.net_rx_bps / 1024;
-    let tx_kb = sm.net_tx_bps / 1024;
     let info_lines = [
         format!(
             "Temp: {}   RX {rx_kb} KB/s  TX {tx_kb} KB/s",
@@ -1421,18 +1424,21 @@ pub fn render_sysmon_tab(
         format!("CPU: {}", sm.cpu_model),
         format!("Uptime: {}m", sm.uptime_secs / 60),
     ];
+    let info_card = Rect::new(x0, y, inner_w, 80.0);
+    ui::tonal_card(commands, info_card, 16.0, TonalLevel::Container, 0.0, theme);
+    let mut iy = y + 8.0;
     for line in info_lines {
         commands.push(PaintCmd::TabularText {
-            rect: Rect::new(x0, y, inner_w, 16.0),
+            rect: Rect::new(x0 + 10.0, iy, inner_w - 20.0, 16.0),
             text: line,
             color: pal.muted,
             size: 10.0,
             bold: false,
             align: TextAlign::Left,
         });
-        y += 17.0;
+        iy += 16.0;
     }
-    y + 8.0
+    y + 80.0
 }
 
 pub fn render_weather_tab(
@@ -1475,7 +1481,7 @@ pub fn render_weather_tab(
             bold: false,
             align: TextAlign::Center,
         });
-        return y + 36.0;
+        return y + 28.0;
     }
     commands.push(PaintCmd::TabularText {
         rect: Rect::new(x0, y, inner_w, 26.0),
@@ -1517,7 +1523,7 @@ pub fn render_weather_tab(
         });
         y += 18.0;
     }
-    y + 8.0
+    y
 }
 
 pub fn render_screentime_tab(
@@ -1570,7 +1576,7 @@ pub fn render_screentime_tab(
         });
         y += 10.0;
     }
-    y + 8.0
+    y
 }
 
 fn is_leap_year(y: i32) -> bool {
@@ -1624,7 +1630,7 @@ pub fn render_calendar_tab(
     let first_wd = weekday_mon0(year, month, 1);
     let num_rows = (first_wd + month_days as usize).div_ceil(7).max(5);
 
-    let grid_card_h = 30.0 + 18.0 + num_rows as f32 * 22.0 + 10.0;
+    let grid_card_h = 36.0 + 18.0 + num_rows as f32 * 22.0 + 10.0;
     let grid_card = Rect::new(x0, y, inner_w, grid_card_h);
     commands.push(PaintCmd::RoundedRect {
         rect: grid_card,
@@ -1635,9 +1641,9 @@ pub fn render_calendar_tab(
     });
 
     // Month header: `<`  [Month YYYY]  `>`
-    let prev_rect = Rect::new(x0 + 8.0, y + 6.0, 24.0, 22.0);
-    let next_rect = Rect::new(x0 + inner_w - 32.0, y + 6.0, 24.0, 22.0);
-    let title_rect = Rect::new(x0 + 36.0, y + 6.0, inner_w - 72.0, 22.0);
+    let prev_rect = Rect::new(x0 + 8.0, y + 8.0, 24.0, 22.0);
+    let next_rect = Rect::new(x0 + inner_w - 32.0, y + 8.0, 24.0, 22.0);
+    let title_rect = Rect::new(x0 + 36.0, y + 8.0, inner_w - 72.0, 22.0);
     for (r, txt, id) in [
         (prev_rect, "<", "cc:cal:prev"),
         (next_rect, ">", "cc:cal:next"),
@@ -1695,7 +1701,7 @@ pub fn render_calendar_tab(
 
     let col_w = (inner_w - 16.0) / 7.0;
     let grid_x0 = x0 + 8.0;
-    let dow_y = y + 32.0;
+    let dow_y = y + 36.0;
     let weekdays = [
         I18nKey::CalendarMonday,
         I18nKey::CalendarTuesday,
@@ -1776,7 +1782,7 @@ pub fn render_calendar_tab(
             bold: false,
             align: TextAlign::Center,
         });
-        return y + 32.0;
+        return y + 26.0;
     }
     for ev in state.calendar.events.iter().take(6) {
         let card = Rect::new(x0, y, inner_w, 30.0);
@@ -1808,7 +1814,7 @@ pub fn render_calendar_tab(
         });
         y += 34.0;
     }
-    y + 8.0
+    y - 4.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1907,7 +1913,7 @@ pub fn render_notif_list(
             ellipsize: true,
             mono: false,
         });
-        return y + 34.0;
+        return y + 28.0;
     }
 
     for item in state.notification_history.iter().take(limit) {
@@ -1946,7 +1952,7 @@ pub fn render_notif_list(
             ellipsize: true,
             mono: false,
         });
-        let x_rect = Rect::new(x0 + inner_w - 24.0, y + 5.0, 20.0, 22.0);
+        let x_rect = Rect::new(x0 + inner_w - 26.0, y + 6.0, 20.0, 22.0);
         commands.push(PaintCmd::Icon {
             rect: Rect::new(x_rect.x + 5.0, x_rect.y + 6.0, 10.0, 10.0),
             kind: IconKind::Close,
@@ -1960,7 +1966,7 @@ pub fn render_notif_list(
         });
         y += 38.0;
     }
-    y + 4.0
+    y - 4.0
 }
 
 #[allow(clippy::too_many_arguments)]

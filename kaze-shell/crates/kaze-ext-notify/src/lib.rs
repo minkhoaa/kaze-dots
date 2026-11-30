@@ -754,8 +754,8 @@ fn build_notify_surface(
         .max(state.layout_preset.overlay_corner_radius());
     let pad_left = SHADOW_PAD + border_w + 12.0;
     let pad_right = border_w + 12.0;
-    let pad_top = border_w + 9.0;
-    let pad_bottom = border_w + 10.0;
+    let pad_top = border_w + 12.0;
+    let pad_bottom = border_w + 12.0;
     let icon_sz = 24.0f32;
     let icon_gap = 10.0f32;
     let text_x = pad_left + icon_sz + icon_gap;
@@ -865,9 +865,14 @@ fn build_notify_surface(
             inner_h += 6.0 + actions_h;
         }
 
-        let card_h = (pad_top + inner_h + pad_bottom)
+        let card_top_pad = if timeout_frac.is_some() {
+            pad_top + 2.0
+        } else {
+            pad_top
+        };
+        let card_h = (card_top_pad + inner_h + pad_bottom)
             .ceil()
-            .max(pad_top + icon_sz + pad_bottom);
+            .max(card_top_pad + icon_sz + pad_bottom);
         let card_rect = Rect::new(SHADOW_PAD, cur_y, card_w, card_h);
         ui::panel_shell(
             &mut commands,
@@ -890,7 +895,6 @@ fn build_notify_surface(
             radii: CornerRadii::uniform(radius),
         });
 
-        // Thin 2px timeout countdown bar along the top edge, separate from real progress_value.
         if let Some(frac) = timeout_frac {
             let track_x = SHADOW_PAD;
             let track_w = card_w;
@@ -922,11 +926,11 @@ fn build_notify_surface(
         };
         commands.push(PaintCmd::Circle {
             cx: pad_left + icon_sz * 0.5,
-            cy: cur_y + pad_top + 2.0 + icon_sz * 0.5,
+            cy: cur_y + card_top_pad + icon_sz * 0.5,
             radius: 15.0,
             fill: badge_fill,
         });
-        let icon_rect = Rect::new(pad_left, cur_y + pad_top + 2.0, icon_sz, icon_sz);
+        let icon_rect = Rect::new(pad_left, cur_y + card_top_pad, icon_sz, icon_sz);
         if item.app_icon.trim().is_empty() {
             commands.push(PaintCmd::Icon {
                 rect: icon_rect,
@@ -946,7 +950,7 @@ fn build_notify_surface(
 
         let close_rect = Rect::new(
             SHADOW_PAD + card_w - pad_right - close_sz,
-            cur_y + pad_top - 1.0,
+            cur_y + card_top_pad - 2.0,
             close_sz,
             close_sz,
         );
@@ -964,7 +968,7 @@ fn build_notify_surface(
             theme,
         );
 
-        let mut row_y = cur_y + pad_top;
+        let mut row_y = cur_y + card_top_pad;
 
         if show_meta {
             let badge_w = if item.urgency == NotificationUrgency::Critical || group_info.is_some() {
@@ -993,7 +997,7 @@ fn build_notify_surface(
             });
             let badge_x = close_rect.x - 6.0 - badge_w;
             if item.urgency == NotificationUrgency::Critical {
-                let badge_rect = Rect::new(badge_x, row_y, badge_w, 15.0);
+                let badge_rect = Rect::new(badge_x, row_y, badge_w, 16.0);
                 ui::badge_chip(
                     &mut commands,
                     badge_rect,

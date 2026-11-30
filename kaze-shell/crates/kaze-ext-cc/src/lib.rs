@@ -993,7 +993,7 @@ fn build_cc_surface(
         bold: true,
         align: TextAlign::Right,
     });
-    y += 24.0;
+    y += 30.0;
 
     let end_y = match active_tab {
         CcTab::Home => render_home_tab(
@@ -1059,7 +1059,7 @@ fn build_cc_surface(
     };
 
     let min_sidebar_h = if sb_w > 0.0 { 330.0 } else { 200.0 };
-    let total_h = (end_y + border_w).max(min_sidebar_h).ceil() as u32;
+    let total_h = (end_y + 12.0 + border_w).max(min_sidebar_h).ceil() as u32;
     render_sidebar(
         &mut commands,
         &mut hit_targets,

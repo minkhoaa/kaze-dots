@@ -2,6 +2,7 @@
 
 use kaze_core::crypto::{default_master_key_path, EncryptedRecordStore, MasterKey};
 use kaze_core::layout::xdg_state_home;
+use kaze_core::ui;
 use kaze_core::{
     t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IconKind, ImeEvent, IpcResult,
     KazeExtension, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction, ShellContext,
@@ -843,14 +844,22 @@ fn build_clipboard_surface(
 
     let border_w = state.layout_preset.overlay_border_width();
     let w = cfg.width.max(720).clamp(640, 960) as f32;
-    let pad_x = border_w + 14.0;
-    let input_h = 44.0f32;
+    let outer_pad = border_w + 10.0;
+    let pad_x = outer_pad + 8.0;
+    let input_h = 48.0f32;
+    let pill_h = 36.0f32;
+    let pill_y = border_w + (input_h - pill_h) * 0.5;
     let divider_h = 1.0f32;
+    let row_gap = 4.0f32;
     let row_h = 48.0f32;
     let visible_rows = filtered.len().clamp(1, cfg.max_rows.max(1));
-    let list_pad_y = 6.0f32;
-    let content_h =
-        (visible_rows as f32 * row_h).max(if filtered.is_empty() { row_h } else { 268.0 });
+    let list_pad_y = 10.0f32;
+    let rows_h = visible_rows as f32 * row_h - row_gap;
+    let content_h = rows_h.max(if filtered.is_empty() {
+        row_h - row_gap
+    } else {
+        268.0
+    });
     let total_h =
         (border_w * 2.0 + input_h + divider_h + list_pad_y * 2.0 + content_h).ceil() as u32;
     let list_w = ((w - border_w * 2.0) * 0.47).clamp(280.0, 380.0);
@@ -859,22 +868,17 @@ fn build_clipboard_surface(
     let mut hit_targets = Vec::with_capacity(visible_rows * 2 + 6);
 
     commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(
-            border_w + 8.0,
-            border_w + 4.0,
-            w - border_w * 2.0 - 16.0,
-            input_h - 6.0,
-        ),
-        radius: 22.0,
+        rect: Rect::new(outer_pad, pill_y, w - outer_pad * 2.0, pill_h),
+        radius: pill_h * 0.5,
         fill: Some(colors.surface_container_high_color()),
         stroke: None,
         stroke_width: 0.0,
     });
 
     let prompt = t(I18nKey::LauncherPromptClip).to_string();
-    let prompt_w = ((prompt.chars().count() as f32) * 8.4 + 8.0).clamp(52.0, 140.0);
+    let prompt_w = ((prompt.chars().count() as f32) * 8.0 + 10.0).clamp(52.0, 140.0);
     let count_w = 64.0f32;
-    let input_y = border_w + 10.0;
+    let input_y = pill_y + (pill_h - 24.0) * 0.5;
 
     commands.push(PaintCmd::RichText {
         rect: Rect::new(pad_x, input_y, prompt_w, 24.0),
@@ -886,8 +890,8 @@ fn build_clipboard_surface(
         max_lines: 1,
     });
 
-    let query_x = pad_x + prompt_w + 4.0;
-    let query_w = (w - query_x - count_w - pad_x - 6.0).max(80.0);
+    let query_x = pad_x + prompt_w + 6.0;
+    let query_w = (w - query_x - count_w - pad_x - 8.0).max(80.0);
     commands.push(PaintCmd::TextInputField {
         rect: Rect::new(query_x, input_y, query_w, 24.0),
         text: input.text.clone(),
@@ -907,14 +911,13 @@ fn build_clipboard_surface(
     let caret_x = (query_x + (chars_before as f32) * 7.8).min(query_x + query_w - 4.0);
     let ime_cursor_rect = Some(Rect::new(caret_x, input_y, 2.0, 24.0));
 
-    commands.push(PaintCmd::Text {
-        rect: Rect::new(w - pad_x - count_w, border_w, count_w, input_h),
-        text: format!("{}/{}", filtered.len(), entries.len()),
-        color: muted,
-        size: 11.0,
-        bold: false,
-        align: TextAlign::Right,
-    });
+    ui::badge_chip(
+        &mut commands,
+        Rect::new(w - pad_x - count_w, input_y, count_w, 24.0),
+        &format!("{}/{}", filtered.len(), entries.len()),
+        colors.surface_container_highest_color(),
+        muted,
+    );
 
     let div_y = border_w + input_h;
     commands.push(PaintCmd::RoundedRect {
@@ -928,7 +931,7 @@ fn build_clipboard_surface(
     let list_y = div_y + divider_h + list_pad_y;
     if filtered.is_empty() {
         commands.push(PaintCmd::RichText {
-            rect: Rect::new(pad_x, list_y + 10.0, w - pad_x * 2.0, row_h - 12.0),
+            rect: Rect::new(pad_x, list_y + 6.0, w - pad_x * 2.0, row_h - row_gap - 8.0),
             text: t(I18nKey::ClipboardEmpty).to_string(),
             color: muted,
             size: 12.5,
@@ -937,20 +940,22 @@ fn build_clipboard_surface(
             max_lines: 1,
         });
     } else {
-        let pane_x = border_w + 4.0;
-        let left_inner_w = (list_w - 8.0).max(220.0);
+        let pane_x = outer_pad;
+        let split_x = border_w + list_w;
+        let left_inner_w = (split_x - 10.0 - pane_x).max(220.0);
+        let row_pill_h = row_h - row_gap;
         let end = (scroll_offset + visible_rows).min(filtered.len());
         for (vis_idx, &entry_idx) in filtered[scroll_offset..end].iter().enumerate() {
             let entry = &entries[entry_idx];
             let list_pos = scroll_offset + vis_idx;
             let ry = list_y + vis_idx as f32 * row_h;
-            let row_rect = Rect::new(pane_x, ry, left_inner_w, row_h - 3.0);
+            let row_rect = Rect::new(pane_x, ry, left_inner_w, row_pill_h);
             let is_sel = list_pos == selected;
 
             if is_sel {
                 commands.push(PaintCmd::RoundedRect {
                     rect: row_rect,
-                    radius: if bar.corner_radius > 0.0 { 4.0 } else { 0.0 },
+                    radius: if bar.corner_radius > 0.0 { 8.0 } else { 0.0 },
                     fill: Some(surface_variant),
                     stroke: None,
                     stroke_width: 0.0,
@@ -968,7 +973,12 @@ fn build_clipboard_surface(
             if let Some((tw, th, ref rgba)) = entry.thumb_rgba {
                 let thumb_box = 32.0f32;
                 commands.push(PaintCmd::Image {
-                    rect: Rect::new(text_x, ry + (row_h - thumb_box) * 0.5, thumb_box, thumb_box),
+                    rect: Rect::new(
+                        text_x,
+                        ry + (row_pill_h - thumb_box) * 0.5,
+                        thumb_box,
+                        thumb_box,
+                    ),
                     width: tw,
                     height: th,
                     rgba_premul: Arc::clone(rgba),
@@ -976,7 +986,7 @@ fn build_clipboard_surface(
                 text_x += thumb_box + 8.0;
             } else {
                 commands.push(PaintCmd::Icon {
-                    rect: Rect::new(text_x, ry + (row_h - 18.0) * 0.5, 18.0, 18.0),
+                    rect: Rect::new(text_x, ry + (row_pill_h - 18.0) * 0.5, 18.0, 18.0),
                     kind: if entry.is_image {
                         IconKind::Photo
                     } else {
@@ -992,7 +1002,7 @@ fn build_clipboard_surface(
             let pin_w = if entry.pinned { 54.0 } else { 26.0 };
             let text_w = (row_rect.x + row_rect.w - text_x - pin_w - 8.0).max(72.0);
             commands.push(PaintCmd::RichText {
-                rect: Rect::new(text_x, ry + 5.0, text_w, 20.0),
+                rect: Rect::new(text_x, ry + 4.0, text_w, 20.0),
                 text: entry.preview_text.clone(),
                 color: on_surface,
                 size: 12.0,
@@ -1001,7 +1011,7 @@ fn build_clipboard_surface(
                 max_lines: 1,
             });
             commands.push(PaintCmd::Text {
-                rect: Rect::new(text_x, ry + 26.0, text_w, 14.0),
+                rect: Rect::new(text_x, ry + 24.0, text_w, 14.0),
                 text: format!("#{} - {}", entry.id, entry.mime),
                 color: muted,
                 size: 9.5,
@@ -1010,8 +1020,8 @@ fn build_clipboard_surface(
             });
 
             let pin_rect = Rect::new(
-                row_rect.x + row_rect.w - pin_w - 4.0,
-                ry + 10.0,
+                row_rect.x + row_rect.w - pin_w - 6.0,
+                ry + (row_pill_h - 24.0) * 0.5,
                 pin_w,
                 24.0,
             );
@@ -1037,8 +1047,6 @@ fn build_clipboard_surface(
             });
         }
 
-        // Right Split Preview Pane
-        let split_x = border_w + list_w + 4.0;
         commands.push(PaintCmd::Line {
             x1: split_x,
             y1: div_y + 1.0,
@@ -1048,12 +1056,12 @@ fn build_clipboard_surface(
             width: 1.0,
         });
         let prev_x = split_x + 12.0;
-        let prev_w = (w - border_w - 14.0 - prev_x).max(160.0);
+        let prev_w = (w - border_w - 12.0 - prev_x).max(160.0);
         let prev_y = list_y;
-        let prev_h = (content_h - 6.0).max(200.0);
+        let prev_bottom = total_h as f32 - border_w - list_pad_y;
         if let Some(&sel_idx) = filtered.get(selected) {
             let entry = &entries[sel_idx];
-            let btn_h = 24.0f32;
+            let btn_h = 26.0f32;
             let btn_gap = 8.0f32;
             let btns = [
                 ("clip:preview:copy", "Copy", primary, on_primary),
@@ -1080,7 +1088,7 @@ fn build_clipboard_surface(
                 let brect = Rect::new(bx, prev_y, btn_w, btn_h);
                 commands.push(PaintCmd::RoundedRect {
                     rect: brect,
-                    radius: 5.0,
+                    radius: 8.0,
                     fill: Some(fill_c),
                     stroke: Some(if id == "clip:preview:delete" {
                         error.with_opacity(0.6)
@@ -1103,7 +1111,7 @@ fn build_clipboard_surface(
                 });
             }
 
-            let meta_y = prev_y + btn_h + 8.0;
+            let meta_y = prev_y + btn_h + 10.0;
             commands.push(PaintCmd::Text {
                 rect: Rect::new(prev_x, meta_y, prev_w, 16.0),
                 text: format!(
@@ -1119,8 +1127,8 @@ fn build_clipboard_surface(
                 align: TextAlign::Left,
             });
 
-            let box_y = meta_y + 20.0;
-            let box_h = (prev_y + prev_h - box_y).max(120.0);
+            let box_y = meta_y + 22.0;
+            let box_h = (prev_bottom - box_y).max(120.0);
             let box_rect = Rect::new(prev_x, box_y, prev_w, box_h);
             commands.push(PaintCmd::RoundedRect {
                 rect: box_rect,

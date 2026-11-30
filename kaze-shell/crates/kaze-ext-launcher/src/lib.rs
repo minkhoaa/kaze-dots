@@ -867,7 +867,7 @@ impl LauncherExtension {
                 selection_layer,
                 PaintCmd::RoundedRect {
                     rect: r,
-                    radius: 14.0,
+                    radius: 12.0,
                     fill: Some(theme.colors.primary_container_color()),
                     stroke: None,
                     stroke_width: 0.0,
@@ -1355,7 +1355,6 @@ fn build_launcher_surface(
     let muted = colors.on_surface_variant_color();
     let outline_variant = colors.outline_variant_color();
     let surface_container = colors.surface_container_color();
-    let surface_variant = colors.surface_variant_color();
     let selection_color = colors.secondary_color().with_opacity(0.35);
 
     let is_apps = matches!(mode, LauncherMode::Apps);
@@ -1372,11 +1371,15 @@ fn build_launcher_surface(
 
     let border_w = state.layout_preset.overlay_border_width();
     let w = cfg.width.clamp(420, 960) as f32;
-    let pad_x = border_w + 14.0;
-    let input_h = 44.0f32;
-    let cat_bar_h = if is_apps { 28.0f32 } else { 0.0f32 };
+    let outer_pad = border_w + 10.0;
+    let pad_x = outer_pad + 8.0;
+    let input_h = 48.0f32;
+    let pill_h = 36.0f32;
+    let pill_y = border_w + (input_h - pill_h) * 0.5;
+    let cat_bar_h = if is_apps { 32.0f32 } else { 0.0f32 };
     let divider_h = 1.0f32;
-    let row_h = if is_apps { 44.0f32 } else { 34.0f32 };
+    let row_gap = 4.0f32;
+    let row_h = if is_apps { 48.0f32 } else { 38.0f32 };
     let max_rows = cfg.max_rows.max(1);
     let eff_grid_rows = if wall_mode { max_rows.min(2) } else { max_rows };
     let grid_active = is_apps && (grid_mode || wall_mode) && !filtered.is_empty();
@@ -1389,28 +1392,23 @@ fn build_launcher_surface(
     } else {
         filtered.len().clamp(1, max_rows)
     };
+    let tile_gap = 6.0f32;
     let tile_h = if wall_mode { 114.0f32 } else { 84.0f32 };
     let list_h = if grid_active {
-        visible_rows as f32 * tile_h
+        visible_rows as f32 * tile_h - tile_gap
     } else {
-        visible_rows as f32 * row_h
+        visible_rows as f32 * row_h - row_gap
     };
-    let list_pad_y = 6.0f32;
+    let list_pad_y = 10.0f32;
     let total_h = (border_w * 2.0 + input_h + cat_bar_h + divider_h + list_pad_y * 2.0 + list_h)
         .ceil() as u32;
 
     let mut commands = Vec::with_capacity(visible_rows * 6 + 24);
     let mut hit_targets = Vec::with_capacity(visible_rows * 3 + 8);
 
-    // 1. Input bar
     commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(
-            border_w + 8.0,
-            border_w + 4.0,
-            w - border_w * 2.0 - 16.0,
-            input_h - 6.0,
-        ),
-        radius: 22.0,
+        rect: Rect::new(outer_pad, pill_y, w - outer_pad * 2.0, pill_h),
+        radius: pill_h * 0.5,
         fill: Some(colors.surface_container_high_color()),
         stroke: None,
         stroke_width: 0.0,
@@ -1422,11 +1420,11 @@ fn build_launcher_surface(
         format!("{}/{total_count}", filtered.len())
     };
     let count_w = 56.0f32;
-    let prompt_w = ((prompt.chars().count() as f32) * 8.4 + 8.0).clamp(44.0, 180.0);
-    let input_y = border_w + 10.0;
+    let prompt_w = ((prompt.chars().count() as f32) * 8.0 + 10.0).clamp(44.0, 180.0);
+    let input_y = pill_y + (pill_h - 24.0) * 0.5;
 
     commands.push(ui::icon(
-        Rect::new(pad_x + 1.0, input_y + 3.0, 17.0, 17.0),
+        Rect::new(pad_x, pill_y + (pill_h - 17.0) * 0.5, 17.0, 17.0),
         IconKind::Search,
         primary,
         false,
@@ -1443,8 +1441,8 @@ fn build_launcher_surface(
         mono: false,
     });
 
-    let query_x = pad_x + prompt_w + 28.0;
-    let query_w = (w - query_x - count_w - pad_x - 6.0).max(80.0);
+    let query_x = pad_x + 24.0 + prompt_w + 6.0;
+    let query_w = (w - query_x - count_w - pad_x - 8.0).max(80.0);
     let placeholder = if is_apps {
         t(I18nKey::LauncherPlaceholderApps)
     } else {
@@ -1471,24 +1469,24 @@ fn build_launcher_surface(
 
     ui::badge_chip(
         &mut commands,
-        Rect::new(w - pad_x - count_w, border_w + 10.0, count_w, 24.0),
+        Rect::new(w - pad_x - count_w, input_y, count_w, 24.0),
         &count_text,
         colors.surface_container_highest_color(),
         muted,
     );
 
-    // Optional Category & List/Grid bar in Apps mode, or Dark/Light/Dynamic toggles in /wall
     let mut div_y = border_w + input_h;
     if is_apps && wall_mode {
+        let bar_y = div_y + (cat_bar_h - 22.0) * 0.5 - 2.0;
         commands.push(PaintCmd::Icon {
-            rect: Rect::new(pad_x, div_y + 6.0, 15.0, 15.0),
+            rect: Rect::new(outer_pad, bar_y + 3.5, 15.0, 15.0),
             kind: IconKind::Photo,
             color: primary,
             stroke_width: 1.5,
             level: None,
         });
         commands.push(PaintCmd::Text {
-            rect: Rect::new(pad_x + 22.0, div_y + 3.0, 180.0, cat_bar_h - 6.0),
+            rect: Rect::new(outer_pad + 22.0, bar_y, 180.0, 22.0),
             text: format!("Wallpaper ({} in 3x2)", filtered.len()),
             color: muted,
             size: 11.0,
@@ -1509,11 +1507,11 @@ fn build_launcher_surface(
             ),
             ("launcher:wall:dynamic", "Dynamic", is_dynamic),
         ];
-        let mut px_right = w - pad_x;
+        let mut px_right = w - outer_pad;
         for (id, label, active) in pills.into_iter().rev() {
             let pw = if id.ends_with("dynamic") { 72.0 } else { 54.0 };
             let rx = px_right - pw;
-            let prect = Rect::new(rx, div_y + 3.0, pw, cat_bar_h - 6.0);
+            let prect = Rect::new(rx, bar_y, pw, 22.0);
             ui::filter_chip(
                 &mut commands,
                 &mut hit_targets,
@@ -1527,11 +1525,12 @@ fn build_launcher_surface(
         }
         div_y += cat_bar_h;
     } else if is_apps {
-        let mut cx = pad_x;
+        let chip_y = div_y + (cat_bar_h - 22.0) * 0.5 - 2.0;
+        let mut cx = outer_pad;
         for (idx, cat) in AppCategory::ALL.iter().enumerate() {
             let active = *cat == category;
             let tab_w = 50.0f32;
-            let tab_rect = Rect::new(cx, div_y + 3.0, tab_w, cat_bar_h - 6.0);
+            let tab_rect = Rect::new(cx, chip_y, tab_w, 22.0);
             let id = format!("launcher:cat:{idx}");
             ui::filter_chip(
                 &mut commands,
@@ -1547,26 +1546,19 @@ fn build_launcher_surface(
             );
             cx += tab_w + 4.0;
         }
-        let view_rect = Rect::new(w - pad_x - 56.0, div_y + 3.0, 56.0, cat_bar_h - 6.0);
-        commands.push(PaintCmd::RoundedRect {
-            rect: view_rect,
-            radius: 4.0,
-            fill: Some(surface_variant),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-        commands.push(PaintCmd::Text {
-            rect: view_rect,
-            text: if grid_mode { "Grid" } else { "List" }.to_string(),
-            color: on_surface,
-            size: 10.5,
-            bold: true,
-            align: TextAlign::Center,
-        });
-        hit_targets.push(HitTarget {
-            rect: view_rect,
-            id: "launcher:view-toggle".into(),
-        });
+        let view_rect = Rect::new(w - outer_pad - 56.0, chip_y, 56.0, 22.0);
+        ui::filter_chip(
+            &mut commands,
+            &mut hit_targets,
+            Control {
+                rect: view_rect,
+                id: "launcher:view-toggle",
+            },
+            if grid_mode { "Grid" } else { "List" },
+            grid_mode,
+            0.0,
+            theme,
+        );
         div_y += cat_bar_h;
     }
 
@@ -1582,7 +1574,7 @@ fn build_launcher_surface(
     let mut selection_layer = commands.len();
     if filtered.is_empty() {
         commands.push(PaintCmd::UiText {
-            rect: Rect::new(pad_x, list_y + 6.0, w - pad_x * 2.0, row_h - 8.0),
+            rect: Rect::new(pad_x, list_y + 4.0, w - pad_x * 2.0, row_h - row_gap - 8.0),
             text: t(I18nKey::LauncherNoMatches).to_string(),
             color: muted,
             size: 12.5,
@@ -1595,23 +1587,23 @@ fn build_launcher_surface(
     } else if grid_active {
         let cap = eff_grid_rows * 3;
         let end = (scroll_offset + cap).min(filtered.len());
-        let inner_w = w - border_w * 2.0 - 16.0;
+        let inner_w = w - outer_pad * 2.0;
         let col_gap = 8.0f32;
         let tile_w = (inner_w - col_gap * 2.0) / 3.0;
         for (vis_idx, item_idx) in (scroll_offset..end).enumerate() {
             let item = &filtered[item_idx];
             let col = vis_idx % 3;
             let row = vis_idx / 3;
-            let tx = border_w + 8.0 + col as f32 * (tile_w + col_gap);
+            let tx = outer_pad + col as f32 * (tile_w + col_gap);
             let ty = list_y + row as f32 * tile_h;
-            let tile_rect = Rect::new(tx, ty, tile_w, tile_h - 6.0);
+            let tile_rect = Rect::new(tx, ty, tile_w, tile_h - tile_gap);
             let is_sel = item_idx == selected;
             if !is_sel {
                 commands.insert(
                     selection_layer,
                     PaintCmd::RoundedRect {
                         rect: tile_rect,
-                        radius: 14.0,
+                        radius: 12.0,
                         fill: Some(surface_container),
                         stroke: None,
                         stroke_width: 0.0,
@@ -1728,7 +1720,7 @@ fn build_launcher_surface(
         for (vis_idx, item_idx) in (scroll_offset..end).enumerate() {
             let item = &filtered[item_idx];
             let ry = list_y + vis_idx as f32 * row_h;
-            let row_rect = Rect::new(border_w + 4.0, ry, w - border_w * 2.0 - 8.0, row_h - 2.0);
+            let row_rect = Rect::new(outer_pad, ry, w - outer_pad * 2.0, row_h - row_gap);
             let is_sel = item_idx == selected;
 
             let mut text_x = row_rect.x + 12.0;

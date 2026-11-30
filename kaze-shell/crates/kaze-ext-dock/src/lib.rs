@@ -418,10 +418,10 @@ impl DockExtension {
                 let size = 4.0 + 10.0 * t;
                 let along = center_axis - size * 0.5;
                 let rect = match dock.position {
-                    BarPosition::Bottom => Rect::new(along, height as f32 - 5.0, size, 3.0),
-                    BarPosition::Top => Rect::new(along, 2.0, size, 3.0),
-                    BarPosition::Left => Rect::new(2.0, along, 3.0, size),
-                    BarPosition::Right => Rect::new(width as f32 - 5.0, along, 3.0, size),
+                    BarPosition::Bottom => Rect::new(along, height as f32 - 6.5, size, 3.0),
+                    BarPosition::Top => Rect::new(along, 3.5, size, 3.0),
+                    BarPosition::Left => Rect::new(3.5, along, 3.0, size),
+                    BarPosition::Right => Rect::new(width as f32 - 6.5, along, 3.0, size),
                 };
                 commands.push(PaintCmd::RoundedRect {
                     rect,
@@ -1284,8 +1284,11 @@ fn build_dock_menu_surface(
     }
 
     let w = 210u32;
-    let row_h = 28.0f32;
-    let h = 12 + rows.len() as u32 * 28;
+    let pad = 6.0f32;
+    let item_h = 26.0f32;
+    let row_gap = 2.0f32;
+    let h = (pad * 2.0 + rows.len() as f32 * item_h + rows.len().saturating_sub(1) as f32 * row_gap)
+        .ceil() as u32;
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();
     ui::panel_shell(
@@ -1296,7 +1299,12 @@ fn build_dock_menu_surface(
         false,
     );
     for (idx, (id, label, col)) in rows.into_iter().enumerate() {
-        let rect = Rect::new(6.0, 6.0 + idx as f32 * row_h, w as f32 - 12.0, row_h - 2.0);
+        let rect = Rect::new(
+            pad,
+            pad + idx as f32 * (item_h + row_gap),
+            w as f32 - pad * 2.0,
+            item_h,
+        );
         ui::tonal_card(&mut commands, rect, 10.0, TonalLevel::Container, 0.0, theme);
         commands.push(ui::label(
             Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),

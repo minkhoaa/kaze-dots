@@ -226,27 +226,33 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
 
     let w = 232.0f32;
     let pad = 6.0f32;
-    let row_h = 28.0f32;
+    let row_h = 26.0f32;
+    let row_gap = 2.0f32;
     let sep_h = 9.0f32;
 
     let mut commands = Vec::with_capacity(menu.items.len() * 2 + 2);
     let mut hit_targets = Vec::with_capacity(menu.items.len());
     let mut y = border_w + pad;
+    let mut has_item = false;
 
     for item in menu.items.iter().take(18) {
         if item.separator {
+            if has_item {
+                y -= row_gap;
+            }
             commands.push(PaintCmd::Line {
-                x1: border_w + 10.0,
+                x1: border_w + pad + 4.0,
                 y1: y + sep_h * 0.5,
-                x2: w - border_w - 10.0,
+                x2: w - border_w - pad - 4.0,
                 y2: y + sep_h * 0.5,
                 color: outline_variant,
                 width: 1.0,
             });
             y += sep_h;
+            has_item = false;
             continue;
         }
-        let rect = Rect::new(border_w + 4.0, y, w - border_w * 2.0 - 8.0, row_h - 2.0);
+        let rect = Rect::new(border_w + pad, y, w - (border_w + pad) * 2.0, row_h);
         if item.enabled {
             commands.push(PaintCmd::RoundedRect {
                 rect,
@@ -266,7 +272,7 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
             item.label.clone()
         };
         commands.push(PaintCmd::RichText {
-            rect: Rect::new(rect.x + 10.0, rect.y + 4.0, rect.w - 18.0, row_h - 6.0),
+            rect: Rect::new(rect.x + 10.0, rect.y + 4.0, rect.w - 20.0, row_h - 8.0),
             text: label,
             color: if item.enabled { on_surface } else { muted },
             size: 11.5,
@@ -274,7 +280,11 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
             align: TextAlign::Left,
             max_lines: 1,
         });
-        y += row_h;
+        y += row_h + row_gap;
+        has_item = true;
+    }
+    if has_item {
+        y -= row_gap;
     }
     y += pad + border_w;
 

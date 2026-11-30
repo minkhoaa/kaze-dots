@@ -659,11 +659,12 @@ fn build_switcher_surface(
             let visible = windows.len().min(6);
             let card_w = 188.0f32;
             let card_h = 152.0f32;
-            let w = (pad * 2.0 + visible as f32 * card_w + visible.saturating_sub(1) as f32 * gap)
-                .ceil() as u32;
+            let strip_w = visible as f32 * card_w + visible.saturating_sub(1) as f32 * gap;
+            let w = ((pad * 2.0 + strip_w).ceil() as u32).max(240);
             let h = (pad * 2.0 + card_h).ceil() as u32;
+            let start_x = ((w as f32 - strip_w) * 0.5).max(pad);
             for (idx, win) in windows.iter().take(visible).enumerate() {
-                let cx = pad + idx as f32 * (card_w + gap);
+                let cx = start_x + idx as f32 * (card_w + gap);
                 let rect = Rect::new(cx, pad, card_w, card_h);
                 draw_preview_card(
                     &mut commands,
@@ -682,16 +683,18 @@ fn build_switcher_surface(
                     state.capabilities.window_close.then_some(error),
                 );
             }
-            (w.max(240), h)
+            (w, h)
         }
         SwitcherLayout::Compact => {
             let visible = windows.len().min(10);
             let w = 440u32;
             let row_h = 40.0f32;
-            let h = (pad * 2.0 + visible as f32 * row_h + visible.saturating_sub(1) as f32 * 6.0)
-                .ceil() as u32;
+            let row_gap = 6.0f32;
+            let h =
+                (pad * 2.0 + visible as f32 * row_h + visible.saturating_sub(1) as f32 * row_gap)
+                    .ceil() as u32;
             for (idx, win) in windows.iter().take(visible).enumerate() {
-                let y = pad + idx as f32 * (row_h + 6.0);
+                let y = pad + idx as f32 * (row_h + row_gap);
                 let rect = Rect::new(pad, y, w as f32 - pad * 2.0, row_h);
                 let is_sel = idx == selected;
                 commands.push(PaintCmd::RoundedRect {
@@ -712,7 +715,7 @@ fn build_switcher_surface(
                 );
                 let label = format!("{} - {}", win.class, win.title);
                 commands.push(PaintCmd::RichText {
-                    rect: Rect::new(rect.x + 40.0, rect.y + 10.0, rect.w - 76.0, 22.0),
+                    rect: Rect::new(rect.x + 40.0, rect.y + 9.0, rect.w - 78.0, 22.0),
                     text: label,
                     color: on_surface,
                     size: 12.5,
@@ -721,7 +724,7 @@ fn build_switcher_surface(
                     max_lines: 1,
                 });
                 if state.capabilities.window_close {
-                    let close_rect = Rect::new(rect.x + rect.w - 28.0, rect.y + 8.0, 22.0, 22.0);
+                    let close_rect = Rect::new(rect.x + rect.w - 30.0, rect.y + 9.0, 22.0, 22.0);
                     commands.push(PaintCmd::Icon {
                         rect: Rect::new(close_rect.x + 4.0, close_rect.y + 4.0, 14.0, 14.0),
                         kind: IconKind::Close,
@@ -782,11 +785,12 @@ fn build_switcher_surface(
         SwitcherLayout::Icons => {
             let visible = windows.len().min(10);
             let tile = 68.0f32;
-            let w = (pad * 2.0 + visible as f32 * tile + visible.saturating_sub(1) as f32 * gap)
-                .ceil() as u32;
-            let h = (pad * 2.0 + tile + 28.0).ceil() as u32;
+            let strip_w = visible as f32 * tile + visible.saturating_sub(1) as f32 * gap;
+            let w = ((pad * 2.0 + strip_w).ceil() as u32).max(220);
+            let h = (pad * 2.0 + tile + 8.0 + 20.0).ceil() as u32;
+            let start_x = ((w as f32 - strip_w) * 0.5).max(pad);
             for (idx, win) in windows.iter().take(visible).enumerate() {
-                let x = pad + idx as f32 * (tile + gap);
+                let x = start_x + idx as f32 * (tile + gap);
                 let rect = Rect::new(x, pad, tile, tile);
                 let is_sel = idx == selected;
                 commands.push(PaintCmd::RoundedRect {
@@ -811,7 +815,7 @@ fn build_switcher_surface(
             }
             if let Some(sel) = windows.get(selected) {
                 commands.push(PaintCmd::RichText {
-                    rect: Rect::new(pad, pad + tile + 6.0, w as f32 - pad * 2.0, 20.0),
+                    rect: Rect::new(pad, pad + tile + 8.0, w as f32 - pad * 2.0, 20.0),
                     text: sel.title.clone(),
                     color: on_surface,
                     size: 12.0,
@@ -820,7 +824,7 @@ fn build_switcher_surface(
                     max_lines: 1,
                 });
             }
-            (w.max(220), h)
+            (w, h)
         }
     };
     if windows.is_empty() {
@@ -902,7 +906,7 @@ fn draw_preview_card(
     if let Some((pw, ph, rgba)) = preview {
         commands.push(PaintCmd::ClipPush {
             rect: media_rect,
-            radii: kaze_core::CornerRadii::uniform(12.0),
+            radii: kaze_core::CornerRadii::uniform(8.0),
         });
         commands.push(PaintCmd::Image {
             rect: media_rect,
@@ -923,7 +927,7 @@ fn draw_preview_card(
     }
 
     commands.push(PaintCmd::RichText {
-        rect: Rect::new(rect.x + 8.0, rect.y + rect.h - 32.0, rect.w - 38.0, 24.0),
+        rect: Rect::new(rect.x + 8.0, rect.y + rect.h - 31.0, rect.w - 16.0, 22.0),
         text: if win.title.is_empty() {
             win.class.clone()
         } else {
@@ -937,7 +941,7 @@ fn draw_preview_card(
     });
 
     if let Some(color) = close_color {
-        let close_rect = Rect::new(rect.x + rect.w - 32.0, rect.y + 12.0, 22.0, 22.0);
+        let close_rect = Rect::new(rect.x + rect.w - 30.0, rect.y + 12.0, 22.0, 22.0);
         commands.push(PaintCmd::Circle {
             cx: close_rect.x + 11.0,
             cy: close_rect.y + 11.0,

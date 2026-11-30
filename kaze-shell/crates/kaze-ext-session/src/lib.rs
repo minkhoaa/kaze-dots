@@ -406,22 +406,24 @@ fn build_session_surface(
     let inner_r = 16.0;
     let count = actions.len().max(1);
     let pad = border_w + 16.0;
-    let header_h = 34.0f32;
+    let pad_y = border_w + 14.0;
+    let title_h = 22.0f32;
+    let section_gap = 10.0f32;
     let card_w = 112.0f32;
     let card_h = 112.0f32;
     let gap = 10.0f32;
-    let footer_h = 30.0f32;
+    let footer_h = 22.0f32;
     let row_w = count as f32 * card_w + count.saturating_sub(1) as f32 * gap;
     let w = ((pad * 2.0 + row_w).ceil() as u32).max(260);
-    let total_h = (border_w * 2.0 + header_h + card_h + footer_h + 16.0).ceil() as u32;
+    let total_h = (pad_y * 2.0 + title_h + section_gap * 2.0 + card_h + footer_h).ceil() as u32;
     let start_x = ((w as f32 - row_w) * 0.5).max(pad);
-    let card_y = border_w + header_h + 4.0;
+    let card_y = pad_y + title_h + section_gap;
 
     let mut commands = Vec::with_capacity(count * 5 + 4);
     let mut hit_targets = Vec::with_capacity(count);
 
     commands.push(PaintCmd::RichText {
-        rect: Rect::new(pad, border_w + 8.0, w as f32 - pad * 2.0, 22.0),
+        rect: Rect::new(pad, pad_y, w as f32 - pad * 2.0, title_h),
         text: t(I18nKey::SessionMenuTitle).to_string(),
         color: primary,
         size: 13.0,
@@ -461,7 +463,7 @@ fn build_session_surface(
             stroke_width: if is_confirm || is_sel { 1.5 } else { 1.0 },
         });
 
-        let shortcut_rect = Rect::new(cx + card_w - 28.0, card_y + 7.0, 21.0, 16.0);
+        let shortcut_rect = Rect::new(cx + card_w - 28.0, card_y + 8.0, 20.0, 16.0);
         commands.push(PaintCmd::RoundedRect {
             rect: shortcut_rect,
             radius: if inner_r > 4.0 { 4.0 } else { 2.0 },
@@ -525,8 +527,8 @@ fn build_session_surface(
         });
     }
 
-    let footer_y = card_y + card_h + 8.0;
-    let footer_rect = Rect::new(pad, footer_y, w as f32 - pad * 2.0, 22.0);
+    let footer_y = card_y + card_h + section_gap;
+    let footer_rect = Rect::new(pad, footer_y, w as f32 - pad * 2.0, footer_h);
     if let Some(pending) = pending_confirm {
         commands.push(PaintCmd::RoundedRect {
             rect: footer_rect,

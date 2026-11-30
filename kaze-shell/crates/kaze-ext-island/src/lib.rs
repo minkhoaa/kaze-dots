@@ -21,7 +21,7 @@ const TIMER_MEDIA_TICK: &str = "island:media-tick";
 const TIMER_AUTO_COLLAPSE: &str = "island:auto-collapse";
 
 const ANIM_CANVAS_W: u32 = 448;
-const ANIM_CANVAS_H: u32 = 256;
+const ANIM_CANVAS_H: u32 = 272;
 const NOTCH_FLARE: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,13 +134,13 @@ impl IslandExtension {
             IslandMode::Expanded => {
                 let mut h = 44.0f32;
                 if state.record_activity.as_ref().is_some_and(|r| r.active) {
-                    h += 42.0;
+                    h += 40.0;
                 }
                 if state.display_activity.is_some() || state.display_status.is_active() {
-                    h += 50.0;
+                    h += 56.0;
                 }
                 if state.media.active {
-                    h += 82.0;
+                    h += 86.0;
                 }
                 if !state.custom_activities.is_empty() {
                     h += 40.0;
@@ -1507,9 +1507,8 @@ fn build_island_surface(
             let pad = 14.0f32;
             let content_x = inner_x + pad;
             let content_w = (inner_w - pad * 2.0).max(120.0);
-            let mut y = 6.0f32;
+            let mut y = 8.0f32;
 
-            // Header row (aligned to the 34px Collapsed baseline: y=6..28)
             commands.push(PaintCmd::Text {
                 rect: Rect::new(content_x, y, 56.0, 22.0),
                 text: state.clock.format_hh_mm(),
@@ -1540,9 +1539,8 @@ fn build_island_surface(
                 hover(id),
                 theme,
             );
-            y += 30.0;
+            y += 28.0;
 
-            // Record section
             if let Some(rec) = state.record_activity.as_ref().filter(|r| r.active) {
                 let elapsed = now_secs.saturating_sub(rec.started_at);
                 let row = Rect::new(content_x, y, content_w, 34.0);
@@ -1594,14 +1592,13 @@ fn build_island_surface(
                     rect: stop_btn,
                     id: "island:record:stop".into(),
                 });
-                y += 42.0;
+                y += 40.0;
             }
 
-            // Display / Screen Share section
             if state.display_activity.is_some() || state.display_status.is_active() {
                 ui::tonal_card(
                     &mut commands,
-                    Rect::new(content_x, y - 2.0, content_w, 48.0),
+                    Rect::new(content_x, y, content_w, 50.0),
                     theme.shapes.card,
                     TonalLevel::Container,
                     0.0,
@@ -1610,16 +1607,16 @@ fn build_island_surface(
                 let (badge, col, detail) =
                     describe_display_activity(state, primary, secondary, tertiary);
                 commands.push(PaintCmd::Text {
-                    rect: Rect::new(content_x + 8.0, y, content_w - 16.0, 18.0),
+                    rect: Rect::new(content_x + 10.0, y + 4.0, content_w - 20.0, 18.0),
                     text: format!("{badge} | {detail}"),
                     color: col,
                     size: 11.5,
                     bold: true,
                     align: TextAlign::Left,
                 });
-                let btn_y = y + 20.0;
+                let btn_y = y + 22.0;
                 let gap = 6.0f32;
-                let btn_w = (content_w - gap * 2.0) / 3.0;
+                let btn_w = (content_w - 16.0 - gap * 2.0) / 3.0;
                 let buttons = [
                     (
                         "island:display:preview",
@@ -1636,8 +1633,12 @@ fn build_island_surface(
                     ("island:display:stop", "Stop", error_col, on_primary),
                 ];
                 for (idx, (id, label, fill, fg)) in buttons.iter().enumerate() {
-                    let rect =
-                        Rect::new(content_x + idx as f32 * (btn_w + gap), btn_y, btn_w, 24.0);
+                    let rect = Rect::new(
+                        content_x + 8.0 + idx as f32 * (btn_w + gap),
+                        btn_y,
+                        btn_w,
+                        22.0,
+                    );
                     commands.push(PaintCmd::RoundedRect {
                         rect,
                         radius: 8.0,
@@ -1658,12 +1659,11 @@ fn build_island_surface(
                         id: (*id).to_string(),
                     });
                 }
-                y += 50.0;
+                y += 56.0;
             }
 
-            // Media card and transport are clipped as a single layer.
             if state.media.active {
-                let card = Rect::new(content_x, y - 4.0, content_w, 82.0);
+                let card = Rect::new(content_x, y, content_w, 80.0);
                 ui::tonal_card(
                     &mut commands,
                     card,
@@ -1682,7 +1682,7 @@ fn build_island_surface(
                     state.media.title.as_str()
                 };
                 commands.push(PaintCmd::UiText {
-                    rect: Rect::new(content_x + 10.0, y, content_w - 20.0, 20.0),
+                    rect: Rect::new(content_x + 10.0, y + 5.0, content_w - 20.0, 16.0),
                     text: title.to_string(),
                     color: on_surface,
                     size: 13.0,
@@ -1694,7 +1694,7 @@ fn build_island_surface(
                 });
                 if !state.media.artist.is_empty() {
                     commands.push(PaintCmd::UiText {
-                        rect: Rect::new(content_x + 10.0, y + 20.0, content_w - 20.0, 18.0),
+                        rect: Rect::new(content_x + 10.0, y + 20.0, content_w - 20.0, 14.0),
                         text: state.media.artist.clone(),
                         color: muted,
                         size: 11.0,
@@ -1733,7 +1733,6 @@ fn build_island_surface(
                         .surface_container_highest_color()
                         .blend_over(on_surface, hover(SEEK_ID) * 0.08),
                 );
-                // Transport sits below progress, centered at stable coordinates during the morph.
                 let by = y + 50.0;
                 let play_kind = if state.media.status == MediaPlayback::Playing {
                     IconKind::Pause
@@ -1767,7 +1766,7 @@ fn build_island_surface(
                     }
                 }
                 commands.push(PaintCmd::ClipPop);
-                y += 82.0;
+                y += 86.0;
             }
 
             if let Some(custom) = state.custom_activities.values().next() {
