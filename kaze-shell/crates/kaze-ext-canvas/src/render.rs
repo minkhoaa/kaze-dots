@@ -164,6 +164,7 @@ pub fn render_widget_group(
 
     PaintCmd::TransformedGroup {
         rect: Rect::new(widget.x, widget.y, w, h),
+        scale: 1.0,
         rotation_deg: widget.rotation_deg,
         flip_x: widget.flip_x,
         flip_y: widget.flip_y,
@@ -278,11 +279,11 @@ fn render_standard_widget_body(
             }
             if h >= 116.0 {
                 let net_line = format!(
-                    "↓{}K  ↑{}K  {}",
+                    "RX {}K  TX {}K  {}",
                     sm.net_rx_bps / 1024,
                     sm.net_tx_bps / 1024,
                     sm.temp_c
-                        .map_or_else(|| "--".into(), |t| format!("{t:.0}°C"))
+                        .map_or_else(|| "--".into(), |t| format!("{t:.0} C"))
                 );
                 commands.push(PaintCmd::TabularText {
                     rect: Rect::new(pad, 94.0, iw, 18.0),
@@ -367,9 +368,9 @@ fn render_standard_widget_body(
                 level: None,
             });
             let temp = if state.weather.available {
-                format!("{:.0}°C", state.weather.temp_c)
+                format!("{:.0} C", state.weather.temp_c)
             } else {
-                "--°C".to_string()
+                "-- C".to_string()
             };
             commands.push(PaintCmd::TabularText {
                 rect: Rect::new(pad + 28.0, 10.0, (iw - 28.0).max(8.0), 28.0),
@@ -381,7 +382,7 @@ fn render_standard_widget_body(
             });
             let cond = if state.weather.available {
                 format!(
-                    "{} • {}",
+                    "{} - {}",
                     state.weather.condition, state.weather.location_name
                 )
             } else if state.weather.offline_blocked {
@@ -452,9 +453,9 @@ fn render_standard_widget_body(
                         break;
                     }
                     let line = if ev.location.is_empty() {
-                        format!("• {}", ev.title)
+                        ev.title.clone()
                     } else {
-                        format!("• {} ({})", ev.title, ev.location)
+                        format!("{} ({})", ev.title, ev.location)
                     };
                     commands.push(PaintCmd::RichText {
                         rect: Rect::new(pad, y, iw, 20.0),
@@ -485,7 +486,7 @@ fn render_standard_widget_body(
                 max_lines: 1,
             });
             let body = if widget.text.trim().is_empty() {
-                "- [ ] Add tasks in config"
+                "[ ] Add tasks in config"
             } else {
                 widget.text.as_str()
             };
@@ -494,16 +495,9 @@ fn render_standard_widget_body(
                 if y + 18.0 > h - 8.0 {
                     break;
                 }
-                let formatted = if let Some(rest) = line.strip_prefix("- [x] ") {
-                    format!("✓ {rest}")
-                } else if let Some(rest) = line.strip_prefix("- [ ] ") {
-                    format!("○ {rest}")
-                } else {
-                    line.to_string()
-                };
                 commands.push(PaintCmd::RichText {
                     rect: Rect::new(pad, y, iw, 18.0),
-                    text: formatted,
+                    text: line.to_string(),
                     color: pal.fg,
                     size: 11.5,
                     bold: false,
@@ -579,7 +573,7 @@ fn render_standard_widget_body(
             };
             commands.push(PaintCmd::TabularText {
                 rect: Rect::new(pad, 34.0, iw, 20.0),
-                text: format!("{bat}  •  Vol {}%", state.audio.volume_pct),
+                text: format!("{bat} | Vol {}%", state.audio.volume_pct),
                 color: pal.fg,
                 size: 12.0,
                 bold: true,
@@ -591,12 +585,12 @@ fn render_standard_widget_body(
                     text: format!(
                         "{net}{}{}",
                         if state.nightlight_enabled {
-                            "  •  Night"
+                            " | Night"
                         } else {
                             ""
                         },
                         if state.caffeine_enabled {
-                            "  •  Caffeine"
+                            " | Caffeine"
                         } else {
                             ""
                         }

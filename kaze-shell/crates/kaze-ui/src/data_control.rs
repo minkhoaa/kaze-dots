@@ -558,7 +558,7 @@ mod tests {
         clipboard.note_captured("text/plain", b"old history");
         assert_eq!(clipboard.request_paste_text("input"), Some(String::new()));
 
-        let query = "foo 👩\u{200d}💻".repeat(10_000);
+        let query = "foo \u{1f469}\u{200d}\u{1f4bb}".repeat(10_000);
         clipboard.active_source_payload =
             Some((vec!["text/plain".into()], Arc::from(query.as_bytes())));
         assert_eq!(

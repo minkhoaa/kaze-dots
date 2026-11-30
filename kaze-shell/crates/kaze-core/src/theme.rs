@@ -162,6 +162,14 @@ impl Default for PaletteColors {
     }
 }
 
+macro_rules! color_roles {
+    ($($accessor:ident: $role:ident => $fallback:ident),+ $(,)?) => {
+        $(pub fn $accessor(&self) -> Color {
+            Color::from_hex(&self.$role).unwrap_or_else(|| self.$fallback())
+        })+
+    };
+}
+
 impl PaletteColors {
     pub fn kanagawa_dark() -> Self {
         Self {
@@ -173,7 +181,15 @@ impl PaletteColors {
             on_tertiary: "#16161d".into(),
             error: "#e82424".into(),
             on_error: "#dcd7ba".into(),
+            primary_container: "#2d4f67".into(),
+            on_primary_container: "#dbe5ff".into(),
             surface: "#1f1f28".into(),
+            surface_dim: "#1a1a22".into(),
+            surface_bright: "#474759".into(),
+            surface_container_lowest: "#16161d".into(),
+            surface_container_low: "#23232d".into(),
+            surface_container_high: "#32323f".into(),
+            surface_container_highest: "#3b3b4a".into(),
             on_surface: "#dcd7ba".into(),
             surface_container: "#2a2a37".into(),
             on_surface_container: "#dcd7ba".into(),
@@ -196,7 +212,15 @@ impl PaletteColors {
             on_tertiary: "#f2ecbc".into(),
             error: "#c84053".into(),
             on_error: "#f2ecbc".into(),
+            primary_container: "#c4dcfd".into(),
+            on_primary_container: "#23375b".into(),
             surface: "#f2ecbc".into(),
+            surface_dim: "#ded199".into(),
+            surface_bright: "#f8f2d0".into(),
+            surface_container_lowest: "#fcf7df".into(),
+            surface_container_low: "#efe6b5".into(),
+            surface_container_high: "#e3d69a".into(),
+            surface_container_highest: "#ddce92".into(),
             on_surface: "#1f1f28".into(),
             surface_container: "#e7dba0".into(),
             on_surface_container: "#1f1f28".into(),
@@ -320,6 +344,31 @@ impl PaletteColors {
     pub fn outline_variant_color(&self) -> Color {
         self.color(&self.outline_variant, Color::rgba(0x36, 0x36, 0x46, 0xff))
     }
+
+    color_roles! {
+        primary_container_color: primary_container => surface_container_color,
+        on_primary_container_color: on_primary_container => on_surface_color,
+        secondary_container_color: secondary_container => surface_container_color,
+        on_secondary_container_color: on_secondary_container => on_surface_color,
+        tertiary_container_color: tertiary_container => surface_container_color,
+        on_tertiary_container_color: on_tertiary_container => on_surface_color,
+        error_container_color: error_container => surface_container_color,
+        on_error_container_color: on_error_container => on_surface_color,
+        surface_dim_color: surface_dim => surface_color,
+        surface_bright_color: surface_bright => surface_color,
+        surface_container_lowest_color: surface_container_lowest => surface_color,
+        surface_container_low_color: surface_container_low => surface_color,
+        surface_container_high_color: surface_container_high => surface_container_color,
+        surface_container_highest_color: surface_container_highest => surface_variant_color,
+    }
+
+    pub fn scrim_color(&self) -> Color {
+        self.color(&self.scrim, Color::rgba(0, 0, 0, 255))
+    }
+
+    pub fn shadow_color(&self) -> Color {
+        self.color(&self.shadow, Color::rgba(0, 0, 0, 255))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,11 +447,8 @@ impl ResolvedPalette {
         if let Some(d) = custom_dir {
             search_dirs.push(d.to_path_buf());
         }
-        match xdg_config_home() {
-            Ok(home) => {
-                search_dirs.push(home.join("kaze-shell").join("palettes"));
-            }
-            Err(err) => eprintln!("kaze-shell: skipping user palette directories: {err}"),
+        if let Ok(home) = xdg_config_home() {
+            search_dirs.push(home.join("kaze-shell").join("palettes"));
         }
         search_dirs
     }
@@ -414,34 +460,19 @@ impl ResolvedPalette {
         let file_name = format!("{name}.json");
         for dir in search_dirs {
             let candidate = dir.join(&file_name);
-            let raw = match fs::read_to_string(&candidate) {
-                Ok(raw) => raw,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    eprintln!(
-                        "kaze-shell: cannot read palette {}: {err}",
-                        candidate.display()
-                    );
-                    continue;
-                }
+            let Ok(raw) = fs::read_to_string(&candidate) else {
+                continue;
             };
-            match serde_json::from_str::<Self>(&raw) {
-                Ok(mut parsed) => {
-                    if parsed.name.is_empty() {
-                        parsed.name = name.to_string();
-                    }
-                    parsed.dark.complete_material_roles(ThemeMode::Dark);
-                    parsed.light.complete_material_roles(ThemeMode::Light);
-                    return parsed;
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+                if parsed.name.is_empty() {
+                    parsed.name = name.to_string();
                 }
-                Err(err) => eprintln!("kaze-shell: invalid palette {}: {err}", candidate.display()),
+                parsed.dark.complete_material_roles(ThemeMode::Dark);
+                parsed.light.complete_material_roles(ThemeMode::Light);
+                return parsed;
             }
         }
-        if let Some(palette) = material::builtin(name) {
-            return palette;
-        }
-        eprintln!("kaze-shell: no usable {name:?} palette; using built-in Kanagawa");
-        Self::kanagawa()
+        material::builtin(name).unwrap_or_else(Self::kanagawa)
     }
 }
 

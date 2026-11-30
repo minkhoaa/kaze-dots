@@ -288,7 +288,6 @@ function M.format_workspace_entry(ws, current_ws_id)
     local mon = type(ws and ws.monitor) == "string" and ws.monitor or ""
     local cur = current_ws_id ~= nil and tonumber(current_ws_id) or nil
     local is_current = (cur ~= nil and id == cur)
-    local prefix = is_current and "★ " or ""
 
     local loc_parts = {}
     if is_current then
@@ -300,11 +299,11 @@ function M.format_workspace_entry(ws, current_ws_id)
     local loc = #loc_parts > 0 and ("  (" .. table.concat(loc_parts, ", ") .. ")") or ""
 
     if #apps > 0 then
-        return string.format("%sWS %d  [%s]%s", prefix, id, table.concat(apps, ", "), loc)
+        return string.format("WS %d  [%s]%s", id, table.concat(apps, ", "), loc)
     elseif windows > 0 then
-        return string.format("%sWS %d  [%d %s]%s", prefix, id, windows, windows == 1 and "window" or "windows", loc)
+        return string.format("WS %d  [%d %s]%s", id, windows, windows == 1 and "window" or "windows", loc)
     elseif mon ~= "" or is_current then
-        return string.format("%sWS %d  [empty]%s", prefix, id, loc)
+        return string.format("WS %d  [empty]%s", id, loc)
     end
     return string.format("WS %d  [new empty workspace]", id)
 end

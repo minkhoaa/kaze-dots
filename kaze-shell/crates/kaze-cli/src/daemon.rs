@@ -16,8 +16,8 @@ use kaze_core::layout::{layout_state_path, load_persisted_preset, save_persisted
 use kaze_core::solar::evaluate_solar_now;
 use kaze_core::{
     resolve_keyboard_alias, AppState, ClockTime, Config, DirtyFlags, IpcResult, KazeExtension,
-    LayoutPreset, Locale, NotificationItem, NotificationUrgency, OsdKind, ResolvedPalette,
-    SettingsStore, ShellAction, ShellContext, SystemEvent,
+    LayoutPreset, NotificationItem, NotificationUrgency, OsdKind, ResolvedPalette, SettingsStore,
+    ShellAction, ShellContext, SystemEvent,
 };
 use kaze_ext_bar::BarExtension;
 use kaze_ext_canvas::CanvasExtension;
@@ -145,6 +145,7 @@ struct Daemon {
 
 const CAPTURE_TIMEOUT: &str = "capture:screencopy-timeout";
 const RESUME_CANVAS_TIMEOUT: &str = "canvas:resume-timeout";
+const OVERLAY_CLOSE_TIMER: &str = "ui:overlay-close";
 const CALENDAR_REMINDER: &str = "cal:reminder";
 
 fn opens_canvas(cmd: &str) -> bool {
@@ -377,6 +378,12 @@ impl Daemon {
     }
 
     fn dispatch_system_event(&mut self, event: SystemEvent) {
+        if matches!(&event, SystemEvent::TimerFired { id } if id == OVERLAY_CLOSE_TIMER) {
+            self.ui.expire_closing_overlays();
+            self.sync_overlay_close_timer();
+            let _ = self.wayland_conn.flush();
+            return;
+        }
         if matches!(
             event,
             SystemEvent::ScreencopyReady { .. } | SystemEvent::ScreencopyFailed { .. }
@@ -644,9 +651,6 @@ impl Daemon {
                 let _ = self.plugin_command(PluginCommand::Offline(*offline));
                 self.sync_wave2_services();
             }
-            SystemEvent::LocaleChanged(locale) => {
-                self.state.locale = *locale;
-            }
             SystemEvent::ClipboardTextPasted { .. } => {}
             SystemEvent::ClipboardOfferCaptured {
                 mime,
@@ -870,6 +874,7 @@ impl Daemon {
             | SystemEvent::PointerRelease { .. }
             | SystemEvent::WindowPreviewReady { .. }
             | SystemEvent::OsdRequested(_)
+            | SystemEvent::IslandStyleChanged
             | SystemEvent::OutputsPowerChanged
             | SystemEvent::ScreencopyReady { .. }
             | SystemEvent::ScreencopyFailed { .. } => {}
@@ -1005,6 +1010,19 @@ impl Daemon {
         }
     }
 
+    fn sync_overlay_close_timer(&mut self) {
+        if let Some(deadline) = self.ui.overlay_deadline() {
+            if !self.timers.contains_key(OVERLAY_CLOSE_TIMER) {
+                self.schedule_named_timer(
+                    OVERLAY_CLOSE_TIMER.into(),
+                    deadline.saturating_duration_since(Instant::now()),
+                );
+            }
+        } else {
+            self.cancel_named_timer(OVERLAY_CLOSE_TIMER);
+        }
+    }
+
     fn sync_ui_surfaces(&mut self, dirty: DirtyFlags) {
         let mut specs = Vec::new();
         for ext in &self.extensions {
@@ -1016,7 +1034,15 @@ impl Daemon {
         let has_capture_surface = specs
             .iter()
             .any(|s| s.id.starts_with("capture:") || s.id.starts_with("picker:"));
-        self.ui.sync_surfaces(specs, dirty);
+        self.ui.sync_surfaces(
+            specs,
+            dirty,
+            !self.lock_spawn_pending
+                && self.active_lock_pid.is_none()
+                && !self.state.session_locked
+                && !self.state.preparing_for_sleep,
+        );
+        self.sync_overlay_close_timer();
         let _ = self.wayland_conn.flush();
         if dirty.contains(DirtyFlags::CAPTURE) && !has_capture_surface {
             kaze_core::trim_glibc_heap();
@@ -1086,6 +1112,14 @@ impl Daemon {
                     if let Some(ref sys) = self.sys {
                         sys.send(SysCommand::MediaCommand(cmd));
                     }
+                }
+                ShellAction::MediaSeek(seek) => {
+                    if let Some(ref sys) = self.sys {
+                        sys.send(SysCommand::MediaSeek(seek));
+                    }
+                }
+                ShellAction::IslandStyleChanged => {
+                    self.dispatch_system_event(SystemEvent::IslandStyleChanged)
                 }
                 ShellAction::WifiToggle => {
                     if let Some(ref sys) = self.sys {
@@ -1738,10 +1772,12 @@ impl Daemon {
             cfg.background_color.clone(),
             "--font".to_string(),
             self.state.config.bar.font.clone(),
+            "--sans-font".to_string(),
+            self.state.config.theme.font.clone(),
+            "--clock-font".to_string(),
+            self.state.config.theme.clock_font.clone(),
             "--font-scale".to_string(),
             format!("{:.2}", self.state.effective_font_scale),
-            "--locale".to_string(),
-            self.state.locale.as_str().to_string(),
         ];
         args.extend(["--config".into(), self.config_path.display().to_string()]);
         if self.state.config.canvas.enabled && self.state.config.canvas.show_lockscreen_widgets {
@@ -2083,13 +2119,6 @@ impl Daemon {
                 let offline = new_cfg.network.offline_mode;
                 let plugin_mode_changed = self.state.config.plugins != new_cfg.plugins;
                 let offline_changed = self.state.offline_mode != offline;
-                let prev_locale = self.state.locale;
-                // `locale-set` is session-local; unrelated settings writes must not reset it.
-                let new_locale = if self.state.config.general.locale == new_cfg.general.locale {
-                    prev_locale
-                } else {
-                    Locale::resolve(&new_cfg.general.locale)
-                };
                 let new_font_scale = AppState::compute_effective_font_scale(&new_cfg);
                 let high_contrast = new_cfg.accessibility.high_contrast;
                 let theme_changed = self.state.config.theme.palette != new_cfg.theme.palette
@@ -2110,7 +2139,11 @@ impl Daemon {
                         new_cfg.theme.palettes_dir.as_deref(),
                     );
                 }
-                self.ui.set_font(&new_cfg.bar.font);
+                self.ui.set_fonts(
+                    &new_cfg.bar.font,
+                    &new_cfg.theme.font,
+                    &new_cfg.theme.clock_font,
+                );
                 self.ui.set_accessibility(new_font_scale, high_contrast);
                 self.ui.configure_clipboard(
                     new_cfg.clipboard.ignore_mimes.clone(),
@@ -2120,7 +2153,6 @@ impl Daemon {
                 self.state.config = new_cfg;
                 self.state.offline_mode = offline;
                 self.configure_calendar();
-                self.state.locale = new_locale;
                 self.state.effective_font_scale = new_font_scale;
                 if mode_changed {
                     self.dispatch_system_event(SystemEvent::ThemeChanged(mode));
@@ -2175,9 +2207,6 @@ impl Daemon {
                 if let Err(err) = self.apply_templates() {
                     eprintln!("kaze-shell: template regeneration after reload failed: {err}");
                 }
-                if prev_locale != new_locale {
-                    self.dispatch_system_event(SystemEvent::LocaleChanged(new_locale));
-                }
                 self.dispatch_system_event(SystemEvent::ConfigReloaded);
                 self.sync_ui_surfaces(DirtyFlags::ALL);
                 self.sync_solar_schedule(false);
@@ -2185,10 +2214,7 @@ impl Daemon {
                 kaze_core::trim_glibc_heap();
                 Ok(())
             }
-            Err(err) => {
-                eprintln!("kaze-shell: config reload warning (keeping active config): {err}");
-                Err(err)
-            }
+            Err(err) => Err(err),
         }
     }
 
@@ -2862,13 +2888,10 @@ impl Daemon {
                 }
                 _ => IpcResponse::err("usage: offline-mode-set <on|off>"),
             },
-            "locale-status" => IpcResponse::ok(self.state.locale.as_str()),
+            "locale-status" => IpcResponse::ok("en"),
             "locale-set" => match req.args.as_slice() {
-                [code] if let Some(next) = Locale::from_code(code) => {
-                    self.dispatch_system_event(SystemEvent::LocaleChanged(next));
-                    IpcResponse::ok(next.as_str())
-                }
-                _ => IpcResponse::err("usage: locale-set <en|vi>"),
+                [code] if code == "en" => IpcResponse::ok("en"),
+                _ => IpcResponse::err("the shell only supports English"),
             },
             "config-set" => {
                 let (Some(key), Some(val)) = (req.args.first(), req.args.get(1)) else {
@@ -2980,10 +3003,7 @@ impl Daemon {
                     })).collect::<Vec<_>>(),
                 });
                 if let Some(obj) = data.as_object_mut() {
-                    obj.insert(
-                        "locale".into(),
-                        serde_json::json!(self.state.locale.as_str()),
-                    );
+                    obj.insert("locale".into(), serde_json::json!("en"));
                     obj.insert(
                         "effective_font_scale".into(),
                         serde_json::json!(self.state.effective_font_scale),
@@ -3264,7 +3284,11 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     {
         std::env::set_var("WAYLAND_DISPLAY", path);
     }
-    let (wayland_conn, mut event_queue, mut ui) = UiState::connect(&config.bar.font)?;
+    let (wayland_conn, mut event_queue, mut ui) = UiState::connect(
+        &config.bar.font,
+        &config.theme.font,
+        &config.theme.clock_font,
+    )?;
     event_queue
         .roundtrip(&mut ui)
         .map_err(|e| format!("initial Wayland roundtrip failed: {e}"))?;

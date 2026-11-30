@@ -82,7 +82,7 @@ IPC Commands (via `kaze-shell msg`):\n\
   switcher-filter [TEXT] | switcher-next | switcher-prev\n\
   switcher-commit | switcher-cancel | switcher-close-selected\n\
   offline-mode-status | offline-mode-toggle | offline-mode-set <on|off>\n\
-  locale-status | locale-set <en|vi>  Read or change the live shell language\n\
+  locale-status                 Read the shell language (English)\n\
   settings-open [section[:target]]  Open desktop settings at the specified page\n\
   settings-toggle                   Open or close desktop settings\n\
   config-set <key> <value>          Write Layer-2 override in settings.toml\n\
@@ -268,19 +268,31 @@ fn run_doctor_cmd(args: &[String]) -> ExitCode {
     };
 
     // 2. Check configured font availability
-    let font_hint = loaded_cfg
-        .as_ref()
-        .map(|c| c.bar.font.as_str())
-        .unwrap_or("JetBrainsMono Nerd Font");
-    let font_ok = Command::new("fc-match")
-        .args(["-f", "%{file}", font_hint])
-        .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
-    if font_ok {
-        println!("[OK]   font: '{font_hint}' resolved via fontconfig");
-    } else {
-        println!("[WARN] font: '{font_hint}' could not be verified via fc-match");
+    let (font_hint, sans_hint, clock_hint) =
+        loaded_cfg
+            .as_ref()
+            .map_or(("CaskaydiaCove Nerd Font", "Rubik", "Rubik"), |c| {
+                (
+                    c.bar.font.as_str(),
+                    c.theme.font.as_str(),
+                    c.theme.clock_font.as_str(),
+                )
+            });
+    for (label, hint) in [
+        ("font", font_hint),
+        ("theme.font", sans_hint),
+        ("theme.clock_font", clock_hint),
+    ] {
+        let font_ok = Command::new("fc-match")
+            .args(["-f", "%{file}", hint])
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
+        if font_ok {
+            println!("[OK]   {label}: '{hint}' resolved via fontconfig");
+        } else {
+            println!("[WARN] {label}: '{hint}' could not be verified via fc-match");
+        }
     }
 
     if loaded_cfg.as_ref().is_some_and(|cfg| cfg.greeter.enabled) {
@@ -743,7 +755,7 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: kaze-shell lock-worker [--config PATH] [--ipc-fd FD] [--pam-service SVC] [--grace-secs N] [--no-fprintd] [--no-media-keys] [--no-blur] [--bg HEX] [--wallpaper PATH] [--username USER] [--real-name NAME] [--avatar PATH] [--font FONT] [--font-scale SCALE] [--high-contrast] [--locale CODE]"
+                    "Usage: kaze-shell lock-worker [--config PATH] [--ipc-fd FD] [--pam-service SVC] [--grace-secs N] [--no-fprintd] [--no-media-keys] [--no-blur] [--bg HEX] [--wallpaper PATH] [--username USER] [--real-name NAME] [--avatar PATH] [--font FONT] [--sans-font FONT] [--clock-font FONT] [--font-scale SCALE] [--high-contrast]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -829,6 +841,14 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
                 Ok(v) => cfg.font = v,
                 Err(code) => return code,
             },
+            "--sans-font" => match next_val(i, "--sans-font") {
+                Ok(v) => cfg.sans_font = v,
+                Err(code) => return code,
+            },
+            "--clock-font" => match next_val(i, "--clock-font") {
+                Ok(v) => cfg.clock_font = v,
+                Err(code) => return code,
+            },
             "--font-scale" => match next_val(i, "--font-scale") {
                 Ok(v) => match v.parse::<f32>() {
                     Ok(s) => cfg.font_scale = s,
@@ -836,12 +856,11 @@ fn run_lock_worker_cmd(args: &[String]) -> ExitCode {
                 },
                 Err(code) => return code,
             },
-            "--locale" => match next_val(i, "--locale") {
-                Ok(v) => {
-                    cfg.locale = kaze_core::Locale::from_code(&v).unwrap_or(kaze_core::Locale::En);
+            "--locale" => {
+                if let Err(code) = next_val(i, "--locale") {
+                    return code;
                 }
-                Err(code) => return code,
-            },
+            }
             "--no-fprintd" => {
                 cfg.fprintd = false;
                 i += 1;

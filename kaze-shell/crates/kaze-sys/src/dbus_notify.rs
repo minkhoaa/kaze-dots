@@ -196,17 +196,10 @@ impl NotificationsService {
 
 async fn try_claim_name(conn: &Connection) -> bool {
     let flags = RequestNameFlags::DoNotQueue.into();
-    match conn.request_name_with_flags(BUS_NAME, flags).await {
-        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => true,
-        Ok(RequestNameReply::Exists | RequestNameReply::InQueue) => {
-            eprintln!("kaze-sys: {BUS_NAME} already owned by another daemon; waiting for release");
-            false
-        }
-        Err(err) => {
-            eprintln!("kaze-sys: failed requesting {BUS_NAME}: {err}");
-            false
-        }
-    }
+    matches!(
+        conn.request_name_with_flags(BUS_NAME, flags).await,
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner)
+    )
 }
 
 pub async fn run_notify_task(
@@ -216,15 +209,15 @@ pub async fn run_notify_task(
 ) {
     let mut backoff = Duration::from_millis(500);
     loop {
-        match run_notify_session(initial_conn.take(), event_tx.clone(), &mut sig_rx).await {
-            Ok(()) => return,
-            Err(err) => {
-                eprintln!("kaze-sys: notifications D-Bus disconnected ({err}); reconnecting");
-                let _ = event_tx.send(SystemEvent::NotificationsBusStatus { owned: false });
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(5));
-            }
+        if run_notify_session(initial_conn.take(), event_tx.clone(), &mut sig_rx)
+            .await
+            .is_ok()
+        {
+            return;
         }
+        let _ = event_tx.send(SystemEvent::NotificationsBusStatus { owned: false });
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(5));
     }
 }
 
@@ -349,11 +342,11 @@ mod tests {
             "default".into(),
             "Open".into(),
             "reply".into(),
-            "Trả lời".into(),
+            "Tr\u{1ea3} l\u{1edd}i".into(),
             "orphan".into(),
         ]);
         assert_eq!(actions.len(), 2);
         assert_eq!(actions[0].key, "default");
-        assert_eq!(actions[1].label, "Trả lời");
+        assert_eq!(actions[1].label, "Tr\u{1ea3} l\u{1edd}i");
     }
 }

@@ -303,7 +303,7 @@ end
 
 local function run_menu(dir, state)
     if utility.active(state) or state == "deactivating" then
-        local choice, err = popups.run_dmenu({ "⏹  Stop Recording" }, { prompt = "Record > " })
+        local choice, err = popups.run_dmenu({ "Stop Recording" }, { prompt = "Record > " })
         if not choice then fail(err or "failed to open menu") end
         if choice == "" then return end
         stop_active(dir)
@@ -317,17 +317,17 @@ local function run_menu(dir, state)
     end
 
     local choices = {
-        { label = "󰍹  Fullscreen (Video)", region = false, audio = nil, gif = false },
-        { label = "󰍹  Fullscreen + System Audio", region = false, audio = "desktop", gif = false },
-        { label = "󰍬  Fullscreen + Mic", region = false, audio = "mic", gif = false },
-        { label = "󰩭  Region (Video)", region = true, audio = nil, gif = false },
-        { label = "󰩭  Region + System Audio", region = true, audio = "desktop", gif = false },
-        { label = "󰩭  Region + Mic", region = true, audio = "mic", gif = false },
-        { label = "󰵸  Region → GIF", region = true, audio = nil, gif = true },
-        { label = "󰵸  Fullscreen → GIF", region = false, audio = nil, gif = true },
+        { label = "Fullscreen (Video)", region = false, audio = nil, gif = false },
+        { label = "Fullscreen + System Audio", region = false, audio = "desktop", gif = false },
+        { label = "Fullscreen + Mic", region = false, audio = "mic", gif = false },
+        { label = "Region (Video)", region = true, audio = nil, gif = false },
+        { label = "Region + System Audio", region = true, audio = "desktop", gif = false },
+        { label = "Region + Mic", region = true, audio = "mic", gif = false },
+        { label = "Region to GIF", region = true, audio = nil, gif = true },
+        { label = "Fullscreen to GIF", region = false, audio = nil, gif = true },
     }
     if last_mp4 and fs.command_exists("ffmpeg") then
-        choices[#choices + 1] = { label = "󰈟  Convert Last MP4 → GIF", convert_last = last_mp4 }
+        choices[#choices + 1] = { label = "Convert Last MP4 to GIF", convert_last = last_mp4 }
     end
 
     local labels = {}

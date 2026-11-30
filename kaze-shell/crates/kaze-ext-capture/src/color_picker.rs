@@ -74,7 +74,6 @@ pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
     (h, s * 100.0, l * 100.0)
 }
 
-/// Converts sRGB `(r, g, b)` to Björn Ottosson's OKLCH `(L in 0..1, C, H in degrees)`.
 pub fn rgb_to_oklch(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
     let lr = srgb_to_linear(r);
     let lg = srgb_to_linear(g);

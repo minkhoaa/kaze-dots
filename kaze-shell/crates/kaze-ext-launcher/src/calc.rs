@@ -55,7 +55,7 @@ pub fn evaluate_calculator(raw: &str, offline_mode: bool) -> CalcResult {
             if offline_mode {
                 return CalcResult {
                     input: raw.to_string(),
-                    display: "Offline mode enabled — currency lookup disabled".into(),
+                    display: "Offline mode is on; currency lookup is unavailable".into(),
                     copy_value: String::new(),
                     is_error: true,
                     is_offline_blocked: true,
@@ -201,7 +201,7 @@ fn try_base_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
     };
     Some(CalcResult {
         input: lhs.to_string(),
-        display: format!("{lhs} → {out}"),
+        display: format!("{lhs} = {out}"),
         copy_value: out,
         is_error: false,
         is_offline_blocked: false,
@@ -240,7 +240,7 @@ fn try_unit_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
         let fmt = format_number(res);
         return Some(CalcResult {
             input: lhs.to_string(),
-            display: format!("{lhs} → {fmt} {to_unit}"),
+            display: format!("{lhs} = {fmt} {to_unit}"),
             copy_value: fmt,
             is_error: false,
             is_offline_blocked: false,
@@ -291,7 +291,7 @@ fn try_unit_conversion(lhs: &str, rhs: &str) -> Option<CalcResult> {
     let fmt = format_number(res);
     Some(CalcResult {
         input: lhs.to_string(),
-        display: format!("{lhs} → {fmt} {to_unit}"),
+        display: format!("{lhs} = {fmt} {to_unit}"),
         copy_value: fmt,
         is_error: false,
         is_offline_blocked: false,

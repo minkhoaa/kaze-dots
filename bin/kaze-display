@@ -743,7 +743,7 @@ local function pick_workspace_via_dmenu(prompt_text, current_ws_id, extra_reserv
         }
     end
     entries[#entries + 1] = {
-        label = string.format("󰐕  New clean workspace (WS %d)", clean_id),
+        label = string.format("New clean workspace (WS %d)", clean_id),
         ws_id = clean_id,
     }
     local labels = {}
@@ -988,8 +988,8 @@ local function run_external_confirm_dialog(ext_name, internal_name)
     if timeout_sec >= 1 then
         os.execute("sleep 0.25")
     end
-    local revert_label = string.format("󰌢  Revert to Laptop (%s)", internal_name or "laptop")
-    local keep_label = string.format("󰄬  Keep External Only (%s)", ext_name or "external")
+    local revert_label = string.format("Revert to Laptop (%s)", internal_name or "laptop")
+    local keep_label = string.format("Keep External Only (%s)", ext_name or "external")
     local prompt = string.format("Keep External Only (%s)? Auto-revert %ds > ", ext_name or "external", math.ceil(timeout_sec))
     local choice, _, timed_out = popups.run_dmenu({ revert_label, keep_label }, {
         prompt = prompt,
@@ -1567,7 +1567,7 @@ local function run_toggle_virtual_control()
 
     if not share_active then
         io.stderr:write("kaze-display: toggle-virtual-control requires an active Virtual Share (kaze-share)\n")
-        notify("kaze-share control skipped", "Start Virtual Share… first", "normal")
+        notify("kaze-share control skipped", "Start Virtual Share first", "normal")
         os.exit(1)
     end
     if not primary then
@@ -1629,7 +1629,7 @@ local function run_toggle_control()
             return
         end
         io.stderr:write("kaze-display: toggle-control requires an active HDMI presentation or Virtual Share\n")
-        notify("Control toggle skipped", "Start Present Workspace… or Virtual Share… first", "normal")
+        notify("Control toggle skipped", "Start Present Workspace or Virtual Share first", "normal")
         os.exit(1)
     end
     local ext_mon = (state.external_monitor and find_monitor_by_name(externals, state.external_monitor)) or target_ext
@@ -1858,7 +1858,7 @@ local function run_virtual_share(ws_arg, interactive_pick)
     end
     save_state(state)
     refresh_present_indicator(state)
-    notify("Virtual Share ready (WS " .. tostring(ws_id) .. ")", "Share Screen → kaze-share in Meet/Discord; Super+Alt+P pushes windows", "low")
+    notify("Virtual Share ready (WS " .. tostring(ws_id) .. ")", "Select kaze-share when sharing your screen in Meet or Discord. Super+Alt+P pushes windows.", "low")
 end
 
 local function run_switch_share(ws_arg)
@@ -2240,60 +2240,60 @@ if cmd == "--menu" then
 
     if mirror_active then
         local mir_mon = state.external_monitor or (ext and ext.name) or "external"
-        entries[#entries + 1] = { label = string.format("󰅖  Stop Mirror (%s)", mir_mon), action = "stop-mirror" }
+        entries[#entries + 1] = { label = string.format("Stop Mirror (%s)", mir_mon), action = "stop-mirror" }
     end
     if present_active then
         if ext ~= nil then
             if state.control_on_laptop then
-                entries[#entries + 1] = { label = string.format("󰌢  Back to Private Laptop (return WS %s → %s)", tostring(present_ws), present_ext_name), action = "toggle-control" }
+                entries[#entries + 1] = { label = string.format("Back to Private Laptop (return WS %s to %s)", tostring(present_ws), present_ext_name), action = "toggle-control" }
             else
-                entries[#entries + 1] = { label = string.format("󰍹  Control WS %s on Laptop (Mirror)", tostring(present_ws)), action = "toggle-control" }
+                entries[#entries + 1] = { label = string.format("Control WS %s on Laptop (Mirror)", tostring(present_ws)), action = "toggle-control" }
             end
         end
-        entries[#entries + 1] = { label = string.format("󰅖  Stop Presentation (WS %s)", tostring(present_ws)), action = "stop-present" }
+        entries[#entries + 1] = { label = string.format("Stop Presentation (WS %s)", tostring(present_ws)), action = "stop-present" }
     end
     if share_active then
         if state.control_virtual then
             entries[#entries + 1] = {
-                label = string.format("󰌢  Exit kaze-share Control (return to %s)", primary_phys and primary_phys.name or "laptop"),
+                label = string.format("Exit kaze-share Control (return to %s)", primary_phys and primary_phys.name or "laptop"),
                 action = "toggle-virtual-control",
             }
         elseif has_wl_mirror then
             entries[#entries + 1] = {
-                label = string.format("󰍹  Control kaze-share Directly (WS %s)", tostring(share_ws)),
+                label = string.format("Control kaze-share Directly (WS %s)", tostring(share_ws)),
                 action = "toggle-virtual-control",
             }
         end
-        entries[#entries + 1] = { label = string.format("󰍹  Switch Virtual Share (WS %s)…", tostring(share_ws)), action = "switch-share" }
+        entries[#entries + 1] = { label = string.format("Switch Virtual Share (WS %s)...", tostring(share_ws)), action = "switch-share" }
         if has_wl_mirror then
-            entries[#entries + 1] = { label = "󰹑  Toggle Share Preview (kaze-share)", action = "toggle-preview" }
+            entries[#entries + 1] = { label = "Toggle Share Preview (kaze-share)", action = "toggle-preview" }
         end
-        entries[#entries + 1] = { label = string.format("󰅖  Stop Virtual Share (WS %s)", tostring(share_ws)), action = "stop-virtual" }
+        entries[#entries + 1] = { label = string.format("Stop Virtual Share (WS %s)", tostring(share_ws)), action = "stop-virtual" }
     end
 
     if ext then
-        entries[#entries + 1] = { label = "󰍹  Mirror Full Screen", action = "mirror" }
-        entries[#entries + 1] = { label = "󰐨  Present Workspace…", action = "present" }
+        entries[#entries + 1] = { label = "Mirror Full Screen", action = "mirror" }
+        entries[#entries + 1] = { label = "Present Workspace...", action = "present" }
         if not share_active then
-            entries[#entries + 1] = { label = "󰕧  Virtual Share (Meet / Discord 1080p)…", action = "virtual-share-pick" }
+            entries[#entries + 1] = { label = "Virtual Share (Meet / Discord 1080p)...", action = "virtual-share-pick" }
         end
-        entries[#entries + 1] = { label = "󰹑  Extend / Layout…", action = "submenu-extend" }
+        entries[#entries + 1] = { label = "Extend / Layout...", action = "submenu-extend" }
     else
         if not share_active then
-            entries[#entries + 1] = { label = "󰕧  Virtual Share (Meet / Discord 1080p)…", action = "virtual-share-pick" }
+            entries[#entries + 1] = { label = "Virtual Share (Meet / Discord 1080p)...", action = "virtual-share-pick" }
         end
-        entries[#entries + 1] = { label = "󰑓  Auto Reset Monitors", action = "auto" }
+        entries[#entries + 1] = { label = "Auto Reset Monitors", action = "auto" }
     end
 
     local picked = run_dmenu_entries(entries, "Display > ")
     if picked.action == "submenu-extend" then
         local extend_entries = {
-            { label = string.format("󰍹  Extend Right  (%s → %s)", internal.name, ext.name), action = "extend-right" },
-            { label = string.format("󰍹  Extend Left   (%s ← %s)", ext.name, internal.name), action = "extend-left" },
-            { label = string.format("󰍹  Extend Above  (%s ↑ %s)", ext.name, internal.name), action = "extend-up" },
-            { label = string.format("󰶐  External Only (%s)", ext.name), action = "external" },
-            { label = string.format("󰌢  Laptop Only   (%s)", internal.name), action = "internal" },
-            { label = "󰑓  Auto Reset All Monitors", action = "auto" },
+            { label = string.format("Extend Right (%s to the right of %s)", ext.name, internal.name), action = "extend-right" },
+            { label = string.format("Extend Left (%s to the left of %s)", ext.name, internal.name), action = "extend-left" },
+            { label = string.format("Extend Above (%s above %s)", ext.name, internal.name), action = "extend-up" },
+            { label = string.format("External Only (%s)", ext.name), action = "external" },
+            { label = string.format("Laptop Only (%s)", internal.name), action = "internal" },
+            { label = "Auto Reset All Monitors", action = "auto" },
         }
         picked = run_dmenu_entries(extend_entries, "Layout > ")
     end

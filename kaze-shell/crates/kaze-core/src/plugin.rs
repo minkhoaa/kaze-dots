@@ -99,7 +99,7 @@ impl PluginManifest {
                 .as_deref()
                 .and_then(|prefix| prefix.strip_prefix('/'))
                 .is_some_and(|prefix| {
-                    valid_id(prefix) && !matches!(prefix, "emoji" | "pan" | "wall" | "calc")
+                    valid_id(prefix) && !matches!(prefix, "pan" | "wall" | "calc")
                 })
         {
             return Err(

@@ -345,7 +345,7 @@ impl Daemon {
     fn finish_pending_plugin_refresh(&mut self) {
         if let Err(error) = self.refresh_plugins(None) {
             self.fail_plugin_refresh(&error);
-            eprintln!("kaze-shell: plugins: {error}");
+            self.warn_plugin("manager".into(), error);
         }
     }
 
@@ -357,7 +357,6 @@ impl Daemon {
     }
 
     fn warn_plugin(&mut self, id: String, reason: String) {
-        eprintln!("kaze-shell: plugin {id} faulted: {reason}");
         if let Some(old_id) = self.plugins.fault_alerts.remove(&id) {
             self.dispatch_system_event(SystemEvent::NotificationCloseRequested { id: old_id });
         }

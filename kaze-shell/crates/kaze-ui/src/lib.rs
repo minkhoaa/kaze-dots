@@ -2,6 +2,7 @@
 
 pub mod data_control;
 mod dwl;
+mod icons;
 pub mod idle_power;
 pub mod render;
 pub mod screencopy;
@@ -20,8 +21,8 @@ use toplevel_capture::ToplevelCaptureState;
 
 use kaze_core::{
     trim_glibc_heap, Anchor, DirtyFlags, HitTarget, ImeEvent, KeyEvent as CoreKeyEvent,
-    KeyModifiers, KeyboardMode, Layer, OutputInfo, PaintCmd, PointerButton, Rect, SurfaceSpec,
-    SystemEvent, SPRING_MAX_DT_SECS,
+    KeyModifiers, KeyboardMode, Layer, OutputInfo, PaintCmd, PointerButton, PresenceSpring, Rect,
+    SurfaceSpec, SystemEvent, SPRING_MAX_DT_SECS,
 };
 use render::Renderer;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
@@ -119,9 +120,75 @@ struct TrackedOutput {
     refresh_mhz: i32,
 }
 
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub(crate) struct OverlayFrame {
+    scale: f32,
+    shift_y: f32,
+    opacity: f32,
+}
+
+impl OverlayFrame {
+    fn new(presence: PresenceSpring, anchor: Anchor) -> Self {
+        let travel = 1.0 - presence.spatial().clamp(0.0, 1.0);
+        Self {
+            scale: 1.0 - 0.035 * travel,
+            shift_y: (if anchor.contains(Anchor::BOTTOM) {
+                12.0
+            } else {
+                -12.0
+            }) * travel,
+            opacity: presence.opacity(),
+        }
+    }
+
+    fn input(self, position: (f32, f32), w: f32, h: f32) -> (f32, f32) {
+        let inset = (1.0 - self.scale) * 0.5;
+        (
+            (position.0 - inset * w) / self.scale,
+            (position.1 - inset * h - self.shift_y) / self.scale,
+        )
+    }
+}
+
+fn uses_presence(spec: &SurfaceSpec) -> bool {
+    matches!(
+        spec.namespace.as_str(),
+        "kaze-cc"
+            | "kaze-launcher"
+            | "kaze-osd"
+            | "kaze-notify"
+            | "kaze-notify-group"
+            | "kaze-session-menu"
+            | "kaze-switcher"
+            | "kaze-clipboard"
+            | "kaze-tray-menu"
+            | "kaze-polkit"
+    )
+}
+
+fn can_retain_overlay(spec: &SurfaceSpec) -> bool {
+    // Do not retain authentication prompts, including CC Wi-Fi credentials or echoing PAM prompts.
+    spec.namespace != "kaze-polkit"
+        && !spec.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                PaintCmd::TextInputField {
+                    password_mode: true,
+                    ..
+                }
+            )
+        })
+}
+
 struct ManagedSurface {
     spec: SurfaceSpec,
     presented_hits: Vec<HitTarget>,
+    presented_motion: Option<OverlayFrame>,
+    presence: Option<PresenceSpring>,
+    close_deadline: Option<Instant>,
+    hover: Option<(HitTarget, kaze_core::Spring)>,
     layer_geometry_dirty: bool,
     role: SurfaceRole,
     pool: Option<SlotPool>,
@@ -134,6 +201,40 @@ struct ManagedSurface {
 }
 
 impl ManagedSurface {
+    fn animating(&self) -> bool {
+        self.spec.animating
+            || self
+                .presence
+                .is_some_and(|presence| presence.is_animating())
+            || self.hover_animating()
+    }
+
+    fn hover_animating(&self) -> bool {
+        self.hover
+            .as_ref()
+            .is_some_and(|(_, spring)| !spring.is_settled())
+    }
+
+    fn hover_paint(&self) -> Option<PaintCmd> {
+        let (target, spring) = self.hover.as_ref()?;
+        let rect = self
+            .presented_hits
+            .iter()
+            .find(|hit| hit.id == target.id)?
+            .rect;
+        let color = self.spec.background;
+        let light = u32::from(color.r) * 3 + u32::from(color.g) * 6 + u32::from(color.b);
+        let ink = if light > 1280 { 0 } else { 255 };
+        (spring.value > 0.0).then(|| {
+            kaze_core::ui::state_layer(
+                rect,
+                12.0,
+                kaze_core::Color::rgba(ink, ink, ink, 255),
+                spring.value,
+            )
+        })
+    }
+
     fn surface_id_obj(&self) -> ObjectId {
         self.role.wl_surface().id()
     }
@@ -197,18 +298,26 @@ pub struct UiState {
 }
 
 impl UiState {
-    pub fn connect(font_hint: &str) -> Result<(Connection, EventQueue<Self>, Self), String> {
-        Self::connect_mode(font_hint, false)
+    pub fn connect(
+        font_hint: &str,
+        sans_hint: &str,
+        clock_hint: &str,
+    ) -> Result<(Connection, EventQueue<Self>, Self), String> {
+        Self::connect_mode(font_hint, sans_hint, clock_hint, false)
     }
 
     pub fn connect_greeter(
         font_hint: &str,
+        sans_hint: &str,
+        clock_hint: &str,
     ) -> Result<(Connection, EventQueue<Self>, Self), String> {
-        Self::connect_mode(font_hint, true)
+        Self::connect_mode(font_hint, sans_hint, clock_hint, true)
     }
 
     fn connect_mode(
         font_hint: &str,
+        sans_hint: &str,
+        clock_hint: &str,
         greeter: bool,
     ) -> Result<(Connection, EventQueue<Self>, Self), String> {
         let conn = Connection::connect_to_env()
@@ -293,7 +402,7 @@ impl UiState {
             bar_pool: None,
             wallpapers: WallpaperBackgrounds::new(viewporter),
             anim_clock: AnimationClock::default(),
-            renderer: Renderer::new(font_hint),
+            renderer: Renderer::with_fonts(font_hint, sans_hint, clock_hint),
             data_control,
             idle_power,
             screencopy,
@@ -305,10 +414,17 @@ impl UiState {
         Ok((conn, event_queue, state))
     }
 
-    pub fn set_font(&mut self, font_hint: &str) {
-        self.renderer.reload_font_if_needed(font_hint);
-        if let Some(renderer) = self.settings_renderer() {
-            renderer.reload_font_if_needed(font_hint);
+    pub fn set_fonts(&mut self, font_hint: &str, sans_hint: &str, clock_hint: &str) {
+        if self
+            .renderer
+            .reload_fonts_if_needed(font_hint, sans_hint, clock_hint)
+        {
+            for surface in self.surfaces.values_mut() {
+                if let SurfaceRole::Window(_, renderer) = &mut surface.role {
+                    renderer.reload_fonts_if_needed(font_hint, sans_hint, clock_hint);
+                }
+                surface.dirty = true;
+            }
         }
     }
 
@@ -323,17 +439,6 @@ impl UiState {
         }
     }
 
-    fn settings_renderer(&mut self) -> Option<&mut Renderer> {
-        let surface = self
-            .surfaces
-            .get_mut(kaze_core::surface::SETTINGS_SURFACE)?;
-        if let SurfaceRole::Window(_, renderer) = &mut surface.role {
-            Some(renderer)
-        } else {
-            None
-        }
-    }
-
     pub fn drain_events(&mut self) -> Vec<SystemEvent> {
         std::mem::take(&mut self.pending_events)
     }
@@ -343,7 +448,7 @@ impl UiState {
     }
 
     pub fn animating_surface_count(&self) -> usize {
-        self.surfaces.values().filter(|s| s.spec.animating).count()
+        self.surfaces.values().filter(|s| s.animating()).count()
             + self.wallpapers.transition_count()
     }
 
@@ -574,7 +679,8 @@ impl UiState {
             .iter()
             .filter(|(_, surface)| {
                 matches!(surface.role, SurfaceRole::Layer(_))
-                    && surface.spec.keyboard_interactivity != KeyboardMode::None
+                    && (surface.spec.keyboard_interactivity != KeyboardMode::None
+                        || surface.presence.is_some())
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -587,7 +693,9 @@ impl UiState {
         conn.display().sync(&self.qh, InputRelease::Lock);
     }
 
-    pub fn wait_for_switcher_release(&self, conn: &Connection, address: String) {
+    pub fn wait_for_switcher_release(&mut self, conn: &Connection, address: String) {
+        // Activation relies on the exclusive switcher role being gone, not just faded.
+        self.remove_surface("switcher");
         conn.display()
             .sync(&self.qh, InputRelease::Switcher(address));
     }
@@ -603,7 +711,12 @@ impl UiState {
         names
     }
 
-    pub fn sync_surfaces(&mut self, specs: Vec<SurfaceSpec>, dirty: DirtyFlags) {
+    pub fn sync_surfaces(
+        &mut self,
+        specs: Vec<SurfaceSpec>,
+        dirty: DirtyFlags,
+        allow_presence: bool,
+    ) {
         let desired_ids: HashSet<String> = specs.iter().map(|s| s.id.clone()).collect();
 
         // Destroy any surface no longer requested (e.g. bar-hide, OSD auto-hide, output removed).
@@ -614,13 +727,25 @@ impl UiState {
             .cloned()
             .collect();
         for id in stale_ids {
-            self.remove_surface(&id);
+            if !allow_presence || !self.begin_overlay_close(&id) {
+                self.remove_surface(&id);
+            }
         }
 
         // Create new surfaces or update existing ones selectively.
+        let mut animation_shrank = false;
         for spec in specs {
             let id_key = spec.id.clone();
             if let Some(existing) = self.surfaces.get_mut(&id_key) {
+                if existing.close_deadline.take().is_some() {
+                    if let Some(presence) = existing.presence.as_mut() {
+                        presence.open();
+                    }
+                    existing.dirty = true;
+                }
+                animation_shrank |= existing.spec.animating
+                    && !spec.animating
+                    && (spec.width < existing.spec.width || spec.height < existing.spec.height);
                 let geom_changed = !existing.spec.geometry_eq(&spec);
                 let content_changed = existing.spec != spec;
                 let force_redraw = dirty.contains(DirtyFlags::THEME);
@@ -633,7 +758,7 @@ impl UiState {
                 if recreate {
                     let id = spec.id.clone();
                     self.remove_surface(&id);
-                    self.create_surface(spec);
+                    self.create_surface(spec, allow_presence);
                     continue;
                 }
 
@@ -661,13 +786,17 @@ impl UiState {
                     existing.dirty = true;
                 }
                 if let Some(s) = self.surfaces.get(&id_key) {
-                    if !s.spec.animating {
+                    if !s.animating() {
                         self.anim_clock.stop(&id_key);
                     }
                 }
             } else {
-                self.create_surface(spec);
+                self.create_surface(spec, allow_presence);
             }
+        }
+
+        if animation_shrank {
+            self.trim_render_memory();
         }
 
         // A covered layer can be waiting for a frame; explicit renderer changes must still commit.
@@ -676,7 +805,7 @@ impl UiState {
             .surfaces
             .iter()
             .filter(|(_, s)| {
-                s.configured && s.dirty && (force_redraw || !s.spec.animating || !s.frame_in_flight)
+                s.configured && s.dirty && (force_redraw || !s.animating() || !s.frame_in_flight)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -686,7 +815,88 @@ impl UiState {
         self.update_ime_cursor_rect_for_focused();
     }
 
-    fn create_surface(&mut self, spec: SurfaceSpec) {
+    fn begin_overlay_close(&mut self, id: &str) -> bool {
+        let Some(surface) = self.surfaces.get_mut(id) else {
+            return false;
+        };
+        let SurfaceRole::Layer(layer) = &surface.role else {
+            return false;
+        };
+        let Some(presence) = surface
+            .presence
+            .as_mut()
+            .filter(|_| surface.configured && can_retain_overlay(&surface.spec))
+        else {
+            return false;
+        };
+        if surface.close_deadline.is_some() {
+            return true;
+        }
+        if presence.opacity() < 0.02 {
+            return false;
+        }
+        presence.close();
+        surface.close_deadline = Some(Instant::now() + Duration::from_millis(190));
+        surface.spec.keyboard_interactivity = KeyboardMode::None;
+        surface.spec.input_regions = Some(Vec::new());
+        surface.spec.animating = false;
+        surface.spec.track_pointer_motion = false;
+        surface.spec.ime_cursor_rect = None;
+        surface.spec.hit_targets.clear();
+        surface.presented_hits.clear();
+        surface.hover = None;
+        surface.dirty = true;
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        apply_input_regions(&self.compositor_state, layer.wl_surface(), Some(&[]));
+        layer.commit();
+        if self
+            .pointer_drag
+            .as_ref()
+            .is_some_and(|(surface, _)| surface == id)
+        {
+            self.pointer_drag = None;
+        }
+        let obj = layer.wl_surface().id();
+        if self.keyboard_surface.as_ref() == Some(&obj) {
+            self.keyboard_surface = None;
+        }
+        if self.pointer_surface.as_ref() == Some(&obj) {
+            self.pointer_surface = None;
+        }
+        if self.ime_surface.as_ref() == Some(&obj) {
+            self.ime_surface = None;
+            self.disable_ime();
+        }
+        true
+    }
+
+    pub fn overlay_deadline(&self) -> Option<Instant> {
+        self.surfaces
+            .values()
+            .filter_map(|s| s.close_deadline)
+            .min()
+    }
+
+    pub fn expire_closing_overlays(&mut self) {
+        // A covered surface may never receive its last frame callback.
+        let now = Instant::now();
+        let expired: Vec<_> = self
+            .surfaces
+            .iter()
+            .filter(|(_, s)| s.close_deadline.is_some_and(|d| d <= now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.remove_surface(&id);
+        }
+    }
+
+    fn create_surface(&mut self, spec: SurfaceSpec, allow_presence: bool) {
+        let presence = (allow_presence && uses_presence(&spec)).then(|| {
+            let mut spring = PresenceSpring::default();
+            spring.open();
+            spring
+        });
         let target_output = spec.output.as_deref().and_then(|name| {
             self.output_obj_by_name
                 .get(name)
@@ -736,23 +946,16 @@ impl UiState {
             SurfaceRole::Layer(layer)
         };
 
-        let init_w = spec.width.max(42);
-        let init_h = spec.height.max(42);
-        let initial_bytes = (init_w as usize)
-            .saturating_mul(init_h as usize)
-            .saturating_mul(4)
-            .saturating_mul(2)
-            .max(16 * 1024);
         let pool = if spec.id.starts_with("bar:") {
-            if self.bar_pool.is_none() {
-                let Ok(shared) = SlotPool::new(initial_bytes, &self.shm) else {
-                    eprintln!("kaze-ui: failed to allocate shared bar SHM pool");
-                    return;
-                };
-                self.bar_pool = Some(shared);
-            }
             None
         } else {
+            let init_w = spec.width.max(42);
+            let init_h = spec.height.max(42);
+            let initial_bytes = (init_w as usize)
+                .saturating_mul(init_h as usize)
+                .saturating_mul(4)
+                .saturating_mul(2)
+                .max(16 * 1024);
             let Ok(pool) = SlotPool::new(initial_bytes, &self.shm) else {
                 eprintln!("kaze-ui: failed to allocate SHM pool for {}", spec.id);
                 return;
@@ -769,6 +972,10 @@ impl UiState {
                 logical_height: spec.height,
                 spec,
                 presented_hits: Vec::new(),
+                presented_motion: None,
+                presence,
+                close_deadline: None,
+                hover: None,
                 layer_geometry_dirty: false,
                 role,
                 pool,
@@ -808,7 +1015,7 @@ impl UiState {
             }
             // Drop the shell role, wl_surface and its SHM pool together.
             drop(surface);
-            if !self.surfaces.keys().any(|k| k.starts_with("bar:")) {
+            if id.starts_with("bar:") || !self.surfaces.keys().any(|k| k.starts_with("bar:")) {
                 self.bar_pool = None;
             }
             self.trim_render_memory();
@@ -848,6 +1055,28 @@ impl UiState {
     }
 
     fn draw_surface(&mut self, id: &str) {
+        if let Some(s) = self
+            .surfaces
+            .get(id)
+            .filter(|s| s.configured && s.dirty && s.pool.is_none())
+        {
+            if self.bar_pool.is_none() {
+                let lw = layer_extent(s.spec.width, s.logical_width);
+                let lh = layer_extent(s.spec.height, s.logical_height);
+                let scale = s.scale.max(1) as usize;
+                let initial_bytes = (lw as usize)
+                    .saturating_mul(scale)
+                    .saturating_mul((lh as usize).saturating_mul(scale))
+                    .saturating_mul(4)
+                    .saturating_mul(2)
+                    .max(16 * 1024);
+                let Ok(shared) = SlotPool::new(initial_bytes, &self.shm) else {
+                    eprintln!("kaze-ui: failed to allocate shared bar SHM pool");
+                    return;
+                };
+                self.bar_pool = Some(shared);
+            }
+        }
         let Some(surface) = self.surfaces.get_mut(id) else {
             return;
         };
@@ -869,6 +1098,7 @@ impl UiState {
         let px_h = logical_h.saturating_mul(scale as u32);
         let stride = (px_w as i32).saturating_mul(4);
 
+        let hover = surface.hover_paint();
         let Some(pool) = surface.pool.as_mut().or(self.bar_pool.as_mut()) else {
             eprintln!("kaze-ui: missing SHM pool for {id}");
             return;
@@ -884,7 +1114,18 @@ impl UiState {
             SurfaceRole::Layer(_) => &mut self.renderer,
             SurfaceRole::Window(_, renderer) => renderer,
         };
-        renderer.render_spec(&surface.spec, logical_w, logical_h, scale, canvas);
+        let motion = surface
+            .presence
+            .filter(|p| p.is_animating())
+            .map(|p| OverlayFrame::new(p, surface.spec.anchor));
+        renderer.render_layer(
+            &surface.spec,
+            (px_w, px_h),
+            scale as f32,
+            canvas,
+            motion,
+            hover,
+        );
 
         let wl_surface = surface.role.wl_surface();
         wl_surface.set_buffer_scale(scale);
@@ -904,11 +1145,12 @@ impl UiState {
             }
             surface.layer_geometry_dirty = false;
         }
+        surface.presented_motion = motion;
         if surface.presented_hits != surface.spec.hit_targets {
             surface.presented_hits.clone_from(&surface.spec.hit_targets);
         }
         wl_surface.damage_buffer(0, 0, px_w as i32, px_h as i32);
-        if surface.spec.animating && !surface.frame_in_flight {
+        if surface.animating() && !surface.frame_in_flight {
             wl_surface.frame(&self.qh, wl_surface.clone());
             surface.frame_in_flight = true;
         }
@@ -1066,9 +1308,12 @@ impl UiState {
         // During a focus handoff, allow Escape (but never text) to dismiss a new modal.
         let surface_id = if pressed && event.keysym == Keysym::Escape {
             surface_id.or_else(|| {
-                RAW_KEYBOARD_MODALS
-                    .iter()
-                    .find_map(|id| self.surfaces.get(*id).map(|s| &s.spec.id))
+                RAW_KEYBOARD_MODALS.iter().find_map(|id| {
+                    self.surfaces
+                        .get(*id)
+                        .filter(|s| s.close_deadline.is_none())
+                        .map(|s| &s.spec.id)
+                })
             })
         } else {
             surface_id
@@ -1231,7 +1476,7 @@ impl CompositorHandler for UiState {
                 if let Some(managed) = self.surfaces.get_mut(&id) {
                     managed.frame_in_flight = false;
                     (
-                        managed.spec.animating,
+                        managed.animating(),
                         managed.configured && managed.dirty,
                         managed.spec.output.clone(),
                     )
@@ -1242,10 +1487,42 @@ impl CompositorHandler for UiState {
             if animating {
                 let refresh_mhz = self.refresh_mhz_for_surface(output_name.as_deref());
                 let dt_secs = self.anim_clock.tick(&id, time, refresh_mhz);
-                self.pending_events.push(SystemEvent::FrameTick {
-                    surface_id: id,
-                    dt_secs,
-                });
+                let Some(managed) = self.surfaces.get_mut(&id) else {
+                    return;
+                };
+                let had_presence = managed
+                    .presence
+                    .is_some_and(|presence| presence.is_animating());
+                if let Some(presence) = managed.presence.as_mut().filter(|_| had_presence) {
+                    presence.step(dt_secs);
+                    if !presence.is_visible() {
+                        self.remove_surface(&id);
+                        let _ = _conn.flush();
+                        return;
+                    }
+                    managed.dirty = true;
+                }
+                let had_hover = managed.hover_animating();
+                if let Some((_, spring)) = managed.hover.as_mut().filter(|_| had_hover) {
+                    spring.step(dt_secs);
+                    if spring.is_settled() && spring.value == 0.0 {
+                        managed.hover = None;
+                    }
+                    managed.dirty = true;
+                }
+                if managed.spec.animating {
+                    self.pending_events.push(SystemEvent::FrameTick {
+                        surface_id: id.clone(),
+                        dt_secs,
+                    });
+                }
+                if had_presence || had_hover {
+                    if !managed.animating() {
+                        self.anim_clock.stop(&id);
+                    }
+                    self.draw_surface(&id);
+                    let _ = _conn.flush();
+                }
             } else {
                 self.anim_clock.stop(&id);
                 if should_redraw {
@@ -1422,7 +1699,7 @@ impl LayerShellHandler for UiState {
                 });
                 return; // Re-layout paint and hit regions before drawing the configured size.
             }
-            !managed.spec.animating || !managed.frame_in_flight
+            !managed.animating() || !managed.frame_in_flight
         } else {
             false
         };
@@ -1654,6 +1931,48 @@ impl KeyboardHandler for UiState {
     }
 }
 
+impl UiState {
+    fn update_overlay_hover(&mut self, obj: &ObjectId, position: Option<(f32, f32)>) {
+        let Some(id) = self.surface_key_by_obj.get(obj) else {
+            return;
+        };
+        let Some(surface) = self.surfaces.get_mut(id).filter(|s| {
+            matches!(
+                s.spec.namespace.as_str(),
+                "kaze-session-menu"
+                    | "kaze-switcher"
+                    | "kaze-clipboard"
+                    | "kaze-tray-menu"
+                    | "kaze-polkit"
+            )
+        }) else {
+            return;
+        };
+        let hit = position.and_then(|(x, y)| hit_target_at(&surface.presented_hits, x, y));
+        match (hit, surface.hover.as_mut()) {
+            (Some(next), Some((current, spring))) if current.id == next.id => {
+                if spring.target == 1.0 {
+                    return;
+                }
+                spring.set_target(1.0);
+            }
+            (Some(next), _) => {
+                let mut spring = kaze_core::Spring::effects_fast(0.0);
+                spring.set_target(1.0);
+                surface.hover = Some((next.clone(), spring));
+            }
+            (None, Some((_, spring))) if spring.target != 0.0 => {
+                spring.set_target(0.0);
+            }
+            _ => return,
+        }
+        if surface.configured && !surface.frame_in_flight {
+            let id = id.clone();
+            self.draw_surface(&id);
+        }
+    }
+}
+
 impl PointerHandler for UiState {
     fn pointer_frame(
         &mut self,
@@ -1663,6 +1982,42 @@ impl PointerHandler for UiState {
         events: &[PointerEvent],
     ) {
         for event in events {
+            let (px, py) = self
+                .surface_key_by_obj
+                .get(&event.surface.id())
+                .and_then(|id| self.surfaces.get(id))
+                .map_or_else(
+                    || (event.position.0 as f32, event.position.1 as f32),
+                    |s| {
+                        let pos = (event.position.0 as f32, event.position.1 as f32);
+                        s.presented_motion.map_or(pos, |f| {
+                            f.input(
+                                pos,
+                                layer_extent(s.spec.width, s.logical_width) as f32,
+                                layer_extent(s.spec.height, s.logical_height) as f32,
+                            )
+                        })
+                    },
+                );
+            if self
+                .surface_key_by_obj
+                .get(&event.surface.id())
+                .and_then(|id| self.surfaces.get(id))
+                .is_some_and(|s| s.close_deadline.is_some())
+            {
+                continue;
+            }
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }
+                    if self.pointer_drag.is_none() =>
+                {
+                    self.update_overlay_hover(&event.surface.id(), Some((px, py)))
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.update_overlay_hover(&event.surface.id(), None)
+                }
+                _ => {}
+            }
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     let obj = event.surface.id();
@@ -1675,8 +2030,8 @@ impl PointerHandler for UiState {
                         }
                         self.pending_events.push(SystemEvent::PointerEnter {
                             surface_id: surf_id.clone(),
-                            x: event.position.0 as f32,
-                            y: event.position.1 as f32,
+                            x: px,
+                            y: py,
                         });
                     }
                 }
@@ -1699,8 +2054,8 @@ impl PointerHandler for UiState {
                         self.pending_events.push(SystemEvent::PointerDrag {
                             surface_id: surf_id.clone(),
                             target_id: target_id.clone(),
-                            x: event.position.0 as f32,
-                            y: event.position.1 as f32,
+                            x: px,
+                            y: py,
                         });
                     } else if let Some(surf_id) = self.surface_key_by_obj.get(&event.surface.id()) {
                         let wants_motion = surf_id.starts_with("capture:")
@@ -1712,8 +2067,8 @@ impl PointerHandler for UiState {
                         if wants_motion {
                             self.pending_events.push(SystemEvent::PointerMotion {
                                 surface_id: surf_id.clone(),
-                                x: event.position.0 as f32,
-                                y: event.position.1 as f32,
+                                x: px,
+                                y: py,
                             });
                         }
                     }
@@ -1723,8 +2078,8 @@ impl PointerHandler for UiState {
                         self.pending_events.push(SystemEvent::PointerRelease {
                             surface_id: surf_id,
                             target_id,
-                            x: event.position.0 as f32,
-                            y: event.position.1 as f32,
+                            x: px,
+                            y: py,
                         });
                     }
                 }
@@ -1735,7 +2090,6 @@ impl PointerHandler for UiState {
                         BTN_MIDDLE => PointerButton::Middle,
                         _ => continue,
                     };
-                    let (px, py) = (event.position.0 as f32, event.position.1 as f32);
                     let surf_obj = event.surface.id();
                     if let Some(surface_id) = self.surface_key_by_obj.get(&surf_obj) {
                         if let Some(managed) = self.surfaces.get(surface_id) {
@@ -1778,7 +2132,6 @@ impl PointerHandler for UiState {
                     if delta.abs() < 0.01 {
                         continue;
                     }
-                    let (px, py) = (event.position.0 as f32, event.position.1 as f32);
                     let surf_obj = event.surface.id();
                     if let Some(surface_id) = self.surface_key_by_obj.get(&surf_obj) {
                         if let Some(managed) = self.surfaces.get(surface_id) {
@@ -2053,6 +2406,11 @@ fn collect_surface_cache_refs(
             PaintCmd::RichText { .. } | PaintCmd::TextInputField { .. } => {
                 *rich_text_active = true;
             }
+            PaintCmd::UiText {
+                text, max_lines, ..
+            } if !render::ui_text_fast(text, *max_lines) => {
+                *rich_text_active = true;
+            }
             PaintCmd::ThemeIcon { name, .. } => {
                 let key = name.trim();
                 if !key.is_empty() && kaze_core::system_icon_kind(key).is_none() {
@@ -2072,6 +2430,21 @@ fn collect_surface_cache_refs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_transform_maps_pointer_back_to_the_painted_control() {
+        let frame = OverlayFrame::new(PresenceSpring::default(), Anchor::TOP);
+        let (w, h) = (480.0, 560.0);
+        let (x, y) = (20.0, 45.0);
+        let inset = (1.0 - frame.scale) * 0.5;
+        let pointer = (
+            x * frame.scale + w * inset,
+            y * frame.scale + h * inset + frame.shift_y,
+        );
+        let (hit_x, hit_y) = frame.input(pointer, w, h);
+        assert!((hit_x - x).abs() < 0.001 && (hit_y - y).abs() < 0.001);
+        assert!(OverlayFrame::new(PresenceSpring::default(), Anchor::BOTTOM).shift_y > 0.0);
+    }
 
     #[test]
     fn layer_sizes_follow_client_layout_unless_the_axis_is_stretched() {

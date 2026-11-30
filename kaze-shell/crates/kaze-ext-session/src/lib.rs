@@ -52,16 +52,16 @@ impl SessionActionKind {
         }
     }
 
-    pub fn label(self, loc: kaze_core::Locale) -> &'static str {
-        match self {
-            Self::Lock => t(loc, I18nKey::PowerLock),
-            Self::Suspend => t(loc, I18nKey::PowerSuspend),
-            Self::Hibernate => t(loc, I18nKey::PowerHibernate),
-            Self::Logout => t(loc, I18nKey::PowerLogout),
-            Self::Reboot => t(loc, I18nKey::PowerReboot),
-            Self::RebootUefi => t(loc, I18nKey::PowerRebootUefi),
-            Self::Shutdown => t(loc, I18nKey::PowerShutdown),
-        }
+    pub fn label(self) -> &'static str {
+        t(match self {
+            Self::Lock => I18nKey::PowerLock,
+            Self::Suspend => I18nKey::PowerSuspend,
+            Self::Hibernate => I18nKey::PowerHibernate,
+            Self::Logout => I18nKey::PowerLogout,
+            Self::Reboot => I18nKey::PowerReboot,
+            Self::RebootUefi => I18nKey::PowerRebootUefi,
+            Self::Shutdown => I18nKey::PowerShutdown,
+        })
     }
 
     pub fn is_supported(self, state: &AppState) -> bool {
@@ -342,9 +342,7 @@ impl KazeExtension for SessionMenuExtension {
                 self.rebuild(ctx.state);
                 DirtyFlags::SESSION | DirtyFlags::LAYOUT
             }
-            SystemEvent::LocaleChanged(_)
-            | SystemEvent::ThemeChanged(_)
-            | SystemEvent::ConfigReloaded => {
+            SystemEvent::ThemeChanged(_) | SystemEvent::ConfigReloaded => {
                 if self.open {
                     self.rebuild(ctx.state);
                     DirtyFlags::SESSION | DirtyFlags::THEME
@@ -386,7 +384,6 @@ fn build_session_surface(
 ) -> SurfaceSpec {
     let actions = SessionMenuExtension::visible_actions(state);
     let colors = state.palette.for_mode(state.theme_mode);
-    let loc = state.locale;
     let bar = &state.config.bar;
 
     let bg = colors.surface_color().with_opacity(
@@ -406,30 +403,28 @@ fn build_session_surface(
     let radius = bar
         .corner_radius
         .max(state.layout_preset.overlay_corner_radius());
-    let inner_r = if radius > 0.0 {
-        (radius * 0.6).clamp(6.0, 10.0)
-    } else {
-        4.0
-    };
+    let inner_r = 16.0;
     let count = actions.len().max(1);
     let pad = border_w + 16.0;
-    let header_h = 34.0f32;
+    let pad_y = border_w + 14.0;
+    let title_h = 22.0f32;
+    let section_gap = 10.0f32;
     let card_w = 112.0f32;
     let card_h = 112.0f32;
     let gap = 10.0f32;
-    let footer_h = 30.0f32;
+    let footer_h = 22.0f32;
     let row_w = count as f32 * card_w + count.saturating_sub(1) as f32 * gap;
     let w = ((pad * 2.0 + row_w).ceil() as u32).max(260);
-    let total_h = (border_w * 2.0 + header_h + card_h + footer_h + 16.0).ceil() as u32;
+    let total_h = (pad_y * 2.0 + title_h + section_gap * 2.0 + card_h + footer_h).ceil() as u32;
     let start_x = ((w as f32 - row_w) * 0.5).max(pad);
-    let card_y = border_w + header_h + 4.0;
+    let card_y = pad_y + title_h + section_gap;
 
     let mut commands = Vec::with_capacity(count * 5 + 4);
     let mut hit_targets = Vec::with_capacity(count);
 
     commands.push(PaintCmd::RichText {
-        rect: Rect::new(pad, border_w + 8.0, w as f32 - pad * 2.0, 22.0),
-        text: t(loc, I18nKey::SessionMenuTitle).to_string(),
+        rect: Rect::new(pad, pad_y, w as f32 - pad * 2.0, title_h),
+        text: t(I18nKey::SessionMenuTitle).to_string(),
         color: primary,
         size: 13.0,
         bold: true,
@@ -448,11 +443,11 @@ fn build_session_surface(
             rect,
             radius: inner_r,
             fill: Some(if is_confirm {
-                error.with_opacity(0.24)
-            } else if is_sel {
-                surface_variant
+                colors.error_container_color().blend_over(error, 0.12)
             } else if is_danger {
-                error.with_opacity(0.10)
+                colors.error_container_color()
+            } else if is_sel {
+                colors.primary_container_color()
             } else {
                 surface_container
             }),
@@ -468,7 +463,7 @@ fn build_session_surface(
             stroke_width: if is_confirm || is_sel { 1.5 } else { 1.0 },
         });
 
-        let shortcut_rect = Rect::new(cx + card_w - 28.0, card_y + 7.0, 21.0, 16.0);
+        let shortcut_rect = Rect::new(cx + card_w - 28.0, card_y + 8.0, 20.0, 16.0);
         commands.push(PaintCmd::RoundedRect {
             rect: shortcut_rect,
             radius: if inner_r > 4.0 { 4.0 } else { 2.0 },
@@ -498,17 +493,23 @@ fn build_session_surface(
         } else {
             on_surface
         };
-        commands.push(PaintCmd::Icon {
-            rect: Rect::new(cx + (card_w - 28.0) * 0.5, card_y + 28.0, 28.0, 28.0),
-            kind: act.icon_kind(),
-            color: icon_color,
-            stroke_width: 1.8,
-            level: None,
+        let badge = Rect::new(cx + (card_w - 28.0) * 0.5, card_y + 28.0, 28.0, 28.0);
+        commands.push(PaintCmd::Circle {
+            cx: badge.x + 14.0,
+            cy: badge.y + 14.0,
+            radius: 21.0,
+            fill: surface_variant,
         });
+        commands.push(kaze_core::ui::icon(
+            badge,
+            act.icon_kind(),
+            icon_color,
+            is_sel || is_danger,
+        ));
 
         commands.push(PaintCmd::RichText {
             rect: Rect::new(cx + 6.0, card_y + 66.0, card_w - 12.0, 36.0),
-            text: act.label(loc).to_string(),
+            text: act.label().to_string(),
             color: if is_confirm || is_danger {
                 error
             } else {
@@ -526,8 +527,8 @@ fn build_session_surface(
         });
     }
 
-    let footer_y = card_y + card_h + 8.0;
-    let footer_rect = Rect::new(pad, footer_y, w as f32 - pad * 2.0, 22.0);
+    let footer_y = card_y + card_h + section_gap;
+    let footer_rect = Rect::new(pad, footer_y, w as f32 - pad * 2.0, footer_h);
     if let Some(pending) = pending_confirm {
         commands.push(PaintCmd::RoundedRect {
             rect: footer_rect,
@@ -544,9 +545,9 @@ fn build_session_surface(
                 20.0,
             ),
             text: format!(
-                "{} — {} ([{}])",
-                pending.label(loc),
-                t(loc, I18nKey::ConfirmPrompt),
+                "{} - {} ([{}])",
+                pending.label(),
+                t(I18nKey::ConfirmPrompt),
                 pending.shortcut_char().to_ascii_uppercase()
             ),
             color: error,
@@ -558,7 +559,7 @@ fn build_session_surface(
     } else {
         commands.push(PaintCmd::RichText {
             rect: footer_rect,
-            text: "L Lock · S Suspend · H Hibernate · E Logout · R Reboot · U UEFI · P Shutdown · Esc Close".to_string(),
+            text: "L Lock | S Suspend | H Hibernate | E Logout | R Reboot | U UEFI | P Shutdown | Esc Close".to_string(),
             color: muted,
             size: 10.5,
             bold: false,
@@ -567,7 +568,7 @@ fn build_session_surface(
         });
     }
 
-    SurfaceSpec {
+    let mut spec = SurfaceSpec {
         id: SURFACE_ID.to_string(),
         namespace: NAMESPACE.to_string(),
         output: None,
@@ -587,8 +588,10 @@ fn build_session_surface(
         animating: false,
         input_regions: None,
         ime_cursor_rect: None,
-        track_pointer_motion: false,
-    }
+        track_pointer_motion: true,
+    };
+    kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
+    spec
 }
 
 #[cfg(test)]

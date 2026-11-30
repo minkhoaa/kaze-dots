@@ -1,15 +1,18 @@
 #![deny(clippy::unwrap_used)]
 
+use kaze_core::ui::{self, Control, M3Theme, Slider, TonalLevel, SHADOW_PAD};
 use kaze_core::{
-    Anchor, AppState, Color, CustomActivity, DirtyFlags, DisplayActivity, DisplayStatus,
-    EdgeInsets, HitTarget, IconKind, IpcResult, IslandStyle, KazeExtension, KeyboardMode, Layer,
-    MediaPlayback, NotificationItem, NotificationUrgency, OsdKind, PaintCmd, PointerButton,
-    RecordActivity, Rect, ShellAction, ShellContext, Spring, SurfaceSpec, SystemEvent, TextAlign,
+    Anchor, AppState, Color, CornerRadii, CustomActivity, DirtyFlags, DisplayActivity,
+    DisplayStatus, EdgeInsets, FontWeight, HitTarget, IconKind, IpcResult, IslandStyle,
+    KazeExtension, KeyboardMode, Layer, MediaPlayback, MediaSeek, NotificationItem,
+    NotificationUrgency, OsdKind, PaintCmd, PointerButton, RecordActivity, Rect, ShellAction,
+    ShellContext, Spring, SurfaceSpec, SystemEvent, TextAlign,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SURFACE_ID: &str = "island:main";
 const NAMESPACE: &str = "kaze-island";
+const SEEK_ID: &str = "island:slider:media";
 
 const TIMER_OSD_EXPIRE: &str = "island:osd-expire";
 const TIMER_NOTIFY_EXPIRE: &str = "island:notify-expire";
@@ -18,7 +21,7 @@ const TIMER_MEDIA_TICK: &str = "island:media-tick";
 const TIMER_AUTO_COLLAPSE: &str = "island:auto-collapse";
 
 const ANIM_CANVAS_W: u32 = 448;
-const ANIM_CANVAS_H: u32 = 216;
+const ANIM_CANVAS_H: u32 = 272;
 const NOTCH_FLARE: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +45,13 @@ pub struct IslandExtension {
     width_spring: Spring,
     height_spring: Spring,
     radius_spring: Spring,
+    content_opacity: Spring,
+    outgoing: Option<(u32, u32, Vec<PaintCmd>)>,
+    rendered_mode: Option<IslandMode>,
+    content_start: usize,
+    osd_value: Spring,
+    hovered: Option<String>,
+    scrubbing: Option<MediaSeek>,
     record_timer_armed: bool,
     media_timer_armed: bool,
     cached_spec: Option<SurfaceSpec>,
@@ -61,9 +71,16 @@ impl IslandExtension {
             absorbed_osd: None,
             last_lock_bits: None,
             absorbed_notify: None,
-            width_spring: Spring::smooth(196.0),
-            height_spring: Spring::smooth(34.0),
-            radius_spring: Spring::smooth(18.0),
+            width_spring: Spring::expressive_default(196.0),
+            height_spring: Spring::expressive_default(34.0),
+            radius_spring: Spring::expressive_default(18.0),
+            content_opacity: Spring::effects_fast(1.0),
+            outgoing: None,
+            rendered_mode: None,
+            content_start: 0,
+            osd_value: Spring::effects_fast(0.0),
+            hovered: None,
+            scrubbing: None,
             record_timer_armed: false,
             media_timer_armed: false,
             cached_spec: None,
@@ -115,20 +132,20 @@ impl IslandExtension {
             IslandMode::AbsorbedOsd => (296.0, 52.0, base_r.min(20.0)),
             IslandMode::AbsorbedNotify => (384.0, 96.0, base_r),
             IslandMode::Expanded => {
-                let mut h = 92.0f32;
+                let mut h = 44.0f32;
                 if state.record_activity.as_ref().is_some_and(|r| r.active) {
-                    h += 42.0;
+                    h += 40.0;
                 }
                 if state.display_activity.is_some() || state.display_status.is_active() {
-                    h += 50.0;
+                    h += 56.0;
                 }
                 if state.media.active {
-                    h += 68.0;
+                    h += 86.0;
                 }
                 if !state.custom_activities.is_empty() {
                     h += 40.0;
                 }
-                (420.0, h.clamp(112.0, 208.0), base_r)
+                (420.0, h.clamp(112.0, ANIM_CANVAS_H as f32), base_r)
             }
         }
     }
@@ -137,6 +154,8 @@ impl IslandExtension {
         !self.width_spring.is_settled()
             || !self.height_spring.is_settled()
             || !self.radius_spring.is_settled()
+            || !self.content_opacity.is_settled()
+            || !self.osd_value.is_settled()
     }
 
     fn update_spring_targets(&mut self, state: &AppState, snap: bool) {
@@ -146,6 +165,11 @@ impl IslandExtension {
             self.width_spring.snap(tw);
             self.height_spring.snap(th);
             self.radius_spring.snap(tr);
+            self.content_opacity.snap(1.0);
+            self.rendered_mode = None;
+            self.outgoing = None;
+            self.hovered = None;
+            self.scrubbing = None;
         } else {
             self.width_spring.set_target(tw);
             self.height_spring.set_target(th);
@@ -202,16 +226,61 @@ impl IslandExtension {
 
     fn rebuild(&mut self, state: &mut AppState) {
         state.island_expanded = self.expanded;
-        if !self.is_visible(state) {
+        let output = select_primary_output(state).filter(|_| self.is_visible(state));
+        let Some(target_output) = output else {
             self.cached_spec = None;
-            return;
-        }
-        let Some(target_output) = select_primary_output(state) else {
-            self.cached_spec = None;
+            self.rendered_mode = None;
+            self.outgoing = None;
+            self.hovered = None;
+            self.scrubbing = None;
+            self.content_opacity.snap(1.0);
+            self.osd_value.snap(0.0);
             return;
         };
         let mode = self.visual_mode(state);
-        let mut spec = build_island_surface(
+        let value = self.absorbed_osd.map_or(0.0, |kind| {
+            f32::from(osd_value(state, kind).1.min(100)) / 100.0
+        });
+        if self.rendered_mode != Some(mode) || mode != IslandMode::AbsorbedOsd {
+            self.osd_value.snap(value);
+        } else {
+            self.osd_value.set_target(value);
+        }
+        if self.rendered_mode.is_some_and(|last| last != mode) {
+            self.hovered = None;
+            if let Some(old) = self.cached_spec.as_mut() {
+                let mut content = old.commands.split_off(self.content_start);
+                // Interruptions retain a single outgoing snapshot, not nested fade groups.
+                let latest = content
+                    .iter_mut()
+                    .rev()
+                    .find_map(|cmd| match cmd {
+                        PaintCmd::TransformedGroup { commands, .. } => {
+                            Some(std::mem::take(commands))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(content);
+                self.outgoing = Some((old.width, old.height, latest));
+                self.content_opacity.snap(0.0);
+                self.content_opacity.set_target(1.0);
+            }
+        }
+        self.rendered_mode = Some(mode);
+        if mode != IslandMode::Expanded
+            || self.scrubbing.as_ref().is_some_and(|seek| {
+                seek.player != state.media.player
+                    || Some(seek.track_id.as_str()) != state.media.seek_track.as_deref()
+                    || state.media.length_us <= 0
+            })
+        {
+            self.scrubbing = None;
+        }
+        let preview = self
+            .scrubbing
+            .as_ref()
+            .map(|seek| (seek.position_us as f64 / state.media.length_us as f64) as f32);
+        let (mut spec, content_start) = build_island_surface(
             state,
             &target_output,
             mode,
@@ -221,11 +290,78 @@ impl IslandExtension {
             self.is_animating(),
             self.absorbed_osd,
             self.absorbed_notify.as_ref(),
+            self.osd_value.value,
+            preview,
+            self.hovered.as_deref(),
         );
+        self.content_start = content_start;
+        if self.content_opacity.is_settled() {
+            self.outgoing = None;
+        }
+        let morphing = !self.width_spring.is_settled()
+            || !self.height_spring.is_settled()
+            || !self.radius_spring.is_settled();
+        if let Some(pill) = spec
+            .input_regions
+            .as_ref()
+            .and_then(|r| r.first())
+            .filter(|_| morphing || self.outgoing.is_some())
+        {
+            let incoming = spec.commands.split_off(content_start);
+            let group = |w, h, opacity, commands| PaintCmd::TransformedGroup {
+                rect: Rect::new(
+                    (spec.width as f32 - w as f32) * 0.5,
+                    0.0,
+                    w as f32,
+                    h as f32,
+                ),
+                scale: 1.0,
+                rotation_deg: 0.0,
+                flip_x: false,
+                flip_y: false,
+                opacity,
+                commands,
+            };
+            spec.commands.push(PaintCmd::ClipPush {
+                rect: *pill,
+                radii: CornerRadii::uniform(self.radius_spring.value),
+            });
+            if let Some((w, h, ref old)) = self.outgoing {
+                if self.content_opacity.value < 0.99 {
+                    spec.commands
+                        .push(group(w, h, 1.0 - self.content_opacity.value, old.clone()));
+                }
+                spec.commands.push(group(
+                    spec.width,
+                    spec.height,
+                    self.content_opacity.value,
+                    incoming,
+                ));
+            } else {
+                spec.commands.extend(incoming);
+            }
+            spec.commands.push(PaintCmd::ClipPop);
+        }
         if self.expanded {
             spec.keyboard_interactivity = KeyboardMode::OnDemand;
         }
         self.cached_spec = Some(spec);
+    }
+
+    fn seek_from_pointer(&self, state: &AppState, x: f32) -> Option<MediaSeek> {
+        let track = self
+            .cached_spec
+            .as_ref()?
+            .hit_targets
+            .iter()
+            .find(|hit| hit.id == SEEK_ID)?
+            .rect;
+        let fraction = ((x - track.x) / track.w).clamp(0.0, 1.0);
+        Some(MediaSeek {
+            player: state.media.player.clone(),
+            track_id: state.media.seek_track.clone()?,
+            position_us: (f64::from(fraction) * state.media.length_us as f64).round() as i64,
+        })
     }
 
     fn collapse(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
@@ -563,17 +699,17 @@ impl KazeExtension for IslandExtension {
                 dt_secs,
             } if surface_id == SURFACE_ID => {
                 let mut changed = false;
-                if !self.width_spring.is_settled() {
-                    self.width_spring.step(*dt_secs);
-                    changed = true;
-                }
-                if !self.height_spring.is_settled() {
-                    self.height_spring.step(*dt_secs);
-                    changed = true;
-                }
-                if !self.radius_spring.is_settled() {
-                    self.radius_spring.step(*dt_secs);
-                    changed = true;
+                for spring in [
+                    &mut self.width_spring,
+                    &mut self.height_spring,
+                    &mut self.radius_spring,
+                    &mut self.content_opacity,
+                    &mut self.osd_value,
+                ] {
+                    if !spring.is_settled() {
+                        spring.step(*dt_secs);
+                        changed = true;
+                    }
                 }
                 if changed {
                     self.rebuild(ctx.state);
@@ -724,6 +860,72 @@ impl KazeExtension for IslandExtension {
                 TIMER_AUTO_COLLAPSE => self.collapse(ctx),
                 _ => DirtyFlags::NONE,
             },
+            SystemEvent::PointerEnter { surface_id, x, y }
+            | SystemEvent::PointerMotion { surface_id, x, y }
+                if surface_id == SURFACE_ID =>
+            {
+                let next = self
+                    .cached_spec
+                    .as_ref()
+                    .and_then(|spec| {
+                        spec.hit_targets
+                            .iter()
+                            .find(|hit| hit.id != "island:pill" && hit.rect.contains(*x, *y))
+                    })
+                    .map(|hit| hit.id.as_str());
+                if next == self.hovered.as_deref() {
+                    return DirtyFlags::NONE;
+                }
+                self.hovered = next.map(str::to_owned);
+                self.rebuild(ctx.state);
+                DirtyFlags::ISLAND
+            }
+            SystemEvent::PointerLeave { surface_id } if surface_id == SURFACE_ID => {
+                if self.hovered.take().is_some() | self.scrubbing.take().is_some() {
+                    self.rebuild(ctx.state);
+                    DirtyFlags::ISLAND
+                } else {
+                    DirtyFlags::NONE
+                }
+            }
+            SystemEvent::PointerClickAt {
+                surface_id,
+                target_id,
+                button: PointerButton::Left,
+                x,
+                ..
+            } if surface_id == SURFACE_ID && target_id == SEEK_ID => {
+                self.scrubbing = self.seek_from_pointer(ctx.state, *x);
+                self.sync_auto_collapse_timer(ctx);
+                self.rebuild(ctx.state);
+                DirtyFlags::ISLAND
+            }
+            SystemEvent::PointerDrag {
+                surface_id,
+                target_id,
+                x,
+                ..
+            } if surface_id == SURFACE_ID && target_id == SEEK_ID && self.scrubbing.is_some() => {
+                self.scrubbing = self.seek_from_pointer(ctx.state, *x);
+                self.rebuild(ctx.state);
+                DirtyFlags::ISLAND
+            }
+            SystemEvent::PointerRelease {
+                surface_id,
+                target_id,
+                x,
+                ..
+            } if surface_id == SURFACE_ID
+                && target_id == SEEK_ID
+                && self.scrubbing.take().is_some() =>
+            {
+                if let Some(seek) = self.seek_from_pointer(ctx.state, *x) {
+                    ctx.push_action(ShellAction::MediaSeek(seek));
+                }
+                self.sync_auto_collapse_timer(ctx);
+                self.rebuild(ctx.state);
+                DirtyFlags::ISLAND
+            }
             SystemEvent::PointerClick {
                 surface_id,
                 target_id,
@@ -781,8 +983,11 @@ impl KazeExtension for IslandExtension {
                 };
                 match IslandStyle::from_name(raw) {
                     Some(style) => {
-                        ctx.state.config.island.style = style;
-                        self.rebuild(ctx.state);
+                        if ctx.state.config.island.style != style {
+                            ctx.state.config.island.style = style;
+                            ctx.push_action(ShellAction::IslandStyleChanged);
+                            self.rebuild(ctx.state);
+                        }
                         IpcResult::Handled {
                             ok: true,
                             message: style.as_str().into(),
@@ -855,14 +1060,61 @@ fn now_epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn ellipsize(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars || max_chars < 4 {
-        text.to_string()
-    } else {
-        let mut out: String = text.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
+fn osd_value(state: &AppState, kind: OsdKind) -> (IconKind, u8, Color, String) {
+    let colors = state.palette.for_mode(state.theme_mode);
+    let primary = colors.primary_color();
+    let secondary = colors.secondary_color();
+    let tertiary = colors.tertiary_color();
+    let error_col = colors.error_color();
+    match kind {
+        OsdKind::Volume if !state.audio.available => (IconKind::Volume, 0, error_col, "N/A".into()),
+        OsdKind::Mic if state.audio.source_name.is_empty() => {
+            (IconKind::MicMuted, 0, error_col, "N/A".into())
+        }
+        OsdKind::Brightness if !state.backlight.present => {
+            (IconKind::Brightness, 0, error_col, "N/A".into())
+        }
+        OsdKind::Volume => {
+            if state.audio.muted {
+                (IconKind::VolumeMuted, 0u8, error_col, "MUTE".into())
+            } else {
+                (
+                    IconKind::Volume,
+                    state.audio.volume_pct,
+                    primary,
+                    format!("{}%", state.audio.volume_pct),
+                )
+            }
+        }
+        OsdKind::Mic => {
+            if state.audio.mic_muted {
+                (IconKind::MicMuted, 0u8, error_col, "MIC OFF".into())
+            } else {
+                (IconKind::MicMuted, 100u8, primary, "MIC ON".into())
+            }
+        }
+        OsdKind::Brightness => (
+            IconKind::Brightness,
+            state.backlight.percentage,
+            tertiary,
+            format!("{}%", state.backlight.percentage),
+        ),
+        OsdKind::KeyboardLayout => (
+            IconKind::Keyboard,
+            100u8,
+            primary,
+            state.keyboard.layout_label.clone(),
+        ),
+        OsdKind::LockKeys => {
+            let txt = if state.keyboard.caps_lock {
+                "CAPS"
+            } else if state.keyboard.num_lock {
+                "NUM"
+            } else {
+                "LOCK"
+            };
+            (IconKind::LockKey, 100u8, secondary, txt.into())
+        }
     }
 }
 
@@ -883,17 +1135,15 @@ fn build_island_surface(
     animating: bool,
     absorbed_osd: Option<OsdKind>,
     absorbed_notify: Option<&NotificationItem>,
-) -> SurfaceSpec {
-    let colors = state.palette.for_mode(state.theme_mode);
+    osd_progress: f32,
+    media_preview: Option<f32>,
+    hovered: Option<&str>,
+) -> (SurfaceSpec, usize) {
+    let theme = M3Theme::from_state(state);
+    let colors = theme.colors;
     let is_notch = state.config.island.style == IslandStyle::Notch;
-    let bg = colors.surface_color().with_opacity(if is_notch {
-        1.0
-    } else {
-        state
-            .layout_preset
-            .overlay_bg_opacity(state.config.bar.background_opacity)
-    });
-    let border_col = colors.outline_variant_color();
+    let bg = colors.surface_color();
+    let hover = |id: &str| if hovered == Some(id) { 1.0 } else { 0.0 };
     let primary = colors.primary_color();
     let on_primary = colors.on_primary_color();
     let secondary = colors.secondary_color();
@@ -902,7 +1152,7 @@ fn build_island_surface(
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
     let surface_container = colors.surface_container_color();
-    let surface_variant = colors.surface_variant_color();
+    let shadow_pad = if is_notch { 0.0 } else { SHADOW_PAD };
 
     let ear_extra = if is_notch { NOTCH_FLARE * 2.0 } else { 0.0 };
     let pill_w = (cur_w + ear_extra).clamp(160.0, ANIM_CANVAS_W as f32);
@@ -911,13 +1161,14 @@ fn build_island_surface(
     // Keep the expanded controls in the same surface coordinates through the last
     // morph frame: a queued wl_pointer press can still carry the old surface origin.
     let fixed_canvas = animating || mode == IslandMode::Expanded;
-    let (surf_w, surf_h, pill_x) = if fixed_canvas {
-        let sw = ANIM_CANVAS_W.max(pill_w.ceil() as u32);
-        let sh = ANIM_CANVAS_H.max(pill_h.ceil() as u32);
-        (sw, sh, ((sw as f32) - pill_w) * 0.5)
+    let (content_w, content_h) = if fixed_canvas {
+        (ANIM_CANVAS_W, ANIM_CANVAS_H)
     } else {
-        (pill_w.ceil() as u32, pill_h.ceil() as u32, 0.0)
+        (pill_w.ceil() as u32, pill_h.ceil() as u32)
     };
+    let surf_w = content_w + 2 * shadow_pad as u32;
+    let surf_h = content_h + shadow_pad as u32;
+    let pill_x = (surf_w as f32 - pill_w) * 0.5;
 
     let pill_rect = Rect::new(pill_x, 0.0, pill_w, pill_h);
     let inner_x = pill_x + if is_notch { NOTCH_FLARE } else { 0.0 };
@@ -937,14 +1188,15 @@ fn build_island_surface(
             stroke_width: 0.0,
         });
     } else {
-        commands.push(PaintCmd::RoundedRect {
-            rect: pill_rect,
-            radius: cur_r,
-            fill: Some(bg),
-            stroke: Some(border_col),
-            stroke_width: state.layout_preset.overlay_border_width(),
-        });
+        ui::panel_shell(
+            &mut commands,
+            pill_rect,
+            CornerRadii::uniform(cur_r),
+            theme,
+            true,
+        );
     }
+    let content_start = commands.len();
 
     let ws_id = state.active_workspace_for_output(output_name);
     let now_secs = now_epoch_secs();
@@ -970,7 +1222,7 @@ fn build_island_surface(
             });
 
             // Center: 24h clock
-            commands.push(PaintCmd::Text {
+            commands.push(PaintCmd::TabularText {
                 rect: Rect::new(inner_x + 36.0, 0.0, inner_w - 72.0, pill_h),
                 text: state.clock.format_hh_mm(),
                 color: on_surface,
@@ -1071,14 +1323,16 @@ fn build_island_surface(
                     bold: true,
                     align: TextAlign::Center,
                 });
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(inner_x + 74.0, (pill_h - 18.0) * 0.5, inner_w - 134.0, 20.0),
-                    text: ellipsize(&detail, 20),
+                    text: detail,
                     color: on_surface,
                     size: 12.0,
-                    bold: false,
+                    weight: FontWeight::Regular,
                     align: TextAlign::Left,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
                 commands.push(PaintCmd::Text {
                     rect: Rect::new(inner_x + inner_w - 56.0, 0.0, 46.0, pill_h),
@@ -1117,16 +1371,18 @@ fn build_island_surface(
                 let label = if state.media.artist.is_empty() {
                     state.media.title.clone()
                 } else {
-                    format!("{} — {}", state.media.title, state.media.artist)
+                    format!("{} - {}", state.media.title, state.media.artist)
                 };
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(inner_x + 38.0, (pill_h - 18.0) * 0.5, inner_w - 98.0, 20.0),
-                    text: ellipsize(&label, 24),
+                    text: label,
                     color: on_surface,
                     size: 12.0,
-                    bold: true,
+                    weight: FontWeight::Bold,
                     align: TextAlign::Left,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
                 commands.push(PaintCmd::Text {
                     rect: Rect::new(inner_x + inner_w - 56.0, 0.0, 46.0, pill_h),
@@ -1147,112 +1403,42 @@ fn build_island_surface(
                 });
                 commands.push(PaintCmd::Text {
                     rect: badge_rect,
-                    text: ellipsize(&custom.badge, 6),
+                    text: custom.badge.clone(),
                     color: on_primary,
                     size: 10.0,
                     bold: true,
                     align: TextAlign::Center,
                 });
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(inner_x + 68.0, (pill_h - 18.0) * 0.5, inner_w - 80.0, 20.0),
-                    text: ellipsize(&custom.title, 26),
+                    text: custom.title.clone(),
                     color: on_surface,
                     size: 12.0,
-                    bold: false,
+                    weight: FontWeight::Regular,
                     align: TextAlign::Left,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
             }
         }
         IslandMode::AbsorbedOsd => {
             let kind = absorbed_osd.unwrap_or(OsdKind::Volume);
-            let (icon, pct, accent, label) = match kind {
-                OsdKind::Volume if !state.audio.available => {
-                    (IconKind::Volume, 0, error_col, "N/A".into())
-                }
-                OsdKind::Mic if state.audio.source_name.is_empty() => {
-                    (IconKind::MicMuted, 0, error_col, "N/A".into())
-                }
-                OsdKind::Brightness if !state.backlight.present => {
-                    (IconKind::Brightness, 0, error_col, "N/A".into())
-                }
-                OsdKind::Volume => {
-                    if state.audio.muted {
-                        (IconKind::VolumeMuted, 0u8, error_col, "MUTE".into())
-                    } else {
-                        (
-                            IconKind::Volume,
-                            state.audio.volume_pct,
-                            primary,
-                            format!("{}%", state.audio.volume_pct),
-                        )
-                    }
-                }
-                OsdKind::Mic => {
-                    if state.audio.mic_muted {
-                        (IconKind::MicMuted, 0u8, error_col, "MIC OFF".into())
-                    } else {
-                        (IconKind::MicMuted, 100u8, primary, "MIC ON".into())
-                    }
-                }
-                OsdKind::Brightness => (
-                    IconKind::Brightness,
-                    state.backlight.percentage,
-                    tertiary,
-                    format!("{}%", state.backlight.percentage),
-                ),
-                OsdKind::KeyboardLayout => (
-                    IconKind::Keyboard,
-                    100u8,
-                    primary,
-                    state.keyboard.layout_label.clone(),
-                ),
-                OsdKind::LockKeys => {
-                    let txt = if state.keyboard.caps_lock {
-                        "CAPS"
-                    } else if state.keyboard.num_lock {
-                        "NUM"
-                    } else {
-                        "LOCK"
-                    };
-                    (IconKind::LockKey, 100u8, secondary, txt.into())
-                }
-            };
-            commands.push(PaintCmd::Icon {
-                rect: Rect::new(inner_x + 16.0, (pill_h - 18.0) * 0.5, 18.0, 18.0),
-                kind: icon,
-                color: accent,
-                stroke_width: 1.7,
-                level: Some(pct.min(100)),
-            });
-            let bar_x = inner_x + 44.0;
-            let bar_w = (inner_w - 114.0).max(60.0);
-            let bar_y = (pill_h - 8.0) * 0.5;
-            commands.push(PaintCmd::RoundedRect {
-                rect: Rect::new(bar_x, bar_y, bar_w, 8.0),
-                radius: 4.0,
-                fill: Some(surface_container),
-                stroke: None,
-                stroke_width: 0.0,
-            });
-            let fill_w = (bar_w * f32::from(pct.min(100)) / 100.0).round();
-            if fill_w >= 2.0 {
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(bar_x, bar_y, fill_w, 8.0),
-                    radius: 4.0,
-                    fill: Some(accent),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-            }
-            commands.push(PaintCmd::Text {
-                rect: Rect::new(inner_x + inner_w - 64.0, 0.0, 50.0, pill_h),
-                text: label,
-                color: on_surface,
-                size: 12.0,
-                bold: true,
-                align: TextAlign::Right,
-            });
+            let (icon, _, accent, label) = osd_value(state, kind);
+            ui::thick_slider(
+                &mut commands,
+                &mut hit_targets,
+                Slider {
+                    rect: Rect::new(inner_x + 12.0, (pill_h - 30.0) * 0.5, inner_w - 24.0, 30.0),
+                    id: None,
+                    icon,
+                    label: &label,
+                    accent,
+                },
+                osd_progress,
+                0.0,
+                theme,
+            );
         }
         IslandMode::AbsorbedNotify => {
             if let Some(item) = absorbed_notify {
@@ -1268,14 +1454,16 @@ fn build_island_surface(
                 } else {
                     item.app_name.as_str()
                 };
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(inner_x + 24.0, 10.0, inner_w - 62.0, 16.0),
-                    text: ellipsize(app_label, 30),
+                    text: app_label.to_string(),
                     color: muted,
                     size: 10.5,
-                    bold: false,
+                    weight: FontWeight::Regular,
                     align: TextAlign::Left,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
                 let close_rect = Rect::new(inner_x + inner_w - 30.0, 10.0, 18.0, 18.0);
                 commands.push(PaintCmd::Icon {
@@ -1289,24 +1477,28 @@ fn build_island_surface(
                     rect: close_rect,
                     id: "island:notify:dismiss".into(),
                 });
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(inner_x + 24.0, 28.0, inner_w - 38.0, 22.0),
-                    text: ellipsize(&item.summary, 42),
+                    text: item.summary.clone(),
                     color: on_surface,
                     size: 13.0,
-                    bold: true,
+                    weight: FontWeight::Bold,
                     align: TextAlign::Left,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
                 if !item.body.trim().is_empty() {
-                    commands.push(PaintCmd::RichText {
+                    commands.push(PaintCmd::UiText {
                         rect: Rect::new(inner_x + 24.0, 52.0, inner_w - 38.0, 34.0),
-                        text: ellipsize(item.body.trim(), 78),
+                        text: item.body.trim().to_string(),
                         color: muted,
                         size: 11.5,
-                        bold: false,
+                        weight: FontWeight::Regular,
                         align: TextAlign::Left,
                         max_lines: 2,
+                        ellipsize: true,
+                        mono: false,
                     });
                 }
             }
@@ -1315,9 +1507,8 @@ fn build_island_surface(
             let pad = 14.0f32;
             let content_x = inner_x + pad;
             let content_w = (inner_w - pad * 2.0).max(120.0);
-            let mut y = 6.0f32;
+            let mut y = 8.0f32;
 
-            // Header row (aligned to the 34px Collapsed baseline: y=6..28)
             commands.push(PaintCmd::Text {
                 rect: Rect::new(content_x, y, 56.0, 22.0),
                 text: state.clock.format_hh_mm(),
@@ -1335,37 +1526,32 @@ fn build_island_surface(
                 align: TextAlign::Left,
             });
             let collapse_rect = Rect::new(content_x + content_w - 22.0, y, 22.0, 22.0);
-            commands.push(PaintCmd::RoundedRect {
-                rect: collapse_rect,
-                radius: 11.0,
-                fill: Some(surface_container),
-                stroke: None,
-                stroke_width: 0.0,
-            });
-            commands.push(PaintCmd::Icon {
-                rect: Rect::new(collapse_rect.x + 5.0, collapse_rect.y + 5.0, 12.0, 12.0),
-                kind: IconKind::Close,
-                color: muted,
-                stroke_width: 1.5,
-                level: None,
-            });
-            hit_targets.push(HitTarget {
-                rect: collapse_rect,
-                id: "island:collapse".into(),
-            });
-            y += 30.0;
+            let id = "island:collapse";
+            ui::icon_button(
+                &mut commands,
+                &mut hit_targets,
+                Control {
+                    rect: collapse_rect,
+                    id,
+                },
+                IconKind::Close,
+                false,
+                hover(id),
+                theme,
+            );
+            y += 28.0;
 
-            // Record section
             if let Some(rec) = state.record_activity.as_ref().filter(|r| r.active) {
                 let elapsed = now_secs.saturating_sub(rec.started_at);
                 let row = Rect::new(content_x, y, content_w, 34.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: row,
-                    radius: 10.0,
-                    fill: Some(surface_container),
-                    stroke: Some(error_col),
-                    stroke_width: 1.0,
-                });
+                ui::tonal_card(
+                    &mut commands,
+                    row,
+                    theme.shapes.card,
+                    TonalLevel::Container,
+                    0.0,
+                    theme,
+                );
                 commands.push(PaintCmd::Circle {
                     cx: content_x + 14.0,
                     cy: y + 17.0,
@@ -1376,7 +1562,7 @@ fn build_island_surface(
                     "{} {} {}",
                     if rec.gif { "GIF" } else { "REC" },
                     format_mm_ss(elapsed),
-                    if rec.audio { "· AUDIO" } else { "" }
+                    if rec.audio { "| AUDIO" } else { "" }
                 );
                 commands.push(PaintCmd::Text {
                     rect: Rect::new(content_x + 26.0, y, content_w - 110.0, 34.0),
@@ -1406,24 +1592,31 @@ fn build_island_surface(
                     rect: stop_btn,
                     id: "island:record:stop".into(),
                 });
-                y += 42.0;
+                y += 40.0;
             }
 
-            // Display / Screen Share section
             if state.display_activity.is_some() || state.display_status.is_active() {
+                ui::tonal_card(
+                    &mut commands,
+                    Rect::new(content_x, y, content_w, 50.0),
+                    theme.shapes.card,
+                    TonalLevel::Container,
+                    0.0,
+                    theme,
+                );
                 let (badge, col, detail) =
                     describe_display_activity(state, primary, secondary, tertiary);
                 commands.push(PaintCmd::Text {
-                    rect: Rect::new(content_x, y, content_w, 18.0),
-                    text: format!("{badge} · {detail}"),
+                    rect: Rect::new(content_x + 10.0, y + 4.0, content_w - 20.0, 18.0),
+                    text: format!("{badge} | {detail}"),
                     color: col,
                     size: 11.5,
                     bold: true,
                     align: TextAlign::Left,
                 });
-                let btn_y = y + 20.0;
+                let btn_y = y + 22.0;
                 let gap = 6.0f32;
-                let btn_w = (content_w - gap * 2.0) / 3.0;
+                let btn_w = (content_w - 16.0 - gap * 2.0) / 3.0;
                 let buttons = [
                     (
                         "island:display:preview",
@@ -1440,8 +1633,12 @@ fn build_island_surface(
                     ("island:display:stop", "Stop", error_col, on_primary),
                 ];
                 for (idx, (id, label, fill, fg)) in buttons.iter().enumerate() {
-                    let rect =
-                        Rect::new(content_x + idx as f32 * (btn_w + gap), btn_y, btn_w, 24.0);
+                    let rect = Rect::new(
+                        content_x + 8.0 + idx as f32 * (btn_w + gap),
+                        btn_y,
+                        btn_w,
+                        22.0,
+                    );
                     commands.push(PaintCmd::RoundedRect {
                         rect,
                         radius: 8.0,
@@ -1462,59 +1659,80 @@ fn build_island_surface(
                         id: (*id).to_string(),
                     });
                 }
-                y += 50.0;
+                y += 56.0;
             }
 
-            // Media MPRIS section (full-width metadata + interpolated progress bar)
             if state.media.active {
+                let card = Rect::new(content_x, y, content_w, 80.0);
+                ui::tonal_card(
+                    &mut commands,
+                    card,
+                    theme.shapes.card,
+                    TonalLevel::Container,
+                    0.0,
+                    theme,
+                );
+                commands.push(PaintCmd::ClipPush {
+                    rect: card,
+                    radii: CornerRadii::uniform(theme.shapes.card),
+                });
                 let title = if state.media.title.is_empty() {
                     state.media.player.as_str()
                 } else {
                     state.media.title.as_str()
                 };
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(content_x, y, content_w, 20.0),
-                    text: ellipsize(title, 46),
+                commands.push(PaintCmd::UiText {
+                    rect: Rect::new(content_x + 10.0, y + 5.0, content_w - 20.0, 16.0),
+                    text: title.to_string(),
                     color: on_surface,
                     size: 13.0,
-                    bold: true,
+                    weight: FontWeight::Bold,
                     align: TextAlign::Left,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
                 if !state.media.artist.is_empty() {
-                    commands.push(PaintCmd::RichText {
-                        rect: Rect::new(content_x, y + 20.0, content_w, 18.0),
-                        text: ellipsize(&state.media.artist, 48),
+                    commands.push(PaintCmd::UiText {
+                        rect: Rect::new(content_x + 10.0, y + 20.0, content_w - 20.0, 14.0),
+                        text: state.media.artist.clone(),
                         color: muted,
                         size: 11.0,
-                        bold: false,
+                        weight: FontWeight::Regular,
                         align: TextAlign::Left,
                         max_lines: 1,
+                        ellipsize: true,
+                        mono: false,
                     });
                 }
 
-                // Progress bar interpolated via `position + rate * elapsed`
-                let prog_y = y + 40.0;
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(content_x, prog_y, content_w, 5.0),
-                    radius: 2.5,
-                    fill: Some(surface_variant),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-                if let Some(frac) = state.media.interpolated_progress(now_epoch_ms()) {
-                    let fw = (content_w * frac).round();
-                    if fw >= 2.0 {
-                        commands.push(PaintCmd::RoundedRect {
-                            rect: Rect::new(content_x, prog_y, fw, 5.0),
-                            radius: 2.5,
-                            fill: Some(primary),
-                            stroke: None,
-                            stroke_width: 0.0,
-                        });
-                    }
+                let track = Rect::new(content_x + 10.0, y + 36.0, content_w - 20.0, 10.0);
+                let progress =
+                    media_preview.or_else(|| state.media.interpolated_progress(now_epoch_ms()));
+                let seekable = !animating
+                    && state.media.seek_track.is_some()
+                    && progress.is_some()
+                    && track.y + track.h <= pill_h;
+                if seekable {
+                    hit_targets.push(HitTarget {
+                        rect: track,
+                        id: SEEK_ID.into(),
+                    });
+                } else if !animating && track.y + track.h <= pill_h {
+                    hit_targets.push(HitTarget {
+                        rect: track,
+                        id: "island:media:progress".into(),
+                    });
                 }
-                // Transport sits below progress, centered at stable coordinates during the morph.
+                ui::slider_track(
+                    &mut commands,
+                    track,
+                    progress.unwrap_or(0.0),
+                    primary,
+                    colors
+                        .surface_container_highest_color()
+                        .blend_over(on_surface, hover(SEEK_ID) * 0.08),
+                );
                 let by = y + 50.0;
                 let play_kind = if state.media.status == MediaPlayback::Playing {
                     IconKind::Pause
@@ -1536,39 +1754,79 @@ fn build_island_surface(
                             24.0,
                             24.0,
                         );
-                        commands.push(PaintCmd::RoundedRect {
-                            rect: r,
-                            radius: 12.0,
-                            fill: Some(if i == 1 { primary } else { surface_container }),
-                            stroke: None,
-                            stroke_width: 0.0,
-                        });
-                        commands.push(PaintCmd::Icon {
-                            rect: Rect::new(r.x + 5.0, r.y + 5.0, 14.0, 14.0),
+                        ui::icon_button(
+                            &mut commands,
+                            &mut hit_targets,
+                            Control { rect: r, id },
                             kind,
-                            color: if i == 1 { on_primary } else { on_surface },
-                            stroke_width: 1.5,
-                            level: None,
-                        });
-                        hit_targets.push(HitTarget {
-                            rect: r,
-                            id: id.into(),
-                        });
+                            i == 1,
+                            hover(id),
+                            theme,
+                        );
                     }
                 }
+                commands.push(PaintCmd::ClipPop);
+                y += 86.0;
+            }
+
+            if let Some(custom) = state.custom_activities.values().next() {
+                let card = Rect::new(content_x, y, content_w, 34.0);
+                ui::tonal_card(
+                    &mut commands,
+                    card,
+                    theme.shapes.card,
+                    TonalLevel::Container,
+                    0.0,
+                    theme,
+                );
+                ui::badge_chip(
+                    &mut commands,
+                    Rect::new(card.x + 6.0, y + 6.0, 60.0, 22.0),
+                    &custom.badge,
+                    colors.primary_container_color(),
+                    colors.on_primary_container_color(),
+                );
+                let title = if custom.subtitle.is_empty() {
+                    custom.title.clone()
+                } else {
+                    format!("{} - {}", custom.title, custom.subtitle)
+                };
+                commands.push(ui::label(
+                    Rect::new(card.x + 74.0, y, card.w - 82.0, card.h),
+                    title,
+                    on_surface,
+                    12.0,
+                    FontWeight::Medium,
+                    TextAlign::Left,
+                ));
             }
 
             if !IslandExtension::has_live_activity(state) {
-                commands.push(PaintCmd::RichText {
+                commands.push(PaintCmd::UiText {
                     rect: Rect::new(content_x, y + 4.0, content_w, 22.0),
                     text: "No active Live Activities".into(),
                     color: muted,
                     size: 12.0,
-                    bold: false,
+                    weight: FontWeight::Regular,
                     align: TextAlign::Center,
                     max_lines: 1,
+                    ellipsize: true,
+                    mono: false,
                 });
             }
+        }
+    }
+
+    if let Some(id) = hovered
+        .filter(|id| !id.starts_with("island:media:") && *id != "island:collapse" && *id != SEEK_ID)
+    {
+        if let Some(target) = hit_targets.iter().find(|target| target.id == id) {
+            commands.push(ui::state_layer(
+                target.rect,
+                target.rect.h.min(24.0) * 0.5,
+                on_surface,
+                1.0,
+            ));
         }
     }
 
@@ -1584,37 +1842,36 @@ fn build_island_surface(
         state.config.island.margin_top.clamp(6, 12)
     };
 
-    SurfaceSpec {
-        id: SURFACE_ID.to_string(),
-        namespace: NAMESPACE.to_string(),
-        output: Some(output_name.to_string()),
-        layer: Layer::Overlay,
-        keyboard_interactivity: KeyboardMode::None,
-        anchor: Anchor::TOP,
-        // -1 ignores the split top bar's exclusive zone so notch mode anchors flush at y=0
-        // and floating mode sits cleanly at margin.top (8px).
-        exclusive_zone: -1,
-        width: surf_w,
-        height: surf_h,
-        margin: EdgeInsets {
-            top: top_margin,
-            ..EdgeInsets::default()
+    (
+        SurfaceSpec {
+            id: SURFACE_ID.to_string(),
+            namespace: NAMESPACE.to_string(),
+            output: Some(output_name.to_string()),
+            layer: Layer::Overlay,
+            keyboard_interactivity: KeyboardMode::None,
+            anchor: Anchor::TOP,
+            // -1 ignores the split top bar's exclusive zone so notch mode anchors flush at y=0
+            // and floating mode sits cleanly at margin.top (8px).
+            exclusive_zone: -1,
+            width: surf_w,
+            height: surf_h,
+            margin: EdgeInsets {
+                top: top_margin,
+                ..EdgeInsets::default()
+            },
+            corner_radius: 0.0,
+            background: Color::TRANSPARENT,
+            border_color: Color::TRANSPARENT,
+            border_width: 0.0,
+            commands,
+            hit_targets,
+            animating,
+            input_regions: Some(vec![pill_rect]),
+            ime_cursor_rect: None,
+            track_pointer_motion: true,
         },
-        corner_radius: 0.0,
-        background: Color::TRANSPARENT,
-        border_color: Color::TRANSPARENT,
-        border_width: 0.0,
-        commands,
-        hit_targets,
-        animating,
-        input_regions: if fixed_canvas {
-            Some(vec![pill_rect])
-        } else {
-            None
-        },
-        ime_cursor_rect: None,
-        track_pointer_motion: false,
-    }
+        content_start,
+    )
 }
 
 fn describe_display_activity(
@@ -1628,7 +1885,7 @@ fn describe_display_activity(
             .ws
             .map(|w| format!("WS {w}"))
             .unwrap_or_else(|| "Screen".into());
-        let suffix = if act.control { " · CTRL" } else { "" };
+        let suffix = if act.control { " | CTRL" } else { "" };
         match act.mode.as_str() {
             "present" | "live" => ("LIVE".into(), primary, format!("{ws_label}{suffix}")),
             "virtual-control" | "control" => ("CTRL".into(), tertiary, ws_label),
@@ -1695,6 +1952,7 @@ mod tests {
             let mut ctx = ShellContext::new(&mut st);
             let res = ext.on_ipc("island-style", &["notch".into()], &mut ctx);
             assert!(matches!(res, IpcResult::Handled { ok: true, .. }));
+            assert!(ctx.actions.contains(&ShellAction::IslandStyleChanged));
         }
         let notch_specs = ext.surfaces();
         assert_eq!(notch_specs[0].margin.top, 0);
@@ -1777,7 +2035,7 @@ mod tests {
         ] {
             state.media.status = status;
             for (width, animating) in [(320.0, true), (420.0, false)] {
-                let spec = build_island_surface(
+                let (spec, _) = build_island_surface(
                     &state,
                     "Virtual-1",
                     IslandMode::Expanded,
@@ -1787,12 +2045,15 @@ mod tests {
                     animating,
                     None,
                     None,
+                    0.0,
+                    None,
+                    None,
                 );
                 let glyph = spec
                     .commands
                     .iter()
                     .find_map(|cmd| match cmd {
-                        PaintCmd::Icon { kind, rect, .. } if *kind == icon => Some(rect),
+                        PaintCmd::FilledIcon { kind, rect, .. } if *kind == icon => Some(rect),
                         _ => None,
                     })
                     .expect("playback glyph");
@@ -1815,7 +2076,7 @@ mod tests {
                     .expect("button hit");
                 assert_eq!(target.id, "island:media:play");
                 assert!(spec.commands.iter().any(|cmd| matches!(cmd,
-                    PaintCmd::RoundedRect { rect, .. } if rect.h == 5.0 && rect.y + rect.h < target.rect.y
+                    PaintCmd::RoundedRect { rect, .. } if rect.h == 10.0 && rect.y + rect.h < target.rect.y
                 )));
                 let mut ctx = ShellContext::new(&mut state);
                 ext.on_event(
@@ -1894,6 +2155,7 @@ mod tests {
             length_us: 60_000_000,
             rate_milli: 1000,
             updated_at_epoch_ms: now_epoch_ms(),
+            seek_track: None,
         };
         {
             let mut ctx = ShellContext::new(&mut st);
@@ -1920,6 +2182,104 @@ mod tests {
             );
             assert_eq!(ext.visual_mode(ctx.state), IslandMode::Collapsed);
         }
+    }
+
+    #[test]
+    fn media_drag_previews_and_seeks_once_on_release() {
+        let mut state = state_with_outputs();
+        state.media = kaze_core::MediaState {
+            active: true,
+            player: "mock".into(),
+            seek_track: Some("/track/1".into()),
+            length_us: 100_000_000,
+            ..kaze_core::MediaState::default()
+        };
+        let mut ext = IslandExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_init(&mut ctx);
+        ext.on_ipc("island-toggle", &[], &mut ctx);
+        let frame = SystemEvent::FrameTick {
+            surface_id: SURFACE_ID.into(),
+            dt_secs: 1.0 / 60.0,
+        };
+        assert!(ext.surfaces()[0]
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, PaintCmd::TransformedGroup { .. })));
+        for _ in 0..60 {
+            ext.on_event(&frame, &mut ctx);
+        }
+        assert!(!ext.surfaces()[0].animating);
+        let track = ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .find(|hit| hit.id == SEEK_ID)
+            .expect("seek track")
+            .rect;
+        ext.on_event(
+            &SystemEvent::PointerClickAt {
+                surface_id: SURFACE_ID.into(),
+                target_id: SEEK_ID.into(),
+                button: PointerButton::Left,
+                x: track.x,
+                y: track.y,
+            },
+            &mut ctx,
+        );
+        let x = track.x + track.w * 0.5;
+        ext.on_event(
+            &SystemEvent::PointerDrag {
+                surface_id: SURFACE_ID.into(),
+                target_id: SEEK_ID.into(),
+                x,
+                y: track.y,
+            },
+            &mut ctx,
+        );
+        assert!(!ctx
+            .actions
+            .iter()
+            .any(|action| matches!(action, ShellAction::MediaSeek(_))));
+        ext.on_event(
+            &SystemEvent::PointerRelease {
+                surface_id: SURFACE_ID.into(),
+                target_id: SEEK_ID.into(),
+                x,
+                y: track.y,
+            },
+            &mut ctx,
+        );
+        assert!(ctx.actions.contains(&ShellAction::MediaSeek(MediaSeek {
+            player: "mock".into(),
+            track_id: "/track/1".into(),
+            position_us: 50_000_000
+        })));
+        ctx.state.media.seek_track = None;
+        ext.on_event(
+            &SystemEvent::MediaChanged(ctx.state.media.clone()),
+            &mut ctx,
+        );
+        assert!(ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .any(|hit| hit.id == "island:media:progress"));
+        let non_seek = ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .find(|hit| hit.rect.contains(x, track.y + 1.0))
+            .expect("progress hit")
+            .id
+            .clone();
+        assert_eq!(non_seek, "island:media:progress");
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: SURFACE_ID.into(),
+                target_id: non_seek,
+                button: PointerButton::Left,
+            },
+            &mut ctx,
+        );
+        assert_eq!(ext.visual_mode(ctx.state), IslandMode::Expanded);
     }
 
     #[test]
@@ -1996,13 +2356,14 @@ mod tests {
         st.media = MediaState {
             active: true,
             player: "spotify".into(),
-            title: "Nhạc Việt Nam 🎵".into(),
-            artist: "Nghệ sĩ".into(),
+            title: "Nh\u{1ea1}c Vi\u{1ec7}t Nam \u{1f3b5}".into(),
+            artist: "Ngh\u{1ec7} s\u{129}".into(),
             status: MediaPlayback::Playing,
             position_us: 30_000_000,
             length_us: 180_000_000,
             rate_milli: 1000,
             updated_at_epoch_ms: now_epoch_ms(),
+            seek_track: None,
         };
         {
             let mut ctx = ShellContext::new(&mut st);
@@ -2081,8 +2442,8 @@ mod tests {
         let notif = NotificationItem {
             id: 7,
             app_name: "Zalo".into(),
-            summary: "Tiếng Việt 🚀".into(),
-            body: "Nội dung tin nhắn".into(),
+            summary: "Ti\u{1ebf}ng Vi\u{1ec7}t \u{1f680}".into(),
+            body: "N\u{1ed9}i dung tin nh\u{1eaf}n".into(),
             app_icon: String::new(),
             urgency: NotificationUrgency::Normal,
             actions: vec![],

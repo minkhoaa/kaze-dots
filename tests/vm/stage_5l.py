@@ -83,7 +83,7 @@ class Screen:
                 f"{OUTPUT}: expected 1920×1080 at scale 1")
         self.x = monitor["x"]
         self.y = monitor["y"]
-        self.region = (self.x + 80, self.y + 40, 1760, 980)
+        self.region = (self.x + 80, self.y + 64, 1760, 952)
 
     def capture(self):
         return capture_ppm(region=self.region)

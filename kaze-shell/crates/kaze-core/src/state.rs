@@ -8,7 +8,6 @@ use crate::config::{BarPosition, Config};
 use crate::dconf_read::read_gnome_text_scaling_factor;
 use crate::desktop::DesktopApp;
 use crate::extension::WindowGeometry;
-use crate::i18n::Locale;
 use crate::layout::LayoutPreset;
 use crate::theme::ResolvedPalette;
 
@@ -488,6 +487,8 @@ pub enum MediaPlayback {
 pub struct MediaState {
     pub active: bool,
     pub player: String,
+    /// A track object path is exposed only for players that support SetPosition.
+    pub seek_track: Option<String>,
     pub title: String,
     pub artist: String,
     pub status: MediaPlayback,
@@ -803,7 +804,6 @@ pub struct AppState {
     pub notifications_bus_owned: bool,
     pub polkit_bus_owned: bool,
     pub offline_mode: bool,
-    pub locale: Locale,
     pub effective_font_scale: f32,
     pub user_account: UserAccountState,
     pub clock: ClockTime,
@@ -852,7 +852,6 @@ impl AppState {
         let theme_mode = config.theme.mode;
         let offline_mode = config.network.offline_mode;
         let nightlight_auto = config.location.auto_nightlight;
-        let locale = Locale::resolve(&config.general.locale);
         let effective_font_scale = Self::compute_effective_font_scale(&config);
         let palette =
             ResolvedPalette::load(&config.theme.palette, config.theme.palettes_dir.as_deref());
@@ -905,7 +904,6 @@ impl AppState {
             notifications_bus_owned: false,
             polkit_bus_owned: false,
             offline_mode,
-            locale,
             effective_font_scale,
             user_account,
             clock,

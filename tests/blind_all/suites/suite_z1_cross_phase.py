@@ -309,6 +309,7 @@ def _case_z104(ctx: SuiteContext) -> None:
 
 def _case_z105(ctx: SuiteContext) -> None:
     pid = ensure_daemon(ctx)
+    snap = ctx.snapshot_config()
     storm_py = """
 import os, signal, socket, struct, subprocess, time
 sock_path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "kaze", "shell.sock")
@@ -330,32 +331,36 @@ for i in range(3):
     time.sleep(0.03)
     p.kill(); p.wait()
 """
-    ctx.in_session(f"python3 -c {shlex.quote(storm_py)}", timeout=25.0)
-    time.sleep(1.8)
-    if ctx.proc.kaze_pid() != pid:
-        raise AssertionError("Daemon PID changed during PipeWire restart + 10x SIGPIPE storm")
-    t0 = time.monotonic()
-    r = ctx.kaze_msg(["ping"], timeout=3.0)
-    if r.rc != 0 or (time.monotonic() - t0) >= 0.3:
-        raise AssertionError("calloop wedged after multi-service restart + SIGPIPE storm")
-    # Verify PipeWire audio recovery (give daemon brief reconnect window after PW/WP restart)
-    wait_until(
-        lambda: ctx.in_session("wpctl get-volume @DEFAULT_AUDIO_SINK@", timeout=3.0).rc == 0,
-        timeout=8.0,
-        desc="PipeWire default sink available after restart",
-    )
-    def _trigger_audio_osd() -> list[dict] | None:
-        ctx.in_session("wpctl set-volume @DEFAULT_AUDIO_SINK@ 55%", timeout=5.0)
-        time.sleep(0.3)
-        lays = find_layers(ctx, "osd")
-        if lays:
-            return lays
-        ctx.in_session("wpctl set-volume @DEFAULT_AUDIO_SINK@ 50%", timeout=5.0)
-        time.sleep(0.3)
-        return find_layers(ctx, "osd") or None
+    try:
+        ctx.kaze_msg(["layout-set", "omarchy"])
+        ctx.in_session(f"python3 -c {shlex.quote(storm_py)}", timeout=25.0)
+        time.sleep(1.8)
+        if ctx.proc.kaze_pid() != pid:
+            raise AssertionError("Daemon PID changed during PipeWire restart + 10x SIGPIPE storm")
+        t0 = time.monotonic()
+        r = ctx.kaze_msg(["ping"], timeout=3.0)
+        if r.rc != 0 or (time.monotonic() - t0) >= 0.3:
+            raise AssertionError("calloop wedged after multi-service restart + SIGPIPE storm")
+        # Verify PipeWire audio recovery (give daemon brief reconnect window after PW/WP restart)
+        wait_until(
+            lambda: ctx.in_session("wpctl get-volume @DEFAULT_AUDIO_SINK@", timeout=3.0).rc == 0,
+            timeout=8.0,
+            desc="PipeWire default sink available after restart",
+        )
+        def _trigger_audio_osd() -> list[dict] | None:
+            ctx.in_session("wpctl set-volume @DEFAULT_AUDIO_SINK@ 55%", timeout=5.0)
+            time.sleep(0.3)
+            lays = find_layers(ctx, "osd")
+            if lays:
+                return lays
+            ctx.in_session("wpctl set-volume @DEFAULT_AUDIO_SINK@ 50%", timeout=5.0)
+            time.sleep(0.3)
+            return find_layers(ctx, "osd") or None
 
-    wait_until(_trigger_audio_osd, timeout=12.0, interval=0.5, desc="audio OSD recovered after PipeWire/WirePlumber restart")
-    wait_until(lambda: not find_layers(ctx, "osd"), timeout=5.0, desc="OSD cleared")
+        wait_until(_trigger_audio_osd, timeout=12.0, interval=0.5, desc="audio OSD recovered after PipeWire/WirePlumber restart")
+        wait_until(lambda: not find_layers(ctx, "osd"), timeout=5.0, desc="OSD cleared")
+    finally:
+        ctx.restore_config(snap)
 
 
 def _case_z106(ctx: SuiteContext) -> None:

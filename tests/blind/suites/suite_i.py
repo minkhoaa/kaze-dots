@@ -33,37 +33,22 @@ def test_i01_zero_noctalia_and_session_boundaries(ctx: BlindContext) -> None:
     for unit in (
         "kaze-session.target",
         "kaze-shell.service",
-        "kaze-hypridle.service",
-        "kaze-polkit.service",
-        "kaze-cliphist.service",
+        "foot-server.service",
     ):
         st = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True, timeout=5)
         ctx.require(st.stdout.strip() == "active", f"systemd user unit {unit} is {st.stdout.strip()!r}, expected 'active'")
 
-    for proc_name in ("hypridle", "hyprpolkitagent", "wl-paste"):
-        pids = _pgrep_exact(proc_name)
-        ctx.require(bool(pids) and shell_pid not in pids, f"{proc_name} missing or sharing PID with kaze-shell: {pids}")
+    for legacy_unit in ("kaze-hypridle.service", "kaze-polkit.service", "kaze-cliphist.service"):
+        st = subprocess.run(["systemctl", "--user", "is-active", legacy_unit], capture_output=True, text=True, timeout=5)
+        ctx.require(st.stdout.strip() != "active", f"legacy unit {legacy_unit} is still active")
 
-    # kaze-session lock triggers separate hyprlock process
-    lock_p = subprocess.Popen(["kaze-session", "lock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        lock_pids: list[int] = []
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            lock_pids = _pgrep_exact("hyprlock")
-            if lock_pids:
-                break
-            time.sleep(0.05)
-        ctx.require(bool(lock_pids), "kaze-session lock did not spawn hyprlock")
-        ctx.require(shell_pid not in lock_pids, "hyprlock shares PID with kaze-shell")
-    finally:
-        subprocess.run(["pkill", "-USR1", "-x", "hyprlock"], capture_output=True, timeout=3)
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and _pgrep_exact("hyprlock"):
-            time.sleep(0.05)
-        if _pgrep_exact("hyprlock"):
-            subprocess.run(["pkill", "-KILL", "-x", "hyprlock"], capture_output=True, timeout=2)
-        lock_p.wait(timeout=3)
+    for proc_name in ("noctalia", "hypridle", "hyprpolkitagent", "hyprlock", "wl-paste"):
+        pids = _pgrep_exact(proc_name)
+        ctx.require(not pids, f"legacy daemon {proc_name} should not be running: {pids}")
+
+    for msg_cmd in ("unlock-status", "clipboard-list"):
+        rc, _, err = ctx.proc.kaze_msg(msg_cmd)
+        ctx.require(rc == 0, f"native kaze-shell {msg_cmd} failed: {err}")
 
 
 def test_i02_apply_and_rollback_lifecycle(ctx: BlindContext) -> None:

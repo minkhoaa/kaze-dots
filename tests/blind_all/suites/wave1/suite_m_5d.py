@@ -64,7 +64,9 @@ def _case_m02(ctx: SuiteContext) -> None:
     snap = ctx.snapshot_config()
     try:
         ctx.kaze_msg(["nightlight-set", "4500"])
-        time.sleep(0.4)
+        ctx.kaze_msg(["notify-clear"])
+        ctx.kaze_msg(["island-clear", "all"])
+        time.sleep(1.5)
         idle = ctx.proc.sample_idle(pid, 4.0)
         if idle["cpu_pct"] > 0.15 or idle["voluntary_cs_per_sec"] > 1.5:
             raise AssertionError(f"NightLight/brightness schedule polling detected: {idle}")

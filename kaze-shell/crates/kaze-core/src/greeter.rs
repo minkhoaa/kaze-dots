@@ -1,4 +1,4 @@
-use crate::{Color, LayoutPreset, Locale, PaletteColors};
+use crate::{Color, LayoutPreset, PaletteColors};
 use serde::{Deserialize, Serialize};
 
 pub const CACHE_DIR: &str = "/var/cache/kaze-greeter";
@@ -9,6 +9,8 @@ pub const BUNDLE: &str = "greeter.toml";
 #[serde(default, deny_unknown_fields)]
 pub struct GreeterBundle {
     pub font: String,
+    pub sans_font: String,
+    pub clock_font: String,
     pub font_scale: f32,
     pub layout: LayoutPreset,
     pub locale: String,
@@ -20,7 +22,9 @@ pub struct GreeterBundle {
 impl Default for GreeterBundle {
     fn default() -> Self {
         Self {
-            font: "JetBrainsMono Nerd Font".into(),
+            font: "CaskaydiaCove Nerd Font".into(),
+            sans_font: "Rubik".into(),
+            clock_font: "Rubik".into(),
             font_scale: 1.0,
             layout: LayoutPreset::Omarchy,
             locale: "en".into(),
@@ -31,33 +35,53 @@ impl Default for GreeterBundle {
     }
 }
 
+fn sanitize_font(font: &str, fallback: String) -> String {
+    let font = font.trim();
+    if !font.is_empty()
+        && font.len() <= 96
+        && font
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '+' | '_' | '.'))
+    {
+        font.into()
+    } else {
+        fallback
+    }
+}
+
 impl GreeterBundle {
-    pub fn new(
+    pub fn new(font: &str, scale: f32, layout: LayoutPreset, colors: &PaletteColors) -> Self {
+        let defaults = Self::default();
+        Self::with_fonts(
+            font,
+            &defaults.sans_font,
+            &defaults.clock_font,
+            scale,
+            layout,
+            colors,
+        )
+    }
+
+    pub fn with_fonts(
         font: &str,
+        sans_font: &str,
+        clock_font: &str,
         scale: f32,
         layout: LayoutPreset,
-        locale: Locale,
         colors: &PaletteColors,
     ) -> Self {
-        let font = font.trim();
+        let defaults = Self::default();
         Self {
-            font: if !font.is_empty()
-                && font.len() <= 96
-                && font
-                    .chars()
-                    .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '+' | '_' | '.'))
-            {
-                font.into()
-            } else {
-                Self::default().font
-            },
+            font: sanitize_font(font, defaults.font),
+            sans_font: sanitize_font(sans_font, defaults.sans_font),
+            clock_font: sanitize_font(clock_font, defaults.clock_font),
             font_scale: if scale.is_finite() {
                 scale.clamp(0.75, 2.0)
             } else {
                 1.0
             },
             layout,
-            locale: locale.as_str().into(),
+            locale: "en".into(),
             colors: GreeterColors::from(colors),
             wallpaper: None,
             avatar: None,

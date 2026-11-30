@@ -275,7 +275,7 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       sb:seed()
       local cur0 = sb:run("bin/kaze-style", { "--current" })
       assert_eq(cur0.code, 0)
-      assert_eq(cur0.stdout, "omarchy\n", "--current reads [layout] preset from config.toml when state absent")
+      assert_eq(cur0.stdout, "island\n", "--current reads [layout] preset from config.toml when state absent")
 
       for _, active in ipairs(PRESETS) do
         assert_eq(sb:run("bin/kaze-style", { active, "--no-reload" }).code, 0)
@@ -378,7 +378,7 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       assert_contains(edited_res.combined, "Status: up to date")
 
       local drifted = assert(read_file(tpl))
-        :gsub('corner_radius = 0.0\n', '')
+        :gsub('corner_radius = 8.0\n', '')
         :gsub('"tray", "display", "net"', '"tray", "net"')
         :gsub('%[corners%].-%[control_center%]', '[control_center]')
       write_file(sb:config_toml_path(), drifted)

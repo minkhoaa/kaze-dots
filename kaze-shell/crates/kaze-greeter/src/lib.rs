@@ -14,7 +14,7 @@ use kaze_core::desktop::{scan_applications_in, DesktopApp};
 use kaze_core::greeter::GreeterBundle;
 use kaze_core::surface::GREETER_SURFACE;
 use kaze_core::{
-    t, ClockTime, Color, DirtyFlags, HitTarget, I18nKey, KeyEvent, KeyboardMode, Locale, PaintCmd,
+    t, ClockTime, Color, DirtyFlags, HitTarget, I18nKey, KeyEvent, KeyboardMode, PaintCmd,
     PointerButton, Rect, SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
     UserAccountState,
 };
@@ -26,10 +26,10 @@ use std::sync::{mpsc::SyncSender, Arc};
 use zeroize::Zeroizing;
 
 type Pixels = (u32, u32, Arc<[u8]>);
-const POWERS: [(&str, &str); 3] = [
-    ("Suspend", "suspend"),
-    ("Reboot", "reboot"),
-    ("Power off", "poweroff"),
+const POWERS: [(I18nKey, &str); 3] = [
+    (I18nKey::PowerSuspend, "suspend"),
+    (I18nKey::PowerReboot, "reboot"),
+    (I18nKey::GreeterPowerOff, "poweroff"),
 ];
 
 pub fn run(cache: &Path, sessions_dir: &Path) -> Result<(), String> {
@@ -44,7 +44,8 @@ pub fn run(cache: &Path, sessions_dir: &Path) -> Result<(), String> {
         return Err(format!("no usable sessions in {}", sessions_dir.display()));
     }
     let (bundle, wall, avatar) = sync::load(cache).unwrap_or_default();
-    let (connection, mut queue, mut ui) = UiState::connect_greeter(&bundle.font)?;
+    let (connection, mut queue, mut ui) =
+        UiState::connect_greeter(&bundle.font, &bundle.sans_font, &bundle.clock_font)?;
     if !ui.has_xdg_shell() {
         return Err("xdg-shell is not available".into());
     }
@@ -368,7 +369,6 @@ impl Greeter {
                 stroke_width: 0.0,
             });
         }
-        let locale = Locale::from_code(&self.bundle.locale).unwrap_or_default();
         let user = &self.users[self.user];
         let name = if user.real_name.is_empty() {
             &user.username
@@ -376,9 +376,9 @@ impl Greeter {
             &user.real_name
         };
         let placeholder = if self.waiting {
-            t(locale, I18nKey::LockUnlocking)
+            t(I18nKey::LockUnlocking)
         } else if self.prompt.is_empty() {
-            t(locale, I18nKey::LockPasswordPlaceholder)
+            t(I18nKey::LockPasswordPlaceholder)
         } else {
             &self.prompt
         };
@@ -439,11 +439,10 @@ impl Greeter {
                 id: id.into(),
             });
         };
-        let label = |en, vi| if locale == Locale::Vi { vi } else { en };
         let half = (card.w - 12.0) * 0.5;
         button(
             "user",
-            format!("{}: {}  >", label("User", "Người dùng"), user.username),
+            format!("{}: {}  >", t(I18nKey::GreeterUser), user.username),
             Rect::new(card.x, card.y - 44.0, half, 34.0),
             false,
         );
@@ -455,7 +454,7 @@ impl Greeter {
         );
         button(
             "login",
-            label("Log in", "Đăng nhập").into(),
+            t(I18nKey::GreeterLogin).into(),
             Rect::new(
                 card.x + card.w * 0.25,
                 card.y + card.h + 7.0,
@@ -468,11 +467,12 @@ impl Greeter {
             let y = (h - 50.0).max(card.y + card.h + 47.0);
             button(
                 &format!("power:{i}"),
-                if self.confirm == Some(i) {
-                    label("Confirm", "Xác nhận").into()
+                t(if self.confirm == Some(i) {
+                    I18nKey::GreeterConfirm
                 } else {
-                    (*title).into()
-                },
+                    *title
+                })
+                .into(),
                 Rect::new(
                     card.x + i as f32 * card.w / 3.0,
                     y,
@@ -504,7 +504,7 @@ impl Greeter {
             ime_cursor_rect: None,
             track_pointer_motion: false,
         };
-        self.ui.sync_surfaces(vec![spec], DirtyFlags::ALL);
+        self.ui.sync_surfaces(vec![spec], DirtyFlags::ALL, false);
         let _ = self.connection.flush();
     }
 }

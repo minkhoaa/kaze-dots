@@ -1398,10 +1398,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       end)
     end
 
-    -- 11c. Idle with non-empty record.last + ffmpeg -> 9th item 'Convert Last MP4 → GIF' & converts cleanly
     with_sandbox(kaze_record_bin, {
       dmenu_mode = "match",
-      dmenu_arg = "Convert Last MP4 → GIF",
+      dmenu_arg = "Convert Last MP4 to GIF",
     }, function(sb)
       exec_status("/usr/bin/mkdir -p " .. sh_quote(sb.runtime_kaze))
       local last_mp4 = sb.videos .. "/prev-recording.mp4"
@@ -1409,10 +1408,10 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       write_file(sb.runtime_kaze .. "/record.last", last_mp4 .. "\n")
 
       local r = sb:run({ "--menu" })
-      assert_eq(r.code, 0, "--menu Convert Last MP4 → GIF must exit 0 (err=" .. r.stderr .. ")")
+      assert_eq(r.code, 0, "--menu Convert Last MP4 to GIF must exit 0 (err=" .. r.stderr .. ")")
       local items = split_nonempty_lines(sb:read_log("dmenu_items.txt"))
       assert_eq(#items, 9, "idle --menu with record.last + ffmpeg must present 9 items, got " .. #items)
-      assert_contains(items[9], "Convert Last MP4 → GIF", "9th menu item must be Convert Last MP4 → GIF")
+      assert_eq(items[9], "Convert Last MP4 to GIF", "9th menu item has a plain label")
 
       local ffmpeg_log = sb:read_log("ffmpeg.log")
       assert_contains(ffmpeg_log, last_mp4, "ffmpeg must be invoked with record.last MP4 path")
@@ -1432,7 +1431,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
     for _, mode in ipairs({ "fail", "empty" }) do
       with_sandbox(kaze_record_bin, {
         dmenu_mode = "match",
-        dmenu_arg = "Convert Last MP4 → GIF",
+        dmenu_arg = "Convert Last MP4 to GIF",
         ffmpeg_mode = mode,
       }, function(sb)
         exec_status("/usr/bin/mkdir -p " .. sh_quote(sb.runtime_kaze))
@@ -1441,9 +1440,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         write_file(sb.runtime_kaze .. "/record.last", last_mp4 .. "\n")
 
         local r = sb:run({ "--menu" })
-        assert_true(r.code ~= 0, "Convert Last MP4 → GIF with ffmpeg=" .. mode .. " must exit non-zero")
+        assert_true(r.code ~= 0, "Convert Last MP4 to GIF with ffmpeg=" .. mode .. " must exit non-zero")
         assert_eq(read_file(last_mp4), "ORIGINAL_MP4_BYTES\n",
-          "Convert Last MP4 → GIF failure (" .. mode .. ") must preserve original MP4")
+          "Convert Last MP4 to GIF failure (" .. mode .. ") must preserve original MP4")
       end)
     end
 

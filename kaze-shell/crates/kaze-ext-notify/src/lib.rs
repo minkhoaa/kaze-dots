@@ -1,9 +1,10 @@
 #![deny(clippy::unwrap_used)]
 
 use kaze_core::{
-    Anchor, AppState, Color, DirtyFlags, EdgeInsets, HitTarget, IconKind, IpcResult, KazeExtension,
-    KeyboardMode, Layer, NotificationItem, NotificationUrgency, PaintCmd, PointerButton, Rect,
-    ShellAction, ShellContext, SurfaceSpec, SystemEvent, TextAlign,
+    ui::{self, Control, M3Theme, SHADOW_PAD},
+    Anchor, AppState, Color, CornerRadii, DirtyFlags, EdgeInsets, HitTarget, IconKind, IpcResult,
+    KazeExtension, KeyboardMode, Layer, NotificationItem, NotificationUrgency, PaintCmd,
+    PointerButton, Rect, ShellAction, ShellContext, Spring, SurfaceSpec, SystemEvent, TextAlign,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
@@ -31,6 +32,34 @@ struct TimerBookkeeping {
     remaining_ms: u64,
 }
 
+struct ToastMotion {
+    y: Spring,
+    opacity: Spring,
+    paint: Option<PaintCmd>, // Local card geometry, no live input or notification actions.
+}
+
+#[derive(Default)]
+struct ToastStack {
+    cards: HashMap<u32, ToastMotion>,
+    previous_height: u32,
+}
+
+impl ToastStack {
+    fn step(&mut self, dt: f32) {
+        self.cards.retain(|_, card| {
+            card.y.step(dt);
+            card.opacity.step(dt);
+            card.opacity.target != 0.0 || !card.opacity.is_settled()
+        });
+    }
+
+    fn animating(&self) -> bool {
+        self.cards
+            .values()
+            .any(|card| !card.y.is_settled() || !card.opacity.is_settled())
+    }
+}
+
 pub struct NotifyExtension {
     visible: Vec<NotificationItem>,
     history: VecDeque<NotificationItem>,
@@ -39,6 +68,7 @@ pub struct NotifyExtension {
     hovered_card_id: Option<u32>,
     expanded_groups: HashSet<String>,
     now_override: Option<Instant>,
+    stack: ToastStack,
 }
 
 impl Default for NotifyExtension {
@@ -57,6 +87,7 @@ impl NotifyExtension {
             hovered_card_id: None,
             expanded_groups: HashSet::new(),
             now_override: None,
+            stack: ToastStack::default(),
         }
     }
 
@@ -86,13 +117,15 @@ impl NotifyExtension {
         self.sync_counts(state);
         self.expanded_groups
             .retain(|app| self.visible.iter().any(|item| item.app_name == *app));
+        let now = self.current_time();
         self.cached_spec = build_notify_surface(
             state,
             &self.visible,
             &self.timers,
             self.hovered_card_id,
             &self.expanded_groups,
-            self.current_time(),
+            now,
+            &mut self.stack,
         );
     }
 
@@ -190,7 +223,7 @@ impl NotifyExtension {
         let cfg = ctx.state.config.notifications.clone();
         self.record_history(item, cfg.history_limit);
 
-        if !cfg.enabled {
+        if !cfg.enabled || ctx.state.session_locked || ctx.state.preparing_for_sleep {
             self.sync_counts(ctx.state);
             return DirtyFlags::NONE;
         }
@@ -291,24 +324,26 @@ impl NotifyExtension {
         DirtyFlags::NOTIFY | DirtyFlags::LAYOUT
     }
 
-    fn clear_all(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
-        let had_any = !self.visible.is_empty() || !self.history.is_empty();
+    fn clear_popups(&mut self, reason: u32, ctx: &mut ShellContext) {
         for item in self.visible.drain(..) {
             ctx.push_action(ShellAction::CancelTimer {
                 id: Self::timer_id(item.id),
             });
             ctx.push_action(ShellAction::NotifyClosed {
                 id: item.id,
-                reason: REASON_DISMISSED,
+                reason,
             });
         }
         self.visible.shrink_to_fit();
-        self.history.clear();
-        self.history.shrink_to_fit();
-        self.timers.clear();
-        self.timers.shrink_to_fit();
+        self.timers = HashMap::new();
         self.hovered_card_id = None;
         self.expanded_groups.clear();
+    }
+
+    fn clear_all(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
+        let had_any = !self.visible.is_empty() || !self.history.is_empty();
+        self.clear_popups(REASON_DISMISSED, ctx);
+        self.history = VecDeque::new();
         ctx.state.unread_notifications = 0;
         self.rebuild(ctx.state);
         if had_any {
@@ -443,6 +478,23 @@ impl KazeExtension for NotifyExtension {
 
     fn on_event(&mut self, event: &SystemEvent, ctx: &mut ShellContext) -> DirtyFlags {
         match event {
+            SystemEvent::FrameTick {
+                surface_id,
+                dt_secs,
+            } if surface_id == SURFACE_ID && self.cached_spec.is_some() => {
+                self.stack.step(*dt_secs);
+                self.rebuild(ctx.state);
+                DirtyFlags::NOTIFY
+            }
+            SystemEvent::SessionLockRequested
+            | SystemEvent::LockWorkerCommitted
+            | SystemEvent::PrepareForSleep(true)
+                if self.cached_spec.is_some() =>
+            {
+                self.clear_popups(REASON_UNDEFINED, ctx);
+                self.rebuild(ctx.state);
+                DirtyFlags::NOTIFY | DirtyFlags::LAYOUT
+            }
             SystemEvent::NotificationReceived(item) => self.handle_received(item, ctx),
             SystemEvent::NotificationCloseRequested { id } => {
                 self.dismiss_by_id(*id, REASON_CLOSED_BY_CALL, true, ctx)
@@ -472,6 +524,7 @@ impl KazeExtension for NotifyExtension {
                         .find(|t| t.rect.contains(*x, *y))
                         .and_then(|t| {
                             t.id.strip_prefix("notify:card:")
+                                .or_else(|| t.id.strip_prefix("notify:dismiss:"))
                                 .or_else(|| {
                                     t.id.strip_prefix("notify:action:")
                                         .and_then(|r| r.split(':').next())
@@ -500,7 +553,9 @@ impl KazeExtension for NotifyExtension {
                 button,
             } if surface_id == SURFACE_ID => self.handle_click(target_id, *button, ctx),
             SystemEvent::SurfaceClosed { surface_id } if surface_id == SURFACE_ID => {
-                self.pause_hover(None, ctx)
+                self.clear_popups(REASON_UNDEFINED, ctx);
+                self.rebuild(ctx.state);
+                DirtyFlags::NOTIFY
             }
             SystemEvent::ConfigReloaded
             | SystemEvent::ThemeChanged(_)
@@ -637,8 +692,10 @@ fn build_notify_surface(
     hovered_id: Option<u32>,
     expanded_groups: &HashSet<String>,
     now: Instant,
+    stack: &mut ToastStack,
 ) -> Option<SurfaceSpec> {
     if visible.is_empty() || !state.config.notifications.enabled {
+        *stack = ToastStack::default();
         return None;
     }
 
@@ -646,18 +703,13 @@ fn build_notify_surface(
     let bar = &state.config.bar;
     let colors = state.palette.for_mode(state.theme_mode);
 
-    let bg = colors.surface_color().with_opacity(
-        state
-            .layout_preset
-            .overlay_bg_opacity(bar.background_opacity),
-    );
+    let theme = M3Theme::from_state(state);
     let primary = colors.primary_color();
     // Urgency is a semantic signal, not a wallpaper-derived pastel accent.
     let error_col = Color::rgba(230, 25, 25, 255);
-    let on_error = Color::rgba(255, 255, 255, 255);
+    let on_error = colors.on_error_container_color();
     let on_surface = colors.on_surface_color();
     let muted = colors.on_surface_variant_color();
-    let outline_variant = colors.outline_variant_color();
     let surface_container = colors.surface_container_color();
 
     let mut display_items = Vec::new();
@@ -700,36 +752,52 @@ fn build_notify_surface(
     let radius = bar
         .corner_radius
         .max(state.layout_preset.overlay_corner_radius());
-    let inner_r = if radius > 0.0 {
-        (radius * 0.4).min(6.0)
-    } else {
-        0.0
-    };
-    let accent_w = 3.0f32;
-    let pad_left = border_w + accent_w + 10.0;
+    let pad_left = SHADOW_PAD + border_w + 12.0;
     let pad_right = border_w + 12.0;
-    let pad_top = border_w + 9.0;
-    let pad_bottom = border_w + 10.0;
+    let pad_top = border_w + 12.0;
+    let pad_bottom = border_w + 12.0;
     let icon_sz = 24.0f32;
     let icon_gap = 10.0f32;
     let text_x = pad_left + icon_sz + icon_gap;
-    let close_sz = 18.0f32;
-    let content_w = (card_w - text_x - pad_right).max(120.0);
+    let close_sz = 22.0f32;
+    let content_w = (SHADOW_PAD + card_w - text_x - pad_right).max(110.0);
 
-    let mut commands = Vec::with_capacity(display_items.len() * 10);
+    let mut cards = Vec::with_capacity(display_items.len());
     let mut hit_targets = Vec::with_capacity(display_items.len() * 3);
     let mut input_regions = Vec::with_capacity(display_items.len());
-    let mut cur_y = 0.0f32;
+    let mut next_y = 0.0;
+    for (&id, card) in &mut stack.cards {
+        if !display_items.iter().any(|(item, _)| item.id == id) {
+            card.opacity.set_target(0.0);
+        }
+    }
 
     for (idx, (item, group_info)) in display_items.iter().enumerate() {
         if idx > 0 {
-            cur_y += gap;
+            next_y += gap;
         }
-
-        let (card_border, accent_col) = match item.urgency {
-            NotificationUrgency::Low => (outline_variant, muted),
-            NotificationUrgency::Normal => (outline_variant, primary),
-            NotificationUrgency::Critical => (error_col, error_col),
+        let motion = stack.cards.entry(item.id).or_insert_with(|| ToastMotion {
+            y: Spring::expressive_fast(next_y),
+            opacity: Spring::effects_fast(0.0),
+            paint: None,
+        });
+        motion.y.set_target(next_y);
+        motion.opacity.set_target(1.0);
+        let pos_y = motion.y.value.max(0.0).round();
+        let sign_x = if cfg.position.ends_with("left") {
+            -1.0
+        } else {
+            1.0
+        };
+        let pos_x = (sign_x * (1.0 - motion.opacity.value) * 12.0).round();
+        let hovered = hovered_id == Some(item.id);
+        let mut commands = Vec::with_capacity(22);
+        let hit_start = hit_targets.len();
+        let cur_y = SHADOW_PAD;
+        let accent_col = match item.urgency {
+            NotificationUrgency::Low => muted,
+            NotificationUrgency::Normal => primary,
+            NotificationUrgency::Critical => error_col,
         };
 
         let show_meta = !item.app_name.is_empty()
@@ -797,38 +865,40 @@ fn build_notify_surface(
             inner_h += 6.0 + actions_h;
         }
 
-        let card_h = (pad_top + inner_h + pad_bottom)
+        let card_top_pad = if timeout_frac.is_some() {
+            pad_top + 2.0
+        } else {
+            pad_top
+        };
+        let card_h = (card_top_pad + inner_h + pad_bottom)
             .ceil()
-            .max(pad_top + icon_sz + pad_bottom);
-        let card_rect = Rect::new(0.0, cur_y, card_w, card_h);
-        input_regions.push(card_rect);
-
-        commands.push(PaintCmd::RoundedRect {
+            .max(card_top_pad + icon_sz + pad_bottom);
+        let card_rect = Rect::new(SHADOW_PAD, cur_y, card_w, card_h);
+        ui::panel_shell(
+            &mut commands,
+            card_rect,
+            CornerRadii::uniform(radius),
+            theme,
+            true,
+        );
+        if item.urgency == NotificationUrgency::Critical {
+            commands.push(PaintCmd::RoundedRect {
+                rect: card_rect,
+                radius,
+                fill: None,
+                stroke: Some(accent_col),
+                stroke_width: 2.0,
+            });
+        }
+        commands.push(PaintCmd::ClipPush {
             rect: card_rect,
-            radius,
-            fill: Some(bg),
-            stroke: Some(card_border),
-            stroke_width: border_w,
+            radii: CornerRadii::uniform(radius),
         });
 
-        commands.push(PaintCmd::RoundedRect {
-            rect: Rect::new(
-                border_w,
-                cur_y + border_w,
-                accent_w,
-                (card_h - border_w * 2.0).max(4.0),
-            ),
-            radius: 0.0,
-            fill: Some(accent_col),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-
-        // Thin 2px timeout countdown bar along the top edge, separate from real progress_value.
         if let Some(frac) = timeout_frac {
-            let track_x = border_w + accent_w;
-            let track_w = (card_w - track_x - border_w).max(20.0);
-            let track_y = cur_y + border_w;
+            let track_x = SHADOW_PAD;
+            let track_w = card_w;
+            let track_y = cur_y;
             commands.push(PaintCmd::RoundedRect {
                 rect: Rect::new(track_x, track_y, track_w, 2.0),
                 radius: 0.0,
@@ -848,7 +918,19 @@ fn build_notify_surface(
             }
         }
 
-        let icon_rect = Rect::new(pad_left, cur_y + pad_top + 2.0, icon_sz, icon_sz);
+        commands.push(PaintCmd::ClipPop);
+        let badge_fill = if item.urgency == NotificationUrgency::Critical {
+            colors.error_container_color()
+        } else {
+            colors.primary_container_color()
+        };
+        commands.push(PaintCmd::Circle {
+            cx: pad_left + icon_sz * 0.5,
+            cy: cur_y + card_top_pad + icon_sz * 0.5,
+            radius: 15.0,
+            fill: badge_fill,
+        });
+        let icon_rect = Rect::new(pad_left, cur_y + card_top_pad, icon_sz, icon_sz);
         if item.app_icon.trim().is_empty() {
             commands.push(PaintCmd::Icon {
                 rect: icon_rect,
@@ -867,25 +949,26 @@ fn build_notify_surface(
         }
 
         let close_rect = Rect::new(
-            card_w - pad_right - close_sz,
-            cur_y + pad_top - 1.0,
+            SHADOW_PAD + card_w - pad_right - close_sz,
+            cur_y + card_top_pad - 2.0,
             close_sz,
             close_sz,
         );
-        commands.push(PaintCmd::Icon {
-            rect: Rect::new(
-                close_rect.x + 4.0,
-                close_rect.y + 4.0,
-                close_sz - 8.0,
-                close_sz - 8.0,
-            ),
-            kind: IconKind::Close,
-            color: muted,
-            stroke_width: 1.5,
-            level: None,
-        });
+        let close_id = format!("notify:dismiss:{}", item.id);
+        ui::icon_button(
+            &mut commands,
+            &mut Vec::new(),
+            Control {
+                rect: close_rect,
+                id: &close_id,
+            },
+            IconKind::Close,
+            false,
+            if hovered { 1.0 } else { 0.0 },
+            theme,
+        );
 
-        let mut row_y = cur_y + pad_top;
+        let mut row_y = cur_y + card_top_pad;
 
         if show_meta {
             let badge_w = if item.urgency == NotificationUrgency::Critical || group_info.is_some() {
@@ -914,43 +997,28 @@ fn build_notify_surface(
             });
             let badge_x = close_rect.x - 6.0 - badge_w;
             if item.urgency == NotificationUrgency::Critical {
-                let badge_rect = Rect::new(badge_x, row_y, badge_w, 15.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: badge_rect,
-                    radius: inner_r,
-                    fill: Some(error_col),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: badge_rect,
-                    text: "CRITICAL".to_string(),
-                    color: on_error,
-                    size: 9.0,
-                    bold: true,
-                    align: TextAlign::Center,
-                });
+                let badge_rect = Rect::new(badge_x, row_y, badge_w, 16.0);
+                ui::badge_chip(
+                    &mut commands,
+                    badge_rect,
+                    "CRITICAL",
+                    colors.error_container_color(),
+                    on_error,
+                );
             } else if let Some((count, expanded)) = group_info {
-                let badge_rect = Rect::new(badge_x, row_y, badge_w, 15.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: badge_rect,
-                    radius: inner_r,
-                    fill: Some(surface_container),
-                    stroke: Some(primary),
-                    stroke_width: 1.0,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: badge_rect,
-                    text: if *expanded {
-                        "Show less".into()
-                    } else {
-                        format!("+{} more", count - 1)
-                    },
-                    color: primary,
-                    size: 9.5,
-                    bold: true,
-                    align: TextAlign::Center,
-                });
+                let badge_rect = Rect::new(badge_x, row_y, badge_w, 16.0);
+                let label = if *expanded {
+                    "Show less".to_string()
+                } else {
+                    format!("+{} more", count - 1)
+                };
+                ui::badge_chip(
+                    &mut commands,
+                    badge_rect,
+                    &label,
+                    colors.primary_container_color(),
+                    colors.on_primary_container_color(),
+                );
                 if *expanded {
                     hit_targets.push(HitTarget {
                         rect: badge_rect,
@@ -1028,32 +1096,24 @@ fn build_notify_surface(
             for (btn_idx, act) in visible_actions.iter().enumerate() {
                 let bx = text_x + btn_idx as f32 * (btn_w + btn_gap);
                 let btn_rect = Rect::new(bx, row_y, btn_w, btn_h);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: btn_rect,
-                    radius: inner_r,
-                    fill: Some(surface_container),
-                    stroke: Some(outline_variant),
-                    stroke_width: 1.0,
-                });
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(bx + 4.0, row_y + 3.0, (btn_w - 8.0).max(16.0), btn_h - 4.0),
-                    text: act.label.clone(),
-                    color: on_surface,
-                    size: 11.0,
-                    bold: false,
-                    align: TextAlign::Center,
-                    max_lines: 1,
-                });
-                hit_targets.push(HitTarget {
-                    rect: btn_rect,
-                    id: format!("notify:action:{}:{}", item.id, act.key),
-                });
+                let id = format!("notify:action:{}:{}", item.id, act.key);
+                ui::pill_button(
+                    &mut commands,
+                    &mut hit_targets,
+                    Control {
+                        rect: btn_rect,
+                        id: &id,
+                    },
+                    &act.label,
+                    if hovered { 1.0 } else { 0.0 },
+                    theme,
+                );
             }
         }
 
         hit_targets.push(HitTarget {
             rect: close_rect,
-            id: format!("notify:dismiss:{}", item.id),
+            id: close_id,
         });
         if matches!(group_info, Some((_, false))) {
             hit_targets.push(HitTarget {
@@ -1067,12 +1127,66 @@ fn build_notify_surface(
             });
         }
 
-        cur_y += card_h;
+        let rect = Rect::new(
+            pos_x,
+            pos_y,
+            card_w + SHADOW_PAD * 2.0,
+            card_h + SHADOW_PAD * 2.0,
+        );
+        for hit in &mut hit_targets[hit_start..] {
+            hit.rect.x += rect.x;
+            hit.rect.y += rect.y;
+        }
+        input_regions.push(Rect::new(
+            rect.x + SHADOW_PAD,
+            rect.y + SHADOW_PAD,
+            card_w,
+            card_h,
+        ));
+        let paint = PaintCmd::TransformedGroup {
+            rect,
+            scale: 1.0,
+            rotation_deg: 0.0,
+            flip_x: false,
+            flip_y: false,
+            opacity: motion.opacity.value,
+            commands,
+        };
+        motion.paint = Some(paint.clone());
+        cards.push(paint);
+        next_y += card_h;
     }
-
-    let total_h = (cur_y.ceil() as u32).max(40);
-    let (anchor, margin) = resolve_notify_anchor(&cfg.position, cfg.offset_x, cfg.offset_y);
-
+    for motion in stack
+        .cards
+        .values()
+        .filter(|card| card.opacity.target == 0.0)
+    {
+        if let Some(mut paint) = motion.paint.clone() {
+            if let PaintCmd::TransformedGroup { rect, opacity, .. } = &mut paint {
+                *opacity = motion.opacity.value;
+                let dir = if cfg.position.ends_with("left") {
+                    -1.0
+                } else {
+                    1.0
+                };
+                rect.x = dir * (1.0 - *opacity) * 16.0;
+            }
+            cards.insert(0, paint);
+        }
+    }
+    let animating = stack.animating();
+    let target_height = (next_y + SHADOW_PAD * 2.0).ceil() as u32;
+    let total_h = if animating {
+        target_height.max(stack.previous_height)
+    } else {
+        target_height
+    };
+    stack.previous_height = total_h;
+    let (anchor, margin) = resolve_notify_anchor(
+        &cfg.position,
+        ui::shadow_margin(cfg.offset_x),
+        ui::shadow_margin(cfg.offset_y),
+    );
     Some(SurfaceSpec {
         id: SURFACE_ID.to_string(),
         namespace: if cfg.group_by_app {
@@ -1086,16 +1200,16 @@ fn build_notify_surface(
         keyboard_interactivity: KeyboardMode::None,
         anchor,
         exclusive_zone: 0,
-        width: cfg.width.clamp(220, 640),
+        width: (card_w + SHADOW_PAD * 2.0) as u32,
         height: total_h,
         margin,
         corner_radius: 0.0,
         background: Color::TRANSPARENT,
         border_color: Color::TRANSPARENT,
         border_width: 0.0,
-        commands,
+        commands: cards,
         hit_targets,
-        animating: false,
+        animating,
         input_regions: Some(input_regions),
         ime_cursor_rect: None,
         track_pointer_motion: true,
@@ -1107,12 +1221,56 @@ mod tests {
     use super::*;
     use kaze_core::{Config, NotificationAction};
 
+    fn card_commands(spec: &SurfaceSpec) -> &[PaintCmd] {
+        match spec.commands.first().expect("card group") {
+            PaintCmd::TransformedGroup { commands, .. } => commands,
+            _ => panic!("expected toast paint group"),
+        }
+    }
+
+    #[test]
+    fn removing_a_toast_drops_its_hits_before_its_visual_and_lock_keeps_history() {
+        let mut state = AppState::new(Config::default());
+        let mut ext = NotifyExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        let frame = SystemEvent::FrameTick {
+            surface_id: SURFACE_ID.into(),
+            dt_secs: 1.0 / 60.0,
+        };
+        for id in [1, 2] {
+            ext.on_event(
+                &SystemEvent::NotificationReceived(sample_notif(
+                    id,
+                    NotificationUrgency::Normal,
+                    "toast",
+                )),
+                &mut ctx,
+            );
+        }
+        for _ in 0..60 {
+            ext.on_event(&frame, &mut ctx);
+        }
+        assert!(!ext.surfaces()[0].animating);
+        ext.on_event(&SystemEvent::NotificationCloseRequested { id: 2 }, &mut ctx);
+        let s = &ext.surfaces()[0];
+        assert_eq!(s.commands.len(), 2);
+        assert!(!s.hit_targets.iter().any(|hit| hit.id.ends_with(":2")));
+        for _ in 0..60 {
+            ext.on_event(&frame, &mut ctx);
+        }
+        assert_eq!(ext.surfaces()[0].commands.len(), 1);
+        assert!(!ext.surfaces()[0].animating);
+        ext.on_event(&SystemEvent::SessionLockRequested, &mut ctx);
+        assert!(ext.surfaces().is_empty());
+        assert_eq!(ext.history_items().len(), 2);
+    }
+
     fn sample_notif(id: u32, urgency: NotificationUrgency, summary: &str) -> NotificationItem {
         NotificationItem {
             id,
             app_name: "kaze-test".into(),
             summary: summary.into(),
-            body: "Nội dung tiếng Việt có dấu 🔔".into(),
+            body: "N\u{1ed9}i dung ti\u{1ebf}ng Vi\u{1ec7}t c\u{f3} d\u{1ea5}u \u{1f514}".into(),
             app_icon: String::new(),
             urgency,
             actions: Vec::new(),
@@ -1135,7 +1293,11 @@ mod tests {
         }
         assert!(ext.surfaces().is_empty());
 
-        let n1 = sample_notif(1, NotificationUrgency::Normal, "Xin chào Việt Nam");
+        let n1 = sample_notif(
+            1,
+            NotificationUrgency::Normal,
+            "Xin ch\u{e0}o Vi\u{1ec7}t Nam",
+        );
         {
             let mut ctx = ShellContext::new(&mut state);
             let dirty = ext.on_event(&SystemEvent::NotificationReceived(n1), &mut ctx);
@@ -1189,7 +1351,11 @@ mod tests {
         assert_eq!(ext.history_items().len(), 1);
         assert_eq!(state.unread_notifications, 1);
 
-        let mut crit = sample_notif(11, NotificationUrgency::Critical, "Pin yếu 5% ⚠️");
+        let mut crit = sample_notif(
+            11,
+            NotificationUrgency::Critical,
+            "Pin y\u{1ebf}u 5% \u{26a0}\u{fe0f}",
+        );
         crit.expire_timeout_ms = 250;
         {
             let mut ctx = ShellContext::new(&mut state);
@@ -1214,8 +1380,8 @@ mod tests {
         assert_eq!(ext.visible_items().len(), 1);
         let specs = ext.surfaces();
         assert_eq!(specs.len(), 1);
-        assert!(specs[0].commands.iter().any(|cmd| matches!(cmd,
-            PaintCmd::RoundedRect { fill: Some(color), .. } if color.a == 255 && color.r > 170 && color.b < 70)));
+        assert!(card_commands(&specs[0]).iter().any(|cmd| matches!(cmd,
+            PaintCmd::UiText { text, .. } if text == "CRITICAL")));
     }
 
     #[test]
@@ -1265,15 +1431,19 @@ mod tests {
         let mut state = AppState::new(Config::default());
         let mut ext = NotifyExtension::new();
 
-        let mut n1 = sample_notif(20, NotificationUrgency::Normal, "Có tin nhắn mới");
+        let mut n1 = sample_notif(
+            20,
+            NotificationUrgency::Normal,
+            "C\u{f3} tin nh\u{1eaf}n m\u{1edb}i",
+        );
         n1.actions = vec![
             NotificationAction {
                 key: "default".into(),
-                label: "Mở".into(),
+                label: "M\u{1edf}".into(),
             },
             NotificationAction {
                 key: "reply".into(),
-                label: "Trả lời".into(),
+                label: "Tr\u{1ea3} l\u{1edd}i".into(),
             },
         ];
         let n2 = sample_notif(21, NotificationUrgency::Low, "Background done");
@@ -1475,6 +1645,32 @@ mod tests {
     }
 
     #[test]
+    fn toast_fits_its_surface_and_only_critical_has_an_error_outline() {
+        let mut state = AppState::new(Config::default());
+        let width = state.config.notifications.width;
+        state.config.notifications.offset_x = 12;
+        state.config.notifications.offset_y = 12;
+        let error = Color::rgba(230, 25, 25, 255);
+        for urgency in [NotificationUrgency::Normal, NotificationUrgency::Critical] {
+            let mut ext = NotifyExtension::new();
+            ext.on_event(
+                &SystemEvent::NotificationReceived(sample_notif(1, urgency, "New message")),
+                &mut ShellContext::new(&mut state),
+            );
+            let spec = ext.surfaces().pop().expect("notify surface");
+            assert_eq!(spec.margin.top, 0);
+            assert_eq!(spec.margin.right, 0);
+            let card = spec.input_regions.as_ref().expect("input regions")[0];
+            assert_eq!(card.w, width as f32);
+            assert!(card.x + card.w <= spec.width as f32);
+            let has_error_outline = card_commands(&spec).iter().any(|cmd| {
+                matches!(cmd, PaintCmd::RoundedRect { fill: None, stroke: Some(color), .. } if *color == error)
+            });
+            assert_eq!(has_error_outline, urgency == NotificationUrgency::Critical);
+        }
+    }
+
+    #[test]
     fn renders_icon_close_button_and_splits_timeout_from_progress_value() {
         let mut state = AppState::new(Config::default());
         state.config.notifications.show_progress_bar = true;
@@ -1487,19 +1683,18 @@ mod tests {
             ext.on_event(&SystemEvent::NotificationReceived(n), &mut ctx);
         }
         let spec = ext.surfaces().pop().expect("notify surface");
-        assert!(spec
-            .commands
+        let commands = card_commands(&spec);
+        assert!(commands
             .iter()
             .any(|c| matches!(c, PaintCmd::ThemeIcon { name, .. } if name == "firefox")));
-        assert!(spec.commands.iter().any(|c| matches!(
+        assert!(commands.iter().any(|c| matches!(
             c,
             PaintCmd::Icon {
                 kind: IconKind::Close,
                 ..
             }
         )));
-        assert!(spec
-            .commands
+        assert!(commands
             .iter()
             .any(|c| matches!(c, PaintCmd::TabularText { text, .. } if text == "65%")));
         assert!(spec.hit_targets.iter().any(|h| h.id == "notify:dismiss:42"));

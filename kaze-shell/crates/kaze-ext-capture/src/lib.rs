@@ -181,7 +181,7 @@ impl CaptureExtension {
             });
             *status = Some(match canvas.save_png_to(&out) {
                 Ok(()) => {
-                    let summary = t(ctx.state.locale, I18nKey::AnnotateSaved).to_string();
+                    let summary = t(I18nKey::AnnotateSaved).to_string();
                     ctx.push_action(ShellAction::SendNotification {
                         app_name: "kaze-shell".into(),
                         summary: summary.clone(),
@@ -532,7 +532,7 @@ impl CaptureExtension {
                         stroke: Some(accent),
                         stroke_width: 2.0,
                     });
-                    let dim_label = format!("{}×{}", rw.round() as i32, rh.round() as i32);
+                    let dim_label = format!("{}x{}", rw.round() as i32, rh.round() as i32);
                     commands.push(PaintCmd::RoundedRect {
                         rect: Rect::new(rx, (ry - 28.0).max(4.0), 110.0, 24.0),
                         radius: 6.0,
@@ -577,28 +577,13 @@ impl CaptureExtension {
                     align: TextAlign::Left,
                 });
 
-                let hint = t(state.locale, I18nKey::CaptureHint).to_string();
-                let rect = Rect::new(0.0, 14.0, lw, 26.0);
-                commands.push(if state.locale == kaze_core::Locale::En {
-                    // A fixed Latin hint does not need the fallback font/shaping engine.
-                    PaintCmd::Text {
-                        rect,
-                        text: hint,
-                        color: fg,
-                        size: 13.0,
-                        bold: true,
-                        align: TextAlign::Center,
-                    }
-                } else {
-                    PaintCmd::RichText {
-                        rect,
-                        text: hint,
-                        color: fg,
-                        size: 13.0,
-                        bold: true,
-                        align: TextAlign::Center,
-                        max_lines: 1,
-                    }
+                commands.push(PaintCmd::Text {
+                    rect: Rect::new(0.0, 14.0, lw, 26.0),
+                    text: t(I18nKey::CaptureHint).to_string(),
+                    color: fg,
+                    size: 13.0,
+                    bold: true,
+                    align: TextAlign::Center,
                 });
 
                 self.cached_specs.push(SurfaceSpec {

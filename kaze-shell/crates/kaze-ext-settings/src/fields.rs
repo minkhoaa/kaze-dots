@@ -1,80 +1,67 @@
-use kaze_core::{AppState, Locale, WidgetInstanceConfig};
+use kaze_core::{t, AppState, I18nKey, WidgetInstanceConfig};
 use std::collections::BTreeSet;
 use toml::{Table, Value};
 
-pub(crate) type Caption = (&'static str, &'static str);
-
-pub(crate) fn local(locale: Locale, caption: Caption) -> &'static str {
-    if locale == Locale::Vi {
-        caption.1
-    } else {
-        caption.0
-    }
-}
-
 pub(crate) struct Page {
     pub id: &'static str,
-    pub title: Caption,
+    pub title: I18nKey,
     pub sections: &'static [&'static str],
 }
 
 pub(crate) const PAGES: &[Page] = &[
     Page {
         id: "appearance",
-        title: ("Appearance & Theme", "Giao diện & chủ đề"),
+        title: I18nKey::SettingsAppearance,
         sections: &["layout", "theme", "theming"],
     },
     Page {
         id: "wallpaper",
-        title: ("Wallpaper & Backdrop", "Hình nền & phông nền"),
+        title: I18nKey::SettingsWallpaper,
         sections: &["wallpaper"],
     },
     Page {
         id: "bars",
-        title: ("Bars & Widgets", "Thanh & tiện ích"),
+        title: I18nKey::SettingsBars,
         sections: &["bar", "widget"],
     },
     Page {
         id: "island",
-        title: ("Dynamic Island", "Đảo động"),
+        title: I18nKey::SettingsIsland,
         sections: &["island", "control_center"],
     },
     Page {
         id: "dock",
-        title: ("Dock & Switcher", "Dock & chuyển cửa sổ"),
+        title: I18nKey::SettingsDock,
         sections: &["dock", "switcher"],
     },
     Page {
         id: "canvas",
-        title: ("Desktop & Lock Canvas", "Desktop & bố cục khóa"),
+        title: I18nKey::SettingsCanvas,
         sections: &["canvas"],
     },
     Page {
         id: "notifications",
-        title: ("Notifications & OSD", "Thông báo & OSD"),
+        title: I18nKey::SettingsNotifications,
         sections: &["notifications", "osd"],
     },
     Page {
         id: "launcher",
-        title: ("Launcher & Clipboard", "Launcher & bộ nhớ tạm"),
+        title: I18nKey::SettingsLauncher,
         sections: &["launcher", "clipboard"],
     },
     Page {
         id: "display",
-        title: (
-            "Display, Night Light & Corners",
-            "Màn hình, lọc ánh sáng & góc",
-        ),
+        title: I18nKey::SettingsDisplay,
         sections: &["display", "brightness", "location", "corners", "capture"],
     },
     Page {
         id: "idle",
-        title: ("Idle, Lockscreen & Power", "Chờ, khóa & nguồn điện"),
+        title: I18nKey::SettingsIdle,
         sections: &["idle", "lockscreen", "session"],
     },
     Page {
         id: "services",
-        title: ("Services & Privacy", "Dịch vụ & quyền riêng tư"),
+        title: I18nKey::SettingsServices,
         sections: &[
             "weather",
             "screentime",
@@ -87,15 +74,8 @@ pub(crate) const PAGES: &[Page] = &[
     },
     Page {
         id: "system",
-        title: ("Plugins, Greeter & System", "Plugin, đăng nhập & hệ thống"),
-        sections: &[
-            "general",
-            "accessibility",
-            "input",
-            "plugins",
-            "greeter",
-            "compositor",
-        ],
+        title: I18nKey::SettingsSystem,
+        sections: &["accessibility", "input", "plugins", "greeter", "compositor"],
     },
 ];
 
@@ -111,23 +91,16 @@ impl Field {
         self.key.last().map(String::as_str).unwrap_or("")
     }
 
-    pub fn title(&self, locale: Locale) -> String {
-        translated(self.name()).map_or_else(
-            || self.name().replace('_', " "),
-            |labels| local(locale, labels).into(),
-        )
+    pub fn title(&self) -> String {
+        label_key(self.name()).map_or_else(|| self.name().replace('_', " "), |key| t(key).into())
     }
 
     pub fn matches(&self, query: &str) -> bool {
-        let title = translated(self.name()).unwrap_or(("", ""));
-        let page = PAGES[self.page].title;
         let text = fold(&format!(
-            "{} {} {} {} {}",
+            "{} {} {}",
             self.key.join(" "),
-            title.0,
-            title.1,
-            page.0,
-            page.1
+            t(PAGES[self.page].title),
+            self.title()
         ));
         fold(query)
             .split_whitespace()
@@ -179,7 +152,6 @@ impl Field {
             ["island", "style"] => &["floating", "notch"],
             ["dock", "hide_mode"] => &["never", "always", "dodge_active", "dodge_any"],
             ["switcher", "layout"] => &["carousel", "compact", "grid", "icons"],
-            ["general", "locale"] => &["", "en", "vi"],
             [.., "position"]
                 if self
                     .value
@@ -198,75 +170,54 @@ impl Field {
     }
 }
 
-fn translated(key: &str) -> Option<Caption> {
+fn label_key(key: &str) -> Option<I18nKey> {
+    use I18nKey::*;
     Some(match key {
-        "enabled" => ("Enabled", "Bật"),
-        "font_scale" => ("Font scale", "Tỷ lệ chữ"),
-        "sync_gnome_text_scale" => ("Sync GNOME text scale", "Đồng bộ cỡ chữ GNOME"),
-        "high_contrast" => ("High contrast", "Độ tương phản cao"),
-        "corner_radius" => ("Rounding", "Bo góc"),
-        "thickness" => ("Thickness", "Độ dày"),
-        "background_opacity" => ("Background opacity", "Độ đục nền"),
-        "start_slots" => ("Start slots", "Vị trí đầu thanh"),
-        "center_slots" => ("Center slots", "Vị trí giữa thanh"),
-        "end_slots" => ("End slots", "Vị trí cuối thanh"),
-        "type" => ("Widget kind", "Loại tiện ích"),
-        "timezone" => ("Time zone", "Múi giờ"),
-        "peek" => ("Peek in fullscreen", "Hiện nhanh khi toàn màn hình"),
-        "position" => ("Position", "Vị trí"),
-        "fill_mode" => ("Fill mode", "Kiểu lấp đầy"),
-        "fill_background" => ("Background color", "Màu nền"),
-        "transition" => ("Transition", "Chuyển cảnh"),
-        "duration_ms" => ("Duration (ms)", "Thời lượng (ms)"),
-        "pause_on_fullscreen" => ("Pause in fullscreen", "Dừng khi toàn màn hình"),
-        "dynamic_palette" => ("Dynamic palette", "Bảng màu động"),
-        "directory" => ("Directory", "Thư mục"),
-        "path" => ("Path", "Đường dẫn"),
-        "interval_secs" => ("Slideshow interval (s)", "Đổi hình sau (giây)"),
-        "absorb_osd" => ("Absorb OSD", "Gộp OSD"),
-        "absorb_notify" => ("Absorb notifications", "Gộp thông báo"),
-        "pinned_apps" => ("Pinned apps", "Ứng dụng ghim"),
-        "grid_mode" => ("Grid layout", "Bố cục lưới"),
-        "providers" => ("Providers", "Nguồn kết quả"),
-        "group_by_app" => ("Group by app", "Nhóm theo ứng dụng"),
-        "ignore_mimes" => ("Ignored MIME types", "Bỏ qua loại MIME"),
-        "offline_mode" => ("Offline mode", "Chế độ ngoại tuyến"),
-        "auto_nightlight" => ("Automatic night light", "Lọc ánh sáng đêm tự động"),
-        "palette" => ("Color palette", "Bảng màu"),
-        "templates" => ("App templates", "Mẫu giao diện ứng dụng"),
-        "preset" => ("Layout preset", "Bố cục có sẵn"),
-        "mode" => ("Mode", "Chế độ"),
-        "locale" => ("Language", "Ngôn ngữ"),
-        "backend" => ("Compositor backend", "Backend compositor"),
-        "avatar" => ("Greeter avatar", "Ảnh đại diện màn hình đăng nhập"),
+        "enabled" => SettingsEnabled,
+        "font_scale" => SettingsFontScale,
+        "sync_gnome_text_scale" => SettingsSyncTextScale,
+        "high_contrast" => SettingsHighContrast,
+        "corner_radius" => SettingsRounding,
+        "thickness" => SettingsThickness,
+        "background_opacity" => SettingsBackgroundOpacity,
+        "start_slots" => SettingsStartSlots,
+        "center_slots" => SettingsCenterSlots,
+        "end_slots" => SettingsEndSlots,
+        "type" => SettingsWidgetKind,
+        "timezone" => SettingsTimeZone,
+        "peek" => SettingsPeek,
+        "position" => SettingsPosition,
+        "fill_mode" => SettingsFillMode,
+        "fill_background" => SettingsBackgroundColor,
+        "transition" => SettingsTransition,
+        "duration_ms" => SettingsDuration,
+        "pause_on_fullscreen" => SettingsPauseOnFullscreen,
+        "dynamic_palette" => SettingsDynamicPalette,
+        "directory" => SettingsDirectory,
+        "path" => SettingsPath,
+        "interval_secs" => SettingsSlideshowInterval,
+        "absorb_osd" => SettingsAbsorbOsd,
+        "absorb_notify" => SettingsAbsorbNotifications,
+        "pinned_apps" => SettingsPinnedApps,
+        "grid_mode" => SettingsGridLayout,
+        "providers" => SettingsProviders,
+        "group_by_app" => SettingsGroupByApp,
+        "ignore_mimes" => SettingsIgnoredMimeTypes,
+        "offline_mode" => SettingsOfflineMode,
+        "auto_nightlight" => SettingsAutoNightLight,
+        "palette" => SettingsPalette,
+        "templates" => SettingsAppTemplates,
+        "preset" => SettingsLayoutPreset,
+        "mode" => SettingsMode,
+        "backend" => SettingsCompositorBackend,
+        "clock_font" => SettingsClockFont,
+        "avatar" => SettingsGreeterAvatar,
         _ => return None,
     })
 }
 
 fn fold(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .filter_map(|ch| {
-            Some(match ch {
-                'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ'
-                | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
-                'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => {
-                    'e'
-                }
-                'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
-                'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ'
-                | 'ớ' | 'ở' | 'ỡ' | 'ợ' => 'o',
-                'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => {
-                    'u'
-                }
-                'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
-                'đ' => 'd',
-                '\u{300}'..='\u{36f}' => return None,
-                '_' | '-' | '.' => ' ',
-                ch => ch,
-            })
-        })
-        .collect()
+    text.to_lowercase().replace(['_', '-', '.'], " ")
 }
 
 pub(crate) fn target(raw: &str) -> Result<(usize, Vec<String>), String> {
@@ -433,15 +384,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_vietnamese_and_english_settings_and_named_widget() {
+    fn finds_english_settings_and_named_widget() {
         let (page, key) = target("widget:clock-local").expect("widget deep link");
         let fields = fields(&AppState::new(Default::default()), &key);
         assert!(fields.iter().any(|field| field.page == page
             && field.key.starts_with(&key)
-            && field.matches("múi giờ")));
-        assert!(fields
-            .iter()
-            .any(|field| field.matches("bo goc") && field.matches("rounding")));
+            && field.matches("Time zone")));
+        assert!(fields.iter().any(|field| field.matches("rounding")));
+        assert!(target("general:locale").is_err());
         assert!(target("missing").is_err());
     }
 
@@ -469,8 +419,7 @@ mod tests {
                 "generic"
             ]
         );
-        assert_eq!(backend.title(Locale::En), "Compositor backend");
-        assert_eq!(backend.title(Locale::Vi), "Backend compositor");
+        assert_eq!(backend.title(), "Compositor backend");
 
         let avatar = all
             .iter()
@@ -478,7 +427,6 @@ mod tests {
             .expect("greeter.avatar field");
         assert_eq!(avatar.page, greeter_page);
         assert_eq!(avatar.value, Value::String(String::new()));
-        assert_eq!(avatar.title(Locale::En), "Greeter avatar");
-        assert_eq!(avatar.title(Locale::Vi), "Ảnh đại diện màn hình đăng nhập");
+        assert_eq!(avatar.title(), "Greeter avatar");
     }
 }

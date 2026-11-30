@@ -331,7 +331,7 @@ local function do_checksum(paths_arg)
         return 1
     end
     if not wl_copy_text(hash) then return 1 end
-    notify("SHA256 copied", string.format("%s (%s…)", basename(path), hash:sub(1, 16)))
+    notify("SHA256 copied", string.format("%s (%s...)", basename(path), hash:sub(1, 16)))
     return 0
 end
 

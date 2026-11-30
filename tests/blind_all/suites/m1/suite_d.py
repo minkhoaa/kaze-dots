@@ -79,18 +79,19 @@ def _locate_notify_button(png_act: str, lay0: dict[str, int], lay1: dict[str, in
     y0 = max(0, lay1["y"])
     x1 = min(w, lay1["x"] + lay1["w"])
     y1 = min(h, lay1["y"] + lay1["h"])
+    pad_in = 22
     samples = []
-    for yy in range(y0 + 8, min(y1 - 8, y0 + 28)):
-        for xx in (x0 + 6, x0 + 8, max(x0 + 6, x1 - 8)):
+    for yy in range(min(y1 - 1, y0 + pad_in), min(y1 - 1, y0 + pad_in + 16)):
+        for xx in (min(x1 - 1, x0 + pad_in), max(x0, x1 - pad_in)):
             if 0 <= xx < w and 0 <= yy < h:
                 samples.append(px[yy * w + xx])
-    bg = Counter(samples).most_common(1)[0][0] if samples else px[min(h - 1, y0 + 8) * w + min(w - 1, x0 + 8)]
+    bg = Counter(samples).most_common(1)[0][0] if samples else px[min(h - 1, y0 + pad_in) * w + min(w - 1, x0 + pad_in)]
 
-    bx0 = min(x1 - 1, x0 + 8)
-    bx1 = max(bx0 + 1, x1 - 8)
-    by0 = (y0 + lay0["h"] - 2) if (lay1["y"] == lay0["y"] and lay1["h"] > lay0["h"] + 4) else (y0 + int(lay1["h"] * 0.58))
-    by0 = max(y0 + 8, min(y1 - 8, by0))
-    by1 = max(by0 + 1, y1 - 6)
+    bx0 = min(x1 - 1, x0 + 56)
+    bx1 = max(bx0 + 1, x1 - 20)
+    by0 = (y0 + lay0["h"] - 18) if (lay1["y"] == lay0["y"] and lay1["h"] > lay0["h"] + 4) else (y0 + int(lay1["h"] * 0.56))
+    by0 = max(y0 + pad_in, min(y1 - 22, by0))
+    by1 = max(by0 + 1, y1 - 18)
 
     fg_pts: list[tuple[int, int]] = []
     bw = max(1, bx1 - bx0)
@@ -98,13 +99,13 @@ def _locate_notify_button(png_act: str, lay0: dict[str, int], lay1: dict[str, in
         row_pts = [
             (xx, yy)
             for xx in range(bx0, bx1)
-            if max(abs(px[yy * w + xx][0] - bg[0]), abs(px[yy * w + xx][1] - bg[1]), abs(px[yy * w + xx][2] - bg[2])) > 12
+            if max(abs(px[yy * w + xx][0] - bg[0]), abs(px[yy * w + xx][1] - bg[1]), abs(px[yy * w + xx][2] - bg[2])) > 10
         ]
-        if row_pts and len(row_pts) < int(bw * 0.85):
+        if row_pts and len(row_pts) < int(bw * 0.90):
             fg_pts.extend(row_pts)
 
     if not fg_pts:
-        return (x0 + min(lay1["w"] // 3, 60), by0 + (by1 - by0) // 2)
+        return (bx0 + min((bx1 - bx0) // 2, 60), by0 + (by1 - by0) // 2)
 
     xs_only = sorted({pt[0] for pt in fg_pts})
     clusters: list[tuple[int, int]] = []
@@ -133,7 +134,10 @@ def _case_d01(ctx: SuiteContext) -> None:
     state_f = f"/tmp/kaze-d01-spy-{ctx.session_nonce}.json"
     ready_f = f"/tmp/kaze-d01-spy-{ctx.session_nonce}.ready"
     spy = _start_notify_signal_spy(ctx, state_f, ready_f)
+    snap = ctx.snapshot_config()
     try:
+        ctx.kaze_msg(["layout-set", "omarchy"])
+        time.sleep(0.25)
         ctx.kaze_msg(["dnd-off"])
         same_sum = ctx.tag("d01same")
         same_body = "Action card probe"
@@ -180,16 +184,20 @@ def _case_d01(ctx: SuiteContext) -> None:
         spy.stop()
         _clear_notifs(ctx)
         ctx.guest_exec(f"rm -f {shlex.quote(state_f)} {shlex.quote(ready_f)}", timeout=4.0)
+        ctx.restore_config(snap)
 
 
 def _case_d02(ctx: SuiteContext) -> None:
     ensure_daemon(ctx)
+    snap = ctx.snapshot_config()
     ctx.kaze_msg(["dnd-off"])
     _clear_notifs(ctx)
     bidi = (FIXTURES_DIR / "unicode_bidi.txt").read_text(encoding="utf-8").strip()
     tofu_txt = (FIXTURES_DIR / "tofu_ref.txt").read_text(encoding="utf-8").strip()
     tag = ctx.tag("d02")
     try:
+        ctx.kaze_msg(["layout-set", "omarchy"])
+        time.sleep(0.25)
         p_before = tmp_cap(ctx, "d02_before")
         ctx.visual.capture(p_before)
 
@@ -264,13 +272,17 @@ def _case_d02(ctx: SuiteContext) -> None:
             raise AssertionError("Unicode/RTL per-script tofu_check failed: " + "; ".join(failures))
     finally:
         _clear_notifs(ctx)
+        ctx.restore_config(snap)
 
 
 def _case_d03(ctx: SuiteContext) -> None:
     ensure_daemon(ctx)
+    snap = ctx.snapshot_config()
     ctx.kaze_msg(["dnd-off"])
     _clear_notifs(ctx)
     try:
+        ctx.kaze_msg(["layout-set", "omarchy"])
+        time.sleep(0.25)
         t1 = ctx.tag("d03a")
         r1 = guest_dbus_rpc(ctx, "notify", {"replaces_id": 0, "summary": t1, "body": "Initial card", "expire_timeout": 15000})
         nid = r1["id"]
@@ -292,13 +304,17 @@ def _case_d03(ctx: SuiteContext) -> None:
             raise AssertionError("Notification card pixels did not update in place on replaces_id")
     finally:
         _clear_notifs(ctx)
+        ctx.restore_config(snap)
 
 
 def _case_d04(ctx: SuiteContext) -> None:
     ensure_daemon(ctx)
+    snap = ctx.snapshot_config()
     orig_dnd = ctx.kaze_msg(["dnd-status"]).stdout.strip().lower()
     _clear_notifs(ctx)
     try:
+        ctx.kaze_msg(["layout-set", "omarchy"])
+        time.sleep(0.25)
         ctx.kaze_msg(["dnd-on"])
         for urg in (0, 1):
             guest_dbus_rpc(
@@ -329,14 +345,18 @@ def _case_d04(ctx: SuiteContext) -> None:
     finally:
         _clear_notifs(ctx)
         ctx.kaze_msg(["dnd-on" if "on" in orig_dnd else "dnd-off"])
+        ctx.restore_config(snap)
 
 
 def _case_d05(ctx: SuiteContext) -> None:
     pid = ensure_daemon(ctx)
+    snap = ctx.snapshot_config()
     ctx.kaze_msg(["dnd-off"])
     _clear_notifs(ctx)
     m0 = ctx.proc.proc_metrics(pid)
     try:
+        ctx.kaze_msg(["layout-set", "omarchy"])
+        time.sleep(0.25)
         burst_py = f"""
 import os, sys, time
 sys.path.insert(0, os.path.expanduser("~/kaze-dots/tests/blind_all"))
@@ -366,6 +386,7 @@ c.close()
             raise AssertionError(msg)
     finally:
         _clear_notifs(ctx)
+        ctx.restore_config(snap)
 
 
 def _case_d06(ctx: SuiteContext) -> None:
@@ -375,7 +396,10 @@ def _case_d06(ctx: SuiteContext) -> None:
     state_f = f"/tmp/kaze-d06-spy-{ctx.session_nonce}.json"
     ready_f = f"/tmp/kaze-d06-spy-{ctx.session_nonce}.ready"
     spy = _start_notify_signal_spy(ctx, state_f, ready_f)
+    snap = ctx.snapshot_config()
     try:
+        ctx.kaze_msg(["layout-set", "omarchy"])
+        time.sleep(0.25)
         same_sum = ctx.tag("d06same")
         same_body = "Left click runs action"
         r0 = guest_dbus_rpc(ctx, "notify", {"summary": same_sum, "body": same_body, "expire_timeout": 10000})
@@ -422,6 +446,7 @@ def _case_d06(ctx: SuiteContext) -> None:
         spy.stop()
         _clear_notifs(ctx)
         ctx.guest_exec(f"rm -f {shlex.quote(state_f)} {shlex.quote(ready_f)}", timeout=4.0)
+        ctx.restore_config(snap)
 
 
 def _case_d07(ctx: SuiteContext) -> None:

@@ -42,7 +42,7 @@ hl.config({
 
     group = {
         groupbar = {
-            font_family = cfg.font or "JetBrainsMono Nerd Font",
+            font_family = cfg.font or "CaskaydiaCove Nerd Font",
             font_size = 11,
             height = 18,
             indicator_height = 2,

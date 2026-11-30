@@ -2,13 +2,14 @@
 
 `kaze-shell msg --help` lists the IPC commands without connecting to the shell.
 
-- `kaze-shell msg locale-set vi` (or `en`) changes the running shell's language and
-  survives unrelated settings reloads. Set `[general].locale` for future sessions.
-  `locale-status` and `inspect` show the live locale.
+- The shell, lock screen, and greeter use English regardless of the system locale.
+  The shell ignores legacy `[general].locale` settings without rewriting user files.
+  `locale-status` and `inspect` report `en`. App names, media metadata, notifications,
+  and user input retain their original Unicode text.
 - In the launcher, `Ctrl+G` (also `Tab`) switches between list and grid. Start a
-  query with `=` for arithmetic or a unit conversion (`= 10 km to mi`), `:smile`
-  or `/emoji` for emoji, `/pan` for shell panels, or `/wall` for wallpaper files.
-  Enter activates the selected result or copies the calculator result or emoji.
+  query with `=` for arithmetic or a unit conversion (`= 10 km to mi`), `/pan` for
+  shell panels, or `/wall` for wallpaper files. Enter activates the selected result
+  or copies the calculator result. Legacy `emoji` provider entries are ignored.
 - In `dmenu`, `Ctrl+A` selects the filter text, `Ctrl+C` copies it, and `Ctrl+V`
   pastes the current clipboard. Home/End move the caret when editing; Delete and
   Backspace remove whole characters, including joined emoji. Escape cancels.

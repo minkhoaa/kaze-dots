@@ -1,31 +1,35 @@
 use super::{
-    fields::{local, Caption, Field, PAGES},
+    fields::{Field, PAGES},
     SettingsView,
 };
+use kaze_core::I18nKey::*;
 use kaze_core::{
     surface::{TextAlign, SETTINGS_SURFACE},
-    AppState, Color, HitTarget, KeyboardMode, Locale, PaintCmd, Rect, SurfaceSpec, TextInputState,
+    t,
+    ui::{self, Control, M3Theme, Segment},
+    AppState, Color, FontWeight, HitTarget, I18nKey, IconKind, KeyboardMode, PaintCmd, Rect,
+    SurfaceSpec, TextInputState,
 };
 use toml::Value;
 
-struct Ui {
+struct Ui<'a> {
     spec: SurfaceSpec,
+    theme: M3Theme<'a>,
     accent: Color,
     on_accent: Color,
     fg: Color,
     muted: Color,
     panel: Color,
     row: Color,
-    border: Color,
     error: Color,
-    locale: Locale,
     font_scale: f32,
 }
 
-impl Ui {
-    fn new(view: &SettingsView, state: &AppState) -> Self {
+impl<'a> Ui<'a> {
+    fn new(view: &SettingsView, state: &'a AppState) -> Self {
         let colors = state.palette.for_mode(state.theme_mode);
         Self {
+            theme: M3Theme::from_state(state),
             spec: SurfaceSpec {
                 id: SETTINGS_SURFACE.into(),
                 namespace: SETTINGS_SURFACE.into(),
@@ -46,23 +50,17 @@ impl Ui {
                 animating: false,
                 input_regions: None,
                 ime_cursor_rect: None,
-                track_pointer_motion: false,
+                track_pointer_motion: true,
             },
             accent: colors.primary_color(),
             on_accent: colors.on_primary_color(),
             fg: colors.on_surface_color(),
             muted: colors.on_surface_variant_color(),
             panel: colors.surface_container_color(),
-            row: colors.surface_variant_color(),
-            border: colors.outline_variant_color(),
+            row: colors.surface_container_high_color(),
             error: colors.error_color(),
-            locale: state.locale,
             font_scale: state.effective_font_scale,
         }
-    }
-
-    fn translate(&self, label: Caption) -> &'static str {
-        local(self.locale, label)
     }
 
     fn rect(&mut self, rect: Rect, color: Color, radius: f32) {
@@ -84,35 +82,14 @@ impl Ui {
         bold: bool,
         align: TextAlign,
     ) {
-        let mut text = text.into();
-        // Keep the common ASCII-only settings view on the same cheap path as the bar.
-        if text.is_ascii() {
-            let max = (rect.w / (size * self.font_scale * 0.70)).floor() as usize;
-            if text.len() > max {
-                text.truncate(max.saturating_sub(3));
-                if max >= 3 {
-                    text.push_str("...");
-                }
-            }
-            self.spec.commands.push(PaintCmd::Text {
-                rect,
-                text,
-                color,
-                size,
-                bold,
-                align,
-            });
+        let weight = if bold {
+            FontWeight::Bold
         } else {
-            self.spec.commands.push(PaintCmd::RichText {
-                rect,
-                text,
-                color,
-                size,
-                bold,
-                align,
-                max_lines: 1,
-            });
-        }
+            FontWeight::Regular
+        };
+        self.spec
+            .commands
+            .push(ui::label(rect, text, color, size, weight, align));
     }
 
     fn hit(&mut self, rect: Rect, id: impl Into<String>) {
@@ -128,7 +105,7 @@ impl Ui {
         } else {
             (self.row, self.fg)
         };
-        self.rect(rect, bg, 7.0);
+        self.rect(rect, bg, rect.h * 0.5);
         self.text(
             Rect::new(rect.x + 4.0, rect.y, rect.w - 8.0, rect.h),
             text,
@@ -140,8 +117,8 @@ impl Ui {
         self.hit(rect, id);
     }
 
-    fn input(&mut self, rect: Rect, input: &TextInputState, placeholder: Caption, focused: bool) {
-        self.rect(rect, self.panel, 8.0);
+    fn input(&mut self, rect: Rect, input: &TextInputState, placeholder: I18nKey, focused: bool) {
+        self.rect(rect, self.row, rect.h * 0.5);
         let area = Rect::new(rect.x + 10.0, rect.y, rect.w - 20.0, rect.h);
         if focused {
             self.spec.ime_cursor_rect = Some(Rect::new(area.x, rect.y + rect.h, area.w, 1.0));
@@ -149,7 +126,7 @@ impl Ui {
         if input.text.is_empty() && input.preedit.is_empty() {
             self.text(
                 area,
-                self.translate(placeholder),
+                t(placeholder),
                 self.muted,
                 14.0,
                 false,
@@ -163,7 +140,7 @@ impl Ui {
             preedit: input.preedit.clone(),
             cursor_byte: input.cursor,
             selection: focused.then(|| input.selection_range()).flatten(),
-            placeholder: self.translate(placeholder).into(),
+            placeholder: t(placeholder).into(),
             password_mode: false,
             color: self.fg,
             preedit_color: self.accent,
@@ -174,7 +151,7 @@ impl Ui {
     }
 
     fn field(&mut self, rect: Rect, index: usize, field: &Field, value: &Value, result: bool) {
-        self.rect(rect, self.panel, 8.0);
+        self.rect(rect, self.panel, 16.0);
         let left = rect.x + 11.0;
         let button_width = 74.0 * self.font_scale.max(1.0);
         let label_width = if result {
@@ -184,7 +161,7 @@ impl Ui {
         };
         self.text(
             Rect::new(left, rect.y + 1.0, label_width, rect.h * 0.54),
-            field.title(self.locale),
+            field.title(),
             self.fg,
             14.0,
             true,
@@ -207,7 +184,7 @@ impl Ui {
                 34.0,
             ),
             format!("settings:reset:{index}"),
-            self.translate(("Reset", "Đặt lại")),
+            t(SettingsReset),
             false,
         );
         if result {
@@ -222,21 +199,15 @@ impl Ui {
                 .as_float()
                 .or_else(|| value.as_integer().map(|n| n as f64))
                 .unwrap_or(min);
-            let track = Rect::new(control.x + 3.0, control.y + 20.0, control.w - 6.0, 4.0);
             let position = ((number - min) / (max - min)).clamp(0.0, 1.0) as f32;
-            let dx = track.w * position;
-            self.rect(track, self.border, 2.0);
-            self.rect(
-                Rect::new(track.x, track.y, dx.max(1.0), track.h),
+            let track = Rect::new(control.x, control.y + 15.0, control.w, 17.0);
+            ui::slider_track(
+                &mut self.spec.commands,
+                track,
+                position,
                 self.accent,
-                2.0,
+                self.row,
             );
-            self.spec.commands.push(PaintCmd::Circle {
-                cx: track.x + dx,
-                cy: track.y + 2.0,
-                radius: 6.0,
-                fill: self.accent,
-            });
             self.text(
                 Rect::new(control.x, control.y - 3.0, control.w, 16.0),
                 format!("{number:.2}"),
@@ -246,14 +217,70 @@ impl Ui {
                 TextAlign::Center,
             );
             self.hit(control, format!("settings:slider:{index}"));
+        } else if let Some(enabled) = value.as_bool() {
+            let id = format!("settings:field:{index}");
+            let switch = Rect::new(
+                control.x + (control.w - 46.0).max(0.0),
+                control.y + 4.0,
+                control.w.min(46.0),
+                26.0,
+            );
+            ui::expressive_switch(
+                &mut self.spec.commands,
+                &mut self.spec.hit_targets,
+                Control {
+                    rect: switch,
+                    id: &id,
+                },
+                if enabled { 1.0 } else { 0.0 },
+                0.0,
+                self.theme,
+            );
+            self.text(
+                Rect::new(control.x, control.y, (control.w - 50.0).max(0.0), control.h),
+                t(if enabled { StateOn } else { StateOff }),
+                self.muted,
+                12.0,
+                false,
+                TextAlign::Center,
+            );
+        } else if matches!(field.key.as_slice(), [a, b] if matches!((a.as_str(), b.as_str()), ("layout", "preset") | ("theme", "mode") | ("control_center", "sidebar_mode")))
+            && control.w >= field.choices().len() as f32 * 43.0
+        {
+            let choices = field.choices();
+            let part = control.w / choices.len() as f32;
+            for (i, choice) in choices.iter().enumerate() {
+                let id = format!("settings:choice:{index}:{i}");
+                let rect = Rect::new(
+                    control.x + i as f32 * part,
+                    control.y + 2.0,
+                    part - 2.0,
+                    control.h - 4.0,
+                );
+                let active = if value.as_str() == Some(choice) {
+                    1.0
+                } else {
+                    0.0
+                };
+                ui::segmented_button(
+                    &mut self.spec.commands,
+                    &mut self.spec.hit_targets,
+                    Segment {
+                        control: Control { rect, id: &id },
+                        first: i == 0,
+                        last: i + 1 == choices.len(),
+                        active,
+                        label: choice,
+                        icon: None,
+                    },
+                    0.0,
+                    self.theme,
+                );
+            }
         } else {
             let summary = match value {
-                Value::Boolean(true) => self.translate(("On", "Bật")).into(),
-                Value::Boolean(false) => self.translate(("Off", "Tắt")).into(),
                 Value::Array(values) => format!("{}  >", values.len()),
-                Value::String(text) if text.is_empty() => self
-                    .translate(("Auto / unset", "Tự động / chưa đặt"))
-                    .into(),
+                Value::String(text) if text.is_empty() => t(SettingsAuto).into(),
                 Value::String(text) => text.clone(),
                 value => value.to_string(),
             };
@@ -279,23 +306,53 @@ impl SettingsView {
         ui.rect(Rect::new(0.0, 0.0, side, h), ui.panel, 0.0);
         ui.text(
             Rect::new(18.0, 12.0, side - 30.0, 43.0),
-            ui.translate(("Kaze Settings", "Cài đặt Kaze")),
+            t(SettingsTitle),
             ui.fg,
             22.0,
             true,
             TextAlign::Left,
         );
         let nav_h = ((h - 75.0) / PAGES.len() as f32).clamp(23.0, 43.0);
+        let selected_y = 60.0 + self.page as f32 * nav_h;
+        self.sidebar.set_target(selected_y);
+        if self.spec.is_none() {
+            self.sidebar.snap(selected_y);
+        }
+        if !searching {
+            ui.rect(
+                Rect::new(9.0, self.sidebar.value, side - 18.0, nav_h - 3.0),
+                ui.theme.colors.primary_container_color(),
+                20.0,
+            );
+        }
+        ui.spec.animating = !searching && !self.sidebar.is_settled();
         for (index, page) in PAGES.iter().enumerate() {
             let selected = index == self.page && !searching;
             let r = Rect::new(9.0, 60.0 + index as f32 * nav_h, side - 18.0, nav_h - 3.0);
-            if selected {
-                ui.rect(r, ui.accent, 7.0);
-            }
+            let icon = match page.id {
+                "appearance" => IconKind::ThemeMode,
+                "wallpaper" => IconKind::Photo,
+                "bars" => IconKind::Layout,
+                "island" => IconKind::Sliders,
+                "dock" => IconKind::Windows,
+                "canvas" => IconKind::Grid,
+                "notifications" => IconKind::Bell,
+                "launcher" => IconKind::Search,
+                "display" => IconKind::Display,
+                "idle" => IconKind::Lock,
+                "services" => IconKind::Shield,
+                _ => IconKind::Settings,
+            };
+            ui.spec.commands.push(ui::icon(
+                Rect::new(r.x + 8.0, r.y + (r.h - 16.0) * 0.5, 16.0, 16.0),
+                icon,
+                if selected { ui.accent } else { ui.muted },
+                selected,
+            ));
             ui.text(
-                Rect::new(r.x + 9.0, r.y, r.w - 18.0, r.h),
-                ui.translate(page.title),
-                if selected { ui.on_accent } else { ui.fg },
+                Rect::new(r.x + 31.0, r.y, r.w - 38.0, r.h),
+                t(page.title),
+                if selected { ui.accent } else { ui.fg },
                 12.5,
                 selected,
                 TextAlign::Left,
@@ -306,41 +363,39 @@ impl SettingsView {
         ui.input(
             search,
             &self.query,
-            ("Search settings (Ctrl+F)", "Tìm cài đặt (Ctrl+F)"),
+            SettingsSearch,
             self.search && self.edit.is_none(),
         );
         ui.hit(search, "settings:search");
         if self.can_undo || self.pending.is_some() {
             ui.button(
-                Rect::new(w - 176.0, 15.0, 114.0, 36.0),
+                Rect::new(w - 174.0, 15.0, 114.0, 36.0),
                 "settings:undo",
-                ui.translate(("Undo last change", "Hoàn tác")),
+                t(SettingsUndo),
                 false,
             );
         }
         ui.button(
-            Rect::new(w - 53.0, 15.0, 36.0, 36.0),
+            Rect::new(w - 52.0, 15.0, 36.0, 36.0),
             "settings:close",
             "X",
             false,
         );
         let page = &PAGES[self.page];
         let title = if self.show_images {
-            ui.translate(("Wallpaper library", "Thư viện hình nền"))
-                .into()
+            t(SettingsWallpaperLibrary).into()
         } else if self.show_plugins {
-            ui.translate(("Plugin Manager", "Quản lý plugin")).into()
+            t(SettingsPluginManager).into()
         } else if self.details {
-            ui.translate(("Warnings and diagnostics", "Cảnh báo và chẩn đoán"))
-                .into()
+            t(SettingsWarningsAndDiagnostics).into()
         } else if let Some(items) = &self.items {
-            items.field.title(ui.locale)
+            items.field.title()
         } else if searching {
-            ui.translate(("Search results", "Kết quả tìm kiếm")).into()
+            t(SettingsSearchResults).into()
         } else if self.focus.is_empty() {
-            ui.translate(page.title).into()
+            t(page.title).into()
         } else {
-            format!("{} / {}", ui.translate(page.title), self.focus.join(" / "))
+            format!("{} / {}", t(page.title), self.focus.join(" / "))
         };
         ui.text(
             Rect::new(x, 59.0, content_w - 5.0, 36.0),
@@ -376,7 +431,7 @@ impl SettingsView {
             ui.button(
                 Rect::new(x, y, 91.0, 32.0),
                 "settings:back",
-                ui.translate(("< Back", "< Quay lại")),
+                t(SettingsBack),
                 false,
             );
             if self
@@ -388,7 +443,7 @@ impl SettingsView {
                 ui.button(
                     Rect::new(x + 100.0, y, 108.0, 32.0),
                     "settings:list-add",
-                    ui.translate(("+ Add item", "+ Thêm mục")),
+                    t(SettingsAddItem),
                     true,
                 );
             }
@@ -402,28 +457,19 @@ impl SettingsView {
             && self.edit.is_none()
             && self.focus.is_empty()
         {
-            let actions: &[(&str, Caption)] = match page.id {
+            let actions: &[(&str, I18nKey)] = match page.id {
                 "wallpaper" => &[
-                    ("settings:library", ("Browse wallpapers", "Chọn hình nền")),
-                    (
-                        "settings:overview",
-                        ("Toggle backdrop", "Bật/tắt phông nền"),
-                    ),
+                    ("settings:library", SettingsBrowseWallpapers),
+                    ("settings:overview", SettingsToggleBackdrop),
                 ],
-                "canvas" => &[(
-                    "settings:canvas",
-                    ("Toggle edit mode", "Bật/tắt sửa bố cục"),
-                )],
-                "display" => &[("settings:display", ("Manage displays", "Quản lý màn hình"))],
-                "services" => &[(
-                    "settings:calendar",
-                    ("Test calendar sync", "Thử đồng bộ lịch"),
-                )],
-                "idle" => &[("settings:session", ("Session menu", "Tùy chọn phiên"))],
+                "canvas" => &[("settings:canvas", SettingsToggleEditMode)],
+                "display" => &[("settings:display", SettingsManageDisplays)],
+                "services" => &[("settings:calendar", SettingsCalendarSync)],
+                "idle" => &[("settings:session", SettingsSessionMenu)],
                 "system" => &[
-                    ("settings:plugins", ("Plugin Manager", "Quản lý plugin")),
-                    ("settings:greeter", ("Sync greeter", "Đồng bộ đăng nhập")),
-                    ("settings:details", ("Diagnostics", "Chẩn đoán")),
+                    ("settings:plugins", SettingsPluginManager),
+                    ("settings:greeter", SettingsSyncGreeter),
+                    ("settings:details", SettingsDiagnostics),
                 ],
                 _ => &[],
             };
@@ -432,7 +478,7 @@ impl SettingsView {
                 ui.button(
                     Rect::new(x + index as f32 * button_w, y, button_w - 8.0, 32.0),
                     *id,
-                    ui.translate(*title),
+                    t(*title),
                     false,
                 );
             }
@@ -459,7 +505,7 @@ impl SettingsView {
                     .filter(|name| *name != "kaze-share")
                     .map(|name| state.monitor_id(name))
                     .collect::<Vec<_>>()
-                    .join(" · ");
+                    .join(" / ");
                 ui.text(
                     Rect::new(x, y, content_w, 24.0),
                     monitors,
@@ -472,11 +518,7 @@ impl SettingsView {
             }
             if page.id == "services" {
                 for source in state.calendar.sources.iter().take(3) {
-                    let status = if source.ok {
-                        "OK"
-                    } else {
-                        ui.translate(("Failed", "Lỗi"))
-                    };
+                    let status = if source.ok { "OK" } else { t(SettingsFailed) };
                     ui.text(
                         Rect::new(x, y, content_w, 23.0),
                         format!("{}: {status}", source.name),
@@ -489,9 +531,9 @@ impl SettingsView {
                 }
             }
             if page.id == "island" {
-                let active = state.active_live_activity_ids().join(" · ");
+                let active = state.active_live_activity_ids().join(", ");
                 if !active.is_empty() {
-                    let label = ui.translate(("Live activities", "Hoạt động trực tiếp"));
+                    let label = t(SettingsLiveActivities);
                     ui.text(
                         Rect::new(x, y, content_w, 28.0),
                         format!("{label}: {active}"),
@@ -535,11 +577,7 @@ impl SettingsView {
                 ui.error.with_opacity(0.13),
                 5.0,
             );
-            let warning = format!(
-                "{} ({})",
-                ui.translate(("Warnings", "Cảnh báo")),
-                self.warnings.len()
-            );
+            let warning = format!("{} ({})", t(SettingsWarnings), self.warnings.len());
             ui.text(
                 Rect::new(x + 10.0, y, content_w - 190.0, 34.0),
                 warning,
@@ -551,13 +589,13 @@ impl SettingsView {
             ui.button(
                 Rect::new(x + content_w - 165.0, y + 3.0, 75.0, 28.0),
                 "settings:details",
-                ui.translate(("Details", "Chi tiết")),
+                t(SettingsDetails),
                 false,
             );
             ui.button(
                 Rect::new(x + content_w - 84.0, y + 3.0, 75.0, 28.0),
                 "settings:retry",
-                ui.translate(("Retry", "Thử lại")),
+                t(SettingsRetry),
                 false,
             );
             y += 42.0;
@@ -568,24 +606,24 @@ impl SettingsView {
         if let Some(editor) = &self.edit {
             ui.text(
                 Rect::new(x, y, content_w, row_h),
-                editor.field.title(ui.locale),
+                editor.field.title(),
                 ui.fg,
                 17.0,
                 true,
                 TextAlign::Left,
             );
             let input = Rect::new(x, y + row_h, content_w, 44.0);
-            ui.input(input, &editor.input, ("Enter value", "Nhập giá trị"), true);
+            ui.input(input, &editor.input, SettingsEnterValue, true);
             ui.button(
                 Rect::new(x, input.y + 53.0, 94.0, 35.0),
                 "settings:save",
-                ui.translate(("Save", "Lưu")),
+                t(SettingsSave),
                 true,
             );
             ui.button(
                 Rect::new(x + 103.0, input.y + 53.0, 94.0, 35.0),
                 "settings:cancel",
-                ui.translate(("Cancel", "Hủy")),
+                t(SettingsCancel),
                 false,
             );
             if editor.field.color() {
@@ -648,7 +686,7 @@ impl SettingsView {
             if self.images.is_empty() {
                 ui.text(
                     Rect::new(x, y, content_w, 37.0),
-                    ui.translate(("No wallpaper previews available", "Chưa có ảnh xem trước")),
+                    t(SettingsNoWallpaperPreviews),
                     ui.muted,
                     13.0,
                     false,
@@ -687,7 +725,7 @@ impl SettingsView {
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
-                    format!("{status} · perms: {perms}")
+                    format!("{status} - perms: {perms}")
                 };
                 let needs_grant = !plugin.permissions.is_subset(&plugin.granted);
                 let mut right = x + content_w;
@@ -696,7 +734,7 @@ impl SettingsView {
                 ui.button(
                     Rect::new(right, at, remove_w, 34.0),
                     format!("settings:plugin:remove:{id}"),
-                    ui.translate(("Remove", "Gỡ bỏ")),
+                    t(SettingsRemove),
                     false,
                 );
                 right -= 6.0;
@@ -705,7 +743,7 @@ impl SettingsView {
                 ui.button(
                     Rect::new(right, at, reload_w, 34.0),
                     format!("settings:plugin:reload:{id}"),
-                    ui.translate(("Reload", "Tải lại")),
+                    t(SettingsReload),
                     false,
                 );
                 right -= 6.0;
@@ -714,25 +752,25 @@ impl SettingsView {
                 ui.button(
                     Rect::new(right, at, toggle_w, 34.0),
                     format!("settings:plugin:{verb}:{id}"),
-                    if verb == "enable" {
-                        ui.translate(("Enable", "Bật"))
+                    t(if verb == "enable" {
+                        SettingsEnable
                     } else {
-                        ui.translate(("Disable", "Tắt"))
-                    },
+                        SettingsDisable
+                    }),
                     false,
                 );
                 if needs_grant {
                     right -= 6.0;
                     let (label, grant_w) = if verb == "enable" {
-                        (("Grant & Enable", "Cấp & Bật"), 132.0)
+                        (SettingsGrantAndEnable, 132.0)
                     } else {
-                        (("Grant", "Cấp quyền"), 82.0)
+                        (SettingsGrant, 82.0)
                     };
                     right -= grant_w;
                     ui.button(
                         Rect::new(right, at, grant_w, 34.0),
                         format!("settings:plugin:grant:{id}"),
-                        ui.translate(label),
+                        t(label),
                         true,
                     );
                 }
@@ -757,7 +795,7 @@ impl SettingsView {
             if self.plugin_count == 0 {
                 ui.text(
                     Rect::new(x, y, content_w, 33.0),
-                    ui.translate(("No plugins installed", "Chưa cài plugin")),
+                    t(SettingsNoPlugins),
                     ui.muted,
                     13.0,
                     false,
@@ -774,7 +812,7 @@ impl SettingsView {
                 true,
                 TextAlign::Left,
             );
-            let caps = compositor_capabilities(state, ui.locale);
+            let caps = compositor_capabilities(state);
             ui.spec.commands.push(PaintCmd::RichText {
                 rect: Rect::new(x, y + 21.0, content_w, 28.0),
                 text: caps,
@@ -788,10 +826,7 @@ impl SettingsView {
             if self.warnings.is_empty() && self.diagnostics.is_empty() {
                 ui.text(
                     Rect::new(x, y, content_w, 34.0),
-                    ui.translate((
-                        "No config or template warnings",
-                        "Không có cảnh báo cấu hình hoặc mẫu",
-                    )),
+                    t(SettingsNoWarnings),
                     ui.muted,
                     13.0,
                     false,
@@ -895,7 +930,7 @@ impl SettingsView {
             if self.count() == 0 {
                 ui.text(
                     Rect::new(x, y, content_w, 38.0),
-                    ui.translate(("No matching settings", "Không có cài đặt phù hợp")),
+                    t(SettingsNoMatches),
                     ui.muted,
                     13.0,
                     false,
@@ -905,10 +940,7 @@ impl SettingsView {
         }
         ui.text(
             Rect::new(x, h - 31.0, content_w, 26.0),
-            ui.translate((
-                "Reset inherits config.toml or the default value. Changes go to settings.toml.",
-                "Đặt lại dùng config.toml hoặc mặc định. Thay đổi lưu trong settings.toml.",
-            )),
+            t(SettingsStorageHint),
             ui.muted,
             10.5,
             false,
@@ -918,6 +950,15 @@ impl SettingsView {
             Rect::new(x, 98.0, content_w, (h - 98.0).max(1.0)),
             "settings:scroll",
         );
+        if let Some(hit) = self
+            .hovered
+            .as_deref()
+            .and_then(|id| ui.spec.hit_targets.iter().find(|hit| hit.id == id))
+        {
+            ui.spec
+                .commands
+                .push(ui::state_layer(hit.rect, 12.0, ui.fg, 1.0));
+        }
         self.spec = Some(ui.spec);
     }
 }
@@ -941,15 +982,15 @@ fn compositor_status(state: &AppState) -> String {
     use kaze_core::compositor::CompositorKind::*;
     let name = compositor_name(state.compositor);
     if state.compositor_connected {
-        format!("Wayland · {name} IPC connected")
+        format!("Wayland - {name} IPC connected")
     } else if matches!(state.compositor, Hyprland | Niri | Sway | Scroll | Umbriel) {
-        format!("Wayland · {name} (IPC disconnected)")
+        format!("Wayland - {name} (IPC disconnected)")
     } else {
-        format!("Wayland · {name}")
+        format!("Wayland - {name}")
     }
 }
 
-fn compositor_capabilities(state: &AppState, locale: Locale) -> String {
+fn compositor_capabilities(state: &AppState) -> String {
     let c = &state.capabilities;
     let list: Vec<&str> = [
         (c.workspaces, "workspaces"),
@@ -969,12 +1010,9 @@ fn compositor_capabilities(state: &AppState, locale: Locale) -> String {
     .into_iter()
     .filter_map(|(enabled, name)| enabled.then_some(name))
     .collect();
-    let label = local(locale, ("Capabilities", "Khả năng"));
+    let label = t(SettingsCapabilities);
     if list.is_empty() {
-        format!(
-            "{label}: {}",
-            local(locale, ("basic Wayland", "Wayland cơ bản"))
-        )
+        format!("{label}: {}", t(SettingsBasicWayland))
     } else {
         format!("{label}: {}", list.join(", "))
     }

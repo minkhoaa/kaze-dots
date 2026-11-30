@@ -174,7 +174,9 @@ def _case_g03(ctx: SuiteContext) -> None:
         rec_proc.stop()
         disp_proc.stop()
         ctx.in_session("kaze-display stop-present >/dev/null 2>&1 || true", timeout=4.0)
-        time.sleep(0.5)
+        ctx.kaze_msg(["notify-clear"])
+        ctx.kaze_msg(["island-clear", "all"])
+        time.sleep(0.7)
 
         # Avoid HH:MM clock minute rollover during the 2.0s static check
         sec_in_min = time.time() % 60.0

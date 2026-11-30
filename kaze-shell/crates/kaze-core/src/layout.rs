@@ -94,10 +94,7 @@ impl LayoutPreset {
     /// Corner radius shared by overlays (Control Center, OSD, Notify, Launcher)
     /// so every shell surface stays visually cohesive with the active preset.
     pub const fn overlay_corner_radius(self) -> f32 {
-        match self {
-            Self::Omarchy | Self::Swiss | Self::Ghost => 0.0,
-            Self::Island => 14.0,
-        }
+        20.0
     }
 
     pub const fn overlay_border_width(self) -> f32 {

@@ -1,11 +1,14 @@
 use kaze_core::{
-    greeter::GreeterColors, ClockTime, Color, PaintCmd, Rect, TextAlign, TextInputState,
+    greeter::GreeterColors,
+    ui::{self, M3Theme, ShapeScale},
+    ClockTime, Color, CornerRadii, FontWeight, PaintCmd, PaletteColors, Rect, TextAlign,
+    TextInputState,
 };
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub fn mask_password_bullets(input: &str) -> String {
-    "•".repeat(input.graphemes(true).count())
+pub fn mask_password(input: &str) -> String {
+    "*".repeat(input.graphemes(true).count())
 }
 
 pub struct AuthView<'a> {
@@ -31,40 +34,69 @@ pub fn paint_auth(commands: &mut Vec<PaintCmd>, view: AuthView<'_>) -> Rect {
     let accent = to(&view.colors.accent, Color::rgba(122, 162, 247, 255));
     let card_color = to(&view.colors.surface_container, Color::rgba(22, 22, 30, 255));
     let error = to(&view.colors.error, Color::rgba(243, 139, 168, 255));
-    commands.push(PaintCmd::Text {
-        rect: Rect::new(0.0, (view.height * 0.16).max(40.0), view.width, 88.0),
+    let clock_y = (view.height * 0.13).max(12.0);
+    commands.push(PaintCmd::TabularText {
+        rect: Rect::new(0.0, clock_y, view.width, 96.0),
         text: view.clock.format_hh_mm(),
         color: foreground,
-        size: 72.0,
+        size: 84.0,
         bold: true,
         align: TextAlign::Center,
     });
-    let card_w = 380.0_f32.min((view.width - 48.0).max(260.0));
+    let (year, month, day) = ClockTime::local_ymd();
+    commands.push(ui::label(
+        Rect::new(0.0, clock_y + 90.0, view.width, 27.0),
+        format!("{year:04}-{month:02}-{day:02}"),
+        muted,
+        16.0,
+        FontWeight::Medium,
+        TextAlign::Center,
+    ));
+    let card_w = 380.0_f32.min((view.width - 32.0).max(200.0));
     let card = Rect::new(
         (view.width - card_w) * 0.5 + view.dx,
-        (view.height - 250.0) * 0.52,
+        ((view.height - 250.0) * 0.52)
+            .max(clock_y + 122.0)
+            .min((view.height - 252.0).max(0.0)),
         card_w,
         250.0,
     );
-    commands.push(PaintCmd::RoundedRect {
-        rect: card,
-        radius: view.corner_radius,
-        fill: Some(card_color.with_opacity(0.90)),
-        stroke: Some(if view.error {
-            error
-        } else {
-            muted.with_opacity(0.23)
-        }),
-        stroke_width: 1.5,
-    });
+    let palette = PaletteColors {
+        surface_container_low: view.colors.surface_container.clone(),
+        on_surface: view.colors.on_surface.clone(),
+        outline_variant: view.colors.on_surface_variant.clone(),
+        ..PaletteColors::default()
+    };
+    ui::panel_shell(
+        commands,
+        card,
+        CornerRadii::uniform(view.corner_radius.max(28.0)),
+        M3Theme {
+            colors: &palette,
+            opacity: 0.97,
+            shapes: ShapeScale {
+                panel: 28.0,
+                card: 16.0,
+                tile: 16.0,
+                segmented: 16.0,
+            },
+            high_contrast: false,
+        },
+        true,
+    );
     let avatar = Rect::new(card.x + (card.w - 56.0) * 0.5, card.y + 20.0, 56.0, 56.0);
     if let Some((size, rgba)) = view.avatar {
+        commands.push(PaintCmd::ClipPush {
+            rect: avatar,
+            radii: CornerRadii::uniform(28.0),
+        });
         commands.push(PaintCmd::Image {
             rect: avatar,
             width: *size,
             height: *size,
             rgba_premul: Arc::clone(rgba),
         });
+        commands.push(PaintCmd::ClipPop);
     } else {
         commands.push(PaintCmd::Circle {
             cx: avatar.x + 28.0,
@@ -91,16 +123,16 @@ pub fn paint_auth(commands: &mut Vec<PaintCmd>, view: AuthView<'_>) -> Rect {
         align: TextAlign::Center,
         max_lines: 1,
     });
-    let field = Rect::new(card.x + 24.0, card.y + 128.0, card.w - 48.0, 40.0);
+    let field = Rect::new(card.x + 24.0, card.y + 128.0, card.w - 48.0, 44.0);
     commands.push(PaintCmd::RoundedRect {
         rect: field,
-        radius: 10.0,
-        fill: Some(card_color.with_opacity(0.95)),
-        stroke: Some(accent.with_opacity(0.52)),
-        stroke_width: 1.0,
+        radius: 22.0,
+        fill: Some(card_color.blend_over(foreground, 0.06)),
+        stroke: Some(if view.error { error } else { accent }),
+        stroke_width: 1.5,
     });
     let masked = if view.input.password_mode {
-        mask_password_bullets(&view.input.text)
+        mask_password(&view.input.text)
     } else {
         view.input.text.clone()
     };
@@ -111,7 +143,6 @@ pub fn paint_auth(commands: &mut Vec<PaintCmd>, view: AuthView<'_>) -> Rect {
             .unwrap_or_default()
             .graphemes(true)
             .count()
-            * 3
     } else {
         view.input.cursor
     };

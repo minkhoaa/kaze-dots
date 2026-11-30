@@ -134,6 +134,10 @@ def _wait_osd_region(ctx: BlindContext) -> dict:
 
 
 def test_c03_volume_osd_and_burst_timer(ctx: BlindContext) -> None:
+    _, orig_preset_raw, _ = ctx.proc.kaze_msg("layout-status")
+    orig_preset = orig_preset_raw.strip() or "island"
+    ctx.proc.kaze_msg("layout-set", "omarchy")
+    time.sleep(0.2)
     # Warm up OSD once so baseline memfd reflects steady pool
     subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], check=True, timeout=3)
     subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "0.40"], check=True, timeout=3)
@@ -198,9 +202,13 @@ def test_c03_volume_osd_and_burst_timer(ctx: BlindContext) -> None:
         subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], capture_output=True, timeout=3)
         subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "0.50"], capture_output=True, timeout=3)
         ctx.proc.wait_layer("kaze-osd", present=False, timeout=4.0)
+        ctx.proc.kaze_msg("layout-set", orig_preset)
 
 
 def test_c04_bar_slot_clicks_vol_and_notifications(ctx: BlindContext) -> None:
+    _, orig_preset_raw, _ = ctx.proc.kaze_msg("layout-status")
+    orig_preset = orig_preset_raw.strip() or "island"
+    ctx.proc.kaze_msg("layout-set", "omarchy")
     bar = ctx.proc.wait_layer("kaze-bar-Virtual-1", present=True, timeout=3.0)
     ctx.require(bar is not None, "kaze-bar-Virtual-1 missing")
     region = (bar["x"], bar["y"], bar["w"], bar["h"])
@@ -280,6 +288,7 @@ def test_c04_bar_slot_clicks_vol_and_notifications(ctx: BlindContext) -> None:
         subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], capture_output=True, timeout=3)
         subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "0.50"], capture_output=True, timeout=3)
         ctx.proc.wait_layer("kaze-osd", present=False, timeout=4.0)
+        ctx.proc.kaze_msg("layout-set", orig_preset)
 
 
 TESTS = {

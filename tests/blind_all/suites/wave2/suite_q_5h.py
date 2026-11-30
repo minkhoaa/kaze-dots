@@ -478,10 +478,10 @@ pinned_apps = ["{tag}-a.desktop", "{tag}-b.desktop"]
         if sat > 0.25:
             raise AssertionError(f"Dock icon_saturation=0.0 produced overly saturated mean_saturation={sat:.3f}")
 
-        # Smooth magnification animation then settle
-        ctx.input.move(dock["x"] + dock["w"] // 3, dock["y"] + dock["h"] // 2)
+        dock_hover_y = dock["y"] + dock["h"] - 24
+        ctx.input.move(dock["x"] + dock["w"] // 3, dock_hover_y)
         frames = capture_burst_local(ctx, "q05_mag", count=8, interval_ms=40, region=dbox)
-        ctx.input.move(dock["x"] + (dock["w"] * 2) // 3, dock["y"] + dock["h"] // 2)
+        ctx.input.move(dock["x"] + (dock["w"] * 2) // 3, dock_hover_y)
         frames += capture_burst_local(ctx, "q05_mag2", count=6, interval_ms=40, region=dbox)
         moves = sum(1 for i in range(len(frames) - 1) if ctx.visual.pixel_diff_ratio(frames[i], frames[i + 1]) > 0.0002)
         if moves < 2:
@@ -526,9 +526,10 @@ pinned_apps = ["{tag}-a.desktop", "{tag}-b.desktop"]
 
         # Drag-drop reorder pinned apps & verify persistence across restart
         dock = wait_until(lambda: (find_layers(ctx, "dock") or [None])[0], timeout=4.0, desc="dock visible for reorder")
+        dock_click_y = dock["y"] + dock["h"] - 24
         p_pre = tmp_cap(ctx, "q05_pre_drag")
         ctx.visual.capture(p_pre, region=(dock["x"], dock["y"], dock["w"], dock["h"]))
-        ctx.input.drag(dock["x"] + int(dock["w"] * 0.35), dock["y"] + dock["h"] // 2, dock["x"] + int(dock["w"] * 0.65), dock["y"] + dock["h"] // 2)
+        ctx.input.drag(dock["x"] + int(dock["w"] * 0.35), dock_click_y, dock["x"] + int(dock["w"] * 0.65), dock_click_y)
         time.sleep(0.4)
         p_post = tmp_cap(ctx, "q05_post_drag")
         ctx.visual.capture(p_post, region=(dock["x"], dock["y"], dock["w"], dock["h"]))
@@ -542,7 +543,7 @@ pinned_apps = ["{tag}-a.desktop", "{tag}-b.desktop"]
         # Right-click Desktop Action + memfd release
         m0 = ctx.proc.proc_metrics(ctx.proc.kaze_pid())
         dock = wait_until(lambda: (find_layers(ctx, "dock") or [None])[0], timeout=4.0, desc="dock visible for menu")
-        ctx.input.click(dock["x"] + int(dock["w"] * 0.65), dock["y"] + dock["h"] // 2, button="right")
+        ctx.input.click(dock["x"] + int(dock["w"] * 0.65), dock["y"] + dock["h"] - 24, button="right")
         menu = wait_until(lambda: (find_layers(ctx, "menu", "dock-menu") or [None])[0], timeout=4.0, desc="dock right-click menu")
         ctx.input.click(menu["x"] + menu["w"] // 2, menu["y"] + max(16, int(menu["h"] * 0.3)), button="left")
         time.sleep(0.3)

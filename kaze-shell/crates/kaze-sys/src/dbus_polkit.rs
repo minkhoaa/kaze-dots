@@ -548,7 +548,6 @@ pub async fn run_polkit_task(
 
 async fn register_with_authority(conn: &Connection, authority: &OnceLock<OwnedUniqueName>) -> bool {
     let Some(session_id) = resolve_session_id(conn).await else {
-        eprintln!("kaze-sys: polkit agent skipped — no active logind session_id found");
         return false;
     };
     let subject_details = HashMap::from([("session-id", Value::from(session_id))]);
@@ -572,22 +571,15 @@ async fn register_with_authority(conn: &Connection, authority: &OnceLock<OwnedUn
         }
     };
     let _ = authority.set(owner.clone());
-    match conn
-        .call_method(
-            Some(owner.as_str()),
-            AUTHORITY_PATH,
-            Some(AUTHORITY_IFACE),
-            "RegisterAuthenticationAgent",
-            &(subject, locale, AGENT_OBJECT_PATH),
-        )
-        .await
-    {
-        Ok(_) => true,
-        Err(err) => {
-            eprintln!("kaze-sys: RegisterAuthenticationAgent failed: {err}");
-            false
-        }
-    }
+    conn.call_method(
+        Some(owner.as_str()),
+        AUTHORITY_PATH,
+        Some(AUTHORITY_IFACE),
+        "RegisterAuthenticationAgent",
+        &(subject, locale, AGENT_OBJECT_PATH),
+    )
+    .await
+    .is_ok()
 }
 
 async fn start_helper(
@@ -829,7 +821,7 @@ mod tests {
         );
         assert_eq!(
             parse_helper_line(r"PAM_ERROR_MSG R\303\251essayez\nici"),
-            HelperLine::Error("Réessayez\nici".into())
+            HelperLine::Error("R\u{e9}essayez\nici".into())
         );
         assert_eq!(parse_helper_line("SUCCESS\n"), HelperLine::Success);
         assert_eq!(

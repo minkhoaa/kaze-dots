@@ -33,6 +33,8 @@ pub struct ThemeConfig {
     pub mode: ThemeMode,
     pub palette: String,
     pub palettes_dir: Option<PathBuf>,
+    pub font: String,
+    pub clock_font: String,
 }
 
 impl Default for ThemeConfig {
@@ -41,6 +43,8 @@ impl Default for ThemeConfig {
             mode: ThemeMode::Dark,
             palette: "Kanagawa".to_string(),
             palettes_dir: None,
+            font: "Rubik".to_string(),
+            clock_font: "Rubik".to_string(),
         }
     }
 }
@@ -198,7 +202,7 @@ impl Default for BarConfig {
             background_opacity: 0.94,
             exclusive: true,
             persistent_workspaces: 5,
-            font: "JetBrainsMono Nerd Font".to_string(),
+            font: "CaskaydiaCove Nerd Font".to_string(),
             start_slots: Vec::new(),
             center_slots: Vec::new(),
             end_slots: Self::DEFAULT_END_SLOTS
@@ -516,7 +520,6 @@ impl Default for CornersConfig {
 pub enum LauncherProvider {
     Apps,
     Calculator,
-    Emoji,
     Panels,
     Wallpaper,
 }
@@ -543,7 +546,6 @@ impl Default for LauncherConfig {
             providers: vec![
                 LauncherProvider::Apps,
                 LauncherProvider::Calculator,
-                LauncherProvider::Emoji,
                 LauncherProvider::Panels,
                 LauncherProvider::Wallpaper,
             ],
@@ -775,12 +777,6 @@ impl Default for ThemingConfig {
             firefox: FirefoxThemeConfig::default(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct GeneralConfig {
-    pub locale: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1229,7 +1225,6 @@ pub struct CompositorConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
-    pub general: GeneralConfig,
     pub network: NetworkConfig,
     pub layout: LayoutConfig,
     pub theme: ThemeConfig,
@@ -1398,6 +1393,19 @@ fn parse_dotted_key(dotted_key: &str) -> Result<Vec<String>, String> {
 
 fn parse_config_table(raw: &str) -> Result<toml::Table, toml::de::Error> {
     let mut table = raw.parse::<toml::Table>()?;
+    if let Some(general) = table.get_mut("general").and_then(toml::Value::as_table_mut) {
+        general.remove("locale");
+        if general.is_empty() {
+            table.remove("general");
+        }
+    }
+    if let Some(providers) = table
+        .get_mut("launcher")
+        .and_then(|launcher| launcher.get_mut("providers"))
+        .and_then(toml::Value::as_array_mut)
+    {
+        providers.retain(|provider| provider.as_str() != Some("emoji"));
+    }
     // Normalize each layer before merging so an override can use either spelling.
     if let Some(offline) = table.remove("offline_mode") {
         let network = table
@@ -1694,20 +1702,14 @@ impl Config {
         if !self.bar.background_opacity.is_finite() {
             return Err("bar.background_opacity must be finite".to_string());
         }
-        if !(0.0..=1.0).contains(&self.bar.background_opacity) {
-            eprintln!("kaze-shell: clamping bar.background_opacity to 0..=1");
-            self.bar.background_opacity = self.bar.background_opacity.clamp(0.0, 1.0);
-        }
+        self.bar.background_opacity = self.bar.background_opacity.clamp(0.0, 1.0);
         if !self.bar.corner_radius.is_finite() || self.bar.corner_radius < 0.0 {
             return Err("bar.corner_radius must be finite and >= 0".to_string());
         }
         if !self.bar.border_width.is_finite() || self.bar.border_width < 0.0 {
             return Err("bar.border_width must be finite and >= 0".to_string());
         }
-        if !(1..=20).contains(&self.bar.persistent_workspaces) {
-            eprintln!("kaze-shell: clamping bar.persistent_workspaces to 1..=20");
-            self.bar.persistent_workspaces = self.bar.persistent_workspaces.clamp(1, 20);
-        }
+        self.bar.persistent_workspaces = self.bar.persistent_workspaces.clamp(1, 20);
         if !self.accessibility.font_scale.is_finite()
             || !(0.75..=2.0).contains(&self.accessibility.font_scale)
         {
@@ -1938,12 +1940,18 @@ impl Config {
                 message: "notifications.default_timeout_ms must be > 0".into(),
             });
         }
-        if cfg.bar.font.trim().is_empty() {
-            errors.push(ValidationIssue {
-                severity: ValidationSeverity::Error,
-                path: "bar.font".into(),
-                message: "bar.font must not be empty".into(),
-            });
+        for (path, value) in [
+            ("theme.font", cfg.theme.font.as_str()),
+            ("theme.clock_font", cfg.theme.clock_font.as_str()),
+            ("bar.font", cfg.bar.font.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                errors.push(ValidationIssue {
+                    severity: ValidationSeverity::Error,
+                    path: path.into(),
+                    message: format!("{path} must not be empty"),
+                });
+            }
         }
         if let Some(ref p) = cfg.wallpaper.path {
             if p.as_os_str().is_empty() {

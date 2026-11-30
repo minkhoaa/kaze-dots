@@ -3,10 +3,6 @@
 # Shared helper library for scripts/install.sh.
 # Pure Bash functions designed for standalone unit testing without touching the host.
 
-KAZE_LOG_ACTIVE=false
-KAZE_LOG_FIFO_DIR=""
-KAZE_LOG_TEE_PID=""
-KAZE_LOG_SED_PID=""
 KAZE_SUDO_KEEPALIVE_PID=""
 KAZE_AUR_TMPDIR=""
 
@@ -59,60 +55,6 @@ _kaze_msg_warn() {
         log_warn "$1"
     else
         printf '  [WARN] %s\n' "$1" >&2
-    fi
-}
-
-kaze_default_log_path() {
-    local state_home="${XDG_STATE_HOME:-$HOME/.local/state}"
-    printf '%s/kaze/install-%s.log\n' "$state_home" "$(date +%Y%m%d-%H%M%S)"
-}
-
-kaze_start_logging() {
-    local log_file="$1"
-    if [[ -z "$log_file" || "$KAZE_LOG_ACTIVE" == true ]]; then
-        return 0
-    fi
-    mkdir -p -- "$(dirname -- "$log_file")"
-    : > "$log_file"
-
-    local fifo_dir fifo_raw fifo_clean esc bel cr
-    fifo_dir="$(mktemp -d "${TMPDIR:-/tmp}/kaze-log.XXXXXX")"
-    fifo_raw="$fifo_dir/raw.fifo"
-    fifo_clean="$fifo_dir/clean.fifo"
-    mkfifo -m 600 -- "$fifo_raw" "$fifo_clean"
-
-    esc=$'\033'
-    bel=$'\007'
-    cr=$'\r'
-
-    exec 3>&1 4>&2
-    LC_ALL=C sed -u -E "s|${esc}\\[[0-9;?]*[ -/]*[@-~]||g; s|${esc}\\][^${bel}]*${bel}||g; s|${cr}||g" < "$fifo_clean" >> "$log_file" &
-    KAZE_LOG_SED_PID=$!
-    tee "$fifo_clean" < "$fifo_raw" >&3 &
-    KAZE_LOG_TEE_PID=$!
-    exec > "$fifo_raw" 2>&1
-
-    KAZE_LOG_FIFO_DIR="$fifo_dir"
-    KAZE_LOG_ACTIVE=true
-}
-
-kaze_stop_logging() {
-    if [[ "$KAZE_LOG_ACTIVE" != true ]]; then
-        return 0
-    fi
-    KAZE_LOG_ACTIVE=false
-    exec 1>&3 2>&4 3>&- 4>&-
-    if [[ -n "$KAZE_LOG_TEE_PID" ]]; then
-        wait "$KAZE_LOG_TEE_PID" 2>/dev/null || true
-        KAZE_LOG_TEE_PID=""
-    fi
-    if [[ -n "$KAZE_LOG_SED_PID" ]]; then
-        wait "$KAZE_LOG_SED_PID" 2>/dev/null || true
-        KAZE_LOG_SED_PID=""
-    fi
-    if [[ -n "$KAZE_LOG_FIFO_DIR" && -d "$KAZE_LOG_FIFO_DIR" ]]; then
-        rm -rf -- "$KAZE_LOG_FIFO_DIR"
-        KAZE_LOG_FIFO_DIR=""
     fi
 }
 
@@ -534,7 +476,7 @@ kaze_shell_needs_build() {
     fi
     local newer=""
     newer="$(find "$repo_dir/kaze-shell" -path "$repo_dir/kaze-shell/target" -prune -o \
-        -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
+        -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' -o -path '*/locales/*.tsv' \) \
         -newer "$bin" -print -quit 2>/dev/null || true)"
     [[ -n "$newer" ]]
 }
@@ -766,27 +708,9 @@ EOF
     esac
 }
 
-kaze_install_aur_helper() {
-    local aur_pkg="${1:-none}"
+kaze_build_aur_pkg() {
+    local aur_pkg="$1"
     local noconfirm="${2:-false}"
-    if [[ "$aur_pkg" == "none" ]]; then
-        return 0
-    fi
-
-    local bin_name=""
-    case "$aur_pkg" in
-        yay-bin)  bin_name="yay" ;;
-        paru-bin) bin_name="paru" ;;
-        *)
-            _kaze_msg_warn "Unsupported AUR helper '$aur_pkg' (expected yay-bin or paru-bin)"
-            return 1
-            ;;
-    esac
-
-    if command -v "$bin_name" >/dev/null 2>&1; then
-        _kaze_msg_ok "AUR helper '$bin_name' already in PATH; skipping $aur_pkg"
-        return 0
-    fi
 
     if ! command -v git >/dev/null 2>&1 || ! command -v makepkg >/dev/null 2>&1; then
         _kaze_msg_warn "git and base-devel (makepkg) are required to build $aur_pkg"
@@ -813,7 +737,46 @@ kaze_install_aur_helper() {
         return 1
     fi
     kaze_cleanup_aur_tmp
-    _kaze_msg_ok "Installed opt-in AUR helper $aur_pkg ($bin_name)"
+}
+
+kaze_install_aur_helper() {
+    local aur_pkg="${1:-none}"
+    local noconfirm="${2:-false}"
+    if [[ "$aur_pkg" == "none" ]]; then
+        return 0
+    fi
+
+    local bin_name=""
+    case "$aur_pkg" in
+        yay-bin)  bin_name="yay" ;;
+        paru-bin) bin_name="paru" ;;
+        *)
+            _kaze_msg_warn "Unsupported AUR helper '$aur_pkg' (expected yay-bin or paru-bin)"
+            return 1
+            ;;
+    esac
+
+    if command -v "$bin_name" >/dev/null 2>&1; then
+        _kaze_msg_ok "AUR helper '$bin_name' already in PATH; skipping $aur_pkg"
+        return 0
+    fi
+
+    kaze_build_aur_pkg "$aur_pkg" "$noconfirm" || return 1
+    _kaze_msg_ok "Installed AUR helper $aur_pkg ($bin_name)"
+}
+
+kaze_install_aur_packages() {
+    local noconfirm="${1:-false}"
+    shift || true
+    local pkg
+    for pkg in "$@"; do
+        if command -v pacman >/dev/null 2>&1 && pacman -Qq "$pkg" >/dev/null 2>&1; then
+            _kaze_msg_ok "AUR package '$pkg' already installed; skipping"
+            continue
+        fi
+        kaze_build_aur_pkg "$pkg" "$noconfirm" || return 1
+        _kaze_msg_ok "Installed AUR package $pkg"
+    done
 }
 
 kaze_detect_snapper() {

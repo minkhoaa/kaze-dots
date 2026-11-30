@@ -150,12 +150,15 @@ impl Daemon {
                     IpcResponse::err(failures.join("; "))
                 }
             }
-            Err(err) => IpcResponse::err(err),
+            Err(err) => {
+                if responder.is_none() {
+                    eprintln!("kaze-shell: theme update failed: {err}");
+                }
+                IpcResponse::err(err)
+            }
         };
         if let Some(responder) = responder {
             responder.send(&response);
-        } else if !response.ok {
-            eprintln!("kaze-shell: {}", response.message);
         }
         if self.ui.has_settings_window() {
             self.sync_settings_status(None);

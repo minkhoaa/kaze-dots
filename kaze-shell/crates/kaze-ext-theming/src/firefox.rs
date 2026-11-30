@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn frames_are_le_and_count_utf8_bytes() {
-        let message = json!("ỏ");
+        let message = json!("\u{1ecf}");
         let mut bytes = Vec::new();
         write_message(&mut bytes, &message).expect("write framed JSON");
         assert_eq!(bytes[..4], [5, 0, 0, 0]);

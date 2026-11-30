@@ -2,7 +2,6 @@
 # shellcheck disable=SC2034,SC2154
 # Interactive Omarchy-inspired TUI wizard and styled output helpers for scripts/install.sh.
 
-# ── Terminal & Omarchy-inspired Tokyo Night Styling ──────────────────────────
 TERM_ROWS=24
 TERM_COLS=80
 TUI_BOX_W=66
@@ -11,7 +10,6 @@ ORIG_STTY=""
 TUI_STTY_MODIFIED=false
 TUI_ALT_ACTIVE=false
 TUI_CURSOR_HIDDEN=false
-HAS_UTF8=false
 COLOR_MODE="none"
 
 C_RESET=""
@@ -30,24 +28,11 @@ C_ACTIVE_BORDER=""
 C_BG_SEL=""
 C_BTN_ACTIVE=""
 C_BTN_IDLE=""
-C_LOGO_1=""
-C_LOGO_2=""
-C_LOGO_3=""
-C_LOGO_4=""
-C_LOGO_5=""
-
 G_TL="+" G_TR="+" G_BL="+" G_BR="+" G_H="-" G_V="|" G_ML="+" G_MR="+"
-G_BAR=">" G_CHECK="x" G_CROSS="x" G_DOT_ON="*" G_DOT_OFF="o"
-G_ARROW_R="->" G_ARROW_L="<-" G_BULLET="."
+G_BAR=">" G_CHECK="x" G_DOT_ON="*" G_DOT_OFF="o"
+G_ARROW_R="->" G_ARROW_L="<-" G_BULLET="|"
 
 init_style() {
-    local locale="${LC_ALL:-${LC_CTYPE:-${LANG:-C}}}"
-    if [[ "$locale" =~ [Uu][Tt][Ff]-?8 ]]; then
-        HAS_UTF8=true
-        G_TL="┌" G_TR="┐" G_BL="└" G_BR="┘" G_H="─" G_V="│" G_ML="├" G_MR="┤"
-        G_BAR="▌" G_CHECK="✓" G_CROSS="✗" G_DOT_ON="●" G_DOT_OFF="○"
-        G_ARROW_R="→" G_ARROW_L="←" G_BULLET="·"
-    fi
 
     if [[ -n "${NO_COLOR:-}" ]] || [[ ! -t 1 ]] || [[ "${TERM:-dumb}" == "dumb" ]]; then
         COLOR_MODE="none"
@@ -81,11 +66,6 @@ init_style() {
             C_BG_SEL=$'\033[48;2;36;40;59m'
             C_BTN_ACTIVE=$'\033[48;2;122;162;247m\033[38;2;26;27;38m\033[1m'
             C_BTN_IDLE=$'\033[48;2;36;40;59m\033[38;2;169;177;214m'
-            C_LOGO_1=$'\033[38;2;125;207;255m'
-            C_LOGO_2=$'\033[38;2;123;184;251m'
-            C_LOGO_3=$'\033[38;2;122;162;247m'
-            C_LOGO_4=$'\033[38;2;154;158;247m'
-            C_LOGO_5=$'\033[38;2;187;154;247m'
             ;;
         256)
             C_BLUE=$'\033[38;5;111m'
@@ -101,11 +81,6 @@ init_style() {
             C_BG_SEL=$'\033[48;5;236m'
             C_BTN_ACTIVE=$'\033[48;5;111m\033[38;5;234m\033[1m'
             C_BTN_IDLE=$'\033[48;5;236m\033[38;5;250m'
-            C_LOGO_1=$'\033[38;5;117m'
-            C_LOGO_2=$'\033[38;5;111m'
-            C_LOGO_3=$'\033[38;5;111m'
-            C_LOGO_4=$'\033[38;5;147m'
-            C_LOGO_5=$'\033[38;5;141m'
             ;;
         16)
             C_BLUE=$'\033[94m'
@@ -121,11 +96,6 @@ init_style() {
             C_BG_SEL=$'\033[44m'
             C_BTN_ACTIVE=$'\033[46m\033[30m\033[1m'
             C_BTN_IDLE=$'\033[40m\033[37m'
-            C_LOGO_1=$'\033[96m'
-            C_LOGO_2=$'\033[96m'
-            C_LOGO_3=$'\033[94m'
-            C_LOGO_4=$'\033[94m'
-            C_LOGO_5=$'\033[95m'
             ;;
     esac
 }
@@ -218,7 +188,6 @@ tui_clip() {
         return 0
     fi
     local ell=".."
-    [[ "$HAS_UTF8" == true ]] && ell="…"
     local cut=$(( max - ${#ell} ))
     REPLY="${text:0:cut}${ell}"
 }
@@ -352,19 +321,11 @@ tui_render_header() {
     local active_step="$1"
     local min_logo_rows="${2:-23}"
     if (( TERM_ROWS >= min_logo_rows )) && (( TERM_COLS >= 40 )); then
-        if [[ "$HAS_UTF8" == true ]]; then
-            frame_center "██  ██   █████   ███████  ██████" "${C_LOGO_1}"
-            frame_center "██ ██   ██   ██      ██   ██    " "${C_LOGO_2}"
-            frame_center "████    ███████    ███    █████ " "${C_LOGO_3}"
-            frame_center "██ ██   ██   ██   ██      ██    " "${C_LOGO_4}"
-            frame_center "██  ██  ██   ██  ███████  ██████" "${C_LOGO_5}"
-        else
-            frame_center "K  A  Z  E" "${C_BOLD}${C_CYAN}"
-        fi
-        frame_center "Hyprland 0.57 + kaze-shell (Rust) ${G_BULLET} Arch [extra] (0 AUR)" "${C_MUTED}"
+        frame_center "Kaze installer" "${C_BOLD}${C_CYAN}"
+        frame_center "Hyprland 0.57 + kaze-shell (Rust) ${G_BULLET} Arch + AUR" "${C_MUTED}"
         frame_line ""
     else
-        frame_center "KAZE ${G_BULLET} Hyprland 0.57 + kaze-shell (0 AUR)" "${C_BOLD}${C_CYAN}"
+        frame_center "Kaze installer ${G_BULLET} Hyprland 0.57 + kaze-shell" "${C_BOLD}${C_CYAN}"
     fi
 
     local labels=("1 Profile" "2 Style" "3 Options" "4 Review" "5 Install")
@@ -474,7 +435,6 @@ tui_host_summary_line() {
     fi
 }
 
-# ── TUI Screens ──────────────────────────────────────────────────────────────
 draw_screen_profile() {
     frame_reset
     tui_render_header 1 25
@@ -486,15 +446,16 @@ draw_screen_profile() {
 
     local min_count="${#MINIMAL_PACKAGES[@]}"
     local full_count=$(( ${#MINIMAL_PACKAGES[@]} + ${#FULL_EXTRA_PACKAGES[@]} ))
+    local aur_count="${#PKG_AUR_FONTS[@]}"
 
     # Card 1: Minimal
     local desc_max=$(( TUI_BOX_W - 6 ))
     if [[ "$PROFILE" == "minimal" ]]; then
         local bg="$C_BG_SEL"
-        local h_plain="${G_BAR} ${G_DOT_ON} Minimal    ${min_count} pkgs ${G_BULLET} 0 AUR"
+        local h_plain="${G_BAR} ${G_DOT_ON} Minimal    ${min_count} + ${aur_count} AUR"
         tui_clip "$h_plain" "$TUI_BOX_W"
         local hc="$REPLY"
-        local fmt="${C_ACTIVE_BORDER}${bg}${G_BAR} ${C_CYAN}${bg}${G_DOT_ON} ${C_BOLD}${C_FG}${bg}Minimal    ${C_CYAN}${bg}${min_count} pkgs ${G_BULLET} 0 AUR${C_RESET}"
+        local fmt="${C_ACTIVE_BORDER}${bg}${G_BAR} ${C_CYAN}${bg}${G_DOT_ON} ${C_BOLD}${C_FG}${bg}Minimal    ${C_CYAN}${bg}${min_count} + ${aur_count} AUR${C_RESET}"
         if (( ${#hc} < ${#h_plain} )); then fmt="${C_BOLD}${C_CYAN}${bg}${hc}${C_RESET}"; fi
         tui_box_row "${#hc}" "$fmt" "$bg"
         tui_clip "Hyprland 0.57 + kaze-shell (Rust) + Foot + Zsh" "$desc_max"
@@ -502,7 +463,7 @@ draw_screen_profile() {
         tui_clip "Budget: <=25 MiB idle PSS, 2 resident daemons" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_ACTIVE_BORDER}${bg}${G_BAR}     ${C_MUTED}${bg}${REPLY}${C_RESET}" "$bg"
     else
-        local h_plain="  ${G_DOT_OFF} Minimal    ${min_count} pkgs ${G_BULLET} 0 AUR"
+        local h_plain="  ${G_DOT_OFF} Minimal    ${min_count} + ${aur_count} AUR"
         tui_clip "$h_plain" "$TUI_BOX_W"
         tui_box_row "${#REPLY}" "${C_FG}${REPLY}${C_RESET}"
         tui_clip "Hyprland 0.57 + kaze-shell (Rust) + Foot + Zsh" "$desc_max"
@@ -516,23 +477,23 @@ draw_screen_profile() {
     # Card 2: Full
     if [[ "$PROFILE" == "full" ]]; then
         local bg="$C_BG_SEL"
-        local h_plain="${G_BAR} ${G_DOT_ON} Full       ${full_count} pkgs ${G_BULLET} 0 AUR   [Recommended]"
+        local h_plain="${G_BAR} ${G_DOT_ON} Full       ${full_count} + ${aur_count} AUR   [Recommended]"
         tui_clip "$h_plain" "$TUI_BOX_W"
         local hc="$REPLY"
-        local fmt="${C_ACTIVE_BORDER}${bg}${G_BAR} ${C_PURPLE}${bg}${G_DOT_ON} ${C_BOLD}${C_FG}${bg}Full       ${C_PURPLE}${bg}${full_count} pkgs ${G_BULLET} 0 AUR   ${C_GREEN}${bg}[Recommended]${C_RESET}"
+        local fmt="${C_ACTIVE_BORDER}${bg}${G_BAR} ${C_PURPLE}${bg}${G_DOT_ON} ${C_BOLD}${C_FG}${bg}Full       ${C_PURPLE}${bg}${full_count} + ${aur_count} AUR   ${C_GREEN}${bg}[Recommended]${C_RESET}"
         if (( ${#hc} < ${#h_plain} )); then fmt="${C_BOLD}${C_PURPLE}${bg}${hc}${C_RESET}"; fi
         tui_box_row "${#hc}" "$fmt" "$bg"
         tui_clip "+ wf-recorder, wl-mirror, thunar, yazi, imv, zathura" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_ACTIVE_BORDER}${bg}${G_BAR}     ${C_FG}${bg}${REPLY}${C_RESET}" "$bg"
-        tui_clip "+ fcitx5-bamboo, keyring, starship & modern CLI" "$desc_max"
+        tui_clip "+ Fcitx5, keyring, Starship and CLI tools" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_ACTIVE_BORDER}${bg}${G_BAR}     ${C_MUTED}${bg}${REPLY}${C_RESET}" "$bg"
     else
-        local h_plain="  ${G_DOT_OFF} Full       ${full_count} pkgs ${G_BULLET} 0 AUR   [Recommended]"
+        local h_plain="  ${G_DOT_OFF} Full       ${full_count} + ${aur_count} AUR   [Recommended]"
         tui_clip "$h_plain" "$TUI_BOX_W"
         tui_box_row "${#REPLY}" "${C_FG}${REPLY}${C_RESET}"
         tui_clip "+ wf-recorder, wl-mirror, thunar, yazi, imv, zathura" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_MUTED}      ${REPLY}${C_RESET}"
-        tui_clip "+ fcitx5-bamboo, keyring, starship & modern CLI" "$desc_max"
+        tui_clip "+ Fcitx5, keyring, Starship and CLI tools" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_MUTED}      ${REPLY}${C_RESET}"
     fi
 
@@ -800,7 +761,7 @@ draw_screen_options() {
                     pkg_mark=" "
                     if (( TERM_ROWS >= 26 )); then
                         if [[ "$HAS_ARCH" == false || "$HAS_PACMAN" == false ]]; then
-                            pkg_note="Skipped (pacman unavailable — dotfiles-only mode)"
+                            pkg_note="Skipped (pacman unavailable; dotfiles-only mode)"
                         else
                             pkg_note="Skipped (--skip-packages, deploying dotfiles only)"
                         fi
@@ -838,7 +799,7 @@ draw_screen_options() {
                 draw_opt_cycle_row "$i" "Display Manager:" "$dm_label" "$dm_col"
                 ;;
             aur)
-                local aur_label="None (0 AUR)" aur_col="$C_GREEN"
+                local aur_label="None" aur_col="$C_GREEN"
                 case "$AUR_HELPER" in
                     yay-bin)  aur_label="yay-bin";  aur_col="$C_PURPLE" ;;
                     paru-bin) aur_label="paru-bin"; aur_col="$C_PURPLE" ;;
@@ -900,7 +861,7 @@ draw_screen_review() {
     [[ "$PROFILE" == "full" ]] && prof_col="$C_PURPLE"
     local prof_extra=""
     (( ${#ADDON_PACKAGES[@]} > 0 )) && prof_extra=" + ${#ADDON_PACKAGES[@]} add-on"
-    tui_box_kv 14 "Profile" "${PROFILE} (${#PACKAGES[@]} core${prof_extra} official pkgs, 0 AUR)" "$prof_col"
+    tui_box_kv 14 "Profile" "${PROFILE} (${#PACKAGES[@]} official${prof_extra} + ${#AUR_PACKAGES[@]} AUR)" "$prof_col"
     tui_box_kv 14 "Layout preset" "${STYLE} (switch anytime via kaze-style / Super+Shift+I)" "$C_CYAN"
 
     local pkg_desc="sudo pacman -Syu --needed"
@@ -925,8 +886,8 @@ draw_screen_review() {
     esac
     tui_box_kv 14 "Display mgr" "$dm_desc" "$C_FG"
 
-    local aur_desc="None (0 AUR)"
-    [[ "$AUR_HELPER" != "none" ]] && aur_desc="${AUR_HELPER} (built after core install)"
+    local aur_desc="None (helper skipped)"
+    [[ "$AUR_HELPER" != "none" ]] && aur_desc="${AUR_HELPER} (+ ${AUR_PACKAGES[*]})"
     tui_box_kv 14 "AUR helper" "$aur_desc" "$C_FG"
 
     if [[ "$GPU_MODE" == "hybrid-laptop" && "$HAS_USER_LUA" == false ]]; then
@@ -946,8 +907,6 @@ draw_screen_review() {
     esac
     tui_box_kv 14 "After install" "$reb_desc" "$C_FG"
 
-    local log_desc="${LOG_FILE:-Disabled (--no-log)}"
-    tui_box_kv 14 "Install log" "$log_desc" "$C_MUTED"
 
     if [[ "${SNAPPER_AVAILABLE:-false}" == true ]]; then
         local snap_desc="Snapper (${SNAPPER_CONFIG:-root}) pre/post"
@@ -1060,8 +1019,8 @@ build_pkg_modal_lines() {
         add_pkg_group "IME/Keyring" "$C_PURPLE" "${PKG_FULL_IME[@]}"
         add_pkg_group "Modern CLI" "$C_PURPLE" "${PKG_FULL_CLI[@]}"
     fi
-    if [[ "$DM_CHOICE" != "none" || "$AUR_HELPER" != "none" ]]; then
-        PKG_MODAL_LINES+=("  Optional Add-ons")
+    if [[ "$DM_CHOICE" != "none" || "$AUR_HELPER" != "none" ]] || (( ${#AUR_PACKAGES[@]} > 0 )); then
+        PKG_MODAL_LINES+=("  Add-ons & AUR")
         PKG_MODAL_STYLES+=("HDR")
         if [[ "$DM_CHOICE" == "kaze" ]]; then
             add_pkg_group "Display Mgr" "$C_CYAN" "${PKG_DM_KAZE[@]}"
@@ -1070,8 +1029,11 @@ build_pkg_modal_lines() {
         elif [[ "$DM_CHOICE" == "greetd" ]]; then
             add_pkg_group "Display Mgr" "$C_CYAN" "${PKG_DM_GREETD[@]}"
         fi
-        if [[ "$AUR_HELPER" != "none" ]]; then
+        if [[ "$AUR_HELPER" != "none" ]] || (( ${#AUR_PACKAGES[@]} > 0 )); then
             add_pkg_group "AUR Prereqs" "$C_PURPLE" "${PKG_AUR_PREREQS[@]}"
+        fi
+        if (( ${#AUR_PACKAGES[@]} > 0 )); then
+            add_pkg_group "AUR Fonts" "$C_PURPLE" "${AUR_PACKAGES[@]}"
         fi
     fi
 }
@@ -1100,7 +1062,7 @@ draw_screen_packages() {
     (( TUI_SCROLL > max_scroll )) && TUI_SCROLL=$max_scroll
     (( TUI_SCROLL < 0 )) && TUI_SCROLL=0
 
-    local hdr_plain="Package Manifest: ${PROFILE} (${#PACKAGES[@]} official Arch pkgs ${G_BULLET} 0 AUR)"
+    local hdr_plain="Package Manifest: ${PROFILE} (${#PACKAGES[@]} official + ${#AUR_PACKAGES[@]} AUR)"
     tui_clip "$hdr_plain" "$TUI_BOX_W"
     tui_box_row "${#REPLY}" "${C_BOLD}${C_FG}${REPLY}${C_RESET}"
     tui_box_mid
@@ -1500,25 +1462,16 @@ run_tui_wizard() {
     done
 }
 
-# ── Styled Execution Output Helpers ──────────────────────────────────────────
 PRINT_STYLED=false
 
 log_exec_header() {
     if [[ "$PRINT_STYLED" == true ]]; then
         printf '\033[2J\033[H' >&1
-        if [[ "$HAS_UTF8" == true ]]; then
-            printf '%s██  ██   █████   ███████  ██████%s\n' "$C_LOGO_1" "$C_RESET"
-            printf '%s██ ██   ██   ██      ██   ██    %s\n' "$C_LOGO_2" "$C_RESET"
-            printf '%s████    ███████    ███    █████ %s\n' "$C_LOGO_3" "$C_RESET"
-            printf '%s██ ██   ██   ██   ██      ██    %s\n' "$C_LOGO_4" "$C_RESET"
-            printf '%s██  ██  ██   ██  ███████  ██████%s\n' "$C_LOGO_5" "$C_RESET"
-        else
-            printf '%sK A Z E%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
-        fi
+        printf '%sKaze installer%s\n' "${C_BOLD}${C_CYAN}" "$C_RESET"
         local hdr_pkgs="${#PACKAGES[@]} core"
         (( ${#ADDON_PACKAGES[@]} > 0 )) && hdr_pkgs+=" + ${#ADDON_PACKAGES[@]} add-on"
-        local hdr_aur="0 AUR"
-        [[ "$AUR_HELPER" != "none" ]] && hdr_aur="0 AUR core + opt-in ${AUR_HELPER}"
+        local hdr_aur="${#AUR_PACKAGES[@]} AUR"
+        [[ "$AUR_HELPER" != "none" ]] && hdr_aur="${#AUR_PACKAGES[@]} AUR + ${AUR_HELPER}"
         printf '%sHyprland 0.57 + kaze-shell (Rust) %s profile=%s (%s pkgs, %s)%s\n\n' \
             "$C_MUTED" "$G_BULLET" "$PROFILE" "$hdr_pkgs" "$hdr_aur" "$C_RESET"
     fi
@@ -1539,7 +1492,7 @@ log_step() {
 
 log_ok() {
     if [[ "$PRINT_STYLED" == true ]]; then
-        printf '  %s%s%s %s\n' "$C_GREEN" "$G_CHECK" "$C_RESET" "$1"
+        printf '  %s[OK]%s %s\n' "$C_GREEN" "$C_RESET" "$1"
     else
         printf '  [OK] %s\n' "$1"
     fi

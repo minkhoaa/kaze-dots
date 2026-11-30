@@ -1,12 +1,14 @@
-# Kaze Shell default configuration (Omarchy 42px vertical left rail)
+# Kaze Shell defaults: Island preset; [bar] also configures the optional Omarchy rail.
 # Hot-reloaded automatically on save; syntax errors keep the active config running.
 
 [layout]
-preset = "omarchy"
+preset = "island"
 
 [theme]
 mode = "dark"
 palette = "Kanagawa"
+font = "Rubik"
+clock_font = "Rubik"
 
 [theming]
 templates = ["hyprland", "foot", "gtk3", "gtk4", "btop"]
@@ -34,12 +36,12 @@ thickness = 42
 length = 0
 margin_edge = 8
 margin_ends = 8
-corner_radius = 0.0
+corner_radius = 8.0
 border_width = 2.0
 background_opacity = 0.94
 exclusive = true
 persistent_workspaces = 5
-font = "JetBrainsMono Nerd Font"
+font = "CaskaydiaCove Nerd Font"
 end_slots = ["tray", "display", "net", "vol", "bat", "notifications", "cc"]
 
 [island]
@@ -78,7 +80,7 @@ width = 560
 max_rows = 9
 offset_y = 120
 grid_mode = false
-providers = ["apps", "calculator", "emoji", "panels", "wallpaper"]
+providers = ["apps", "calculator", "panels", "wallpaper"]
 
 [display]
 left_click_cmd = ["kaze-display", "--menu"]

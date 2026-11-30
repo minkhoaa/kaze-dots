@@ -169,6 +169,7 @@ path = "color:#1A2B3C"
 transition = "none"
 [dock]
 enabled = true
+hide_mode = "never"
 pinned_apps = []
 [switcher]
 hold_mode = false
@@ -305,31 +306,41 @@ hold_mode = false
 def check_hypr_previews(pid):
     require(hypr_inspect()["compositor"]["capabilities"]["window_preview"], "no Hyprland toplevel capture")
     hypr_msg("config-set", "switcher.hold_mode", "false")
+    guest_run("hyprctl", "eval", '''
+hl.window_rule({
+    match = { class = "^kaze-5o-preview$" },
+    float = true,
+    move = "80 120",
+    size = "640 360",
+})
+''')
     with tempfile.TemporaryDirectory(prefix="kaze-5o-hypr-") as root, ExitStack() as stack:
         child(stack, os.environ, Path(root) / "foot.log", "foot", "--app-id=kaze-5o-preview",
               "--override=colors-dark.background=ee239f", "--override=colors-light.background=ee239f",
               "--override=colors-dark.alpha=1", "--override=colors-light.alpha=1", "-e", "sleep", "60")
         until(lambda: any(w["app_id"] == "kaze-5o-preview" for w in hypr_inspect()["windows"]), "preview client did not map")
-        region = (880, 490, 160, 70)  # Interior of the single centered grid tile at 1920×1080.
+        preview_region = (892, 505, 128, 48)
         color = (238, 35, 159)
+        hovered = tuple(round(0.92 * c + 0.08 * 255) for c in color)
 
-        def pixels():
-            return capture_ppm(region=region).data
+        def magenta_count(region, colors):
+            rgb = capture_ppm(region=region).data
+            return sum(any(max(abs(rgb[i + k] - v) for k, v in enumerate(rgb_color)) <= 3
+                           for rgb_color in colors) for i in range(0, len(rgb), 3))
 
-        def magenta_count():
-            rgb = pixels()
-            return sum(max(abs(rgb[i + k] - v) for k, v in enumerate(color)) <= 3 for i in range(0, len(rgb), 3))
-
-        until(lambda: magenta_count() > 1000, "Foot did not paint the preview fixture color")
+        until(lambda: magenta_count((240, 240, 128, 48), (color,)) > 1000, "Foot did not paint the preview fixture color")
+        preview_colors = (color, hovered)
+        require(magenta_count(preview_region, preview_colors) == 0, "preview fixture overlaps the switcher sample")
         pss, memfd = read_pss_kib(pid), read_fd_counts(pid)[1]
         for index in range(3):
             hypr_msg("switcher-open", "layout=grid")
             until(lambda: "kaze-switcher" in hypr_inspect()["namespaces"], "Hyprland switcher did not map")
             try:
-                until(lambda: magenta_count() > 1000, "no exported window pixels in the switcher tile")
+                until(lambda: magenta_count(preview_region, preview_colors) > 1000, "no exported window pixels in the switcher tile")
             except RuntimeError:
                 print(guest_run("hyprctl", "layers"))
-                print(f"    preview pixel {tuple(pixels()[:3])}; matching pixels {magenta_count()}")
+                pixel = tuple(capture_ppm(region=preview_region).data[:3])
+                print(f"    preview pixel {pixel}; matching pixels {magenta_count(preview_region, preview_colors)}")
                 print((Path(root) / "foot.log").read_text(errors="replace")[-2500:])
                 raise
             if not index:

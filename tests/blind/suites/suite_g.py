@@ -205,6 +205,7 @@ def test_g02_three_state_lifecycle_and_mpris(ctx: BlindContext) -> None:
                 got_playpause,
                 f"clicking Expanded island changed bands {candidates} did not invoke D-Bus PlayPause",
             )
+            ctx.inp.move(960, 540)
 
             # Stop player -> verify collapses back to Collapsed cleanly (allowing auto_collapse_ms)
             mock.terminate()

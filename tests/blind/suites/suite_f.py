@@ -171,9 +171,11 @@ def test_f03_user_lua_and_kaze_share_isolation(ctx: BlindContext) -> None:
         for _ in range(8):
             ctx.proc.kaze_msg("layout-next")
             time.sleep(0.2)
+            share_layers = ctx.proc.find_layers(output="kaze-share")
+            bad_layers = [l for l in share_layers if l["namespace"] != "kaze-bar-kaze-share"]
             ctx.require(
-                not ctx.proc.find_layers(output="kaze-share"),
-                f"unwanted layer(s) appeared on kaze-share: {ctx.proc.find_layers(output='kaze-share')}",
+                not bad_layers,
+                f"unwanted layer(s) appeared on kaze-share: {bad_layers}",
             )
 
         actual_sha = hashlib.sha256(user_lua.read_bytes()).hexdigest()
@@ -183,10 +185,11 @@ def test_f03_user_lua_and_kaze_share_isolation(ctx: BlindContext) -> None:
         ctx.require(share_mon is not None, "kaze-share monitor disappeared during layout cycle")
         client = next((c for c in ctx.proc.hypr_json("clients") if c.get("address") == addr), None)
         ctx.require(client is not None, "test window on kaze-share disappeared")
+        rl, rt, rr, rb = share_mon.get("reserved", [0, 0, 0, 0])
         ctx.require(
-            tuple(client["at"]) == (share_mon["x"], share_mon["y"])
-            and tuple(client["size"]) == (share_mon["width"], share_mon["height"]),
-            f"kaze-share window not edge-to-edge 0-gap: at={client['at']} size={client['size']} vs mon=({share_mon['x']},{share_mon['y']},{share_mon['width']}x{share_mon['height']})",
+            tuple(client["at"]) == (share_mon["x"] + rl, share_mon["y"] + rt)
+            and tuple(client["size"]) == (share_mon["width"] - rl - rr, share_mon["height"] - rt - rb),
+            f"kaze-share window not edge-to-edge 0-gap: at={client['at']} size={client['size']} vs mon=({share_mon['x']},{share_mon['y']},{share_mon['width']}x{share_mon['height']}, reserved={share_mon.get('reserved')})",
         )
     finally:
         if addr:

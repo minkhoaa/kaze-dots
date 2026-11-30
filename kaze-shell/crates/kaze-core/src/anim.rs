@@ -1,8 +1,7 @@
 /// Damped harmonic spring solver for frame-paced Wayland UI animations.
 ///
-/// Convergence threshold (`|x - target| < 0.25 && |v| < 0.5`) hard-snaps to the
-/// target and signals the surface to stop requesting `wl_surface.frame()` callbacks
-/// so idle CPU returns strictly to `0.00%`.
+/// Unit-specific convergence thresholds hard-snap to the target so surfaces can
+/// stop requesting frame callbacks at rest.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spring {
     pub value: f32,
@@ -10,6 +9,8 @@ pub struct Spring {
     pub target: f32,
     pub stiffness: f32,
     pub damping: f32,
+    pos_eps: f32,
+    vel_eps: f32,
 }
 
 pub const SPRING_MAX_DT_SECS: f32 = 0.033;
@@ -18,12 +19,30 @@ pub const SPRING_VEL_EPSILON: f32 = 0.5;
 
 impl Spring {
     pub const fn new(initial: f32, stiffness: f32, damping: f32) -> Self {
+        Self::with_eps(
+            initial,
+            stiffness,
+            damping,
+            SPRING_POS_EPSILON,
+            SPRING_VEL_EPSILON,
+        )
+    }
+
+    const fn with_eps(
+        initial: f32,
+        stiffness: f32,
+        damping: f32,
+        pos_eps: f32,
+        vel_eps: f32,
+    ) -> Self {
         Self {
             value: initial,
             velocity: 0.0,
             target: initial,
             stiffness,
             damping,
+            pos_eps,
+            vel_eps,
         }
     }
 
@@ -35,6 +54,30 @@ impl Spring {
     /// Smooth morphing spring for pills / Dynamic Island (~240ms settle).
     pub const fn smooth(initial: f32) -> Self {
         Self::new(initial, 260.0, 28.0)
+    }
+
+    pub const fn expressive_fast(initial: f32) -> Self {
+        Self::new(initial, 600.0, 34.0)
+    }
+
+    pub const fn expressive_default(initial: f32) -> Self {
+        Self::new(initial, 380.0, 27.0)
+    }
+
+    pub const fn expressive_slow(initial: f32) -> Self {
+        Self::new(initial, 220.0, 22.0)
+    }
+
+    pub const fn effects_fast(initial: f32) -> Self {
+        Self::with_eps(initial, 520.0, 46.0, 0.004, 0.015)
+    }
+
+    pub const fn effects_default(initial: f32) -> Self {
+        Self::with_eps(initial, 300.0, 35.0, 0.004, 0.015)
+    }
+
+    pub const fn unit_expressive(initial: f32) -> Self {
+        Self::with_eps(initial, 420.0, 29.0, 0.004, 0.015)
     }
 
     pub fn set_target(&mut self, target: f32) {
@@ -52,8 +95,7 @@ impl Spring {
     }
 
     pub fn is_settled(&self) -> bool {
-        (self.value - self.target).abs() < SPRING_POS_EPSILON
-            && self.velocity.abs() < SPRING_VEL_EPSILON
+        (self.value - self.target).abs() < self.pos_eps && self.velocity.abs() < self.vel_eps
     }
 
     /// Advances the spring by `dt_secs` (clamped to `<= 33ms`).
@@ -69,9 +111,9 @@ impl Spring {
         }
 
         let dt = dt_secs.min(SPRING_MAX_DT_SECS);
-        // Two semi-implicit Euler substeps keep stiff springs stable even at 33ms (30 FPS).
-        let sub_dt = dt * 0.5;
-        for _ in 0..2 {
+        // Substeps keep stiff springs stable even at 33ms (30 FPS).
+        let sub_dt = dt * 0.25;
+        for _ in 0..4 {
             let disp = self.value - self.target;
             let acc = -self.stiffness * disp - self.damping * self.velocity;
             self.velocity += acc * sub_dt;
@@ -85,6 +127,84 @@ impl Spring {
         } else {
             true
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    Closed,
+    Opening,
+    Open,
+    Closing,
+}
+
+/// Visual presence is independent of input; closing surfaces release input immediately.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PresenceSpring {
+    spatial: Spring,
+    opacity: Spring,
+}
+
+impl Default for PresenceSpring {
+    fn default() -> Self {
+        Self {
+            spatial: Spring::unit_expressive(0.0),
+            opacity: Spring::effects_fast(0.0),
+        }
+    }
+}
+
+impl PresenceSpring {
+    pub fn open(&mut self) {
+        self.spatial.set_target(1.0);
+        self.opacity.set_target(1.0);
+    }
+
+    pub fn close(&mut self) {
+        self.spatial.set_target(0.0);
+        self.opacity.set_target(0.0);
+    }
+
+    pub fn snap_open(&mut self) {
+        self.spatial.snap(1.0);
+        self.opacity.snap(1.0);
+    }
+
+    pub fn snap_closed(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn state(&self) -> Presence {
+        match (self.is_interactive(), self.is_animating()) {
+            (false, false) => Presence::Closed,
+            (true, true) => Presence::Opening,
+            (true, false) => Presence::Open,
+            (false, true) => Presence::Closing,
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.state() != Presence::Closed
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.spatial.target == 1.0
+    }
+
+    pub fn is_animating(&self) -> bool {
+        !self.spatial.is_settled() || !self.opacity.is_settled()
+    }
+
+    pub fn spatial(&self) -> f32 {
+        self.spatial.value
+    }
+
+    pub fn opacity(&self) -> f32 {
+        self.opacity.value.clamp(0.0, 1.0)
+    }
+
+    pub fn step(&mut self, dt_secs: f32) -> bool {
+        self.spatial.step(dt_secs) | self.opacity.step(dt_secs)
     }
 }
 
@@ -109,6 +229,50 @@ mod tests {
         assert_eq!(s.velocity, 0.0);
         assert!(s.is_settled());
         assert!(!s.step(1.0 / 60.0));
+    }
+
+    #[test]
+    fn unit_springs_do_not_snap_a_quarter_of_the_way_from_the_target() {
+        for hz in [30, 60, 144, 240] {
+            for mut spring in [Spring::unit_expressive(0.76), Spring::effects_fast(0.76)] {
+                spring.set_target(1.0);
+                assert!(spring.step(1.0 / hz as f32));
+                for _ in 0..hz {
+                    spring.step(1.0 / hz as f32);
+                }
+                assert_eq!((spring.value, spring.velocity), (1.0, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn presence_releases_input_on_close_and_can_reverse() {
+        let mut presence = PresenceSpring::default();
+        assert_eq!(presence.state(), Presence::Closed);
+        presence.open();
+        assert_eq!(presence.state(), Presence::Opening);
+        for _ in 0..60 {
+            presence.step(1.0 / 60.0);
+        }
+        assert_eq!(presence.state(), Presence::Open);
+        presence.close();
+        assert_eq!(presence.state(), Presence::Closing);
+        assert!(presence.is_visible());
+        assert!(!presence.is_interactive());
+        presence.step(1.0 / 60.0);
+        let position = presence.spatial();
+        presence.open();
+        assert_eq!(presence.spatial(), position);
+        assert_eq!(presence.state(), Presence::Opening);
+        presence.snap_open();
+        presence.close();
+        for _ in 0..60 {
+            presence.step(1.0 / 60.0);
+        }
+        assert_eq!(presence.state(), Presence::Closed);
+        presence.open();
+        presence.snap_closed();
+        assert!(!presence.is_visible());
     }
 
     #[test]

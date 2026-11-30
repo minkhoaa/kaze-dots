@@ -462,7 +462,7 @@ function M.build(cfg)
             display = "Super + Tab",
             desc = "Kaze window switcher",
             kind = "exec",
-            cmd = "sh -c 'sel=$(hyprctl -j clients | lua -e \"local j=require(\\\"kaze.json\\\").decode(io.read(\\\"*a\\\")) or {}; for _,c in ipairs(j) do if c.mapped and c.address then io.write(string.format(\\\"[%s] %s — %s\\\\t%s\\\\n\\\", c.workspace and c.workspace.name or \\\"?\\\", c.class or \\\"\\\", c.title or \\\"\\\", c.address)) end end\" | kaze-shell dmenu -p \"Window > \") && addr=${sel##*	} && [ -n \"$addr\" ] && hyprctl dispatch focuswindow \"address:$addr\"'",
+            cmd = "sh -c 'sel=$(hyprctl -j clients | lua -e \"local j=require(\\\"kaze.json\\\").decode(io.read(\\\"*a\\\")) or {}; for _,c in ipairs(j) do if c.mapped and c.address then io.write(string.format(\\\"[%s] %s - %s\\\\t%s\\\\n\\\", c.workspace and c.workspace.name or \\\"?\\\", c.class or \\\"\\\", c.title or \\\"\\\", c.address)) end end\" | kaze-shell dmenu -p \"Window > \") && addr=${sel##*	} && [ -n \"$addr\" ] && hyprctl dispatch focuswindow \"address:$addr\"'",
         },
         {
             group = "Windows",

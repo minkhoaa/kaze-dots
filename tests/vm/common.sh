@@ -117,12 +117,18 @@ if systemctl --user is-active --quiet kaze-session.target; then
     "$HOME/.local/bin/kaze-session" stop
 fi
 sudo systemctl stop getty@tty1.service
+sudo systemctl mask systemd-time-wait-sync.service
 mkdir -p ~/kaze-dots
 GUEST
     # Stage source files and the executable. Directory metadata and ignored build
     # artifacts can change independently while a verifier is packing the checkout.
     {
-        git -C "$REPO_DIR" ls-files --cached --others --exclude-standard --deduplicate -z "$@" || return
+        git -C "$REPO_DIR" ls-files --cached --others --exclude-standard --deduplicate -z "$@" |
+            while IFS= read -r -d '' file; do
+                if [[ -e "$REPO_DIR/$file" || -L "$REPO_DIR/$file" ]]; then
+                    printf '%s\0' "$file"
+                fi
+            done || return
         if [[ -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]]; then
             printf '%s\0' kaze-shell/target/release/kaze-shell
         fi

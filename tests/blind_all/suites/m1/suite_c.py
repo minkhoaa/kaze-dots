@@ -104,9 +104,16 @@ def _case_c02(ctx: SuiteContext) -> None:
 
 def _case_c03(ctx: SuiteContext) -> None:
     pid = ensure_daemon(ctx)
+    snap = ctx.snapshot_config()
     m0 = ctx.proc.proc_metrics(pid)
     orig_vol, orig_mute = _get_wpctl_vol(ctx)
     try:
+        ctx.kaze_msg(["layout-set", "omarchy"])
+        wait_until(
+            lambda: (b := find_bar_layer(ctx, "Virtual-1")) and b["h"] > b["w"] and b,
+            timeout=4.0,
+            desc="omarchy bar for c03",
+        )
         burst_py = """
 import subprocess, time
 cmds = [
@@ -146,15 +153,25 @@ print(round(time.monotonic() - t0, 3))
     finally:
         ctx.in_session(f"wpctl set-volume @DEFAULT_AUDIO_SINK@ {orig_vol:.2f}", timeout=5.0)
         ctx.in_session(f"wpctl set-mute @DEFAULT_AUDIO_SINK@ {1 if orig_mute else 0}", timeout=5.0)
+        ctx.restore_config(snap)
 
 
 def _case_c04(ctx: SuiteContext) -> None:
     ensure_daemon(ctx)
+    snap = ctx.snapshot_config()
     orig_vol, orig_mute = _get_wpctl_vol(ctx)
     orig_dnd = ctx.kaze_msg(["dnd-status"]).stdout.strip().lower()
     try:
-        bar = wait_until(lambda: find_bar_layer(ctx, "Virtual-1"), timeout=4.0, desc="bar layer")
+        ctx.kaze_msg(["layout-set", "omarchy"])
+        bar = wait_until(
+            lambda: (b := find_bar_layer(ctx, "Virtual-1")) and b["h"] > b["w"] and b,
+            timeout=4.0,
+            desc="omarchy bar layer",
+        )
         bar_box = (bar["x"], bar["y"], bar["w"], bar["h"])
+        sec_in_min = time.time() % 60.0
+        if sec_in_min >= 56.5:
+            time.sleep(60.6 - sec_in_min)
 
         # 1. Locate volume slot by toggling mute via wpctl (retry once if clock minute rolled over)
         vol_box = None
@@ -187,18 +204,28 @@ def _case_c04(ctx: SuiteContext) -> None:
         ctx.input.scroll(vx, vy, steps=3, direction="up")
         wait_until(lambda: _get_wpctl_vol(ctx)[0] > v_before + 0.01, timeout=3.0, desc="vol slot scroll up")
 
-        # 2. Locate notifications slot by toggling DND via IPC
-        ctx.kaze_msg(["dnd-off"])
-        time.sleep(0.3)
-        p_off = tmp_cap(ctx, "c04_dnd_off")
-        ctx.visual.capture(p_off)
+        # 2. Locate notifications slot by toggling DND via IPC (retry once if clock minute rolled over)
+        ctx.input.move(960, 540)
+        dnd_box = None
+        for _attempt in range(2):
+            sec_in_min = time.time() % 60.0
+            if sec_in_min >= 57.5:
+                time.sleep(60.6 - sec_in_min)
+            ctx.kaze_msg(["dnd-off"])
+            time.sleep(0.3)
+            p_off = tmp_cap(ctx, f"c04_dnd_off_{_attempt}")
+            ctx.visual.capture(p_off)
 
-        ctx.kaze_msg(["dnd-on"])
-        time.sleep(0.3)
-        p_on = tmp_cap(ctx, "c04_dnd_on")
-        ctx.visual.capture(p_on)
+            ctx.kaze_msg(["dnd-on"])
+            time.sleep(0.3)
+            p_on = tmp_cap(ctx, f"c04_dnd_on_{_attempt}")
+            ctx.visual.capture(p_on)
 
-        dnd_box = find_diff_bbox(p_off, p_on, box=bar_box, threshold=10)
+            cand = find_diff_bbox(p_off, p_on, box=bar_box, threshold=10)
+            if cand and cand[2] <= 120 and cand[3] <= 120:
+                dnd_box = cand
+                break
+            dnd_box = cand
         if not dnd_box:
             raise AssertionError("Could not locate notifications slot on bar from DND diff")
         nx, ny = dnd_box[0] + dnd_box[2] // 2, dnd_box[1] + dnd_box[3] // 2
@@ -213,6 +240,7 @@ def _case_c04(ctx: SuiteContext) -> None:
         ctx.in_session(f"wpctl set-volume @DEFAULT_AUDIO_SINK@ {orig_vol:.2f}", timeout=5.0)
         ctx.in_session(f"wpctl set-mute @DEFAULT_AUDIO_SINK@ {1 if orig_mute else 0}", timeout=5.0)
         ctx.kaze_msg(["dnd-on" if "on" in orig_dnd else "dnd-off"])
+        ctx.restore_config(snap)
 
 
 def run(ctx: SuiteContext) -> list[CaseResult]:

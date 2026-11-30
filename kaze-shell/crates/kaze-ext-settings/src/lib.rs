@@ -27,6 +27,8 @@ struct SettingsView {
     width: u32,
     height: u32,
     page: usize,
+    sidebar: kaze_core::Spring,
+    hovered: Option<String>,
     focus: Vec<String>,
     scroll: usize,
     query: TextInputState,
@@ -68,6 +70,8 @@ impl SettingsView {
             width: 980,
             height: 680,
             page: 0,
+            sidebar: kaze_core::Spring::expressive_fast(60.0),
+            hovered: None,
             focus: Vec::new(),
             scroll: 0,
             query: TextInputState::new(false),
@@ -141,7 +145,7 @@ impl SettingsView {
             return choices;
         }
         if field.key == ["launcher", "providers"] {
-            return ["apps", "calculator", "emoji", "panels", "wallpaper"]
+            return ["apps", "calculator", "panels", "wallpaper"]
                 .map(String::from)
                 .to_vec();
         }
@@ -294,6 +298,22 @@ impl SettingsView {
         if let Some(page) = number(id, "settings:page:") {
             self.navigate(page, Vec::new());
             self.sync(ctx.state);
+        } else if let Some((index, choice)) = id
+            .strip_prefix("settings:choice:")
+            .and_then(|s| s.split_once(':'))
+        {
+            if let (Ok(index), Ok(choice)) = (index.parse::<usize>(), choice.parse::<usize>()) {
+                if let Some(field) = self.fields.get(index) {
+                    if let Some(value) = field.choices().get(choice) {
+                        self.set(
+                            ctx,
+                            field.key.clone(),
+                            Some(Value::String((*value).into())),
+                            false,
+                        );
+                    }
+                }
+            }
         } else if let Some(index) = number(id, "settings:field:") {
             let Some(field) = self.fields.get(index).cloned() else {
                 return;
@@ -672,7 +692,6 @@ impl KazeExtension for SettingsExtension {
             SystemEvent::ConfigReloaded
             | SystemEvent::LayoutPresetChanged(_)
             | SystemEvent::ThemeChanged(_)
-            | SystemEvent::LocaleChanged(_)
             | SystemEvent::WallpaperReady { .. } => view.sync(ctx.state),
             SystemEvent::PluginsChanged => view.plugin_count = ctx.state.plugin_info.len(),
             SystemEvent::CompositorConnectionChanged { .. }
@@ -701,6 +720,32 @@ impl KazeExtension for SettingsExtension {
                 view.images.clone_from(images)
             }
             SystemEvent::TimerFired { id } if id == WRITE_TIMER => view.flush(ctx),
+            SystemEvent::FrameTick {
+                surface_id,
+                dt_secs,
+            } if surface_id == SETTINGS_SURFACE && !view.sidebar.is_settled() => {
+                view.sidebar.step(*dt_secs);
+            }
+            SystemEvent::PointerEnter { surface_id, x, y }
+            | SystemEvent::PointerMotion { surface_id, x, y }
+                if surface_id == SETTINGS_SURFACE =>
+            {
+                let hit = view
+                    .spec
+                    .as_ref()
+                    .and_then(|s| {
+                        s.hit_targets
+                            .iter()
+                            .find(|hit| hit.id != "settings:scroll" && hit.rect.contains(*x, *y))
+                    })
+                    .map(|hit| hit.id.as_str());
+                if hit == view.hovered.as_deref() {
+                    return DirtyFlags::NONE;
+                }
+                view.hovered = hit.map(str::to_owned);
+            }
+            SystemEvent::PointerLeave { surface_id }
+                if surface_id == SETTINGS_SURFACE && view.hovered.take().is_some() => {}
             SystemEvent::PointerClickAt {
                 surface_id,
                 target_id,
@@ -870,7 +915,9 @@ mod tests {
         spec.commands
             .iter()
             .filter_map(|cmd| match cmd {
-                PaintCmd::Text { text, .. } | PaintCmd::RichText { text, .. } => Some(text.clone()),
+                PaintCmd::UiText { text, .. }
+                | PaintCmd::Text { text, .. }
+                | PaintCmd::RichText { text, .. } => Some(text.clone()),
                 _ => None,
             })
             .collect()
@@ -1104,7 +1151,7 @@ mod tests {
             click(&mut ext, "settings:details", &mut ctx);
         }
         let texts = rendered_texts(&ext.surfaces()[0]);
-        assert!(texts.iter().any(|t| t == "Wayland · Niri IPC connected"));
+        assert!(texts.iter().any(|t| t == "Wayland - Niri IPC connected"));
         assert!(texts
             .iter()
             .any(|t| t.contains("workspaces") && t.contains("toplevels")));
@@ -1120,7 +1167,7 @@ mod tests {
         let texts = rendered_texts(&ext.surfaces()[0]);
         assert!(texts
             .iter()
-            .any(|t| t == "Wayland · Niri (IPC disconnected)"));
+            .any(|t| t == "Wayland - Niri (IPC disconnected)"));
 
         state.compositor = CompositorKind::Labwc;
         state.capabilities = Default::default();
@@ -1132,7 +1179,7 @@ mod tests {
             );
         }
         let texts = rendered_texts(&ext.surfaces()[0]);
-        assert!(texts.iter().any(|t| t == "Wayland · Labwc"));
+        assert!(texts.iter().any(|t| t == "Wayland - Labwc"));
     }
 
     #[test]
@@ -1262,5 +1309,15 @@ mod tests {
         assert!(texts
             .iter()
             .any(|t| t == "greeter-sync failed: permission denied"));
+
+        ext.on_event(
+            &SystemEvent::PointerMotion {
+                surface_id: SETTINGS_SURFACE.into(),
+                x: 500.0,
+                y: 500.0,
+            },
+            &mut ctx,
+        );
+        assert!(ext.view.as_ref().is_some_and(|view| view.hovered.is_none()));
     }
 }

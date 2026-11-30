@@ -96,6 +96,30 @@ impl Color {
         }
     }
 
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+        Self::rgba(
+            mix(self.r, other.r),
+            mix(self.g, other.g),
+            mix(self.b, other.b),
+            mix(self.a, other.a),
+        )
+    }
+
+    /// Source-over state layer, including the coverage of a translucent base.
+    pub fn blend_over(self, overlay: Self, alpha: f32) -> Self {
+        let over = f32::from(overlay.a) / 255.0 * alpha.clamp(0.0, 1.0);
+        let out = over + f32::from(self.a) / 255.0 * (1.0 - over);
+        if out == 0.0 {
+            return Self::TRANSPARENT;
+        }
+        Self {
+            a: (out * 255.0).round() as u8,
+            ..self.lerp(overlay, over / out)
+        }
+    }
+
     pub fn to_hex_rgb(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
@@ -136,6 +160,42 @@ pub enum TextAlign {
     #[default]
     Center,
     Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CornerRadii {
+    pub tl: f32,
+    pub tr: f32,
+    pub br: f32,
+    pub bl: f32,
+}
+
+impl CornerRadii {
+    pub const fn uniform(radius: f32) -> Self {
+        Self {
+            tl: radius,
+            tr: radius,
+            br: radius,
+            bl: radius,
+        }
+    }
+
+    pub fn map(self, f: impl Fn(f32) -> f32) -> Self {
+        Self {
+            tl: f(self.tl),
+            tr: f(self.tr),
+            br: f(self.br),
+            bl: f(self.bl),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FontWeight {
+    #[default]
+    Regular,
+    Medium,
+    Bold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +279,35 @@ pub enum PaintCmd {
         stroke: Option<Color>,
         stroke_width: f32,
     },
+    RoundedRectEx {
+        rect: Rect,
+        radii: CornerRadii,
+        fill: Option<Color>,
+        stroke: Option<Color>,
+        stroke_width: f32,
+    },
+    /// Gradient endpoints use logical surface coordinates.
+    GradientRect {
+        rect: Rect,
+        radii: CornerRadii,
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: Vec<(f32, Color)>,
+        stroke: Option<Color>,
+        stroke_width: f32,
+    },
+    Shadow {
+        rect: Rect,
+        radii: CornerRadii,
+        blur_radius: f32,
+        offset_y: f32,
+        color: Color,
+    },
+    ClipPush {
+        rect: Rect,
+        radii: CornerRadii,
+    },
+    ClipPop,
     /// Hardware-notch pill flushed to the top edge with concave upper ear flares.
     NotchPill {
         rect: Rect,
@@ -270,6 +359,17 @@ pub enum PaintCmd {
         align: TextAlign,
         max_lines: u8,
     },
+    UiText {
+        rect: Rect,
+        text: String,
+        color: Color,
+        size: f32,
+        weight: FontWeight,
+        align: TextAlign,
+        max_lines: u8,
+        ellipsize: bool,
+        mono: bool,
+    },
     MonitorIcon {
         rect: Rect,
         color: Color,
@@ -280,6 +380,12 @@ pub enum PaintCmd {
         kind: IconKind,
         color: Color,
         stroke_width: f32,
+        level: Option<u8>,
+    },
+    FilledIcon {
+        rect: Rect,
+        kind: IconKind,
+        color: Color,
         level: Option<u8>,
     },
     /// Raster or SVG desktop/theme icon resolved and decoded lazily by `kaze-ui`.
@@ -314,9 +420,10 @@ pub enum PaintCmd {
         flip_x: bool,
         flip_y: bool,
     },
-    /// Offscreen child paint list composited with 2D rotation, flip, and opacity.
+    /// Offscreen child paint list in local coordinates, transformed about its center.
     TransformedGroup {
         rect: Rect,
+        scale: f32,
         rotation_deg: f32,
         flip_x: bool,
         flip_y: bool,

@@ -10,7 +10,7 @@ M.DASHBOARD_ACTIONS = {
     { id = "fast-dry", title = "Quick Mirror Scan & Apply",          desc = "Upfront sudo -> 128 KiB screen -> 4 MiB warmup -> 2x sustained -> auto-apply" },
     { id = "deep-dry", title = "Deep Saturation Scan & Apply",       desc = "Upfront sudo -> 128 KiB screen -> 8 MiB warmup -> 3x sustained -> auto-apply" },
     { id = "bench",    title = "Full Benchmark + ParallelDownloads", desc = "Upfront sudo -> deep scan + pacman -Sw A/B -> auto-apply full" },
-    { id = "rollback", title = "Rollback Backup…",                   desc = "Inspect & atomically restore last committed transaction" },
+    { id = "rollback", title = "Rollback Backup...",                   desc = "Inspect & atomically restore last committed transaction" },
 }
 
 function M.strip_ansi(s)
@@ -26,7 +26,7 @@ function M.display_width(s)
     return #plain
 end
 
-function M.clip_utf8(s, max_cols, ascii_only)
+function M.clip_utf8(s, max_cols)
     s = tostring(s or "")
     if max_cols <= 0 then
         return ""
@@ -39,13 +39,12 @@ function M.clip_utf8(s, max_cols, ascii_only)
     if len <= max_cols then
         return s
     end
-    local ell = ascii_only and ".." or "…"
-    local ell_w = ascii_only and 2 or 1
-    if max_cols <= ell_w then
+    local ell = ".."
+    if max_cols <= #ell then
         local off = utf8.offset(s, max_cols + 1)
         return off and s:sub(1, off - 1) or s
     end
-    local keep = max_cols - ell_w
+    local keep = max_cols - #ell
     local off = utf8.offset(s, keep + 1)
     return (off and s:sub(1, off - 1) or s) .. ell
 end
@@ -99,7 +98,6 @@ function M.initial_state(snapshot)
             phase = "",
             group_status = {},
             leaders = {},
-            logs = {},
             elapsed = 0,
         },
         -- Results state
@@ -238,12 +236,6 @@ function M.reduce(state, event)
         if el_num ~= nil then p.elapsed = el_num end
         if type(event.group_status) == "table" then p.group_status = event.group_status end
         if type(event.leaders) == "table" then p.leaders = event.leaders end
-        if type(event.log_line) == "string" then
-            p.logs[#p.logs + 1] = event.log_line
-            while #p.logs > 5 do
-                table.remove(p.logs, 1)
-            end
-        end
         return state, nil
     end
 
@@ -325,7 +317,7 @@ function M.reduce(state, event)
             end
             state.screen = "progress"
             state.scan_mode = act.id
-            state.progress = { pct = 0, phase = "Initializing…", group_status = {}, leaders = {}, logs = {}, elapsed = 0 }
+            state.progress = { pct = 0, phase = "Initializing...", group_status = {}, leaders = {}, elapsed = 0 }
             state.status_msg = ""
             return state, { kind = "start_scan", mode = act.id, force = state.force }
         end
@@ -382,7 +374,7 @@ function M.reduce(state, event)
         elseif key == "r" then
             local mode = state.scan_mode or "fast-dry"
             state.screen = "progress"
-            state.progress = { pct = 0, phase = "Re-scanning…", group_status = {}, leaders = {}, logs = {}, elapsed = 0 }
+            state.progress = { pct = 0, phase = "Rescanning...", group_status = {}, leaders = {}, elapsed = 0 }
             return state, { kind = "start_scan", mode = mode, force = state.force }
         elseif key == "a" or key == "ENTER" then
             if state.results.auto_applied then
@@ -476,28 +468,17 @@ local function make_palette(no_color)
     }
 end
 
-local function make_glyphs(ascii_only)
-    if ascii_only then
-        return {
-            tl = "+", tr = "+", bl = "+", br = "+", h = "-", v = "|", ml = "+", mr = "+",
-            bar = ">", ok = "v", dot = "*", off = "o", arrow = "->", bul = ".",
-        }
-    end
-    return {
-        tl = "┌", tr = "┐", bl = "└", br = "┘", h = "─", v = "│", ml = "├", mr = "┤",
-        bar = "▌", ok = "✓", dot = "●", off = "○", arrow = "→", bul = "·",
-    }
-end
+local G = {
+    tl = "+", tr = "+", bl = "+", br = "+", h = "-", v = "|", ml = "+", mr = "+",
+    bar = ">", ok = "v", dot = "*", off = "o", arrow = "->", bul = "|",
+}
 
 function M.render(state, dims, opts)
     dims = dims or {}
     opts = opts or {}
     local cols = math.max(56, tonumber(dims.cols) or 100)
     local rows = math.max(20, tonumber(dims.rows) or 32)
-    local ascii_only = opts.ascii_only == true
-    local no_color = opts.no_color == true
-    local C = make_palette(no_color)
-    local G = make_glyphs(ascii_only)
+    local C = make_palette(opts.no_color == true)
 
     local box_w = math.min(118, math.max(52, cols - 4))
     local margin = string.rep(" ", math.max(0, (cols - (box_w + 4)) // 2))
@@ -512,7 +493,7 @@ function M.render(state, dims, opts)
         lines[#lines + 1] = margin .. C.dim .. G.v .. C.rst .. " " .. (formatted or "") .. string.rep(" ", pad) .. " " .. C.dim .. G.v .. C.rst
     end
     local function text_row(plain, style)
-        local clipped = M.clip_utf8(plain or "", box_w, ascii_only)
+        local clipped = M.clip_utf8(plain or "", box_w)
         if style and style ~= "" then
             row(style .. clipped .. C.rst)
         else
@@ -583,7 +564,7 @@ function M.render(state, dims, opts)
             for _, g in ipairs(state.groups) do
                 local host = (g.primary_host and g.primary_host ~= "") and g.primary_host or "(empty)"
                 local gl = string.format("  %-22s %s %-26s (%d active)",
-                    M.clip_utf8(g.basename, 22, ascii_only), G.arrow, M.clip_utf8(host, 26, ascii_only), g.server_count or 0)
+                    M.clip_utf8(g.basename, 22), G.arrow, M.clip_utf8(host, 26), g.server_count or 0)
                 text_row(gl)
             end
         end
@@ -620,16 +601,16 @@ function M.render(state, dims, opts)
     elseif state.screen == "progress" then
         local p = state.progress
         local bar_w = math.min(36, math.max(16, box_w - 22))
-        local bar = mirror.format_mbps_bar(p.pct or 0, 100, bar_w, ascii_only)
+        local bar = mirror.format_mbps_bar(p.pct or 0, 100, bar_w)
         row(C.cyan .. "[" .. bar .. "]" .. C.rst .. string.format(" %3d%%  %s  %.1fs", p.pct or 0, G.bul, p.elapsed or 0))
-        text_row("Phase: " .. (p.phase ~= "" and p.phase or "Running…"), C.bold)
+        text_row("Phase: " .. (p.phase ~= "" and p.phase or "Running..."), C.bold)
         row("")
         if #(p.group_status or {}) > 0 then
             text_row("Groups", C.bold)
             for _, gs in ipairs(p.group_status) do
                 local mk = gs.state == "done" and (C.green .. G.ok .. C.rst)
                     or (gs.state == "active" and (C.cyan .. G.dot .. C.rst) or (C.dim .. G.off .. C.rst))
-                local detail = M.clip_utf8(string.format("%s  %s", gs.name, gs.detail or ""), box_w - 4, ascii_only)
+                local detail = M.clip_utf8(string.format("%s  %s", gs.name, gs.detail or ""), box_w - 4)
                 row("  " .. mk .. " " .. detail)
             end
             row("")
@@ -638,13 +619,9 @@ function M.render(state, dims, opts)
             text_row("Live Top Candidates", C.bold)
             for i, ld in ipairs(p.leaders) do
                 text_row(string.format("  %d. %-30s  %6.1f Mbps  %4.0fms",
-                    i, M.clip_utf8(ld.host, 30, ascii_only), ld.mbps or 0, ld.ttfb_ms or 0), C.green)
+                    i, M.clip_utf8(ld.host, 30), ld.mbps or 0, ld.ttfb_ms or 0), C.green)
             end
             row("")
-        end
-        text_row("Recent Probe Log", C.dim)
-        for _, lg in ipairs(p.logs or {}) do
-            text_row("  " .. lg, C.dim)
         end
         rule(G.ml, G.mr)
         text_row("Ctrl+C Abort cleanly (restores bar & temp dir)", C.dim)
@@ -690,19 +667,19 @@ function M.render(state, dims, opts)
             local chk_line
             if state.results.auto_applied then
                 chk_line = string.format("%s Applied %s   |   %s %s %s",
-                    G.ok, tab.group.basename, M.clip_utf8(cur_h, 20, ascii_only), G.arrow, M.clip_utf8(top_h, 20, ascii_only))
+                    G.ok, tab.group.basename, M.clip_utf8(cur_h, 20), G.arrow, M.clip_utf8(top_h, 20))
             elseif state.results.auto_done then
                 chk_line = string.format("%s Up to date: %s   |   %s",
-                    G.ok, tab.group.basename, M.clip_utf8(cur_h, 28, ascii_only))
+                    G.ok, tab.group.basename, M.clip_utf8(cur_h, 28))
             else
                 local inc_mark = state.results.selected_apply[active_idx] and (G.ok) or " "
                 chk_line = string.format("[%s] Include %s in commit   |   %s %s %s",
-                    inc_mark, tab.group.basename, M.clip_utf8(cur_h, 20, ascii_only), G.arrow, M.clip_utf8(top_h, 20, ascii_only))
+                    inc_mark, tab.group.basename, M.clip_utf8(cur_h, 20), G.arrow, M.clip_utf8(top_h, 20))
             end
             text_row(chk_line, (state.results.auto_applied or (rr and rr.changed)) and C.green or C.blue)
 
             if rr and rr.urgent then
-                text_row("URGENT: current #1 failed/stale — switching recommended", C.yellow)
+                text_row("URGENT: current mirror failed or is stale; switching recommended", C.yellow)
             elseif rr and rr.kept_current and rr.gain_pct and rr.gain_pct > 0 then
                 text_row(string.format("Kept current #1 (best +%.1f%% < 10%% margin; press f to force)", rr.gain_pct), C.yellow)
             elseif rr and rr.changed and rr.gain_pct then
@@ -746,16 +723,16 @@ function M.render(state, dims, opts)
                 local m_val = item.b_eff or item.mbps or 0
                 local line_s
                 if wide then
-                    local bar = mirror.format_mbps_bar(m_val, max_m, 18, ascii_only)
+                    local bar = mirror.format_mbps_bar(m_val, max_m, 18)
                     line_s = string.format("%-3d %-28s %s %7.1f %5.0fms %s",
-                        i, M.clip_utf8(h, 28, ascii_only), bar, m_val, item.ttfb_ms or 0, M.clip_utf8(tag_s, 14, ascii_only))
+                        i, M.clip_utf8(h, 28), bar, m_val, item.ttfb_ms or 0, M.clip_utf8(tag_s, 14))
                 elseif med then
-                    local bar = mirror.format_mbps_bar(m_val, max_m, 12, ascii_only)
+                    local bar = mirror.format_mbps_bar(m_val, max_m, 12)
                     line_s = string.format("%-3d %-22s %s %7.1f %4.0fms %s",
-                        i, M.clip_utf8(h, 22, ascii_only), bar, m_val, item.ttfb_ms or 0, M.clip_utf8(tag_s, 10, ascii_only))
+                        i, M.clip_utf8(h, 22), bar, m_val, item.ttfb_ms or 0, M.clip_utf8(tag_s, 10))
                 else
                     line_s = string.format("%-3d %-24s %7.1f %4.0fms %s",
-                        i, M.clip_utf8(h, 24, ascii_only), m_val, item.ttfb_ms or 0, M.clip_utf8(tag_s, 8, ascii_only))
+                        i, M.clip_utf8(h, 24), m_val, item.ttfb_ms or 0, M.clip_utf8(tag_s, 8))
                 end
                 text_row(line_s, i == 1 and C.cyan or "")
             end
@@ -783,7 +760,7 @@ function M.render(state, dims, opts)
                 if r.mbps > max_m then max_m = r.mbps end
             end
             for _, r in ipairs(pd.results or {}) do
-                local bar = mirror.format_mbps_bar(r.mbps, max_m, math.min(24, box_w - 34), ascii_only)
+                local bar = mirror.format_mbps_bar(r.mbps, max_m, math.min(24, box_w - 34))
                 local tag_s = (r.pd == pd.recommended_pd and "BEST" or "")
                     .. (r.pd == pd.current_pd and " (current)" or "")
                 text_row(string.format("  PD=%-2d  %s  %6.1f Mbps  %s", r.pd, bar, r.mbps, tag_s),
@@ -859,8 +836,6 @@ function M.run_interactive(hooks)
     end
     local no_color = (non_empty_env("NO_COLOR") ~= nil)
         or (os.getenv("TERM") == "dumb")
-    local locale = non_empty_env("LC_ALL") or non_empty_env("LC_CTYPE") or non_empty_env("LANG") or "C"
-    local ascii_only = not locale:lower():find("utf%-?8")
 
     local function read_cmd_line(cmd)
         local p = io.popen(cmd, "r")
@@ -986,7 +961,7 @@ done
             return
         end
         last_render_t = now
-        local flushed = M.render(state, measure_tty(), { no_color = no_color, ascii_only = ascii_only })
+        local flushed = M.render(state, measure_tty(), { no_color = no_color })
         io.stdout:write(flushed)
         io.stdout:flush()
     end
@@ -1039,7 +1014,7 @@ done
             end)
             if ok_s and type(res_or_err) == "table" then
                 if can_auto_commit then
-                    M.reduce(state, { type = "progress", pct = 99, phase = "Applying updates atomically…" })
+                    M.reduce(state, { type = "progress", pct = 99, phase = "Applying updates atomically..." })
                     draw(true)
                     local cres = hooks.auto_commit(res_or_err, state.force, tty_leave, tty_enter)
                     if type(cres) == "table" then
@@ -1053,7 +1028,7 @@ done
                     end
                 elseif sudo_skipped then
                     res_or_err.sudo_skipped = true
-                    res_or_err.msg = "Dry-run complete (sudo skipped — no system files modified)."
+                    res_or_err.msg = "Dry-run complete (sudo skipped; no system files modified)."
                     res_or_err.kind = "warn"
                 end
             end

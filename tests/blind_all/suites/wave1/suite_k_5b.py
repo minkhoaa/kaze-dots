@@ -271,8 +271,15 @@ def _case_k04(ctx: SuiteContext) -> None:
         if ctx.visual.wcag_contrast((255, 255, 255), (0, 0, 0)) < 4.5:
             raise AssertionError("WCAG contrast helper invariant failed")
 
-        # Fine slider step ~1% via Shift+Scroll on volume slot
-        bar = find_bar_layer(ctx, "Virtual-1")
+        ctx.kaze_msg(["layout-set", "omarchy"])
+        bar = wait_until(
+            lambda: (b := find_bar_layer(ctx, "Virtual-1")) and b["h"] > b["w"] and b,
+            timeout=4.0,
+            desc="omarchy bar for Shift+Scroll test",
+        )
+        sec_in_min = time.time() % 60.0
+        if sec_in_min >= 57.5:
+            time.sleep(60.6 - sec_in_min)
         bar_box = (bar["x"], bar["y"], bar["w"], bar["h"])
         ctx.in_session("wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 && wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.50", timeout=5.0, check=True)
         time.sleep(0.25)
@@ -303,42 +310,35 @@ def _case_k04(ctx: SuiteContext) -> None:
 
 def _case_k05(ctx: SuiteContext) -> None:
     pid = ensure_daemon(ctx)
-    require_cli_contract(ctx, ["locale-set"])
+    require_cli_contract(ctx, ["locale-status"])
     try:
-        if ctx.kaze_msg(["locale-set", "vi"]).rc != 0:
-            raise AssertionError("locale-set vi failed")
-        time.sleep(0.3)
-        if ctx.proc.kaze_pid() != pid:
-            raise AssertionError("Daemon PID changed on hot locale-set vi")
-
-        ctx.kaze_msg(["cc-open"])
-        time.sleep(0.35)
-        p_vi = tmp_cap(ctx, "k05_vi")
-        ctx.visual.capture(p_vi)
-        ctx.kaze_msg(["cc-close"])
-
+        st = ctx.kaze_msg(["locale-status"])
+        if st.rc != 0 or st.stdout.strip() != "en":
+            raise AssertionError(f"Expected locale-status 'en', got rc={st.rc} out={st.stdout!r}")
         if ctx.kaze_msg(["locale-set", "en"]).rc != 0:
             raise AssertionError("locale-set en failed")
-        time.sleep(0.3)
+        for bad_locale in ("vi", "xx_NOPE"):
+            r_bad = ctx.kaze_msg(["locale-set", bad_locale])
+            if r_bad.rc == 0:
+                raise AssertionError(f"Expected English-only shell to reject locale-set {bad_locale!r}")
+        time.sleep(0.2)
         if ctx.proc.kaze_pid() != pid:
-            raise AssertionError("Daemon PID changed on hot locale-set en")
+            raise AssertionError("Daemon PID changed during locale-set validation")
+
+        info = inspect_json(ctx)
+        info_txt = json.dumps(info)
+        if info.get("locale") != "en" or "__MISSING__" in info_txt or "xx_NOPE" in info_txt:
+            raise AssertionError(f"Unexpected locale state in inspect: {info.get('locale')!r}")
+
         ctx.kaze_msg(["cc-open"])
         time.sleep(0.35)
         p_en = tmp_cap(ctx, "k05_en")
         ctx.visual.capture(p_en)
+        if ctx.visual.variance(p_en) == 0.0:
+            raise AssertionError("Control Center rendered blank under English locale")
         ctx.kaze_msg(["cc-close"])
-
-        if ctx.visual.pixel_diff_ratio(p_vi, p_en) < 0.001:
-            raise AssertionError("Switching locale vi <-> en produced no visible UI change")
-
-        ctx.kaze_msg(["locale-set", "xx_NOPE"])
-        time.sleep(0.3)
-        info_txt = json.dumps(inspect_json(ctx))
-        if "__MISSING__" in info_txt or "xx_NOPE" in info_txt:
-            raise AssertionError("Invalid locale xx_NOPE did not fall back cleanly to en")
     finally:
         ctx.kaze_msg(["cc-close"])
-        ctx.kaze_msg(["locale-set", "en"])
 
 
 def run(ctx: SuiteContext) -> list[CaseResult]:
