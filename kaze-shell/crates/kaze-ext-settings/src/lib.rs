@@ -733,7 +733,11 @@ impl KazeExtension for SettingsExtension {
                 let hit = view
                     .spec
                     .as_ref()
-                    .and_then(|s| s.hit_targets.iter().find(|hit| hit.rect.contains(*x, *y)))
+                    .and_then(|s| {
+                        s.hit_targets
+                            .iter()
+                            .find(|hit| hit.id != "settings:scroll" && hit.rect.contains(*x, *y))
+                    })
                     .map(|hit| hit.id.as_str());
                 if hit == view.hovered.as_deref() {
                     return DirtyFlags::NONE;
@@ -1305,5 +1309,15 @@ mod tests {
         assert!(texts
             .iter()
             .any(|t| t == "greeter-sync failed: permission denied"));
+
+        ext.on_event(
+            &SystemEvent::PointerMotion {
+                surface_id: SETTINGS_SURFACE.into(),
+                x: 500.0,
+                y: 500.0,
+            },
+            &mut ctx,
+        );
+        assert!(ext.view.as_ref().is_some_and(|view| view.hovered.is_none()));
     }
 }

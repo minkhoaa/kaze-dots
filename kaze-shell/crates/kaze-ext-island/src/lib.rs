@@ -1718,6 +1718,11 @@ fn build_island_surface(
                         rect: track,
                         id: SEEK_ID.into(),
                     });
+                } else if !animating && track.y + track.h <= pill_h {
+                    hit_targets.push(HitTarget {
+                        rect: track,
+                        id: "island:media:progress".into(),
+                    });
                 }
                 ui::slider_track(
                     &mut commands,
@@ -2250,6 +2255,32 @@ mod tests {
             track_id: "/track/1".into(),
             position_us: 50_000_000
         })));
+        ctx.state.media.seek_track = None;
+        ext.on_event(
+            &SystemEvent::MediaChanged(ctx.state.media.clone()),
+            &mut ctx,
+        );
+        assert!(ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .any(|hit| hit.id == "island:media:progress"));
+        let non_seek = ext.surfaces()[0]
+            .hit_targets
+            .iter()
+            .find(|hit| hit.rect.contains(x, track.y + 1.0))
+            .expect("progress hit")
+            .id
+            .clone();
+        assert_eq!(non_seek, "island:media:progress");
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: SURFACE_ID.into(),
+                target_id: non_seek,
+                button: PointerButton::Left,
+            },
+            &mut ctx,
+        );
+        assert_eq!(ext.visual_mode(ctx.state), IslandMode::Expanded);
     }
 
     #[test]

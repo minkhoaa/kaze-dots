@@ -2153,8 +2153,14 @@ fn build_bar_surface(
         let start_cluster_top = cur_y - pad;
         for (ws_id, focused, occupied) in &workspaces {
             let morph = workspace_morph(ws_springs, *ws_id, *focused, *occupied);
+            let slot_len = 36.0;
             let len = 20.0 + 16.0 * morph;
-            let rect = Rect::new(pad + shift_x, cur_y, cell_w.min(26.0), len);
+            let rect = Rect::new(
+                pad + shift_x,
+                cur_y + (slot_len - len) * 0.5,
+                cell_w.min(26.0),
+                len,
+            );
             let rect = Rect::new(rect.x + (cell_w - rect.w) * 0.5, rect.y, rect.w, rect.h);
             workspace_pill(
                 &mut commands,
@@ -2167,7 +2173,7 @@ fn build_bar_surface(
                 rect,
                 id: format!("ws:{ws_id}"),
             });
-            cur_y += len + spacing;
+            cur_y += slot_len + spacing;
         }
         for slot in &start_slots {
             let slot_rect = Rect::new(pad + shift_x, cur_y, cell_w, cell_h);
@@ -3090,6 +3096,30 @@ mod tests {
             }
             assert_eq!(length(&ext), 36.0);
             assert!(!ext.surfaces()[0].animating);
+            if position.is_vertical() {
+                let ws_rect = |ext: &BarExtension, id: &str| {
+                    ext.surfaces()[0]
+                        .hit_targets
+                        .iter()
+                        .find(|hit| hit.id == id)
+                        .expect("workspace hit")
+                        .rect
+                };
+                let ws2_before = ws_rect(&ext, "ws:2");
+                ctx.state.active_workspace_id = 3;
+                ext.on_event(
+                    &SystemEvent::WorkspaceChanged {
+                        id: 3,
+                        name: "3".into(),
+                    },
+                    &mut ctx,
+                );
+                for _ in 0..60 {
+                    ext.on_event(&tick, &mut ctx);
+                }
+                let ws3_after = ws_rect(&ext, "ws:3");
+                assert!(ws3_after.y - (ws2_before.y + ws2_before.h) >= 4.0);
+            }
         }
     }
 

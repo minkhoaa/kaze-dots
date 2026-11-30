@@ -942,23 +942,16 @@ impl UiState {
             SurfaceRole::Layer(layer)
         };
 
-        let init_w = spec.width.max(42);
-        let init_h = spec.height.max(42);
-        let initial_bytes = (init_w as usize)
-            .saturating_mul(init_h as usize)
-            .saturating_mul(4)
-            .saturating_mul(2)
-            .max(16 * 1024);
         let pool = if spec.id.starts_with("bar:") {
-            if self.bar_pool.is_none() {
-                let Ok(shared) = SlotPool::new(initial_bytes, &self.shm) else {
-                    eprintln!("kaze-ui: failed to allocate shared bar SHM pool");
-                    return;
-                };
-                self.bar_pool = Some(shared);
-            }
             None
         } else {
+            let init_w = spec.width.max(42);
+            let init_h = spec.height.max(42);
+            let initial_bytes = (init_w as usize)
+                .saturating_mul(init_h as usize)
+                .saturating_mul(4)
+                .saturating_mul(2)
+                .max(16 * 1024);
             let Ok(pool) = SlotPool::new(initial_bytes, &self.shm) else {
                 eprintln!("kaze-ui: failed to allocate SHM pool for {}", spec.id);
                 return;
@@ -1018,7 +1011,7 @@ impl UiState {
             }
             // Drop the shell role, wl_surface and its SHM pool together.
             drop(surface);
-            if !self.surfaces.keys().any(|k| k.starts_with("bar:")) {
+            if id.starts_with("bar:") || !self.surfaces.keys().any(|k| k.starts_with("bar:")) {
                 self.bar_pool = None;
             }
             self.trim_render_memory();
@@ -1058,6 +1051,28 @@ impl UiState {
     }
 
     fn draw_surface(&mut self, id: &str) {
+        if let Some(s) = self
+            .surfaces
+            .get(id)
+            .filter(|s| s.configured && s.dirty && s.pool.is_none())
+        {
+            if self.bar_pool.is_none() {
+                let lw = layer_extent(s.spec.width, s.logical_width);
+                let lh = layer_extent(s.spec.height, s.logical_height);
+                let scale = s.scale.max(1) as usize;
+                let initial_bytes = (lw as usize)
+                    .saturating_mul(scale)
+                    .saturating_mul((lh as usize).saturating_mul(scale))
+                    .saturating_mul(4)
+                    .saturating_mul(2)
+                    .max(16 * 1024);
+                let Ok(shared) = SlotPool::new(initial_bytes, &self.shm) else {
+                    eprintln!("kaze-ui: failed to allocate shared bar SHM pool");
+                    return;
+                };
+                self.bar_pool = Some(shared);
+            }
+        }
         let Some(surface) = self.surfaces.get_mut(id) else {
             return;
         };
