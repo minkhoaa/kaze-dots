@@ -92,7 +92,7 @@ for pkg in noctalia noctalia-shell noctalia-greeter hyprlock hypridle hyprpolkit
     fi
 done
 missing=()
-for pkg in python-dbus python-gobject; do
+for pkg in python-dbus python-gobject inter-font; do
     if ! pacman -Qq "$pkg" >/dev/null 2>&1; then
         missing+=("$pkg")
     fi

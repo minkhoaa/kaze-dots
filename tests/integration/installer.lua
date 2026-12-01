@@ -193,7 +193,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         "pipewire", "pipewire-pulse", "pipewire-alsa", "wireplumber",
         "wl-clipboard", "xdg-utils", "playerctl",
         "networkmanager", "bluez", "bluez-utils", "btop",
-        "ttf-cascadia-code-nerd", "noto-fonts-cjk", "adwaita-cursors", "lua",
+        "ttf-cascadia-code-nerd", "inter-font", "noto-fonts-cjk", "adwaita-cursors", "lua",
     }
 
     local FULL_EXTRA_PKGS = {

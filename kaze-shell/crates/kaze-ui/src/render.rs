@@ -27,7 +27,19 @@ use tiny_skia::{
 
 const KAPPA: f32 = 0.552_284_8;
 const DEFAULT_UI_FONT: &str = "Rubik";
+const ARCH_RUBIK_VF_BRACKETS: &str = "/usr/share/fonts/TTF/Rubik[wght].ttf";
 const ARCH_RUBIK_VF: &str = "/usr/share/fonts/TTF/Rubik%5Bwght%5D.ttf";
+const ARCH_RUBIK_REGULAR: &str = "/usr/share/fonts/TTF/Rubik-Regular.ttf";
+const ARCH_RUBIK_MEDIUM: &str = "/usr/share/fonts/TTF/Rubik-Medium.ttf";
+const ARCH_RUBIK_SEMIBOLD: &str = "/usr/share/fonts/TTF/Rubik-SemiBold.ttf";
+const ARCH_RUBIK_BOLD: &str = "/usr/share/fonts/TTF/Rubik-Bold.ttf";
+const ARCH_INTER_VF: &str = "/usr/share/fonts/inter/InterVariable.ttf";
+const ARCH_INTER_TTF_VF: &str = "/usr/share/fonts/TTF/InterVariable.ttf";
+const ARCH_INTER_REGULAR: &str = "/usr/share/fonts/inter/Inter-Regular.otf";
+const ARCH_INTER_MEDIUM: &str = "/usr/share/fonts/inter/Inter-Medium.otf";
+const ARCH_INTER_BOLD: &str = "/usr/share/fonts/inter/Inter-Bold.otf";
+const ARCH_INTER_TTF_REGULAR: &str = "/usr/share/fonts/TTF/Inter-Regular.ttf";
+const ARCH_INTER_OTF_REGULAR: &str = "/usr/share/fonts/OTF/Inter-Regular.otf";
 const ARCH_CJK_FONT: &str = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc";
 const ARCH_NOTO_REGULAR: &str = "/usr/share/fonts/noto/NotoSans-Regular.ttf";
 const ARCH_NOTO_MEDIUM: &str = "/usr/share/fonts/noto/NotoSans-Medium.ttf";
@@ -42,6 +54,8 @@ const ARCH_EMOJI_FONT: &str = "/usr/share/fonts/noto/NotoColorEmoji.ttf";
 const ARCH_ARABIC_FONT: &str = "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf";
 const ARCH_HEBREW_FONT: &str = "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf";
 const ARCH_DEJAVU_REGULAR: &str = "/usr/share/fonts/TTF/DejaVuSans.ttf";
+const ARCH_DEJAVU_MONO_REGULAR: &str = "/usr/share/fonts/TTF/DejaVuSansMono.ttf";
+const ARCH_DEJAVU_MONO_BOLD: &str = "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf";
 
 fn contains_cjk(text: &str) -> bool {
     text.chars().any(|ch| {
@@ -83,25 +97,180 @@ fn resolve_static_or_fc(static_path: &str, query: &str) -> Option<PathBuf> {
     resolve_font_path(query)
 }
 
+fn user_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            dirs.push(PathBuf::from(xdg).join("fonts"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let local = PathBuf::from(home).join(".local/share/fonts");
+        if !dirs.contains(&local) {
+            dirs.push(local);
+        }
+    }
+    dirs
+}
+
+fn find_font_in_dirs(prefix: &str, weight_idx: usize) -> Option<PathBuf> {
+    let pref_lower = prefix.to_ascii_lowercase();
+    let weight_tag = match weight_idx {
+        1 => "medium",
+        2 => "bold",
+        _ => "regular",
+    };
+    let mut variable = None;
+    let mut weighted = None;
+    let mut fallback = None;
+    for dir in user_font_dirs() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if !lower.starts_with(&pref_lower)
+                || !(lower.ends_with(".ttf") || lower.ends_with(".otf"))
+                || lower.contains("italic")
+            {
+                continue;
+            }
+            if lower.contains("wght") || lower.contains("variable") {
+                variable = Some(path);
+                break;
+            }
+            if lower.contains(weight_tag) {
+                weighted = Some(path);
+            } else if fallback.is_none() {
+                fallback = Some(path);
+            }
+        }
+        if variable.is_some() {
+            break;
+        }
+    }
+    variable.or(weighted).or(fallback)
+}
+
+fn fc_match_family(family: &str, weight_idx: usize) -> Option<(String, PathBuf)> {
+    let query = match weight_idx {
+        1 => format!("{family}:weight=medium"),
+        2 => format!("{family}:weight=bold"),
+        _ => family.to_string(),
+    };
+    let (matched, path) = resolve_font_spec(&query)?;
+    let needle = family.to_ascii_lowercase();
+    if matched.to_ascii_lowercase().contains(&needle) && path.is_file() {
+        Some((matched, path))
+    } else {
+        None
+    }
+}
+
+fn resolve_rubik_path(weight_idx: usize) -> Option<PathBuf> {
+    for path in [ARCH_RUBIK_VF_BRACKETS, ARCH_RUBIK_VF] {
+        let p = FsPath::new(path);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    let static_candidates = match weight_idx {
+        1 => [ARCH_RUBIK_MEDIUM, ARCH_RUBIK_SEMIBOLD, ARCH_RUBIK_REGULAR],
+        2 => [ARCH_RUBIK_BOLD, ARCH_RUBIK_SEMIBOLD, ARCH_RUBIK_REGULAR],
+        _ => [ARCH_RUBIK_REGULAR, ARCH_RUBIK_MEDIUM, ARCH_RUBIK_BOLD],
+    };
+    for path in static_candidates {
+        let p = FsPath::new(path);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(p) = find_font_in_dirs("Rubik", weight_idx) {
+        return Some(p);
+    }
+    fc_match_family("Rubik", weight_idx).map(|(_, p)| p)
+}
+
+fn resolve_inter_path(weight_idx: usize) -> Option<PathBuf> {
+    for path in [ARCH_INTER_VF, ARCH_INTER_TTF_VF] {
+        let p = FsPath::new(path);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    let static_candidates = match weight_idx {
+        1 => [
+            ARCH_INTER_MEDIUM,
+            ARCH_INTER_REGULAR,
+            ARCH_INTER_TTF_REGULAR,
+            ARCH_INTER_OTF_REGULAR,
+        ],
+        2 => [
+            ARCH_INTER_BOLD,
+            ARCH_INTER_REGULAR,
+            ARCH_INTER_TTF_REGULAR,
+            ARCH_INTER_OTF_REGULAR,
+        ],
+        _ => [
+            ARCH_INTER_REGULAR,
+            ARCH_INTER_TTF_REGULAR,
+            ARCH_INTER_OTF_REGULAR,
+            ARCH_INTER_MEDIUM,
+        ],
+    };
+    for path in static_candidates {
+        let p = FsPath::new(path);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(p) = find_font_in_dirs("Inter", weight_idx) {
+        return Some(p);
+    }
+    fc_match_family("Inter", weight_idx).map(|(_, p)| p)
+}
+
+fn resolve_noto_sans_path(weight_idx: usize) -> Option<PathBuf> {
+    let path = [ARCH_NOTO_REGULAR, ARCH_NOTO_MEDIUM, ARCH_NOTO_BOLD][weight_idx];
+    let p = FsPath::new(path);
+    if p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    fc_match_family("Noto Sans", weight_idx).map(|(_, p)| p)
+}
+
 fn resolve_named_font_spec(hint: &str, weight_idx: usize) -> Option<(String, PathBuf)> {
     let trimmed = hint.trim();
     if trimmed.is_empty() {
         return None;
     }
     if trimmed.eq_ignore_ascii_case("Rubik") {
-        let p = FsPath::new(ARCH_RUBIK_VF);
-        if p.is_file() {
-            return Some(("Rubik".to_string(), p.to_path_buf()));
+        if let Some(p) = resolve_rubik_path(weight_idx) {
+            return Some(("Rubik".to_string(), p));
+        }
+        if let Some(p) = resolve_inter_path(weight_idx) {
+            return Some(("Inter".to_string(), p));
+        }
+        if let Some(p) = resolve_noto_sans_path(weight_idx) {
+            return Some(("Noto Sans".to_string(), p));
+        }
+    } else if trimmed.eq_ignore_ascii_case("Inter") {
+        if let Some(p) = resolve_inter_path(weight_idx) {
+            return Some(("Inter".to_string(), p));
+        }
+        if let Some(p) = resolve_noto_sans_path(weight_idx) {
+            return Some(("Noto Sans".to_string(), p));
         }
     } else if trimmed.eq_ignore_ascii_case("Noto Sans") {
-        let (path, _) = [
-            (ARCH_NOTO_REGULAR, "Noto Sans"),
-            (ARCH_NOTO_MEDIUM, "Noto Sans:weight=medium"),
-            (ARCH_NOTO_BOLD, "Noto Sans:weight=bold"),
-        ][weight_idx];
-        let p = FsPath::new(path);
-        if p.is_file() {
-            return Some(("Noto Sans".to_string(), p.to_path_buf()));
+        if let Some(p) = resolve_noto_sans_path(weight_idx) {
+            return Some(("Noto Sans".to_string(), p));
         }
     } else if trimmed.eq_ignore_ascii_case("CaskaydiaCove Nerd Font")
         || trimmed.eq_ignore_ascii_case("CaskaydiaCove NF")
@@ -134,70 +303,90 @@ fn resolve_named_font_spec(hint: &str, weight_idx: usize) -> Option<(String, Pat
     resolve_font_spec(&query)
 }
 
-fn resolve_rich_base_font_paths(
-    font_hint: &str,
-    sans_hint: &str,
-) -> (String, String, Vec<PathBuf>) {
+fn push_unique_path(paths: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, path: PathBuf) {
+    if seen.insert(path.clone()) {
+        paths.push(path);
+    }
+}
+
+fn resolve_family_paths(hint: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
-    let mut push = |p: PathBuf| {
-        if seen.insert(p.clone()) {
-            paths.push(p);
-        }
-    };
-
-    let mut sans_family = String::new();
     for idx in 0..=2 {
-        if let Some((fam, p)) = resolve_named_font_spec(sans_hint, idx) {
-            if sans_family.is_empty() && !fam.is_empty() {
-                sans_family = fam;
-            }
-            push(p);
+        if let Some((_, p)) = resolve_named_font_spec(hint, idx) {
+            push_unique_path(&mut paths, &mut seen, p);
         }
     }
-    if sans_family.is_empty() {
-        sans_family = "Noto Sans".to_string();
-    }
-
-    if let Some(p) = resolve_static_or_fc(ARCH_NOTO_REGULAR, "Noto Sans") {
-        push(p);
-    }
-    if let Some(p) = resolve_static_or_fc(ARCH_NOTO_MEDIUM, "Noto Sans:weight=medium") {
-        push(p);
-    }
-    if let Some(p) = resolve_static_or_fc(ARCH_NOTO_BOLD, "Noto Sans:weight=bold") {
-        push(p);
-    }
-
-    let mut mono_family = String::new();
-    for idx in 0..=2 {
-        if let Some((fam, p)) = resolve_named_font_spec(font_hint, idx) {
-            if mono_family.is_empty() && !fam.is_empty() {
-                mono_family = fam;
+    if paths.is_empty() {
+        for idx in 0..=2 {
+            if let Some(p) = resolve_inter_path(idx).or_else(|| resolve_noto_sans_path(idx)) {
+                push_unique_path(&mut paths, &mut seen, p);
             }
-            push(p);
         }
-    }
-    if mono_family.is_empty() {
-        mono_family = font_hint.trim().to_string();
-    }
-
-    if FsPath::new(ARCH_CASKAYDIA_REGULAR).is_file() {
-        push(PathBuf::from(ARCH_CASKAYDIA_REGULAR));
-    }
-    if FsPath::new(ARCH_CASKAYDIA_BOLD).is_file() {
-        push(PathBuf::from(ARCH_CASKAYDIA_BOLD));
-    }
-    if FsPath::new(ARCH_JETBRAINS_REGULAR).is_file() {
-        push(PathBuf::from(ARCH_JETBRAINS_REGULAR));
-    }
-    if FsPath::new(ARCH_JETBRAINS_BOLD).is_file() {
-        push(PathBuf::from(ARCH_JETBRAINS_BOLD));
     }
     if paths.is_empty() && FsPath::new(ARCH_DEJAVU_REGULAR).is_file() {
         paths.push(PathBuf::from(ARCH_DEJAVU_REGULAR));
     }
-    (sans_family, mono_family, paths)
+    paths
+}
+
+fn resolve_mono_fallback_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for pair in [
+        (ARCH_CASKAYDIA_REGULAR, ARCH_CASKAYDIA_BOLD),
+        (ARCH_JETBRAINS_REGULAR, ARCH_JETBRAINS_BOLD),
+        (ARCH_DEJAVU_MONO_REGULAR, ARCH_DEJAVU_MONO_BOLD),
+    ] {
+        if FsPath::new(pair.0).is_file() {
+            paths.push(PathBuf::from(pair.0));
+            if FsPath::new(pair.1).is_file() {
+                paths.push(PathBuf::from(pair.1));
+            }
+            return paths;
+        }
+    }
+    if let Some(p) = resolve_font_path("monospace") {
+        paths.push(p);
+    }
+    paths
+}
+
+struct RichBaseFonts {
+    sans_paths: Vec<PathBuf>,
+    clock_paths: Vec<PathBuf>,
+    mono_paths: Vec<PathBuf>,
+}
+
+fn resolve_rich_base_fonts(font_hint: &str, sans_hint: &str, clock_hint: &str) -> RichBaseFonts {
+    let sans_paths = resolve_family_paths(sans_hint);
+    let clock_paths = if clock_hint.trim().is_empty()
+        || clock_hint.trim().eq_ignore_ascii_case(sans_hint.trim())
+    {
+        Vec::new()
+    } else {
+        resolve_family_paths(clock_hint)
+    };
+    let mono_paths =
+        if font_hint.trim().is_empty() || font_hint.trim().eq_ignore_ascii_case(sans_hint.trim()) {
+            Vec::new()
+        } else {
+            resolve_family_paths(font_hint)
+        };
+    RichBaseFonts {
+        sans_paths,
+        clock_paths,
+        mono_paths,
+    }
+}
+
+fn load_paths_and_family(db: &mut fontdb::Database, paths: &[PathBuf]) -> Option<String> {
+    let existing: HashSet<fontdb::ID> = db.faces().map(|f| f.id).collect();
+    for path in paths {
+        let _ = db.load_font_file(path);
+    }
+    db.faces()
+        .find(|face| !existing.contains(&face.id))
+        .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
 }
 
 /// Read-only memory-mapped TTF/OTF font: zero eager outline unpacking and shared
@@ -249,6 +438,7 @@ struct RichStyle {
     max_lines: u8,
     ellipsize: bool,
     mono: bool,
+    clock: bool,
     design: Option<TypeStyle>,
 }
 
@@ -264,6 +454,7 @@ impl RichStyle {
             max_lines,
             ellipsize: false,
             mono: false,
+            clock: false,
             design: None,
         }
     }
@@ -276,30 +467,48 @@ struct CachedLayout {
     buffer: CosmicBuffer,
 }
 
-/// Lazily initialized `cosmic-text` engine restricted to an explicit small font list
-/// (no full-system font scan) for Vietnamese HarfBuzz shaping and Color Emoji bitmaps.
 struct RichTextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
     layouts: VecDeque<CachedLayout>,
+    clock_family: Option<String>,
+    tabular_widths: HashMap<(u16, u32, bool), Option<f32>>,
+    extended_latin_checked: bool,
+    mono_checked: bool,
     cjk_checked: bool,
     emoji_checked: bool,
     rtl_checked: bool,
 }
 
 impl RichTextEngine {
-    fn from_paths(sans_family: &str, mono_family: &str, base_paths: &[PathBuf]) -> Self {
+    fn from_base(base: &RichBaseFonts) -> Self {
         let mut db = fontdb::Database::new();
-        for path in base_paths {
-            let _ = db.load_font_file(path);
+        let sans_family = load_paths_and_family(&mut db, &base.sans_paths);
+        if let Some(ref fam) = sans_family {
+            db.set_sans_serif_family(fam);
         }
-        db.set_sans_serif_family(sans_family);
-        db.set_monospace_family(mono_family);
+        let clock_family = if base.clock_paths.is_empty() {
+            None
+        } else {
+            load_paths_and_family(&mut db, &base.clock_paths)
+        };
+        let mono_checked = if base.mono_paths.is_empty() {
+            false
+        } else {
+            if let Some(fam) = load_paths_and_family(&mut db, &base.mono_paths) {
+                db.set_monospace_family(fam);
+            }
+            true
+        };
 
         Self {
             font_system: FontSystem::new_with_locale_and_db("en-US".to_string(), db),
             swash_cache: SwashCache::new(),
             layouts: VecDeque::new(),
+            clock_family,
+            tabular_widths: HashMap::new(),
+            extended_latin_checked: false,
+            mono_checked,
             cjk_checked: false,
             emoji_checked: false,
             rtl_checked: false,
@@ -307,11 +516,56 @@ impl RichTextEngine {
     }
 
     fn ensure_scripts(&mut self, text: &str) {
-        let before = (self.cjk_checked, self.emoji_checked, self.rtl_checked);
+        let before = (
+            self.extended_latin_checked,
+            self.cjk_checked,
+            self.emoji_checked,
+            self.rtl_checked,
+        );
+        self.ensure_extended_latin(text);
         self.ensure_cjk(text);
         self.ensure_emoji(text);
         self.ensure_rtl(text);
-        if before != (self.cjk_checked, self.emoji_checked, self.rtl_checked) {
+        if before
+            != (
+                self.extended_latin_checked,
+                self.cjk_checked,
+                self.emoji_checked,
+                self.rtl_checked,
+            )
+        {
+            self.layouts.clear();
+            self.tabular_widths.clear();
+        }
+    }
+
+    fn ensure_extended_latin(&mut self, text: &str) {
+        if self.extended_latin_checked || text.is_ascii() {
+            return;
+        }
+        self.extended_latin_checked = true;
+        let db = self.font_system.db_mut();
+        let mut loaded = false;
+        for idx in [0, 2] {
+            if let Some(path) = resolve_inter_path(idx).or_else(|| resolve_noto_sans_path(idx)) {
+                if db.load_font_file(path).is_ok() {
+                    loaded = true;
+                }
+            }
+        }
+        if !loaded && FsPath::new(ARCH_DEJAVU_REGULAR).is_file() {
+            let _ = db.load_font_file(ARCH_DEJAVU_REGULAR);
+        }
+    }
+
+    fn ensure_mono(&mut self) {
+        if self.mono_checked {
+            return;
+        }
+        self.mono_checked = true;
+        let paths = resolve_mono_fallback_paths();
+        if let Some(fam) = load_paths_and_family(self.font_system.db_mut(), &paths) {
+            self.font_system.db_mut().set_monospace_family(fam);
             self.layouts.clear();
         }
     }
@@ -321,7 +575,6 @@ impl RichTextEngine {
             return;
         }
         self.cjk_checked = true;
-        // Map the collection only on demand; never scan or load CJK fonts for idle Latin UI.
         if let Some(path) = resolve_static_or_fc(ARCH_CJK_FONT, "Noto Sans CJK SC:charset=4e00") {
             let _ = self.font_system.db_mut().load_font_file(path);
         }
@@ -332,7 +585,6 @@ impl RichTextEngine {
             return;
         }
         self.emoji_checked = true;
-        // Avoid reading the 11 MiB NotoColorEmoji.ttf during plain ASCII/Latin popup opens.
         if let Some(path) = resolve_static_or_fc(ARCH_EMOJI_FONT, "Noto Color Emoji") {
             let _ = self.font_system.db_mut().load_font_file(path);
         }
@@ -350,6 +602,112 @@ impl RichTextEngine {
         if let Some(path) = resolve_static_or_fc(ARCH_HEBREW_FONT, "Noto Sans Hebrew") {
             let _ = db.load_font_file(path);
         }
+    }
+
+    fn tabular_digit_cell(
+        &mut self,
+        weight: Weight,
+        px_size: f32,
+        line_height: f32,
+        clock: bool,
+    ) -> Option<f32> {
+        let key = (weight.0, px_size.to_bits(), clock);
+        if let Some(&cached) = self.tabular_widths.get(&key) {
+            return cached;
+        }
+        if self.tabular_widths.len() >= 64 {
+            self.tabular_widths.clear();
+        }
+        let family = if clock {
+            self.clock_family
+                .as_deref()
+                .map_or(Family::SansSerif, Family::Name)
+        } else {
+            Family::SansSerif
+        };
+        let mut features = cosmic_text::FontFeatures::new();
+        features.enable(cosmic_text::FeatureTag::new(b"tnum"));
+        let attrs = Attrs::new()
+            .family(family)
+            .weight(weight)
+            .font_features(features);
+        let mut buf = CosmicBuffer::new(&mut self.font_system, Metrics::new(px_size, line_height));
+        buf.set_wrap(Wrap::None);
+        buf.set_text("0123456789", &attrs, Shaping::Advanced, None);
+        buf.shape_until_scroll(&mut self.font_system, false);
+        let mut min_w = f32::INFINITY;
+        let mut max_w = 0.0f32;
+        if let Some(run) = buf.layout_runs().next() {
+            for g in run.glyphs.iter() {
+                min_w = min_w.min(g.w);
+                max_w = max_w.max(g.w);
+            }
+        }
+        let result = (max_w > 0.0 && (max_w - min_w) > 0.05).then_some(max_w);
+        self.tabular_widths.insert(key, result);
+        result
+    }
+
+    fn measure_tabular_width(&mut self, text: &str, px_size: f32, bold: bool) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        self.ensure_scripts(text);
+        let px_size = ((px_size * 4.0).round() * 0.25).max(1.0);
+        let line_height = (px_size * 1.32).max(px_size + 2.0);
+        let weight = if bold { Weight::BOLD } else { Weight::NORMAL };
+        let cell = self.tabular_digit_cell(weight, px_size, line_height, false);
+        let mut features = cosmic_text::FontFeatures::new();
+        features.enable(cosmic_text::FeatureTag::new(b"tnum"));
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .weight(weight)
+            .font_features(features);
+        let mut buf = CosmicBuffer::new(&mut self.font_system, Metrics::new(px_size, line_height));
+        buf.set_wrap(Wrap::None);
+        buf.set_text(text, &attrs, Shaping::Advanced, None);
+        buf.shape_until_scroll(&mut self.font_system, false);
+        let Some(run) = buf.layout_runs().next() else {
+            return 0.0;
+        };
+        if let Some(cell_w) = cell {
+            run.glyphs
+                .iter()
+                .map(|g| {
+                    if is_ascii_digit_slice(run.text, g.start, g.end) {
+                        cell_w
+                    } else {
+                        g.w
+                    }
+                })
+                .sum()
+        } else {
+            run.line_w
+        }
+    }
+
+    fn run_cap_height(&mut self, run: &cosmic_text::LayoutRun<'_>, px_size: f32) -> f32 {
+        let sample = run
+            .glyphs
+            .iter()
+            .find(|g| {
+                run.text
+                    .get(g.start..g.end)
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+            .or_else(|| run.glyphs.first());
+        let Some(glyph) = sample else {
+            return px_size * 0.70;
+        };
+        self.font_system
+            .get_font(glyph.font_id, glyph.font_weight)
+            .map(|font| {
+                let m = font.metrics();
+                let upem = f32::from(m.units_per_em).max(1.0);
+                let cap = m.cap_height.filter(|&c| c > 0.0).unwrap_or(m.ascent * 0.72);
+                cap / upem * glyph.font_size
+            })
+            .unwrap_or(px_size * 0.70)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -373,18 +731,28 @@ impl RichTextEngine {
         let quantize = |v: f32| (v * 4.0).round() * 0.25;
         let [width, height, px_size] = [rw, rh, px_size].map(quantize);
         let metrics = [width, height, px_size];
-        let line_height = style
-            .design
-            .map_or((px_size * 1.32).max(px_size + 2.0), |style| {
-                let scaled = style.line_height.0 * (px_size / style.size_px.0.max(1.0));
-                scaled.min(rh).max(1.0)
-            });
-        self.ensure_scripts(text);
         let limit = if style.max_lines == 0 {
             usize::MAX
         } else {
             usize::from(style.max_lines)
         };
+        let line_height = style
+            .design
+            .map_or((px_size * 1.32).max(px_size + 2.0), |design| {
+                let scaled = design.line_height.0 * (px_size / design.size_px.0.max(1.0));
+                if limit == 1 {
+                    scaled.max(px_size).min(rh.max(px_size))
+                } else {
+                    scaled.max(px_size * 1.15)
+                }
+            });
+        if style.mono {
+            self.ensure_mono();
+        }
+        self.ensure_scripts(text);
+        let tabular_cell = style.design.filter(|d| d.tabular_nums).and_then(|d| {
+            self.tabular_digit_cell(Weight(d.weight), px_size, line_height, style.clock)
+        });
         let layout = self
             .layouts
             .iter()
@@ -398,13 +766,17 @@ impl RichTextEngine {
                 buffer.set_wrap(Wrap::WordOrGlyph);
                 buffer.set_size(Some(width), Some(height.max(line_height)));
                 if style.ellipsize {
-                    let lines = (height / line_height).floor().max(1.0) as usize;
+                    let lines = ((height + 0.5) / line_height).floor().max(1.0) as usize;
                     buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(
                         lines.min(limit),
                     )));
                 }
                 let family = if style.mono {
                     Family::Monospace
+                } else if style.clock {
+                    self.clock_family
+                        .as_deref()
+                        .map_or(Family::SansSerif, Family::Name)
                 } else {
                     Family::SansSerif
                 };
@@ -439,6 +811,7 @@ impl RichTextEngine {
         let clip_y0 = ry.floor() as i32;
         let clip_x1 = (rx + rw).ceil() as i32;
         let clip_y1 = (ry + rh).ceil() as i32;
+        let luma = color_luma(color);
         let data = pixmap.data_mut();
 
         let y_off = if limit == 1 {
@@ -451,8 +824,36 @@ impl RichTextEngine {
             if line_idx >= limit {
                 break;
             }
+            let baseline_y = if limit == 1 && style.design.is_some() {
+                let cap_h = self.run_cap_height(&run, px_size);
+                (ry + (rh + cap_h) * 0.5).round()
+            } else {
+                (ry + y_off + run.line_y).round()
+            };
+            let total_delta = tabular_cell.map_or(0.0, |cell_w| {
+                run.glyphs
+                    .iter()
+                    .filter(|g| is_ascii_digit_slice(run.text, g.start, g.end))
+                    .map(|g| cell_w - g.w)
+                    .sum::<f32>()
+            });
+            let mut accum_x = match style.align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => -total_delta * 0.5,
+                TextAlign::Right => -total_delta,
+            };
             for glyph in run.glyphs.iter() {
-                let physical = glyph.physical((rx, ry + y_off + run.line_y), 1.0);
+                let glyph_shift = if let Some(cell_w) =
+                    tabular_cell.filter(|_| is_ascii_digit_slice(run.text, glyph.start, glyph.end))
+                {
+                    let delta = cell_w - glyph.w;
+                    let shift = accum_x + delta * 0.5;
+                    accum_x += delta;
+                    shift
+                } else {
+                    accum_x
+                };
+                let physical = glyph.physical((rx + glyph_shift, baseline_y), 1.0);
                 let Some(image) = self.glyph_image(physical.cache_key) else {
                     continue;
                 };
@@ -481,7 +882,8 @@ impl RichTextEngine {
                                 if cov == 0 {
                                     continue;
                                 }
-                                blend_pixel_premul(data, (py * pm_w + px) as usize * 4, color, cov);
+                                let adj = glyph_gamma_coverage(luma, cov);
+                                blend_pixel_premul(data, (py * pm_w + px) as usize * 4, color, adj);
                             }
                         }
                     }
@@ -540,7 +942,8 @@ impl RichTextEngine {
                                 if cov == 0 {
                                     continue;
                                 }
-                                blend_pixel_premul(data, (py * pm_w + px) as usize * 4, color, cov);
+                                let adj = glyph_gamma_coverage(luma, cov);
+                                blend_pixel_premul(data, (py * pm_w + px) as usize * 4, color, adj);
                             }
                         }
                     }
@@ -777,15 +1180,21 @@ impl RichTextEngine {
             }
         }
 
-        // Second pass: rasterize shaped glyphs with color discrimination for preedit.
         let data = pixmap.data_mut();
         if let Some(run) = buffer.layout_runs().next() {
+            let baseline_y = if style.is_some() {
+                let cap_h = self.run_cap_height(&run, px_size);
+                (ry + (rh + cap_h) * 0.5).round()
+            } else {
+                (ry + y_off + run.line_y).round()
+            };
             for glyph in run.glyphs.iter() {
                 let is_preedit = !preedit.is_empty()
                     && glyph.start >= pre_start_disp
                     && glyph.end <= pre_end_disp;
                 let glyph_color = if is_preedit { preedit_color } else { color };
-                let physical = glyph.physical((text_x, ry + y_off + run.line_y), 1.0);
+                let glyph_luma = color_luma(glyph_color);
+                let physical = glyph.physical((text_x, baseline_y), 1.0);
                 let Some(image) = self.glyph_image(physical.cache_key) else {
                     continue;
                 };
@@ -811,11 +1220,12 @@ impl RichTextEngine {
                                 }
                                 let cov = image.data[row * gw + col];
                                 if cov > 0 {
+                                    let adj = glyph_gamma_coverage(glyph_luma, cov);
                                     blend_pixel_premul(
                                         data,
                                         (py * pm_w + px) as usize * 4,
                                         glyph_color,
-                                        cov,
+                                        adj,
                                     );
                                 }
                             }
@@ -873,11 +1283,12 @@ impl RichTextEngine {
                                     + u16::from(image.data[sidx + 2]))
                                     / 3) as u8;
                                 if cov > 0 {
+                                    let adj = glyph_gamma_coverage(glyph_luma, cov);
                                     blend_pixel_premul(
                                         data,
                                         (py * pm_w + px) as usize * 4,
                                         glyph_color,
-                                        cov,
+                                        adj,
                                     );
                                 }
                             }
@@ -950,7 +1361,7 @@ pub struct Renderer {
     scratch_masks: Vec<Mask>,
     theme_icon_cache: HashMap<(String, u32), CachedThemeIcon>,
     theme_icon_use_seq: u64,
-    rich_base_fonts: Option<(String, String, Vec<PathBuf>)>,
+    rich_base_fonts: Option<RichBaseFonts>,
     rich_text: Option<RichTextEngine>,
     font_scale: f32,
     high_contrast: bool,
@@ -994,11 +1405,12 @@ impl Renderer {
     fn rich_text_engine(&mut self) -> &mut RichTextEngine {
         let hint = &self.font_hint;
         let sans_hint = &self.sans_hint;
-        let (sans_family, mono_family, paths) = self
+        let clock_hint = &self.clock_hint;
+        let base = self
             .rich_base_fonts
-            .get_or_insert_with(|| resolve_rich_base_font_paths(hint, sans_hint));
+            .get_or_insert_with(|| resolve_rich_base_fonts(hint, sans_hint, clock_hint));
         self.rich_text
-            .get_or_insert_with(|| RichTextEngine::from_paths(sans_family, mono_family, paths))
+            .get_or_insert_with(|| RichTextEngine::from_base(base))
     }
 
     pub fn set_accessibility(&mut self, font_scale: f32, high_contrast: bool) -> bool {
@@ -1047,6 +1459,7 @@ impl Renderer {
         } else if let Some(ref mut rt) = self.rich_text {
             rt.swash_cache = SwashCache::new();
             rt.layouts = VecDeque::new();
+            rt.tabular_widths = HashMap::new();
         }
     }
 
@@ -1737,6 +2150,7 @@ impl Renderer {
                             max_lines: *max_lines,
                             ellipsize: *ellipsize,
                             mono: *mono,
+                            clock: false,
                             design: None,
                         };
                         self.rich_text_engine()
@@ -2164,6 +2578,7 @@ impl Renderer {
                         max_lines: 1,
                         ellipsize: ellipsize == Some(true),
                         mono: face.family == FastFamily::Mono,
+                        clock: face.family == FastFamily::Clock,
                         design,
                     },
                     scale,
@@ -2244,6 +2659,7 @@ impl Renderer {
         } else {
             (0, 0, w, h)
         };
+        let luma = color_luma(color);
         let pixels = pixmap.data_mut();
         let mut prev = None;
         for ch in text.chars().chain(suffix.chars()) {
@@ -2265,7 +2681,8 @@ impl Renderer {
                 for px in gx.max(x0)..(gx + g.width as i32).min(x1) {
                     let cov = g.alpha[(py - gy) as usize * g.width + (px - gx) as usize];
                     if cov != 0 {
-                        blend_pixel_premul(pixels, (py * w + px) as usize * 4, color, cov);
+                        let adj = glyph_gamma_coverage(luma, cov);
+                        blend_pixel_premul(pixels, (py * w + px) as usize * 4, color, adj);
                     }
                 }
             }
@@ -2274,21 +2691,8 @@ impl Renderer {
     }
 
     pub fn measure_tabular_width(&mut self, text: &str, px_size: f32, bold: bool) -> f32 {
-        let selected = self.select_fast_font(FastFace::legacy(bold, true));
-        let Some(font) = selected.as_ref().and_then(MmappedFont::as_font_ref) else {
-            return 0.0;
-        };
-        let scaled = font.as_scaled(f32::from(glyph_size_key(px_size)) * 0.25);
-        let digits = digit_width(&scaled);
-        text.chars()
-            .map(|ch| {
-                if ch.is_ascii_digit() {
-                    digits
-                } else {
-                    scaled.h_advance(scaled.glyph_id(ch))
-                }
-            })
-            .sum()
+        self.rich_text_engine()
+            .measure_tabular_width(text, px_size, bold)
     }
 }
 
@@ -2438,6 +2842,52 @@ fn rasterize_glyph(font: &FontRef<'_>, id: GlyphId, size: f32) -> CachedGlyph {
         offset_y: bounds.min.y,
         alpha,
     }
+}
+
+const GLYPH_LUT_LIGHT_INK: [u8; 256] = [
+    0, 13, 19, 23, 27, 30, 34, 37, 39, 42, 44, 47, 49, 51, 53, 55, 57, 59, 61, 63, 64, 66, 68, 69,
+    71, 73, 74, 76, 77, 79, 80, 82, 83, 84, 86, 87, 89, 90, 91, 92, 94, 95, 96, 97, 99, 100, 101,
+    102, 103, 105, 106, 107, 108, 109, 110, 111, 112, 113, 115, 116, 117, 118, 119, 120, 121, 122,
+    123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 133, 134, 135, 136, 137, 138, 139, 140,
+    141, 142, 143, 143, 144, 145, 146, 147, 148, 149, 150, 150, 151, 152, 153, 154, 155, 155, 156,
+    157, 158, 159, 159, 160, 161, 162, 163, 163, 164, 165, 166, 167, 167, 168, 169, 170, 170, 171,
+    172, 173, 173, 174, 175, 176, 176, 177, 178, 179, 179, 180, 181, 182, 182, 183, 184, 184, 185,
+    186, 187, 187, 188, 189, 189, 190, 191, 191, 192, 193, 193, 194, 195, 196, 196, 197, 198, 198,
+    199, 200, 200, 201, 202, 202, 203, 204, 204, 205, 205, 206, 207, 207, 208, 209, 209, 210, 211,
+    211, 212, 213, 213, 214, 214, 215, 216, 216, 217, 218, 218, 219, 219, 220, 221, 221, 222, 222,
+    223, 224, 224, 225, 225, 226, 227, 227, 228, 228, 229, 230, 230, 231, 231, 232, 233, 233, 234,
+    234, 235, 235, 236, 237, 237, 238, 238, 239, 239, 240, 241, 241, 242, 242, 243, 243, 244, 245,
+    245, 246, 246, 247, 247, 248, 248, 249, 250, 250, 251, 251, 252, 252, 253, 253, 254, 254, 255,
+];
+
+const GLYPH_LUT_DARK_INK: [u8; 256] = [
+    0, 1, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11, 12, 13, 13, 14, 15, 15, 16, 17, 18, 18,
+    19, 20, 20, 21, 22, 23, 23, 24, 25, 25, 26, 27, 28, 28, 29, 30, 30, 31, 32, 33, 33, 34, 35, 36,
+    36, 37, 38, 39, 39, 40, 41, 42, 42, 43, 44, 45, 45, 46, 47, 48, 48, 49, 50, 51, 51, 52, 53, 54,
+    54, 55, 56, 57, 58, 58, 59, 60, 61, 61, 62, 63, 64, 65, 65, 66, 67, 68, 69, 69, 70, 71, 72, 72,
+    73, 74, 75, 76, 77, 77, 78, 79, 80, 81, 81, 82, 83, 84, 85, 86, 86, 87, 88, 89, 90, 91, 91, 92,
+    93, 94, 95, 96, 96, 97, 98, 99, 100, 101, 102, 103, 103, 104, 105, 106, 107, 108, 109, 110,
+    110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 119, 120, 121, 122, 123, 124, 125, 126, 127,
+    128, 129, 130, 131, 132, 133, 134, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145,
+    146, 147, 148, 149, 150, 151, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165,
+    166, 168, 169, 170, 171, 172, 173, 174, 176, 177, 178, 179, 180, 181, 183, 184, 185, 186, 188,
+    189, 190, 191, 193, 194, 195, 197, 198, 199, 201, 202, 204, 205, 206, 208, 209, 211, 212, 214,
+    216, 217, 219, 221, 222, 224, 226, 228, 230, 232, 234, 236, 238, 240, 243, 246, 249, 255,
+];
+
+fn color_luma(color: Color) -> u32 {
+    (77 * u32::from(color.r) + 150 * u32::from(color.g) + 29 * u32::from(color.b)) >> 8
+}
+
+fn glyph_gamma_coverage(luma: u32, coverage: u8) -> u8 {
+    let dark = u32::from(GLYPH_LUT_DARK_INK[usize::from(coverage)]);
+    let light = u32::from(GLYPH_LUT_LIGHT_INK[usize::from(coverage)]);
+    ((dark * (255 - luma) + light * luma + 127) / 255) as u8
+}
+
+fn is_ascii_digit_slice(text: &str, start: usize, end: usize) -> bool {
+    text.get(start..end)
+        .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
 }
 
 fn blend_pixel_premul(buf: &mut [u8], idx: usize, color: Color, coverage: u8) {

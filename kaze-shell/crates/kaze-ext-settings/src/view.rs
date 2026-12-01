@@ -170,15 +170,18 @@ impl<'a> Ui<'a> {
         } else {
             rect.w * 0.40
         };
+        let title_h = (22.0 * self.font_scale).max(22.0);
+        let cap_h = (16.0 * self.font_scale).max(16.0);
+        let text_top = rect.y + ((rect.h - title_h - cap_h - 2.0) * 0.5).max(4.0);
         self.text(
-            Rect::new(left, rect.y + 1.0, label_width, rect.h * 0.54),
+            Rect::new(left, text_top, label_width, title_h),
             field.title(),
             self.fg,
             TypeRole::TitleMd,
             TextAlign::Left,
         );
         self.text(
-            Rect::new(left, rect.y + rect.h * 0.50, label_width, rect.h * 0.45),
+            Rect::new(left, text_top + title_h + 2.0, label_width, cap_h),
             field.key.join(" / "),
             self.muted,
             TypeRole::Caption,
@@ -211,13 +214,13 @@ impl<'a> Ui<'a> {
             let position = ((number - min) / (max - min)).clamp(0.0, 1.0) as f32;
             let id = format!("settings:slider:{index}");
             let slider = self.control(
-                Rect::new(control.x, control.y + 11.0, control.w, 23.0),
+                Rect::new(control.x, control.y + 12.0, control.w, 22.0),
                 &id,
                 false,
             );
             let layout = paint::draw_slider(&mut self.spec.commands, self.design, slider, position);
             self.text(
-                Rect::new(control.x, control.y - 3.0, control.w, 16.0),
+                Rect::new(control.x, control.y - 4.0, control.w, 16.0),
                 format!("{number:.2}"),
                 self.muted,
                 TypeRole::Caption,
@@ -298,7 +301,8 @@ impl SettingsView {
             TypeRole::TitleLg,
             TextAlign::Left,
         );
-        let nav_h = ((h - 75.0) / PAGES.len() as f32).clamp(23.0, 43.0);
+        let nav_min = (28.0 * state.effective_font_scale.max(1.0)).max(28.0);
+        let nav_h = ((h - 75.0) / PAGES.len() as f32).clamp(nav_min, 43.0);
         let selected_y = 60.0 + self.page as f32 * nav_h;
         self.sidebar.set_target(selected_y);
         if self.spec.is_none() {
@@ -596,7 +600,7 @@ impl SettingsView {
             );
             y += 42.0;
         }
-        let row_h = (46.0 * state.effective_font_scale.max(1.0)).clamp(46.0, 78.0);
+        let row_h = (52.0 * state.effective_font_scale.max(1.0)).clamp(52.0, 84.0);
         let bottom = h - 35.0;
         let count = ((bottom - y).max(0.0) / (row_h + 6.0)) as usize;
         if let Some(editor) = &self.edit {
@@ -774,14 +778,14 @@ impl SettingsView {
                 }
                 let text_w = (right - x - 8.0).max(80.0);
                 ui.text(
-                    Rect::new(x, at, text_w, 23.0),
+                    Rect::new(x, at + 2.0, text_w, 22.0),
                     format!("{id} {}", plugin.version),
                     ui.fg,
                     TypeRole::TitleMd,
                     TextAlign::Left,
                 );
                 ui.text(
-                    Rect::new(x, at + 22.0, text_w, 24.0),
+                    Rect::new(x, at + 26.0, text_w, 18.0),
                     subtitle,
                     ui.muted,
                     TypeRole::Caption,
@@ -810,14 +814,14 @@ impl SettingsView {
             paint::draw_text(
                 &mut ui.spec.commands,
                 ui.design,
-                Rect::new(x, y + 21.0, content_w, 28.0),
+                Rect::new(x, y + 24.0, content_w, 34.0),
                 caps,
                 ui.muted,
                 TypeRole::Caption,
                 TextAlign::Left,
                 2,
             );
-            y += 52.0;
+            y += 62.0;
             if self.warnings.is_empty() && self.diagnostics.is_empty() {
                 ui.text(
                     Rect::new(x, y, content_w, 34.0),

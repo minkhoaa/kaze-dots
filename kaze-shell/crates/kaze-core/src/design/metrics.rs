@@ -235,16 +235,16 @@ pub struct TypeTokens;
 impl TypeTokens {
     pub const fn style(self, role: TypeRole) -> TypeStyle {
         let (size, line, weight, tracking, digits) = match role {
-            TypeRole::DisplayXl => (64.0, 72.0, 500, 0.0, true),
-            TypeRole::DisplaySm => (32.0, 40.0, 500, 0.0, true),
+            TypeRole::DisplayXl => (64.0, 72.0, 500, -0.5, true),
+            TypeRole::DisplaySm => (30.0, 38.0, 500, -0.25, true),
             TypeRole::TitleLg => (20.0, 28.0, 600, -0.20, false),
-            TypeRole::TitleMd => (16.0, 24.0, 600, -0.10, false),
-            TypeRole::BodyMd => (14.0, 20.0, 500, 0.0, false),
+            TypeRole::TitleMd => (15.0, 22.0, 600, -0.10, false),
+            TypeRole::BodyMd => (13.5, 20.0, 400, 0.0, false),
             TypeRole::LabelMd => (13.0, 18.0, 500, 0.0, false),
-            TypeRole::LabelSm => (12.0, 16.0, 500, 0.0, false),
-            TypeRole::Caption => (11.0, 16.0, 500, 0.10, false),
-            TypeRole::Micro => (10.0, 12.0, 500, 0.15, false),
-            TypeRole::MonoTabular => (12.0, 16.0, 500, 0.0, true),
+            TypeRole::LabelSm => (12.0, 16.0, 500, 0.05, false),
+            TypeRole::Caption => (11.5, 16.0, 400, 0.10, false),
+            TypeRole::Micro => (10.5, 14.0, 600, 0.35, false),
+            TypeRole::MonoTabular => (12.5, 16.0, 500, 0.0, true),
             TypeRole::Clock => (13.5, 18.0, 700, 0.0, true),
         };
         TypeStyle {

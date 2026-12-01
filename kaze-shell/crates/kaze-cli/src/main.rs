@@ -271,7 +271,7 @@ fn run_doctor_cmd(args: &[String]) -> ExitCode {
     let (font_hint, sans_hint, clock_hint) =
         loaded_cfg
             .as_ref()
-            .map_or(("CaskaydiaCove Nerd Font", "Rubik", "Rubik"), |c| {
+            .map_or(("Rubik", "Rubik", "Rubik"), |c| {
                 (
                     c.bar.font.as_str(),
                     c.theme.font.as_str(),

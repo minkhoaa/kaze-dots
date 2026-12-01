@@ -16,7 +16,7 @@ const SIDEBAR_COMPACT_W: f32 = 48.0;
 const SIDEBAR_ROW_H: f32 = 30.0;
 const SIDEBAR_ROW_GAP: f32 = 8.0;
 const SLIDER_LEFT: f32 = 30.0;
-const SLIDER_RIGHT: f32 = 36.0;
+const SLIDER_RIGHT: f32 = 42.0;
 const SLIDER_ROW_HEIGHT: f32 = 30.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

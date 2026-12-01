@@ -972,9 +972,12 @@ pub fn draw_badge(
     let metrics = tokens.components.metrics(ComponentId::LabelBadge);
     let (fill, ink) = if role == AccentRole::Danger && tokens.mode == ThemeMode::Dark {
         let base = tokens.tonal_background(BackgroundRole::Card, ControlState::default(), role);
-        let fill = base.blend_over(tokens.color(ColorRole::Accent(role, AccentPart::Ink)), 0.72);
+        let fill = base.blend_over(
+            tokens.color(ColorRole::Accent(role, AccentPart::Fill)),
+            0.24,
+        );
         let ink = tokens.foreground_for(
-            ColorRole::Foreground(ForegroundRole::Primary),
+            ColorRole::Accent(role, AccentPart::Ink),
             fill,
             TEXT_CONTRAST,
         );

@@ -15,9 +15,8 @@ use widgets::{
 
 use kaze_core::compositor::{CompositorKind, WmAction};
 use kaze_core::design::{
-    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, DesignTokens,
-    ElevationLevel, ForegroundRole, IconSize, LogicalPx, TypeRole, HAIRLINE, MARK_CONTRAST,
-    STATUS_DOT, TEXT_CONTRAST,
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, DesignTokens, ElevationLevel,
+    ForegroundRole, LogicalPx, TypeRole, HAIRLINE, MARK_CONTRAST, STATUS_DOT, TEXT_CONTRAST,
 };
 use kaze_core::{CornerRadii, IconKind};
 use kaze_ui::primitives::{
@@ -1815,9 +1814,15 @@ fn push_widget_visual(
     }
 
     if let Some(count) = slot.badge_count.filter(|&count| count > 0) {
-        let radius = tokens.components.metrics(ComponentId::LabelBadge).radius.0;
-        let side = tokens.icons.style(IconSize::Px14).slot.0;
-        let rect = Rect::new(slot_rect.x + slot_rect.w - side, slot_rect.y, side, side);
+        let side = 15.0;
+        let badge_w = if count > 9 { 18.0 } else { side };
+        let radius = side * 0.5;
+        let rect = Rect::new(
+            slot_rect.x + slot_rect.w - badge_w,
+            slot_rect.y,
+            badge_w,
+            side,
+        );
         let fill = tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Fill));
         let ink = tokens.foreground_for(
             ColorRole::Accent(AccentRole::Accent, AccentPart::OnFill),

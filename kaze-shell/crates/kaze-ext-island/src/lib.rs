@@ -2,7 +2,7 @@
 
 use kaze_core::design::{
     AccentPart, AccentRole, BackgroundRole, ColorRole, ControlState, DesignTokens, ElevationLevel,
-    ForegroundRole, TypeRole, MARK_CONTRAST,
+    ForegroundRole, TypeRole, MARK_CONTRAST, TEXT_CONTRAST,
 };
 use kaze_core::{
     Anchor, AppState, Color, CornerRadii, CustomActivity, DirtyFlags, DisplayActivity,
@@ -30,7 +30,7 @@ const TIMER_MEDIA_TICK: &str = "island:media-tick";
 const TIMER_AUTO_COLLAPSE: &str = "island:auto-collapse";
 
 const ANIM_CANVAS_W: u32 = 448;
-const ANIM_CANVAS_H: u32 = 272;
+const ANIM_CANVAS_H: u32 = 296;
 const SHADOW_PAD: f32 = 12.0;
 const NOTCH_FLARE: f32 = 12.0;
 const PANEL_PAD: f32 = 14.0;
@@ -38,9 +38,9 @@ const ROW_GAP: f32 = 6.0;
 const BODY_TOP: f32 = 36.0;
 const MEDIA_HEIGHT: f32 = 80.0;
 const MEDIA_TRACK_HEIGHT: f32 = 10.0;
-const RECORD_HEIGHT: f32 = 40.0;
+const RECORD_HEIGHT: f32 = 48.0;
 const DISPLAY_HEIGHT: f32 = 50.0;
-const CUSTOM_HEIGHT: f32 = 34.0;
+const CUSTOM_HEIGHT: f32 = 38.0;
 const EMPTY_HEIGHT: f32 = 40.0;
 
 struct ExpandedRows {
@@ -190,7 +190,7 @@ impl IslandExtension {
             IslandMode::Collapsed => (196.0, 34.0, base_r.min(17.0)),
             IslandMode::Compact => (320.0, 38.0, base_r.min(19.0)),
             IslandMode::AbsorbedOsd => (296.0, 52.0, base_r.min(20.0)),
-            IslandMode::AbsorbedNotify => (384.0, 96.0, base_r),
+            IslandMode::AbsorbedNotify => (384.0, 112.0, base_r),
             IslandMode::Expanded => (420.0, ExpandedRows::new(state).height, base_r),
         }
     }
@@ -1441,31 +1441,46 @@ fn build_island_surface(
         }
         IslandMode::AbsorbedNotify => {
             if let Some(item) = absorbed_notify {
+                let critical = item.urgency == NotificationUrgency::Critical;
+                let accent = if critical {
+                    AccentRole::Danger
+                } else {
+                    AccentRole::Accent
+                };
                 icon_chip(
                     &mut commands,
                     Rect::new(inner_x + PANEL_PAD, PANEL_PAD, 30.0, 30.0),
                     IconKind::Bell,
                     tokens,
-                    AccentRole::Accent,
+                    accent,
                 );
                 let app = if item.app_name.is_empty() {
                     "Notification"
                 } else {
                     item.app_name.as_str()
                 };
+                let app_ink = tokens.foreground_for(
+                    if critical {
+                        ColorRole::Accent(AccentRole::Danger, AccentPart::Ink)
+                    } else {
+                        ColorRole::Foreground(ForegroundRole::Secondary)
+                    },
+                    bg,
+                    TEXT_CONTRAST,
+                );
                 let text_x = inner_x + PANEL_PAD + 40.0;
                 commands.push(primitives::text(
                     tokens,
-                    Rect::new(text_x, 12.0, inner_w - 108.0, 16.0),
+                    Rect::new(text_x, PANEL_PAD, inner_w - 108.0, 16.0),
                     app,
-                    muted,
-                    TypeRole::Caption,
+                    app_ink,
+                    TypeRole::LabelSm,
                     TextAlign::Left,
                     1,
                 ));
                 commands.push(primitives::text(
                     tokens,
-                    Rect::new(text_x, 29.0, inner_w - 108.0, 22.0),
+                    Rect::new(text_x, PANEL_PAD + 18.0, inner_w - 108.0, 22.0),
                     item.summary.clone(),
                     on_surface,
                     TypeRole::TitleMd,
@@ -1476,7 +1491,7 @@ fn build_island_surface(
                     primitives::draw_text(
                         &mut commands,
                         tokens,
-                        Rect::new(text_x, 52.0, inner_w - 72.0, 36.0),
+                        Rect::new(text_x, PANEL_PAD + 44.0, inner_w - 72.0, 40.0),
                         item.body.trim(),
                         muted,
                         TypeRole::BodyMd,
@@ -1489,7 +1504,12 @@ fn build_island_surface(
                     &mut commands,
                     &mut hit_targets,
                     Control {
-                        rect: Rect::new(inner_x + inner_w - PANEL_PAD - 28.0, 14.0, 28.0, 28.0),
+                        rect: Rect::new(
+                            inner_x + inner_w - PANEL_PAD - 28.0,
+                            PANEL_PAD,
+                            28.0,
+                            28.0,
+                        ),
                         id,
                     },
                     IconKind::Close,
@@ -1554,11 +1574,11 @@ fn build_island_surface(
             if let (Some(y), Some(record)) = (rows.record, state.record_activity.as_ref()) {
                 let card = Rect::new(content_x, y, content_w, RECORD_HEIGHT);
                 primitives::draw_card(&mut commands, tokens, card, tokens.geometry.card_radius.0);
-                let stop = Rect::new(right - 80.0, y + 4.0, 68.0, 32.0);
+                let stop = Rect::new(right - 80.0, y + 8.0, 68.0, 32.0);
                 let timer_width = if content_w >= 244.0 { 82.0 } else { 0.0 };
                 icon_chip(
                     &mut commands,
-                    Rect::new(content_x + 12.0, y + 4.0, 32.0, 32.0),
+                    Rect::new(content_x + 12.0, y + 8.0, 32.0, 32.0),
                     IconKind::Record,
                     tokens,
                     AccentRole::Danger,
@@ -1573,7 +1593,7 @@ fn build_island_surface(
                 let label_rect = if detail.is_empty() {
                     Rect::new(label_x, y, label_w, card.h)
                 } else {
-                    Rect::new(label_x, y + 2.0, label_w, 18.0)
+                    Rect::new(label_x, y + 3.0, label_w, 22.0)
                 };
                 commands.push(primitives::text(
                     tokens,
@@ -1587,7 +1607,7 @@ fn build_island_surface(
                 if !detail.is_empty() {
                     commands.push(primitives::text(
                         tokens,
-                        Rect::new(label_x, y + 20.0, label_w, 18.0),
+                        Rect::new(label_x, y + 25.0, label_w, 20.0),
                         detail,
                         muted,
                         TypeRole::BodyMd,
@@ -1642,7 +1662,7 @@ fn build_island_surface(
                 let w = (action_x - x - 10.0).max(0.0);
                 commands.push(primitives::text(
                     tokens,
-                    Rect::new(x, y + 5.0, w, 20.0),
+                    Rect::new(x, y + 4.0, w, 22.0),
                     title,
                     on_surface,
                     TypeRole::TitleMd,
@@ -1651,7 +1671,7 @@ fn build_island_surface(
                 ));
                 commands.push(primitives::text(
                     tokens,
-                    Rect::new(x, y + 26.0, w, 18.0),
+                    Rect::new(x, y + 26.0, w, 20.0),
                     detail,
                     muted,
                     TypeRole::BodyMd,
@@ -1691,14 +1711,14 @@ fn build_island_surface(
                 primitives::draw_badge(
                     &mut commands,
                     tokens,
-                    Rect::new(content_x + 10.0, y + 4.0, 64.0, 24.0),
+                    Rect::new(content_x + 10.0, y + 7.0, 64.0, 24.0),
                     &custom.badge,
                     AccentRole::Accent,
                 );
                 let label_y = if custom.subtitle.is_empty() {
-                    y + 7.0
+                    y + 11.0
                 } else {
-                    y + 1.0
+                    y + 3.0
                 };
                 commands.push(primitives::text(
                     tokens,
@@ -1712,7 +1732,7 @@ fn build_island_surface(
                 if !custom.subtitle.is_empty() {
                     commands.push(primitives::text(
                         tokens,
-                        Rect::new(content_x + 82.0, y + 17.0, content_w - 92.0, 14.0),
+                        Rect::new(content_x + 82.0, y + 19.0, content_w - 92.0, 16.0),
                         custom.subtitle.clone(),
                         muted,
                         TypeRole::Caption,
@@ -1964,7 +1984,7 @@ fn media_card(
     let (title, byline) = media_labels(state);
     commands.push(primitives::text(
         tokens,
-        Rect::new(x, card.y + 5.0, width, 16.0),
+        Rect::new(x, card.y + 4.0, width, 18.0),
         title,
         ink,
         TypeRole::LabelMd,
@@ -1974,7 +1994,7 @@ fn media_card(
     if !byline.is_empty() {
         commands.push(primitives::text(
             tokens,
-            Rect::new(x, card.y + 20.0, width, 14.0),
+            Rect::new(x, card.y + 21.0, width, 16.0),
             byline,
             muted,
             TypeRole::Caption,
@@ -1986,7 +2006,7 @@ fn media_card(
     let progress = preview.or_else(|| state.media.interpolated_progress(now_epoch_ms()));
     let track = Rect::new(
         card.x + 10.0,
-        card.y + 36.0,
+        card.y + 39.0,
         card.w - 20.0,
         MEDIA_TRACK_HEIGHT,
     );

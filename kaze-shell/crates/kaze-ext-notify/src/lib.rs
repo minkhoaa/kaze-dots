@@ -737,6 +737,10 @@ fn build_notify_surface(
         ColorRole::Foreground(ForegroundRole::Primary),
         TEXT_CONTRAST,
     );
+    let secondary = foreground(
+        ColorRole::Foreground(ForegroundRole::Secondary),
+        TEXT_CONTRAST,
+    );
     let muted = foreground(ColorRole::Foreground(ForegroundRole::Muted), TEXT_CONTRAST);
 
     let mut display_items = Vec::new();
@@ -789,12 +793,14 @@ fn build_notify_surface(
     let icon_size = tokens.icons.style(IconSize::Px24).slot.0;
     let text_x = panel_inset + icon_size + item_gap;
     let content_w = card_w - text_x - panel_inset;
-    let caption = tokens.typography.style(TypeRole::Caption);
+    let label_sm = tokens.typography.style(TypeRole::LabelSm);
     let title = tokens.typography.style(TypeRole::TitleMd);
     let body = tokens.typography.style(TypeRole::BodyMd);
     let tabular = tokens.typography.style(TypeRole::MonoTabular);
     let font_scale = state.effective_font_scale;
-    let meta_h = (caption.line_height.0 * font_scale).max(badge_metrics.height.0);
+    let app_h = label_sm.line_height.0 * font_scale;
+    let meta_h = app_h.max(badge_metrics.height.0);
+    let card_pad_y = panel_inset.max(14.0);
     let (anchor, _) = resolve_notify_anchor(&cfg.position, cfg.offset_x, cfg.offset_y);
     let anchored_side = anchor.intersects(Anchor::LEFT | Anchor::RIGHT);
     let slide = if anchored_side {
@@ -908,7 +914,7 @@ fn build_notify_surface(
             None
         };
         let prog_h = value_pct.map_or(0.0, |_| tabular.line_height.0 * font_scale);
-        let meta_gap = 2.0;
+        let meta_gap = 4.0;
         let body_gap = 4.0;
         let mut inner_h = summary_h;
         if show_meta {
@@ -923,13 +929,13 @@ fn build_notify_surface(
         if actions_h > 0.0 {
             inner_h += item_gap + actions_h;
         }
-        let card_top_pad = panel_inset
+        let card_top_pad = card_pad_y
             + if timeout_frac.is_some() {
                 expiry_h
             } else {
                 0.0
             };
-        let card_h = (card_top_pad + inner_h.max(icon_size) + panel_inset).ceil();
+        let card_h = (card_top_pad + inner_h.max(icon_size) + card_pad_y).ceil();
         let card_rect = Rect::new(0.0, 0.0, card_w, card_h);
         draw_panel(
             &mut commands,
@@ -1000,8 +1006,9 @@ fn build_notify_surface(
 
         let mut row_y = card_top_pad;
         if show_meta {
+            let meta_row_h = meta_h.max(close_size);
             let badge_w = if critical || group_info.is_some() {
-                72.0
+                76.0
             } else {
                 0.0
             };
@@ -1018,20 +1025,25 @@ fn build_notify_surface(
             let app_ink = if critical {
                 foreground(ColorRole::Accent(role, AccentPart::Ink), TEXT_CONTRAST)
             } else {
-                muted
+                secondary
             };
             draw_text(
                 &mut commands,
                 tokens,
-                Rect::new(text_x, row_y, app_w, meta_h),
+                Rect::new(text_x, row_y + (meta_row_h - app_h) * 0.5, app_w, app_h),
                 app_label,
                 app_ink,
-                TypeRole::Caption,
+                TypeRole::LabelSm,
                 TextAlign::Left,
                 1,
             );
             let badge_x = close_rect.x - item_gap - badge_w;
-            let badge_rect = Rect::new(badge_x, row_y, badge_w, badge_metrics.height.0);
+            let badge_rect = Rect::new(
+                badge_x,
+                row_y + (meta_row_h - badge_metrics.height.0) * 0.5,
+                badge_w,
+                badge_metrics.height.0,
+            );
             if critical {
                 draw_badge(&mut commands, tokens, badge_rect, "CRITICAL", role);
             } else if let Some((count, expanded)) = group_info {
@@ -1056,7 +1068,7 @@ fn build_notify_surface(
                     hit_targets.extend(layout.hit_target(id));
                 }
             }
-            row_y += meta_h.max(close_size) + meta_gap;
+            row_y += meta_row_h + meta_gap;
         }
         draw_text(
             &mut commands,
