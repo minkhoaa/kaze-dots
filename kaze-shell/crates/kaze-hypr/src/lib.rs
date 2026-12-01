@@ -353,6 +353,7 @@ struct RawClient {
     hidden: bool,
     floating: bool,
     fullscreen: serde_json::Value,
+    pinned: bool,
     pid: i32,
     #[serde(rename = "focusHistoryID")]
     focus_history_id: i32,
@@ -403,6 +404,7 @@ fn parse_clients(
                 h: ((c.at[1] + c.size[1]).ceil() - c.at[1].floor()) as i32,
                 floating: c.floating,
                 fullscreen: is_fullscreen_val(&c.fullscreen),
+                pinned: c.pinned,
                 focused,
                 pid: c.pid,
                 focus_history_id: c.focus_history_id,

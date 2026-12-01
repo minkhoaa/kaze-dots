@@ -435,6 +435,7 @@ pub struct WindowGeometry {
     pub h: i32,
     pub floating: bool,
     pub fullscreen: bool,
+    pub pinned: bool,
     pub focused: bool,
     pub pid: i32,
     pub focus_history_id: i32,

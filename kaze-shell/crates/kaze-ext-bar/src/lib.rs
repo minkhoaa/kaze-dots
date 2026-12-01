@@ -15,14 +15,17 @@ use widgets::{
 
 use kaze_core::compositor::{CompositorKind, WmAction};
 use kaze_core::design::{
-    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
-    DesignTokens, ElevationLevel, ForegroundRole, LogicalPx, TypeRole, EDGE_MARGIN, HAIRLINE,
-    MARK_CONTRAST, MENU_ROW_GAP, POPOVER_GAP, STATUS_DOT, TEXT_CONTRAST,
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, DesignTokens, ElevationLevel,
+    ForegroundRole, LogicalPx, TypeRole, HAIRLINE, MARK_CONTRAST, STATUS_DOT, TEXT_CONTRAST,
 };
-use kaze_core::{bar_anchored_placement, BarEdgeInfo, BarPopoverAlign, CornerRadii, IconKind};
+use kaze_core::{BarEdgeInfo, CornerRadii, IconKind};
+use kaze_ui::menu::{
+    build_menu_surface, visible_row_cap, MenuAnchor, MenuBarAlign, MenuBuildParams, MenuEntry,
+    MenuNavState, MenuOutcome, MenuToggle,
+};
 use kaze_ui::primitives::{
-    draw_frame, draw_hairline, draw_icon, draw_list_row, draw_panel_frame, draw_popover,
-    draw_status_dot, draw_text, fill_rect, panel_background, Content, Control,
+    draw_frame, draw_hairline, draw_icon, draw_panel_frame, draw_status_dot, draw_text, fill_rect,
+    panel_background,
 };
 
 const GHOST_PEEK_TIMER_ID: &str = "bar:ghost-peek-hide";
@@ -40,6 +43,8 @@ struct WinMenuState {
     window_addr: String,
     floating: bool,
     fullscreen: bool,
+    pinned: bool,
+    nav: MenuNavState,
 }
 
 #[derive(Debug, Clone)]
@@ -561,10 +566,54 @@ impl BarExtension {
 
         if let Some(ref menu) = self.win_menu {
             if let Some(output) = state.outputs.get(&menu.output_name) {
-                let hovered = self.hovered_targets.get("bar:winmenu").map(String::as_str);
-                if let Some(spec) = build_win_menu_surface(state, output, menu, hovered) {
+                if let Some(spec) = build_win_menu_surface(state, output, menu) {
                     self.cached_specs.push(spec);
                 }
+            }
+        }
+    }
+
+    fn apply_win_menu_outcome(
+        &mut self,
+        outcome: MenuOutcome,
+        ctx: &mut ShellContext,
+    ) -> DirtyFlags {
+        match outcome {
+            MenuOutcome::Ignored | MenuOutcome::OpenSubmenu(_) | MenuOutcome::Back => {
+                DirtyFlags::NONE
+            }
+            MenuOutcome::Redraw => {
+                self.rebuild(ctx.state);
+                DirtyFlags::BAR
+            }
+            MenuOutcome::Close => {
+                self.win_menu = None;
+                self.rebuild(ctx.state);
+                DirtyFlags::BAR
+            }
+            MenuOutcome::Activate(id) => {
+                match id.as_str() {
+                    "winmenu:fullscreen" => {
+                        ctx.push_action(ShellAction::Wm(WmAction::Fullscreen));
+                    }
+                    "winmenu:float" => {
+                        ctx.push_action(ShellAction::Wm(WmAction::Floating));
+                    }
+                    "winmenu:pin" => {
+                        ctx.push_action(ShellAction::Wm(WmAction::Pin));
+                    }
+                    "winmenu:close" => {
+                        if let Some(ref m) = self.win_menu {
+                            ctx.push_action(ShellAction::Wm(WmAction::Close(
+                                m.window_addr.clone(),
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+                self.win_menu = None;
+                self.rebuild(ctx.state);
+                DirtyFlags::BAR
             }
         }
     }
@@ -673,6 +722,23 @@ impl KazeExtension for BarExtension {
             }
             SystemEvent::PointerEnter { surface_id, x, y }
             | SystemEvent::PointerMotion { surface_id, x, y } => {
+                if surface_id == "bar:winmenu" {
+                    let hit = self
+                        .cached_specs
+                        .iter()
+                        .find(|s| s.id == "bar:winmenu")
+                        .and_then(|s| s.hit_targets.iter().find(|t| t.rect.contains(*x, *y)))
+                        .map(|t| t.id.clone());
+                    let changed = self
+                        .win_menu
+                        .as_mut()
+                        .is_some_and(|menu| menu.nav.hover_at(hit.as_deref()));
+                    if changed {
+                        self.rebuild(ctx.state);
+                        return DirtyFlags::BAR;
+                    }
+                    return DirtyFlags::NONE;
+                }
                 if !surface_id.starts_with("bar:") {
                     return DirtyFlags::NONE;
                 }
@@ -695,6 +761,17 @@ impl KazeExtension for BarExtension {
                 }
             }
             SystemEvent::PointerLeave { surface_id } => {
+                if surface_id == "bar:winmenu" {
+                    let changed = self
+                        .win_menu
+                        .as_mut()
+                        .is_some_and(|menu| menu.nav.clear_hover());
+                    if changed {
+                        self.rebuild(ctx.state);
+                        return DirtyFlags::BAR;
+                    }
+                    return DirtyFlags::NONE;
+                }
                 if !surface_id.starts_with("bar:") {
                     return DirtyFlags::NONE;
                 }
@@ -800,9 +877,19 @@ impl KazeExtension for BarExtension {
                 self.sync_demand(ctx);
                 DirtyFlags::BAR | DirtyFlags::LAYOUT | DirtyFlags::THEME
             }
-            SystemEvent::SessionLockRequested
-            | SystemEvent::LockWorkerCommitted
-            | SystemEvent::LockWorkerExited
+            SystemEvent::SessionLockRequested | SystemEvent::LockWorkerCommitted => {
+                let closed = self.win_menu.take().is_some();
+                if closed {
+                    self.rebuild(ctx.state);
+                }
+                self.sync_demand(ctx);
+                if closed {
+                    DirtyFlags::BAR
+                } else {
+                    DirtyFlags::NONE
+                }
+            }
+            SystemEvent::LockWorkerExited
             | SystemEvent::SessionUnlockRequested
             | SystemEvent::PrepareForSleep(_)
             | SystemEvent::OutputsPowerChanged => {
@@ -857,31 +944,19 @@ impl KazeExtension for BarExtension {
                 button,
             } => {
                 if surface_id == "bar:winmenu" {
-                    if *button != PointerButton::Left {
+                    let Some(entries) = self
+                        .win_menu
+                        .as_ref()
+                        .map(|menu| win_menu_entries(ctx.state, menu))
+                    else {
                         return DirtyFlags::NONE;
-                    }
-                    match target_id.as_str() {
-                        "winmenu:fullscreen" => {
-                            ctx.push_action(ShellAction::Wm(WmAction::Fullscreen));
-                        }
-                        "winmenu:float" => {
-                            ctx.push_action(ShellAction::Wm(WmAction::Floating));
-                        }
-                        "winmenu:pin" => {
-                            ctx.push_action(ShellAction::Wm(WmAction::Pin));
-                        }
-                        "winmenu:close" => {
-                            if let Some(ref m) = self.win_menu {
-                                ctx.push_action(ShellAction::Wm(WmAction::Close(
-                                    m.window_addr.clone(),
-                                )));
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.win_menu = None;
-                    self.rebuild(ctx.state);
-                    return DirtyFlags::BAR;
+                    };
+                    let outcome = self
+                        .win_menu
+                        .as_mut()
+                        .map(|menu| menu.nav.handle_click(target_id, *button, &entries, false))
+                        .unwrap_or(MenuOutcome::Ignored);
+                    return self.apply_win_menu_outcome(outcome, ctx);
                 }
 
                 if !surface_id.starts_with("bar:") {
@@ -1130,6 +1205,8 @@ impl KazeExtension for BarExtension {
                                         window_addr: w.address.clone(),
                                         floating: w.floating,
                                         fullscreen: w.fullscreen,
+                                        pinned: w.pinned,
+                                        nav: MenuNavState::default(),
                                     });
                                 }
                                 self.rebuild(ctx.state);
@@ -1277,6 +1354,29 @@ impl KazeExtension for BarExtension {
                 delta_y,
                 modifiers,
             } => {
+                if surface_id == "bar:winmenu" {
+                    let Some((entries, out_h)) = self.win_menu.as_ref().map(|menu| {
+                        let out_h = ctx
+                            .state
+                            .outputs
+                            .get(&menu.output_name)
+                            .map(|o| o.height.max(0) as u32)
+                            .unwrap_or(1080);
+                        (win_menu_entries(ctx.state, menu), out_h)
+                    }) else {
+                        return DirtyFlags::NONE;
+                    };
+                    let cap = visible_row_cap(ctx.state.design.as_ref(), out_h, false);
+                    let changed = self
+                        .win_menu
+                        .as_mut()
+                        .is_some_and(|menu| menu.nav.scroll_by(*delta_y, &entries, cap));
+                    if changed {
+                        self.rebuild(ctx.state);
+                        return DirtyFlags::BAR;
+                    }
+                    return DirtyFlags::NONE;
+                }
                 if !surface_id.starts_with("bar:") {
                     return DirtyFlags::NONE;
                 }
@@ -1305,12 +1405,25 @@ impl KazeExtension for BarExtension {
                 }
                 DirtyFlags::NONE
             }
-            SystemEvent::KeyInput { surface_id, key }
-                if surface_id == "bar:winmenu" && key.pressed && key.keysym == 0xff1b =>
-            {
-                self.win_menu = None;
-                self.rebuild(ctx.state);
-                DirtyFlags::BAR
+            SystemEvent::KeyInput { surface_id, key } if surface_id == "bar:winmenu" => {
+                let Some((entries, out_h)) = self.win_menu.as_ref().map(|menu| {
+                    let out_h = ctx
+                        .state
+                        .outputs
+                        .get(&menu.output_name)
+                        .map(|o| o.height.max(0) as u32)
+                        .unwrap_or(1080);
+                    (win_menu_entries(ctx.state, menu), out_h)
+                }) else {
+                    return DirtyFlags::NONE;
+                };
+                let cap = visible_row_cap(ctx.state.design.as_ref(), out_h, false);
+                let outcome = self
+                    .win_menu
+                    .as_mut()
+                    .map(|menu| menu.nav.handle_key(key, &entries, false, cap))
+                    .unwrap_or(MenuOutcome::Ignored);
+                self.apply_win_menu_outcome(outcome, ctx)
             }
             SystemEvent::SurfaceClosed { surface_id }
             | SystemEvent::KeyboardFocusLost { surface_id }
@@ -3017,143 +3130,110 @@ fn has_win_menu_actions(caps: &kaze_core::compositor::CompositorCapabilities) ->
     caps.window_fullscreen || caps.window_float || caps.window_pin || caps.window_close
 }
 
+fn win_menu_entries(state: &AppState, menu: &WinMenuState) -> Vec<MenuEntry> {
+    let caps = &state.capabilities;
+    let mut entries = Vec::with_capacity(5);
+    if caps.window_fullscreen {
+        entries.push(MenuEntry::Action {
+            id: "winmenu:fullscreen".into(),
+            label: if menu.fullscreen {
+                "Exit Fullscreen".into()
+            } else {
+                "Fullscreen".into()
+            },
+            icon: Some(IconKind::FitScreen),
+            shortcut: None,
+            toggle: MenuToggle::Check(menu.fullscreen),
+            danger: false,
+            enabled: true,
+            has_submenu: false,
+        });
+    }
+    if caps.window_float {
+        entries.push(MenuEntry::Action {
+            id: "winmenu:float".into(),
+            label: if menu.floating {
+                "Tile".into()
+            } else {
+                "Float".into()
+            },
+            icon: Some(IconKind::Windows),
+            shortcut: None,
+            toggle: MenuToggle::Check(menu.floating),
+            danger: false,
+            enabled: true,
+            has_submenu: false,
+        });
+    }
+    if caps.window_pin {
+        entries.push(MenuEntry::Action {
+            id: "winmenu:pin".into(),
+            label: if menu.pinned {
+                "Unpin".into()
+            } else {
+                "Pin".into()
+            },
+            icon: Some(IconKind::Pin),
+            shortcut: None,
+            toggle: MenuToggle::Check(menu.pinned),
+            danger: false,
+            enabled: true,
+            has_submenu: false,
+        });
+    }
+    if caps.window_close {
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Action {
+            id: "winmenu:close".into(),
+            label: "Close Window".into(),
+            icon: Some(IconKind::Close),
+            shortcut: None,
+            toggle: MenuToggle::None,
+            danger: true,
+            enabled: true,
+            has_submenu: false,
+        });
+    }
+    entries
+}
+
 fn build_win_menu_surface(
     state: &AppState,
     output: &OutputInfo,
     menu: &WinMenuState,
-    hovered_item: Option<&str>,
 ) -> Option<SurfaceSpec> {
-    let tokens = state.design.as_ref();
-    let menu_metrics = tokens.components.metrics(ComponentId::ContextMenu);
-    let row_h = tokens.components.metrics(ComponentId::ListRow).height.0;
-    let row_gap = MENU_ROW_GAP.0;
-    let pad_x = menu_metrics.pad_x.0;
-    let pad_y = menu_metrics.pad_y.0;
-
-    let caps = &state.capabilities;
-    let items: Vec<_> = [
-        (
-            caps.window_fullscreen,
-            "winmenu:fullscreen",
-            if menu.fullscreen {
-                "Exit Fullscreen"
-            } else {
-                "Fullscreen"
-            },
-            ColorRole::Foreground(ForegroundRole::Primary),
-        ),
-        (
-            caps.window_float,
-            "winmenu:float",
-            if menu.floating { "Tile" } else { "Float" },
-            ColorRole::Foreground(ForegroundRole::Primary),
-        ),
-        (
-            caps.window_pin,
-            "winmenu:pin",
-            "Toggle Pin",
-            ColorRole::Accent(AccentRole::Accent, AccentPart::Ink),
-        ),
-        (
-            caps.window_close,
-            "winmenu:close",
-            "Close Window",
-            ColorRole::Accent(AccentRole::Danger, AccentPart::Ink),
-        ),
-    ]
-    .into_iter()
-    .filter(|(supported, ..)| *supported)
-    .collect();
-    if items.is_empty() {
+    let entries = win_menu_entries(state, menu);
+    if !entries
+        .iter()
+        .any(|entry| matches!(entry, MenuEntry::Action { .. }))
+    {
         return None;
     }
-
-    let w = 184u32.max(menu_metrics.min_width.0.ceil() as u32);
-    let h =
-        (pad_y * 2.0 + items.len() as f32 * row_h + items.len().saturating_sub(1) as f32 * row_gap)
-            .max(menu_metrics.height.0)
-            .ceil() as u32;
-    let mut commands = Vec::with_capacity(items.len() * 3 + 1);
-    let mut hit_targets = Vec::with_capacity(items.len());
-    draw_popover(
-        &mut commands,
-        tokens,
-        Rect::new(0.0, 0.0, w as f32, h as f32),
-    );
-
-    for (idx, (_, id, label, role)) in items.iter().enumerate() {
-        let rect = Rect::new(
-            pad_x,
-            pad_y + idx as f32 * (row_h + row_gap),
-            w as f32 - pad_x * 2.0,
-            row_h,
-        );
-        let control = ControlState {
-            hovered: hovered_item == Some(*id),
-            ..ControlState::default()
-        };
-        let layout = draw_list_row(
-            &mut commands,
-            tokens,
-            Control::new(rect, BackgroundRole::Popover).with_state(control),
-            Content::default(),
-        );
-        let fill = tokens.tonal_background(BackgroundRole::Popover, control, AccentRole::Accent);
-        let col = tokens.foreground_for(*role, fill, TEXT_CONTRAST);
-        draw_text(
-            &mut commands,
-            tokens,
-            layout.content,
-            *label,
-            col,
-            TypeRole::LabelMd,
-            TextAlign::Left,
-            1,
-        );
-        hit_targets.extend(layout.hit_target(*id));
-    }
-
+    let output_span = if menu.bar_edge.position.is_vertical() {
+        output.height
+    } else {
+        output.width
+    };
     let align = match menu.anchor_offset {
-        Some(pos) => BarPopoverAlign::Offset {
-            pos,
-            surface_span: if menu.bar_edge.position.is_vertical() {
-                h as i32
-            } else {
-                w as i32
-            },
-            output_span: if menu.bar_edge.position.is_vertical() {
-                output.height
-            } else {
-                output.width
+        Some(pos) => MenuBarAlign::Pointer { pos, output_span },
+        None => MenuBarAlign::Start,
+    };
+    Some(build_menu_surface(
+        state,
+        MenuBuildParams {
+            id: "bar:winmenu",
+            namespace: "kaze-bar-menu",
+            output_name: Some(output.name.clone()),
+            output_height: output.height.max(0) as u32,
+            entries: &entries,
+            header_back: None,
+            nav: &menu.nav,
+            anchor: MenuAnchor::Bar {
+                bar: Some(menu.bar_edge),
+                align,
             },
         },
-        None => BarPopoverAlign::Start,
-    };
-    let (anchor, margin) =
-        bar_anchored_placement(Some(menu.bar_edge), align, POPOVER_GAP, EDGE_MARGIN);
-
-    Some(SurfaceSpec {
-        id: "bar:winmenu".to_string(),
-        namespace: "kaze-bar-menu".to_string(),
-        output: Some(output.name.clone()),
-        layer: Layer::Overlay,
-        keyboard_interactivity: KeyboardMode::Exclusive,
-        anchor,
-        exclusive_zone: 0,
-        width: w,
-        height: h,
-        margin,
-        corner_radius: menu_metrics.radius.0,
-        background: Color::TRANSPARENT,
-        border_color: Color::TRANSPARENT,
-        border_width: 0.0,
-        commands,
-        hit_targets,
-        animating: false,
-        input_regions: None,
-        ime_cursor_rect: None,
-        track_pointer_motion: true,
-    })
+    ))
 }
 
 #[cfg(test)]
@@ -4508,10 +4588,12 @@ mod tests {
                 window_addr: "0x1".into(),
                 floating: false,
                 fullscreen: false,
+                pinned: false,
                 bar_edge,
                 anchor_offset: Some(120),
+                nav: MenuNavState::default(),
             };
-            let spec = build_win_menu_surface(&state, &virtual_out("DP-1"), &menu, None)
+            let spec = build_win_menu_surface(&state, &virtual_out("DP-1"), &menu)
                 .expect("window menu spec");
             assert_eq!(spec.namespace, "kaze-bar-menu");
             assert_eq!(spec.exclusive_zone, 0);
@@ -4546,5 +4628,86 @@ mod tests {
                     .0
             );
         }
+    }
+
+    #[test]
+    fn bar_winmenu_supports_keyboard_activation_and_closes_on_lock() {
+        let mut state = AppState::new(Config::default());
+        state.capabilities.window_fullscreen = true;
+        state.capabilities.window_float = true;
+        state.capabilities.window_pin = true;
+        state.capabilities.window_close = true;
+        state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+        state.windows.push(WindowGeometry {
+            address: "0xbeef".into(),
+            title: "Foot".into(),
+            class: "foot".into(),
+            focused: true,
+            pinned: true,
+            ..WindowGeometry::default()
+        });
+        state.active_window_address = Some("0xbeef".into());
+
+        let mut ext = BarExtension::new();
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_init(&mut ctx);
+            ext.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: "bar:DP-1".into(),
+                    target_id: "active_window".into(),
+                    button: PointerButton::Right,
+                },
+                &mut ctx,
+            );
+        }
+        assert!(ext.surfaces().iter().any(|s| s.id == "bar:winmenu"));
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: "bar:winmenu".into(),
+                    key: kaze_core::KeyEvent {
+                        keysym: 0xff57,
+                        utf8: None,
+                        modifiers: kaze_core::KeyModifiers::default(),
+                        pressed: true,
+                    },
+                },
+                &mut ctx,
+            );
+            ext.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: "bar:winmenu".into(),
+                    key: kaze_core::KeyEvent {
+                        keysym: 0xff0d,
+                        utf8: None,
+                        modifiers: kaze_core::KeyModifiers::default(),
+                        pressed: true,
+                    },
+                },
+                &mut ctx,
+            );
+            assert!(ctx
+                .actions
+                .contains(&ShellAction::Wm(WmAction::Close("0xbeef".into()))));
+        }
+        assert!(!ext.surfaces().iter().any(|s| s.id == "bar:winmenu"));
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: "bar:DP-1".into(),
+                    target_id: "active_window".into(),
+                    button: PointerButton::Right,
+                },
+                &mut ctx,
+            );
+            assert!(ext.surfaces().iter().any(|s| s.id == "bar:winmenu"));
+            ext.on_event(&SystemEvent::LockWorkerCommitted, &mut ctx);
+        }
+        assert!(!ext.surfaces().iter().any(|s| s.id == "bar:winmenu"));
     }
 }

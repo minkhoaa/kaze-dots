@@ -120,6 +120,8 @@ fn symbol(kind: IconKind, level: Option<u8>) -> Symbol {
         IconKind::PaintBucket => Symbol::PaintBucket,
         IconKind::ContentCopy => Symbol::ContentCopy,
         IconKind::Save => Symbol::Save,
+        IconKind::ChevronLeft => Symbol::ChevronLeft,
+        IconKind::ChevronRight => Symbol::ChevronRight,
     }
 }
 

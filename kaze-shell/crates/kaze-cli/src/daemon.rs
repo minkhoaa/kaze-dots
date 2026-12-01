@@ -49,7 +49,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use plugins::Plugins;
 use settings::SettingsJobs;
 use smithay_client_toolkit::reexports::client::Connection;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::FileTypeExt;
@@ -141,6 +141,71 @@ struct Daemon {
     screentime_idle: bool,
     fired_cal_reminders: HashSet<ReminderKey>,
     next_internal_notification_id: u32,
+    open_overlays: BTreeSet<String>,
+}
+
+const OVERLAY_MENU_GROUP: &[&str] = &[
+    "tray:menu",
+    "bar:winmenu",
+    "dock:menu",
+    "session:main",
+    "cc:main",
+    "launcher:main",
+    "clipboard:main",
+];
+
+fn open_overlay_menus(extensions: &[Box<dyn KazeExtension>]) -> BTreeSet<String> {
+    let mut open = BTreeSet::new();
+    for ext in extensions {
+        for spec in ext.surfaces() {
+            if OVERLAY_MENU_GROUP.contains(&spec.id.as_str()) {
+                open.insert(spec.id);
+            }
+        }
+    }
+    open
+}
+
+fn enforce_overlay_mutual_exclusion(
+    extensions: &mut [Box<dyn KazeExtension>],
+    state: &mut AppState,
+    prev_open: &mut BTreeSet<String>,
+) -> (DirtyFlags, Vec<ShellAction>) {
+    let current = open_overlay_menus(extensions);
+    let newly_opened: Vec<String> = current.difference(prev_open).cloned().collect();
+    let keep = newly_opened.last().cloned();
+    let to_close: Vec<String> = if let Some(keep_id) = keep {
+        current
+            .iter()
+            .filter(|id| *id != &keep_id)
+            .cloned()
+            .collect()
+    } else if current.len() > 1 {
+        let keep_id = current.iter().next_back().cloned();
+        current
+            .iter()
+            .filter(|id| Some((*id).clone()) != keep_id)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut dirty = DirtyFlags::NONE;
+    let mut actions = Vec::new();
+    if !to_close.is_empty() {
+        let mut ctx = ShellContext::new(state);
+        for surface_id in to_close {
+            let ev = SystemEvent::SurfaceClosed { surface_id };
+            for ext in extensions.iter_mut() {
+                dirty |= ext.on_event(&ev, &mut ctx);
+            }
+        }
+        dirty |= ctx.dirty;
+        actions.extend(ctx.actions);
+    }
+    *prev_open = open_overlay_menus(extensions);
+    (dirty, actions)
 }
 
 const CAPTURE_TIMEOUT: &str = "capture:screencopy-timeout";
@@ -969,6 +1034,7 @@ impl Daemon {
             }
         }
         self.execute_actions(actions);
+        self.settle_overlay_exclusion(&mut dirty);
         if !matches!(event, SystemEvent::ControlCenterChanged(_))
             && self.state.cc_open != prev_cc_open
         {
@@ -1055,6 +1121,18 @@ impl Daemon {
                     )
                 })
             })
+    }
+
+    fn settle_overlay_exclusion(&mut self, dirty: &mut DirtyFlags) {
+        let (ex_dirty, ex_actions) = enforce_overlay_mutual_exclusion(
+            &mut self.extensions,
+            &mut self.state,
+            &mut self.open_overlays,
+        );
+        *dirty |= ex_dirty;
+        if !ex_actions.is_empty() {
+            self.execute_actions(ex_actions);
+        }
     }
 
     fn sync_popover_state(&mut self) {
@@ -2098,8 +2176,8 @@ impl Daemon {
             actions.extend(ctx.actions);
         }
         self.execute_actions(actions);
+        self.settle_overlay_exclusion(&mut dirty);
         if self.state.cc_open != prev_cc_open {
-            // Commit auto-layer elevations before mapping the keyboard-focusable popover.
             self.dispatch_system_event(SystemEvent::ControlCenterChanged(self.state.cc_open));
         }
         self.sync_popover_state();
@@ -2313,6 +2391,7 @@ impl Daemon {
             }
             self.pending_dmenu = Some(responder);
 
+            let prev_cc_open = self.state.cc_open;
             let mut handled = false;
             let mut dirty = DirtyFlags::NONE;
             let mut actions = Vec::new();
@@ -2333,6 +2412,10 @@ impl Daemon {
                 actions.extend(ctx.actions);
             }
             self.execute_actions(actions);
+            self.settle_overlay_exclusion(&mut dirty);
+            if self.state.cc_open != prev_cc_open {
+                self.dispatch_system_event(SystemEvent::ControlCenterChanged(self.state.cc_open));
+            }
             self.sync_popover_state();
             if !dirty.is_empty() {
                 self.sync_ui_surfaces(dirty);
@@ -3177,6 +3260,7 @@ impl Daemon {
                     }
                 }
                 self.execute_actions(actions);
+                self.settle_overlay_exclusion(&mut dirty);
                 if self.state.cc_open != prev_cc_open {
                     self.dispatch_system_event(SystemEvent::ControlCenterChanged(
                         self.state.cc_open,
@@ -3535,6 +3619,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         screentime_idle: false,
         fired_cal_reminders: HashSet::new(),
         next_internal_notification_id: 0,
+        open_overlays: BTreeSet::new(),
     };
     daemon.sync_config_symlink_watch();
 
@@ -4016,6 +4101,116 @@ mod lock_tests {
                 Some(LayoutPreset::Island),
             ),
             Some(LayoutPreset::Swiss)
+        );
+    }
+
+    #[test]
+    fn overlay_mutual_exclusion_closes_previous_menu_before_sync() {
+        let mut cfg = Config::default();
+        cfg.dock.enabled = true;
+        cfg.dock.pinned_apps = vec!["foot.desktop".into()];
+        let mut state = AppState::new(cfg);
+        state.outputs.insert(
+            "DP-1".into(),
+            kaze_core::OutputInfo {
+                name: "DP-1".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                ..kaze_core::OutputInfo::default()
+            },
+        );
+
+        let mut extensions: Vec<Box<dyn KazeExtension>> = vec![
+            Box::new(ControlCenterExtension::new()),
+            Box::new(TrayExtension::new()),
+            Box::new(SessionMenuExtension::new()),
+            Box::new(DockExtension::new()),
+            Box::new(LauncherExtension::new()),
+            Box::new(ClipboardExtension::new(None, None)),
+        ];
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            for ext in &mut extensions {
+                ext.on_init(&mut ctx);
+            }
+        }
+        let mut prev_open = BTreeSet::new();
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            extensions[0].on_ipc("cc-open", &[], &mut ctx);
+        }
+        let _ = enforce_overlay_mutual_exclusion(&mut extensions, &mut state, &mut prev_open);
+        assert_eq!(
+            open_overlay_menus(&extensions),
+            BTreeSet::from(["cc:main".into()])
+        );
+        assert!(state.cc_open);
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            let menu = kaze_core::TrayMenuState {
+                service: ":1.42".into(),
+                menu_path: "/Menu".into(),
+                items: vec![kaze_core::TrayMenuEntry {
+                    id: 1,
+                    label: "Open".into(),
+                    enabled: true,
+                    ..kaze_core::TrayMenuEntry::default()
+                }],
+            };
+            extensions[1].on_event(&SystemEvent::TrayMenuLoaded(menu), &mut ctx);
+        }
+        let (_, actions) =
+            enforce_overlay_mutual_exclusion(&mut extensions, &mut state, &mut prev_open);
+        assert_eq!(
+            open_overlay_menus(&extensions),
+            BTreeSet::from(["tray:menu".into()])
+        );
+        assert!(!state.cc_open);
+        let _ = actions;
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            extensions[2].on_ipc("session-menu-toggle", &[], &mut ctx);
+        }
+        let (_, actions) =
+            enforce_overlay_mutual_exclusion(&mut extensions, &mut state, &mut prev_open);
+        assert_eq!(
+            open_overlay_menus(&extensions),
+            BTreeSet::from(["session:main".into()])
+        );
+        assert!(actions.contains(&ShellAction::TrayMenuVisibility(false)));
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            extensions[3].on_ipc("dock-menu-open", &["foot.desktop".into()], &mut ctx);
+        }
+        let _ = enforce_overlay_mutual_exclusion(&mut extensions, &mut state, &mut prev_open);
+        assert_eq!(
+            open_overlay_menus(&extensions),
+            BTreeSet::from(["dock:menu".into()])
+        );
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            extensions[4].on_ipc("launcher-toggle", &[], &mut ctx);
+        }
+        let _ = enforce_overlay_mutual_exclusion(&mut extensions, &mut state, &mut prev_open);
+        assert_eq!(
+            open_overlay_menus(&extensions),
+            BTreeSet::from(["launcher:main".into()])
+        );
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            extensions[5].on_ipc("clipboard-toggle", &[], &mut ctx);
+        }
+        let _ = enforce_overlay_mutual_exclusion(&mut extensions, &mut state, &mut prev_open);
+        assert_eq!(
+            open_overlay_menus(&extensions),
+            BTreeSet::from(["clipboard:main".into()])
         );
     }
 }
