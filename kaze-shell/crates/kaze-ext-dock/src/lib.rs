@@ -1,13 +1,19 @@
 #![deny(clippy::unwrap_used)]
 
-use kaze_core::ui::{self, M3Theme, TonalLevel, SHADOW_PAD};
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
+    ElevationLevel, ForegroundRole, TypeRole, HAIRLINE,
+};
 use kaze_core::{
     find_desktop_app_for_class, Anchor, AppState, BarPosition, Color, CornerRadii, DesktopApp,
-    DirtyFlags, DockHideMode, EdgeInsets, FontWeight, HitTarget, IpcResult, KazeExtension,
-    KeyboardMode, Layer, OutputInfo, PaintCmd, PointerButton, Rect, ShellAction, ShellContext,
-    Spring, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
+    DirtyFlags, DockHideMode, EdgeInsets, HitTarget, IpcResult, KazeExtension, KeyboardMode, Layer,
+    OutputInfo, PaintCmd, PointerButton, Rect, ShellAction, ShellContext, Spring, SurfaceSpec,
+    SystemEvent, TextAlign, WindowGeometry,
 };
+use kaze_ui::primitives;
 use std::collections::{BTreeSet, HashMap};
+
+const DOCK_ICON_TRAVEL_MARGIN: f32 = 14.0;
 
 const DOCK_REVEAL_TIMER_PREFIX: &str = "dock:reveal:";
 const DOCK_HIDE_TIMER_PREFIX: &str = "dock:hide:";
@@ -232,30 +238,24 @@ impl DockExtension {
         mag_sp: Spring,
     ) -> SurfaceSpec {
         let dock = &state.config.dock;
-        let theme = M3Theme {
-            opacity: state
-                .layout_preset
-                .overlay_bg_opacity(dock.background_opacity),
-            ..M3Theme::from_state(state)
-        };
-        let colors = theme.colors;
-        let border = colors.outline_variant_color();
-        let primary = colors.primary_color();
-        let secondary = colors.secondary_color();
-        let on_surface = colors.on_surface_color();
-        let surface_container = colors.surface_container_color();
+        let tokens = state.design.as_ref();
+        let primary = tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Mark));
+        let on_surface = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
         let icon_sz = dock.icon_size.max(24) as f32;
-        let spacing = 8.0f32;
-        let pad = 10.0f32;
+        let spacing = tokens.space.scale[4].0;
+        let pad = tokens.space.scale[5].0;
         let max_mag = dock.magnification.clamp(1.0, 2.2);
         let mag_headroom = (icon_sz * (max_mag - 1.0)).ceil();
         let panel_h = icon_sz + pad * 2.0;
         let is_vertical = dock.position.is_vertical();
-        let inner_space =
-            (mag_headroom * 1.85 + 30.0).max(if is_vertical { 134.0 } else { SHADOW_PAD });
+        let inner_space = (mag_headroom * 1.85 + 30.0).max(if is_vertical {
+            134.0
+        } else {
+            DOCK_ICON_TRAVEL_MARGIN
+        });
         let depth = panel_h + inner_space;
         let panel_len = dock_length(state, entries.len());
-        let main_len = panel_len + 2 * SHADOW_PAD as u32;
+        let main_len = panel_len + 2 * DOCK_ICON_TRAVEL_MARGIN as u32;
         let (width, height) = if is_vertical {
             (depth.ceil() as u32, main_len)
         } else {
@@ -291,26 +291,49 @@ impl DockExtension {
         let mut hit_targets = Vec::new();
         let panel_rect = match dock.position {
             BarPosition::Bottom => Rect::new(
-                SHADOW_PAD,
+                DOCK_ICON_TRAVEL_MARGIN,
                 height as f32 - panel_h,
                 panel_len as f32,
                 panel_h,
             ),
-            BarPosition::Top => Rect::new(SHADOW_PAD, 0.0, panel_len as f32, panel_h),
-            BarPosition::Left => Rect::new(0.0, SHADOW_PAD, panel_h, panel_len as f32),
+            BarPosition::Top => Rect::new(DOCK_ICON_TRAVEL_MARGIN, 0.0, panel_len as f32, panel_h),
+            BarPosition::Left => Rect::new(0.0, DOCK_ICON_TRAVEL_MARGIN, panel_h, panel_len as f32),
             BarPosition::Right => Rect::new(
                 width as f32 - panel_h,
-                SHADOW_PAD,
+                DOCK_ICON_TRAVEL_MARGIN,
                 panel_h,
                 panel_len as f32,
             ),
         };
-        ui::panel_shell(
+        let blur_enabled = dock
+            .compositor_blur
+            .get(&output.name)
+            .or_else(|| dock.compositor_blur.get(&state.monitor_id(&output.name)))
+            .or_else(|| dock.compositor_blur.get("*"))
+            .copied()
+            .unwrap_or(true);
+        let style = tokens.elevation.style(ElevationLevel::Level2);
+        let fill = tokens.color(ColorRole::Background(BackgroundRole::Popover));
+        let soft_background =
+            fill.with_opacity(dock.background_opacity.max(0.92).min(style.blur_opacity.0));
+        let fill = if blur_enabled
+            && style.blur_opacity.0 < 1.0
+            && tokens.foreground_meets_contrast(on_surface, soft_background, 4.5)
+        {
+            soft_background
+        } else {
+            fill
+        };
+        primitives::draw_frame(
             &mut commands,
             panel_rect,
-            CornerRadii::uniform(dock.corner_radius),
-            theme,
-            true,
+            CornerRadii::uniform(dock.corner_radius.min(tokens.geometry.panel_radius.0)),
+            fill,
+            tokens.color(ColorRole::Border(BorderRole::Decorative)),
+            HAIRLINE.0,
+            tokens.color(ColorRole::Border(BorderRole::Specular(
+                ElevationLevel::Level2,
+            ))),
         );
         let focus = self.focus_springs.get(&output.name);
 
@@ -325,7 +348,7 @@ impl DockExtension {
         let mut tooltip = None;
         let mag = mag_sp.value.clamp(0.0, 1.0);
         for (idx, entry) in entries.iter().enumerate() {
-            let center_axis = SHADOW_PAD
+            let center_axis = DOCK_ICON_TRAVEL_MARGIN
                 + pad
                 + mag_headroom * 0.25
                 + idx as f32 * (icon_sz + spacing)
@@ -381,34 +404,47 @@ impl DockExtension {
                     fallback_kind: None,
                     saturation,
                     colorize,
-                    shadow: dock.icon_shadow,
+                    shadow: false,
                 });
             } else {
-                commands.push(PaintCmd::RoundedRect {
-                    rect: item_rect,
-                    radius: (item_sz * 0.25).min(12.0),
-                    fill: Some(if entry.focused {
-                        primary.with_opacity(0.25)
-                    } else {
-                        surface_container
-                    }),
-                    stroke: Some(if entry.focused { primary } else { border }),
-                    stroke_width: 1.0,
-                });
+                let fill = tokens.tonal_background(
+                    BackgroundRole::Card,
+                    ControlState {
+                        selected: entry.focused,
+                        ..ControlState::default()
+                    },
+                    AccentRole::Accent,
+                );
+                let edge = if entry.focused {
+                    primary
+                } else {
+                    tokens.color(ColorRole::Border(BorderRole::Decorative))
+                };
+                primitives::draw_frame(
+                    &mut commands,
+                    item_rect,
+                    CornerRadii::uniform(tokens.geometry.card_radius.0),
+                    fill,
+                    edge,
+                    HAIRLINE.0,
+                    Color::TRANSPARENT,
+                );
                 let ch = entry
                     .title
                     .chars()
                     .find(|c| !c.is_whitespace())
                     .unwrap_or('A')
                     .to_ascii_uppercase();
-                commands.push(PaintCmd::Text {
-                    rect: item_rect,
-                    text: ch.to_string(),
-                    color: on_surface,
-                    size: (item_sz * 0.42).clamp(12.0, 22.0),
-                    bold: true,
-                    align: TextAlign::Center,
-                });
+                primitives::draw_text(
+                    &mut commands,
+                    tokens,
+                    item_rect,
+                    ch.to_string(),
+                    on_surface,
+                    TypeRole::TitleMd,
+                    TextAlign::Center,
+                    1,
+                );
             }
 
             if !entry.window_addrs.is_empty() {
@@ -423,13 +459,17 @@ impl DockExtension {
                     BarPosition::Left => Rect::new(3.5, along, 3.0, size),
                     BarPosition::Right => Rect::new(width as f32 - 6.5, along, 3.0, size),
                 };
-                commands.push(PaintCmd::RoundedRect {
+                primitives::draw_status_dot(
+                    &mut commands,
+                    tokens,
                     rect,
-                    radius: 1.5,
-                    fill: Some(secondary.lerp(primary, t)),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
+                    BackgroundRole::Popover,
+                    if entry.focused {
+                        AccentRole::Accent
+                    } else {
+                        AccentRole::Info
+                    },
+                );
             }
 
             // The pointer stays over the same logical slot while the icon lifts out of it.
@@ -479,13 +519,7 @@ impl DockExtension {
                     tip_h,
                 ),
             };
-            ui::badge_chip(
-                &mut commands,
-                rect,
-                title,
-                colors.surface_container_highest_color().with_opacity(mag),
-                on_surface.with_opacity(mag),
-            );
+            primitives::draw_tooltip(&mut commands, tokens, rect, title);
         }
 
         let exclusive_zone = if Self::effective_hide_mode(state) == DockHideMode::Never {
@@ -494,13 +528,6 @@ impl DockExtension {
             -1
         };
 
-        let blur_enabled = dock
-            .compositor_blur
-            .get(&output.name)
-            .or_else(|| dock.compositor_blur.get(&state.monitor_id(&output.name)))
-            .or_else(|| dock.compositor_blur.get("*"))
-            .copied()
-            .unwrap_or(true);
         let namespace = if blur_enabled {
             format!("kaze-dock-{}", output.name)
         } else {
@@ -1056,7 +1083,7 @@ fn find_pin_drop_index(state: &AppState, axis: f32, pin_count: usize) -> Option<
     let icon_sz = state.config.dock.icon_size.max(24) as f32;
     let step = icon_sz + 8.0;
     let max_mag = state.config.dock.magnification.clamp(1.0, 2.2);
-    let pad = SHADOW_PAD + 10.0 + (icon_sz * (max_mag - 1.0)).ceil() * 0.25;
+    let pad = DOCK_ICON_TRAVEL_MARGIN + 10.0 + (icon_sz * (max_mag - 1.0)).ceil() * 0.25;
     let idx = ((axis - pad) / step).floor().max(0.0) as usize;
     Some(idx.min(pin_count - 1))
 }
@@ -1245,14 +1272,10 @@ fn build_dock_menu_surface(
     output: &OutputInfo,
     menu: &DockMenuState,
 ) -> SurfaceSpec {
-    let theme = M3Theme {
-        opacity: 0.96,
-        ..M3Theme::from_state(state)
-    };
-    let colors = theme.colors;
-    let on_surface = colors.on_surface_color();
-    let primary = colors.primary_color();
-    let error = colors.error_color();
+    let tokens = state.design.as_ref();
+    let on_surface = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
+    let primary = tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Ink));
+    let error = tokens.color(ColorRole::Accent(AccentRole::Danger, AccentPart::Ink));
 
     let mut rows: Vec<(String, String, Color)> = Vec::new();
     if let Some(ref d) = menu.entry.desktop {
@@ -1284,19 +1307,17 @@ fn build_dock_menu_surface(
     }
 
     let w = 210u32;
-    let pad = 6.0f32;
-    let item_h = 26.0f32;
-    let row_gap = 2.0f32;
+    let pad = tokens.space.scale[4].0;
+    let item_h = tokens.components.metrics(ComponentId::ListRow).height.0;
+    let row_gap = tokens.space.scale[1].0;
     let h = (pad * 2.0 + rows.len() as f32 * item_h + rows.len().saturating_sub(1) as f32 * row_gap)
         .ceil() as u32;
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();
-    ui::panel_shell(
+    primitives::draw_popover(
         &mut commands,
+        tokens,
         Rect::new(0.0, 0.0, w as f32, h as f32),
-        CornerRadii::uniform(theme.shapes.card),
-        theme,
-        false,
     );
     for (idx, (id, label, col)) in rows.into_iter().enumerate() {
         let rect = Rect::new(
@@ -1305,15 +1326,16 @@ fn build_dock_menu_surface(
             w as f32 - pad * 2.0,
             item_h,
         );
-        ui::tonal_card(&mut commands, rect, 10.0, TonalLevel::Container, 0.0, theme);
-        commands.push(ui::label(
-            Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
+        primitives::draw_text(
+            &mut commands,
+            tokens,
+            rect,
             label,
             col,
-            12.0,
-            FontWeight::Medium,
+            TypeRole::LabelMd,
             TextAlign::Left,
-        ));
+            1,
+        );
         hit_targets.push(HitTarget { rect, id });
     }
 
@@ -1382,6 +1404,37 @@ mod tests {
     }
 
     #[test]
+    fn dock_panel_uses_profile_radius_and_preserves_explicit_smaller_radius() {
+        use kaze_core::LayoutPreset;
+
+        for (preset, override_radius, radius) in [
+            (LayoutPreset::Island, None, 24.0),
+            (LayoutPreset::Island, Some(16.0), 16.0),
+            (LayoutPreset::Omarchy, None, 0.0),
+            (LayoutPreset::Swiss, None, 0.0),
+        ] {
+            let mut cfg = Config::default();
+            cfg.layout.preset = preset;
+            cfg.dock.enabled = true;
+            cfg.dock.pinned_apps = vec!["foot.desktop".into()];
+            if let Some(value) = override_radius {
+                cfg.dock.corner_radius = value;
+            }
+            let mut state = AppState::new(cfg);
+            state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+            let mut ext = DockExtension::new();
+            ext.on_init(&mut ShellContext::new(&mut state));
+            let spec = &ext.surfaces()[0];
+            let PaintCmd::Design(kaze_core::surface::DesignPaint::Frame { radii, .. }) =
+                &spec.commands[0]
+            else {
+                panic!("expected dock panel frame");
+            };
+            assert_eq!(*radii, CornerRadii::uniform(radius));
+        }
+    }
+
+    #[test]
     fn tooltip_and_magnification_ease_out_without_expanding_the_input_region() {
         let mut cfg = Config::default();
         cfg.dock.enabled = true;
@@ -1412,10 +1465,8 @@ mod tests {
         }
         assert_eq!(ext.surfaces()[0].hit_targets[0].rect, hit);
         assert_eq!(ext.surfaces()[0].input_regions, regions);
-        assert!(ext.surfaces()[0]
-            .commands
-            .iter()
-            .any(|cmd| matches!(cmd, PaintCmd::UiText { .. })));
+        let is_tooltip = |cmd: &PaintCmd| matches!(cmd, PaintCmd::Design(kaze_core::surface::DesignPaint::Text { text, .. }) if text.chars().count() > 1);
+        assert!(ext.surfaces()[0].commands.iter().any(is_tooltip));
         ext.on_event(&SystemEvent::PointerLeave { surface_id }, &mut ctx);
         ext.on_event(&tick, &mut ctx);
         assert!(ext.surfaces()[0].animating);
@@ -1424,10 +1475,7 @@ mod tests {
         }
         assert_eq!(ext.surfaces()[0].hit_targets[0].rect, hit);
         assert!(!ext.surfaces()[0].animating);
-        assert!(!ext.surfaces()[0]
-            .commands
-            .iter()
-            .any(|cmd| matches!(cmd, PaintCmd::UiText { .. })));
+        assert!(!ext.surfaces()[0].commands.iter().any(is_tooltip));
     }
 
     #[test]

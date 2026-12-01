@@ -76,7 +76,7 @@ kaze-wm = { path = "crates/kaze-wm" }
 kaze-hypr = { path = "crates/kaze-hypr" }
 kaze-ipc = { path = "crates/kaze-ipc" }
 kaze-sys = { path = "crates/kaze-sys" }
-kaze-ui = { path = "crates/kaze-ui" }
+kaze-ui = { path = "crates/kaze-ui", default-features = false }
 kaze-ext-bar = { path = "crates/kaze-ext-bar" }
 kaze-ext-dock = { path = "crates/kaze-ext-dock" }
 kaze-ext-switcher = { path = "crates/kaze-ext-switcher" }

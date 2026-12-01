@@ -106,6 +106,7 @@ impl Daemon {
     fn draw_settings_preview(&mut self, config: Config, section: &str) {
         let mut dirty = DirtyFlags::NONE;
         let original_scale = self.state.effective_font_scale;
+        let original_design = self.state.design.clone();
         if section == "accessibility" {
             let scale = AppState::compute_effective_font_scale(&config);
             self.ui
@@ -114,6 +115,7 @@ impl Daemon {
             dirty = DirtyFlags::ALL;
         }
         let original = std::mem::replace(&mut self.state.config, config);
+        self.state.refresh_design();
         let (actions, dirty) = {
             let mut ctx = ShellContext::new(&mut self.state);
             for ext in &mut self.extensions {
@@ -124,6 +126,7 @@ impl Daemon {
             (ctx.actions, dirty | ctx.dirty)
         };
         self.state.config = original;
+        self.state.design = original_design;
         self.state.effective_font_scale = original_scale;
         self.execute_actions(actions);
         if !dirty.is_empty() {

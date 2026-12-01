@@ -94,6 +94,7 @@ impl WindowHandler for UiState {
             surface.logical_width = width;
             surface.logical_height = height;
             surface.dirty = true;
+            surface.awaiting_relayout = true;
             self.pending_events.push(SystemEvent::SurfaceResized {
                 surface_id: id,
                 width,

@@ -10,15 +10,16 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, LoopSignal};
 use calloop_wayland_source::WaylandSource;
 use kaze_core::config::InputKeybindsConfig;
+use kaze_core::design::{BackgroundRole, ColorRole, ComponentId, ControlState, DesignTokens};
 use kaze_core::desktop::{scan_applications_in, DesktopApp};
-use kaze_core::greeter::GreeterBundle;
 use kaze_core::surface::GREETER_SURFACE;
 use kaze_core::{
-    t, ClockTime, Color, DirtyFlags, HitTarget, I18nKey, KeyEvent, KeyboardMode, PaintCmd,
-    PointerButton, Rect, SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
+    t, ClockTime, Color, CornerRadii, DirtyFlags, HitTarget, I18nKey, KeyEvent, KeyboardMode,
+    PaintCmd, PointerButton, Rect, SurfaceSpec, SystemEvent, TextInputOutcome, TextInputState,
     UserAccountState,
 };
 use kaze_lock::auth_view::{paint_auth, AuthView};
+use kaze_ui::primitives::{self, Button, Content, Control};
 use kaze_ui::UiState;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -43,14 +44,19 @@ pub fn run(cache: &Path, sessions_dir: &Path) -> Result<(), String> {
     if sessions.is_empty() {
         return Err(format!("no usable sessions in {}", sessions_dir.display()));
     }
-    let (bundle, wall, avatar) = sync::load(cache).unwrap_or_default();
+    let sync::Loaded {
+        bundle,
+        design,
+        wallpaper,
+        avatar,
+    } = sync::load(cache).unwrap_or_default();
     let (connection, mut queue, mut ui) =
         UiState::connect_greeter(&bundle.font, &bundle.sans_font, &bundle.clock_font)?;
     if !ui.has_xdg_shell() {
         return Err("xdg-shell is not available".into());
     }
     queue.roundtrip(&mut ui).map_err(|err| err.to_string())?;
-    ui.set_accessibility(bundle.font_scale, false);
+    ui.set_accessibility(bundle.font_scale, design.high_contrast);
     let (events_tx, events_rx) = channel::channel();
     let commands = ipc::start(&socket, events_tx)?;
     let mut event_loop: EventLoop<'static, Greeter> =
@@ -63,8 +69,8 @@ pub fn run(cache: &Path, sessions_dir: &Path) -> Result<(), String> {
         connection: connection.clone(),
         signal,
         commands,
-        bundle,
-        wallpaper: sync::public_pixels(wall, 1920, false),
+        design,
+        wallpaper: sync::public_pixels(wallpaper, 1920, false),
         avatar: sync::public_pixels(avatar, 96, true).map(|(w, _, data)| (w, data)),
         users,
         user: 0,
@@ -81,6 +87,8 @@ pub fn run(cache: &Path, sessions_dir: &Path) -> Result<(), String> {
         can_submit: false,
         started: false,
         confirm: None,
+        button_hits: Vec::new(),
+        hovered: None,
         power_child: None,
     };
     let handle = event_loop.handle();
@@ -133,7 +141,7 @@ struct Greeter {
     connection: smithay_connection::Connection,
     signal: LoopSignal,
     commands: SyncSender<ipc::Command>,
-    bundle: GreeterBundle,
+    design: DesignTokens,
     wallpaper: Option<Pixels>,
     avatar: Option<(u32, Arc<[u8]>)>,
     users: Vec<UserAccountState>,
@@ -151,6 +159,8 @@ struct Greeter {
     can_submit: bool,
     started: bool,
     confirm: Option<usize>,
+    button_hits: Vec<HitTarget>,
+    hovered: Option<String>,
     power_child: Option<Child>,
 }
 
@@ -299,6 +309,23 @@ impl Greeter {
                 target_id,
                 button: PointerButton::Left,
             } if surface_id == GREETER_SURFACE => self.select(&target_id),
+            SystemEvent::PointerEnter { surface_id, x, y }
+            | SystemEvent::PointerMotion { surface_id, x, y }
+                if surface_id == GREETER_SURFACE =>
+            {
+                let hovered = self
+                    .button_hits
+                    .iter()
+                    .find(|target| target.rect.contains(x, y));
+                if self.hovered.as_deref() == hovered.map(|target| target.id.as_str()) {
+                    return false;
+                }
+                self.hovered = hovered.map(|target| target.id.clone());
+                true
+            }
+            SystemEvent::PointerLeave { surface_id } if surface_id == GREETER_SURFACE => {
+                self.hovered.take().is_some()
+            }
             SystemEvent::KeyInput { surface_id, key }
                 if surface_id == GREETER_SURFACE && key.pressed =>
             {
@@ -349,8 +376,15 @@ impl Greeter {
 
     fn draw(&mut self) {
         let (w, h) = (self.size.0 as f32, self.size.1 as f32);
-        let colors = &self.bundle.colors;
-        let bg = Color::from_hex_or(&colors.surface, Color::rgba(31, 31, 40, 255));
+        let design = &self.design;
+        let bg = design.color(ColorRole::Background(BackgroundRole::Base));
+        let gap = design.geometry.item_gap.0;
+        let action = design
+            .components
+            .metrics(ComponentId::PrimaryButton)
+            .height
+            .0;
+        let selector = design.components.metrics(ComponentId::ListRow).height.0;
         let mut commands = Vec::new();
         if let Some((width, height, data)) = &self.wallpaper {
             let scale = (w / *width as f32).max(h / *height as f32);
@@ -361,13 +395,15 @@ impl Greeter {
                 height: *height,
                 rgba_premul: data.clone(),
             });
-            commands.push(PaintCmd::RoundedRect {
-                rect: Rect::new(0.0, 0.0, w, h),
-                radius: 0.0,
-                fill: Some(bg.with_opacity(0.25)),
-                stroke: None,
-                stroke_width: 0.0,
-            });
+            primitives::draw_frame(
+                &mut commands,
+                Rect::new(0.0, 0.0, w, h),
+                CornerRadii::default(),
+                design.color(ColorRole::Background(BackgroundRole::Scrim)),
+                Color::TRANSPARENT,
+                0,
+                Color::TRANSPARENT,
+            );
         }
         let user = &self.users[self.user];
         let name = if user.real_name.is_empty() {
@@ -387,7 +423,8 @@ impl Greeter {
             AuthView {
                 width: w,
                 height: h,
-                corner_radius: self.bundle.layout.overlay_corner_radius().max(9.0),
+                top_reserve: selector,
+                bottom_reserve: action * 2.0 + gap * 3.0,
                 dx: 0.0,
                 clock: self.clock,
                 display_name: name,
@@ -397,74 +434,58 @@ impl Greeter {
                 placeholder,
                 message: &self.status,
                 error: self.error,
-                colors,
+                badge: None,
+                waiting: self.waiting,
+                design,
             },
         );
         let mut targets = Vec::new();
-        let mut button = |id: &str, text: String, rect: Rect, active: bool| {
-            let fill = Color::from_hex_or(
-                if active {
-                    &colors.accent
-                } else {
-                    &colors.surface_container
+        let mut button = |id: &str, text: String, rect: Rect, variant: Button| {
+            let control = Control::new(rect, BackgroundRole::Modal).with_state(ControlState {
+                hovered: self.hovered.as_deref() == Some(id),
+                disabled: self.waiting,
+                ..Default::default()
+            });
+            let layout = primitives::draw_button(
+                &mut commands,
+                design,
+                control,
+                variant,
+                Content {
+                    text: &text,
+                    icon: None,
                 },
-                bg,
             );
-            let text_color = Color::from_hex_or(
-                if active {
-                    &colors.on_accent
-                } else {
-                    &colors.on_surface
-                },
-                Color::rgba(240, 240, 240, 255),
-            );
-            commands.push(PaintCmd::RoundedRect {
-                rect,
-                radius: 8.0,
-                fill: Some(fill),
-                stroke: Some(text_color.with_opacity(0.20)),
-                stroke_width: 1.0,
-            });
-            commands.push(PaintCmd::RichText {
-                rect,
-                text,
-                color: text_color,
-                size: 13.0,
-                bold: active,
-                align: TextAlign::Center,
-                max_lines: 1,
-            });
-            targets.push(HitTarget {
-                rect,
-                id: id.into(),
-            });
+            targets.extend(layout.hit_target(id));
         };
-        let half = (card.w - 12.0) * 0.5;
+        let half = (card.w - gap).max(0.0) * 0.5;
+        let selector_y = (card.y - selector - gap).max(0.0);
         button(
             "user",
             format!("{}: {}  >", t(I18nKey::GreeterUser), user.username),
-            Rect::new(card.x, card.y - 44.0, half, 34.0),
-            false,
+            Rect::new(card.x, selector_y, half, selector),
+            Button::Secondary,
         );
         button(
             "session",
             format!("{}  >", self.sessions[self.session].name),
-            Rect::new(card.x + half + 12.0, card.y - 44.0, half, 34.0),
-            false,
+            Rect::new(card.x + half + gap, selector_y, half, selector),
+            Button::Secondary,
         );
         button(
             "login",
             t(I18nKey::GreeterLogin).into(),
             Rect::new(
                 card.x + card.w * 0.25,
-                card.y + card.h + 7.0,
+                card.y + card.h + gap,
                 card.w * 0.5,
-                36.0,
+                action,
             ),
-            true,
+            Button::Primary,
         );
         for (i, (title, _)) in POWERS.iter().enumerate() {
-            let y = (h - 50.0).max(card.y + card.h + 47.0);
+            let y = h - action - gap;
+            let column = (card.w - gap * 2.0).max(0.0) / POWERS.len() as f32;
             button(
                 &format!("power:{i}"),
                 t(if self.confirm == Some(i) {
@@ -473,15 +494,15 @@ impl Greeter {
                     *title
                 })
                 .into(),
-                Rect::new(
-                    card.x + i as f32 * card.w / 3.0,
-                    y,
-                    card.w / 3.0 - 5.0,
-                    34.0,
-                ),
-                self.confirm == Some(i),
+                Rect::new(card.x + i as f32 * (column + gap), y, column, action),
+                if self.confirm == Some(i) {
+                    Button::DangerArmed
+                } else {
+                    Button::Secondary
+                },
             );
         }
+        self.button_hits.clone_from(&targets);
         let spec = SurfaceSpec {
             id: GREETER_SURFACE.into(),
             namespace: GREETER_SURFACE.into(),
@@ -502,7 +523,7 @@ impl Greeter {
             animating: false,
             input_regions: None,
             ime_cursor_rect: None,
-            track_pointer_motion: false,
+            track_pointer_motion: true,
         };
         self.ui.sync_surfaces(vec![spec], DirtyFlags::ALL, false);
         let _ = self.connection.flush();

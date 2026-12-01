@@ -321,7 +321,8 @@ hl.window_rule({
         until(lambda: any(w["app_id"] == "kaze-5o-preview" for w in hypr_inspect()["windows"]), "preview client did not map")
         preview_region = (892, 505, 128, 48)
         color = (238, 35, 159)
-        hovered = tuple(round(0.92 * c + 0.08 * 255) for c in color)
+        light_hover = tuple(round(0.92 * c + 0.08 * 255) for c in color)
+        dark_hover = tuple(round(0.92 * c) for c in color)
 
         def magenta_count(region, colors):
             rgb = capture_ppm(region=region).data
@@ -329,7 +330,7 @@ hl.window_rule({
                            for rgb_color in colors) for i in range(0, len(rgb), 3))
 
         until(lambda: magenta_count((240, 240, 128, 48), (color,)) > 1000, "Foot did not paint the preview fixture color")
-        preview_colors = (color, hovered)
+        preview_colors = (color, light_hover, dark_hover)
         require(magenta_count(preview_region, preview_colors) == 0, "preview fixture overlaps the switcher sample")
         pss, memfd = read_pss_kib(pid), read_fd_counts(pid)[1]
         for index in range(3):

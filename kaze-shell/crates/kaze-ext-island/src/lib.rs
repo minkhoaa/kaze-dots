@@ -1,14 +1,23 @@
 #![deny(clippy::unwrap_used)]
 
-use kaze_core::ui::{self, Control, M3Theme, Slider, TonalLevel, SHADOW_PAD};
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, ColorRole, ControlState, DesignTokens, ElevationLevel,
+    ForegroundRole, TypeRole, MARK_CONTRAST,
+};
 use kaze_core::{
     Anchor, AppState, Color, CornerRadii, CustomActivity, DirtyFlags, DisplayActivity,
-    DisplayStatus, EdgeInsets, FontWeight, HitTarget, IconKind, IpcResult, IslandStyle,
-    KazeExtension, KeyboardMode, Layer, MediaPlayback, MediaSeek, NotificationItem,
-    NotificationUrgency, OsdKind, PaintCmd, PointerButton, RecordActivity, Rect, ShellAction,
-    ShellContext, Spring, SurfaceSpec, SystemEvent, TextAlign,
+    DisplayStatus, EdgeInsets, HitTarget, IconKind, IpcResult, IslandStyle, KazeExtension,
+    KeyboardMode, Layer, MediaPlayback, MediaSeek, NotificationItem, NotificationUrgency, OsdKind,
+    PaintCmd, PointerButton, RecordActivity, Rect, ShellAction, ShellContext, Spring, SurfaceSpec,
+    SystemEvent, TextAlign,
 };
+use kaze_ui::primitives;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+struct Control<'a> {
+    rect: Rect,
+    id: &'a str,
+}
 
 const SURFACE_ID: &str = "island:main";
 const NAMESPACE: &str = "kaze-island";
@@ -21,8 +30,58 @@ const TIMER_MEDIA_TICK: &str = "island:media-tick";
 const TIMER_AUTO_COLLAPSE: &str = "island:auto-collapse";
 
 const ANIM_CANVAS_W: u32 = 448;
-const ANIM_CANVAS_H: u32 = 272;
+const ANIM_CANVAS_H: u32 = 344;
 const NOTCH_FLARE: f32 = 12.0;
+const PANEL_PAD: f32 = 12.0;
+const ROW_GAP: f32 = 6.0;
+const BODY_TOP: f32 = 48.0;
+const MEDIA_HEIGHT: f32 = 116.0;
+const MEDIA_TRACK_HEIGHT: f32 = 8.0;
+const RECORD_HEIGHT: f32 = 48.0;
+const DISPLAY_HEIGHT: f32 = 60.0;
+const CUSTOM_HEIGHT: f32 = 36.0;
+const EMPTY_HEIGHT: f32 = 40.0;
+
+struct ExpandedRows {
+    media: Option<f32>,
+    record: Option<f32>,
+    display: Option<f32>,
+    custom: Option<f32>,
+    height: f32,
+}
+
+impl ExpandedRows {
+    fn new(state: &AppState) -> Self {
+        let mut bottom = BODY_TOP;
+        let mut row = |visible: bool, height| {
+            visible.then(|| {
+                let y = bottom;
+                bottom += height + ROW_GAP;
+                y
+            })
+        };
+        let media = row(state.media.active, MEDIA_HEIGHT);
+        let record = row(
+            state
+                .record_activity
+                .as_ref()
+                .is_some_and(|record| record.active),
+            RECORD_HEIGHT,
+        );
+        let display = row(
+            state.display_activity.is_some() || state.display_status.is_active(),
+            DISPLAY_HEIGHT,
+        );
+        let custom = row(!state.custom_activities.is_empty(), CUSTOM_HEIGHT);
+        Self {
+            media,
+            record,
+            display,
+            custom,
+            height: (bottom - ROW_GAP).max(BODY_TOP + EMPTY_HEIGHT) + PANEL_PAD,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IslandMode {
@@ -131,22 +190,7 @@ impl IslandExtension {
             IslandMode::Compact => (320.0, 38.0, base_r.min(19.0)),
             IslandMode::AbsorbedOsd => (296.0, 52.0, base_r.min(20.0)),
             IslandMode::AbsorbedNotify => (384.0, 96.0, base_r),
-            IslandMode::Expanded => {
-                let mut h = 44.0f32;
-                if state.record_activity.as_ref().is_some_and(|r| r.active) {
-                    h += 40.0;
-                }
-                if state.display_activity.is_some() || state.display_status.is_active() {
-                    h += 56.0;
-                }
-                if state.media.active {
-                    h += 86.0;
-                }
-                if !state.custom_activities.is_empty() {
-                    h += 40.0;
-                }
-                (420.0, h.clamp(112.0, ANIM_CANVAS_H as f32), base_r)
-            }
+            IslandMode::Expanded => (420.0, ExpandedRows::new(state).height, base_r),
         }
     }
 
@@ -1060,12 +1104,11 @@ fn now_epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn osd_value(state: &AppState, kind: OsdKind) -> (IconKind, u8, Color, String) {
-    let colors = state.palette.for_mode(state.theme_mode);
-    let primary = colors.primary_color();
-    let secondary = colors.secondary_color();
-    let tertiary = colors.tertiary_color();
-    let error_col = colors.error_color();
+fn osd_value(state: &AppState, kind: OsdKind) -> (IconKind, u8, AccentRole, String) {
+    let primary = AccentRole::Accent;
+    let secondary = AccentRole::Info;
+    let tertiary = AccentRole::Warning;
+    let error_col = AccentRole::Danger;
     match kind {
         OsdKind::Volume if !state.audio.available => (IconKind::Volume, 0, error_col, "N/A".into()),
         OsdKind::Mic if state.audio.source_name.is_empty() => {
@@ -1139,20 +1182,12 @@ fn build_island_surface(
     media_preview: Option<f32>,
     hovered: Option<&str>,
 ) -> (SurfaceSpec, usize) {
-    let theme = M3Theme::from_state(state);
-    let colors = theme.colors;
+    let tokens = state.design.as_ref();
     let is_notch = state.config.island.style == IslandStyle::Notch;
-    let bg = colors.surface_color();
-    let hover = |id: &str| if hovered == Some(id) { 1.0 } else { 0.0 };
-    let primary = colors.primary_color();
-    let on_primary = colors.on_primary_color();
-    let secondary = colors.secondary_color();
-    let tertiary = colors.tertiary_color();
-    let error_col = colors.error_color();
-    let on_surface = colors.on_surface_color();
-    let muted = colors.on_surface_variant_color();
-    let surface_container = colors.surface_container_color();
-    let shadow_pad = if is_notch { 0.0 } else { SHADOW_PAD };
+    let bg = tokens.color(ColorRole::Background(BackgroundRole::Popover));
+    let hover = |id: &str| hovered == Some(id);
+    let on_surface = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
+    let muted = tokens.color(ColorRole::Foreground(ForegroundRole::Muted));
 
     let ear_extra = if is_notch { NOTCH_FLARE * 2.0 } else { 0.0 };
     let pill_w = (cur_w + ear_extra).clamp(160.0, ANIM_CANVAS_W as f32);
@@ -1166,8 +1201,8 @@ fn build_island_surface(
     } else {
         (pill_w.ceil() as u32, pill_h.ceil() as u32)
     };
-    let surf_w = content_w + 2 * shadow_pad as u32;
-    let surf_h = content_h + shadow_pad as u32;
+    let surf_w = content_w;
+    let surf_h = content_h;
     let pill_x = (surf_w as f32 - pill_w) * 0.5;
 
     let pill_rect = Rect::new(pill_x, 0.0, pill_w, pill_h);
@@ -1179,21 +1214,14 @@ fn build_island_surface(
 
     // 1. Pill / Hardware-Notch container silhouette
     if is_notch {
-        commands.push(PaintCmd::NotchPill {
-            rect: pill_rect,
-            bottom_radius: cur_r,
-            flare_radius: NOTCH_FLARE,
-            fill: bg,
-            stroke: None,
-            stroke_width: 0.0,
-        });
+        primitives::draw_notch(&mut commands, tokens, pill_rect, cur_r, NOTCH_FLARE);
     } else {
-        ui::panel_shell(
+        primitives::draw_panel(
             &mut commands,
+            tokens,
             pill_rect,
-            CornerRadii::uniform(cur_r),
-            theme,
-            true,
+            cur_r,
+            ElevationLevel::Level2,
         );
     }
     let content_start = commands.len();
@@ -1203,630 +1231,505 @@ fn build_island_surface(
 
     match mode {
         IslandMode::Collapsed => {
-            // Left: workspace badge
-            let ws_rect = Rect::new(inner_x + 8.0, (pill_h - 22.0) * 0.5, 24.0, 22.0);
-            commands.push(PaintCmd::RoundedRect {
-                rect: ws_rect,
-                radius: 11.0,
-                fill: Some(primary),
-                stroke: None,
-                stroke_width: 0.0,
-            });
-            commands.push(PaintCmd::Text {
-                rect: ws_rect,
-                text: ws_id.to_string(),
-                color: on_primary,
-                size: 11.5,
-                bold: true,
-                align: TextAlign::Center,
-            });
-
-            // Center: 24h clock
-            commands.push(PaintCmd::TabularText {
-                rect: Rect::new(inner_x + 36.0, 0.0, inner_w - 72.0, pill_h),
-                text: state.clock.format_hh_mm(),
-                color: on_surface,
-                size: 13.0,
-                bold: true,
-                align: TextAlign::Center,
-            });
-
-            // Right: up to 2 activity indicator dots
-            let mut dots = Vec::new();
-            if state.record_activity.as_ref().is_some_and(|r| r.active) {
-                dots.push(error_col);
-            }
-            if state.display_activity.is_some() || state.display_status.is_active() {
-                dots.push(secondary);
-            }
-            if state.media.active {
-                dots.push(primary);
-            }
+            workspace_chip(
+                &mut commands,
+                Rect::new(inner_x + PANEL_PAD, (pill_h - 22.0) * 0.5, 44.0, 22.0),
+                ws_id,
+                tokens,
+            );
+            commands.push(primitives::text(
+                tokens,
+                Rect::new(inner_x + 60.0, 0.0, inner_w - 120.0, pill_h),
+                state.clock.format_hh_mm(),
+                on_surface,
+                TypeRole::MonoTabular,
+                TextAlign::Center,
+                1,
+            ));
             if state.dnd {
-                dots.push(tertiary);
-            }
-            let mut dot_x = inner_x + inner_w - 14.0;
-            for col in dots.into_iter().take(2) {
-                commands.push(PaintCmd::Circle {
-                    cx: dot_x,
-                    cy: pill_h * 0.5,
-                    radius: 4.0,
-                    fill: col,
-                });
-                dot_x -= 12.0;
+                primitives::draw_icon(
+                    &mut commands,
+                    Rect::new(inner_x + inner_w - 32.0, (pill_h - 16.0) * 0.5, 16.0, 16.0),
+                    IconKind::BellOff,
+                    tokens.color(ColorRole::Accent(AccentRole::Warning, AccentPart::Mark)),
+                    false,
+                    None,
+                );
             }
         }
         IslandMode::Compact => {
-            let cy = pill_h * 0.5;
-            if let Some(rec) = state.record_activity.as_ref().filter(|r| r.active) {
-                let elapsed = now_secs.saturating_sub(rec.started_at);
-                let badge = if rec.gif { "GIF" } else { "REC" };
-                commands.push(PaintCmd::Circle {
-                    cx: inner_x + 16.0,
-                    cy,
-                    radius: 4.5,
-                    fill: error_col,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: Rect::new(inner_x + 26.0, 0.0, 42.0, pill_h),
-                    text: badge.into(),
-                    color: error_col,
-                    size: 11.5,
-                    bold: true,
-                    align: TextAlign::Left,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: Rect::new(inner_x + 70.0, 0.0, 64.0, pill_h),
-                    text: format_mm_ss(elapsed),
-                    color: on_surface,
-                    size: 12.5,
-                    bold: true,
-                    align: TextAlign::Left,
-                });
-                let stop_rect =
-                    Rect::new(inner_x + inner_w - 64.0, (pill_h - 24.0) * 0.5, 54.0, 24.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: stop_rect,
-                    radius: 12.0,
-                    fill: Some(error_col),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: stop_rect,
-                    text: "STOP".into(),
-                    color: on_primary,
-                    size: 10.0,
-                    bold: true,
-                    align: TextAlign::Center,
-                });
-                hit_targets.push(HitTarget {
-                    rect: stop_rect,
-                    id: "island:record:stop".into(),
-                });
+            let leading = Rect::new(inner_x + 8.0, (pill_h - 28.0) * 0.5, 28.0, 28.0);
+            let trailing = inner_x + inner_w - PANEL_PAD;
+            let label_x = leading.x + leading.w + 8.0;
+            if let Some(record) = state
+                .record_activity
+                .as_ref()
+                .filter(|record| record.active)
+            {
+                let stop = Rect::new(trailing - 58.0, leading.y, 58.0, leading.h);
+                let timer_width = if inner_w >= 240.0 { 66.0 } else { 0.0 };
+                icon_chip(
+                    &mut commands,
+                    leading,
+                    IconKind::Record,
+                    tokens,
+                    AccentRole::Danger,
+                );
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(
+                        label_x,
+                        0.0,
+                        (stop.x - label_x - timer_width - 12.0).max(0.0),
+                        pill_h,
+                    ),
+                    if record.gif { "GIF" } else { "Recording" },
+                    on_surface,
+                    TypeRole::LabelSm,
+                    TextAlign::Left,
+                    1,
+                ));
+                if timer_width > 0.0 {
+                    commands.push(primitives::text(
+                        tokens,
+                        Rect::new(stop.x - timer_width - 6.0, 0.0, timer_width, pill_h),
+                        format_mm_ss(now_secs.saturating_sub(record.started_at)),
+                        muted,
+                        TypeRole::MonoTabular,
+                        TextAlign::Right,
+                        1,
+                    ));
+                }
+                let id = "island:record:stop";
+                activity_button(
+                    &mut commands,
+                    &mut hit_targets,
+                    Control { rect: stop, id },
+                    "Stop",
+                    hover(id),
+                    tokens,
+                    true,
+                );
             } else if state.display_activity.is_some() || state.display_status.is_active() {
-                let (badge, col, detail) =
-                    describe_display_activity(state, primary, secondary, tertiary);
-                let badge_rect = Rect::new(inner_x + 10.0, (pill_h - 22.0) * 0.5, 56.0, 22.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: badge_rect,
-                    radius: 11.0,
-                    fill: Some(col),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: badge_rect,
-                    text: badge,
-                    color: on_primary,
-                    size: 10.5,
-                    bold: true,
-                    align: TextAlign::Center,
-                });
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(inner_x + 74.0, (pill_h - 18.0) * 0.5, inner_w - 134.0, 20.0),
-                    text: detail,
-                    color: on_surface,
-                    size: 12.0,
-                    weight: FontWeight::Regular,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: Rect::new(inner_x + inner_w - 56.0, 0.0, 46.0, pill_h),
-                    text: state.clock.format_hh_mm(),
-                    color: muted,
-                    size: 12.0,
-                    bold: true,
-                    align: TextAlign::Right,
-                });
+                let (badge, role, detail) = describe_display_activity(state);
+                primitives::draw_badge(
+                    &mut commands,
+                    tokens,
+                    Rect::new(leading.x, leading.y, 58.0, leading.h),
+                    badge,
+                    role,
+                );
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(leading.x + 66.0, 0.0, (inner_w - 146.0).max(0.0), pill_h),
+                    detail,
+                    on_surface,
+                    TypeRole::LabelSm,
+                    TextAlign::Left,
+                    1,
+                ));
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(trailing - 55.0, 0.0, 55.0, pill_h),
+                    state.clock.format_hh_mm(),
+                    muted,
+                    TypeRole::MonoTabular,
+                    TextAlign::Right,
+                    1,
+                ));
             } else if state.media.active {
-                let play_icon = if state.media.status == MediaPlayback::Playing {
-                    IconKind::Pause
+                let id = "island:media:play";
+                icon_button(
+                    &mut commands,
+                    &mut hit_targets,
+                    Control { rect: leading, id },
+                    playback_icon(state),
+                    true,
+                    hover(id),
+                    tokens,
+                );
+                let (title, byline) = media_labels(state);
+                let label = if byline.is_empty() {
+                    title.to_owned()
                 } else {
-                    IconKind::Play
+                    format!("{title} - {byline}")
                 };
-                let play_rect = Rect::new(inner_x + 10.0, (pill_h - 22.0) * 0.5, 22.0, 22.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: play_rect,
-                    radius: 11.0,
-                    fill: Some(surface_container),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-                commands.push(PaintCmd::Icon {
-                    rect: Rect::new(play_rect.x + 5.0, play_rect.y + 5.0, 12.0, 12.0),
-                    kind: play_icon,
-                    color: primary,
-                    stroke_width: 1.5,
-                    level: None,
-                });
-                hit_targets.push(HitTarget {
-                    rect: play_rect,
-                    id: "island:media:play".into(),
-                });
-
-                let label = if state.media.artist.is_empty() {
-                    state.media.title.clone()
-                } else {
-                    format!("{} - {}", state.media.title, state.media.artist)
-                };
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(inner_x + 38.0, (pill_h - 18.0) * 0.5, inner_w - 98.0, 20.0),
-                    text: label,
-                    color: on_surface,
-                    size: 12.0,
-                    weight: FontWeight::Bold,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: Rect::new(inner_x + inner_w - 56.0, 0.0, 46.0, pill_h),
-                    text: state.clock.format_hh_mm(),
-                    color: muted,
-                    size: 12.0,
-                    bold: true,
-                    align: TextAlign::Right,
-                });
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(label_x, 0.0, trailing - label_x - 63.0, pill_h),
+                    label,
+                    on_surface,
+                    TypeRole::LabelSm,
+                    TextAlign::Left,
+                    1,
+                ));
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(trailing - 55.0, 0.0, 55.0, pill_h),
+                    state.clock.format_hh_mm(),
+                    muted,
+                    TypeRole::MonoTabular,
+                    TextAlign::Right,
+                    1,
+                ));
             } else if let Some(custom) = state.custom_activities.values().next() {
-                let badge_rect = Rect::new(inner_x + 10.0, (pill_h - 22.0) * 0.5, 52.0, 22.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: badge_rect,
-                    radius: 11.0,
-                    fill: Some(primary),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: badge_rect,
-                    text: custom.badge.clone(),
-                    color: on_primary,
-                    size: 10.0,
-                    bold: true,
-                    align: TextAlign::Center,
-                });
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(inner_x + 68.0, (pill_h - 18.0) * 0.5, inner_w - 80.0, 20.0),
-                    text: custom.title.clone(),
-                    color: on_surface,
-                    size: 12.0,
-                    weight: FontWeight::Regular,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
+                primitives::draw_badge(
+                    &mut commands,
+                    tokens,
+                    Rect::new(leading.x, leading.y, 64.0, leading.h),
+                    &custom.badge,
+                    AccentRole::Accent,
+                );
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(leading.x + 72.0, 0.0, trailing - leading.x - 72.0, pill_h),
+                    custom.title.clone(),
+                    on_surface,
+                    TypeRole::LabelSm,
+                    TextAlign::Left,
+                    1,
+                ));
             }
         }
         IslandMode::AbsorbedOsd => {
             let kind = absorbed_osd.unwrap_or(OsdKind::Volume);
             let (icon, _, accent, label) = osd_value(state, kind);
-            ui::thick_slider(
+            let metrics = tokens
+                .components
+                .metrics(kaze_core::design::ComponentId::Slider);
+            let side = metrics.icon_size.0;
+            let text_w = if label.len() > 8 { inner_w * 0.4 } else { 64.0 };
+            let marker = tokens.foreground_for(
+                ColorRole::Accent(accent, AccentPart::Mark),
+                bg,
+                MARK_CONTRAST,
+            );
+            primitives::draw_icon(
                 &mut commands,
-                &mut hit_targets,
-                Slider {
-                    rect: Rect::new(inner_x + 12.0, (pill_h - 30.0) * 0.5, inner_w - 24.0, 30.0),
-                    id: None,
-                    icon,
-                    label: &label,
-                    accent,
-                },
+                Rect::new(inner_x + PANEL_PAD, (pill_h - side) * 0.5, side, side),
+                icon,
+                marker,
+                false,
+                None,
+            );
+            primitives::draw_text(
+                &mut commands,
+                tokens,
+                Rect::new(
+                    trailing_region(inner_x, inner_w, text_w),
+                    0.0,
+                    text_w,
+                    pill_h,
+                ),
+                label,
+                on_surface,
+                TypeRole::MonoTabular,
+                TextAlign::Right,
+                1,
+            );
+            let left = inner_x + PANEL_PAD + side + metrics.icon_gap.0;
+            let width =
+                (trailing_region(inner_x, inner_w, text_w) - left - metrics.icon_gap.0).max(0.0);
+            let track = kaze_core::design::TRACK.0;
+            primitives::draw_progress(
+                &mut commands,
+                tokens,
+                Rect::new(left, (pill_h - track) * 0.5, width, track),
                 osd_progress,
-                0.0,
-                theme,
+                accent,
             );
         }
         IslandMode::AbsorbedNotify => {
             if let Some(item) = absorbed_notify {
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(inner_x + 12.0, 14.0, 3.0, (pill_h - 28.0).max(16.0)),
-                    radius: 1.5,
-                    fill: Some(primary),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-                let app_label = if item.app_name.is_empty() {
+                icon_chip(
+                    &mut commands,
+                    Rect::new(inner_x + PANEL_PAD, PANEL_PAD, 30.0, 30.0),
+                    IconKind::Bell,
+                    tokens,
+                    AccentRole::Accent,
+                );
+                let app = if item.app_name.is_empty() {
                     "Notification"
                 } else {
                     item.app_name.as_str()
                 };
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(inner_x + 24.0, 10.0, inner_w - 62.0, 16.0),
-                    text: app_label.to_string(),
-                    color: muted,
-                    size: 10.5,
-                    weight: FontWeight::Regular,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
-                let close_rect = Rect::new(inner_x + inner_w - 30.0, 10.0, 18.0, 18.0);
-                commands.push(PaintCmd::Icon {
-                    rect: Rect::new(close_rect.x + 3.0, close_rect.y + 3.0, 12.0, 12.0),
-                    kind: IconKind::Close,
-                    color: muted,
-                    stroke_width: 1.5,
-                    level: None,
-                });
-                hit_targets.push(HitTarget {
-                    rect: close_rect,
-                    id: "island:notify:dismiss".into(),
-                });
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(inner_x + 24.0, 28.0, inner_w - 38.0, 22.0),
-                    text: item.summary.clone(),
-                    color: on_surface,
-                    size: 13.0,
-                    weight: FontWeight::Bold,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
+                let text_x = inner_x + 52.0;
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(text_x, 10.0, inner_w - 100.0, 16.0),
+                    app,
+                    muted,
+                    TypeRole::Caption,
+                    TextAlign::Left,
+                    1,
+                ));
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(text_x, 27.0, inner_w - 100.0, 21.0),
+                    item.summary.clone(),
+                    on_surface,
+                    TypeRole::TitleMd,
+                    TextAlign::Left,
+                    1,
+                ));
                 if !item.body.trim().is_empty() {
-                    commands.push(PaintCmd::UiText {
-                        rect: Rect::new(inner_x + 24.0, 52.0, inner_w - 38.0, 34.0),
-                        text: item.body.trim().to_string(),
-                        color: muted,
-                        size: 11.5,
-                        weight: FontWeight::Regular,
-                        align: TextAlign::Left,
-                        max_lines: 2,
-                        ellipsize: true,
-                        mono: false,
-                    });
+                    primitives::draw_text(
+                        &mut commands,
+                        tokens,
+                        Rect::new(text_x, 49.0, inner_w - 64.0, 36.0),
+                        item.body.trim(),
+                        muted,
+                        TypeRole::BodyMd,
+                        TextAlign::Left,
+                        2,
+                    );
                 }
+                let id = "island:notify:dismiss";
+                icon_button(
+                    &mut commands,
+                    &mut hit_targets,
+                    Control {
+                        rect: Rect::new(inner_x + inner_w - 40.0, 10.0, 28.0, 28.0),
+                        id,
+                    },
+                    IconKind::Close,
+                    false,
+                    hover(id),
+                    tokens,
+                );
             }
         }
         IslandMode::Expanded => {
-            let pad = 14.0f32;
-            let content_x = inner_x + pad;
-            let content_w = (inner_w - pad * 2.0).max(120.0);
-            let mut y = 8.0f32;
-
-            commands.push(PaintCmd::Text {
-                rect: Rect::new(content_x, y, 56.0, 22.0),
-                text: state.clock.format_hh_mm(),
-                color: on_surface,
-                size: 13.5,
-                bold: true,
-                align: TextAlign::Left,
-            });
-            commands.push(PaintCmd::Text {
-                rect: Rect::new(content_x + 58.0, y, 64.0, 22.0),
-                text: format!("WS {ws_id}"),
-                color: primary,
-                size: 11.5,
-                bold: true,
-                align: TextAlign::Left,
-            });
-            let collapse_rect = Rect::new(content_x + content_w - 22.0, y, 22.0, 22.0);
+            let rows = ExpandedRows::new(state);
+            let content_x = inner_x + PANEL_PAD;
+            let content_w = (inner_w - PANEL_PAD * 2.0).max(96.0);
+            let right = content_x + content_w;
+            workspace_chip(
+                &mut commands,
+                Rect::new(right - 110.0, 12.0, 66.0, 24.0),
+                ws_id,
+                tokens,
+            );
+            commands.push(primitives::text(
+                tokens,
+                Rect::new(content_x + 4.0, 6.0, (content_w - 120.0).max(0.0), 36.0),
+                state.clock.format_hh_mm(),
+                on_surface,
+                TypeRole::MonoTabular,
+                TextAlign::Left,
+                1,
+            ));
             let id = "island:collapse";
-            ui::icon_button(
+            icon_button(
                 &mut commands,
                 &mut hit_targets,
                 Control {
-                    rect: collapse_rect,
+                    rect: Rect::new(right - 32.0, 8.0, 32.0, 32.0),
                     id,
                 },
                 IconKind::Close,
                 false,
                 hover(id),
-                theme,
+                tokens,
             );
-            y += 28.0;
 
-            if let Some(rec) = state.record_activity.as_ref().filter(|r| r.active) {
-                let elapsed = now_secs.saturating_sub(rec.started_at);
-                let row = Rect::new(content_x, y, content_w, 34.0);
-                ui::tonal_card(
+            if let Some(y) = rows.media {
+                let card = Rect::new(content_x, y, content_w, MEDIA_HEIGHT);
+                media_card(
                     &mut commands,
-                    row,
-                    theme.shapes.card,
-                    TonalLevel::Container,
-                    0.0,
-                    theme,
-                );
-                commands.push(PaintCmd::Circle {
-                    cx: content_x + 14.0,
-                    cy: y + 17.0,
-                    radius: 4.5,
-                    fill: error_col,
-                });
-                let rec_label = format!(
-                    "{} {} {}",
-                    if rec.gif { "GIF" } else { "REC" },
-                    format_mm_ss(elapsed),
-                    if rec.audio { "| AUDIO" } else { "" }
-                );
-                commands.push(PaintCmd::Text {
-                    rect: Rect::new(content_x + 26.0, y, content_w - 110.0, 34.0),
-                    text: rec_label.trim().to_string(),
-                    color: on_surface,
-                    size: 12.0,
-                    bold: true,
-                    align: TextAlign::Left,
-                });
-                let stop_btn = Rect::new(content_x + content_w - 76.0, y + 5.0, 68.0, 24.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: stop_btn,
-                    radius: 8.0,
-                    fill: Some(error_col),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: stop_btn,
-                    text: "STOP".into(),
-                    color: on_primary,
-                    size: 10.5,
-                    bold: true,
-                    align: TextAlign::Center,
-                });
-                hit_targets.push(HitTarget {
-                    rect: stop_btn,
-                    id: "island:record:stop".into(),
-                });
-                y += 40.0;
-            }
-
-            if state.display_activity.is_some() || state.display_status.is_active() {
-                ui::tonal_card(
-                    &mut commands,
-                    Rect::new(content_x, y, content_w, 50.0),
-                    theme.shapes.card,
-                    TonalLevel::Container,
-                    0.0,
-                    theme,
-                );
-                let (badge, col, detail) =
-                    describe_display_activity(state, primary, secondary, tertiary);
-                commands.push(PaintCmd::Text {
-                    rect: Rect::new(content_x + 10.0, y + 4.0, content_w - 20.0, 18.0),
-                    text: format!("{badge} | {detail}"),
-                    color: col,
-                    size: 11.5,
-                    bold: true,
-                    align: TextAlign::Left,
-                });
-                let btn_y = y + 22.0;
-                let gap = 6.0f32;
-                let btn_w = (content_w - 16.0 - gap * 2.0) / 3.0;
-                let buttons = [
-                    (
-                        "island:display:preview",
-                        "Preview PiP",
-                        surface_container,
-                        on_surface,
-                    ),
-                    (
-                        "island:display:control",
-                        "Control",
-                        surface_container,
-                        on_surface,
-                    ),
-                    ("island:display:stop", "Stop", error_col, on_primary),
-                ];
-                for (idx, (id, label, fill, fg)) in buttons.iter().enumerate() {
-                    let rect = Rect::new(
-                        content_x + 8.0 + idx as f32 * (btn_w + gap),
-                        btn_y,
-                        btn_w,
-                        22.0,
-                    );
-                    commands.push(PaintCmd::RoundedRect {
-                        rect,
-                        radius: 8.0,
-                        fill: Some(*fill),
-                        stroke: None,
-                        stroke_width: 0.0,
-                    });
-                    commands.push(PaintCmd::Text {
-                        rect,
-                        text: (*label).to_string(),
-                        color: *fg,
-                        size: 10.5,
-                        bold: true,
-                        align: TextAlign::Center,
-                    });
-                    hit_targets.push(HitTarget {
-                        rect,
-                        id: (*id).to_string(),
-                    });
-                }
-                y += 56.0;
-            }
-
-            if state.media.active {
-                let card = Rect::new(content_x, y, content_w, 80.0);
-                ui::tonal_card(
-                    &mut commands,
+                    &mut hit_targets,
+                    state,
+                    tokens,
                     card,
-                    theme.shapes.card,
-                    TonalLevel::Container,
-                    0.0,
-                    theme,
+                    pill_h,
+                    animating,
+                    media_preview,
+                    hovered,
                 );
-                commands.push(PaintCmd::ClipPush {
-                    rect: card,
-                    radii: CornerRadii::uniform(theme.shapes.card),
-                });
-                let title = if state.media.title.is_empty() {
-                    state.media.player.as_str()
-                } else {
-                    state.media.title.as_str()
-                };
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(content_x + 10.0, y + 5.0, content_w - 20.0, 16.0),
-                    text: title.to_string(),
-                    color: on_surface,
-                    size: 13.0,
-                    weight: FontWeight::Bold,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
-                if !state.media.artist.is_empty() {
-                    commands.push(PaintCmd::UiText {
-                        rect: Rect::new(content_x + 10.0, y + 20.0, content_w - 20.0, 14.0),
-                        text: state.media.artist.clone(),
-                        color: muted,
-                        size: 11.0,
-                        weight: FontWeight::Regular,
-                        align: TextAlign::Left,
-                        max_lines: 1,
-                        ellipsize: true,
-                        mono: false,
-                    });
-                }
-
-                let track = Rect::new(content_x + 10.0, y + 36.0, content_w - 20.0, 10.0);
-                let progress =
-                    media_preview.or_else(|| state.media.interpolated_progress(now_epoch_ms()));
-                let seekable = !animating
-                    && state.media.seek_track.is_some()
-                    && progress.is_some()
-                    && track.y + track.h <= pill_h;
-                if seekable {
-                    hit_targets.push(HitTarget {
-                        rect: track,
-                        id: SEEK_ID.into(),
-                    });
-                } else if !animating && track.y + track.h <= pill_h {
-                    hit_targets.push(HitTarget {
-                        rect: track,
-                        id: "island:media:progress".into(),
-                    });
-                }
-                ui::slider_track(
-                    &mut commands,
-                    track,
-                    progress.unwrap_or(0.0),
-                    primary,
-                    colors
-                        .surface_container_highest_color()
-                        .blend_over(on_surface, hover(SEEK_ID) * 0.08),
-                );
-                let by = y + 50.0;
-                let play_kind = if state.media.status == MediaPlayback::Playing {
-                    IconKind::Pause
-                } else {
-                    IconKind::Play
-                };
-                if by + 24.0 <= pill_h {
-                    for (i, (id, kind)) in [
-                        ("island:media:prev", IconKind::Prev),
-                        ("island:media:play", play_kind),
-                        ("island:media:next", IconKind::Next),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let r = Rect::new(
-                            surf_w as f32 * 0.5 - 12.0 + (i as f32 - 1.0) * 32.0,
-                            by,
-                            24.0,
-                            24.0,
-                        );
-                        ui::icon_button(
-                            &mut commands,
-                            &mut hit_targets,
-                            Control { rect: r, id },
-                            kind,
-                            i == 1,
-                            hover(id),
-                            theme,
-                        );
-                    }
-                }
-                commands.push(PaintCmd::ClipPop);
-                y += 86.0;
             }
 
-            if let Some(custom) = state.custom_activities.values().next() {
-                let card = Rect::new(content_x, y, content_w, 34.0);
-                ui::tonal_card(
+            if let (Some(y), Some(record)) = (rows.record, state.record_activity.as_ref()) {
+                let card = Rect::new(content_x, y, content_w, RECORD_HEIGHT);
+                primitives::draw_card(&mut commands, tokens, card, tokens.geometry.card_radius.0);
+                let stop = Rect::new(right - 76.0, y + 8.0, 68.0, 32.0);
+                let timer_width = if content_w >= 244.0 { 82.0 } else { 0.0 };
+                icon_chip(
                     &mut commands,
-                    card,
-                    theme.shapes.card,
-                    TonalLevel::Container,
-                    0.0,
-                    theme,
+                    Rect::new(content_x + 8.0, y + 8.0, 32.0, 32.0),
+                    IconKind::Record,
+                    tokens,
+                    AccentRole::Danger,
                 );
-                ui::badge_chip(
-                    &mut commands,
-                    Rect::new(card.x + 6.0, y + 6.0, 60.0, 22.0),
-                    &custom.badge,
-                    colors.primary_container_color(),
-                    colors.on_primary_container_color(),
-                );
-                let title = if custom.subtitle.is_empty() {
-                    custom.title.clone()
-                } else {
-                    format!("{} - {}", custom.title, custom.subtitle)
+                let detail = match (record.gif, record.audio) {
+                    (true, _) => "GIF",
+                    (false, true) => "With audio",
+                    (false, false) => "",
                 };
-                commands.push(ui::label(
-                    Rect::new(card.x + 74.0, y, card.w - 82.0, card.h),
+                let label_x = content_x + 50.0;
+                let label_w = (stop.x - label_x - timer_width - 16.0).max(0.0);
+                let label_rect = if detail.is_empty() {
+                    Rect::new(label_x, y, label_w, card.h)
+                } else {
+                    Rect::new(label_x, y + 5.0, label_w, 22.0)
+                };
+                commands.push(primitives::text(
+                    tokens,
+                    label_rect,
+                    "Recording",
+                    on_surface,
+                    TypeRole::TitleMd,
+                    TextAlign::Left,
+                    1,
+                ));
+                if !detail.is_empty() {
+                    commands.push(primitives::text(
+                        tokens,
+                        Rect::new(label_x, y + 27.0, label_w, 16.0),
+                        detail,
+                        muted,
+                        TypeRole::BodyMd,
+                        TextAlign::Left,
+                        1,
+                    ));
+                }
+                if timer_width > 0.0 {
+                    commands.push(primitives::text(
+                        tokens,
+                        Rect::new(stop.x - timer_width - 12.0, y, timer_width, card.h),
+                        format_mm_ss(now_secs.saturating_sub(record.started_at)),
+                        on_surface,
+                        TypeRole::MonoTabular,
+                        TextAlign::Right,
+                        1,
+                    ));
+                }
+                let id = "island:record:stop";
+                activity_button(
+                    &mut commands,
+                    &mut hit_targets,
+                    Control { rect: stop, id },
+                    "Stop",
+                    hover(id),
+                    tokens,
+                    true,
+                );
+            }
+
+            if let Some(y) = rows.display {
+                let card = Rect::new(content_x, y, content_w, DISPLAY_HEIGHT);
+                primitives::draw_card(&mut commands, tokens, card, tokens.geometry.card_radius.0);
+                let (badge, role, detail) = describe_display_activity(state);
+                let title = match badge {
+                    "LIVE" => "Presenting",
+                    "CTRL" => "Remote control",
+                    "REC" => "Screen recording",
+                    _ => "Screen sharing",
+                };
+                let gap = 6.0;
+                let action_area = (content_w * 0.53).min(208.0);
+                let action_x = right - action_area - 8.0;
+                icon_chip(
+                    &mut commands,
+                    Rect::new(content_x + 8.0, y + 14.0, 32.0, 32.0),
+                    IconKind::Cast,
+                    tokens,
+                    role,
+                );
+                let x = content_x + 50.0;
+                let w = (action_x - x - 8.0).max(0.0);
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(x, y + 10.0, w, 22.0),
                     title,
                     on_surface,
-                    12.0,
-                    FontWeight::Medium,
+                    TypeRole::TitleMd,
                     TextAlign::Left,
+                    1,
                 ));
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(x, y + 33.0, w, 17.0),
+                    detail,
+                    muted,
+                    TypeRole::BodyMd,
+                    TextAlign::Left,
+                    1,
+                ));
+
+                let action_width = action_area - 2.0 * gap;
+                let mut x = action_x;
+                for (id, label, proportion, destructive) in [
+                    ("island:display:preview", "Preview PiP", 0.41, false),
+                    ("island:display:control", "Control", 0.31, false),
+                    ("island:display:stop", "Stop", 0.28, true),
+                ] {
+                    let w = action_width * proportion;
+                    let control = Control {
+                        rect: Rect::new(x, y + 14.0, w, 32.0),
+                        id,
+                    };
+                    activity_button(
+                        &mut commands,
+                        &mut hit_targets,
+                        control,
+                        label,
+                        hover(id),
+                        tokens,
+                        destructive,
+                    );
+                    x += w + gap;
+                }
+            }
+
+            if let (Some(y), Some(custom)) = (rows.custom, state.custom_activities.values().next())
+            {
+                let card = Rect::new(content_x, y, content_w, CUSTOM_HEIGHT);
+                primitives::draw_card(&mut commands, tokens, card, tokens.geometry.card_radius.0);
+                primitives::draw_badge(
+                    &mut commands,
+                    tokens,
+                    Rect::new(content_x + 8.0, y + 6.0, 64.0, 24.0),
+                    &custom.badge,
+                    AccentRole::Accent,
+                );
+                let label_y = if custom.subtitle.is_empty() {
+                    y + 9.0
+                } else {
+                    y + 2.0
+                };
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(content_x + 80.0, label_y, content_w - 88.0, 18.0),
+                    custom.title.clone(),
+                    on_surface,
+                    TypeRole::LabelSm,
+                    TextAlign::Left,
+                    1,
+                ));
+                if !custom.subtitle.is_empty() {
+                    commands.push(primitives::text(
+                        tokens,
+                        Rect::new(content_x + 80.0, y + 19.0, content_w - 88.0, 14.0),
+                        custom.subtitle.clone(),
+                        muted,
+                        TypeRole::Caption,
+                        TextAlign::Left,
+                        1,
+                    ));
+                }
             }
 
             if !IslandExtension::has_live_activity(state) {
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(content_x, y + 4.0, content_w, 22.0),
-                    text: "No active Live Activities".into(),
-                    color: muted,
-                    size: 12.0,
-                    weight: FontWeight::Regular,
-                    align: TextAlign::Center,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
+                commands.push(primitives::text(
+                    tokens,
+                    Rect::new(content_x, BODY_TOP, content_w, EMPTY_HEIGHT),
+                    "No active Live Activities",
+                    muted,
+                    TypeRole::BodyMd,
+                    TextAlign::Center,
+                    1,
+                ));
             }
-        }
-    }
-
-    if let Some(id) = hovered
-        .filter(|id| !id.starts_with("island:media:") && *id != "island:collapse" && *id != SEEK_ID)
-    {
-        if let Some(target) = hit_targets.iter().find(|target| target.id == id) {
-            commands.push(ui::state_layer(
-                target.rect,
-                target.rect.h.min(24.0) * 0.5,
-                on_surface,
-                1.0,
-            ));
         }
     }
 
@@ -1874,32 +1777,329 @@ fn build_island_surface(
     )
 }
 
-fn describe_display_activity(
+fn trailing_region(origin: f32, width: f32, content: f32) -> f32 {
+    origin + width - PANEL_PAD - content
+}
+
+fn workspace_chip(commands: &mut Vec<PaintCmd>, rect: Rect, workspace: i32, tokens: &DesignTokens) {
+    primitives::draw_badge(
+        commands,
+        tokens,
+        rect,
+        &format!("WS {workspace}"),
+        AccentRole::Accent,
+    );
+}
+
+fn icon_chip(
+    commands: &mut Vec<PaintCmd>,
+    rect: Rect,
+    icon: IconKind,
+    tokens: &DesignTokens,
+    role: AccentRole,
+) {
+    let fill = tokens.tonal_background(
+        BackgroundRole::Card,
+        ControlState {
+            selected: true,
+            ..ControlState::default()
+        },
+        role,
+    );
+    let ink = tokens.foreground_for(
+        ColorRole::Accent(role, AccentPart::Mark),
+        fill,
+        MARK_CONTRAST,
+    );
+    primitives::draw_frame(
+        commands,
+        rect,
+        CornerRadii::uniform(tokens.geometry.control_radius.0),
+        fill,
+        Color::TRANSPARENT,
+        0,
+        Color::TRANSPARENT,
+    );
+    let side = tokens
+        .components
+        .metrics(kaze_core::design::ComponentId::IconButton)
+        .icon_size
+        .0;
+    primitives::draw_icon(
+        commands,
+        Rect::new(
+            rect.x + (rect.w - side) * 0.5,
+            rect.y + (rect.h - side) * 0.5,
+            side,
+            side,
+        ),
+        icon,
+        ink,
+        true,
+        None,
+    );
+}
+
+fn activity_button(
+    commands: &mut Vec<PaintCmd>,
+    hits: &mut Vec<HitTarget>,
+    control: Control<'_>,
+    text: &str,
+    hovered: bool,
+    tokens: &DesignTokens,
+    destructive: bool,
+) {
+    let state = ControlState {
+        hovered,
+        ..ControlState::default()
+    };
+    let style = if destructive {
+        primitives::Button::Danger
+    } else {
+        primitives::Button::Secondary
+    };
+    let layout = primitives::draw_button(
+        commands,
+        tokens,
+        primitives::Control::new(control.rect, BackgroundRole::Card).with_state(state),
+        style,
+        primitives::Content { text, icon: None },
+    );
+    hits.extend(layout.hit_target(control.id));
+}
+
+fn icon_button(
+    commands: &mut Vec<PaintCmd>,
+    hits: &mut Vec<HitTarget>,
+    control: Control<'_>,
+    icon: IconKind,
+    selected: bool,
+    hovered: bool,
+    tokens: &DesignTokens,
+) {
+    let state = ControlState {
+        hovered,
+        selected,
+        ..ControlState::default()
+    };
+    let layout = primitives::draw_button(
+        commands,
+        tokens,
+        primitives::Control::new(control.rect, BackgroundRole::Popover).with_state(state),
+        primitives::Button::Icon,
+        primitives::Content {
+            text: "",
+            icon: Some(icon),
+        },
+    );
+    hits.extend(layout.hit_target(control.id));
+}
+
+fn playback_icon(state: &AppState) -> IconKind {
+    if state.media.status == MediaPlayback::Playing {
+        IconKind::Pause
+    } else {
+        IconKind::Play
+    }
+}
+
+fn media_labels(state: &AppState) -> (&str, &str) {
+    let media = &state.media;
+    if media.title.is_empty() {
+        let title = if media.player.is_empty() {
+            "Media"
+        } else {
+            &media.player
+        };
+        (title, &media.artist)
+    } else {
+        let byline = if media.artist.is_empty() {
+            &media.player
+        } else {
+            &media.artist
+        };
+        (&media.title, byline)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn media_card(
+    commands: &mut Vec<PaintCmd>,
+    hits: &mut Vec<HitTarget>,
     state: &AppState,
-    primary: Color,
-    secondary: Color,
-    tertiary: Color,
-) -> (String, Color, String) {
-    if let Some(ref act) = state.display_activity {
+    tokens: &DesignTokens,
+    card: Rect,
+    pill_height: f32,
+    animating: bool,
+    preview: Option<f32>,
+    hovered: Option<&str>,
+) {
+    let ink = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
+    let muted = tokens.color(ColorRole::Foreground(ForegroundRole::Muted));
+    let hover = |id| hovered == Some(id);
+    primitives::draw_card(commands, tokens, card, tokens.geometry.card_radius.0);
+    icon_chip(
+        commands,
+        Rect::new(card.x + card.w - 50.0, card.y + 12.0, 36.0, 36.0),
+        IconKind::Music,
+        tokens,
+        AccentRole::Accent,
+    );
+    let x = card.x + 14.0;
+    let width = card.w - 74.0;
+    let (title, byline) = media_labels(state);
+    let title_y = card.y + if byline.is_empty() { 14.0 } else { 7.0 };
+    commands.push(primitives::text(
+        tokens,
+        Rect::new(x, title_y, width, 32.0),
+        title,
+        ink,
+        TypeRole::TitleLg,
+        TextAlign::Left,
+        1,
+    ));
+    if !byline.is_empty() {
+        commands.push(primitives::text(
+            tokens,
+            Rect::new(x, card.y + 37.0, width, 20.0),
+            byline,
+            muted,
+            TypeRole::LabelSm,
+            TextAlign::Left,
+            1,
+        ));
+    }
+
+    let progress = preview.or_else(|| state.media.interpolated_progress(now_epoch_ms()));
+    let track = Rect::new(
+        card.x + 14.0,
+        card.y + 62.0,
+        card.w - 28.0,
+        MEDIA_TRACK_HEIGHT,
+    );
+    if let Some(fraction) = progress.filter(|_| card.w >= 240.0) {
+        let duration = state.media.length_us.max(0) as u64;
+        let elapsed = (duration as f64 * f64::from(fraction)) as u64;
+        let time_width = (card.w * 0.20).min(78.0);
+        commands.push(primitives::text(
+            tokens,
+            Rect::new(track.x, card.y + 80.0, time_width, 24.0),
+            format_mm_ss(elapsed / 1_000_000),
+            ink,
+            TypeRole::MonoTabular,
+            TextAlign::Left,
+            1,
+        ));
+        commands.push(primitives::text(
+            tokens,
+            Rect::new(
+                track.x + track.w - time_width,
+                card.y + 80.0,
+                time_width,
+                24.0,
+            ),
+            format_mm_ss(duration / 1_000_000),
+            muted,
+            TypeRole::MonoTabular,
+            TextAlign::Right,
+            1,
+        ));
+    }
+    let hit = Rect::new(track.x, card.y + 58.0, track.w, 16.0);
+    let seekable = state.media.seek_track.is_some() && progress.is_some();
+    if !animating && hit.y + hit.h <= pill_height {
+        hits.push(HitTarget {
+            rect: hit,
+            id: if seekable {
+                SEEK_ID
+            } else {
+                "island:media:progress"
+            }
+            .into(),
+        });
+    }
+    primitives::draw_progress(
+        commands,
+        tokens,
+        track,
+        progress.unwrap_or(0.0),
+        AccentRole::Accent,
+    );
+    if let Some(fraction) = progress.filter(|_| seekable && track.w > 0.0) {
+        let dot = kaze_core::design::THUMB.0;
+        let center = track.x + track.w * fraction;
+        primitives::draw_status_dot(
+            commands,
+            tokens,
+            Rect::new(
+                center - dot * 0.5,
+                track.y + (track.h - dot) * 0.5,
+                dot,
+                dot,
+            ),
+            BackgroundRole::Track,
+            AccentRole::Accent,
+        );
+    }
+
+    let button_y = card.y + 76.0;
+    if button_y + 32.0 <= pill_height {
+        let center = card.x + card.w * 0.5;
+        for (index, (id, kind)) in [
+            ("island:media:prev", IconKind::Prev),
+            ("island:media:play", playback_icon(state)),
+            ("island:media:next", IconKind::Next),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rect = Rect::new(
+                center - 16.0 + (index as f32 - 1.0) * 40.0,
+                button_y,
+                32.0,
+                32.0,
+            );
+            icon_button(
+                commands,
+                hits,
+                Control { rect, id },
+                kind,
+                index == 1,
+                hover(id),
+                tokens,
+            );
+        }
+    }
+}
+
+fn describe_display_activity(state: &AppState) -> (&'static str, AccentRole, String) {
+    let (badge, detail) = if let Some(ref act) = state.display_activity {
         let ws_label = act
             .ws
             .map(|w| format!("WS {w}"))
             .unwrap_or_else(|| "Screen".into());
         let suffix = if act.control { " | CTRL" } else { "" };
         match act.mode.as_str() {
-            "present" | "live" => ("LIVE".into(), primary, format!("{ws_label}{suffix}")),
-            "virtual-control" | "control" => ("CTRL".into(), tertiary, ws_label),
-            _ => ("SHARE".into(), secondary, format!("{ws_label}{suffix}")),
+            "present" | "live" => ("LIVE", format!("{ws_label}{suffix}")),
+            "virtual-control" | "control" => ("CTRL", ws_label),
+            _ => ("SHARE", format!("{ws_label}{suffix}")),
         }
     } else {
         match &state.display_status {
-            DisplayStatus::Present { detail } => ("LIVE".into(), primary, detail.clone()),
-            DisplayStatus::VirtualControl { detail } => ("CTRL".into(), tertiary, detail.clone()),
-            DisplayStatus::VirtualShare { detail } => ("SHARE".into(), secondary, detail.clone()),
-            DisplayStatus::Recording { detail } => ("REC".into(), primary, detail.clone()),
-            DisplayStatus::Idle => ("IDLE".into(), secondary, String::new()),
+            DisplayStatus::Present { detail } => ("LIVE", detail.clone()),
+            DisplayStatus::VirtualControl { detail } => ("CTRL", detail.clone()),
+            DisplayStatus::VirtualShare { detail } => ("SHARE", detail.clone()),
+            DisplayStatus::Recording { detail } => ("REC", detail.clone()),
+            DisplayStatus::Idle => ("IDLE", String::new()),
         }
-    }
+    };
+    let role = match badge {
+        "LIVE" => AccentRole::Accent,
+        "CTRL" => AccentRole::Warning,
+        "REC" => AccentRole::Danger,
+        _ => AccentRole::Info,
+    };
+    (badge, role, detail)
 }
 
 #[cfg(test)]
@@ -1988,7 +2188,7 @@ mod tests {
         assert!(ext.surfaces()[0]
             .commands
             .iter()
-            .any(|cmd| matches!(cmd, PaintCmd::Text { text, .. } if text == "REC")));
+            .any(|cmd| matches!(cmd, PaintCmd::Design(kaze_core::surface::DesignPaint::Text { text, .. }) if text == "Recording")));
         assert!(ext.record_timer_armed);
         ctx.state
             .record_activity
@@ -2003,7 +2203,7 @@ mod tests {
             &mut ctx,
         );
         assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd,
-            PaintCmd::Text { text, .. } if text.starts_with("01:")
+            PaintCmd::Design(kaze_core::surface::DesignPaint::Text { text, .. }) if text.starts_with("01:")
         )));
         assert!(
             matches!(ctx.actions.as_slice(), [ShellAction::ScheduleTimer { id, after_ms: 1000 }] if id == TIMER_RECORD_TICK)
@@ -2028,6 +2228,7 @@ mod tests {
         );
         ext.on_ipc("island-toggle", &[], &mut ShellContext::new(&mut state));
         assert!(state.island_expanded);
+        let (_, height, radius) = IslandExtension::target_geometry(&state, IslandMode::Expanded);
         let mut previous_geometry = None;
         for (status, icon) in [
             (MediaPlayback::Playing, IconKind::Pause),
@@ -2040,8 +2241,8 @@ mod tests {
                     "Virtual-1",
                     IslandMode::Expanded,
                     width,
-                    112.0,
-                    17.0,
+                    height,
+                    radius,
                     animating,
                     None,
                     None,
@@ -2053,7 +2254,11 @@ mod tests {
                     .commands
                     .iter()
                     .find_map(|cmd| match cmd {
-                        PaintCmd::FilledIcon { kind, rect, .. } if *kind == icon => Some(rect),
+                        PaintCmd::Design(kaze_core::surface::DesignPaint::Icon {
+                            kind,
+                            rect,
+                            ..
+                        }) if *kind == icon => Some(rect),
                         _ => None,
                     })
                     .expect("playback glyph");
@@ -2076,7 +2281,8 @@ mod tests {
                     .expect("button hit");
                 assert_eq!(target.id, "island:media:play");
                 assert!(spec.commands.iter().any(|cmd| matches!(cmd,
-                    PaintCmd::RoundedRect { rect, .. } if rect.h == 10.0 && rect.y + rect.h < target.rect.y
+                    PaintCmd::Design(kaze_core::surface::DesignPaint::Frame { rect, .. })
+                        if rect.h == MEDIA_TRACK_HEIGHT && rect.y + rect.h < target.rect.y
                 )));
                 let mut ctx = ShellContext::new(&mut state);
                 ext.on_event(
@@ -2091,6 +2297,56 @@ mod tests {
                     .actions
                     .contains(&ShellAction::MediaCommand("play-pause".into())));
             }
+        }
+    }
+
+    #[test]
+    fn expanded_activity_rows_fit_without_moving_the_media_controls() {
+        let mut state = state_with_outputs();
+        state.media.active = true;
+        let media_only = ExpandedRows::new(&state);
+        state.record_activity = Some(RecordActivity {
+            active: true,
+            started_at: 0,
+            audio: false,
+            gif: false,
+        });
+        state.display_status = DisplayStatus::VirtualShare {
+            detail: "Virtual-1".into(),
+        };
+        state.custom_activities.insert(
+            "test".into(),
+            CustomActivity {
+                title: "Activity".into(),
+                ..CustomActivity::default()
+            },
+        );
+
+        let rows = ExpandedRows::new(&state);
+        assert_eq!(rows.media, media_only.media);
+        let (width, height, radius) =
+            IslandExtension::target_geometry(&state, IslandMode::Expanded);
+        assert!(height <= ANIM_CANVAS_H as f32);
+        assert_eq!(
+            height,
+            rows.custom.expect("last card") + CUSTOM_HEIGHT + PANEL_PAD
+        );
+        let (surface, _) = build_island_surface(
+            &state,
+            "Virtual-1",
+            IslandMode::Expanded,
+            width,
+            height,
+            radius,
+            false,
+            None,
+            None,
+            0.0,
+            None,
+            None,
+        );
+        for target in &surface.hit_targets {
+            assert!(target.rect.y + target.rect.h <= height);
         }
     }
 

@@ -6,6 +6,7 @@ pub mod compositor;
 pub mod config;
 pub mod crypto;
 pub mod dconf_read;
+pub mod design;
 pub mod desktop;
 pub mod extension;
 pub mod greeter;
@@ -17,7 +18,7 @@ pub mod state;
 pub mod surface;
 pub mod text_input;
 pub mod theme;
-pub mod ui;
+pub mod wallpaper_render;
 
 pub use anim::{
     Presence, PresenceSpring, Spring, SPRING_MAX_DT_SECS, SPRING_POS_EPSILON, SPRING_VEL_EPSILON,

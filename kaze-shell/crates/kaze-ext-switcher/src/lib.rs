@@ -1,10 +1,15 @@
 #![deny(clippy::unwrap_used)]
 
-use kaze_core::{
-    find_desktop_app_for_class, Anchor, AppState, Color, DirtyFlags, EdgeInsets, HitTarget,
-    IconKind, IpcResult, KazeExtension, KeyboardMode, Layer, PaintCmd, PointerButton, Rect,
-    ShellAction, ShellContext, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ControlState, DesignTokens,
+    ElevationLevel, ForegroundRole, TypeRole, FOCUS_LINE, HAIRLINE, MARK_CONTRAST, TEXT_CONTRAST,
 };
+use kaze_core::{
+    find_desktop_app_for_class, Anchor, AppState, Color, CornerRadii, DirtyFlags, EdgeInsets,
+    HitTarget, IconKind, IpcResult, KazeExtension, KeyboardMode, Layer, PaintCmd, PointerButton,
+    Rect, ShellAction, ShellContext, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
+};
+use kaze_ui::primitives;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -358,13 +363,23 @@ impl SwitcherExtension {
                 }
                 rect.x = self.indicator[0].value;
                 rect.y = self.indicator[1].value;
-                spec.commands.push(PaintCmd::RoundedRect {
+                let tokens = state.design.as_ref();
+                let parent = tokens.color(ColorRole::Background(BackgroundRole::Modal));
+                let ring = tokens.foreground_for(
+                    ColorRole::Border(BorderRole::Focus),
+                    parent,
+                    MARK_CONTRAST,
+                );
+                primitives::draw_frame(
+                    &mut spec.commands,
                     rect,
-                    radius: 13.0,
-                    fill: None,
-                    stroke: Some(state.palette.for_mode(state.theme_mode).primary_color()),
-                    stroke_width: 2.0,
-                });
+                    CornerRadii::uniform(tokens.geometry.card_radius.0),
+                    Color::TRANSPARENT,
+                    ring,
+                    FOCUS_LINE.0,
+                    Color::TRANSPARENT,
+                );
+
                 spec.animating = self.indicator.iter().any(|spring| !spring.is_settled());
             }
         }
@@ -630,27 +645,20 @@ fn build_switcher_surface(
     icons: &HashMap<String, String>,
     query: &str,
 ) -> SurfaceSpec {
-    let colors = state.palette.for_mode(state.theme_mode);
-    let bar = &state.config.bar;
-    let bg = colors.surface_color().with_opacity(
-        state
-            .layout_preset
-            .overlay_bg_opacity(bar.background_opacity),
+    let tokens = state.design.as_ref();
+    let bg = tokens.color(ColorRole::Background(BackgroundRole::Modal));
+    let on_surface = tokens.foreground_for(
+        ColorRole::Foreground(ForegroundRole::Primary),
+        bg,
+        TEXT_CONTRAST,
     );
-    let border = colors.outline_variant_color();
-    let primary = colors.primary_color();
-    let error = colors.error_color();
-    let on_surface = colors.on_surface_color();
-    let muted = colors.on_surface_variant_color();
-    let card_bg = colors.surface_container_color();
-    let card_sel = colors.primary_container_color();
-    let radius = bar
-        .corner_radius
-        .max(state.layout_preset.overlay_corner_radius())
-        .max(12.0);
-    let pad = 14.0f32;
-    let gap = 10.0f32;
-
+    let muted = tokens.foreground_for(
+        ColorRole::Foreground(ForegroundRole::Muted),
+        bg,
+        TEXT_CONTRAST,
+    );
+    let pad = tokens.geometry.panel_inset.0;
+    let gap = tokens.geometry.item_gap.0;
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();
 
@@ -674,13 +682,8 @@ fn build_switcher_surface(
                     idx == selected,
                     previews.get(&win.address),
                     icons.get(&win.address),
-                    card_bg,
-                    card_sel,
-                    primary,
-                    border,
-                    on_surface,
-                    muted,
-                    state.capabilities.window_close.then_some(error),
+                    tokens,
+                    state.capabilities.window_close,
                 );
             }
             (w, h)
@@ -697,45 +700,29 @@ fn build_switcher_surface(
                 let y = pad + idx as f32 * (row_h + row_gap);
                 let rect = Rect::new(pad, y, w as f32 - pad * 2.0, row_h);
                 let is_sel = idx == selected;
-                commands.push(PaintCmd::RoundedRect {
-                    rect,
-                    radius: 8.0,
-                    fill: Some(if is_sel { card_sel } else { card_bg }),
-                    stroke: Some(if is_sel { primary } else { border }),
-                    stroke_width: 1.0,
-                });
+                switcher_card(&mut commands, tokens, rect, is_sel);
                 let icon_rect = Rect::new(rect.x + 8.0, rect.y + 8.0, 24.0, 24.0);
                 draw_icon_or_monogram(
                     &mut commands,
                     icon_rect,
                     win,
                     icons.get(&win.address),
-                    primary,
-                    on_surface,
+                    tokens,
                 );
                 let label = format!("{} - {}", win.class, win.title);
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(rect.x + 40.0, rect.y + 9.0, rect.w - 78.0, 22.0),
-                    text: label,
-                    color: on_surface,
-                    size: 12.5,
-                    bold: is_sel,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                });
+                primitives::draw_text(
+                    &mut commands,
+                    tokens,
+                    Rect::new(rect.x + 40.0, rect.y + 9.0, rect.w - 78.0, 22.0),
+                    label,
+                    on_surface,
+                    TypeRole::LabelMd,
+                    TextAlign::Left,
+                    1,
+                );
                 if state.capabilities.window_close {
                     let close_rect = Rect::new(rect.x + rect.w - 30.0, rect.y + 9.0, 22.0, 22.0);
-                    commands.push(PaintCmd::Icon {
-                        rect: Rect::new(close_rect.x + 4.0, close_rect.y + 4.0, 14.0, 14.0),
-                        kind: IconKind::Close,
-                        color: error,
-                        stroke_width: 1.6,
-                        level: None,
-                    });
-                    hit_targets.push(HitTarget {
-                        rect: close_rect,
-                        id: format!("switcher:close:{}", win.address),
-                    });
+                    draw_close(&mut commands, &mut hit_targets, tokens, close_rect, win);
                 }
                 hit_targets.push(HitTarget {
                     rect,
@@ -771,13 +758,8 @@ fn build_switcher_surface(
                     idx == selected,
                     previews.get(&win.address),
                     icons.get(&win.address),
-                    card_bg,
-                    card_sel,
-                    primary,
-                    border,
-                    on_surface,
-                    muted,
-                    state.capabilities.window_close.then_some(error),
+                    tokens,
+                    state.capabilities.window_close,
                 );
             }
             (w, h)
@@ -793,20 +775,13 @@ fn build_switcher_surface(
                 let x = start_x + idx as f32 * (tile + gap);
                 let rect = Rect::new(x, pad, tile, tile);
                 let is_sel = idx == selected;
-                commands.push(PaintCmd::RoundedRect {
-                    rect,
-                    radius: 12.0,
-                    fill: Some(if is_sel { card_sel } else { card_bg }),
-                    stroke: Some(if is_sel { primary } else { border }),
-                    stroke_width: 1.0,
-                });
+                switcher_card(&mut commands, tokens, rect, is_sel);
                 draw_icon_or_monogram(
                     &mut commands,
                     Rect::new(rect.x + 14.0, rect.y + 14.0, 40.0, 40.0),
                     win,
                     icons.get(&win.address),
-                    primary,
-                    on_surface,
+                    tokens,
                 );
                 hit_targets.push(HitTarget {
                     rect,
@@ -814,40 +789,44 @@ fn build_switcher_surface(
                 });
             }
             if let Some(sel) = windows.get(selected) {
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(pad, pad + tile + 8.0, w as f32 - pad * 2.0, 20.0),
-                    text: sel.title.clone(),
-                    color: on_surface,
-                    size: 12.0,
-                    bold: true,
-                    align: TextAlign::Center,
-                    max_lines: 1,
-                });
+                primitives::draw_text(
+                    &mut commands,
+                    tokens,
+                    Rect::new(pad, pad + tile + 8.0, w as f32 - pad * 2.0, 20.0),
+                    sel.title.clone(),
+                    on_surface,
+                    TypeRole::LabelMd,
+                    TextAlign::Center,
+                    1,
+                );
             }
             (w, h)
         }
     };
     if windows.is_empty() {
         (surf_w, surf_h) = (280, 56);
-        commands.push(PaintCmd::Text {
-            rect: Rect::new(0.0, 0.0, surf_w as f32, surf_h as f32),
-            text: "No matching windows".into(),
-            color: on_surface,
-            size: 14.0,
-            bold: false,
-            align: TextAlign::Center,
-        });
+        primitives::draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(0.0, 0.0, surf_w as f32, surf_h as f32),
+            "No matching windows",
+            on_surface,
+            TypeRole::BodyMd,
+            TextAlign::Center,
+            1,
+        );
     }
     if !query.is_empty() {
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(pad, (surf_h - 8) as f32, surf_w as f32 - pad * 2.0, 24.0),
-            text: query.into(),
-            color: muted,
-            size: 12.0,
-            bold: false,
-            align: TextAlign::Center,
-            max_lines: 1,
-        });
+        primitives::draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(pad, (surf_h - 8) as f32, surf_w as f32 - pad * 2.0, 24.0),
+            query,
+            muted,
+            TypeRole::BodyMd,
+            TextAlign::Center,
+            1,
+        );
         surf_h += 24;
     }
 
@@ -862,10 +841,10 @@ fn build_switcher_surface(
         width: surf_w,
         height: surf_h,
         margin: EdgeInsets::default(),
-        corner_radius: radius,
-        background: bg,
-        border_color: border,
-        border_width: state.layout_preset.overlay_border_width(),
+        corner_radius: tokens.geometry.panel_radius.0,
+        background: Color::TRANSPARENT,
+        border_color: Color::TRANSPARENT,
+        border_width: 0.0,
         commands,
         hit_targets,
         animating: false,
@@ -873,8 +852,70 @@ fn build_switcher_surface(
         ime_cursor_rect: None,
         track_pointer_motion: true,
     };
-    kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
+    primitives::draw_surface_frame(&mut spec, tokens, ElevationLevel::Level3);
     spec
+}
+
+fn switcher_card(commands: &mut Vec<PaintCmd>, tokens: &DesignTokens, rect: Rect, selected: bool) {
+    let fill = tokens.tonal_background(
+        BackgroundRole::Card,
+        ControlState {
+            selected,
+            ..ControlState::default()
+        },
+        AccentRole::Accent,
+    );
+    primitives::draw_frame(
+        commands,
+        rect,
+        CornerRadii::uniform(tokens.geometry.card_radius.0),
+        fill,
+        tokens.color(ColorRole::Border(BorderRole::Decorative)),
+        HAIRLINE.0,
+        Color::TRANSPARENT,
+    );
+}
+
+fn draw_close(
+    commands: &mut Vec<PaintCmd>,
+    hits: &mut Vec<HitTarget>,
+    tokens: &DesignTokens,
+    rect: Rect,
+    win: &WindowGeometry,
+) {
+    let fill = tokens.color(ColorRole::Background(BackgroundRole::Modal));
+    primitives::draw_frame(
+        commands,
+        rect,
+        CornerRadii::uniform(tokens.geometry.control_radius.0),
+        fill,
+        tokens.color(ColorRole::Border(BorderRole::Control)),
+        HAIRLINE.0,
+        Color::TRANSPARENT,
+    );
+    let ink = tokens.foreground_for(
+        ColorRole::Accent(AccentRole::Danger, AccentPart::Mark),
+        fill,
+        MARK_CONTRAST,
+    );
+    let side = rect.w.min(rect.h) - 8.0;
+    primitives::draw_icon(
+        commands,
+        Rect::new(
+            rect.x + (rect.w - side) * 0.5,
+            rect.y + (rect.h - side) * 0.5,
+            side,
+            side,
+        ),
+        IconKind::Close,
+        ink,
+        false,
+        None,
+    );
+    hits.push(HitTarget {
+        rect,
+        id: format!("switcher:close:{}", win.address),
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -886,35 +927,23 @@ fn draw_preview_card(
     is_sel: bool,
     preview: Option<&PreviewBuf>,
     icon: Option<&String>,
-    card_bg: Color,
-    card_sel: Color,
-    primary: Color,
-    border: Color,
-    on_surface: Color,
-    muted: Color,
-    close_color: Option<Color>,
+    tokens: &DesignTokens,
+    close: bool,
 ) {
-    commands.push(PaintCmd::RoundedRect {
-        rect,
-        radius: 10.0,
-        fill: Some(if is_sel { card_sel } else { card_bg }),
-        stroke: Some(border),
-        stroke_width: 1.0,
-    });
-
+    switcher_card(commands, tokens, rect, is_sel);
     let media_rect = Rect::new(rect.x + 8.0, rect.y + 8.0, rect.w - 16.0, rect.h - 46.0);
     if let Some((pw, ph, rgba)) = preview {
-        commands.push(PaintCmd::ClipPush {
-            rect: media_rect,
-            radii: kaze_core::CornerRadii::uniform(8.0),
-        });
-        commands.push(PaintCmd::Image {
-            rect: media_rect,
-            width: *pw,
-            height: *ph,
-            rgba_premul: Arc::clone(rgba),
-        });
-        commands.push(PaintCmd::ClipPop);
+        primitives::draw_thumbnail(
+            commands,
+            tokens,
+            media_rect,
+            PaintCmd::Image {
+                rect: media_rect,
+                width: *pw,
+                height: *ph,
+                rgba_premul: Arc::clone(rgba),
+            },
+        );
     } else {
         let icon_side = 44.0f32.min(media_rect.h);
         let icon_rect = Rect::new(
@@ -923,41 +952,41 @@ fn draw_preview_card(
             icon_side,
             icon_side,
         );
-        draw_icon_or_monogram(commands, icon_rect, win, icon, primary, on_surface);
+        draw_icon_or_monogram(commands, icon_rect, win, icon, tokens);
     }
 
-    commands.push(PaintCmd::RichText {
-        rect: Rect::new(rect.x + 8.0, rect.y + rect.h - 31.0, rect.w - 16.0, 22.0),
-        text: if win.title.is_empty() {
-            win.class.clone()
+    let ink = tokens.foreground_for(
+        ColorRole::Foreground(if is_sel {
+            ForegroundRole::Primary
         } else {
-            win.title.clone()
+            ForegroundRole::Muted
+        }),
+        tokens.color(ColorRole::Background(BackgroundRole::Card)),
+        TEXT_CONTRAST,
+    );
+    primitives::draw_text(
+        commands,
+        tokens,
+        Rect::new(rect.x + 8.0, rect.y + rect.h - 31.0, rect.w - 16.0, 22.0),
+        if win.title.is_empty() {
+            &win.class
+        } else {
+            &win.title
         },
-        color: if is_sel { on_surface } else { muted },
-        size: 11.5,
-        bold: is_sel,
-        align: TextAlign::Left,
-        max_lines: 1,
-    });
+        ink,
+        TypeRole::LabelSm,
+        TextAlign::Left,
+        1,
+    );
 
-    if let Some(color) = close_color {
-        let close_rect = Rect::new(rect.x + rect.w - 30.0, rect.y + 12.0, 22.0, 22.0);
-        commands.push(PaintCmd::Circle {
-            cx: close_rect.x + 11.0,
-            cy: close_rect.y + 11.0,
-            radius: 11.0,
-            fill: Color::rgba(18, 18, 24, 225),
-        });
-        commands.push(kaze_core::ui::icon(
-            Rect::new(close_rect.x + 4.0, close_rect.y + 4.0, 14.0, 14.0),
-            IconKind::Close,
-            Color::rgba(255, 255, 255, color.a),
-            true,
-        ));
-        hit_targets.push(HitTarget {
-            rect: close_rect,
-            id: format!("switcher:close:{}", win.address),
-        });
+    if close {
+        draw_close(
+            commands,
+            hit_targets,
+            tokens,
+            Rect::new(rect.x + rect.w - 32.0, rect.y + 12.0, 24.0, 24.0),
+            win,
+        );
     }
     hit_targets.push(HitTarget {
         rect,
@@ -970,39 +999,36 @@ fn draw_icon_or_monogram(
     rect: Rect,
     win: &WindowGeometry,
     icon: Option<&String>,
-    primary: Color,
-    on_surface: Color,
+    tokens: &DesignTokens,
 ) {
+    let foreground = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
     if let Some(icon_name) = icon {
         commands.push(PaintCmd::theme_icon(
             rect,
             icon_name.as_str(),
-            on_surface,
+            foreground,
             None,
         ));
     } else {
-        commands.push(PaintCmd::RoundedRect {
-            rect,
-            radius: (rect.w * 0.22).min(10.0),
-            fill: Some(primary.with_opacity(0.2)),
-            stroke: Some(primary),
-            stroke_width: 1.0,
-        });
-        let ch = win
+        let monogram = win
             .class
             .chars()
             .chain(win.title.chars())
             .find(|c| !c.is_whitespace())
             .unwrap_or('W')
-            .to_ascii_uppercase();
-        commands.push(PaintCmd::Text {
+            .to_uppercase()
+            .to_string();
+        primitives::draw_card(commands, tokens, rect, tokens.geometry.card_radius.0);
+        primitives::draw_text(
+            commands,
+            tokens,
             rect,
-            text: ch.to_string(),
-            color: on_surface,
-            size: (rect.w * 0.45).clamp(11.0, 22.0),
-            bold: true,
-            align: TextAlign::Center,
-        });
+            monogram,
+            foreground,
+            TypeRole::TitleMd,
+            TextAlign::Center,
+            1,
+        );
     }
 }
 

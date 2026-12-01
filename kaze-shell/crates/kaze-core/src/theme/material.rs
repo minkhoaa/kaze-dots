@@ -277,7 +277,7 @@ pub(super) fn colors(seed: Color, mode: ThemeMode) -> PaletteColors {
     }
 }
 
-fn srgb_to_linear(channel: u8) -> f64 {
+pub(crate) fn srgb_to_linear(channel: u8) -> f64 {
     let v = f64::from(channel) / 255.0;
     if v <= 0.04045 {
         v / 12.92
@@ -286,7 +286,7 @@ fn srgb_to_linear(channel: u8) -> f64 {
     }
 }
 
-fn linear_to_srgb(value: f64) -> u8 {
+pub(crate) fn linear_to_srgb(value: f64) -> u8 {
     let value = value.clamp(0.0, 1.0);
     let channel = if value <= 0.0031308 {
         12.92 * value
@@ -296,7 +296,7 @@ fn linear_to_srgb(value: f64) -> u8 {
     (channel * 255.0).round() as u8
 }
 
-fn srgb_to_oklab(rgb: Color) -> [f64; 3] {
+pub(crate) fn srgb_to_oklab(rgb: Color) -> [f64; 3] {
     let [r, g, b] = [rgb.r, rgb.g, rgb.b].map(srgb_to_linear);
     let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
     let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
@@ -308,7 +308,7 @@ fn srgb_to_oklab(rgb: Color) -> [f64; 3] {
     ]
 }
 
-fn oklab_to_linear_rgb(lightness: f64, a: f64, b: f64) -> [f64; 3] {
+pub(crate) fn oklab_to_linear_rgb(lightness: f64, a: f64, b: f64) -> [f64; 3] {
     let l = (lightness + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
     let m = (lightness - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
     let s = (lightness - 0.089_484_177_5 * a - 1.291_485_548_0 * b).powi(3);

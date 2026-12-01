@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::state::ThemeMode;
 use crate::surface::Color;
 
-mod material;
+pub(crate) mod material;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

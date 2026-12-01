@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::design::{DesignOverrides, RadiusTokens};
 use crate::layout::{xdg_state_home, LayoutPreset};
 use crate::state::ThemeMode;
 use crate::surface::Color;
@@ -259,10 +260,10 @@ impl Default for DockConfig {
             smart_auto_hide: false,
             reveal_delay_ms: 180,
             margin_edge: 8,
-            corner_radius: 16.0,
+            corner_radius: RadiusTokens::DEFAULT.xl.0,
             background_opacity: 0.90,
             icon_shadow: true,
-            icon_saturation: 1.0,
+            icon_saturation: 0.88,
             app_icon_colorize: false,
             pinned_apps: Vec::new(),
             compositor_blur: BTreeMap::new(),
@@ -391,7 +392,7 @@ impl Default for HotCornerActionConfig {
 pub struct ControlCenterConfig {
     pub sidebar_mode: String,
     pub default_tab: String,
-    pub width: u32,
+    pub width: Option<u32>,
     pub height: u32,
 }
 
@@ -400,9 +401,22 @@ impl Default for ControlCenterConfig {
         Self {
             sidebar_mode: "full".to_string(),
             default_tab: "home".to_string(),
-            width: 480,
-            height: 540,
+            width: None,
+            height: 560,
         }
+    }
+}
+
+impl ControlCenterConfig {
+    pub fn effective_width(&self) -> u32 {
+        self.width.map_or_else(
+            || match self.sidebar_mode.trim().to_ascii_lowercase().as_str() {
+                "compact" => 504,
+                "none" => 456,
+                _ => 600,
+            },
+            |width| width.clamp(368, 900),
+        )
     }
 }
 
@@ -865,6 +879,7 @@ pub struct AccessibilityConfig {
     pub font_scale: f32,
     pub high_contrast: bool,
     pub sync_gnome_text_scale: bool,
+    pub reduced_motion: bool,
 }
 
 impl Default for AccessibilityConfig {
@@ -873,6 +888,7 @@ impl Default for AccessibilityConfig {
             font_scale: 1.0,
             high_contrast: false,
             sync_gnome_text_scale: false,
+            reduced_motion: false,
         }
     }
 }
@@ -1124,6 +1140,10 @@ pub struct LockscreenConfig {
     pub background_color: String,
 }
 
+impl LockscreenConfig {
+    pub const AUTO_BACKGROUND: &str = "auto";
+}
+
 impl Default for LockscreenConfig {
     fn default() -> Self {
         Self {
@@ -1134,7 +1154,7 @@ impl Default for LockscreenConfig {
             media_controls: true,
             media_keys: true,
             blur: true,
-            background_color: "#1f1f28".into(),
+            background_color: Self::AUTO_BACKGROUND.into(),
         }
     }
 }
@@ -1228,6 +1248,7 @@ pub struct Config {
     pub network: NetworkConfig,
     pub layout: LayoutConfig,
     pub theme: ThemeConfig,
+    pub design: DesignOverrides,
     pub theming: ThemingConfig,
     pub bar: BarConfig,
     pub island: IslandConfig,
@@ -1687,6 +1708,7 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), String> {
+        self.design.validate()?;
         if !self.wallpaper.angle_deg.is_finite() || self.wallpaper.duration_ms > 60_000 {
             return Err("wallpaper requires a finite angle and duration_ms <= 60000".into());
         }
@@ -1721,9 +1743,11 @@ impl Config {
         if self.hooks.timeout_secs == 0 {
             return Err("hooks.timeout_secs must be > 0".to_string());
         }
-        if Color::from_hex(&self.lockscreen.background_color).is_none() {
+        if self.lockscreen.background_color != LockscreenConfig::AUTO_BACKGROUND
+            && Color::from_hex(&self.lockscreen.background_color).is_none()
+        {
             return Err(format!(
-                "lockscreen.background_color='{}' must be #RRGGBB or #RRGGBBAA",
+                "lockscreen.background_color='{}' must be auto, #RRGGBB or #RRGGBBAA",
                 self.lockscreen.background_color
             ));
         }
@@ -1760,7 +1784,7 @@ impl Config {
         }
         self.dock.magnification = self.dock.magnification.clamp(1.0, 2.2);
         if !self.dock.icon_saturation.is_finite() {
-            self.dock.icon_saturation = 1.0;
+            self.dock.icon_saturation = DockConfig::default().icon_saturation;
         }
         self.dock.icon_saturation = self.dock.icon_saturation.clamp(0.0, 1.0);
         if !self.dock.background_opacity.is_finite() {
@@ -1781,7 +1805,7 @@ impl Config {
             self.corners.screen_corners_radius = 12.0;
         }
         self.corners.screen_corners_radius = self.corners.screen_corners_radius.clamp(0.0, 64.0);
-        self.control_center.width = self.control_center.width.clamp(320, 900);
+        self.control_center.width = self.control_center.width.map(|width| width.clamp(320, 900));
         self.control_center.height = self.control_center.height.clamp(320, 900);
         if !matches!(
             self.control_center
@@ -2072,11 +2096,16 @@ fn is_dynamic_section(full: &str) -> bool {
 fn is_optional_config_key(full: &str) -> bool {
     matches!(
         full,
-        "theme.palettes_dir"
+        "design.accent.max_chroma"
+            | "design.interactive.selection_tint"
+            | "design.elevation.blur_opacity"
+            | "design.components.button.primary.min_width"
+            | "theme.palettes_dir"
             | "wallpaper.path"
             | "wallpaper.directory"
             | "capture.save_dir"
             | "island.absorb_osd"
+            | "control_center.width"
             | "compositor.backend"
             | "idle.lock_secs"
             | "greeter.avatar"
@@ -2120,6 +2149,32 @@ mod tests {
         assert_eq!(cfg.bar.corner_radius, 0.0);
         assert_eq!(cfg.theme.mode, ThemeMode::Dark);
         assert_eq!(cfg.theme.palette, "Kanagawa");
+    }
+
+    #[test]
+    fn lockscreen_background_uses_auto_by_default_and_accepts_legacy_hex() {
+        for (raw, expected) in [
+            ("", "auto"),
+            ("[lockscreen]\nbackground_color = 'auto'", "auto"),
+            ("[lockscreen]\nbackground_color = '#1f1f28'", "#1f1f28"),
+            ("[lockscreen]\nbackground_color = '#12345678'", "#12345678"),
+        ] {
+            let config = Config::parse_toml(raw).expect("valid lockscreen background");
+            assert_eq!(config.lockscreen.background_color, expected);
+        }
+        assert!(
+            Config::parse_toml("[lockscreen]\nbackground_color = 'broken'")
+                .expect_err("invalid lockscreen background")
+                .contains("lockscreen.background_color")
+        );
+    }
+
+    #[test]
+    fn reduced_motion_is_opt_in() {
+        assert!(!Config::default().accessibility.reduced_motion);
+        let parsed = Config::parse_toml("[accessibility]\nreduced_motion = true")
+            .expect("reduced motion preference");
+        assert!(parsed.accessibility.reduced_motion);
     }
 
     #[test]

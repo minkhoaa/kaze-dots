@@ -1,3 +1,5 @@
+use crate::design::{MotionTokens, SpringSpec};
+
 /// Damped harmonic spring solver for frame-paced Wayland UI animations.
 ///
 /// Unit-specific convergence thresholds hard-snap to the target so surfaces can
@@ -28,7 +30,7 @@ impl Spring {
         )
     }
 
-    const fn with_eps(
+    pub(crate) const fn with_eps(
         initial: f32,
         stiffness: f32,
         damping: f32,
@@ -142,36 +144,54 @@ pub enum Presence {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PresenceSpring {
     spatial: Spring,
-    opacity: Spring,
+    motion: SpringSpec,
+    opacity: f32,
+    start_opacity: f32,
+    fade_elapsed_ms: f32,
 }
 
 impl Default for PresenceSpring {
     fn default() -> Self {
-        Self {
-            spatial: Spring::unit_expressive(0.0),
-            opacity: Spring::effects_fast(0.0),
-        }
+        Self::new(MotionTokens::DEFAULT.snappy)
     }
 }
 
 impl PresenceSpring {
+    pub const fn new(motion: SpringSpec) -> Self {
+        Self {
+            spatial: motion.spring(0.0, true),
+            motion,
+            opacity: 0.0,
+            start_opacity: 0.0,
+            fade_elapsed_ms: 0.0,
+        }
+    }
+
     pub fn open(&mut self) {
-        self.spatial.set_target(1.0);
-        self.opacity.set_target(1.0);
+        self.retarget(1.0);
     }
 
     pub fn close(&mut self) {
-        self.spatial.set_target(0.0);
-        self.opacity.set_target(0.0);
+        self.retarget(0.0);
+    }
+
+    fn retarget(&mut self, target: f32) {
+        if self.spatial.target != target {
+            self.spatial.set_target(target);
+            self.start_opacity = self.opacity;
+            self.fade_elapsed_ms = 0.0;
+        }
     }
 
     pub fn snap_open(&mut self) {
         self.spatial.snap(1.0);
-        self.opacity.snap(1.0);
+        self.opacity = 1.0;
+        self.start_opacity = 1.0;
+        self.fade_elapsed_ms = 0.0;
     }
 
     pub fn snap_closed(&mut self) {
-        *self = Self::default();
+        *self = Self::new(self.motion);
     }
 
     pub fn state(&self) -> Presence {
@@ -192,7 +212,7 @@ impl PresenceSpring {
     }
 
     pub fn is_animating(&self) -> bool {
-        !self.spatial.is_settled() || !self.opacity.is_settled()
+        !self.spatial.is_settled() || self.opacity != self.spatial.target
     }
 
     pub fn spatial(&self) -> f32 {
@@ -200,11 +220,20 @@ impl PresenceSpring {
     }
 
     pub fn opacity(&self) -> f32 {
-        self.opacity.value.clamp(0.0, 1.0)
+        self.opacity
     }
 
     pub fn step(&mut self, dt_secs: f32) -> bool {
-        self.spatial.step(dt_secs) | self.opacity.step(dt_secs)
+        self.spatial.step(dt_secs);
+        let target = self.spatial.target;
+        if self.opacity != target && dt_secs.is_finite() && dt_secs > 0.0 {
+            self.fade_elapsed_ms += dt_secs.min(SPRING_MAX_DT_SECS) * 1000.0;
+            let fade = self
+                .motion
+                .fade(self.fade_elapsed_ms, self.is_interactive(), false);
+            self.opacity = target + (self.start_opacity - target) * (fade - target).abs();
+        }
+        self.is_animating()
     }
 }
 
@@ -273,6 +302,30 @@ mod tests {
         presence.open();
         presence.snap_closed();
         assert!(!presence.is_visible());
+    }
+
+    #[test]
+    fn presence_fade_uses_the_token_duration_independently_of_geometry() {
+        let mut presence = PresenceSpring::new(MotionTokens::DEFAULT.snappy);
+        presence.open();
+        for _ in 0..3 {
+            presence.step(0.020);
+        }
+        assert!((presence.opacity() - 0.5).abs() < 0.001);
+        for _ in 0..3 {
+            presence.step(0.020);
+        }
+        assert_eq!(presence.opacity(), 1.0);
+        assert!(presence.is_animating());
+        presence.close();
+        presence.step(0.030);
+        let opacity = presence.opacity();
+        presence.open();
+        assert_eq!(presence.opacity(), opacity);
+        for _ in 0..60 {
+            presence.step(1.0 / 60.0);
+        }
+        assert_eq!(presence.state(), Presence::Open);
     }
 
     #[test]

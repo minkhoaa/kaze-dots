@@ -9,3 +9,4 @@ workspace = true
 
 [dependencies]
 kaze-core.workspace = true
+kaze-ui.workspace = true

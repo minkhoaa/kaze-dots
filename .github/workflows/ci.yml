@@ -34,6 +34,9 @@ jobs:
       - name: Python VM idle sampler unit tests
         run: python3 -B -m unittest tests/vm/test_idle_sampler.py
 
+      - name: Kaze Design System chrome guard
+        run: python3 -B tests/check_kds_chrome.py
+
       - name: Bash syntax check (bash -n)
         run: bash -n scripts/*.sh tests/vm/*.sh
 

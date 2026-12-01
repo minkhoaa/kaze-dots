@@ -15,13 +15,17 @@ use calloop_wayland_source::WaylandSource;
 use fprintd::{spawn_fprintd_listener, FingerprintEvent};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageReader, RgbaImage};
-use kaze_core::config::InputKeybindsConfig;
+use kaze_core::config::{InputKeybindsConfig, LockscreenConfig};
+use kaze_core::design::{BackgroundRole, ColorRole, DesignTokens, ThemeSeed};
+use kaze_core::greeter::{AuthPresentation, AUTH_PRESENTATION_LIMIT};
 use kaze_core::text_input::{TextInputOutcome, TextInputState};
 use kaze_core::{
-    t, Anchor, AppState, CanvasWidget, ClockTime, Color, Config, EdgeInsets, I18nKey, KeyEvent,
-    KeyModifiers, KeyboardMode, Layer, PaintCmd, Rect, SurfaceSpec,
+    t, Anchor, AppState, CanvasWidget, ClockTime, Color, Config, CornerRadii, EdgeInsets, I18nKey,
+    KeyEvent, KeyModifiers, KeyboardMode, Layer, PaintCmd, Rect, SurfaceSpec,
 };
 use kaze_ext_canvas::{render_lockscreen_widgets, ImageCache};
+use kaze_ui::buffer::BufferLayout;
+use kaze_ui::primitives;
 use kaze_ui::render::Renderer;
 use pam::{authenticate, current_username, PamOutcome};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -52,6 +56,7 @@ use smithay_client_toolkit::{
 };
 use std::collections::HashMap;
 use std::io::{BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -71,7 +76,29 @@ use zeroize::Zeroizing;
 pub const LOCK_COMMITTED: &[u8] = b"LOCKED_FRAME_COMMITTED\n";
 const SHAKE_DURATION: Duration = Duration::from_millis(400);
 const SHAKE_TICK: Duration = Duration::from_millis(16);
-const SCALE_DENOMINATOR: u32 = 120;
+
+pub fn send_auth_presentation(mut sock: &UnixStream, presentation: &AuthPresentation) {
+    if let Some(payload) = presentation.encode() {
+        let _ = sock.write_all(&payload);
+    }
+}
+
+fn recv_auth_presentation(sock: &UnixStream) -> Option<AuthPresentation> {
+    let mut bytes = [0u8; AUTH_PRESENTATION_LIMIT + 1];
+    let read = unsafe {
+        libc::recv(
+            sock.as_raw_fd(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    let read = usize::try_from(read).ok()?;
+    if read == 0 || read > AUTH_PRESENTATION_LIMIT {
+        return None;
+    }
+    AuthPresentation::decode(&bytes[..read])
+}
 
 #[derive(Debug)]
 pub struct LockWorkerConfig {
@@ -164,54 +191,15 @@ impl Drop for FractionalSurface {
     }
 }
 
-fn scaled_size((w, h): (u32, u32), scale: u32) -> (u32, u32) {
-    // The lock configure is already upright and output-local. Only the buffer is scaled.
-    let denom = u64::from(SCALE_DENOMINATOR);
-    let dimension = |n| {
-        ((u64::from(n) * u64::from(scale) + denom / 2) / denom).clamp(1, u64::from(u32::MAX)) as u32
-    };
-    (dimension(w), dimension(h))
-}
-
-struct LockBufferLayout {
-    pixels: (u32, u32),
-    stride: i32,
-    render_scale: f32,
-    buffer_scale: i32,
-    destination: Option<(i32, i32)>,
-}
-
 fn lock_buffer_layout(
     logical: (u32, u32),
     integer_scale: i32,
     viewport_scale: Option<Option<u32>>,
-) -> Option<LockBufferLayout> {
-    let (lw, lh) = (
-        i32::try_from(logical.0).ok()?,
-        i32::try_from(logical.1).ok()?,
-    );
-    if lw == 0 || lh == 0 {
-        return None;
+) -> Option<BufferLayout> {
+    match viewport_scale {
+        Some(preferred) => BufferLayout::viewport(logical, integer_scale, preferred),
+        None => BufferLayout::integer(logical, integer_scale),
     }
-    let scale = viewport_scale
-        .flatten()
-        .unwrap_or_else(|| (integer_scale as u32).saturating_mul(SCALE_DENOMINATOR));
-    let pixels = scaled_size(logical, scale);
-    let width = i32::try_from(pixels.0).ok()?;
-    let height = i32::try_from(pixels.1).ok()?;
-    let stride = width.checked_mul(4)?;
-    stride.checked_mul(height)?;
-    Some(LockBufferLayout {
-        pixels,
-        stride,
-        render_scale: scale as f32 / SCALE_DENOMINATOR as f32,
-        buffer_scale: if viewport_scale.is_some() {
-            1
-        } else {
-            integer_scale
-        },
-        destination: viewport_scale.map(|_| (lw, lh)),
-    })
 }
 
 struct LockKeyboard {
@@ -399,6 +387,7 @@ fn media_command(keysym: Keysym) -> Option<(&'static str, &'static [&'static str
 
 struct LockWorkerState {
     cfg: LockWorkerConfig,
+    design: DesignTokens,
     bg_color: Color,
     wallpaper_base: Option<RgbaImage>,
     wallpaper_cache: HashMap<(u32, u32), CachedWallpaper>,
@@ -526,6 +515,16 @@ impl LockWorkerState {
                 height: cached.height,
                 rgba_premul: cached.rgba_premul,
             });
+            primitives::draw_frame(
+                &mut commands,
+                Rect::new(0.0, 0.0, lw, lh),
+                CornerRadii::default(),
+                self.design
+                    .color(ColorRole::Background(BackgroundRole::Scrim)),
+                Color::TRANSPARENT,
+                0,
+                Color::TRANSPARENT,
+            );
         }
 
         if !self.cfg.canvas_widgets.is_empty() && output_name != "kaze-share" {
@@ -552,9 +551,6 @@ impl LockWorkerState {
             t(I18nKey::LockPasswordPlaceholder)
         };
         let mut flags = self.error_message.iter().cloned().collect::<Vec<_>>();
-        if self.caps_lock {
-            flags.push(t(I18nKey::PolkitCapsLock).to_string());
-        }
         if self.layout_idx > 0 {
             flags.push(format!("Layout #{}", self.layout_idx + 1));
         }
@@ -567,7 +563,8 @@ impl LockWorkerState {
             AuthView {
                 width: lw,
                 height: lh,
-                corner_radius: 20.0,
+                top_reserve: 0.0,
+                bottom_reserve: 0.0,
                 dx: shake_dx,
                 clock: self.clock,
                 display_name,
@@ -577,7 +574,9 @@ impl LockWorkerState {
                 placeholder,
                 message: &status_text,
                 error: self.error_message.is_some(),
-                colors: &kaze_core::greeter::GreeterColors::default(),
+                badge: self.caps_lock.then(|| t(I18nKey::PolkitCapsLock)),
+                waiting: self.password_attempt == PasswordAttempt::Authenticating,
+                design: &self.design,
             },
         );
 
@@ -678,8 +677,7 @@ impl LockWorkerState {
                 eprintln!("kaze-lock: could not allocate buffer for {out_name} ({width}x{height})");
                 continue;
             };
-            self.renderer
-                .render_spec_scaled(&spec, layout.pixels, layout.render_scale, canvas);
+            self.renderer.render_spec_layout(&spec, layout, canvas);
             let wl_surf = s.lock_surface.wl_surface();
             if let Some((fractional, (w, h))) = s.fractional.as_ref().zip(layout.destination) {
                 fractional.viewport.set_destination(w, h);
@@ -779,6 +777,20 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
+    let design = cfg
+        .ipc
+        .as_ref()
+        .and_then(recv_auth_presentation)
+        .and_then(|presentation| presentation.resolve())
+        .unwrap_or_else(|| {
+            DesignTokens::resolve(
+                cfg.canvas_theme.mode,
+                Default::default(),
+                ThemeSeed::Default,
+                cfg.high_contrast,
+                &Default::default(),
+            )
+        });
     let conn =
         Connection::connect_to_env().map_err(|e| format!("failed to connect Wayland: {e}"))?;
     let (globals, mut event_queue): (_, EventQueue<LockWorkerState>) =
@@ -801,7 +813,11 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
         .ok()
         .zip(globals.bind(&qh, 1..=1, ()).ok());
 
-    let bg_color = Color::from_hex(&cfg.background_color).unwrap_or(Color::rgba(31, 31, 40, 255));
+    let bg_color = if cfg.background_color == LockscreenConfig::AUTO_BACKGROUND {
+        design.color(ColorRole::Background(BackgroundRole::Base))
+    } else {
+        Color::from_hex_or(&cfg.background_color, Color::rgba(31, 31, 40, 255))
+    };
     let display_name = if cfg.real_name.trim().is_empty() {
         cfg.username.as_str()
     } else {
@@ -813,12 +829,14 @@ pub fn run_lock_worker(cfg: LockWorkerConfig) -> Result<(), String> {
     let (clock, first_min_wait) = ClockTime::now_and_duration_to_next_minute();
     let cancel_fprintd = Arc::new(AtomicBool::new(false));
 
-    let canvas_state = AppState::new(Config {
+    let mut canvas_state = AppState::new(Config {
         theme: cfg.canvas_theme.clone(),
         ..Config::default()
     });
+    canvas_state.design = Arc::new(design.clone());
     let mut state = LockWorkerState {
         cfg,
+        design,
         bg_color,
         wallpaper_base: None,
         wallpaper_cache: HashMap::new(),
@@ -1443,6 +1461,28 @@ mod tests {
     }
 
     #[test]
+    fn lock_presentation_leaves_acknowledgement_direction_intact() {
+        use std::io::Read;
+
+        let (mut daemon, mut worker) = UnixStream::pair().expect("private socket");
+        assert!(recv_auth_presentation(&worker).is_none());
+        let presentation = AuthPresentation::from_legacy_bundle(&Default::default());
+        send_auth_presentation(&daemon, &presentation);
+        assert_eq!(recv_auth_presentation(&worker), Some(presentation));
+        worker
+            .write_all(LOCK_COMMITTED)
+            .expect("worker acknowledgement");
+        worker
+            .shutdown(std::net::Shutdown::Write)
+            .expect("worker finished");
+        let mut bytes = Vec::new();
+        daemon
+            .read_to_end(&mut bytes)
+            .expect("daemon reads through EOF");
+        assert_eq!(bytes, LOCK_COMMITTED);
+    }
+
+    #[test]
     fn avatar_loader_accepts_extensionless_png_and_rejects_nonfiles() {
         let dir = std::env::temp_dir().join(format!("kaze-lock-avatar-{}", std::process::id()));
         std::fs::create_dir(&dir).expect("private avatar directory");
@@ -1466,7 +1506,8 @@ mod tests {
                 AuthView {
                     width: 1080.0,
                     height: 1920.0,
-                    corner_radius: 20.0,
+                    top_reserve: 0.0,
+                    bottom_reserve: 0.0,
                     dx: compute_shake_offset(Duration::from_millis(ms).as_secs_f32()),
                     clock: ClockTime::now_and_duration_to_next_minute().0,
                     display_name: "test",
@@ -1476,7 +1517,9 @@ mod tests {
                     placeholder: "Password",
                     message: "Incorrect password",
                     error: true,
-                    colors: &Default::default(),
+                    badge: None,
+                    waiting: false,
+                    design: &Default::default(),
                 },
             )
             .x
@@ -1508,7 +1551,8 @@ mod tests {
             .expect("initial viewport before preferred scale");
         assert_eq!(fallback.pixels, (1730, 3074));
         assert_eq!(fallback.destination, Some((865, 1537)));
-        assert_eq!(scaled_size((865, 1537), 150), (1081, 1921));
+        let odd = lock_buffer_layout((865, 1537), 2, Some(Some(150))).expect("odd viewport");
+        assert_eq!(odd.pixels, (1081, 1921));
         assert!(lock_buffer_layout((0, 1920), 1, None).is_none());
         assert!(lock_buffer_layout((65_536, 65_536), 2, None).is_none());
     }

@@ -1,6 +1,6 @@
 use super::{apply_input_regions, trim_glibc_heap, UiState};
 use kaze_core::config::{WallpaperConfig, WallpaperEasing, WallpaperTransition};
-use kaze_ext_wallpaper::{OverviewBackdrop, TransitionRenderer};
+use kaze_core::wallpaper_render::{OverviewBackdrop, TransitionRenderer};
 use smithay_client_toolkit::reexports::client::backend::ObjectId;
 use smithay_client_toolkit::reexports::client::protocol::wl_shm;
 use smithay_client_toolkit::reexports::client::{Proxy, QueueHandle};

@@ -1,8 +1,118 @@
-use crate::{Color, LayoutPreset, PaletteColors};
+use crate::design::{contrast_ratio, DesignOverrides, DesignTokens, ThemeSeed};
+use crate::{AppState, Color, LayoutPreset, PaletteColors, ThemeMode};
 use serde::{Deserialize, Serialize};
 
 pub const CACHE_DIR: &str = "/var/cache/kaze-greeter";
 pub const BUNDLE: &str = "greeter.toml";
+pub const AUTH_PRESENTATION_LIMIT: usize = 4096;
+
+const AUTH_PRESENTATION_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthPresentation {
+    version: u8,
+    pub mode: ThemeMode,
+    pub preset: LayoutPreset,
+    pub high_contrast: bool,
+    seed: Option<PresentationSeed>,
+    design: DesignOverrides,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "source",
+    content = "rgb",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum PresentationSeed {
+    Static([u8; 3]),
+    Wallpaper([u8; 3]),
+}
+
+impl AuthPresentation {
+    pub fn from_state(state: &AppState) -> Self {
+        let seed = if let Some(color) = state.wallpaper_design_seed {
+            Some(PresentationSeed::Wallpaper([color.r, color.g, color.b]))
+        } else if state.config.theme.palette.eq_ignore_ascii_case("dynamic") {
+            None
+        } else {
+            let color = state.palette.for_mode(state.theme_mode).primary_color();
+            Some(PresentationSeed::Static([color.r, color.g, color.b]))
+        };
+        Self {
+            version: AUTH_PRESENTATION_VERSION,
+            mode: state.theme_mode,
+            preset: state.layout_preset,
+            high_contrast: state.config.accessibility.high_contrast,
+            seed,
+            design: state.config.design.clone(),
+        }
+    }
+
+    pub fn from_legacy_bundle(bundle: &GreeterBundle) -> Self {
+        let mode = Color::from_hex(&bundle.colors.surface).map_or(ThemeMode::Dark, |background| {
+            let black = Color::rgba(0, 0, 0, 255);
+            let white = Color::rgba(255, 255, 255, 255);
+            if contrast_ratio(black, background) > contrast_ratio(white, background) {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            }
+        });
+        Self {
+            version: AUTH_PRESENTATION_VERSION,
+            mode,
+            preset: bundle.layout,
+            high_contrast: false,
+            seed: Color::from_hex(&bundle.colors.accent)
+                .map(|color| PresentationSeed::Static([color.r, color.g, color.b])),
+            design: DesignOverrides::default(),
+        }
+    }
+
+    pub fn with_wallpaper_seed(mut self, color: Color, mode: ThemeMode) -> Self {
+        self.seed = Some(PresentationSeed::Wallpaper([color.r, color.g, color.b]));
+        self.mode = mode;
+        self
+    }
+
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let payload = serde_json::to_vec(self).ok()?;
+        (payload.len() <= AUTH_PRESENTATION_LIMIT).then_some(payload)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > AUTH_PRESENTATION_LIMIT {
+            return None;
+        }
+        serde_json::from_slice(bytes).ok()
+    }
+
+    pub fn resolve(&self) -> Option<DesignTokens> {
+        if self.version != AUTH_PRESENTATION_VERSION {
+            return None;
+        }
+        self.design.validate().ok()?;
+        let seed = match self.seed {
+            None => ThemeSeed::Default,
+            Some(PresentationSeed::Static([r, g, b])) => {
+                ThemeSeed::Static(Color::rgba(r, g, b, 255))
+            }
+            Some(PresentationSeed::Wallpaper([r, g, b])) => {
+                ThemeSeed::Wallpaper(Color::rgba(r, g, b, 255))
+            }
+        };
+        Some(DesignTokens::resolve(
+            self.mode,
+            self.preset,
+            seed,
+            self.high_contrast,
+            &self.design,
+        ))
+    }
+}
 
 /// The only state allowed to cross from a logged-in session to the greeter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

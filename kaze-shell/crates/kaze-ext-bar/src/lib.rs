@@ -14,8 +14,15 @@ use widgets::{
 };
 
 use kaze_core::compositor::{CompositorKind, WmAction};
-use kaze_core::ui::{label, panel_shell, state_layer, M3Theme};
-use kaze_core::{CornerRadii, FontWeight, PaletteColors};
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, DesignTokens,
+    ElevationLevel, ForegroundRole, IconSize, LogicalPx, TypeRole, HAIRLINE, MARK_CONTRAST,
+    STATUS_DOT, TEXT_CONTRAST,
+};
+use kaze_core::{CornerRadii, IconKind};
+use kaze_ui::primitives::{
+    draw_frame, draw_hairline, draw_icon, draw_status_dot, draw_surface_frame, draw_text,
+};
 
 const GHOST_PEEK_TIMER_ID: &str = "bar:ghost-peek-hide";
 const GHOST_PEEK_MS: u64 = 2500;
@@ -496,7 +503,6 @@ impl BarExtension {
             spec.track_pointer_motion = true;
             spec.animating |=
                 ws_springs.is_some_and(|springs| springs.values().any(|s| !s.is_settled()));
-            let colors = state.palette.for_mode(state.theme_mode);
             for (key, spring) in &self.peek_springs {
                 if let Some((_, target)) = key.split_once('|').filter(|(id, _)| *id == spec.id) {
                     spec.animating |= !spring.is_settled();
@@ -505,12 +511,19 @@ impl BarExtension {
                         .iter()
                         .find(|hit| hit.id == target && spring.value > 0.0)
                     {
-                        spec.commands.push(state_layer(
+                        let tokens = &state.design;
+                        let tint = tokens
+                            .color(ColorRole::Border(BorderRole::Control))
+                            .with_opacity(spring.value);
+                        draw_frame(
+                            &mut spec.commands,
                             hit.rect,
-                            8.0,
-                            colors.on_surface_color(),
-                            spring.value,
-                        ));
+                            CornerRadii::uniform(tokens.geometry.control_radius.0),
+                            tint,
+                            Color::TRANSPARENT,
+                            0,
+                            Color::TRANSPARENT,
+                        );
                     }
                 }
             }
@@ -1651,16 +1664,103 @@ fn collect_end_slots(state: &AppState, bar: &EffectiveBar, output: &str) -> Vec<
     slots
 }
 
+fn bar_ink(tokens: &DesignTokens, foreground: ForegroundRole) -> Color {
+    tokens.color(ColorRole::Foreground(foreground))
+}
+
+fn bar_mark(tokens: &DesignTokens, role: AccentRole) -> Color {
+    tokens.color(ColorRole::Accent(role, AccentPart::Mark))
+}
+
+fn bar_background(tokens: &DesignTokens, opacity: f32) -> Color {
+    let opaque = tokens.color(ColorRole::Background(BackgroundRole::Bar));
+    let clear = opaque.with_opacity(opacity);
+    let foreground = bar_ink(tokens, ForegroundRole::Muted);
+    if tokens.foreground_meets_contrast(foreground, clear, TEXT_CONTRAST) {
+        clear
+    } else {
+        opaque
+    }
+}
+
+fn bar_frame(
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
+    rect: Rect,
+    radius: f32,
+    fill: Color,
+    border: bool,
+) {
+    draw_frame(
+        commands,
+        rect,
+        CornerRadii::uniform(radius),
+        fill,
+        if border {
+            tokens.color(ColorRole::Border(BorderRole::Divider))
+        } else {
+            Color::TRANSPARENT
+        },
+        if border {
+            tokens.geometry.bar_border.0
+        } else {
+            0
+        },
+        Color::TRANSPARENT,
+    );
+}
+
+fn widget_frame(
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
+    rect: Rect,
+    radius: f32,
+    slot: &WidgetVisual,
+) {
+    if slot.fill.a == 0 && slot.stroke.is_none() {
+        return;
+    }
+    let border = slot
+        .stroke
+        .unwrap_or_else(|| tokens.color(ColorRole::Border(BorderRole::Control)));
+    draw_frame(
+        commands,
+        rect,
+        CornerRadii::uniform(radius),
+        slot.fill,
+        border,
+        HAIRLINE.0,
+        Color::TRANSPARENT,
+    );
+}
+
 fn push_widget_visual(
     commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
     slot: &WidgetVisual,
     slot_rect: Rect,
     icon_rect: Rect,
     label_rect: Option<Rect>,
-    primary: Color,
 ) {
+    let fill = if slot.fill.a == 0 {
+        tokens.color(ColorRole::Background(BackgroundRole::Bar))
+    } else {
+        slot.fill
+    };
+    let ensure_ink = |ink, threshold| {
+        if tokens.foreground_meets_contrast(ink, fill, threshold) {
+            ink
+        } else {
+            tokens.foreground_for(
+                ColorRole::Foreground(ForegroundRole::Primary),
+                fill,
+                threshold,
+            )
+        }
+    };
+    let icon_color = ensure_ink(slot.icon_color, MARK_CONTRAST);
     if let Some((w, h, ref rgba)) = slot.image {
-        let side = icon_rect.w.min(icon_rect.h).max(14.0);
+        let side = icon_rect.w.min(icon_rect.h);
         let img_rect = Rect::new(
             icon_rect.x + (icon_rect.w - side) * 0.5,
             icon_rect.y + (icon_rect.h - side) * 0.5,
@@ -1674,84 +1774,109 @@ fn push_widget_visual(
             rgba_premul: std::sync::Arc::clone(rgba),
         });
     } else if let Some(kind) = slot.icon {
-        commands.push(PaintCmd::Icon {
-            rect: icon_rect,
-            kind,
-            color: slot.icon_color,
-            stroke_width: 1.5,
-            level: slot.level,
-        });
+        draw_icon(commands, icon_rect, kind, icon_color, false, slot.level);
     } else if let Some(ref icon_name) = slot.theme_icon {
         commands.push(PaintCmd::theme_icon(
             icon_rect,
             icon_name.as_str(),
-            slot.icon_color,
-            Some(kaze_core::IconKind::Windows),
+            icon_color,
+            Some(IconKind::Windows),
         ));
     } else if let Some(ref mono) = slot.monogram {
-        commands.push(PaintCmd::Text {
-            rect: icon_rect,
-            text: mono.clone(),
-            color: slot.icon_color,
-            size: 11.0,
-            bold: true,
-            align: TextAlign::Center,
-        });
+        draw_text(
+            commands,
+            tokens,
+            icon_rect,
+            mono,
+            ensure_ink(slot.icon_color, TEXT_CONTRAST),
+            TypeRole::LabelSm,
+            TextAlign::Center,
+            1,
+        );
     }
 
     if let (Some(lrect), Some(ref txt)) = (label_rect, &slot.label) {
-        if lrect.w >= 4.0 && !txt.is_empty() {
+        if lrect.w >= tokens.radius.xs.0 && !txt.is_empty() {
             let align = if slot.icon.is_none() && slot.image.is_none() && slot.monogram.is_none() {
                 TextAlign::Center
             } else {
                 TextAlign::Left
             };
-            if slot.tabular {
-                commands.push(PaintCmd::TabularText {
-                    rect: lrect,
-                    text: txt.clone(),
-                    color: slot.text_color,
-                    size: 11.5,
-                    bold: false,
-                    align,
-                });
+            let role = if slot.tabular {
+                TypeRole::MonoTabular
             } else {
-                commands.push(label(
-                    lrect,
-                    txt.clone(),
-                    slot.text_color,
-                    11.5,
-                    FontWeight::Regular,
-                    align,
-                ));
-            }
+                TypeRole::LabelSm
+            };
+            draw_text(
+                commands,
+                tokens,
+                lrect,
+                txt,
+                ensure_ink(slot.text_color, TEXT_CONTRAST),
+                role,
+                align,
+                1,
+            );
         }
     }
 
-    if !slot.dots.is_empty() {
-        for (i, dcol) in slot.dots.iter().take(3).enumerate() {
-            commands.push(PaintCmd::Circle {
-                cx: slot_rect.x + slot_rect.w - 5.0 - i as f32 * 5.5,
-                cy: slot_rect.y + 5.0,
-                radius: 2.3,
-                fill: *dcol,
-            });
-        }
-    } else if let Some(dot_color) = slot.dot {
-        commands.push(PaintCmd::Circle {
-            cx: slot_rect.x + slot_rect.w - 5.0,
-            cy: slot_rect.y + 5.0,
-            radius: 3.0,
-            fill: dot_color,
-        });
-    } else if let Some(badge) = slot.badge_count.filter(|&c| c > 0) {
-        commands.push(PaintCmd::Circle {
-            cx: slot_rect.x + slot_rect.w - 5.0,
-            cy: slot_rect.y + 6.0,
-            radius: 4.5,
-            fill: primary,
-        });
-        let _ = badge;
+    if let Some(count) = slot.badge_count.filter(|&count| count > 0) {
+        let radius = tokens.components.metrics(ComponentId::LabelBadge).radius.0;
+        let side = tokens.icons.style(IconSize::Px14).slot.0;
+        let rect = Rect::new(slot_rect.x + slot_rect.w - side, slot_rect.y, side, side);
+        let fill = tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Fill));
+        let ink = tokens.foreground_for(
+            ColorRole::Accent(AccentRole::Accent, AccentPart::OnFill),
+            fill,
+            TEXT_CONTRAST,
+        );
+        let text = if count > 9 {
+            "9+".into()
+        } else {
+            count.to_string()
+        };
+        draw_frame(
+            commands,
+            rect,
+            CornerRadii::uniform(radius),
+            fill,
+            Color::TRANSPARENT,
+            0,
+            Color::TRANSPARENT,
+        );
+        draw_text(
+            commands,
+            tokens,
+            rect,
+            text,
+            ink,
+            TypeRole::Micro,
+            TextAlign::Center,
+            1,
+        );
+        return;
+    }
+    let dot = STATUS_DOT.0;
+    for (idx, mark) in slot
+        .dots
+        .iter()
+        .copied()
+        .chain(slot.dot)
+        .take(3)
+        .enumerate()
+    {
+        draw_status_dot(
+            commands,
+            tokens,
+            Rect::new(
+                slot_rect.x + slot_rect.w - dot * (1.5 + idx as f32 * 1.5),
+                slot_rect.y + dot * 0.5,
+                dot,
+                dot,
+            ),
+            BackgroundRole::Card,
+            mark,
+        );
     }
 }
 
@@ -1778,34 +1903,53 @@ fn workspace_morph(
 }
 
 fn workspace_pill(
-    cmds: &mut Vec<PaintCmd>,
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
     rect: Rect,
     amount: f32,
     label: String,
-    colors: &PaletteColors,
 ) {
+    let occupied = (amount * 4.0).min(1.0);
     let active = ((amount - 0.25) / 0.75).max(0.0);
-    let idle = colors.surface_container_color().lerp(
-        colors.surface_container_highest_color(),
-        (amount * 4.0).min(1.0),
+    let bar = tokens.color(ColorRole::Background(BackgroundRole::Bar));
+    let fill = bar
+        .lerp(
+            tokens.color(ColorRole::Background(BackgroundRole::Card)),
+            occupied,
+        )
+        .lerp(
+            tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Fill)),
+            active,
+        );
+    let foreground = if active > 0.5 {
+        ColorRole::Accent(AccentRole::Accent, AccentPart::OnFill)
+    } else {
+        ColorRole::Foreground(ForegroundRole::Primary)
+    };
+    let radius = tokens
+        .radius
+        .pill(rect)
+        .0
+        .min(tokens.geometry.control_radius.0);
+    draw_frame(
+        commands,
+        rect,
+        CornerRadii::uniform(radius),
+        fill,
+        Color::TRANSPARENT,
+        0,
+        Color::TRANSPARENT,
     );
-    cmds.push(PaintCmd::RoundedRect {
+    draw_text(
+        commands,
+        tokens,
         rect,
-        radius: rect.w.min(rect.h) * 0.5,
-        fill: Some(idle.lerp(colors.primary_color(), active)),
-        stroke: None,
-        stroke_width: 0.0,
-    });
-    cmds.push(PaintCmd::TabularText {
-        rect,
-        text: label,
-        color: colors
-            .on_surface_color()
-            .lerp(colors.on_primary_color(), active),
-        size: 11.5,
-        bold: active > 0.5,
-        align: TextAlign::Center,
-    });
+        label,
+        tokens.foreground_for(foreground, fill, TEXT_CONTRAST),
+        TypeRole::MonoTabular,
+        TextAlign::Center,
+        1,
+    );
 }
 
 fn widget_horizontal_width(
@@ -1846,7 +1990,7 @@ fn build_bar_surface(
     peek_springs: &HashMap<String, Spring>,
     configured_length: Option<u32>,
 ) -> SurfaceSpec {
-    let colors = state.palette.for_mode(state.theme_mode);
+    let tokens = &state.design;
     let is_ghost = ghost_spring.is_some();
     let is_vertical = is_ghost || bar.position.is_vertical();
     let is_island_single = !is_ghost && (bar.island_mode || bar.length > 0);
@@ -2016,29 +2160,21 @@ fn build_bar_surface(
     let start_slots = collect_slot_visuals(state, &bar.start_slots, &output.name);
     let center_slots = collect_slot_visuals(state, &bar.center_slots, &output.name);
     let end_slots = collect_end_slots(state, bar, &output.name);
-    let bg = colors
-        .surface_container_low_color()
-        .with_opacity(bar.background_opacity);
-    let border_color = colors
-        .outline_variant_color()
-        .blend_over(colors.on_surface_color(), 0.08);
-    let primary = colors.primary_color();
-    let secondary = colors.secondary_color();
-    let on_surface = colors.on_surface_color();
-    let muted = colors.on_surface_variant_color();
+    let bg = bar_background(tokens, bar.background_opacity);
+    let primary = bar_mark(tokens, AccentRole::Accent);
+    let secondary = bar_mark(tokens, AccentRole::Success);
+    let on_surface = bar_ink(tokens, ForegroundRole::Primary);
+    let muted = bar_ink(tokens, ForegroundRole::Muted);
 
-    let pad = 6.0f32;
-    let spacing = 5.0f32;
-    let inner_radius = if bar.corner_radius > 0.0 {
-        (bar.corner_radius * 0.4).min(10.0)
-    } else {
-        0.0
-    };
-    let pill_r = if bar.corner_radius > 0.0 {
-        bar.corner_radius
-    } else {
-        (bar.thickness as f32 * 0.45).min(14.0)
-    };
+    let pad = tokens.space.scale[2].0;
+    let spacing = tokens.geometry.item_gap.0;
+    let inner_radius = tokens
+        .radius
+        .concentric(LogicalPx(bar.corner_radius), LogicalPx(pad))
+        .0
+        .min(tokens.geometry.control_radius.0);
+    let pill_r = bar.corner_radius.min(tokens.geometry.panel_radius.0);
+    let has_border = bar.border_width > 0.0;
 
     let render_slot_slice = |cmds: &mut Vec<PaintCmd>,
                              hits: &mut Vec<HitTarget>,
@@ -2048,15 +2184,7 @@ fn build_bar_surface(
         if slot.is_spacer {
             return;
         }
-        if slot.fill.a > 0 {
-            cmds.push(PaintCmd::RoundedRect {
-                rect: slot_rect,
-                radius: inner_radius,
-                fill: Some(slot.fill),
-                stroke: slot.stroke,
-                stroke_width: if slot.stroke.is_some() { 1.0 } else { 0.0 },
-            });
-        }
+        widget_frame(cmds, tokens, slot_rect, inner_radius, slot);
         if let Some(vis_kind) = slot.visualizer {
             render_visualizer(
                 cmds,
@@ -2079,17 +2207,20 @@ fn build_bar_surface(
             .filter(|_| is_vertical && slot.kind == "clock")
         {
             let rows: Vec<_> = label.split(':').collect();
-            let row_h = (slot_rect.h / rows.len() as f32).min(16.0);
+            let line = tokens.typography.style(TypeRole::MonoTabular).line_height.0;
+            let row_h = (slot_rect.h / rows.len() as f32).min(line);
             let top = slot_rect.y + (slot_rect.h - rows.len() as f32 * row_h) * 0.5;
             for (i, text) in rows.into_iter().enumerate() {
-                cmds.push(PaintCmd::TabularText {
-                    rect: Rect::new(slot_rect.x, top + i as f32 * row_h, slot_rect.w, row_h),
-                    text: text.into(),
-                    color: slot.text_color,
-                    size: row_h.min(11.5),
-                    bold: false,
-                    align: TextAlign::Center,
-                });
+                draw_text(
+                    cmds,
+                    tokens,
+                    Rect::new(slot_rect.x, top + i as f32 * row_h, slot_rect.w, row_h),
+                    text,
+                    slot.text_color,
+                    TypeRole::MonoTabular,
+                    TextAlign::Center,
+                    1,
+                );
             }
             hits.push(HitTarget {
                 rect: slot_rect,
@@ -2125,7 +2256,7 @@ fn build_bar_surface(
         } else {
             None
         };
-        push_widget_visual(cmds, slot, slot_rect, icon_rect, label_rect, primary);
+        push_widget_visual(cmds, tokens, slot, slot_rect, icon_rect, label_rect);
         hits.push(HitTarget {
             rect: slot_rect,
             id: slot.target_id.clone(),
@@ -2139,13 +2270,14 @@ fn build_bar_surface(
         let cell_h = cell_w.min(30.0);
 
         if is_ghost {
-            commands.push(PaintCmd::RoundedRect {
-                rect: Rect::new(shift_x, 0.0, bw, bh),
-                radius: 0.0,
-                fill: Some(bg),
-                stroke: Some(border_color),
-                stroke_width: bar.border_width.max(1.0),
-            });
+            bar_frame(
+                &mut commands,
+                tokens,
+                Rect::new(shift_x, 0.0, bw, bh),
+                0.0,
+                bg,
+                has_border,
+            );
         }
 
         // Start cluster: Workspaces + start_slots
@@ -2163,10 +2295,10 @@ fn build_bar_surface(
             let rect = Rect::new(rect.x + (cell_w - rect.w) * 0.5, rect.y, rect.w, rect.h);
             workspace_pill(
                 &mut commands,
+                tokens,
                 rect,
                 morph,
                 workspace_label(state, *ws_id),
-                colors,
             );
             hit_targets.push(HitTarget {
                 rect,
@@ -2184,16 +2316,10 @@ fn build_bar_surface(
             let h =
                 (content_end + pad + bar.border_width).max(cell_h + (pad + bar.border_width) * 2.0);
             let pill = Rect::new(0.0, 0.0, bw, h);
-            commands.insert(
-                0,
-                PaintCmd::RoundedRect {
-                    rect: pill,
-                    radius: pill_r,
-                    fill: Some(bg),
-                    stroke: Some(border_color),
-                    stroke_width: bar.border_width,
-                },
-            );
+            let before = commands.len();
+            bar_frame(&mut commands, tokens, pill, pill_r, bg, has_border);
+            let frame_count = commands.len() - before;
+            commands.rotate_right(frame_count);
             regs.push(pill);
         }
 
@@ -2206,31 +2332,29 @@ fn build_bar_surface(
             if let Some(ref mut regs) = input_regions {
                 let half_h = (row_h + pad + bar.border_width).max(24.0);
                 let pill = Rect::new(0.0, center_y - half_h, bw, half_h * 2.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: pill,
-                    radius: pill_r,
-                    fill: Some(bg),
-                    stroke: Some(border_color),
-                    stroke_width: bar.border_width,
-                });
+                bar_frame(&mut commands, tokens, pill, pill_r, bg, has_border);
                 regs.push(pill);
             }
-            commands.push(PaintCmd::TabularText {
-                rect: hh_rect,
-                text: state.clock.format_hh(),
-                color: on_surface,
-                size: 13.0,
-                bold: true,
-                align: TextAlign::Center,
-            });
-            commands.push(PaintCmd::TabularText {
-                rect: mm_rect,
-                text: state.clock.format_mm(),
-                color: muted,
-                size: 13.0,
-                bold: false,
-                align: TextAlign::Center,
-            });
+            draw_text(
+                &mut commands,
+                tokens,
+                hh_rect,
+                state.clock.format_hh(),
+                on_surface,
+                TypeRole::MonoTabular,
+                TextAlign::Center,
+                1,
+            );
+            draw_text(
+                &mut commands,
+                tokens,
+                mm_rect,
+                state.clock.format_mm(),
+                muted,
+                TypeRole::MonoTabular,
+                TextAlign::Center,
+                1,
+            );
             hit_targets.push(HitTarget {
                 rect: Rect::new(hh_rect.x, hh_rect.y, cell_w, row_h * 2.0),
                 id: "widget:clock".into(),
@@ -2242,13 +2366,7 @@ fn build_bar_surface(
             let mut cy = (center_y - total_ch * 0.5).max(cur_y + spacing);
             if let Some(ref mut regs) = input_regions {
                 let pill = Rect::new(0.0, (cy - pill_pad).max(0.0), bw, total_ch + pill_pad * 2.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: pill,
-                    radius: pill_r,
-                    fill: Some(bg),
-                    stroke: Some(border_color),
-                    stroke_width: bar.border_width,
-                });
+                bar_frame(&mut commands, tokens, pill, pill_r, bg, has_border);
                 regs.push(pill);
             }
             for slot in &center_slots {
@@ -2272,13 +2390,7 @@ fn build_bar_surface(
                     bw,
                     total_slots_h + pill_pad * 2.0,
                 );
-                commands.push(PaintCmd::RoundedRect {
-                    rect: pill,
-                    radius: pill_r,
-                    fill: Some(bg),
-                    stroke: Some(border_color),
-                    stroke_width: bar.border_width,
-                });
+                bar_frame(&mut commands, tokens, pill, pill_r, bg, has_border);
                 regs.push(pill);
             }
         }
@@ -2324,13 +2436,7 @@ fn build_bar_surface(
                 (pill_pad * 2.0 + ws_total_w + start_extra_w).max(40.0),
                 bh,
             );
-            commands.push(PaintCmd::RoundedRect {
-                rect: pill,
-                radius: pill_r,
-                fill: Some(bg),
-                stroke: Some(border_color),
-                stroke_width: bar.border_width,
-            });
+            bar_frame(&mut commands, tokens, pill, pill_r, bg, has_border);
             regs.push(pill);
         }
 
@@ -2340,10 +2446,10 @@ fn build_bar_surface(
             let morph = workspace_morph(ws_springs, ws_id, focused, occupied);
             workspace_pill(
                 &mut commands,
+                tokens,
                 rect,
                 morph,
                 workspace_label(state, ws_id),
-                colors,
             );
             hit_targets.push(HitTarget {
                 rect,
@@ -2365,23 +2471,19 @@ fn build_bar_surface(
             let pill_pad = pad + bar.border_width;
             if let Some(ref mut regs) = input_regions {
                 let pill = Rect::new(clock_rect.x - pill_pad, 0.0, clock_w + pill_pad * 2.0, bh);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: pill,
-                    radius: pill_r,
-                    fill: Some(bg),
-                    stroke: Some(border_color),
-                    stroke_width: bar.border_width,
-                });
+                bar_frame(&mut commands, tokens, pill, pill_r, bg, has_border);
                 regs.push(pill);
             }
-            commands.push(PaintCmd::TabularText {
-                rect: clock_rect,
-                text: state.clock.format_hh_mm(),
-                color: on_surface,
-                size: 13.0,
-                bold: true,
-                align: TextAlign::Center,
-            });
+            draw_text(
+                &mut commands,
+                tokens,
+                clock_rect,
+                state.clock.format_hh_mm(),
+                on_surface,
+                TypeRole::MonoTabular,
+                TextAlign::Center,
+                1,
+            );
             hit_targets.push(HitTarget {
                 rect: clock_rect,
                 id: "widget:clock".into(),
@@ -2394,13 +2496,7 @@ fn build_bar_surface(
             let mut cx = ((bw - total_cw) * 0.5).max(cur_x + 8.0);
             if let Some(ref mut regs) = input_regions {
                 let pill = Rect::new(cx - pill_pad, 0.0, total_cw + pill_pad * 2.0, bh);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: pill,
-                    radius: pill_r,
-                    fill: Some(bg),
-                    stroke: Some(border_color),
-                    stroke_width: bar.border_width,
-                });
+                bar_frame(&mut commands, tokens, pill, pill_r, bg, has_border);
                 regs.push(pill);
             }
             for (slot, &(w, label_w)) in center_slots.iter().zip(&center_metrics) {
@@ -2425,13 +2521,7 @@ fn build_bar_surface(
                     (total_slots_w + pill_pad * 2.0).min(bw),
                     bh,
                 );
-                commands.push(PaintCmd::RoundedRect {
-                    rect: pill,
-                    radius: pill_r,
-                    fill: Some(bg),
-                    stroke: Some(border_color),
-                    stroke_width: bar.border_width,
-                });
+                bar_frame(&mut commands, tokens, pill, pill_r, bg, has_border);
                 regs.push(pill);
             }
         }
@@ -2440,6 +2530,20 @@ fn build_bar_surface(
             render_slot_slice(&mut commands, &mut hit_targets, slot, slot_rect, label_w);
             slot_x += w + spacing;
         }
+    }
+
+    if !is_ghost && !click_through_sections {
+        let before = commands.len();
+        bar_frame(
+            &mut commands,
+            tokens,
+            Rect::new(0.0, 0.0, logical_w as f32, logical_h as f32),
+            bar.corner_radius,
+            bg,
+            has_border,
+        );
+        let frame_count = commands.len() - before;
+        commands.rotate_right(frame_count);
     }
 
     let animating = ghost_spring.is_some_and(|s| !s.is_settled());
@@ -2469,21 +2573,9 @@ fn build_bar_surface(
         } else {
             bar.corner_radius
         },
-        background: if is_ghost || click_through_sections {
-            Color::TRANSPARENT
-        } else {
-            bg
-        },
-        border_color: if is_ghost || click_through_sections {
-            Color::TRANSPARENT
-        } else {
-            border_color
-        },
-        border_width: if is_ghost || click_through_sections {
-            0.0
-        } else {
-            bar.border_width
-        },
+        background: Color::TRANSPARENT,
+        border_color: Color::TRANSPARENT,
+        border_width: 0.0,
         commands,
         hit_targets,
         animating,
@@ -2500,15 +2592,10 @@ fn build_island_bar_surface(
     bar: &EffectiveBar,
     ws_springs: Option<&HashMap<i32, Spring>>,
 ) -> SurfaceSpec {
-    let theme = M3Theme {
-        opacity: bar.background_opacity,
-        ..M3Theme::from_state(state)
-    };
-    let colors = theme.colors;
+    let tokens = &state.design;
     let is_notch = state.config.island.style == kaze_core::IslandStyle::Notch;
-    let bg = colors.surface_color();
-    let border_color = colors.outline_variant_color();
-    let primary = colors.primary_color();
+    let bg = tokens.color(ColorRole::Background(BackgroundRole::Bar));
+    let border_color = tokens.color(ColorRole::Border(BorderRole::Divider));
 
     let bar_h = if is_notch { 30u32 } else { 34u32 };
     let margin_x = if is_notch { 0i32 } else { 10i32 };
@@ -2527,22 +2614,20 @@ fn build_island_bar_surface(
     let mut input_regions = Vec::new();
 
     if is_notch {
-        // Flush top bezel continuous across the full edge so `kaze-island` NotchPill fuses seamlessly at center.
-        commands.push(PaintCmd::RoundedRect {
-            rect: Rect::new(0.0, 0.0, logical_w, bh),
-            radius: 0.0,
-            fill: Some(bg),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-        commands.push(PaintCmd::Line {
-            x1: 0.0,
-            y1: bh - 0.5,
-            x2: logical_w,
-            y2: bh - 0.5,
-            color: border_color,
-            width: 1.0,
-        });
+        bar_frame(
+            &mut commands,
+            tokens,
+            Rect::new(0.0, 0.0, logical_w, bh),
+            tokens.radius.none.0,
+            bg,
+            false,
+        );
+        draw_hairline(
+            &mut commands,
+            Rect::new(0.0, bh - 0.5, logical_w, 0.0),
+            false,
+            border_color,
+        );
     }
 
     let ws_size = if is_notch { 22.0f32 } else { 24.0f32 };
@@ -2555,12 +2640,13 @@ fn build_island_bar_surface(
         + workspaces.len().saturating_sub(1) as f32 * spacing;
     let left_pill = Rect::new(0.0, 0.0, left_w, bh);
     if !is_notch {
-        panel_shell(
+        bar_frame(
             &mut commands,
+            tokens,
             left_pill,
-            CornerRadii::uniform(pill_r),
-            theme,
-            false,
+            pill_r.min(tokens.geometry.panel_radius.0),
+            bg,
+            true,
         );
     }
     input_regions.push(left_pill);
@@ -2572,10 +2658,10 @@ fn build_island_bar_surface(
         let rect = Rect::new(cur_x, cell_y, 20.0 + 16.0 * amount, ws_size);
         workspace_pill(
             &mut commands,
+            tokens,
             rect,
             amount,
             workspace_label(state, ws_id),
-            colors,
         );
         hit_targets.push(HitTarget {
             rect,
@@ -2591,12 +2677,13 @@ fn build_island_bar_surface(
     let right_x = (logical_w - right_w).max(left_w + 160.0);
     let right_pill = Rect::new(right_x, 0.0, right_w, bh);
     if !is_notch {
-        panel_shell(
+        bar_frame(
             &mut commands,
+            tokens,
             right_pill,
-            CornerRadii::uniform(pill_r),
-            theme,
-            false,
+            pill_r.min(tokens.geometry.panel_radius.0),
+            bg,
+            true,
         );
     }
     input_regions.push(right_pill);
@@ -2605,13 +2692,13 @@ fn build_island_bar_surface(
     let sy = (bh - slot_size) * 0.5;
     for slot in &end_slots {
         let slot_rect = Rect::new(sx, sy, slot_size, slot_size);
-        commands.push(PaintCmd::RoundedRect {
-            rect: slot_rect,
-            radius: slot_size * 0.5,
-            fill: Some(slot.fill),
-            stroke: slot.stroke,
-            stroke_width: if slot.stroke.is_some() { 1.0 } else { 0.0 },
-        });
+        widget_frame(
+            &mut commands,
+            tokens,
+            slot_rect,
+            tokens.geometry.control_radius.0,
+            slot,
+        );
         let icon_w = 13.0f32;
         let icon_h = 12.0f32;
         let icon_rect = Rect::new(
@@ -2620,7 +2707,7 @@ fn build_island_bar_surface(
             icon_w,
             icon_h,
         );
-        push_widget_visual(&mut commands, slot, slot_rect, icon_rect, None, primary);
+        push_widget_visual(&mut commands, tokens, slot, slot_rect, icon_rect, None);
         hit_targets.push(HitTarget {
             rect: slot_rect,
             id: slot.target_id.clone(),
@@ -2667,17 +2754,17 @@ fn build_swiss_bar_surface(
     output: &OutputInfo,
     bar: &EffectiveBar,
 ) -> SurfaceSpec {
-    let colors = state.palette.for_mode(state.theme_mode);
-    let bg = colors.surface_color().with_opacity(bar.background_opacity);
-    let hairline = colors.outline_variant_color();
-    let primary = colors.primary_color();
-    let secondary = colors.secondary_color();
-    let tertiary = colors.tertiary_color();
-    let error_col = colors.error_color();
-    let on_surface = colors.on_surface_color();
-    let muted = colors.on_surface_variant_color();
+    let design = &state.design;
+    let bg = bar_background(design, bar.background_opacity);
+    let hairline = design.color(ColorRole::Border(BorderRole::Divider));
+    let primary = bar_mark(design, AccentRole::Accent);
+    let secondary = bar_mark(design, AccentRole::Success);
+    let tertiary = bar_mark(design, AccentRole::Warning);
+    let error_col = bar_mark(design, AccentRole::Danger);
+    let on_surface = bar_ink(design, ForegroundRole::Primary);
+    let muted = bar_ink(design, ForegroundRole::Muted);
 
-    let bar_h = 30u32;
+    let bar_h = design.geometry.bar_thickness.0 as u32;
     let bh = bar_h as f32;
     let bw = output.width.max(480) as f32;
     let bottom_bar = bar.position == BarPosition::Bottom;
@@ -2686,29 +2773,37 @@ fn build_swiss_bar_surface(
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();
 
-    let hairline_y = if bottom_bar { 0.5 } else { bh - 0.5 };
-    commands.push(PaintCmd::Line {
-        x1: 0.0,
-        y1: hairline_y,
-        x2: bw,
-        y2: hairline_y,
-        color: hairline,
-        width: 1.0,
-    });
+    bar_frame(
+        &mut commands,
+        design,
+        Rect::new(0.0, 0.0, bw, bh),
+        design.radius.none.0,
+        bg,
+        false,
+    );
+    let hairline_y = if bottom_bar { 0.0 } else { bh - 0.5 };
+    draw_hairline(
+        &mut commands,
+        Rect::new(0.0, hairline_y, bw, 0.0),
+        false,
+        hairline,
+    );
 
     let workspaces = collect_workspaces(state, &output.name);
     let mut cur_x = 14.0f32;
     for (idx, (ws_id, focused, occupied)) in workspaces.iter().enumerate() {
         if idx > 0 {
             let sep_rect = Rect::new(cur_x, item_y, 14.0, bh - 1.0);
-            commands.push(PaintCmd::Text {
-                rect: sep_rect,
-                text: "/".to_string(),
-                color: hairline,
-                size: 11.5,
-                bold: false,
-                align: TextAlign::Center,
-            });
+            draw_text(
+                &mut commands,
+                design,
+                sep_rect,
+                "/".to_string(),
+                muted,
+                TypeRole::LabelSm,
+                TextAlign::Center,
+                1,
+            );
             cur_x += 14.0;
         }
         let label = if state.compositor == CompositorKind::Hyprland {
@@ -2725,24 +2820,24 @@ fn build_swiss_bar_surface(
         } else {
             muted
         };
-        commands.push(PaintCmd::TabularText {
+        draw_text(
+            &mut commands,
+            design,
             rect,
-            text: label,
+            label,
             color,
-            size: 12.0,
-            bold: *focused,
-            align: TextAlign::Center,
-        });
+            TypeRole::MonoTabular,
+            TextAlign::Center,
+            1,
+        );
         if *focused {
             let ind_y = if bottom_bar { 2.0 } else { bh - 2.0 };
-            commands.push(PaintCmd::Line {
-                x1: cur_x + 2.0,
-                y1: ind_y,
-                x2: cur_x + cell_w - 2.0,
-                y2: ind_y,
-                color: primary,
-                width: 2.0,
-            });
+            draw_hairline(
+                &mut commands,
+                Rect::new(cur_x + 2.0, ind_y, cell_w - 4.0, 0.0),
+                false,
+                primary,
+            );
         }
         hit_targets.push(HitTarget {
             rect,
@@ -2753,14 +2848,16 @@ fn build_swiss_bar_surface(
 
     let clock_w = 96.0f32;
     let clock_rect = Rect::new((bw - clock_w) * 0.5, item_y, clock_w, bh - 1.0);
-    commands.push(PaintCmd::TabularText {
-        rect: clock_rect,
-        text: state.clock.format_hh_mm(),
-        color: on_surface,
-        size: 12.5,
-        bold: true,
-        align: TextAlign::Center,
-    });
+    draw_text(
+        &mut commands,
+        design,
+        clock_rect,
+        state.clock.format_hh_mm(),
+        on_surface,
+        TypeRole::MonoTabular,
+        TextAlign::Center,
+        1,
+    );
     hit_targets.push(HitTarget {
         rect: clock_rect,
         id: "widget:clock".into(),
@@ -2832,27 +2929,27 @@ fn build_swiss_bar_surface(
     for (idx, (id, text, color)) in tokens.into_iter().rev().enumerate() {
         if idx > 0 {
             right_edge -= 8.0;
-            commands.push(PaintCmd::Line {
-                x1: right_edge,
-                y1: 7.0,
-                x2: right_edge,
-                y2: bh - 8.0,
-                color: hairline,
-                width: 1.0,
-            });
+            draw_hairline(
+                &mut commands,
+                Rect::new(right_edge, 7.0, 0.0, bh - 15.0),
+                true,
+                hairline,
+            );
             right_edge -= 8.0;
         }
         let token_w = (text.len() as f32 * 7.6 + 6.0).max(34.0);
         let x = (right_edge - token_w).max(clock_rect.x + clock_rect.w + 8.0);
         let rect = Rect::new(x, item_y, token_w, bh - 1.0);
-        commands.push(PaintCmd::Text {
+        draw_text(
+            &mut commands,
+            design,
             rect,
             text,
             color,
-            size: 11.5,
-            bold: id == "display",
-            align: TextAlign::Center,
-        });
+            TypeRole::LabelSm,
+            TextAlign::Center,
+            1,
+        );
         hit_targets.push(HitTarget { rect, id });
         right_edge = x;
     }
@@ -2862,7 +2959,7 @@ fn build_swiss_bar_surface(
             break;
         }
         let rect = Rect::new(x, item_y, 26.0, bh - 1.0);
-        push_widget_visual(&mut commands, &item, rect, rect, None, primary);
+        push_widget_visual(&mut commands, design, &item, rect, rect, None);
         hit_targets.push(HitTarget {
             rect,
             id: item.target_id,
@@ -2886,7 +2983,7 @@ fn build_swiss_bar_surface(
         height: bar_h,
         margin: EdgeInsets::default(),
         corner_radius: 0.0,
-        background: bg,
+        background: Color::TRANSPARENT,
         border_color: Color::TRANSPARENT,
         border_width: 0.0,
         commands,
@@ -2907,13 +3004,12 @@ fn build_win_menu_surface(
     output: &OutputInfo,
     menu: &WinMenuState,
 ) -> Option<SurfaceSpec> {
-    let colors = state.palette.for_mode(state.theme_mode);
-    let bg = colors.surface_color().with_opacity(0.96);
-    let border = colors.outline_variant_color();
-    let on_surface = colors.on_surface_color();
-    let primary = colors.primary_color();
-    let error = colors.error_color();
-    let hover = colors.surface_container_color();
+    let tokens = state.design.as_ref();
+    let background = tokens.color(ColorRole::Background(BackgroundRole::Popover));
+    let ink = |role| tokens.foreground_for(role, background, TEXT_CONTRAST);
+    let on_surface = ink(ColorRole::Foreground(ForegroundRole::Primary));
+    let primary = ink(ColorRole::Accent(AccentRole::Accent, AccentPart::Ink));
+    let error = ink(ColorRole::Accent(AccentRole::Danger, AccentPart::Ink));
 
     let w = 176u32;
     let caps = &state.capabilities;
@@ -2949,21 +3045,16 @@ fn build_win_menu_surface(
     let mut hit_targets = Vec::new();
     for (idx, (_, id, label, col)) in items.iter().enumerate() {
         let rect = Rect::new(6.0, 6.0 + idx as f32 * row_h, w as f32 - 12.0, row_h - 2.0);
-        commands.push(PaintCmd::RoundedRect {
-            rect,
-            radius: 6.0,
-            fill: Some(hover),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-        commands.push(PaintCmd::Text {
-            rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
-            text: (*label).to_string(),
-            color: *col,
-            size: 12.0,
-            bold: false,
-            align: TextAlign::Left,
-        });
+        draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
+            *label,
+            *col,
+            TypeRole::LabelMd,
+            TextAlign::Left,
+            1,
+        );
         hit_targets.push(HitTarget {
             rect,
             id: (*id).to_string(),
@@ -3005,7 +3096,7 @@ fn build_win_menu_surface(
         ),
     };
 
-    Some(SurfaceSpec {
+    let mut spec = SurfaceSpec {
         id: "bar:winmenu".to_string(),
         namespace: "kaze-bar-menu".to_string(),
         output: Some(output.name.clone()),
@@ -3016,22 +3107,25 @@ fn build_win_menu_surface(
         width: w,
         height: h,
         margin,
-        corner_radius: 10.0,
-        background: bg,
-        border_color: border,
-        border_width: 1.0,
+        corner_radius: 0.0,
+        background: Color::TRANSPARENT,
+        border_color: Color::TRANSPARENT,
+        border_width: 0.0,
         commands,
         hit_targets,
         animating: false,
         input_regions: None,
         ime_cursor_rect: None,
         track_pointer_motion: false,
-    })
+    };
+    draw_surface_frame(&mut spec, tokens, ElevationLevel::Level2);
+    Some(spec)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaze_core::surface::DesignPaint;
     use kaze_core::{BarInstanceConfig, Config, OutputInfo, WidgetInstanceConfig, WindowGeometry};
 
     fn virtual_out(name: &str) -> OutputInfo {
@@ -3048,6 +3142,7 @@ mod tests {
     fn notch_style_switch_repaints_the_split_bar_as_a_flush_bezel() {
         let mut state = AppState::new(Config::default());
         state.layout_preset = LayoutPreset::Island;
+        state.refresh_design();
         state
             .outputs
             .insert("Virtual-1".into(), virtual_out("Virtual-1"));
@@ -3059,8 +3154,32 @@ mod tests {
         ext.on_event(&SystemEvent::IslandStyleChanged, &mut ctx);
         assert_eq!(ext.surfaces()[0].margin.top, 0);
         assert!(ext.surfaces()[0].commands.iter().any(
-            |cmd| matches!(cmd, PaintCmd::RoundedRect { rect, radius: 0.0, .. } if rect.w == 1920.0)
+            |cmd| matches!(cmd, PaintCmd::Design(DesignPaint::Frame { rect, radii, .. }) if rect.w == 1920.0 && *radii == CornerRadii::default())
         ));
+    }
+
+    #[test]
+    fn focused_workspace_pill_uses_only_a_contrasting_fill_and_label() {
+        for mode in [kaze_core::ThemeMode::Dark, kaze_core::ThemeMode::Light] {
+            let mut state = AppState::new(Config::default());
+            state.layout_preset = LayoutPreset::Island;
+            state.theme_mode = mode;
+            state.refresh_design();
+            let tokens = &state.design;
+            let rect = Rect::new(0.0, 0.0, 36.0, 24.0);
+            let mut commands = Vec::new();
+            workspace_pill(&mut commands, tokens, rect, 1.0, "1".into());
+            let [PaintCmd::Design(DesignPaint::Frame { fill, .. }), PaintCmd::Design(DesignPaint::Text { color, .. })] =
+                commands.as_slice()
+            else {
+                panic!("expected only the workspace pill and label");
+            };
+            assert_eq!(
+                *fill,
+                tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Fill))
+            );
+            assert!(tokens.foreground_meets_contrast(*color, *fill, TEXT_CONTRAST));
+        }
     }
 
     #[test]
@@ -3543,16 +3662,14 @@ mod tests {
         }
 
         // TabularText used for clock widget
-        assert!(top
-            .commands
-            .iter()
-            .any(|c| matches!(c, PaintCmd::TabularText { .. })));
+        assert!(top.commands.iter().any(
+            |c| matches!(c, PaintCmd::Design(DesignPaint::Text { style, .. }) if style.tabular_nums)
+        ));
 
         // Keyboard alias "VI" appears
-        assert!(top
-            .commands
-            .iter()
-            .any(|c| matches!(c, PaintCmd::UiText { text, .. } if text == "VI")));
+        assert!(top.commands.iter().any(
+            |c| matches!(c, PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "VI")
+        ));
 
         // Fullscreen + pointer enter elevates layer = "auto" to Overlay
         state.fullscreen_outputs.insert("DP-1".into());
@@ -3592,7 +3709,7 @@ mod tests {
         let mut ctx = ShellContext::new(&mut state);
         ext.on_init(&mut ctx);
         assert!(ctx.actions.iter().any(|action| matches!(action, ShellAction::ScheduleTimer { id, after_ms } if id == SECONDS_TIMER_ID && *after_ms <= 1015)));
-        assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd, PaintCmd::TabularText { text, .. } if text.matches(':').count() == 2)));
+        assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd, PaintCmd::Design(DesignPaint::Text { text, style, .. }) if style.tabular_nums && text.matches(':').count() == 2)));
         ctx.actions.clear();
         ext.on_ipc("bar-hide", &["DP-1".into()], &mut ctx);
         assert!(ctx.actions.contains(&ShellAction::CancelTimer {
@@ -3637,7 +3754,7 @@ mod tests {
             ctx.state.keyboard.caps_lock = on;
             assert_eq!(ext.on_event(&caps(on), &mut ctx), DirtyFlags::BAR);
             assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd,
-                PaintCmd::UiText { text, .. } if text == label)));
+                PaintCmd::Design(DesignPaint::Text { text, .. }) if text == label)));
             assert_eq!(ext.on_event(&caps(on), &mut ctx), DirtyFlags::NONE);
         }
     }
@@ -3646,6 +3763,7 @@ mod tests {
     fn visualizer_and_sysmon_dormant_on_hide() {
         let mut state = AppState::new(Config::default());
         state.layout_preset = LayoutPreset::Swiss;
+        state.refresh_design();
         state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
 
         let mut ext = BarExtension::new();
@@ -3985,6 +4103,7 @@ mod tests {
     fn swiss_preset_renders_30px_stock_text_bar() {
         let mut state = AppState::new(Config::default());
         state.layout_preset = LayoutPreset::Swiss;
+        state.refresh_design();
         state.battery.present = true;
         state.battery.percentage = 84;
         state
@@ -4004,19 +4123,19 @@ mod tests {
             !specs[0]
                 .commands
                 .iter()
-                .any(|c| matches!(c, PaintCmd::Icon { .. })),
+                .any(|c| matches!(c, PaintCmd::Design(DesignPaint::Icon { .. }))),
             "stock non-tray Swiss widgets use text"
         );
-        assert!(specs[0]
-            .commands
-            .iter()
-            .any(|c| matches!(c, PaintCmd::Text { text, .. } if text == "BAT 84%")));
+        assert!(specs[0].commands.iter().any(
+            |c| matches!(c, PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "BAT 84%")
+        ));
     }
 
     #[test]
     fn island_preset_leaves_center_click_through_with_two_corner_pills() {
         let mut state = AppState::new(Config::default());
         state.layout_preset = LayoutPreset::Island;
+        state.refresh_design();
         state
             .outputs
             .insert("Virtual-1".into(), virtual_out("Virtual-1"));
@@ -4039,6 +4158,7 @@ mod tests {
     fn ghost_preset_hides_bar_at_idle_and_peeks_with_converging_spring() {
         let mut state = AppState::new(Config::default());
         state.layout_preset = LayoutPreset::Ghost;
+        state.refresh_design();
         state
             .outputs
             .insert("Virtual-1".into(), virtual_out("Virtual-1"));
@@ -4272,6 +4392,7 @@ mod tests {
         let mut state = AppState::new(Config::default());
         state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
         state.layout_preset = LayoutPreset::Swiss;
+        state.refresh_design();
         state.config.bar.position = BarPosition::Bottom;
         state.tray_items.push(kaze_core::TrayItem {
             id: "Fcitx".into(),
@@ -4294,17 +4415,18 @@ mod tests {
         assert!(!swiss_spec.anchor.contains(Anchor::TOP));
         assert!(swiss_spec.commands.iter().any(|c| matches!(
             c,
-            PaintCmd::Icon {
+            PaintCmd::Design(DesignPaint::Icon {
                 kind: kaze_core::IconKind::Keyboard,
                 ..
-            }
+            })
         )));
         assert!(!swiss_spec
             .commands
             .iter()
-            .any(|c| matches!(c, PaintCmd::Text { text, .. } if text == "I")));
+            .any(|c| matches!(c, PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "I")));
 
         state.layout_preset = LayoutPreset::Island;
+        state.refresh_design();
         state.config.island.style = kaze_core::IslandStyle::Notch;
         {
             let mut ctx = ShellContext::new(&mut state);

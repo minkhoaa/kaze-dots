@@ -1,5 +1,51 @@
-use kaze_core::config::WallpaperTransition as Effect;
+use crate::config::WallpaperTransition as Effect;
 use std::f32::consts::TAU;
+
+pub const MAX_IMAGE_DIMENSION: u32 = 16_384;
+pub const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+pub fn validate_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIMENSION
+        || height > MAX_IMAGE_DIMENSION
+        || u64::from(width) * u64::from(height) * 4 > MAX_IMAGE_BYTES
+    {
+        return Err(format!(
+            "unsupported wallpaper dimensions: {width}x{height}"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewBackdrop {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+impl OverviewBackdrop {
+    pub fn from_bgra(width: u32, height: u32, bgra: Vec<u8>) -> Option<Self> {
+        validate_dimensions(width, height).ok()?;
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        (bgra.len() == expected_len).then_some(Self {
+            width,
+            height,
+            bgra,
+        })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.bgra
+    }
+}
 
 const SPIRAL_TILE: usize = 6;
 const MELT_COLUMN: usize = 4;
@@ -28,7 +74,7 @@ impl TransitionRenderer {
         angle_deg: f32,
         origin: Option<(f32, f32)>,
     ) -> Self {
-        let (width, height) = if crate::decode::validate_dimensions(width, height).is_ok() {
+        let (width, height) = if validate_dimensions(width, height).is_ok() {
             (width, height)
         } else {
             (0, 0)

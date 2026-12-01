@@ -1,16 +1,21 @@
 #![deny(clippy::unwrap_used)]
 
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, ColorRole, ControlState, ElevationLevel,
+    ForegroundRole, TypeRole, TEXT_CONTRAST,
+};
 use kaze_core::text_input::{TextInputOutcome, TextInputState};
 use kaze_core::{
-    t, Anchor, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IpcResult, KazeExtension, KeyboardMode,
-    Layer, PaintCmd, PointerButton, PolkitRequest, Rect, ShellAction, ShellContext, SurfaceSpec,
-    SystemEvent, TextAlign,
+    t, Anchor, Color, DirtyFlags, EdgeInsets, I18nKey, IpcResult, KazeExtension, KeyboardMode,
+    Layer, PointerButton, PolkitRequest, Rect, ShellAction, ShellContext, SurfaceSpec, SystemEvent,
+    TextAlign,
 };
+use kaze_ui::primitives::{self, Button, Content, Control, Input};
 use unicode_segmentation::UnicodeSegmentation;
 
 const SURFACE_ID: &str = "polkit:modal";
 const NAMESPACE: &str = "kaze-polkit";
-const PANEL_W: u32 = 430;
+const PANEL_W: u32 = 448;
 const PANEL_H: u32 = 290;
 
 const KEY_TAB: u32 = 0xff09;
@@ -121,47 +126,55 @@ impl PolkitExtension {
             self.cached_spec = None;
             return;
         };
-        let colors = state.palette.for_mode(state.theme_mode);
-        let bg = colors
-            .surface_color()
-            .with_opacity(state.config.bar.background_opacity.max(0.92));
-        let fg = colors.on_surface_color();
-        let muted = colors.on_surface_variant_color();
-        let accent = colors.primary_color();
-        let urgent = colors.error_color();
-        let surface_alt = colors.surface_container_color();
-        let border = colors.surface_variant_color();
-        let on_accent = colors.on_primary_color();
+        let tokens = state.design.as_ref();
+        let bg = tokens.color(ColorRole::Background(BackgroundRole::Modal));
+        let fg = tokens.foreground_for(
+            ColorRole::Foreground(ForegroundRole::Primary),
+            bg,
+            TEXT_CONTRAST,
+        );
+        let muted = tokens.foreground_for(
+            ColorRole::Foreground(ForegroundRole::Muted),
+            bg,
+            TEXT_CONTRAST,
+        );
+        let urgent = tokens.foreground_for(
+            ColorRole::Accent(AccentRole::Danger, AccentPart::Ink),
+            bg,
+            TEXT_CONTRAST,
+        );
         let w = PANEL_W as f32;
         let h = PANEL_H as f32;
 
         let mut commands = Vec::new();
         let mut hit_targets = Vec::new();
 
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(22.0, 22.0, w - 44.0, 28.0),
-            text: t(I18nKey::PolkitAuthenticate).to_string(),
-            color: fg,
-            size: 17.0,
-            bold: true,
-            align: TextAlign::Left,
-            max_lines: 1,
-        });
+        primitives::draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(22.0, 22.0, w - 44.0, 28.0),
+            t(I18nKey::PolkitAuthenticate),
+            fg,
+            TypeRole::TitleLg,
+            TextAlign::Left,
+            1,
+        );
 
         let msg = if sess.request.message.trim().is_empty() {
             sess.request.action_id.as_str()
         } else {
             sess.request.message.as_str()
         };
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(22.0, 52.0, w - 44.0, 42.0),
-            text: msg.to_string(),
-            color: muted,
-            size: 13.0,
-            bold: false,
-            align: TextAlign::Left,
-            max_lines: 2,
-        });
+        primitives::draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(22.0, 52.0, w - 44.0, 42.0),
+            msg,
+            muted,
+            TypeRole::BodyMd,
+            TextAlign::Left,
+            2,
+        );
 
         let user = Self::current_user(sess);
         let id_label = match user {
@@ -172,129 +185,103 @@ impl PolkitExtension {
             None => sess.request.action_id.clone(),
         };
         let id_rect = Rect::new(22.0, 96.0, w - 44.0, 26.0);
-        commands.push(PaintCmd::RoundedRect {
-            rect: id_rect,
-            radius: 6.0,
-            fill: Some(surface_alt),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(30.0, 98.0, w - 60.0, 22.0),
-            text: id_label,
-            color: accent,
-            size: 12.0,
-            bold: true,
-            align: TextAlign::Left,
-            max_lines: 1,
-        });
+        let id_layout = primitives::draw_list_row(
+            &mut commands,
+            tokens,
+            Control::new(id_rect, BackgroundRole::Modal),
+            Content {
+                text: &id_label,
+                icon: None,
+            },
+        );
         if sess.request.identities.len() > 1 {
-            hit_targets.push(HitTarget {
-                rect: id_rect,
-                id: "polkit:identity".into(),
-            });
+            hit_targets.extend(id_layout.hit_target("polkit:identity"));
         }
 
-        // A helper can report PAM_ERROR_MSG before it finishes handling the attempt.
         let error = sess.error.as_ref().filter(|_| !sess.submitting);
         let input_rect = Rect::new(22.0, 134.0, w - 44.0, 40.0);
-        commands.push(PaintCmd::RoundedRect {
-            rect: input_rect,
-            radius: 20.0,
-            fill: Some(surface_alt),
-            stroke: Some(if error.is_some() { urgent } else { border }),
-            stroke_width: 1.5,
-        });
-
         let (display_text, cursor_byte) = if sess.echo {
             (self.input.text.clone(), self.input.cursor)
         } else {
             let count = self.input.text.graphemes(true).count();
-            let c_g = self.input.text[..self.input.cursor.min(self.input.text.len())]
+            let cursor = self.input.text[..self.input.cursor.min(self.input.text.len())]
                 .graphemes(true)
                 .count();
-            ("\u{2022}".repeat(count), c_g * 3)
+            ("*".repeat(count), cursor)
         };
-
-        commands.push(PaintCmd::TextInputField {
-            rect: Rect::new(32.0, 134.0, w - 64.0, 40.0),
-            text: display_text,
-            preedit: String::new(),
-            cursor_byte,
-            selection: None,
-            placeholder: if sess.submitting {
-                t(I18nKey::LockUnlocking).to_string()
-            } else {
-                sess.prompt.clone()
+        primitives::draw_input(
+            &mut commands,
+            tokens,
+            Control::new(input_rect, BackgroundRole::Modal).with_state(ControlState {
+                keyboard_focus: user.is_some() && !sess.submitting,
+                disabled: user.is_none() || sess.submitting,
+                ..ControlState::default()
+            }),
+            Input {
+                text: &display_text,
+                preedit: "",
+                cursor_byte,
+                selection: None,
+                placeholder: if sess.submitting {
+                    t(I18nKey::LockUnlocking)
+                } else {
+                    &sess.prompt
+                },
+                password: !sess.echo,
+                error: error.is_some(),
             },
-            password_mode: !sess.echo,
-            color: fg,
-            preedit_color: accent,
-            selection_color: surface_alt,
-            placeholder_color: muted,
-            size: 14.0,
-        });
-
+        );
         if let Some(err) = error {
-            commands.push(PaintCmd::RichText {
-                rect: Rect::new(22.0, 182.0, w - 44.0, 32.0),
-                text: err.clone(),
-                color: urgent,
-                size: 12.0,
-                bold: false,
-                align: TextAlign::Left,
-                max_lines: 2,
-            });
+            primitives::draw_text(
+                &mut commands,
+                tokens,
+                Rect::new(22.0, 182.0, w - 44.0, 32.0),
+                err.as_str(),
+                urgent,
+                TypeRole::Caption,
+                TextAlign::Left,
+                2,
+            );
         }
 
-        let btn_y = h - 22.0 - 34.0;
+        let metrics = tokens
+            .components
+            .metrics(kaze_core::design::ComponentId::PrimaryButton);
+        let btn_h = metrics.height.0;
         let btn_w = 132.0;
-        let btn_h = 34.0;
-        let cancel_rect = Rect::new(w - 22.0 - btn_w * 2.0 - 10.0, btn_y, btn_w, btn_h);
-        let ok_rect = Rect::new(w - 22.0 - btn_w, btn_y, btn_w, btn_h);
-
-        commands.push(PaintCmd::RoundedRect {
-            rect: cancel_rect,
-            radius: 8.0,
-            fill: Some(surface_alt),
-            stroke: Some(border),
-            stroke_width: 1.0,
-        });
-        commands.push(PaintCmd::RichText {
-            rect: cancel_rect,
-            text: t(I18nKey::PolkitCancel).to_string(),
-            color: fg,
-            size: 13.0,
-            bold: true,
-            align: TextAlign::Center,
-            max_lines: 1,
-        });
-        hit_targets.push(HitTarget {
-            rect: cancel_rect,
-            id: "polkit:cancel".into(),
-        });
-
-        commands.push(PaintCmd::RoundedRect {
-            rect: ok_rect,
-            radius: 8.0,
-            fill: Some(if user.is_some() { accent } else { surface_alt }),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-        commands.push(PaintCmd::RichText {
-            rect: ok_rect,
-            text: t(I18nKey::PolkitAuthenticate).to_string(),
-            color: if user.is_some() { on_accent } else { muted },
-            size: 13.0,
-            bold: true,
-            align: TextAlign::Center,
-            max_lines: 1,
-        });
-        if user.is_some() {
-            hit_targets.push(HitTarget {
-                rect: ok_rect,
-                id: "polkit:auth".into(),
-            });
+        let pad = tokens.geometry.panel_inset.0;
+        let gap = tokens.geometry.item_gap.0;
+        let btn_y = h - pad - btn_h;
+        for (id, rect, label, variant, disabled) in [
+            (
+                "polkit:cancel",
+                Rect::new(w - pad - btn_w * 2.0 - gap, btn_y, btn_w, btn_h),
+                t(I18nKey::PolkitCancel),
+                Button::Secondary,
+                false,
+            ),
+            (
+                "polkit:auth",
+                Rect::new(w - pad - btn_w, btn_y, btn_w, btn_h),
+                t(I18nKey::PolkitAuthenticate),
+                Button::Primary,
+                user.is_none(),
+            ),
+        ] {
+            let layout = primitives::draw_button(
+                &mut commands,
+                tokens,
+                Control::new(rect, BackgroundRole::Modal).with_state(ControlState {
+                    disabled,
+                    ..ControlState::default()
+                }),
+                variant,
+                Content {
+                    text: label,
+                    icon: None,
+                },
+            );
+            hit_targets.extend(layout.hit_target(id));
         }
 
         let mut spec = SurfaceSpec {
@@ -308,10 +295,10 @@ impl PolkitExtension {
             width: PANEL_W,
             height: PANEL_H,
             margin: EdgeInsets::default(),
-            corner_radius: 16.0,
-            background: bg,
-            border_color: border,
-            border_width: 1.5,
+            corner_radius: tokens.geometry.panel_radius.0,
+            background: Color::TRANSPARENT,
+            border_color: Color::TRANSPARENT,
+            border_width: 0.0,
             commands,
             hit_targets,
             animating: false,
@@ -319,11 +306,7 @@ impl PolkitExtension {
             ime_cursor_rect: None, // Never offer credentials to a third-party input method.
             track_pointer_motion: true,
         };
-        let theme = kaze_core::ui::M3Theme {
-            opacity: 0.96,
-            ..kaze_core::ui::M3Theme::from_state(state)
-        };
-        kaze_core::ui::frame_surface(&mut spec, theme);
+        primitives::draw_surface_frame(&mut spec, tokens, ElevationLevel::Level3);
         self.cached_spec = Some(spec);
     }
 }
@@ -484,6 +467,7 @@ impl KazeExtension for PolkitExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaze_core::{surface::DesignPaint, PaintCmd};
     use kaze_core::{AppState, Config, KeyEvent, KeyModifiers};
 
     fn make_req(cookie: &str) -> PolkitRequest {
@@ -566,7 +550,7 @@ mod tests {
         ext.on_event(&SystemEvent::PolkitBegin(request), &mut ctx);
         assert_eq!(ext.active_cookie(), Some("unavailable"));
         assert!(ext.surfaces()[0].commands.iter().any(|cmd| matches!(cmd,
-            PaintCmd::RichText { text, .. } if text == "No usable authentication identity"
+            PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "No usable authentication identity"
         )));
         ext.on_event(&type_key('x' as u32, Some("x")), &mut ctx);
         ext.on_event(&type_key(0xff0d, None), &mut ctx);
@@ -604,7 +588,7 @@ mod tests {
         let shows_error = |ext: &PolkitExtension| {
             ext.surfaces()[0].commands.iter().any(|cmd| {
                 matches!(cmd,
-                    PaintCmd::RichText { text, .. } if text == expected
+                    PaintCmd::Design(DesignPaint::Text { text, .. }) if text == expected
                 )
             })
         };

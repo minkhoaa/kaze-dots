@@ -1,8 +1,13 @@
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, ColorRole, ForegroundRole, GRAPH_LINE, MARK_CONTRAST,
+};
+use kaze_core::CornerRadii;
 use kaze_core::{
     find_desktop_app_for_class, resolve_icon_path, resolve_keyboard_alias, system_icon_kind,
     AppState, ClockTime, Color, DisplayStatus, IconKind, NetworkKind, PaintCmd, Rect,
     WidgetInstanceConfig, WindowGeometry,
 };
+use kaze_ui::primitives::{draw_frame, draw_hairline};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,8 +55,8 @@ pub struct WidgetVisual {
     pub fill: Color,
     pub stroke: Option<Color>,
     pub level: Option<u8>,
-    pub dot: Option<Color>,
-    pub dots: Vec<Color>,
+    pub dot: Option<AccentRole>,
+    pub dots: Vec<AccentRole>,
     pub badge_count: Option<u32>,
     pub peek: bool,
     pub visualizer: Option<VisualizerKind>,
@@ -81,15 +86,23 @@ pub fn build_widget_visuals(
     output_name: &str,
 ) -> Vec<WidgetVisual> {
     let resolved = resolve_widget(state, slot_id);
-    let colors = state.palette.for_mode(state.theme_mode);
-    let primary = colors.primary_color();
-    let secondary = colors.secondary_color();
-    let tertiary = colors.tertiary_color();
-    let error_col = colors.error_color();
-    let on_surface = colors.on_surface_color();
-    let muted = colors.on_surface_variant_color();
-    let surface_container = colors.surface_container_color();
-    let surface_variant = colors.surface_container_high_color();
+    let tokens = &state.design;
+    let bar = tokens.color(ColorRole::Background(BackgroundRole::Bar));
+    let mark = |role| {
+        tokens.foreground_for(
+            ColorRole::Accent(role, AccentPart::Mark),
+            bar,
+            MARK_CONTRAST,
+        )
+    };
+    let primary = mark(AccentRole::Accent);
+    let secondary = mark(AccentRole::Success);
+    let tertiary = mark(AccentRole::Warning);
+    let error_col = mark(AccentRole::Danger);
+    let on_surface = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
+    let muted = tokens.color(ColorRole::Foreground(ForegroundRole::Muted));
+    let surface_container = tokens.color(ColorRole::Background(BackgroundRole::Card));
+    let surface_variant = tokens.color(ColorRole::Background(BackgroundRole::Popover));
 
     let make_base = |target_id: String, icon: Option<IconKind>| WidgetVisual {
         target_id,
@@ -209,7 +222,7 @@ pub fn build_widget_visuals(
                     if win.focused {
                         w.fill = surface_variant;
                         w.stroke = Some(primary);
-                        w.dot = Some(primary);
+                        w.dot = Some(AccentRole::Accent);
                     }
                     w
                 })
@@ -380,10 +393,10 @@ pub fn build_widget_visuals(
             w.dot = match state.display_status {
                 DisplayStatus::Idle => None,
                 DisplayStatus::Present { .. } | DisplayStatus::VirtualControl { .. } => {
-                    Some(primary)
+                    Some(AccentRole::Accent)
                 }
-                DisplayStatus::VirtualShare { .. } => Some(secondary),
-                DisplayStatus::Recording { .. } => Some(error_col),
+                DisplayStatus::VirtualShare { .. } => Some(AccentRole::Success),
+                DisplayStatus::Recording { .. } => Some(AccentRole::Danger),
             };
             vec![w]
         }
@@ -422,7 +435,7 @@ pub fn build_widget_visuals(
                 muted
             };
             if !state.bluetooth.connected_device.is_empty() {
-                w.dot = Some(secondary);
+                w.dot = Some(AccentRole::Success);
                 w.label = Some(truncate_chars(&state.bluetooth.connected_device, 10));
             }
             vec![w]
@@ -443,7 +456,7 @@ pub fn build_widget_visuals(
                 format!("{}%", state.audio.volume_pct)
             });
             w.dot = if state.audio.mic_muted {
-                Some(tertiary)
+                Some(AccentRole::Warning)
             } else {
                 None
             };
@@ -589,7 +602,7 @@ pub fn build_widget_visuals(
                     None,
                 )
             } else {
-                let badge = (state.unread_notifications > 0).then_some(primary);
+                let badge = (state.unread_notifications > 0).then_some(AccentRole::Accent);
                 (IconKind::Bell, on_surface, surface_container, None, badge)
             };
             let mut w = make_base("notifications".into(), Some(icon));
@@ -605,13 +618,13 @@ pub fn build_widget_visuals(
         "privacy" => {
             let mut dots = Vec::new();
             if !state.privacy.mic_apps.is_empty() {
-                dots.push(tertiary);
+                dots.push(AccentRole::Warning);
             }
             if !state.privacy.camera_apps.is_empty() {
-                dots.push(secondary);
+                dots.push(AccentRole::Success);
             }
             if !state.privacy.screenshare_apps.is_empty() {
-                dots.push(error_col);
+                dots.push(AccentRole::Danger);
             }
             if dots.is_empty() {
                 return Vec::new();
@@ -658,7 +671,7 @@ pub fn build_widget_visuals(
             if active {
                 w.icon_color = error_col;
                 w.stroke = Some(error_col);
-                w.dot = Some(error_col);
+                w.dot = Some(AccentRole::Danger);
             }
             vec![w]
         }
@@ -696,9 +709,9 @@ pub fn build_widget_visuals(
         "cc" | "control-center" | "control_center" => {
             let active = state.cc_open || state.caffeine_enabled || state.nightlight_enabled;
             let dot = if state.caffeine_enabled {
-                Some(secondary)
+                Some(AccentRole::Success)
             } else if state.nightlight_enabled {
-                Some(tertiary)
+                Some(AccentRole::Warning)
             } else {
                 None
             };
@@ -728,14 +741,12 @@ pub fn render_visualizer(
 ) {
     let peak = spectrum.iter().copied().max().unwrap_or(0);
     if peak == 0 {
-        commands.push(PaintCmd::Line {
-            x1: rect.x + 4.0,
-            y1: rect.y + rect.h * 0.5,
-            x2: rect.x + rect.w - 4.0,
-            y2: rect.y + rect.h * 0.5,
-            color: primary.with_opacity(0.45),
-            width: 1.5,
-        });
+        draw_hairline(
+            commands,
+            Rect::new(rect.x + 4.0, rect.y + rect.h * 0.5, rect.w - 8.0, 0.0),
+            false,
+            primary,
+        );
         return;
     }
     let energy = (f32::from(peak) / 100.0).sqrt();
@@ -759,13 +770,15 @@ pub fn render_visualizer(
                 let bh = 2.0 + rect.h * (0.52 * frac.sqrt() + 0.18 * energy * pulse);
                 let bx = rect.x + pad + i as f32 * (bar_w + gap);
                 let by = rect.y + rect.h - pad - bh;
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(bx, by, bar_w, bh),
-                    radius: 0.75,
-                    fill: Some(if i % 2 == 0 { primary } else { secondary }),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
+                draw_frame(
+                    commands,
+                    Rect::new(bx, by, bar_w, bh),
+                    CornerRadii::uniform(0.0),
+                    if i % 2 == 0 { primary } else { secondary },
+                    Color::TRANSPARENT,
+                    0,
+                    Color::TRANSPARENT,
+                );
             }
         }
         VisualizerKind::Wave => {
@@ -782,7 +795,7 @@ pub fn render_visualizer(
             commands.push(PaintCmd::Polyline {
                 points: pts,
                 color: primary,
-                width: 1.8,
+                width: GRAPH_LINE.0,
                 closed: false,
                 fill: None,
             });
@@ -801,7 +814,7 @@ pub fn render_visualizer(
                     start_deg: 0.0,
                     sweep_deg: 360.0,
                     color: if idx % 2 == 0 { primary } else { secondary },
-                    width: 1.6,
+                    width: GRAPH_LINE.0,
                 });
             }
         }
@@ -979,7 +992,7 @@ mod tests {
             };
             assert_eq!(silent(0.0), silent(1.0));
             match style {
-                VisualizerKind::Bars => assert!(paint.iter().all(|cmd| matches!(cmd, PaintCmd::RoundedRect { rect: bar, .. } if bar.x + bar.w <= rect.w && bar.y >= rect.y && bar.h >= 2.0))),
+                VisualizerKind::Bars => assert!(paint.iter().all(|cmd| matches!(cmd, PaintCmd::Design(kaze_core::surface::DesignPaint::Frame { rect: bar, .. }) if bar.x + bar.w <= rect.w && bar.y >= rect.y && bar.h >= 2.0))),
                 VisualizerKind::Wave => assert!(matches!(paint.as_slice(), [PaintCmd::Polyline { .. }])),
                 VisualizerKind::Rings => assert_eq!(paint.len(), 3),
             }
