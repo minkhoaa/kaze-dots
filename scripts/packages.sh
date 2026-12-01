@@ -8,7 +8,7 @@ PKG_MIN_PORTALS=(xdg-desktop-portal xdg-desktop-portal-hyprland xdg-desktop-port
 PKG_MIN_TERM=(foot zsh zsh-autosuggestions zsh-syntax-highlighting zsh-completions)
 PKG_MIN_AUDIO=(pipewire pipewire-pulse pipewire-alsa wireplumber)
 PKG_MIN_SYS=(wl-clipboard xdg-utils playerctl networkmanager bluez bluez-utils btop)
-PKG_MIN_FONTS=(ttf-cascadia-code-nerd noto-fonts-cjk adwaita-cursors lua)
+PKG_MIN_FONTS=(ttf-cascadia-code-nerd inter-font noto-fonts-cjk adwaita-cursors lua)
 
 MINIMAL_PACKAGES=(
     "${PKG_MIN_DESKTOP[@]}"

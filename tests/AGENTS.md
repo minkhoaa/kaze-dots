@@ -48,6 +48,18 @@
 - Repeat the cold gate with `--wallpaper` for the 80 MiB shell limit. It stages a 1920×1080
   image plus one enabled test plugin before boot; check residency only after the cold sample.
 
+## Fast UI dev loop (not for T0 budgets)
+
+| Tier | Command | Purpose |
+| --- | --- | --- |
+| CPU PNGs | `(cd kaze-shell && cargo run --release -p kaze-cli --example ui_snap --frozen)` | Render all `SurfaceSpec` fixtures to `/tmp/kaze-snap` (0 VM) |
+| Nested | `scripts/dev-nested.sh [--headless]` | Isolated nested Hyprland for live blur, springs & `grim` |
+| Warm VM | `scripts/dev-vm-warm.sh up\|push\|msg\|shot\|down` | Keep 1 disposable CoW overlay warm for ~2s binary pushes |
+
+## Manual installer testing
+
+Run [new-test-vm.sh](../scripts/new-test-vm.sh) from the host to open a fresh Arch guest using `arch-base.qcow2`, `seed.iso` and `bench_id_ed25519` from `${KAZE_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/shell-bench-vm}` (private 25 GiB CoW disk, own EFI vars, `xorriso` cloud-init seed). Sign in as `bench`/`bench`, run `install` in Bash for bootstrap from `main`, and shut down before reopening or deleting its directory.
+
 ## Blind verification
 
 - Exclude `tests/blind_all` from public guest staging.

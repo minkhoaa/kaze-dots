@@ -140,7 +140,7 @@ impl Default for LockWorkerConfig {
             username: current_username(),
             real_name: String::new(),
             avatar_path: None,
-            font: "CaskaydiaCove Nerd Font".to_string(),
+            font: "Rubik".to_string(),
             sans_font: "Rubik".to_string(),
             clock_font: "Rubik".to_string(),
             font_scale: 1.0,

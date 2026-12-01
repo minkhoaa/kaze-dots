@@ -5,6 +5,7 @@ VMDIR="${KAZE_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/shell-bench-vm}"
 HEADLESS=false
 QMP=false
 DUAL_MONITOR=false
+SEED_ISO=
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -28,9 +29,17 @@ while [ "$#" -gt 0 ]; do
             VMDIR="$2"
             shift 2
             ;;
+        --seed-iso)
+            if [ "$#" -lt 2 ] || [ ! -f "$2" ]; then
+                echo "launch-vm.sh: --seed-iso requires an existing ISO file" >&2
+                exit 2
+            fi
+            SEED_ISO="$2"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: $0 [--headless] [--dual-monitor] [--vm-dir <path>] [--qmp]"
-            echo "Launches the isolated Arch KVM VM pinned to Intel iGPU (no seed.iso, virtio-vga-gl 1920x1080)."
+            echo "Usage: $0 [--headless] [--dual-monitor] [--vm-dir <path>] [--qmp] [--seed-iso <path>]"
+            echo "Launches an isolated Arch KVM VM pinned to Intel iGPU (virtio-vga-gl 1920x1080)."
             exit 0
             ;;
         *)
@@ -117,6 +126,10 @@ QEMU_ARGS=(
     -serial "file:$VMDIR/serial.log"
     -pidfile "$VMDIR/vm.pid"
 )
+
+if [ -n "$SEED_ISO" ]; then
+    QEMU_ARGS+=(-cdrom "$SEED_ISO")
+fi
 
 if [ "$QMP" = true ]; then
     # Local input injection is only exposed in a private, disposable VM directory.

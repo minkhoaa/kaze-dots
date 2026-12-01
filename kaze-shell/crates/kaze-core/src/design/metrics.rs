@@ -217,6 +217,7 @@ pub enum TypeRole {
     Caption,
     Micro,
     MonoTabular,
+    Clock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -234,16 +235,17 @@ pub struct TypeTokens;
 impl TypeTokens {
     pub const fn style(self, role: TypeRole) -> TypeStyle {
         let (size, line, weight, tracking, digits) = match role {
-            TypeRole::DisplayXl => (64.0, 72.0, 500, 0.0, true),
-            TypeRole::DisplaySm => (32.0, 40.0, 500, 0.0, true),
+            TypeRole::DisplayXl => (64.0, 72.0, 500, -0.5, true),
+            TypeRole::DisplaySm => (30.0, 38.0, 500, -0.25, true),
             TypeRole::TitleLg => (20.0, 28.0, 600, -0.20, false),
-            TypeRole::TitleMd => (16.0, 24.0, 600, -0.10, false),
-            TypeRole::BodyMd => (14.0, 20.0, 500, 0.0, false),
+            TypeRole::TitleMd => (15.0, 22.0, 600, -0.10, false),
+            TypeRole::BodyMd => (13.5, 20.0, 400, 0.0, false),
             TypeRole::LabelMd => (13.0, 18.0, 500, 0.0, false),
-            TypeRole::LabelSm => (12.0, 16.0, 500, 0.0, false),
-            TypeRole::Caption => (11.0, 16.0, 500, 0.10, false),
-            TypeRole::Micro => (10.0, 12.0, 500, 0.15, false),
-            TypeRole::MonoTabular => (12.0, 16.0, 500, 0.0, true),
+            TypeRole::LabelSm => (12.0, 16.0, 500, 0.05, false),
+            TypeRole::Caption => (11.5, 16.0, 400, 0.10, false),
+            TypeRole::Micro => (10.5, 14.0, 600, 0.35, false),
+            TypeRole::MonoTabular => (12.5, 16.0, 500, 0.0, true),
+            TypeRole::Clock => (13.5, 18.0, 700, 0.0, true),
         };
         TypeStyle {
             size_px: LogicalPx(size),
@@ -275,6 +277,7 @@ pub struct ElevationStyle {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ElevationTokens {
     styles: [ElevationStyle; 4],
+    blur_enabled: bool,
 }
 
 impl ElevationTokens {
@@ -285,35 +288,55 @@ impl ElevationTokens {
         overrides: &DesignOverrides,
     ) -> Self {
         let backgrounds = [
-            BackgroundRole::Base,
+            BackgroundRole::Bar,
             BackgroundRole::Panel,
             BackgroundRole::Popover,
             BackgroundRole::Modal,
         ];
         let specular = match mode {
-            ThemeMode::Dark => [Alpha::CLEAR, Alpha::A04, Alpha::A06, Alpha::A08],
+            ThemeMode::Dark => [Alpha::CLEAR, Alpha::A06, Alpha::A06, Alpha::A06],
             ThemeMode::Light => [Alpha::CLEAR; 4],
         };
-        let blur = if geometry.permits_blur && !high_contrast {
+        let blur_enabled = geometry.permits_blur && !high_contrast;
+        let blur = if blur_enabled {
             overrides.blur_opacity()
         } else {
             Alpha::OPAQUE
         };
         Self {
+            blur_enabled,
             styles: std::array::from_fn(|idx| ElevationStyle {
                 background: backgrounds[idx],
                 border_width: if idx == 0 {
-                    DevicePx(0)
+                    geometry.bar_border
                 } else {
                     geometry.overlay_border
                 },
                 specular: specular[idx],
-                blur_opacity: if idx == ElevationLevel::Level2 as usize {
+                blur_opacity: if idx < ElevationLevel::Level3 as usize {
                     blur
                 } else {
                     Alpha::OPAQUE
                 },
             }),
+        }
+    }
+
+    pub const fn opacity(self, level: ElevationLevel, configured: Option<f32>) -> f32 {
+        if self.blur_enabled && !matches!(level, ElevationLevel::Level3) {
+            match configured {
+                Some(opacity) => opacity,
+                None => self.style(level).blur_opacity.0,
+            }
+        } else {
+            1.0
+        }
+    }
+
+    pub(super) fn disable_blur(&mut self) {
+        self.blur_enabled = false;
+        for style in &mut self.styles {
+            style.blur_opacity = Alpha::OPAQUE;
         }
     }
 

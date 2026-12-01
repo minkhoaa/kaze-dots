@@ -145,7 +145,9 @@ test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini val
     assert_contains(kshell_src, "[dock]\nenabled = false\n", "dock disabled")
     assert_contains(kshell_src, 'position = "left"\n', "vertical sidebar default")
     assert_contains(kshell_src, "thickness = 42\n", "42px sidebar")
-    assert_contains(kshell_src, "corner_radius = 0.0\n", "square rail corners")
+    local bar_src = assert(kshell_src:match("%[bar%]\n(.-)\n%["))
+    assert_contains(bar_src, "corner_radius = 18.0\nborder_width = 1.0\nbackground_opacity = 0.90\n", "polished bar chrome")
+    assert_contains(bar_src, 'font = "Rubik"\n', "bar sans font")
     assert_contains(kshell_src, 'left_click_cmd = ["kaze-display", "--menu"]\n', "display widget left click wired")
 
     local foot_src = assert(fs.read_file(repo_dir .. "/config/foot/foot.ini"))

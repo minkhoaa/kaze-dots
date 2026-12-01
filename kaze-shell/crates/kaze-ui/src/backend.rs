@@ -2569,15 +2569,12 @@ fn collect_surface_cache_refs(
         match cmd {
             PaintCmd::RichText { .. }
             | PaintCmd::TextInputField { .. }
-            | PaintCmd::Design(DesignPaint::Input(_)) => {
+            | PaintCmd::Design(DesignPaint::Input(_) | DesignPaint::Text { .. }) => {
                 *rich_text_active = true;
             }
             PaintCmd::UiText {
                 text, max_lines, ..
-            }
-            | PaintCmd::Design(DesignPaint::Text {
-                text, max_lines, ..
-            }) if !render::ui_text_fast(text, *max_lines) => {
+            } if !render::ui_text_fast(text, *max_lines) => {
                 *rich_text_active = true;
             }
             PaintCmd::ThemeIcon { name, .. } => {

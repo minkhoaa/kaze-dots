@@ -76,6 +76,12 @@
   disabled. CLI, Lock and Greeter explicitly enable `backend`. Keep baseline text ASCII fast and numbers tabular. Rich text stays
   lazy, with bounded shaped-layout and glyph caches. [Material Symbols](crates/kaze-ui/src/icons.rs)
   are embedded and parsed on demand, not loaded via icon fonts or the network.
+- Keep bar and panel shells below tonal cards in both modes. Apply Island glass only to
+  compositor-blurred layers and use opaque chrome for high contrast, embedded panels and
+  authentication. Read Hyprland blur state on connection, preset changes and config reloads.
+  Floating and notch Island chrome share elevation, opacity and one-device-pixel borders.
+  [Elevation and color tokens](crates/kaze-core/src/design/metrics.rs) ·
+  [Frame primitives](crates/kaze-ui/src/primitives.rs)
 - [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.
   Normalize SHM row order and transform at the UI boundary. Use the panel mode to recognize exact
   already-upright quarter turns; use fresh Hyprland transform and scale when available.

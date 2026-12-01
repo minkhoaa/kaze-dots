@@ -15,13 +15,13 @@ use widgets::{
 
 use kaze_core::compositor::{CompositorKind, WmAction};
 use kaze_core::design::{
-    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, DesignTokens,
-    ElevationLevel, ForegroundRole, IconSize, LogicalPx, TypeRole, HAIRLINE, MARK_CONTRAST,
-    STATUS_DOT, TEXT_CONTRAST,
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, DesignTokens, ElevationLevel,
+    ForegroundRole, LogicalPx, TypeRole, HAIRLINE, MARK_CONTRAST, STATUS_DOT, TEXT_CONTRAST,
 };
 use kaze_core::{CornerRadii, IconKind};
 use kaze_ui::primitives::{
-    draw_frame, draw_hairline, draw_icon, draw_status_dot, draw_surface_frame, draw_text,
+    draw_frame, draw_hairline, draw_icon, draw_panel_frame, draw_status_dot, draw_surface_frame,
+    draw_text, fill_rect, panel_background,
 };
 
 const GHOST_PEEK_TIMER_ID: &str = "bar:ghost-peek-hide";
@@ -467,7 +467,7 @@ impl BarExtension {
             let layer = resolve_bar_layer(
                 bar.layer,
                 bar.style == LayoutPreset::Ghost && self.ghost_peeking,
-                menu_open_for_bar || state.cc_open || state.tray_menu_open,
+                menu_open_for_bar || state.cc_open || state.tray_menu_open || state.popover_open,
                 state.fullscreen_outputs.contains(&output.name)
                     && self.peeked_outputs.contains(&output.name),
             );
@@ -515,14 +515,11 @@ impl BarExtension {
                         let tint = tokens
                             .color(ColorRole::Border(BorderRole::Control))
                             .with_opacity(spring.value);
-                        draw_frame(
+                        fill_rect(
                             &mut spec.commands,
                             hit.rect,
-                            CornerRadii::uniform(tokens.geometry.control_radius.0),
+                            tokens.geometry.control_radius.0,
                             tint,
-                            Color::TRANSPARENT,
-                            0,
-                            Color::TRANSPARENT,
                         );
                     }
                 }
@@ -768,6 +765,7 @@ impl KazeExtension for BarExtension {
             | SystemEvent::NightLightChanged { .. }
             | SystemEvent::CaffeineChanged(_)
             | SystemEvent::ControlCenterChanged(_)
+            | SystemEvent::PopoverChanged(_)
             | SystemEvent::TrayMenuVisibility(_)
             | SystemEvent::TrayItemsChanged(_)
             | SystemEvent::PowerProfileChanged(_)
@@ -1673,13 +1671,12 @@ fn bar_mark(tokens: &DesignTokens, role: AccentRole) -> Color {
 }
 
 fn bar_background(tokens: &DesignTokens, opacity: f32) -> Color {
-    let opaque = tokens.color(ColorRole::Background(BackgroundRole::Bar));
-    let clear = opaque.with_opacity(opacity);
+    let clear = panel_background(tokens, ElevationLevel::Level0, Some(opacity));
     let foreground = bar_ink(tokens, ForegroundRole::Muted);
     if tokens.foreground_meets_contrast(foreground, clear, TEXT_CONTRAST) {
         clear
     } else {
-        opaque
+        panel_background(tokens, ElevationLevel::Level0, Some(1.0))
     }
 }
 
@@ -1691,22 +1688,14 @@ fn bar_frame(
     fill: Color,
     border: bool,
 ) {
-    draw_frame(
+    draw_panel_frame(
         commands,
+        tokens,
         rect,
-        CornerRadii::uniform(radius),
+        radius,
+        ElevationLevel::Level0,
         fill,
-        if border {
-            tokens.color(ColorRole::Border(BorderRole::Divider))
-        } else {
-            Color::TRANSPARENT
-        },
-        if border {
-            tokens.geometry.bar_border.0
-        } else {
-            0
-        },
-        Color::TRANSPARENT,
+        border,
     );
 }
 
@@ -1720,16 +1709,18 @@ fn widget_frame(
     if slot.fill.a == 0 && slot.stroke.is_none() {
         return;
     }
-    let border = slot
-        .stroke
-        .unwrap_or_else(|| tokens.color(ColorRole::Border(BorderRole::Control)));
+    let border = slot.stroke.or_else(|| {
+        tokens
+            .high_contrast
+            .then(|| tokens.color(ColorRole::Border(BorderRole::Control)))
+    });
     draw_frame(
         commands,
         rect,
         CornerRadii::uniform(radius),
         slot.fill,
-        border,
-        HAIRLINE.0,
+        border.unwrap_or(Color::TRANSPARENT),
+        if border.is_some() { HAIRLINE.0 } else { 0 },
         Color::TRANSPARENT,
     );
 }
@@ -1802,7 +1793,9 @@ fn push_widget_visual(
             } else {
                 TextAlign::Left
             };
-            let role = if slot.tabular {
+            let role = if slot.kind == "clock" {
+                TypeRole::Clock
+            } else if slot.tabular {
                 TypeRole::MonoTabular
             } else {
                 TypeRole::LabelSm
@@ -1821,9 +1814,15 @@ fn push_widget_visual(
     }
 
     if let Some(count) = slot.badge_count.filter(|&count| count > 0) {
-        let radius = tokens.components.metrics(ComponentId::LabelBadge).radius.0;
-        let side = tokens.icons.style(IconSize::Px14).slot.0;
-        let rect = Rect::new(slot_rect.x + slot_rect.w - side, slot_rect.y, side, side);
+        let side = 15.0;
+        let badge_w = if count > 9 { 18.0 } else { side };
+        let radius = side * 0.5;
+        let rect = Rect::new(
+            slot_rect.x + slot_rect.w - badge_w,
+            slot_rect.y,
+            badge_w,
+            side,
+        );
         let fill = tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Fill));
         let ink = tokens.foreground_for(
             ColorRole::Accent(AccentRole::Accent, AccentPart::OnFill),
@@ -1835,15 +1834,7 @@ fn push_widget_visual(
         } else {
             count.to_string()
         };
-        draw_frame(
-            commands,
-            rect,
-            CornerRadii::uniform(radius),
-            fill,
-            Color::TRANSPARENT,
-            0,
-            Color::TRANSPARENT,
-        );
+        fill_rect(commands, rect, radius, fill);
         draw_text(
             commands,
             tokens,
@@ -1931,15 +1922,7 @@ fn workspace_pill(
         .pill(rect)
         .0
         .min(tokens.geometry.control_radius.0);
-    draw_frame(
-        commands,
-        rect,
-        CornerRadii::uniform(radius),
-        fill,
-        Color::TRANSPARENT,
-        0,
-        Color::TRANSPARENT,
-    );
+    fill_rect(commands, rect, radius, fill);
     draw_text(
         commands,
         tokens,
@@ -2207,7 +2190,7 @@ fn build_bar_surface(
             .filter(|_| is_vertical && slot.kind == "clock")
         {
             let rows: Vec<_> = label.split(':').collect();
-            let line = tokens.typography.style(TypeRole::MonoTabular).line_height.0;
+            let line = tokens.typography.style(TypeRole::Clock).line_height.0;
             let row_h = (slot_rect.h / rows.len() as f32).min(line);
             let top = slot_rect.y + (slot_rect.h - rows.len() as f32 * row_h) * 0.5;
             for (i, text) in rows.into_iter().enumerate() {
@@ -2217,7 +2200,7 @@ fn build_bar_surface(
                     Rect::new(slot_rect.x, top + i as f32 * row_h, slot_rect.w, row_h),
                     text,
                     slot.text_color,
-                    TypeRole::MonoTabular,
+                    TypeRole::Clock,
                     TextAlign::Center,
                     1,
                 );
@@ -2326,7 +2309,7 @@ fn build_bar_surface(
         // Center cluster
         let center_y = bh * 0.5;
         if center_slots.is_empty() {
-            let row_h = (15.0 * state.effective_font_scale).clamp(14.0, 19.0);
+            let row_h = (16.0 * state.effective_font_scale).clamp(15.0, 20.0);
             let hh_rect = Rect::new(pad + shift_x, center_y - row_h, cell_w, row_h);
             let mm_rect = Rect::new(pad + shift_x, center_y, cell_w, row_h);
             if let Some(ref mut regs) = input_regions {
@@ -2341,7 +2324,7 @@ fn build_bar_surface(
                 hh_rect,
                 state.clock.format_hh(),
                 on_surface,
-                TypeRole::MonoTabular,
+                TypeRole::Clock,
                 TextAlign::Center,
                 1,
             );
@@ -2351,7 +2334,7 @@ fn build_bar_surface(
                 mm_rect,
                 state.clock.format_mm(),
                 muted,
-                TypeRole::MonoTabular,
+                TypeRole::Clock,
                 TextAlign::Center,
                 1,
             );
@@ -2466,7 +2449,7 @@ fn build_bar_surface(
         // Center cluster
         let center_metrics: Vec<_> = center_slots.iter().map(metrics).collect();
         let center_right = if center_slots.is_empty() {
-            let clock_w = 56.0 * state.effective_font_scale.min(cell_h * 0.92 / 12.0);
+            let clock_w = 60.0 * state.effective_font_scale.min(cell_h * 0.92 / 12.0);
             let clock_rect = Rect::new((bw - clock_w) * 0.5, pad, clock_w, cell_h);
             let pill_pad = pad + bar.border_width;
             if let Some(ref mut regs) = input_regions {
@@ -2480,7 +2463,7 @@ fn build_bar_surface(
                 clock_rect,
                 state.clock.format_hh_mm(),
                 on_surface,
-                TypeRole::MonoTabular,
+                TypeRole::Clock,
                 TextAlign::Center,
                 1,
             );
@@ -2594,8 +2577,7 @@ fn build_island_bar_surface(
 ) -> SurfaceSpec {
     let tokens = &state.design;
     let is_notch = state.config.island.style == kaze_core::IslandStyle::Notch;
-    let bg = tokens.color(ColorRole::Background(BackgroundRole::Bar));
-    let border_color = tokens.color(ColorRole::Border(BorderRole::Divider));
+    let bg = bar_background(tokens, bar.background_opacity);
 
     let bar_h = if is_notch { 30u32 } else { 34u32 };
     let margin_x = if is_notch { 0i32 } else { 10i32 };
@@ -2620,13 +2602,7 @@ fn build_island_bar_surface(
             Rect::new(0.0, 0.0, logical_w, bh),
             tokens.radius.none.0,
             bg,
-            false,
-        );
-        draw_hairline(
-            &mut commands,
-            Rect::new(0.0, bh - 0.5, logical_w, 0.0),
-            false,
-            border_color,
+            true,
         );
     }
 
@@ -2854,7 +2830,7 @@ fn build_swiss_bar_surface(
         clock_rect,
         state.clock.format_hh_mm(),
         on_surface,
-        TypeRole::MonoTabular,
+        TypeRole::Clock,
         TextAlign::Center,
         1,
     );

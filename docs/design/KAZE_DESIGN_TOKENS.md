@@ -10,15 +10,11 @@ Mỗi ô màu định nghĩa `L / C / h` trong OKLCH và kết quả sRGB 8-bit 
 
 | Primitive | Dark | Light |
 | --- | --- | --- |
-| `surface_0` | .145 / .008 / 255 · `#080A0D` | .935 / .008 / 255 · `#E6EAEF` |
-| `surface_1` | .172 / .008 / 255 · `#0E1013` | .945 / .008 / 255 · `#E9EDF2` |
-| `surface_2` | .198 / .008 / 255 · `#131619` | .955 / .007 / 255 · `#EDF0F5` |
-| `surface_3` | .225 / .008 / 255 · `#191C20` | .965 / .006 / 255 · `#F1F4F7` |
-| `surface_4` | .252 / .008 / 255 · `#202226` | .976 / .005 / 255 · `#F5F7FA` |
-| `surface_5` | .278 / .008 / 255 · `#26292C` | .986 / .003 / 255 · `#F9FAFC` |
-| `surface_6` | .305 / .008 / 255 · `#2C2F33` | .995 / .001 / 255 · `#FDFDFE` |
-| `field_recess` | `surface_0` | .905 / .009 / 255 · `#DCE0E6` |
-| `track_recess` | `surface_0` | .875 / .010 / 255 · `#D1D6DC` |
+| `surface_0` | .135 / .008 / 255 · `#06080B` | .920 / .008 / 255 · `#E1E5EA` |
+| `surface_1` | .170 / .008 / 255 · `#0D1013` | .955 / .007 / 255 · `#EDF0F5` |
+| `surface_2` | .215 / .008 / 255 · `#171A1D` | .985 / .005 / 255 · `#F8FAFD` |
+| `surface_3` | .235 / .008 / 255 · `#1C1E22` | .995 / .003 / 255 · `#FCFDFF` |
+| `root` | .145 / .008 / 255 · `#080A0D` | .935 / .008 / 255 · `#E6EAEF` |
 | `ink_1` | .950 / .006 / 255 · `#ECEFF2` | .240 / .010 / 255 · `#1C2024` |
 | `ink_2` | .820 / .008 / 255 · `#C1C4C9` | .320 / .012 / 255 · `#2F3339` |
 | `ink_3` | .720 / .008 / 255 · `#A1A5AA` | .420 / .012 / 255 · `#494D54` |
@@ -37,11 +33,11 @@ Mỗi ô màu định nghĩa `L / C / h` trong OKLCH và kết quả sRGB 8-bit 
 | `danger_ink` | .755 / .138 / 30 · `#FB8C7A` | .453 / .135 / 28 · `#922F28` |
 | `danger_fill` | .667 / .151 / 29 · `#E26B5C` | .445 / .146 / 28 · `#942720` |
 
-Dark tăng L từng bậc .026–.027 với C = .008. Light tăng L .009–.011, từ .935 đến .995. Light đặt rãnh input và track thấp hơn ngay cả nền `surface_0` lần lượt .030 và .060 theo L.
+Rãnh input và track dùng cùng tone thấp nhất. Bar và modal tinh chỉnh L quanh bậc tương ứng để giữ độ nổi tương đối. [Bảng màu triển khai](../../kaze-shell/crates/kaze-core/src/design/colors.rs)
 
-Các đầu mút dùng trong công thức là `white = #FFFFFF`, `black = #000000`, `clear = #00000000`, `opaque = 1.00`. Thang alpha `alpha_04 / 06 / 08 / 12 / 16 / 24 / 40 / 65 / 88` tương ứng `.04 / .06 / .08 / .12 / .16 / .24 / .40 / .65 / .88`. `opacity.blur_min = .92` là giới hạn riêng cho vỏ panel có compositor blur.
+Các đầu mút dùng trong công thức là `white = #FFFFFF`, `black = #000000`, `clear = #00000000`, `opaque = 1.00`. Thang alpha `alpha_04 / 06 / 08 / 12 / 16 / 24 / 40 / 65 / 88` tương ứng `.04 / .06 / .08 / .12 / .16 / .24 / .40 / .65 / .88`. `opacity.blur_min = .88` và giá trị mặc định là .90 khi compositor blur khả dụng.
 
-**Wallpaper và theme.** Dùng seed từ đường dẫn palette hiện có khi wallpaper, theme hoặc mode thay đổi. Khi `C_seed < .020` hoặc thiếu seed hợp lệ, dùng bảng mặc định. Giữ hue seed cho hai role accent và dùng `gain = .65` với wallpaper, `1.0` với theme tĩnh. Tính `C_accent_ink = clamp(gain × C_seed, .045, max_chroma)` và `C_accent_fill = clamp(gain × C_seed + .010, .045, max_chroma)`, với `max_chroma = .100` mặc định. Mỗi role giữ L riêng theo mode. Nền trung tính giữ L và thứ tự, dịch hue 15% về phía seed theo cung ngắn nhất, tối đa ±12°. Giữ C từ bảng cho từng bậc, chỉ giảm thêm nếu cần giữ gamut hoặc tương phản. Màu trạng thái giữ hue riêng của từng ink/fill. Ảnh nền, app icon và pixel người dùng lấy mẫu có đường dữ liệu riêng. Chiếu bảng màu vào snapshot tại điểm đổi theme, giữ hợp đồng theme export. [Material palette hiện tại](../../kaze-shell/crates/kaze-core/src/theme/material.rs)
+**Wallpaper và theme.** Dùng seed từ đường dẫn palette hiện có khi wallpaper, theme hoặc mode thay đổi. Khi `C_seed < .020` hoặc thiếu seed hợp lệ, dùng bảng mặc định. Giữ hue seed cho hai role accent và dùng `gain = .65` với wallpaper, `1.0` với theme tĩnh. Tính `C_accent_ink = clamp(gain × C_seed, .045, max_chroma)` và `C_accent_fill = clamp(gain × C_seed + .010, .045, max_chroma)`, với `max_chroma = .100` mặc định. Mỗi role giữ L riêng theo mode. Nền trung tính giữ L và thứ tự, lấy hue của seed với C = .012 rồi giảm C nếu cần giữ gamut. Màu trạng thái giữ hue riêng của từng ink/fill. Ảnh nền, app icon và pixel người dùng lấy mẫu có đường dữ liệu riêng. Chiếu bảng màu vào snapshot tại điểm đổi theme, giữ hợp đồng theme export. [Material palette hiện tại](../../kaze-shell/crates/kaze-core/src/theme/material.rs)
 
 ### Khoảng cách và hình
 
@@ -76,9 +72,9 @@ Dùng sans UI từ chuỗi face hiện có và giữ config font tương thích.
 | `micro` | 10 | 12 | 500 | .15 | không |
 | `mono_tabular` | 12 | 16 | 500 | 0 | có |
 
-Với CaskaydiaCove tĩnh, số tabular ở weight 500 dùng face SemiBold có sẵn. Đường ASCII và Unicode tra cùng họ font.
+Bar và UI mặc định dùng Rubik. Chế độ số tabular giữ độ rộng nhất quán qua các chữ số.
 
-Tính baseline từ font metrics `top + (line_height - ascent - descent)/2 + ascent`, với ascent và descent là độ dài dương. Hàng lặp dùng chung baseline. Canh giữa tâm quang học của hộp mực icon theo tâm cap-height của nhãn Latin `baseline - cap_height/2`. Khi script thiếu cap-height phù hợp, dùng tâm run đã shape. Token nudge cho từng glyph ở §4 quyết định tinh chỉnh cuối. Leading nằm ngoài thân chữ. Dành trước bề rộng chuỗi trạng thái dài nhất bằng chính đường đo sẽ vẽ. Dùng số tabular cho đồng hồ/giây, ngày dạng số, %, timer, băng thông, nhiệt độ và cột giá trị. Dấu phân cách và đơn vị dùng bề rộng đã đo cố định theo format. Giữ chữ tiêu đề một dòng ở cạnh và row compact, nội dung toast tối đa hai dòng trong chế độ collapsed, mở rộng theo khả năng sẵn có. Ưu tiên tiêu đề rồi hành động chính, cấp phần còn lại cho metadata. Ellipsis ở biên grapheme tại visual end, theo hướng văn bản, và dùng cùng phép đo với paint. Giữ Unicode, BiDi, shaping và fallback font trên đường rich.
+Canh giữa tâm cap-height của font với tâm slot icon trên đường ASCII. Đường rich text đặt baseline theo metric của run đã shape. Cấp chiều cao theo `line_height` và dùng đúng cỡ chữ token trừ khi khung thấp hơn bản thân cỡ chữ. Dành trước bề rộng chuỗi trạng thái dài nhất bằng chính đường đo sẽ vẽ. Dùng số tabular cho đồng hồ/giây, ngày dạng số, %, timer, băng thông, nhiệt độ và cột giá trị. Dấu phân cách và đơn vị dùng bề rộng đã đo cố định theo format. Giữ chữ tiêu đề một dòng ở cạnh và row compact, nội dung toast tối đa hai dòng trong chế độ collapsed, mở rộng theo khả năng sẵn có. Ưu tiên tiêu đề rồi hành động chính, cấp phần còn lại cho metadata. Ellipsis ở biên grapheme tại visual end, theo hướng văn bản, và dùng cùng phép đo với paint. Giữ Unicode, BiDi, shaping và fallback font trên đường rich.
 
 ### Chuyển động
 
@@ -97,15 +93,15 @@ Mỗi frame tiến tối đa 33 ms với bốn substep theo solver hiện tại.
 
 | Namespace | Ánh xạ |
 | --- | --- |
-| `bg.base / bar / panel / card / popover / modal / top` | `surface_0 / 1 / 2 / 3 / 4 / 5 / 6` |
-| `bg.inset / track / scrim / image_well` | `field_recess / track_recess / black × alpha_40 / surface_1`. Inset và track nằm dưới `bg.bar` trong cả hai mode. |
+| `bg.base / bar / panel / card / popover / modal / top` | `root / 1 (Dark .165) / 1 / 2 / 3 / 2 (Dark .205, Light .980) / 3` |
+| `bg.inset / track / scrim / image_well` | `surface_0 / surface_0 / black × alpha_40 / bg.bar`. Inset và track nằm dưới `bg.bar` trong cả hai mode. |
 | `fg.primary / secondary / muted / disabled` | `ink_1 / ink_2 / ink_3 / ink_inactive` |
 | `fg.on_dark / on_light` | `ink_on_dark / ink_on_light`, foreground theo độ sáng của fill. |
-| `border.decorative / divider / control` | Dark `white`, Light `black`. Dùng `alpha_12` cho decorative, `alpha_16` cho divider và hairline của control ở Rest. |
-| `border.control_emphasis / focus` | `ink_edge / accent.focus`, resolve trên nền kề. Viền control đậm xuất hiện khi Hover/Pressed, khi input cần đường ranh rõ và dưới `high_contrast`. Khi focus, ring riêng là dấu hiệu chính. |
-| `border.specular.{level_1,level_2,level_3}` | Dark `white × alpha_04 / 06 / 08`, Light `clear`. Mép trên thay thế đoạn viền trên tương ứng, composite một lần lên fill. |
-| `accent.ink / mark / fill / on_fill / focus / tint` | `accent_ink` cho ink/mark/focus, `accent_fill` cho nền solid, `accent_ink × alpha_08` cho tint. On-fill mặc định dùng `fg.on_light` ở Dark và `fg.on_dark` ở Light. |
-| `state.{info,success,warning,danger}.{ink,mark,fill,on_fill,tint}` | Mỗi role lấy ink/mark từ `<state>_ink`, solid từ `<state>_fill`, tint từ `<state>_ink × alpha_08`. On-fill dùng cùng quy tắc với accent, riêng Light warning dùng `fg.on_light` trên nền hổ phách. Chọn một on-fill cho cả Rest/Hover/Pressed. Trạng thái luôn có dấu trực tiếp bằng chữ, icon hoặc vị trí. |
+| `border.decorative / divider / control` | Decorative dùng trắng 8% ở Dark và đen 9% ở Light. Divider và control dùng alpha 16%. |
+| `border.control_emphasis / focus` | `ink_edge / accent.focus`, resolve trên nền kề. Viền control đậm hỗ trợ `high_contrast`. Input Rest dùng viền decorative, focus bàn phím dùng ring accent. |
+| `border.specular.{level_1,level_2,level_3}` | Dark `white × alpha_06`, Light `clear`. Highlight có hai đầu mờ, nằm một hàng pixel bên trong viền trên. Viền chạy liên tục quanh chu vi. |
+| `accent.ink / mark / fill / on_fill / focus / tint` | `accent_ink` cho ink/mark/focus, `accent_fill` cho nền solid, `accent_ink × alpha_12` cho tint mặc định. On-fill mặc định dùng `fg.on_light` ở Dark và `fg.on_dark` ở Light. |
+| `state.{info,success,warning,danger}.{ink,mark,fill,on_fill,tint}` | Mỗi role lấy ink/mark từ `<state>_ink`, solid từ `<state>_fill`, tint từ `<state>_ink × alpha_12`. On-fill dùng cùng quy tắc với accent, riêng Light warning dùng `fg.on_light` trên nền hổ phách. Chọn một on-fill cho cả Rest/Hover/Pressed. Trạng thái luôn có dấu trực tiếp bằng chữ, icon hoặc vị trí. |
 | `data.line / fill / axis / marker` | `accent.mark / accent.mark × alpha_16 / border.divider / fg.primary`. Series bổ sung dùng `state.*.mark` kèm hình marker hoặc nhãn khác nhau. |
 | `text.caret / selection / preedit / placeholder` | `fg.primary / accent.tint / accent.mark / fg.muted`. Selection có foreground resolve trên tint, preedit thêm gạch dưới hairline và caret rõ. |
 | `capture.chrome / crop_scrim / selection_fill / guides / handle` | `bg.modal / black × alpha_65 / white × alpha_08 / fg.primary / accent.mark`. Trên pixel tuỳ ý, guide và handle có viền đối cực trắng/đen. |
@@ -116,32 +112,20 @@ Mỗi frame tiến tối đa 33 ms với bốn substep theo solver hiện tại.
 
 | Token | Fill | Viền ngoài | Specular | Nền và blur |
 | --- | --- | --- | --- | --- |
-| `level_0` | `bg.base` hoặc `bg.bar` | `line.none` hoặc `border.divider` ở đường phân khu | 0 | 1.00, compositor blur off |
-| `level_1` | `bg.panel` cho vỏ, `bg.card` cho raised control | `border.decorative` cho vỏ, `border.control` cho control tonal | Dark 4% trên vỏ nhô | 1.00 |
-| `level_2` | `bg.popover` | `line.hairline` với `border.decorative` | Dark 6% | 1.00, Island blur opt-in .92 khi cặp màu qua gate |
-| `level_3` | `bg.modal` với `bg.scrim` khi surface hiện có che nền | `line.hairline` với `border.decorative` | Dark 8% | 1.00 cho khối nội dung; compositor blur off |
+| `level_0` | `bg.bar` | Hairline decorative | 0 | .90 mặc định khi Island có compositor blur |
+| `level_1` | `bg.panel` cho vỏ, `bg.card` cho raised control | Hairline decorative trên vỏ | Dark 6% | .90 mặc định khi Island có compositor blur |
+| `level_2` | `bg.popover` | Hairline decorative | Dark 6% | .90 mặc định cho layer nổi khi Island có compositor blur |
+| `level_3` | `bg.modal` với `bg.scrim` khi surface che nền | Hairline decorative | Dark 6% | 1.00 |
 
-`bg.top` dành cho lớp nhỏ cao hơn như tooltip trên popover. Không sinh CPU blur cho vỏ hoặc mỗi app icon. Hiệu ứng blur/pixelate của trình sửa ảnh vẫn làm việc trên dữ liệu ảnh theo thao tác hiện có. Transparency chỉ ở chrome opt-in đã có compositor support. Khi có opacity cài đặt sẵn, resolve theo thứ tự ở §5 và kiểm tra composite cực biên. Nội dung đặt trực tiếp trên hình nền hoặc preview đi vào title plate đặc `bg.modal` khi thiếu nền đã biết. Lock/greeter giữ wallpaper và scrim, auth card đặc. Chữ đồng hồ trên wallpaper có vùng backing tonal đủ bao cả chữ khi scrim không thể bảo đảm tương phản.
+`bg.top` dành cho lớp nhỏ như tooltip trên popover. Bar và Dock đọc `background_opacity` riêng. Các layer khác dùng `design.elevation.blur_opacity`. Omarchy, Swiss và Ghost, chế độ high contrast, panel nhúng và các compositor thiếu blur dùng alpha 1.00. Floating và notch của Island dùng cùng fill, alpha và độ rộng viền. Card và nút tonal trên kính Dark dùng một lớp màu làm sáng nền bên dưới để giữ độ nổi trên wallpaper sáng. Lock và greeter giữ auth card đặc trên scrim. Hiệu ứng blur/pixelate của trình sửa ảnh xử lý dữ liệu ảnh theo thao tác hiện có.
 
 Dock dùng `.88` cho `icon_saturation` mặc định và đọc giá trị được đặt rõ trong cấu hình. `dock.icon_shadow` vẫn được đọc để tương thích cấu hình cũ. Renderer KDS bỏ bóng blur CPU theo từng icon app.
 
 ### Kiểm chứng OKLCH và tương phản
 
-Tính WCAG bằng `(Ymax + .05) / (Ymin + .05)` sau khi gamut-map, chuyển sRGB 8-bit, composite source-over với alpha dạng float và làm tròn kênh RGB sau mỗi bước. Bảng lấy cực tiểu trên các nền đặc mặc định, gồm bảy bậc cùng `bg.inset` và `bg.track`. Với tonal state, áp ΔL `0/.020/.035` theo mode rồi blend ink của accent hoặc từng state ở `0/.08`. Với solid, lấy fill từng role và blend on-fill ở `0/.08/.12`. Số dưới đây là kiểm chứng bảng màu trước các điều chỉnh của resolver và trước compositing với wallpaper. [WCAG 2.2](https://www.w3.org/TR/WCAG22/) · [Non-text Contrast](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html)
+Đo tương phản WCAG sau khi gamut-map, lượng tử hóa sRGB và composite source-over. Tonal state áp ΔL `0/.020/.035` theo mode và dùng tint .12 ở mặc định. Solid blend on-fill ở `0/.08/.12`. [Kiểm thử màu và tương phản](../../kaze-shell/crates/kaze-core/src/design.rs)
 
-| Cặp hoặc nhóm được kiểm | Dark | Light |
-| --- | ---: | ---: |
-| `fg.primary` trên nền đặc mặc định | 11.65:1 | 11.21:1 |
-| `fg.secondary` trên nền đặc mặc định | 7.69:1 | 8.69:1 |
-| `fg.muted` trên nền đặc mặc định | 5.43:1 | 5.81:1 |
-| `accent.ink` và bốn `state.*.ink` trên nền đặc mặc định | 5.85:1 | 4.67:1 |
-| `fg.secondary` trên tonal state trước resolve | 5.63:1 | 6.98:1 |
-| `fg.muted` trên tonal state trước resolve | 3.97:1 | 4.66:1 |
-| `accent.ink` và bốn `state.*.ink` trên tonal state trước resolve | 4.28:1 | 3.75:1 |
-| `border.control_emphasis` trên tonal state trước resolve | 3.28:1 | 3.59:1 |
-| `on_fill` trên accent và state solid qua Rest/Hover/Pressed | 4.90:1 | 4.65:1 |
-
-Chữ hoạt động, kể cả metadata, phải đạt 4.5:1. Icon, focus, dấu trạng thái và biên cần nhận diện phải đạt 3:1 với nền kề. Đo hairline Rest trên bảy bậc cho cực đại 1.67:1 Dark và 1.45:1 Light. Đây là viền trang trí. Dấu nhận diện ở Rest đến từ label, glyph, thumb, range fill hoặc marker tương phản. Với slider hay toggle kiểm cả giá trị 0 và Off. Track có đầu mút nhận diện riêng khi cần hiểu phạm vi. Với warning solid Light, label hoặc glyph dùng on-fill đậm để nhận diện control và trạng thái.
+Chữ hoạt động, kể cả metadata, phải đạt 4.5:1. Icon, focus, dấu trạng thái và biên cần nhận diện phải đạt 3:1 với nền kề. Dấu nhận diện ở Rest đến từ label, glyph, thumb, range fill hoặc marker tương phản. Với slider hay toggle kiểm cả giá trị 0 và Off. Track có đầu mút nhận diện riêng khi cần hiểu phạm vi. Với warning solid Light, label hoặc glyph dùng on-fill đậm để nhận diện control và trạng thái.
 
 Resolver kiểm ngưỡng trên giá trị chưa làm tròn tỷ lệ. Giữ `ink_3` tại L=.720 trong Dark khi đạt. Nếu một tonal state làm phần chữ thiếu tương phản, tăng độ sáng ink trong Dark hoặc giảm trong Light theo bước .005 đến ứng viên đầu tiên đạt, giữ hue và giảm C nếu cần. Với muted, ưu tiên ứng viên trong khoảng từ `fg.muted` tới `fg.secondary` để giữ phân cấp. Trên 270 tổ hợp tonal mỗi mode trong bảng, mô phỏng bước này cho cực tiểu giữa muted và ink trạng thái là 4.5026:1 Dark và 4.5004:1 Light. Sau đó thử ink cực trắng/đen hoặc dùng backing đặc nếu không có cặp hợp lệ cho toàn vùng. Kiểm nền translucent với underlay đen và trắng, cùng các cặp kề giữa track, thumb, range fill và focus. Halo 1 device px đối cực giữ tương phản tại phần thumb hoặc ring tiếp giáp nền có màu. Khi `high_contrast` bật, bỏ blur, dùng viền chức năng 2 device px, ưu tiên 7:1 cho chữ chính và vẫn giữ ngưỡng tối thiểu 4.5:1 cho chữ, 3:1 cho dấu hiệu chức năng.
 
@@ -152,7 +136,7 @@ Mọi công thức dùng chung `ControlState { hovered, pressed, selected, keybo
 | Semantic | Fill chung | Foreground, hình và dấu |
 | --- | --- | --- |
 | `interactive.rest` | Bề mặt component hoặc transparent trên parent | Tonal elevation và hairline `border.control` nếu có hộp. Input dùng `border.control_emphasis` khi cần ranh giới rõ. |
-| `interactive.hover` | `metric.hover_dl` từ base tương ứng | Giữ nội dung cùng chỗ. Viền của control có hộp dùng `border.control_emphasis`. Solid blend `on_fill × alpha_08` lên fill. |
+| `interactive.hover` | `metric.hover_dl` từ base tương ứng | Giữ nội dung cùng chỗ. Viền hover của control tonal dùng decorative. Solid blend `on_fill × alpha_08` lên fill. |
 | `interactive.pressed` | `metric.pressed_dl` từ base tương ứng | Giữ hit rect và độ rõ viền từ Hover. Solid blend `on_fill × alpha_12` lên fill. |
 | `interactive.selected` | Tint 8% trên base đối với tonal/ghost, giữ solid với variant filled | `accent.mark` hoặc `state.*.mark` kèm check, filled icon, thumb đổi vị trí hoặc vạch chọn. |
 | `interactive.focused` | Giữ fill của state logic | Ring `line.focus` và gap `metric.focus_gap` trong slot đã dành. Nếu bị clip ở viewport, đưa ring vào trong và dùng halo khi cần. |
@@ -208,24 +192,24 @@ Cột hộp lần lượt là `height × min_width`, `pad_x/pad_y`, `icon_size/i
 | Key | Hộp | Rest, typography và dấu hiệu | Công thức |
 | --- | --- | --- | --- |
 | `button.primary` | H × 64, X/auto, 16/G, BR/0 | `accent.fill/on_fill`, `label_md` | solid |
-| `button.secondary` | H × 64, X/auto, 16/G, BR/Rest | `bg.card/fg.primary`, `label_md` | action |
+| `button.secondary` | H × 64, X/auto, 16/G, BR/0 | `bg.card/fg.primary`, `label_md` | action |
 | `button.ghost` | H × 40, X/auto, 16/G, BR/0 | Parent / `fg.primary`, `label_md` | action |
 | `button.icon` | 32 × 32, auto/auto, 16 hoặc 18/—, BR/0 | Parent / `fg.secondary`, nhãn tooltip theo owner | action |
 | `button.icon_compact` | 24 × 24, auto/auto, 12 hoặc 14/—, XS/0 | Parent / `fg.primary`, tooltip ở các nơi đã có | action |
 | `button.pill` | 32 × 40, 10/auto, 16/6, pill/0 | `bg.card/fg.primary`, `label_sm`; selected có check 12 | choice |
 | `button.danger` | H × 80, X/auto, 16/G, BR/Rest | `label_md`, `state.danger.ink` trên ghost. Chỉ pha armed của action 2 bước dùng `state.danger.fill/on_fill` và nhãn xác nhận rõ. | action / solid khi armed |
-| `toggle` | 24 × 40 cho hit, track 20 × 36, 2/2 quanh thumb 16, —, pill/Rest | Off `bg.track/border.control` + thumb `fg.secondary`; On track `accent.fill` + thumb `accent.on_fill` di chuyển 16. Label ngoài hộp `label_md` gap G. Checkbox/menu dùng glyph ô vuông rỗng hoặc check 12 trong ô 16 theo state. | choice |
-| `slider` | 24 × 96, 6/auto, 16/G nếu có label ngoài, pill/Rest track | Track 4 `bg.track` với viền dịu. Range fill dùng `accent.mark` hoặc role trạng thái, thumb 12 dùng `fg.primary` + halo nếu cần. Khi cần định vị hai đầu, thêm marker 1 device px dùng `fg.secondary`. `mono_tabular` cho số. Thumb center kẹp vào phần track khả dụng. | editor |
-| `input.text` | H × 120, X/auto, 16/G nếu có, BR/C | `bg.inset`, `body_md/fg.primary`, placeholder `text.placeholder`. Error đổi border và có dòng `caption/state.danger.ink`. Password giữ masking, caret riêng; preedit theo contract input. | editor |
-| `input.search` | 40 × 160, X/auto, 16/G, BR/C | Kế thừa input với icon search leading, hint `label_sm` khi rỗng, clear dùng icon compact ở nơi đã có. | editor |
+| `toggle` | 24 × 40 cho hit, track 20 × 36, 2/2 quanh thumb 16, —, pill/0 | Off `bg.track` + thumb `fg.secondary`; On track `accent.fill` + thumb `accent.on_fill` di chuyển 16. Label ngoài hộp `label_md` gap G. Checkbox/menu dùng glyph ô vuông rỗng hoặc check 12 trong ô 16 theo state. | choice |
+| `slider` | 24 × 96, 6/auto, 16/G nếu có label ngoài, pill/0 track | Track 4 `bg.track`. Range fill dùng `accent.mark` hoặc role trạng thái, thumb 12 dùng `fg.primary` + halo nếu cần. Khi cần định vị hai đầu, thêm marker 1 device px dùng `fg.secondary`. `mono_tabular` cho số. Thumb center kẹp vào phần track khả dụng. | editor |
+| `input.text` | H × 120, X/auto, 16/G nếu có, BR/D | `bg.inset`, `body_md/fg.primary`, placeholder `text.placeholder`. Error đổi border và có dòng `caption/state.danger.ink`. Password giữ masking, caret riêng; preedit theo contract input. | editor |
+| `input.search` | 40 × 160, X/auto, 16/G, BR/D | Kế thừa input với icon search leading, hint `label_sm` khi rỗng, clear dùng icon compact ở nơi đã có. | editor |
 | `badge.label` | 20 × 20, 6/auto, 12/4 nếu có, pill/D | `micro` hoặc `mono_tabular` cho count. `bg.card/fg.secondary` hay `state.*.tint/ink`, giữ min 24 nếu bấm được. | static / choice khi điều khiển |
 | `badge.dot` | 4 × 4, 0/0, —, pill/0 | `accent.mark` hoặc `state.*.mark` với `label_sm`/icon lân cận, hit lấy từ owner. | static |
-| `progress` | track 4 × 48, 0/0, —, pill/Rest | `bg.track`, `accent.mark` hoặc `state.*.mark`, value `mono_tabular` nếu có. `progress.expiry` dải 2 logical px khi toast có expiry. | static |
+| `progress` | track 4 × 48, 0/0, —, pill/0 | `bg.track`, `accent.mark` hoặc `state.*.mark`, value `mono_tabular` nếu có. `progress.expiry` dải 2 logical px khi toast có expiry. | static |
 | `hairline` | 1 device px × fill, 0/0, —, none/0 | Màu `border.divider`, dùng `border.control_emphasis` khi chính nét là dấu chức năng, đảo trục với divider dọc. | static |
 | `tooltip` | fit ≥ 24 × fit ≥ 24, 8/4, 12/4 nếu có, SM/D | `bg.top/fg.primary`, `caption`, cách owner 6, width cap 224, đảo phía khi sát mép. Hộp tĩnh, mở/đóng theo trigger hiện có bằng `spring_snappy`. | transient |
 | `scrollbar` | viewport × 24 hit, track 4, 0/0, —, pill/Rest | `bg.track`, thumb `fg.secondary` dài tối thiểu 24, công thức theo visible/total. Áp ở nơi có affordance scroll hiện hữu hoặc cấu hình, các view chỉ slice dữ liệu dùng recipe latent. | editor |
-| `list_row` | R × 96, X/auto, 18/G, BR/0 | Parent / `label_md/fg.primary`, metadata `caption/fg.muted`, value `mono_tabular`, check/vạch khi chọn. Dòng hai dùng `row.detail_h = max(R, 44)`. | choice |
-| `card` / `tile.quick` | fit ≥ 40 × 80 / 56 × 88, G/G, 20/G, CR/D hoặc CR/Rest | `bg.card`, `title_md/fg.primary`, `caption/fg.muted`. Quick tile chọn có icon dấu và nhãn, nút phụ có target riêng. | static / choice |
+| `list_row` | R × 96, X/auto, 18/G, BR/0 | Parent / `label_md/fg.primary`, metadata `caption/fg.muted`, value `mono_tabular`. Hàng được chọn có nền tint và pill 3 logical px ở mép trái. Dòng hai dùng `row.detail_h = max(R, 44)`. | choice |
+| `card` / `tile.quick` | fit ≥ 40 × 80 / 56 × 88, G/G, 20/G, CR/0 | `bg.card`, `title_md/fg.primary`, `caption/fg.muted`. Quick tile chọn có icon dấu và nhãn, nút phụ có target riêng. | static / choice |
 | `context_menu` / `popover` | fit ≥ 40 × 144, 8/8, theo row, PR/L2 | Vỏ `bg.popover`; header `label_sm/fg.secondary`, nhóm cách G và hairline. Row `list_row`, biểu tượng menu 16, accelerator `caption`. Anchor offset 4 trừ offset config, clamp theo output. | transient |
 | `nav.tab` / `nav.sidebar` | 32 × 40 / R × 44, X/auto, 16/G, BR/0 | `label_sm` hoặc `label_md`; dấu chọn 2 device px hoặc check 12, cùng `accent.mark`. Compact icon-only giữ target. | choice |
 | `avatar` | 40 × 40, 0/0, 20/—, pill/D | Clip ảnh hoặc initials `title_md` trên `bg.card`; modal avatar lớn dùng 64 hoặc 72 theo owner. User selector có dấu chọn ngoài. | static / media |
@@ -247,11 +231,11 @@ Khi bảng ghi nhiều ID, mỗi ID là một variant của đối tượng ch�
 | --- | --- | --- |
 | `surface.bar.{top,bottom,left,right}` | Cạnh từ profile/config, thickness profile, chiều dài fill hoặc config, inset 4 dọc cụm và G giữa cụm. L0 `bg.bar`, viền profile. | Section start/center/end, modes solid/segments và rail phụ giữ layout. Bộ công cụ widget dùng `button.icon_compact`, badge, value label, meter, visualizer và tooltip. Pill workspace đang chọn dùng nền accent, chữ tương phản và kích thước lớn hơn trên trục bar. Swiss dạng chữ có dấu chọn riêng. Workspace có cửa sổ dùng nền tonal; clock/date, % pin, tốc độ và audio `mono_tabular`; title/media/exec dùng label một dòng. Network, Bluetooth, volume, mic, battery, brightness, KB layout/lock, compositor/window, recording/share/privacy, tray, night light, caffeine, DND, CC, capture/picker/clipboard, launcher/switcher, power và plugin chọn icon/role theo trạng thái thật. Widget thụ động dùng static. |
 | `surface.window_menu` | Context menu L2 từ widget cửa sổ, width theo `fit` ≥ 144, inset 8, row R. | Fullscreen, Float, Pin và Close theo backend, dùng row/action, danger cho Close và check 12 cho state còn active. |
-| `surface.island.{collapsed,compact,expanded}.{floating,notch}` | Collapsed 168 × 32, compact 264 × 44, expanded max 448 × fit (đảo sang w × h); panel inset 12 và gap 6, header duy trì trục giữa. Vỏ L2, floating pill ở compact; expanded PR và body reflow. Notch flush, hai tai 12, bỏ stroke/specular trên đoạn chạm mép output. | Header clock/activity chips stable, compact OSD/notification/now playing/record/share dùng badge, label, progress và icon. Expanded order media rồi recording/display/hoạt động, artwork 40, chữ `title_md/body_md`; media bố trí 3 nút centered, track slider seekable hoặc progress static, giữ toạ độ nút qua spring. Record timer tabular; record/share dùng semantic mark + nhãn, notification giữ affordance mở hiện có. Anchor không đổi qua morph, hit dùng geometry đã resolve. |
-| `surface.dock` | Thanh dọc/ngang L2, min 48 trên trục ngắn, inset 8, gap 8; app slot 48 với ảnh 40, dùng kích thước từ config khi được đặt. | Pinned/running/active, nhiều instance và fallback title; app button theo media và dấu running/dấu selected. Tooltip theo recipe, menu pin/unpin, New Window, Close và các desktop actions dùng context menu. Giữ reveal/dodge; magnification là transform có giới hạn trong config, không vẽ vượt backing. |
-| `surface.osd.{volume,mic,brightness,keyboard_layout,lock_keys}` | 224 × 48, inset 12/8, icon 20, gap 8, radius 12, L2. | Icon và `label_md`, value `mono_tabular`, level qua progress. Mute icon variant và label; layout/caps/num dùng badge hoặc label. Standalone passive. Đường hấp thụ vào Island dùng cùng role theo compact, riêng keyboard layout standalone. |
-| `surface.notification.{normal,critical,grouped}` | Width 340, h fit, inset 12, gap 8, app icon 24, radius PR, L2. Critical viền chức năng `state.danger.mark` ở leading, cùng bố cục; stack gap 8 ngoài card. | Header app, title `title_md`, body `body_md` tối đa 2 dòng collapsed, nút close icon compact. Default action trên row, action button cách G, count badge cho nhóm; progress expiry khi có. Low/normal giữ mức ưu tiên bằng chữ và cấu trúc hiện có. Critical bỏ expiry. Vỏ transient, controls action, group expander choice. |
-| `surface.launcher.{list,grid,dmenu,calculator,unicode}` | Width 560 giới hạn output, h fit, inset P, L2. Search 40. Row R, grid tile min 96 × 80 có ảnh 32 và label `label_sm`. | Apps, panels, provider/plugin rows, category chips, view toggle, wallpaper tile/thumbnail, calculator formula `body_md` + kết quả `mono_tabular`, dmenu prompt, choice rows, empty/error, key hint/selection. Route `unicode` bao phủ nội dung Unicode và emoji do client đưa vào, qua rich layout và fallback. Stock providers giữ Apps, Calculator, Panels, Wallpaper theo hợp đồng hiện tại. |
+| `surface.island.{collapsed,compact,expanded}.{floating,notch}` | Collapsed 168 × 32, compact 264 × 44, expanded max 448 × fit (đảo sang w × h); panel inset 12 và gap 8, header duy trì trục giữa. Vỏ L1, floating pill ở compact, expanded PR và body reflow. Notch flush, hai tai 12, dùng cùng opacity và viền như floating. | Header clock/activity chips stable, compact OSD/notification/now playing/record/share dùng badge, label, progress và icon. Expanded order media rồi recording/display/hoạt động, artwork 40, chữ `title_md/body_md`; media bố trí 3 nút centered, track slider seekable hoặc progress static, giữ toạ độ nút qua spring. Record timer tabular; record/share dùng semantic mark + nhãn, notification giữ affordance mở hiện có. Anchor không đổi qua morph, hit dùng geometry đã resolve. |
+| `surface.dock` | Thanh dọc/ngang L1, min 48 trên trục ngắn, inset 8, gap 8; app slot 48 với ảnh 40, dùng kích thước từ config khi được đặt. | Pinned/running/active, nhiều instance và fallback title; app button theo media và dấu running/dấu selected. Tooltip theo recipe, menu pin/unpin, New Window, Close và các desktop actions dùng context menu. Giữ reveal/dodge; magnification là transform có giới hạn trong config, không vẽ vượt backing. |
+| `surface.osd.{volume,mic,brightness,keyboard_layout,lock_keys}` | 224 × 48, inset 12/8, icon 20, gap 8, radius 12, L1. | Icon và `label_md`, value `mono_tabular`, level qua progress. Mute icon variant và label; layout/caps/num dùng badge hoặc label. Standalone passive. Đường hấp thụ vào Island dùng cùng role theo compact, riêng keyboard layout standalone. |
+| `surface.notification.{normal,critical,grouped}` | Width 340, h fit, inset 12, gap 8, app icon 24, radius PR, L1. Critical viền chức năng `state.danger.mark` ở leading, cùng bố cục; stack gap 8 ngoài card. | Header app, title `title_md`, body `body_md` tối đa 2 dòng collapsed, nút close icon compact. Default action trên row, action button cách G, count badge cho nhóm; progress expiry khi có. Low/normal giữ mức ưu tiên bằng chữ và cấu trúc hiện có. Critical bỏ expiry. Vỏ transient, controls action, group expander choice. |
+| `surface.launcher.{list,grid,dmenu,calculator,unicode}` | Width 560 giới hạn output, h fit, inset P, L1. Search 40. Row R, grid tile min 96 × 80 có ảnh 32 và label `label_sm`. | Apps, panels, provider/plugin rows, category chips, view toggle, wallpaper tile/thumbnail, calculator formula `body_md` + kết quả `mono_tabular`, dmenu prompt, choice rows, empty/error, key hint/selection. Route `unicode` bao phủ nội dung Unicode và emoji do client đưa vào, qua rich layout và fallback. Stock providers giữ Apps, Calculator, Panels, Wallpaper theo hợp đồng hiện tại. |
 | `surface.clipboard` | Width 560, h fit, P/G, L2, input.search, row R hoặc row detail, thumbnail 48 × 32. | Preview text/image/URI, empty và search zero results, pinned badge/check, age/MIME label, delete/clear/paste/copy/pin theo action hiện có và palette danger. Marker chọn rõ bên cạnh text. Giá trị collection `mono_tabular`. |
 | `surface.switcher.{carousel,grid,compact,icons}` | L3, P/G; preview max 280 từ config tương thích, frame ratio từ source. Tab compact R, icon tile 48 × 48 với icon 32. | Carousel/Grid dùng thumbnail và title plate giữ tương phản. Compact/Icons dùng app icon/fallback, tên ellipsis, active/accent ring và title/filter bất kể thumbnail có sẵn. Search và metadata/hint giữ riêng theo mode. Page indicator dùng recipe latent như ở view chỉ slice. Click/selection/commit theo contract. |
 | `surface.session` | Width 400, h fit, P/S, L3; button grid dùng tile ≥ 88 × 56, icon 20. | Lock, Suspend, Hibernate, Logout, Reboot, Reboot UEFI, PowerOff theo khả năng hiện có. Hai bước dùng cùng vị trí mục tiêu và đổi sang danger armed kèm nhãn. UI cancellation và reason giữ legibility trên nền riêng. |
@@ -261,14 +245,14 @@ Khi bảng ghi nhiều ID, mỗi ID là một variant của đối tượng ch�
 | `surface.capture.annotation` | Toolbar L2, inset 8, gap 4, icon button 32 × 32, tool choice; canvas từ kích thước ảnh nguồn. | Select, Arrow, Rect, Ellipse, Line, Pen, Highlight, Text, Blur, Pixelate, Step, Crop; các action Pad/Fill/Undo/Redo/Copy/Save/Close. Text editor, crop/selection outline, status và số Step tabular. Swatch dữ liệu và stroke người dùng lấy từ tài liệu ảnh, dùng `line.annotation` làm giá trị khởi đầu khi chưa có input. |
 | `surface.capture.loupe` | Plate tối thiểu 120 × 40, swatch 24, inset 8, gap 8, radius SM, L2. | Swatch màu thật + `mono_tabular` cho HEX/RGB/HSL/OKLCH, hint `caption` theo mode hiện hữu. Readback lấy frozen screenshot trước khi chrome được map. |
 | `surface.canvas.{desktop,lockscreen,edit}` | Viewport fill. Widget card inset 12, gap 8, CR/D, dữ liệu position/size theo config. Edit HUD L2, inset 8, gap 4, icon button 32. | Clock `display_sm`, SystemMonitor graph/meter, MediaPlayer ảnh và controls, Weather icon/value, CalendarAgenda date/rows, TodoNote body, Image/Sticker payload, QuickLaunch app parts, HardwareStatus meter/badges. Plugin widget group qua cùng primitives. Edit có layer selector, Done/Cancel, Undo/Redo, add và các action hiện có, selection/lasso, grid, guides, 8 resize handles và rotate handle, feedback choice trên mỗi affordance. |
-| `surface.settings` | Xdg viewport hiện có, P/S, L0 root, sidebar L1 và content card. Sidebar target R, width 176 nếu có chỗ, control H. | Appearance, Wallpaper, Bars, Island, Dock, Canvas, Notifications, Launcher, Display, Idle, Services, System. Sidebar nav, headline, group header/hairline, row/label/description, toggle, slider + value, input, swatches, button, option picker/selection, reset/undo và pending/error. Search, kết quả tìm kiếm và drilldown dùng input.search, row và nav. Focus và scroll phục hồi theo view, responsive reflow trước khi giảm target. |
+| `surface.settings` | Xdg viewport hiện có, P/S, vỏ L1, sidebar và content card. Sidebar target R, width 176 nếu có chỗ, control H. | Appearance, Wallpaper, Bars, Island, Dock, Canvas, Notifications, Launcher, Display, Idle, Services, System. Sidebar nav, headline, group header/hairline, row/label/description, toggle, slider + value, input, swatches, button, option picker/selection, reset/undo và pending/error. Search, kết quả tìm kiếm và drilldown dùng input.search, row và nav. Focus và scroll phục hồi theo view, responsive reflow trước khi giảm target. |
 | `surface.lock` | Mỗi output fill, nền ảnh/scrim, clock `display_xl`; auth card max 384, P/S, L3, avatar 72. Khi thiếu ảnh, mặc định `lockscreen.background_color = "auto"` dùng `bg.base`. Giá trị hex giữ màu nền do người dùng chọn. | Ngày `title_md`, name `title_md`, prompt và password input 40, error/pending/prompt hint, fingerprint state, Caps Lock badge khi có; các auth states dùng chung mapper với greeter, shake theo contract. Lock widget nằm trên cùng wallpaper stack trước auth content. |
 | `surface.greeter` | Fill theo output, chung clock/backing và auth card lock, avatar 72. Selector/action R. | User/session bằng row choice, tên + metadata, password hoặc prompt và trạng thái greetd, fallback initials. Power actions theo khả năng, button recipes của session nếu đủ điều kiện. Auth card repaint từ config public snapshot. |
 | `surface.wallpaper` / `screen_corners` / edge trigger | Artwork full, overview backdrop giữ các biến đổi nguồn; bezels `bg.base` mặc định hoặc config màu user, 12 radius, dùng concave clip. Edge trigger giữ geometry hit hiện tại. | Wallpaper transition từ event, `spring_gentle` chỉ với chrome hiện diện và không thay easing override hiện tại của media. Corners passive. Input-only triggers và hot corners dùng clear, tạo không pixel. |
 
 ### Control Center
 
-`surface.cc` giữ chiều cao mục tiêu 560, vỏ L2, inset/gap P/S/G và title `title_lg`. Width mặc định phụ thuộc mode sidebar. Tính phần nội dung sau khi trừ sidebar và hai lần inset P.
+`surface.cc` giữ chiều cao mục tiêu 560, vỏ L1, inset/gap P/S/G và title `title_lg`. Width mặc định phụ thuộc mode sidebar. Tính phần nội dung sau khi trừ sidebar và hai lần inset P.
 
 | Sidebar | Width panel | Width sidebar | Width nội dung ở P=16 |
 | --- | ---: | ---: | ---: |
@@ -276,7 +260,7 @@ Khi bảng ghi nhiều ID, mỗi ID là một variant của đối tượng ch�
 | `compact` | 504 | 48 | 424 |
 | `none` | 456 | 0 | 424 |
 
-Dùng `min(requested_width, available_output_width)`, với chiều rộng khả dụng tính theo output logical đích sau khi trừ lề 12 mỗi bên. Giữ `control_center.width` người dùng đặt rõ làm requested width. Giá trị 480 từ mặc định phát hành cũ được xử lý qua migration mặc định ở §5. Clamp chiều cao theo output cùng cách. Khi thiếu chỗ, reflow lưới và hàng theo width nội dung, ưu tiên giữ Calendar/Sysmon/Network đọc được và hit tối thiểu 24. Cùng một layout đã resolve cho native tabs, plugin panel, hit-test và slider drag. Header/section giữ baseline, trường auth dùng viền C, menu phụ cấp L2. Danh sách dùng recipe scrollbar latent.
+Dùng `min(requested_width, available_output_width)`, với chiều rộng khả dụng tính theo output logical đích sau khi trừ lề 12 mỗi bên. Giữ `control_center.width` người dùng đặt rõ làm requested width. Giá trị 480 từ mặc định phát hành cũ được xử lý qua migration mặc định ở §5. Clamp chiều cao theo output cùng cách. Khi thiếu chỗ, reflow lưới và hàng theo width nội dung, ưu tiên giữ Calendar/Sysmon/Network đọc được và hit tối thiểu 24. Cùng một layout đã resolve cho native tabs, plugin panel, hit-test và slider drag. Header/section giữ baseline, trường auth dùng viền D ở Rest và ring ở focus, menu phụ cấp L2. Danh sách dùng recipe scrollbar latent.
 
 | Variant | Thành phần và state |
 | --- | --- |
@@ -327,14 +311,14 @@ Pipeline shell dùng `smithay-client-toolkit` và `wl_shm` cho Wayland, `tiny-sk
 - `DesignTokens { colors, space, typography, radius, elevation, motion, icons, semantic, geometry, components }` là snapshot immutable. Dùng enums `TypeRole`, `ColorRole`, `ElevationLevel`, `IconSize`, `ControlPhase`, `ComponentId`, `LayoutPreset`; các field số có newtype `LogicalPx`, `DevicePx`, `Alpha` và thời gian. `ColorTokens` giữ đầu mối raw seed, hai bảng resolved, ramp và metadata contrast. Carry seed RGB tuỳ chọn từ worker trích palette wallpaper, dùng primary của theme tĩnh theo mode làm seed nếu nguồn tĩnh thiếu seed. Legacy `PaletteColors` tiếp tục cho theme export.
 - `ComponentTokens` có các struct field typed cho geometry, recipe, typography, palette role, focus, icon và motion. `ControlState` chứa các cờ ở §2, với pressed có ưu tiên hơn hovered. Builder trả `ControlLayout` gồm visual/content/hit/focus/clip; raster dùng cùng spec và transform. Component không cấp quyền tương tác, focus hay state riêng ngoài logic đang có. Trường bất biến như contrast thresholds, 1 device px hairline và 24 target floor thuộc primitive schema.
 - Đọc cùng transaction với `config.toml` và Settings Layer 2. Resolve mặc định KDS → profile → explicit legacy geometry → explicit `[design]`, so thứ tự layer trước giữa hai dạng override và ưu tiên key mới khi cùng layer. Giữ mặc định chuẩn trong profile, phân biệt shipped default và explicit override tại bước hợp nhất. Dùng bounds hiện có cho giá trị config cũ. Với CC, chuyển mặc định stock thành width theo sidebar khi triển khai, giữ giá trị file người dùng và mọi width explicit, kể cả 480. Dùng marker/provenance khi biết bản cấu hình được sinh từ stock. File cũ thiếu provenance được coi là explicit khi có key width. Dữ liệu được validate, chế độ blur có thể render opaque nếu composited contrast không đạt. Giá trị file giữ nguyên qua reload, reapply và rollback. Khi override mới sai kiểu, ngoài range, target nhỏ hơn 24 hoặc thất bại gate, reject transaction và giữ snapshot trước.
-- Schema override mở theo key có kiểu, với các lá thẩm mỹ được hỗ trợ dưới đây. Những số còn lại nằm trong defaults Rust. `max_chroma` có miền .045–.100 và giới hạn cả accent ink lẫn fill, kể cả khi dùng hue mặc định. Gamut và contrast có thể kẹp thêm. `blur_opacity` thuộc [.92, 1]. Button min width token mới thuộc [40, 240] logical px. `selection_tint` dùng bảng alpha cấp 1, giới hạn `.04/.06/.08`, resolve lại contrast. Khi một override đổi, resolve layout, contrast và state của từng variant bị ảnh hưởng cùng lúc. Bản lock worker nhận subset snapshot cho presentation, greeter đọc public bundle phiên bản hóa với defaults khi đọc bundle cũ. [Settings transaction](../../kaze-shell/crates/kaze-core/src/config/settings.rs) · [Rust migration plan](UI_AUDIT_AND_MIGRATION.md#kiến-trúc-rust-đích)
+- Schema override mở theo key có kiểu, với các lá thẩm mỹ được hỗ trợ dưới đây. Những số còn lại nằm trong defaults Rust. `max_chroma` có miền .045–.100 và giới hạn cả accent ink lẫn fill, kể cả khi dùng hue mặc định. Gamut và contrast có thể kẹp thêm. `blur_opacity` thuộc [.88, 1]. Button min width token mới thuộc [40, 240] logical px. `selection_tint` dùng bảng alpha cấp 1, giới hạn `.04/.06/.08/.12`, resolve lại contrast. Khi một override đổi, resolve layout, contrast và state của từng variant bị ảnh hưởng cùng lúc. Bản lock worker nhận subset snapshot cho presentation, greeter đọc public bundle phiên bản hóa với defaults khi đọc bundle cũ. [Settings transaction](../../kaze-shell/crates/kaze-core/src/config/settings.rs) · [Rust migration plan](UI_AUDIT_AND_MIGRATION.md#kiến-trúc-rust-đích)
 
 ```toml
 [design.accent]
 max_chroma = 0.085
 
 [design.interactive]
-selection_tint = "alpha_08"
+selection_tint = "alpha_12"
 
 [design.elevation]
 blur_opacity = 0.94

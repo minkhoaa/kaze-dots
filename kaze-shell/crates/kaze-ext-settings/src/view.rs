@@ -9,8 +9,8 @@ use kaze_core::design::{
 use kaze_core::I18nKey::*;
 use kaze_core::{
     surface::{TextAlign, SETTINGS_SURFACE},
-    t, AppState, Color, CornerRadii, HitTarget, I18nKey, IconKind, KeyboardMode, PaintCmd, Rect,
-    SurfaceSpec, TextInputState,
+    t, AppState, Color, HitTarget, I18nKey, IconKind, KeyboardMode, PaintCmd, Rect, SurfaceSpec,
+    TextInputState,
 };
 use kaze_ui::primitives::{self as paint, Button, Content, Control, Input};
 use toml::Value;
@@ -22,7 +22,6 @@ struct Ui<'a> {
     accent: Color,
     fg: Color,
     muted: Color,
-    panel: Color,
     error: Color,
     font_scale: f32,
 }
@@ -45,7 +44,7 @@ impl<'a> Ui<'a> {
                 height: view.height,
                 margin: Default::default(),
                 corner_radius: 0.0,
-                background: design.color(ColorRole::Background(BackgroundRole::Base)),
+                background: design.color(ColorRole::Background(BackgroundRole::Panel)),
                 border_color: Color::TRANSPARENT,
                 border_width: 0.0,
                 commands: Vec::new(),
@@ -58,21 +57,17 @@ impl<'a> Ui<'a> {
             accent: design.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Ink)),
             fg: design.color(ColorRole::Foreground(ForegroundRole::Primary)),
             muted: design.color(ColorRole::Foreground(ForegroundRole::Muted)),
-            panel: design.color(ColorRole::Background(BackgroundRole::Panel)),
             error: design.color(ColorRole::Accent(AccentRole::Danger, AccentPart::Ink)),
             font_scale: state.effective_font_scale,
         }
     }
 
     fn rect(&mut self, rect: Rect, color: Color, radius: f32) {
-        paint::draw_frame(
+        paint::fill_rect(
             &mut self.spec.commands,
             rect,
-            CornerRadii::uniform(radius.min(self.design.geometry.control_radius.0)),
+            radius.min(self.design.geometry.control_radius.0),
             color,
-            Color::TRANSPARENT,
-            0,
-            Color::TRANSPARENT,
         );
     }
 
@@ -133,7 +128,7 @@ impl<'a> Ui<'a> {
     }
 
     fn input(&mut self, rect: Rect, input: &TextInputState, placeholder: I18nKey, focused: bool) {
-        let control = Control::new(rect, BackgroundRole::Base).with_state(ControlState {
+        let control = Control::new(rect, BackgroundRole::Panel).with_state(ControlState {
             keyboard_focus: focused,
             ..ControlState::default()
         });
@@ -175,15 +170,18 @@ impl<'a> Ui<'a> {
         } else {
             rect.w * 0.40
         };
+        let title_h = (22.0 * self.font_scale).max(22.0);
+        let cap_h = (16.0 * self.font_scale).max(16.0);
+        let text_top = rect.y + ((rect.h - title_h - cap_h - 2.0) * 0.5).max(4.0);
         self.text(
-            Rect::new(left, rect.y + 1.0, label_width, rect.h * 0.54),
+            Rect::new(left, text_top, label_width, title_h),
             field.title(),
             self.fg,
             TypeRole::TitleMd,
             TextAlign::Left,
         );
         self.text(
-            Rect::new(left, rect.y + rect.h * 0.50, label_width, rect.h * 0.45),
+            Rect::new(left, text_top + title_h + 2.0, label_width, cap_h),
             field.key.join(" / "),
             self.muted,
             TypeRole::Caption,
@@ -216,13 +214,13 @@ impl<'a> Ui<'a> {
             let position = ((number - min) / (max - min)).clamp(0.0, 1.0) as f32;
             let id = format!("settings:slider:{index}");
             let slider = self.control(
-                Rect::new(control.x, control.y + 11.0, control.w, 23.0),
+                Rect::new(control.x, control.y + 12.0, control.w, 22.0),
                 &id,
                 false,
             );
             let layout = paint::draw_slider(&mut self.spec.commands, self.design, slider, position);
             self.text(
-                Rect::new(control.x, control.y - 3.0, control.w, 16.0),
+                Rect::new(control.x, control.y - 4.0, control.w, 16.0),
                 format!("{number:.2}"),
                 self.muted,
                 TypeRole::Caption,
@@ -292,7 +290,10 @@ impl SettingsView {
         let x = side + 17.0;
         let content_w = (w - x - 16.0).max(200.0);
         let searching = !self.query.text.trim().is_empty();
-        ui.rect(Rect::new(0.0, 0.0, side, h), ui.panel, 0.0);
+        let sidebar_bg = ui
+            .design
+            .color(ColorRole::Background(BackgroundRole::Inset));
+        ui.rect(Rect::new(0.0, 0.0, side, h), sidebar_bg, 0.0);
         ui.text(
             Rect::new(18.0, 12.0, side - 30.0, 43.0),
             t(SettingsTitle),
@@ -300,36 +301,36 @@ impl SettingsView {
             TypeRole::TitleLg,
             TextAlign::Left,
         );
-        let nav_h = ((h - 75.0) / PAGES.len() as f32).clamp(23.0, 43.0);
+        let nav_min = (28.0 * state.effective_font_scale.max(1.0)).max(28.0);
+        let nav_h = ((h - 75.0) / PAGES.len() as f32).clamp(nav_min, 43.0);
         let selected_y = 60.0 + self.page as f32 * nav_h;
         self.sidebar.set_target(selected_y);
         if self.spec.is_none() {
             self.sidebar.snap(selected_y);
         }
         if !searching {
-            ui.rect(
-                Rect::new(9.0, self.sidebar.value, side - 18.0, nav_h - 3.0),
-                ui.design.tonal_background(
-                    BackgroundRole::Panel,
-                    ControlState {
-                        selected: true,
-                        ..ControlState::default()
-                    },
-                    AccentRole::Accent,
-                ),
-                20.0,
+            let pill = Rect::new(10.0, self.sidebar.value, side - 20.0, nav_h - 4.0);
+            let tint = ui
+                .design
+                .color(ColorRole::Accent(AccentRole::Accent, AccentPart::Tint));
+            ui.rect(pill, tint, ui.design.geometry.control_radius.0);
+            paint::draw_active_indicator(
+                &mut ui.spec.commands,
+                ui.design,
+                pill,
+                sidebar_bg.blend_over(tint, 1.0),
             );
         }
         ui.spec.animating = !searching && !self.sidebar.is_settled();
         for (index, page) in PAGES.iter().enumerate() {
             let selected = index == self.page && !searching;
-            let r = Rect::new(9.0, 60.0 + index as f32 * nav_h, side - 18.0, nav_h - 3.0);
+            let r = Rect::new(10.0, 60.0 + index as f32 * nav_h, side - 20.0, nav_h - 4.0);
             let id = format!("settings:page:{index}");
             if ui.hovered.as_deref() == Some(id.as_str()) {
                 ui.spec.commands.push(paint::hover_feedback(
                     r,
                     ui.design.geometry.control_radius.0,
-                    ui.panel,
+                    sidebar_bg,
                     1.0,
                 ));
             }
@@ -349,14 +350,14 @@ impl SettingsView {
             };
             paint::draw_icon(
                 &mut ui.spec.commands,
-                Rect::new(r.x + 8.0, r.y + (r.h - 16.0) * 0.5, 16.0, 16.0),
+                Rect::new(r.x + 12.0, r.y + (r.h - 16.0) * 0.5, 16.0, 16.0),
                 icon,
                 if selected { ui.accent } else { ui.muted },
                 selected,
                 None,
             );
             ui.text(
-                Rect::new(r.x + 31.0, r.y, r.w - 38.0, r.h),
+                Rect::new(r.x + 35.0, r.y, r.w - 44.0, r.h),
                 t(page.title),
                 if selected { ui.accent } else { ui.fg },
                 TypeRole::LabelMd,
@@ -599,7 +600,7 @@ impl SettingsView {
             );
             y += 42.0;
         }
-        let row_h = (46.0 * state.effective_font_scale.max(1.0)).clamp(46.0, 78.0);
+        let row_h = (52.0 * state.effective_font_scale.max(1.0)).clamp(52.0, 84.0);
         let bottom = h - 35.0;
         let count = ((bottom - y).max(0.0) / (row_h + 6.0)) as usize;
         if let Some(editor) = &self.edit {
@@ -662,15 +663,20 @@ impl SettingsView {
                     tile_width - 8.0,
                     107.0,
                 );
-                ui.rect(rect, ui.panel, 7.0);
+                paint::draw_card(
+                    &mut ui.spec.commands,
+                    ui.design,
+                    rect,
+                    ui.design.geometry.card_radius.0,
+                );
                 ui.spec.commands.push(PaintCmd::Image {
-                    rect: Rect::new(rect.x + 5.0, rect.y + 4.0, rect.w - 10.0, 76.0),
+                    rect: Rect::new(rect.x + 8.0, rect.y + 6.0, rect.w - 16.0, 74.0),
                     width: *iw,
                     height: *ih,
                     rgba_premul: pixels.clone(),
                 });
                 ui.text(
-                    Rect::new(rect.x + 4.0, rect.y + 80.0, rect.w - 8.0, 25.0),
+                    Rect::new(rect.x + 8.0, rect.y + 82.0, rect.w - 16.0, 22.0),
                     path.file_name()
                         .map(|name| name.to_string_lossy())
                         .unwrap_or_default(),
@@ -772,14 +778,14 @@ impl SettingsView {
                 }
                 let text_w = (right - x - 8.0).max(80.0);
                 ui.text(
-                    Rect::new(x, at, text_w, 23.0),
+                    Rect::new(x, at + 2.0, text_w, 22.0),
                     format!("{id} {}", plugin.version),
                     ui.fg,
                     TypeRole::TitleMd,
                     TextAlign::Left,
                 );
                 ui.text(
-                    Rect::new(x, at + 22.0, text_w, 24.0),
+                    Rect::new(x, at + 26.0, text_w, 18.0),
                     subtitle,
                     ui.muted,
                     TypeRole::Caption,
@@ -808,14 +814,14 @@ impl SettingsView {
             paint::draw_text(
                 &mut ui.spec.commands,
                 ui.design,
-                Rect::new(x, y + 21.0, content_w, 28.0),
+                Rect::new(x, y + 24.0, content_w, 34.0),
                 caps,
                 ui.muted,
                 TypeRole::Caption,
                 TextAlign::Left,
                 2,
             );
-            y += 52.0;
+            y += 62.0;
             if self.warnings.is_empty() && self.diagnostics.is_empty() {
                 ui.text(
                     Rect::new(x, y, content_w, 34.0),

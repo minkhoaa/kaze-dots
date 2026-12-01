@@ -1,10 +1,13 @@
-use super::{normalized_radii, round_ex, solid_paint, FastFace, FastFamily, Renderer, RichStyle};
+use super::{normalized_radii, round_ex, solid_paint, Renderer, RichStyle};
 use crate::buffer::RasterScale;
 use crate::icons::draw_optical_icon;
 use kaze_core::design::{IconSize, IconTokens, TypeStyle};
 use kaze_core::surface::DesignPaint;
 use kaze_core::{Color, CornerRadii, FontWeight, Rect, TextAlign};
-use tiny_skia::{FillRule, PathBuilder, PixmapMut, Rect as SkiaRect, Transform};
+use tiny_skia::{
+    FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, PixmapMut, Point,
+    Rect as SkiaRect, SpreadMode, Transform,
+};
 
 impl Renderer {
     pub(super) fn draw_design(
@@ -108,9 +111,12 @@ impl Renderer {
 
     fn design_font_size(&self, rect: Rect, style: TypeStyle, scale: RasterScale) -> f32 {
         let native = style.size_px.0 * self.font_scale;
-        let line = style.line_height.0 * self.font_scale;
-        let fit = (rect.h / line).clamp(0.0, 1.0);
-        (native * fit * scale.y).max(1.0)
+        let logical = if rect.h < native * 0.85 {
+            rect.h
+        } else {
+            native
+        };
+        (logical * scale.y).max(1.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -126,55 +132,30 @@ impl Renderer {
         scale: RasterScale,
     ) {
         let px_size = self.design_font_size(rect, style, scale);
-        let mono = style.tabular_nums && style.size_px.0 <= 12.0;
-        let fast_family = if mono {
-            FastFamily::Mono
-        } else if style.tabular_nums && style.size_px.0 >= 32.0 {
-            FastFamily::Clock
-        } else {
-            FastFamily::Sans
-        };
+        let clock = style.tabular_nums && (style.weight >= 700 || style.size_px.0 >= 24.0);
         let weight = match style.weight {
             600.. => FontWeight::Bold,
             500.. => FontWeight::Medium,
             _ => FontWeight::Regular,
         };
         let style = scale_style(style, self.font_scale, scale);
-        if super::ui_text_fast(text, max_lines) {
-            self.draw_fast_text(
-                pixmap,
-                rect,
-                text,
-                color,
-                px_size,
+        self.rich_text_engine().draw(
+            pixmap,
+            rect,
+            text,
+            color,
+            px_size,
+            RichStyle {
+                weight,
                 align,
-                FastFace {
-                    family: fast_family,
-                    weight,
-                },
-                style.tabular_nums,
-                Some(true),
-                scale,
-                Some(style),
-            );
-        } else {
-            self.rich_text_engine().draw(
-                pixmap,
-                rect,
-                text,
-                color,
-                px_size,
-                RichStyle {
-                    weight,
-                    align,
-                    max_lines,
-                    ellipsize: true,
-                    mono,
-                    design: Some(style),
-                },
-                scale,
-            );
-        }
+                max_lines,
+                ellipsize: true,
+                mono: false,
+                clock,
+                design: Some(style),
+            },
+            scale,
+        );
     }
 }
 
@@ -222,39 +203,79 @@ fn draw_frame(
     let Some(outer) = round_ex(rect, radii, 1.0) else {
         return;
     };
+    let inner = inset_by_border(rect, border_width);
+    paint_frame(pixmap, &outer, fill, border, border_width, || {
+        round_ex(inner, radii.map(|r| (r - border_width).max(0.0)), 1.0)
+    });
+    specular_highlight(pixmap, rect, [radii.tl, radii.tr], border_width, specular);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_notch_frame(
+    pixmap: &mut PixmapMut<'_>,
+    rect: Rect,
+    bottom_radius: f32,
+    flare_radius: f32,
+    fill: Color,
+    border: Color,
+    width: f32,
+    specular: Color,
+) {
+    let rect = snap_rect(rect);
+    let br = bottom_radius.min(rect.h * 0.85).min(rect.w * 0.4);
+    let fr = flare_radius.min(rect.h * 0.5).min(rect.w * 0.25);
+    let notch = |r: Rect, br: f32| {
+        if r.w > 0.0 && r.h > 0.0 {
+            super::notch_pill_path(r.x, r.y, r.w, r.h, br, fr)
+        } else {
+            None
+        }
+    };
+    if let Some(outer) = notch(rect, br) {
+        let inner_rect = Rect::new(
+            rect.x + width,
+            rect.y,
+            (rect.w - width * 2.0).max(0.0),
+            (rect.h - width).max(0.0),
+        );
+        paint_frame(pixmap, &outer, fill, border, width, || {
+            notch(inner_rect, (br - width).max(0.0))
+        });
+        specular_highlight(pixmap, rect, [fr, fr], width, specular);
+    }
+}
+
+fn inset_by_border(rect: Rect, width: f32) -> Rect {
+    Rect::new(
+        rect.x + width,
+        rect.y + width,
+        rect.w - width * 2.0,
+        rect.h - width * 2.0,
+    )
+}
+
+fn paint_frame(
+    pixmap: &mut PixmapMut<'_>,
+    outer: &Path,
+    fill: Color,
+    border: Color,
+    width: f32,
+    make_inner: impl FnOnce() -> Option<Path>,
+) {
     if fill.a != 0 {
         pixmap.fill_path(
-            &outer,
+            outer,
             &solid_paint(fill, true),
             FillRule::Winding,
             Transform::identity(),
             None,
         );
     }
-    if border_width <= 0.0 {
-        return;
-    }
-    let shine = if specular.a != 0 {
-        let left = (rect.x + radii.tl.max(border_width)).ceil();
-        let right = (rect.x + rect.w - radii.tr.max(border_width)).floor();
-        SkiaRect::from_xywh(left, rect.y, right - left, 1.0)
-    } else {
-        None
-    };
-    let inner = Rect::new(
-        rect.x + border_width,
-        rect.y + border_width,
-        rect.w - border_width * 2.0,
-        rect.h - border_width * 2.0,
-    );
-    if border.a != 0 {
+    if width > 0.0 && border.a != 0 {
         let mut ring = PathBuilder::new();
-        ring.push_path(&outer);
-        if let Some(inner) = round_ex(inner, radii.map(|r| (r - border_width).max(0.0)), 1.0) {
+        ring.push_path(outer);
+        if let Some(inner) = make_inner() {
             ring.push_path(&inner);
-        }
-        if let Some(shine) = shine {
-            ring.push_rect(shine);
         }
         if let Some(path) = ring.finish() {
             pixmap.fill_path(
@@ -266,10 +287,45 @@ fn draw_frame(
             );
         }
     }
-    if let Some(shine) = shine {
+}
+
+fn specular_highlight(
+    pixmap: &mut PixmapMut<'_>,
+    rect: Rect,
+    [left_radius, right_radius]: [f32; 2],
+    border_width: f32,
+    color: Color,
+) {
+    if color.a == 0 || border_width <= 0.0 || rect.h <= border_width * 2.0 {
+        return;
+    }
+    let left = (rect.x + left_radius.max(border_width)).ceil();
+    let right = (rect.x + rect.w - right_radius.max(border_width)).floor();
+    let y = rect.y + border_width;
+    let Some(strip) = SkiaRect::from_xywh(left, y, right - left, 1.0) else {
+        return;
+    };
+    let fade = (8.0 / strip.width()).min(0.499);
+    let highlight = super::to_skia_color(color);
+    let clear = super::to_skia_color(color.with_opacity(0.0));
+    if let Some(shader) = LinearGradient::new(
+        Point::from_xy(left, y),
+        Point::from_xy(right, y),
+        vec![
+            GradientStop::new(0.0, clear),
+            GradientStop::new(fade, highlight),
+            GradientStop::new(1.0 - fade, highlight),
+            GradientStop::new(1.0, clear),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
         pixmap.fill_rect(
-            shine,
-            &solid_paint(specular, false),
+            strip,
+            &Paint {
+                shader,
+                ..Paint::default()
+            },
             Transform::identity(),
             None,
         );
@@ -280,6 +336,61 @@ fn draw_frame(
 mod tests {
     use super::*;
     use tiny_skia::Pixmap;
+
+    #[test]
+    fn design_size_only_fits_when_shorter_than_the_font() {
+        let mut renderer = Renderer::new("Rubik");
+        renderer.set_accessibility(1.25, false);
+        let style = kaze_core::design::TypeTokens.style(kaze_core::design::TypeRole::BodyMd);
+        let scale = RasterScale::uniform(1.25);
+        let fits_size = Rect::new(0.0, 0.0, 100.0, 15.0);
+        let too_short = Rect::new(0.0, 0.0, 100.0, 12.0);
+        assert_eq!(renderer.design_font_size(fits_size, style, scale), 21.09375);
+        assert_eq!(renderer.design_font_size(too_short, style, scale), 15.0);
+    }
+
+    #[test]
+    fn design_text_uses_cosmic_text_gamma_lut_and_cap_centering() {
+        use super::super::glyph_gamma_coverage;
+        assert_eq!(glyph_gamma_coverage(255, 0), 0);
+        assert_eq!(glyph_gamma_coverage(255, 255), 255);
+        assert_eq!(glyph_gamma_coverage(0, 0), 0);
+        assert_eq!(glyph_gamma_coverage(0, 255), 255);
+        assert!(glyph_gamma_coverage(255, 128) > 160);
+        assert!(glyph_gamma_coverage(0, 128) < 110);
+
+        let mut renderer = Renderer::with_fonts("Rubik", "Rubik", "Rubik");
+        let mut pixmap = Pixmap::new(120, 40).expect("canvas");
+        let pill = Rect::new(10.0, 10.0, 100.0, 20.0);
+        let micro = kaze_core::design::TypeTokens.style(kaze_core::design::TypeRole::Micro);
+        renderer.draw_design_text(
+            &mut pixmap.as_mut(),
+            pill,
+            "CRITICAL",
+            Color::rgba(255, 255, 255, 255),
+            micro,
+            TextAlign::Center,
+            1,
+            RasterScale::uniform(1.0),
+        );
+        assert!(renderer.has_rich_text_engine());
+        let (mut sum_y, mut weight) = (0.0f64, 0.0f64);
+        for y in 0..40u32 {
+            for x in 0..120u32 {
+                let a = f64::from(pixmap.pixel(x, y).expect("px").alpha());
+                if a > 0.0 {
+                    sum_y += (f64::from(y) + 0.5) * a;
+                    weight += a;
+                }
+            }
+        }
+        assert!(weight > 1000.0);
+        let center_y = (sum_y / weight) as f32;
+        assert!(
+            (center_y - 20.0).abs() <= 1.5,
+            "expected cap-centered pill label near y=20.0, got {center_y}"
+        );
+    }
 
     #[test]
     fn snapped_hairlines_and_focus_widths_hold_at_fractional_scales() {
@@ -308,14 +419,14 @@ mod tests {
             );
             assert_eq!(
                 pixmap.pixel(sample_x, rect.y as u32).expect("top").alpha(),
-                16
+                255
             );
             assert_eq!(
                 pixmap
                     .pixel(sample_x, rect.y as u32 + 1)
                     .expect("below")
                     .alpha(),
-                0
+                16
             );
 
             pixmap.data_mut().fill(0);

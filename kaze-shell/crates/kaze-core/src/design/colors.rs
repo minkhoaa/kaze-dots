@@ -1,7 +1,7 @@
 use crate::theme::material::{linear_to_srgb, oklab_to_linear_rgb, srgb_to_linear, srgb_to_oklab};
 use crate::{Color, ThemeMode};
 
-use super::overrides::ACCENT_CHROMA_MIN;
+use super::overrides::{ACCENT_CHROMA_MAX, ACCENT_CHROMA_MIN};
 use super::{Alpha, ControlPhase, ControlState, DesignOverrides, ElevationLevel, TEXT_CONTRAST};
 
 const BLACK: Color = Color::rgba(0, 0, 0, 255);
@@ -187,26 +187,26 @@ impl Oklch {
 
 const DARK_SURFACES: [Oklch; 9] = [
     tone(0.145, 0.008),
-    tone(0.172, 0.008),
-    tone(0.198, 0.008),
-    tone(0.225, 0.008),
-    tone(0.252, 0.008),
-    tone(0.278, 0.008),
-    tone(0.305, 0.008),
-    tone(0.145, 0.008),
-    tone(0.145, 0.008),
+    tone(0.165, 0.008),
+    tone(0.170, 0.008),
+    tone(0.215, 0.008),
+    tone(0.235, 0.008),
+    tone(0.205, 0.008),
+    tone(0.235, 0.008),
+    tone(0.135, 0.008),
+    tone(0.135, 0.008),
 ];
 
 const LIGHT_SURFACES: [Oklch; 9] = [
     tone(0.935, 0.008),
-    tone(0.945, 0.008),
     tone(0.955, 0.007),
-    tone(0.965, 0.006),
-    tone(0.976, 0.005),
-    tone(0.986, 0.003),
-    tone(0.995, 0.001),
-    tone(0.905, 0.009),
-    tone(0.875, 0.010),
+    tone(0.955, 0.007),
+    tone(0.985, 0.005),
+    tone(0.995, 0.003),
+    tone(0.980, 0.005),
+    tone(0.995, 0.003),
+    tone(0.920, 0.008),
+    tone(0.920, 0.008),
 ];
 
 const DARK_INKS: [Oklch; 7] = [
@@ -236,7 +236,7 @@ const DARK_ACCENTS: [(Oklch, Oklch); 5] = [
     (hue(0.825, 0.075, 240.0), hue(0.695, 0.085, 240.0)),
     (hue(0.803, 0.095, 158.0), hue(0.675, 0.105, 158.0)),
     (hue(0.815, 0.105, 81.0), hue(0.705, 0.115, 81.0)),
-    (hue(0.755, 0.138, 30.0), hue(0.667, 0.151, 29.0)),
+    (hue(0.775, 0.140, 24.0), hue(0.667, 0.151, 29.0)),
 ];
 
 const LIGHT_ACCENTS: [(Oklch, Oklch); 5] = [
@@ -338,22 +338,46 @@ impl ModeColors {
             ThemeSeed::Wallpaper(rgb) => (Some(rgb), 0.65),
         };
         let (accent_ink, accent_fill) = &mut accents[AccentRole::Accent as usize];
-        if let Some(value) = rgb
-            .map(Oklch::from_color)
-            .filter(|value| value.c >= SEED_MIN_CHROMA)
+        let mut seed_cap = cap;
+        if let Some((src, value)) = rgb
+            .map(|c| (c, Oklch::from_color(c)))
+            .filter(|(_, value)| value.c >= SEED_MIN_CHROMA)
         {
-            let diff = (value.h - NEUTRAL_HUE + 180.0).rem_euclid(360.0) - 180.0;
-            let hue_shift = (diff * 0.15).clamp(-12.0, 12.0);
             for surface in &mut surfaces {
-                surface.h += hue_shift;
+                surface.h = value.h;
+                surface.c = 0.012;
             }
+            let hi = src.r.max(src.g).max(src.b);
+            let lo = src.r.min(src.g).min(src.b);
+            let sat = if hi > 0 {
+                f64::from(hi - lo) / f64::from(hi)
+            } else {
+                0.0
+            };
+            let vivid = if cap >= ACCENT_CHROMA_MAX - 1e-6 {
+                let by_chroma = ((value.c - ACCENT_CHROMA_MAX) / 0.045).clamp(0.0, 1.0);
+                let by_sat = ((sat - 0.50) / 0.25).clamp(0.0, 1.0);
+                by_chroma.max(by_sat)
+            } else {
+                0.0
+            };
+            let effective_gain = gain + (1.0 - gain) * vivid;
+            seed_cap = cap + (0.22 - cap) * vivid;
             accent_ink.h = value.h;
             accent_fill.h = value.h;
-            accent_ink.c = (gain * value.c).max(ACCENT_CHROMA_MIN);
-            accent_fill.c = (gain * value.c + 0.010).max(ACCENT_CHROMA_MIN);
+            if mode == ThemeMode::Dark && vivid > 0.0 {
+                accent_ink.l -= 0.155 * vivid;
+                accent_fill.l -= 0.075 * vivid;
+            }
+            accent_ink.c = (effective_gain * value.c)
+                .max(ACCENT_CHROMA_MIN)
+                .max(cap * vivid + 0.19 * vivid * vivid);
+            accent_fill.c = (effective_gain * value.c + 0.010)
+                .max(ACCENT_CHROMA_MIN)
+                .max(cap * vivid + 0.21 * vivid * vivid);
         }
-        accent_ink.c = accent_ink.c.min(cap);
-        accent_fill.c = accent_fill.c.min(cap);
+        accent_ink.c = accent_ink.c.min(seed_cap);
+        accent_fill.c = accent_fill.c.min(seed_cap);
         let inks = ink_tones.map(Oklch::srgb);
         Self {
             mode,
@@ -423,13 +447,16 @@ impl ModeColors {
             BLACK
         };
         match role {
-            BorderRole::Decorative => tone.with_opacity(Alpha::A12.0),
+            BorderRole::Decorative => tone.with_opacity(match self.mode {
+                ThemeMode::Dark => Alpha::A08.0,
+                ThemeMode::Light => 0.09,
+            }),
             BorderRole::Divider | BorderRole::Control => tone.with_opacity(Alpha::A16.0),
             BorderRole::ControlEmphasis => self.inks[EDGE_INK],
             BorderRole::Focus => self.accents[AccentRole::Accent as usize].ink,
             BorderRole::Specular(level) => {
                 let alpha = if self.mode == ThemeMode::Dark {
-                    [Alpha::CLEAR, Alpha::A04, Alpha::A06, Alpha::A08][level as usize]
+                    [Alpha::CLEAR, Alpha::A06, Alpha::A06, Alpha::A06][level as usize]
                 } else {
                     Alpha::CLEAR
                 };

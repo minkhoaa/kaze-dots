@@ -695,6 +695,7 @@ version = "0.1.0"
 dependencies = [
  "calloop",
  "calloop-wayland-source",
+ "image",
  "kaze-core",
  "kaze-ext-bar",
  "kaze-ext-canvas",

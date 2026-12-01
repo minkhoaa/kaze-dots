@@ -670,7 +670,7 @@ impl CaptureExtension {
 
                 let toolbar = EditorToolbar::new(win_w);
                 let outer = Rect::new(0.0, 0.0, fw, fh);
-                paint::draw_panel(
+                paint::draw_opaque_panel(
                     &mut commands,
                     design,
                     outer,
@@ -928,7 +928,7 @@ fn draw_loupe(
     let y = (cursor.1 + 2.0 * LOUPE_GAP).clamp(0.0, screen.h - h);
     let rect = Rect::new(x, y, w, h);
     let radius = design.geometry.panel_radius.0.min(design.radius.sm.0);
-    paint::draw_panel(commands, design, rect, radius, ElevationLevel::Level2);
+    paint::draw_opaque_panel(commands, design, rect, radius, ElevationLevel::Level2);
     paint::draw_swatch(
         commands,
         design,

@@ -1185,10 +1185,10 @@ fn build_clipboard_surface(
         let box_y = meta_y + caption.line_height.0 + gap;
         let box_h = (list_y + content_h - box_y).max(1.0);
         let preview = Rect::new(prev_x, box_y, prev_w, box_h);
-        paint::draw_card(
+        paint::draw_tonal_card(
             &mut commands,
             tokens,
-            preview,
+            Control::new(preview, parent),
             tokens.geometry.card_radius.0,
         );
         let padded = Rect::new(

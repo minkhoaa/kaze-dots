@@ -618,6 +618,9 @@ impl Daemon {
             SystemEvent::ControlCenterChanged(open) => {
                 self.state.cc_open = *open;
             }
+            SystemEvent::PopoverChanged(open) => {
+                self.state.popover_open = *open;
+            }
             SystemEvent::TrayBusStatus { owned } => {
                 self.state.tray_bus_owned = *owned;
             }
@@ -971,6 +974,9 @@ impl Daemon {
         {
             self.dispatch_system_event(SystemEvent::ControlCenterChanged(self.state.cc_open));
         }
+        if !matches!(event, SystemEvent::PopoverChanged(_)) {
+            self.sync_popover_state();
+        }
         if !dirty.is_empty() {
             self.sync_ui_surfaces(dirty);
         }
@@ -1027,6 +1033,34 @@ impl Daemon {
             }
         } else {
             self.cancel_named_timer(OVERLAY_CLOSE_TIMER);
+        }
+    }
+
+    fn active_popover_open(&self) -> bool {
+        self.state.cc_open
+            || self.state.tray_menu_open
+            || self.extensions.iter().any(|ext| {
+                ext.surfaces().iter().any(|spec| {
+                    matches!(
+                        spec.id.as_str(),
+                        "launcher:main"
+                            | "clipboard:main"
+                            | "session:main"
+                            | "dock:menu"
+                            | "bar:winmenu"
+                            | "switcher"
+                            | "polkit:modal"
+                            | "tray:menu"
+                            | "cc:main"
+                    )
+                })
+            })
+    }
+
+    fn sync_popover_state(&mut self) {
+        let next = self.active_popover_open();
+        if next != self.state.popover_open {
+            self.dispatch_system_event(SystemEvent::PopoverChanged(next));
         }
     }
 
@@ -1960,6 +1994,7 @@ impl Daemon {
         }
         self.push_compositor_layout(preset);
         self.dispatch_system_event(SystemEvent::LayoutPresetChanged(preset));
+        self.refresh_compositor_blur();
         Ok(())
     }
 
@@ -2067,6 +2102,7 @@ impl Daemon {
             // Commit auto-layer elevations before mapping the keyboard-focusable popover.
             self.dispatch_system_event(SystemEvent::ControlCenterChanged(self.state.cc_open));
         }
+        self.sync_popover_state();
         if !dirty.is_empty() {
             self.sync_ui_surfaces(dirty);
         }
@@ -2297,6 +2333,7 @@ impl Daemon {
                 actions.extend(ctx.actions);
             }
             self.execute_actions(actions);
+            self.sync_popover_state();
             if !dirty.is_empty() {
                 self.sync_ui_surfaces(dirty);
             }
@@ -2347,6 +2384,7 @@ impl Daemon {
                 actions.extend(ctx.actions);
             }
             self.execute_actions(actions);
+            self.sync_popover_state();
             if !dirty.is_empty() {
                 self.sync_ui_surfaces(dirty);
             }
@@ -3144,6 +3182,7 @@ impl Daemon {
                         self.state.cc_open,
                     ));
                 }
+                self.sync_popover_state();
                 if !dirty.is_empty() {
                     self.sync_ui_surfaces(dirty);
                 }
@@ -3648,6 +3687,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     if has_persisted_layout || daemon.state.layout_preset != LayoutPreset::Omarchy {
         daemon.push_compositor_layout(daemon.state.layout_preset);
     }
+    daemon.refresh_compositor_blur();
     for ev in initial_events {
         daemon.dispatch_system_event(ev);
     }

@@ -132,7 +132,7 @@ pub struct GreeterBundle {
 impl Default for GreeterBundle {
     fn default() -> Self {
         Self {
-            font: "CaskaydiaCove Nerd Font".into(),
+            font: "Rubik".into(),
             sans_font: "Rubik".into(),
             clock_font: "Rubik".into(),
             font_scale: 1.0,

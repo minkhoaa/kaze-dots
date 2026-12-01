@@ -119,6 +119,16 @@ impl CompositorBackend for HyprClient {
             .map(|_| ())
             .map_err(|err| err.to_string())
     }
+    fn layer_blur_enabled(&self) -> bool {
+        self.request("j/getoption decoration:blur:enabled")
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .is_some_and(|option| {
+                option["bool"]
+                    .as_bool()
+                    .unwrap_or_else(|| option["int"].as_i64() == Some(1))
+            })
+    }
     fn theme_borders(&self, colors: &PaletteColors) {
         let (_, active, inactive, lua) = render_hyprland_lua(colors);
         if !self

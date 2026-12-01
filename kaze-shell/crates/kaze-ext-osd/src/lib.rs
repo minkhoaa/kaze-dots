@@ -240,10 +240,10 @@ fn build_osd_surface(state: &AppState, kind: OsdKind, value: Spring) -> SurfaceS
         tokens,
         panel,
         tokens.radius.md.0.min(tokens.geometry.panel_radius.0),
-        ElevationLevel::Level2,
+        ElevationLevel::Level1,
     );
 
-    let background = tokens.color(ColorRole::Background(BackgroundRole::Popover));
+    let background = tokens.color(ColorRole::Background(BackgroundRole::Panel));
     let icon_size = tokens.icons.style(IconSize::Px20).slot.0;
     let icon_x = 12.0;
     let content_x = icon_x + icon_size + 8.0;

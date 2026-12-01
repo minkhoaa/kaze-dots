@@ -45,3 +45,10 @@ done
 
 Exercise apply → reapply → generated rollback in a disposable home with private XDG directories and no live user bus.
 Check that stale rollback is refused, original symlinks are restored and the user override survives.
+
+## Fast dev scripts (disposable `/tmp` state only)
+
+| Script | Command | Notes |
+| --- | --- | --- |
+| [dev-nested.sh](dev-nested.sh) | `scripts/dev-nested.sh [--headless] [--watch] [--preset P] [--mode M]` | Isolated nested Hyprland + `dbus-run-session`; never touches host session |
+| [dev-vm-warm.sh](dev-vm-warm.sh) | `scripts/dev-vm-warm.sh up\|push\|shot\|msg\|down` | Single CoW overlay `/tmp/kaze-warm-vm`; dev only, never for T0 reports |
