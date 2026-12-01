@@ -7,9 +7,9 @@ use kaze_core::design::{
     TypeRole, TEXT_CONTRAST,
 };
 use kaze_core::{
-    t, Anchor, AppState, Color, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IpcResult,
-    KazeExtension, KeyboardMode, Layer, LayoutPreset, PaintCmd, PointerButton, Rect, ShellAction,
-    ShellContext, Spring, SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
+    t, AppState, Color, DirtyFlags, HitTarget, I18nKey, IpcResult, KazeExtension, KeyboardMode,
+    Layer, PaintCmd, PointerButton, Rect, ShellAction, ShellContext, Spring, SurfaceSpec,
+    SystemEvent, TextAlign, TextInputOutcome, TextInputState,
 };
 use kaze_ui::primitives as paint;
 use tabs::{
@@ -188,6 +188,7 @@ impl ControlCenterExtension {
                 &mut spec.commands,
                 &mut spec.hit_targets,
                 layout,
+                spec.height as f32,
                 self.active_tab,
                 &palette,
                 self.motion.tab.value,
@@ -1041,24 +1042,12 @@ fn build_cc_surface(
     let min_sidebar_h = if sb_w > 0.0 { 330.0 } else { 200.0 };
     let total_h = (end_y + layout.inset).max(min_sidebar_h).ceil() as u32;
 
-    let (anchor, margin) = match state.layout_preset {
-        LayoutPreset::Omarchy => (
-            Anchor::BOTTOM | Anchor::LEFT,
-            EdgeInsets {
-                bottom: 12,
-                left: (state.config.bar.thickness as i32) + state.config.bar.margin_edge + 10,
-                ..EdgeInsets::default()
-            },
-        ),
-        LayoutPreset::Island | LayoutPreset::Swiss | LayoutPreset::Ghost => (
-            Anchor::TOP | Anchor::RIGHT,
-            EdgeInsets {
-                top: 48,
-                right: 12,
-                ..EdgeInsets::default()
-            },
-        ),
-    };
+    let (anchor, margin) = kaze_core::bar_anchored_placement(
+        state.primary_bar_edge(),
+        kaze_core::BarPopoverAlign::End,
+        kaze_core::design::POPOVER_GAP,
+        kaze_core::design::EDGE_MARGIN,
+    );
 
     SurfaceSpec {
         id: SURFACE_ID.to_string(),
@@ -1109,14 +1098,15 @@ mod tests {
     use super::*;
     use kaze_core::surface::DesignPaint;
     use kaze_core::{
-        AudioStreamInfo, Config, KeyEvent, KeyModifiers, NotificationItem, NotificationUrgency,
+        AudioStreamInfo, Config, KeyEvent, KeyModifiers, LayoutPreset, NotificationItem,
+        NotificationUrgency,
     };
 
     #[test]
     fn hover_keeps_the_painted_contour_for_cards_and_compact_buttons() {
         for (preset, card, compact) in [
             (LayoutPreset::Island, 12.0, 4.0),
-            (LayoutPreset::Omarchy, 0.0, 0.0),
+            (LayoutPreset::Zentui, 12.0, 4.0),
             (LayoutPreset::Swiss, 0.0, 0.0),
         ] {
             let mut config = Config::default();
@@ -1187,7 +1177,7 @@ mod tests {
         );
         let layout = CcLayout::new(&state, Some("narrow"));
         assert_eq!(layout.width, 386.0);
-        assert_eq!(layout.panel_height(560), 300);
+        assert_eq!(layout.panel_height(560), 298);
         assert_eq!(layout.content_width(), 306.0);
         let (x, width) = layout.slider_bounds(&state.design);
         assert!(x > layout.content_x() && x + width < layout.width);
@@ -1594,6 +1584,51 @@ mod tests {
             assert_eq!(ext.calendar_month_offset, 1);
             ext.handle_click("cc:cal:today", PointerButton::Left, &mut ctx);
             assert_eq!(ext.calendar_month_offset, 0);
+        }
+    }
+
+    #[test]
+    fn cc_margin_stays_close_to_bar_on_all_presets() {
+        use kaze_core::design::{EDGE_MARGIN, POPOVER_GAP};
+        use kaze_core::Anchor;
+
+        for (preset, expected_anchor, expected_perp) in [
+            (
+                LayoutPreset::Island,
+                Anchor::TOP | Anchor::RIGHT,
+                POPOVER_GAP,
+            ),
+            (
+                LayoutPreset::Zentui,
+                Anchor::BOTTOM | Anchor::LEFT,
+                POPOVER_GAP,
+            ),
+            (
+                LayoutPreset::Swiss,
+                Anchor::TOP | Anchor::RIGHT,
+                POPOVER_GAP,
+            ),
+            (
+                LayoutPreset::Ghost,
+                Anchor::TOP | Anchor::RIGHT,
+                EDGE_MARGIN,
+            ),
+        ] {
+            let mut config = Config::default();
+            config.layout.preset = preset;
+            let mut state = AppState::new(config);
+            let mut ext = ControlCenterExtension::new();
+            ext.on_ipc("cc-open", &[], &mut ShellContext::new(&mut state));
+            let spec = &ext.surfaces()[0];
+            assert_eq!(spec.exclusive_zone, 0);
+            assert_eq!(spec.anchor, expected_anchor);
+            let perp = if expected_anchor.contains(Anchor::LEFT) {
+                spec.margin.left
+            } else {
+                spec.margin.top
+            };
+            assert_eq!(perp, expected_perp);
+            assert!(perp <= 12);
         }
     }
 }

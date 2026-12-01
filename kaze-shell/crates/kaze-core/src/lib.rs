@@ -50,8 +50,8 @@ pub use extension::{
 };
 pub use i18n::{t, I18nKey};
 pub use layout::{
-    layout_state_path, load_persisted_preset, save_persisted_preset, xdg_state_home,
-    HyprGeometrySpec, LayoutPreset,
+    bar_anchored_placement, layout_state_path, load_persisted_preset, save_persisted_preset,
+    xdg_state_home, BarEdgeInfo, BarPopoverAlign, HyprGeometrySpec, LayoutPreset,
 };
 pub use state::{
     monitor_id_for, resolve_keyboard_alias, AppState, AudioDeviceInfo, AudioState, AudioStreamInfo,

@@ -958,7 +958,7 @@ fn build_notify_surface(
             draw_progress(
                 &mut commands,
                 tokens,
-                Rect::new(x, 2.0, card_w - 2.0 * x, expiry_h),
+                Rect::new(x, 4.0, card_w - 2.0 * x, expiry_h),
                 frac,
                 role,
             );

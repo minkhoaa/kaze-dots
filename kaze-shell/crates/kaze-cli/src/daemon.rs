@@ -2567,7 +2567,7 @@ impl Daemon {
             "layout-set" => {
                 let Some(name) = req.args.first().map(String::as_str) else {
                     responder.send(&IpcResponse::err(
-                        "usage: layout-set <omarchy|island|swiss|ghost>",
+                        "usage: layout-set <zentui|island|swiss|ghost>",
                     ));
                     return;
                 };
@@ -2577,7 +2577,7 @@ impl Daemon {
                         Err(err) => IpcResponse::err(err),
                     },
                     None => IpcResponse::err(format!(
-                        "unknown layout preset '{name}' (expected omarchy|island|swiss|ghost)"
+                        "unknown layout preset '{name}' (expected zentui|island|swiss|ghost)"
                     )),
                 }
             }
@@ -3684,7 +3684,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     if let Err(err) = daemon.apply_templates() {
         eprintln!("kaze-shell: initial template apply warning: {err}");
     }
-    if has_persisted_layout || daemon.state.layout_preset != LayoutPreset::Omarchy {
+    if has_persisted_layout || daemon.state.layout_preset != LayoutPreset::Zentui {
         daemon.push_compositor_layout(daemon.state.layout_preset);
     }
     daemon.refresh_compositor_blur();
@@ -3987,8 +3987,8 @@ mod lock_tests {
         // Unrelated reload keeps runtime layout-set when layout-state.toml is unchanged.
         assert_eq!(
             resolve_reloaded_layout(
-                LayoutPreset::Omarchy,
-                LayoutPreset::Omarchy,
+                LayoutPreset::Zentui,
+                LayoutPreset::Zentui,
                 LayoutPreset::Island,
                 Some(LayoutPreset::Island),
                 Some(LayoutPreset::Island),
@@ -3998,18 +3998,18 @@ mod lock_tests {
         // Removing layout-state.toml externally restores the configured preset.
         assert_eq!(
             resolve_reloaded_layout(
-                LayoutPreset::Omarchy,
-                LayoutPreset::Omarchy,
+                LayoutPreset::Zentui,
+                LayoutPreset::Zentui,
                 LayoutPreset::Island,
                 Some(LayoutPreset::Island),
                 None,
             ),
-            Some(LayoutPreset::Omarchy)
+            Some(LayoutPreset::Zentui)
         );
         // Editing config preset overrides persisted state.
         assert_eq!(
             resolve_reloaded_layout(
-                LayoutPreset::Omarchy,
+                LayoutPreset::Zentui,
                 LayoutPreset::Swiss,
                 LayoutPreset::Island,
                 Some(LayoutPreset::Island),

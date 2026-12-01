@@ -201,7 +201,7 @@ mod tests {
         for (preset, high_contrast, opacity) in [
             (LayoutPreset::Island, false, 0.90),
             (LayoutPreset::Island, true, 1.0),
-            (LayoutPreset::Omarchy, false, 1.0),
+            (LayoutPreset::Zentui, false, 1.0),
             (LayoutPreset::Swiss, false, 1.0),
         ] {
             let tokens = DesignTokens::resolve(
@@ -348,7 +348,7 @@ min_width = 72
         assert_eq!(
             profiles.map(|p| p.panel_radius),
             [
-                LogicalPx(0.0),
+                LogicalPx(16.0),
                 LogicalPx(24.0),
                 LogicalPx(0.0),
                 LogicalPx(20.0)
@@ -357,7 +357,7 @@ min_width = 72
         assert_eq!(
             profiles.map(|p| p.control_radius),
             [
-                LogicalPx(0.0),
+                LogicalPx(8.0),
                 LogicalPx(8.0),
                 LogicalPx(0.0),
                 LogicalPx(8.0)

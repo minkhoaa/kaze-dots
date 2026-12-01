@@ -34,6 +34,13 @@ for _, mod in ipairs({
 end
 
 local cfg = require("kaze.hypr_user").load()
+pcall(function()
+    if hl and hl.bind and hl.dsp and hl.dsp.exec_cmd then
+        hl.bind("SUPER + SHIFT + Return", hl.dsp.exec_cmd("foot"), {
+            description = "Emergency terminal",
+        })
+    end
+end)
 local ok_kaze, kaze_theme = pcall(require, "kaze-theme")
 if not (ok_kaze and type(kaze_theme) == "table") then
     kaze_theme = nil
@@ -75,11 +82,12 @@ else
     })
 end
 
-require("env")
-require("core")
-require("rules")
-require("execs")
-require("keybinds")
+for _, mod in ipairs({ "env", "core", "rules", "execs", "keybinds" }) do
+    local ok_mod, err_mod = pcall(require, mod)
+    if not ok_mod then
+        io.stderr:write("kaze hyprland: failed to load " .. mod .. ": " .. tostring(err_mod) .. "\n")
+    end
+end
 
 local xdg_runtime = os.getenv("XDG_RUNTIME_DIR")
 if xdg_runtime and xdg_runtime:sub(1, 1) == "/" then
@@ -91,9 +99,11 @@ if xdg_runtime and xdg_runtime:sub(1, 1) == "/" then
     end
 end
 
--- Apply kaze-shell generated Hyprland color template when present.
 if kaze_theme and type(kaze_theme.apply_theme) == "function" then
-    kaze_theme.apply_theme()
+    local ok_theme, err_theme = pcall(kaze_theme.apply_theme)
+    if not ok_theme then
+        io.stderr:write("kaze hyprland: failed to apply kaze-theme: " .. tostring(err_theme) .. "\n")
+    end
 end
 
 if type(cfg.border_override) == "table" and (cfg.border_override.active or cfg.border_override.inactive) then

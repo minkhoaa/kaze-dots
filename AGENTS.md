@@ -40,14 +40,17 @@ find scripts tests/vm -type f -name '*.sh' -print0 | xargs -0 -r -n1 bash -n
 shellcheck --severity=error scripts/*.sh tests/vm/verify-kaze-shell.sh tests/vm/common.sh
 ```
 
-On pull requests and pushes to `main`, [`static-and-unit`](.github/workflows/ci.yml) runs Lua syntax and tests,
-sampler unit tests, Bash checks, ShellCheck and installer dry-runs for both profiles. ShellCheck warnings are advisory; errors are not.
+On pull requests and pushes to `main` or `kaze-shell`, [CI](.github/workflows/ci.yml) runs `static-and-unit`
+(Lua syntax/tests, sampler tests, KDS chrome guard, Bash checks, ShellCheck and installer dry-runs) in parallel with
+`rust-shell` (`cargo fmt`, `cargo clippy`, workspace tests and display-free `kaze-ui` tests). ShellCheck warnings are advisory; errors are not.
 
-For Rust changes, run the workspace gates locally; neither Rust nor VM tests run in CI:
+For Rust changes, run the workspace gates locally; VM tests do not run in CI:
 
 ```sh
-(cd kaze-shell && cargo test --workspace --frozen)
+(cd kaze-shell && cargo fmt --all -- --check)
 (cd kaze-shell && cargo clippy --workspace --all-targets --frozen -- -D warnings)
+(cd kaze-shell && cargo test --workspace --frozen)
+(cd kaze-shell && cargo test -p kaze-ui --no-default-features --frozen)
 ```
 
 For runtime, UI or resource changes, run `tests/vm/verify-kaze-shell.sh` from the repository root.

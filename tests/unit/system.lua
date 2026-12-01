@@ -230,7 +230,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             end
 
             -- Non-default --style installs active preset + rollback restores pre-existing layout-state.toml
-            fs.write_atomic(layout_state_file, 'preset = "omarchy"\n')
+            fs.write_atomic(layout_state_file, 'preset = "zentui"\n')
             local st_out, st_ok = read_all(env .. " " .. installer .. " --profile full --style dynamic-island --skip-packages --yes 2>&1")
             assert_true(st_ok, "install.sh --style dynamic-island failed: " .. st_out)
             assert_contains(assert(fs.read_file(layout_state_file)), 'preset = "island"\n')
@@ -240,7 +240,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             assert_true(diff_dyn_ok, "kaze-doctor --diff failed on island: " .. diff_dyn)
             assert_contains(diff_dyn, "Status: up to date")
 
-            for _, preset_id in ipairs({ "island", "omarchy", "swiss", "ghost" }) do
+            for _, preset_id in ipairs({ "island", "zentui", "swiss", "ghost" }) do
                 local st_res = read_all(env .. " KAZE_DOTS_DIR=" .. q(repo_dir) .. " " .. q(home .. "/.local/bin/kaze-style") .. " --no-reload " .. preset_id .. " 2>&1")
                 assert_contains(st_res, "Applied layout '" .. preset_id .. "'")
                 local d_out, d_ok = read_all(env .. " " .. doc .. " --diff --template " .. q(repo_dir .. "/config/kaze-shell/config.toml") .. " 2>&1")
@@ -250,7 +250,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
             local rb2_dir = assert(fs.read_file(cfg .. "/kaze/last-backup")):gsub("\n$", "")
             assert(read_all(env .. " " .. q(rb2_dir .. "/rollback.sh") .. " --yes 2>&1"))
-            assert_eq(fs.read_file(layout_state_file), 'preset = "omarchy"\n')
+            assert_eq(fs.read_file(layout_state_file), 'preset = "zentui"\n')
         end)
         rm_rf(tmp)
         if not ok_test then error(err_test, 0) end

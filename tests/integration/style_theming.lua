@@ -78,7 +78,7 @@ local function split_lines(text)
   return lines
 end
 
-local PRESETS = { "island", "omarchy", "swiss", "ghost" }
+local PRESETS = { "island", "zentui", "swiss", "ghost" }
 
 local ALIASES = {
   ["dynamic-island"] = "island",
@@ -87,13 +87,14 @@ local ALIASES = {
   ["concave-notch"] = "island",
   glass = "island",
   macos = "island",
-  ["omarchy-rail"] = "omarchy",
-  rail = "omarchy",
-  brutalist = "omarchy",
-  ["tui-hacker"] = "omarchy",
-  tui = "omarchy",
-  hacker = "omarchy",
-  ["floating-rail"] = "omarchy",
+  omarchy = "zentui",
+  ["omarchy-rail"] = "zentui",
+  rail = "zentui",
+  brutalist = "zentui",
+  ["tui-hacker"] = "zentui",
+  tui = "zentui",
+  hacker = "zentui",
+  ["floating-rail"] = "zentui",
   ["swiss-grid"] = "swiss",
   notion = "swiss",
   ["corner-hud"] = "swiss",
@@ -258,10 +259,10 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       for _, argv in ipairs({
         { "--bogus" },
         { "-x" },
-        { "omarchy", "swiss" },
+        { "zentui", "swiss" },
         { "not-a-style" },
         { "island", "--bogus" },
-        { "../omarchy" },
+        { "../zentui" },
       }) do
         local res = sb:run("bin/kaze-style", argv)
         assert_eq(res.code, 2, "invalid args (" .. table.concat(argv, " ") .. ") must exit 2")
@@ -337,13 +338,13 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
   test("bb.style.menu_dmenu_and_hub_flows", function()
     with_sandbox(abs_repo, function(sb)
       sb:seed()
-      assert_eq(sb:run("bin/kaze-style", { "omarchy", "--no-reload" }).code, 0)
+      assert_eq(sb:run("bin/kaze-style", { "zentui", "--no-reload" }).code, 0)
 
       local r_menu = sb:run("bin/kaze-style", { "--menu" }, {
         TEST_STYLE_CHOICE = "  swiss     | 30px paper-light text strip, 1px borders",
       })
       assert_eq(r_menu.code, 0, r_menu.stderr)
-      assert_contains(read_file(sb.root .. "/dmenu.in") or "", "* omarchy")
+      assert_contains(read_file(sb.root .. "/dmenu.in") or "", "* zentui")
       assert_contains(read_file(sb:layout_state_path()) or "", 'preset = "swiss"\n')
 
       local r_cancel = sb:run("bin/kaze-style", { "--menu" }, { TEST_STYLE_CHOICE = "" })

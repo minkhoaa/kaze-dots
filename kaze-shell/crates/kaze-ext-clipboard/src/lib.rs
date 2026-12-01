@@ -1191,11 +1191,12 @@ fn build_clipboard_surface(
             Control::new(preview, parent),
             tokens.geometry.card_radius.0,
         );
+        let card_pad = gap.max(10.0);
         let padded = Rect::new(
-            preview.x + gap,
-            preview.y + gap,
-            (preview.w - 2.0 * gap).max(1.0),
-            (preview.h - 2.0 * gap).max(1.0),
+            preview.x + card_pad,
+            preview.y + card_pad,
+            (preview.w - 2.0 * card_pad).max(1.0),
+            (preview.h - 2.0 * card_pad).max(1.0),
         );
         if let Some((tw, th, rgba)) = &entry.thumb_rgba {
             commands.push(preview_image(padded, *tw, *th, rgba));
@@ -1225,7 +1226,8 @@ fn build_clipboard_surface(
         width,
         height: total_h,
         margin: EdgeInsets {
-            top: cfg.offset_y,
+            top: (cfg.offset_y - state.top_bar_reserved_height())
+                .max(kaze_core::design::POPOVER_GAP),
             ..Default::default()
         },
         corner_radius: tokens.geometry.panel_radius.0,

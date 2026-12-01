@@ -233,7 +233,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
     }
 
     local CANONICAL_STYLES = {
-        "island", "omarchy", "swiss", "ghost",
+        "island", "zentui", "swiss", "ghost",
     }
 
     local STYLE_ALIASES = {
@@ -243,13 +243,14 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         ["concave-notch"] = "island",
         ["glass"] = "island",
         ["macos"] = "island",
-        ["omarchy-rail"] = "omarchy",
-        ["rail"] = "omarchy",
-        ["brutalist"] = "omarchy",
-        ["tui-hacker"] = "omarchy",
-        ["tui"] = "omarchy",
-        ["hacker"] = "omarchy",
-        ["floating-rail"] = "omarchy",
+        ["omarchy"] = "zentui",
+        ["omarchy-rail"] = "zentui",
+        ["rail"] = "zentui",
+        ["brutalist"] = "zentui",
+        ["tui-hacker"] = "zentui",
+        ["tui"] = "zentui",
+        ["hacker"] = "zentui",
+        ["floating-rail"] = "zentui",
         ["swiss-grid"] = "swiss",
         ["notion"] = "swiss",
         ["corner-hud"] = "swiss",

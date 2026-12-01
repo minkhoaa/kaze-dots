@@ -31,6 +31,10 @@ pub const TRACK: LogicalPx = LogicalPx(4.0);
 pub const THUMB: LogicalPx = LogicalPx(12.0);
 pub const STATUS_DOT: LogicalPx = LogicalPx(4.0);
 pub const SCROLL_TRACK: LogicalPx = LogicalPx(4.0);
+pub const MENU_ROW_GAP: LogicalPx = LogicalPx(2.0);
+pub const ACTIVE_PILL_CLEARANCE: LogicalPx = LogicalPx(13.0);
+pub const POPOVER_GAP: i32 = 8;
+pub const EDGE_MARGIN: i32 = 12;
 pub const HAIRLINE: DevicePx = DevicePx(1);
 pub const FOCUS_LINE: DevicePx = DevicePx(2);
 pub const GRAPH_LINE: LogicalPx = LogicalPx(1.5);
@@ -164,7 +168,7 @@ impl GeometryProfile {
         permits_blur: true,
     };
 
-    const OMARCHY: Self = Self {
+    const ZENTUI: Self = Self {
         density: Density::Compact,
         panel_inset: LogicalPx(12.0),
         section_gap: LogicalPx(12.0),
@@ -172,9 +176,9 @@ impl GeometryProfile {
         row_height: LogicalPx(36.0),
         control_height: LogicalPx(32.0),
         control_pad_x: LogicalPx(10.0),
-        panel_radius: LogicalPx(0.0),
-        card_radius: LogicalPx(0.0),
-        control_radius: LogicalPx(0.0),
+        panel_radius: LogicalPx(16.0),
+        card_radius: LogicalPx(12.0),
+        control_radius: LogicalPx(8.0),
         bar_thickness: LogicalPx(42.0),
         bar_edge: Some(BarPosition::Left),
         permits_blur: false,
@@ -184,15 +188,18 @@ impl GeometryProfile {
     pub const fn for_preset(preset: LayoutPreset) -> Self {
         match preset {
             LayoutPreset::Island => Self::ISLAND,
-            LayoutPreset::Omarchy => Self::OMARCHY,
+            LayoutPreset::Zentui => Self::ZENTUI,
             LayoutPreset::Swiss => Self {
                 density: Density::Tight,
                 item_gap: LogicalPx(4.0),
                 row_height: LogicalPx(32.0),
                 control_pad_x: LogicalPx(8.0),
+                panel_radius: LogicalPx(0.0),
+                card_radius: LogicalPx(0.0),
+                control_radius: LogicalPx(0.0),
                 bar_thickness: LogicalPx(30.0),
                 bar_edge: Some(BarPosition::Top),
-                ..Self::OMARCHY
+                ..Self::ZENTUI
             },
             LayoutPreset::Ghost => Self {
                 panel_radius: LogicalPx(20.0),
@@ -534,22 +541,22 @@ impl ComponentTokens {
                 control,
                 self.primary_min_width.0,
                 pad,
-                0.0,
+                4.0,
                 16.0,
                 gap,
                 button,
             ),
-            ComponentId::SecondaryButton => (control, 64.0, pad, 0.0, 16.0, gap, button),
-            ComponentId::GhostButton => (control, 40.0, pad, 0.0, 16.0, gap, button),
-            ComponentId::IconButton => (32.0, 32.0, 0.0, 0.0, 16.0, 0.0, button),
-            ComponentId::CompactIconButton => (24.0, 24.0, 0.0, 0.0, 14.0, 0.0, button.min(4.0)),
-            ComponentId::PillButton => (32.0, 40.0, 10.0, 0.0, 16.0, 6.0, button.min(16.0)),
-            ComponentId::DangerButton => (control, 80.0, pad, 0.0, 16.0, gap, button),
+            ComponentId::SecondaryButton => (control, 64.0, pad, 4.0, 16.0, gap, button),
+            ComponentId::GhostButton => (control, 40.0, pad, 4.0, 16.0, gap, button),
+            ComponentId::IconButton => (32.0, 32.0, 4.0, 4.0, 16.0, 0.0, button),
+            ComponentId::CompactIconButton => (24.0, 24.0, 4.0, 4.0, 14.0, 0.0, button.min(4.0)),
+            ComponentId::PillButton => (32.0, 40.0, 10.0, 4.0, 16.0, 6.0, button.min(16.0)),
+            ComponentId::DangerButton => (control, 80.0, pad, 4.0, 16.0, gap, button),
             ComponentId::Toggle => (24.0, 40.0, 2.0, 2.0, 0.0, gap, 10.0),
-            ComponentId::Slider => (24.0, 96.0, 6.0, 0.0, 16.0, gap, TRACK.0 * 0.5),
-            ComponentId::TextInput => (control, 120.0, pad, 0.0, 16.0, gap, button),
-            ComponentId::SearchInput => (40.0, 160.0, pad, 0.0, 16.0, gap, button),
-            ComponentId::LabelBadge => (20.0, 20.0, 6.0, 0.0, 12.0, 4.0, button.min(10.0)),
+            ComponentId::Slider => (24.0, 96.0, 6.0, 2.0, 16.0, gap, TRACK.0 * 0.5),
+            ComponentId::TextInput => (control, 120.0, pad.max(12.0), 4.0, 16.0, gap, button),
+            ComponentId::SearchInput => (40.0, 160.0, pad.max(12.0), 4.0, 16.0, gap, button),
+            ComponentId::LabelBadge => (20.0, 20.0, 6.0, 2.0, 12.0, 4.0, button.min(10.0)),
             ComponentId::StatusDot => (
                 STATUS_DOT.0,
                 STATUS_DOT.0,
@@ -562,15 +569,15 @@ impl ComponentTokens {
             ComponentId::Progress => (TRACK.0, 48.0, 0.0, 0.0, 0.0, 0.0, TRACK.0 * 0.5),
             ComponentId::Tooltip => (24.0, 24.0, 8.0, 4.0, 12.0, 4.0, panel.min(8.0)),
             ComponentId::Scrollbar => (24.0, 24.0, 0.0, 0.0, 0.0, 0.0, SCROLL_TRACK.0 * 0.5),
-            ComponentId::ListRow => (row, 96.0, pad, 0.0, 18.0, gap, button),
-            ComponentId::DetailRow => (row.max(44.0), 96.0, pad, 0.0, 18.0, gap, button),
+            ComponentId::ListRow => (row, 96.0, pad, 4.0, 18.0, gap, button),
+            ComponentId::DetailRow => (row.max(44.0), 96.0, pad, 4.0, 18.0, gap, button),
             ComponentId::Card => (40.0, 80.0, gap, gap, 20.0, gap, card),
             ComponentId::QuickTile => (56.0, 88.0, gap, gap, 20.0, gap, card),
             ComponentId::ContextMenu | ComponentId::Popover => {
-                (40.0, 144.0, 8.0, 8.0, 16.0, gap, panel)
+                (40.0, 144.0, 6.0, 6.0, 16.0, MENU_ROW_GAP.0, card.min(14.0))
             }
-            ComponentId::Tab => (32.0, 40.0, pad, 0.0, 16.0, gap, button),
-            ComponentId::SidebarItem => (row, 44.0, pad, 0.0, 16.0, gap, button),
+            ComponentId::Tab => (32.0, 40.0, pad, 4.0, 16.0, gap, button),
+            ComponentId::SidebarItem => (row, 44.0, pad, 4.0, 16.0, gap, button),
             ComponentId::Avatar => (40.0, 40.0, 0.0, 0.0, 20.0, 0.0, 20.0),
             ComponentId::Thumbnail => (32.0, 48.0, 0.0, 0.0, 20.0, 0.0, card),
             ComponentId::Swatch => (24.0, 24.0, 2.0, 2.0, 12.0, 4.0, card.min(4.0)),

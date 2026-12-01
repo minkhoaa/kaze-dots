@@ -405,10 +405,11 @@ fn build_session_surface(
     let pad = tokens.geometry.panel_inset.0;
     let pad_y = pad;
     let title_h = 22.0f32;
-    let section_gap = 10.0f32;
+    let section_gap = tokens.geometry.section_gap.0;
     let card_w = 112.0f32;
     let card_h = 112.0f32;
-    let gap = 10.0f32;
+    let card_pad = 12.0f32;
+    let gap = tokens.geometry.item_gap.0.max(10.0);
     let footer_h = 22.0f32;
     let row_w = count as f32 * card_w + count.saturating_sub(1) as f32 * gap;
     let w = ((pad * 2.0 + row_w).ceil() as u32).max(260);
@@ -482,7 +483,7 @@ fn build_session_surface(
             Color::TRANSPARENT,
         );
 
-        let shortcut_rect = Rect::new(cx + card_w - 28.0, card_y + 8.0, 20.0, 16.0);
+        let shortcut_rect = Rect::new(cx + card_w - card_pad - 18.0, card_y + card_pad, 18.0, 16.0);
         primitives::draw_text(
             &mut commands,
             tokens,
@@ -493,7 +494,7 @@ fn build_session_surface(
             TextAlign::Center,
             1,
         );
-        let badge = Rect::new(cx + (card_w - 24.0) * 0.5, card_y + 28.0, 24.0, 24.0);
+        let badge = Rect::new(cx + (card_w - 24.0) * 0.5, card_y + 30.0, 24.0, 24.0);
         primitives::draw_icon(
             &mut commands,
             badge,
@@ -505,7 +506,12 @@ fn build_session_surface(
         primitives::draw_text(
             &mut commands,
             tokens,
-            Rect::new(cx + 6.0, card_y + 66.0, card_w - 12.0, 36.0),
+            Rect::new(
+                cx + card_pad,
+                card_y + 64.0,
+                card_w - card_pad * 2.0,
+                card_h - 64.0 - card_pad,
+            ),
             act.label(),
             ink,
             TypeRole::LabelMd,

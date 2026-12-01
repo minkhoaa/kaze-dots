@@ -21,7 +21,7 @@ const GALLERY: &str = "kaze-kds-gallery";
 const WIDTH: u32 = 900;
 const HEIGHT: u32 = 500;
 const ESCAPE: u32 = 0xff1b;
-const USAGE: &str = "kds_gallery [--mode dark|light] [--preset omarchy|island|swiss|ghost] [--state all|rest|hover|pressed|selected|focused|disabled] [--high-contrast] [--specimens] [--reduced-motion] [--role layer|xdg] [--output NAME]";
+const USAGE: &str = "kds_gallery [--mode dark|light] [--preset zentui|island|swiss|ghost] [--state all|rest|hover|pressed|selected|focused|disabled] [--high-contrast] [--specimens] [--reduced-motion] [--role layer|xdg] [--output NAME]";
 
 #[derive(Clone, Copy)]
 struct GalleryState {

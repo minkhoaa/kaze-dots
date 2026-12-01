@@ -144,21 +144,26 @@ impl PolkitExtension {
             TEXT_CONTRAST,
         );
         let w = PANEL_W as f32;
-        let h = PANEL_H as f32;
+        let pad = tokens.geometry.panel_inset.0;
+        let section_gap = tokens.geometry.section_gap.0;
+        let gap = tokens.geometry.item_gap.0;
+        let inner_w = w - pad * 2.0;
 
         let mut commands = Vec::new();
         let mut hit_targets = Vec::new();
+        let mut y = pad;
 
         primitives::draw_text(
             &mut commands,
             tokens,
-            Rect::new(22.0, 22.0, w - 44.0, 28.0),
+            Rect::new(pad, y, inner_w, 28.0),
             t(I18nKey::PolkitAuthenticate),
             fg,
             TypeRole::TitleLg,
             TextAlign::Left,
             1,
         );
+        y += 32.0;
 
         let msg = if sess.request.message.trim().is_empty() {
             sess.request.action_id.as_str()
@@ -168,13 +173,14 @@ impl PolkitExtension {
         primitives::draw_text(
             &mut commands,
             tokens,
-            Rect::new(22.0, 52.0, w - 44.0, 42.0),
+            Rect::new(pad, y, inner_w, 40.0),
             msg,
             muted,
             TypeRole::BodyMd,
             TextAlign::Left,
             2,
         );
+        y += 40.0 + gap;
 
         let user = Self::current_user(sess);
         let id_label = match user {
@@ -184,7 +190,8 @@ impl PolkitExtension {
             Some(user) => format!("{user} - {}", sess.request.action_id),
             None => sess.request.action_id.clone(),
         };
-        let id_rect = Rect::new(22.0, 96.0, w - 44.0, 26.0);
+        let id_h = tokens.geometry.row_height.0;
+        let id_rect = Rect::new(pad, y, inner_w, id_h);
         let id_layout = primitives::draw_list_row(
             &mut commands,
             tokens,
@@ -197,9 +204,11 @@ impl PolkitExtension {
         if sess.request.identities.len() > 1 {
             hit_targets.extend(id_layout.hit_target("polkit:identity"));
         }
+        y += id_h + section_gap;
 
         let error = sess.error.as_ref().filter(|_| !sess.submitting);
-        let input_rect = Rect::new(22.0, 134.0, w - 44.0, 40.0);
+        let input_h = tokens.geometry.control_height.0.max(40.0);
+        let input_rect = Rect::new(pad, y, inner_w, input_h);
         let (display_text, cursor_byte) = if sess.echo {
             (self.input.text.clone(), self.input.cursor)
         } else {
@@ -231,17 +240,19 @@ impl PolkitExtension {
                 error: error.is_some(),
             },
         );
+        y += input_h + gap;
         if let Some(err) = error {
             primitives::draw_text(
                 &mut commands,
                 tokens,
-                Rect::new(22.0, 182.0, w - 44.0, 32.0),
+                Rect::new(pad, y, inner_w, 32.0),
                 err.as_str(),
                 urgent,
                 TypeRole::Caption,
                 TextAlign::Left,
                 2,
             );
+            y += 32.0 + gap;
         }
 
         let metrics = tokens
@@ -249,9 +260,8 @@ impl PolkitExtension {
             .metrics(kaze_core::design::ComponentId::PrimaryButton);
         let btn_h = metrics.height.0;
         let btn_w = 132.0;
-        let pad = tokens.geometry.panel_inset.0;
-        let gap = tokens.geometry.item_gap.0;
-        let btn_y = h - pad - btn_h;
+        let btn_y = y.max(PANEL_H as f32 - pad - btn_h);
+        let panel_h = (btn_y + btn_h + pad).ceil() as u32;
         for (id, rect, label, variant, disabled) in [
             (
                 "polkit:cancel",
@@ -293,7 +303,7 @@ impl PolkitExtension {
             anchor: Anchor::empty(),
             exclusive_zone: 0,
             width: PANEL_W,
-            height: PANEL_H,
+            height: panel_h,
             margin: EdgeInsets::default(),
             corner_radius: tokens.geometry.panel_radius.0,
             background: Color::TRANSPARENT,
@@ -303,7 +313,7 @@ impl PolkitExtension {
             hit_targets,
             animating: false,
             input_regions: None,
-            ime_cursor_rect: None, // Never offer credentials to a third-party input method.
+            ime_cursor_rect: None,
             track_pointer_motion: true,
         };
         primitives::draw_surface_frame(&mut spec, tokens, ElevationLevel::Level3);

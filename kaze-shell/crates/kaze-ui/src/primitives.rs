@@ -1,7 +1,8 @@
 use kaze_core::design::{
     AccentPart, AccentRole, Alpha, BackgroundRole, BorderRole, ColorRole, ComponentId,
-    ControlState, DesignTokens, ElevationLevel, ForegroundRole, TypeRole, FOCUS_GAP, FOCUS_LINE,
-    HAIRLINE, HIGH_TEXT_CONTRAST, MARK_CONTRAST, MIN_TARGET, TEXT_CONTRAST, THUMB, TRACK,
+    ControlState, DesignTokens, ElevationLevel, ForegroundRole, TypeRole, ACTIVE_PILL_CLEARANCE,
+    FOCUS_GAP, FOCUS_LINE, HAIRLINE, HIGH_TEXT_CONTRAST, MARK_CONTRAST, MIN_TARGET, TEXT_CONTRAST,
+    THUMB, TRACK,
 };
 use kaze_core::surface::{DesignInputPaint, DesignPaint};
 use kaze_core::{
@@ -103,7 +104,21 @@ pub fn layout_control(
 ) -> ControlLayout {
     let metrics = tokens.components.metrics(component);
     let visual = control.rect;
-    let content = inset(visual, metrics.pad_x.0, metrics.pad_y.0);
+    let min_inset = if matches!(
+        component,
+        ComponentId::StatusDot | ComponentId::Progress | ComponentId::Scrollbar
+    ) {
+        0.0
+    } else if control.state.keyboard_focus {
+        FOCUS_GAP.0 + f32::from(FOCUS_LINE.0)
+    } else {
+        2.0
+    };
+    let max_pad_x = ((visual.w - 12.0) * 0.5).max(min_inset);
+    let max_pad_y = ((visual.h - 12.0) * 0.5).max(min_inset);
+    let pad_x = metrics.pad_x.0.min(max_pad_x).max(min_inset);
+    let pad_y = metrics.pad_y.0.min(max_pad_y).max(min_inset);
+    let content = inset(visual, pad_x, pad_y);
     let focus = inset(visual, FOCUS_GAP.0, FOCUS_GAP.0);
     let min_x = (MIN_TARGET.0 - visual.w).max(0.0) * 0.5;
     let min_y = (MIN_TARGET.0 - visual.h).max(0.0) * 0.5;
@@ -431,7 +446,7 @@ pub fn draw_list_row(
     content: Content<'_>,
 ) -> ControlLayout {
     let component = ComponentId::ListRow;
-    let layout = layout_control(tokens, control, component);
+    let mut layout = layout_control(tokens, control, component);
     let state = control.state;
     let backing = tokens.color(ColorRole::Background(control.parent));
     let tint = tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Tint));
@@ -451,10 +466,25 @@ pub fn draw_list_row(
         background,
         state,
     );
-    let radius = tokens.components.metrics(component).radius.0;
+    let radius = if control.parent == BackgroundRole::Popover {
+        let menu = tokens.components.metrics(ComponentId::ContextMenu);
+        tokens
+            .radius
+            .concentric(menu.radius, menu.pad_x)
+            .0
+            .min(tokens.components.metrics(component).radius.0)
+    } else {
+        tokens.components.metrics(component).radius.0
+    };
     outline(commands, tokens, layout, control, radius, fill, None);
     if selected {
         draw_active_indicator(commands, tokens, layout.visual, background);
+        let min_x = layout.visual.x + ACTIVE_PILL_CLEARANCE.0;
+        if layout.content.x < min_x {
+            let shift = min_x - layout.content.x;
+            layout.content.x = min_x;
+            layout.content.w = (layout.content.w - shift).max(0.0);
+        }
     }
     control_content(
         commands,
@@ -854,13 +884,12 @@ pub fn draw_surface_frame(
 ) {
     let mut frame = Vec::with_capacity(1);
     let rect = Rect::new(0.0, 0.0, spec.width as f32, spec.height as f32);
-    draw_panel(
-        &mut frame,
-        tokens,
-        rect,
-        tokens.geometry.panel_radius.0,
-        elevation,
-    );
+    let radius = if spec.corner_radius > 0.0 {
+        spec.corner_radius.min(tokens.geometry.panel_radius.0)
+    } else {
+        tokens.geometry.panel_radius.0
+    };
+    draw_panel(&mut frame, tokens, rect, radius, elevation);
     spec.background = Color::TRANSPARENT;
     spec.border_color = Color::TRANSPARENT;
     spec.border_width = 0.0;
@@ -953,13 +982,8 @@ fn raised_panel_fill(tokens: &DesignTokens, parent: BackgroundRole, fill: Color)
 }
 
 pub fn draw_popover(commands: &mut Vec<PaintCmd>, tokens: &DesignTokens, rect: Rect) {
-    draw_opaque_panel(
-        commands,
-        tokens,
-        rect,
-        tokens.geometry.panel_radius.0,
-        ElevationLevel::Level2,
-    );
+    let radius = tokens.components.metrics(ComponentId::Popover).radius.0;
+    draw_opaque_panel(commands, tokens, rect, radius, ElevationLevel::Level2);
 }
 
 pub fn draw_badge(
@@ -1246,6 +1270,116 @@ mod tests {
             let panel = backdrop.blend_over(base.with_opacity(0.90), 1.0);
             let raised = panel.blend_over(paint, 1.0);
             assert!(raised.r > panel.r && raised.g > panel.g && raised.b > panel.b);
+        }
+    }
+
+    #[test]
+    fn controls_preserve_border_and_focus_insets_and_popover_concentricity() {
+        let interactive = [
+            ComponentId::PrimaryButton,
+            ComponentId::SecondaryButton,
+            ComponentId::GhostButton,
+            ComponentId::DangerButton,
+            ComponentId::IconButton,
+            ComponentId::CompactIconButton,
+            ComponentId::PillButton,
+            ComponentId::TextInput,
+            ComponentId::SearchInput,
+            ComponentId::ListRow,
+            ComponentId::Tab,
+            ComponentId::SidebarItem,
+            ComponentId::Toggle,
+            ComponentId::Slider,
+        ];
+        for preset in [
+            LayoutPreset::Island,
+            LayoutPreset::Zentui,
+            LayoutPreset::Swiss,
+            LayoutPreset::Ghost,
+        ] {
+            let tokens = DesignTokens::resolve(
+                ThemeMode::Dark,
+                preset,
+                ThemeSeed::Default,
+                false,
+                &DesignOverrides::default(),
+            );
+            assert!(
+                tokens.geometry.panel_radius.0 - tokens.geometry.card_radius.0
+                    <= tokens.geometry.panel_inset.0
+            );
+            for focused in [false, true] {
+                let min_inset = if focused {
+                    FOCUS_GAP.0 + FOCUS_LINE.0 as f32
+                } else {
+                    2.0
+                };
+                for component in interactive {
+                    let metrics = tokens.components.metrics(component);
+                    let rect = Rect::new(
+                        0.0,
+                        0.0,
+                        metrics.min_width.0.max(120.0),
+                        metrics.height.0.max(24.0),
+                    );
+                    let control =
+                        Control::new(rect, BackgroundRole::Panel).with_state(ControlState {
+                            keyboard_focus: focused,
+                            ..ControlState::default()
+                        });
+                    let layout = layout_control(&tokens, control, component);
+                    assert!(layout.content.x >= layout.visual.x + min_inset);
+                    assert!(layout.content.y >= layout.visual.y + min_inset);
+                    assert!(
+                        layout.content.x + layout.content.w
+                            <= layout.visual.x + layout.visual.w - min_inset
+                    );
+                    assert!(
+                        layout.content.y + layout.content.h
+                            <= layout.visual.y + layout.visual.h - min_inset
+                    );
+                }
+            }
+            for input_id in [ComponentId::TextInput, ComponentId::SearchInput] {
+                let metrics = tokens.components.metrics(input_id);
+                assert!(metrics.pad_x.0 >= 12.0);
+                assert!(metrics.pad_y.0 >= 4.0);
+            }
+            let narrow = layout_control(
+                &tokens,
+                Control::new(Rect::new(0.0, 0.0, 24.0, 22.0), BackgroundRole::Card),
+                ComponentId::SecondaryButton,
+            );
+            assert!(narrow.content.w >= 12.0);
+            assert!(narrow.content.x >= narrow.visual.x + 2.0);
+            let mut row_cmds = Vec::new();
+            let row_layout = draw_list_row(
+                &mut row_cmds,
+                &tokens,
+                Control::new(Rect::new(0.0, 0.0, 200.0, 36.0), BackgroundRole::Popover).with_state(
+                    ControlState {
+                        selected: true,
+                        ..ControlState::default()
+                    },
+                ),
+                Content {
+                    text: "Active",
+                    icon: None,
+                },
+            );
+            assert!(row_layout.content.x >= row_layout.visual.x + ACTIVE_PILL_CLEARANCE.0);
+            let inner_radius = row_cmds
+                .iter()
+                .find_map(|cmd| match cmd {
+                    PaintCmd::Design(DesignPaint::Frame { radii, .. }) => Some(radii.tl),
+                    _ => None,
+                })
+                .expect("list row frame");
+            for container in [ComponentId::ContextMenu, ComponentId::Popover] {
+                let menu = tokens.components.metrics(container);
+                let pad = menu.pad_x.0.min(menu.pad_y.0);
+                assert!(menu.radius.0 - inner_radius <= pad);
+            }
         }
     }
 }

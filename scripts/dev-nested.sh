@@ -12,7 +12,7 @@ SHOT_DIR="/tmp/kaze-nested-shots"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/dev-nested.sh [--headless] [--watch] [--size WxH] [--preset island|omarchy|swiss|ghost] [--mode dark|light] [--no-build] [--shot-dir PATH]
+Usage: scripts/dev-nested.sh [--headless] [--watch] [--size WxH] [--preset island|zentui|swiss|ghost] [--mode dark|light] [--no-build] [--shot-dir PATH]
 
 Runs an isolated nested Hyprland session with a private D-Bus and XDG tree so
 kaze-shell blur, springs, and interactions can be tested without touching the
@@ -42,7 +42,8 @@ while [ "$#" -gt 0 ]; do
         --preset)
             [ "$#" -ge 2 ] || { echo "dev-nested.sh: --preset requires a value" >&2; exit 2; }
             case "$2" in
-                island|omarchy|swiss|ghost) PRESET="$2" ;;
+                island|zentui|swiss|ghost) PRESET="$2" ;;
+                omarchy) PRESET="zentui" ;;
                 *) echo "dev-nested.sh: invalid --preset '$2'" >&2; exit 2 ;;
             esac
             shift 2

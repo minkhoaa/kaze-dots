@@ -1034,6 +1034,86 @@ impl AppState {
             .unwrap_or(self.active_workspace_id)
     }
 
+    pub fn primary_bar_edge(&self) -> Option<crate::layout::BarEdgeInfo> {
+        if !self.config.bar.enabled
+            || self.hide_all_bars
+            || self.layout_preset == LayoutPreset::Ghost
+        {
+            return None;
+        }
+        let bar = &self.config.bar;
+        if !bar.bars.is_empty() {
+            let chosen = bar
+                .bars
+                .iter()
+                .find(|b| b.enabled && b.id == "main")
+                .or_else(|| bar.bars.iter().find(|b| b.enabled))?;
+            let click_through = matches!(
+                chosen.section_mode.trim().to_ascii_lowercase().as_str(),
+                "island" | "pills"
+            );
+            return Some(crate::layout::BarEdgeInfo {
+                position: chosen.position,
+                exclusive: chosen.exclusive && !chosen.island_mode && !click_through,
+                thickness: chosen.thickness as i32,
+                margin_edge: chosen.margin_edge,
+            });
+        }
+        let custom_slots = bar.island_mode
+            || !bar.start_slots.is_empty()
+            || !bar.center_slots.is_empty()
+            || self.config.widget.contains_key("clock")
+            || bar.end_slots.as_slice() != crate::BarConfig::DEFAULT_END_SLOTS
+            || bar
+                .end_slots
+                .iter()
+                .any(|s| self.config.widget.contains_key(s));
+        match self.layout_preset {
+            LayoutPreset::Island if !custom_slots && bar.monitors.is_empty() => {
+                let is_notch = self.config.island.style == crate::IslandStyle::Notch;
+                Some(crate::layout::BarEdgeInfo {
+                    position: BarPosition::Top,
+                    exclusive: true,
+                    thickness: if is_notch { 30 } else { 34 },
+                    margin_edge: if is_notch { 0 } else { 8 },
+                })
+            }
+            LayoutPreset::Swiss => {
+                let pos = if bar.position == BarPosition::Left {
+                    BarPosition::Top
+                } else {
+                    bar.position
+                };
+                Some(crate::layout::BarEdgeInfo {
+                    position: pos,
+                    exclusive: bar.exclusive,
+                    thickness: 30,
+                    margin_edge: 0,
+                })
+            }
+            LayoutPreset::Zentui | LayoutPreset::Island => {
+                let click_through = matches!(
+                    bar.section_mode.trim().to_ascii_lowercase().as_str(),
+                    "island" | "pills"
+                );
+                Some(crate::layout::BarEdgeInfo {
+                    position: bar.position,
+                    exclusive: bar.exclusive && !bar.island_mode && !click_through,
+                    thickness: bar.thickness as i32,
+                    margin_edge: bar.margin_edge,
+                })
+            }
+            LayoutPreset::Ghost => None,
+        }
+    }
+
+    pub fn top_bar_reserved_height(&self) -> i32 {
+        match self.primary_bar_edge() {
+            Some(bar) if bar.position == BarPosition::Top => bar.reserved_span(),
+            _ => 0,
+        }
+    }
+
     pub fn top_bar_occupies_center(&self) -> bool {
         if !self.config.bar.enabled
             || self.hide_all_bars
@@ -1072,7 +1152,7 @@ impl AppState {
                     || (!mon_non_top
                         && matches!(bar.position, BarPosition::Left | BarPosition::Top))
             }
-            LayoutPreset::Omarchy => mon_top || bar.position == BarPosition::Top,
+            LayoutPreset::Zentui => mon_top || bar.position == BarPosition::Top,
             LayoutPreset::Island => {
                 (custom_slots || !bar.monitors.is_empty())
                     && (mon_top || bar.position == BarPosition::Top)

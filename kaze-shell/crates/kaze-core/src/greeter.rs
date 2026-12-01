@@ -136,7 +136,7 @@ impl Default for GreeterBundle {
             sans_font: "Rubik".into(),
             clock_font: "Rubik".into(),
             font_scale: 1.0,
-            layout: LayoutPreset::Omarchy,
+            layout: LayoutPreset::Zentui,
             locale: "en".into(),
             colors: GreeterColors::default(),
             wallpaper: None,

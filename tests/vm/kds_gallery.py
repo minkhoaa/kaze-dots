@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 OUTPUT = "Virtual-1"
-PRESETS = ("omarchy", "island", "swiss", "ghost")
+PRESETS = ("zentui", "island", "swiss", "ghost")
 SCALES = (1, 1.25, 1.5, 2)
 
 

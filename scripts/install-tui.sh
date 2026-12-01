@@ -533,13 +533,13 @@ draw_style_card() {
 
 STYLE_IDS=(
     "island"
-    "omarchy"
+    "zentui"
     "swiss"
     "ghost"
 )
 STYLE_TITLES=(
     "Dynamic Island"
-    "Omarchy / Left Rail"
+    "Zentui / Left Rail"
     "Swiss Grid"
     "Ghost / Zero-Bar"
 )
@@ -557,7 +557,7 @@ STYLE_TAGS=(
 )
 STYLE_DESCS=(
     "Centered pill expanding on media, record & share (12px rounding)"
-    "Flush left 42px industrial rail, 0px corners, 2px borders"
+    "Left 42px Material 3 rail, rounded shell chrome, sharp windows"
     "Warm paper-light 30px text strip, 1px borders"
     "0px edge-to-edge workspace; hold Super or edge to peek bar"
 )

@@ -61,8 +61,8 @@ services and Display Manager, and records the active profile and visual style un
 Options:
   --profile <minimal|full>      Select installation profile (default: full)
   --style <preset>              Select kaze-shell layout preset (default: island)
-                                  Presets: island, omarchy, swiss, ghost
-                                  Aliases: dynamic-island, omarchy-rail, swiss-grid, ghost-zero
+                                  Presets: island, zentui, swiss, ghost
+                                  Aliases: dynamic-island, omarchy, omarchy-rail, swiss-grid, ghost-zero
   --dm <none|kaze|ly|greetd>    Official display manager (default: kaze; none = TTY1)
   --aur <none|yay-bin|paru-bin> AUR helper built after core install (default: yay-bin)
   --rebuild-shell               Force rebuilding kaze-shell release binary from source
@@ -100,7 +100,7 @@ while (( $# > 0 )); do
             ;;
         --style)
             if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
-                echo "install.sh: --style requires a preset name (island, omarchy, swiss, ghost)" >&2
+                echo "install.sh: --style requires a preset name (island, zentui, swiss, ghost)" >&2
                 exit 2
             fi
             STYLE="$2"
@@ -249,13 +249,13 @@ case "$AUR_HELPER" in
 esac
 
 case "$STYLE" in
-    island|omarchy|swiss|ghost) ;;
+    island|zentui|swiss|ghost) ;;
     dynamic-island|hardware-notch|glass-studio|concave-notch|glass|macos) STYLE="island" ;;
-    omarchy-rail|rail|brutalist|tui-hacker|tui|hacker|floating-rail)     STYLE="omarchy" ;;
+    omarchy|omarchy-rail|rail|brutalist|tui-hacker|tui|hacker|floating-rail) STYLE="zentui" ;;
     swiss-grid|notion|corner-hud|floating-islands|retro-90s|retro|win95|pixel|cinema-frame|cinema) STYLE="swiss" ;;
     ghost-zero|zero-bar) STYLE="ghost" ;;
     *)
-        echo "install.sh: invalid style '$STYLE' (expected: island, omarchy, swiss, ghost)" >&2
+        echo "install.sh: invalid style '$STYLE' (expected: island, zentui, swiss, ghost)" >&2
         exit 2
         ;;
 esac

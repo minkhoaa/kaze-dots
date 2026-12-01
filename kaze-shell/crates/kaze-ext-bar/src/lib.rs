@@ -15,13 +15,14 @@ use widgets::{
 
 use kaze_core::compositor::{CompositorKind, WmAction};
 use kaze_core::design::{
-    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, DesignTokens, ElevationLevel,
-    ForegroundRole, LogicalPx, TypeRole, HAIRLINE, MARK_CONTRAST, STATUS_DOT, TEXT_CONTRAST,
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
+    DesignTokens, ElevationLevel, ForegroundRole, LogicalPx, TypeRole, EDGE_MARGIN, HAIRLINE,
+    MARK_CONTRAST, MENU_ROW_GAP, POPOVER_GAP, STATUS_DOT, TEXT_CONTRAST,
 };
-use kaze_core::{CornerRadii, IconKind};
+use kaze_core::{bar_anchored_placement, BarEdgeInfo, BarPopoverAlign, CornerRadii, IconKind};
 use kaze_ui::primitives::{
-    draw_frame, draw_hairline, draw_icon, draw_panel_frame, draw_status_dot, draw_surface_frame,
-    draw_text, fill_rect, panel_background,
+    draw_frame, draw_hairline, draw_icon, draw_list_row, draw_panel_frame, draw_popover,
+    draw_status_dot, draw_text, fill_rect, panel_background, Content, Control,
 };
 
 const GHOST_PEEK_TIMER_ID: &str = "bar:ghost-peek-hide";
@@ -34,7 +35,8 @@ const BAR_BACKGROUND: &str = "bar:background";
 struct WinMenuState {
     output_name: String,
     bar_id: String,
-    bar_position: BarPosition,
+    bar_edge: BarEdgeInfo,
+    anchor_offset: Option<i32>,
     window_addr: String,
     floating: bool,
     fullscreen: bool,
@@ -160,9 +162,7 @@ impl BarExtension {
                     center_slots: state.config.bar.center_slots.clone(),
                     end_slots: state.config.bar.end_slots.clone(),
                 };
-                if state.layout_preset == LayoutPreset::Swiss && eff.style == LayoutPreset::Omarchy
-                {
-                    // Custom slots use the shared compositor; default Swiss from Omarchy's Left rail to Top unless the user picked another edge.
+                if state.layout_preset == LayoutPreset::Swiss && eff.style == LayoutPreset::Zentui {
                     if eff.position == BarPosition::Left {
                         eff.position = BarPosition::Top;
                     }
@@ -210,7 +210,7 @@ impl BarExtension {
                             format!("kaze-bar-{}-{}", inst.id, output.name)
                         };
                     let mut eff = EffectiveBar {
-                        style: LayoutPreset::Omarchy,
+                        style: LayoutPreset::Zentui,
                         surface_id,
                         namespace,
                         output_name: output.name.clone(),
@@ -249,7 +249,7 @@ impl BarExtension {
                     bar.thickness = 34;
                 }
                 if bar.style != LayoutPreset::Swiss {
-                    bar.style = LayoutPreset::Omarchy;
+                    bar.style = LayoutPreset::Zentui;
                 }
                 bar.island_mode = false;
                 bar.section_mode = "solid".into();
@@ -378,8 +378,10 @@ impl BarExtension {
         let bars = self.effective_bars(state);
         self.ws_springs
             .retain(|id, _| bars.iter().any(|bar| &bar.surface_id == id));
-        self.hovered_targets
-            .retain(|id, _| bars.iter().any(|bar| &bar.surface_id == id));
+        let has_win_menu = self.win_menu.is_some();
+        self.hovered_targets.retain(|id, _| {
+            (has_win_menu && id == "bar:winmenu") || bars.iter().any(|bar| &bar.surface_id == id)
+        });
         for bar in bars.iter().filter(|bar| bar.style != LayoutPreset::Swiss) {
             let workspaces = collect_workspaces(state, &bar.output_name);
             let springs = self.ws_springs.entry(bar.surface_id.clone()).or_default();
@@ -478,7 +480,7 @@ impl BarExtension {
                 .filter(|(edge, _)| *edge == bar.position)
                 .map(|&(_, length)| length);
             let mut spec = match bar.style {
-                LayoutPreset::Omarchy => build_bar_surface(
+                LayoutPreset::Zentui => build_bar_surface(
                     state,
                     output,
                     bar,
@@ -559,7 +561,8 @@ impl BarExtension {
 
         if let Some(ref menu) = self.win_menu {
             if let Some(output) = state.outputs.get(&menu.output_name) {
-                if let Some(spec) = build_win_menu_surface(state, output, menu) {
+                let hovered = self.hovered_targets.get("bar:winmenu").map(String::as_str);
+                if let Some(spec) = build_win_menu_surface(state, output, menu, hovered) {
                     self.cached_specs.push(spec);
                 }
             }
@@ -1074,17 +1077,56 @@ impl KazeExtension for BarExtension {
                                 if self.win_menu.is_some() {
                                     self.win_menu = None;
                                 } else {
-                                    let pos = self
+                                    let spec = self
                                         .cached_specs
                                         .iter()
-                                        .find(|spec| spec.id == *surface_id)
-                                        .map_or(ctx.state.config.bar.position, |spec| {
-                                            bar_position(spec.anchor)
-                                        });
+                                        .find(|spec| spec.id == *surface_id);
+                                    let pos = spec.map_or(ctx.state.config.bar.position, |spec| {
+                                        bar_position(spec.anchor)
+                                    });
+                                    let bar_edge = spec.map_or_else(
+                                        || {
+                                            ctx.state.primary_bar_edge().unwrap_or(BarEdgeInfo {
+                                                position: pos,
+                                                exclusive: ctx.state.config.bar.exclusive,
+                                                thickness: ctx.state.config.bar.thickness as i32,
+                                                margin_edge: ctx.state.config.bar.margin_edge,
+                                            })
+                                        },
+                                        |spec| {
+                                            let margin_edge = match pos {
+                                                BarPosition::Left => spec.margin.left,
+                                                BarPosition::Right => spec.margin.right,
+                                                BarPosition::Top => spec.margin.top,
+                                                BarPosition::Bottom => spec.margin.bottom,
+                                            };
+                                            let thickness = if pos.is_vertical() {
+                                                spec.width as i32
+                                            } else {
+                                                spec.height as i32
+                                            };
+                                            BarEdgeInfo {
+                                                position: pos,
+                                                exclusive: spec.exclusive_zone > 0,
+                                                thickness,
+                                                margin_edge,
+                                            }
+                                        },
+                                    );
+                                    let anchor_offset = spec.and_then(|spec| {
+                                        let hit =
+                                            spec.hit_targets.iter().find(|h| h.id == *target_id)?;
+                                        Some(if pos.is_vertical() {
+                                            spec.margin.top + hit.rect.y.round() as i32
+                                        } else {
+                                            spec.margin.left + hit.rect.x.round() as i32
+                                        })
+                                    });
                                     self.win_menu = Some(WinMenuState {
                                         output_name,
                                         bar_id: surface_id.clone(),
-                                        bar_position: pos,
+                                        bar_edge,
+                                        anchor_offset,
                                         window_addr: w.address.clone(),
                                         floating: w.floating,
                                         fullscreen: w.fullscreen,
@@ -1499,7 +1541,7 @@ fn implicit_bar_style(state: &AppState, has_monitor_override: bool) -> LayoutPre
             .iter()
             .any(|slot| state.config.widget.contains_key(slot)))
     {
-        LayoutPreset::Omarchy
+        LayoutPreset::Zentui
     } else {
         state.layout_preset
     }
@@ -1917,11 +1959,11 @@ fn workspace_pill(
     } else {
         ColorRole::Foreground(ForegroundRole::Primary)
     };
-    let radius = tokens
-        .radius
-        .pill(rect)
-        .0
-        .min(tokens.geometry.control_radius.0);
+    let radius = if tokens.geometry.control_radius.0 > 0.0 {
+        tokens.radius.pill(rect).0
+    } else {
+        0.0
+    };
     fill_rect(commands, rect, radius, fill);
     draw_text(
         commands,
@@ -2979,15 +3021,15 @@ fn build_win_menu_surface(
     state: &AppState,
     output: &OutputInfo,
     menu: &WinMenuState,
+    hovered_item: Option<&str>,
 ) -> Option<SurfaceSpec> {
     let tokens = state.design.as_ref();
-    let background = tokens.color(ColorRole::Background(BackgroundRole::Popover));
-    let ink = |role| tokens.foreground_for(role, background, TEXT_CONTRAST);
-    let on_surface = ink(ColorRole::Foreground(ForegroundRole::Primary));
-    let primary = ink(ColorRole::Accent(AccentRole::Accent, AccentPart::Ink));
-    let error = ink(ColorRole::Accent(AccentRole::Danger, AccentPart::Ink));
+    let menu_metrics = tokens.components.metrics(ComponentId::ContextMenu);
+    let row_h = tokens.components.metrics(ComponentId::ListRow).height.0;
+    let row_gap = MENU_ROW_GAP.0;
+    let pad_x = menu_metrics.pad_x.0;
+    let pad_y = menu_metrics.pad_y.0;
 
-    let w = 176u32;
     let caps = &state.capabilities;
     let items: Vec<_> = [
         (
@@ -2998,16 +3040,26 @@ fn build_win_menu_surface(
             } else {
                 "Fullscreen"
             },
-            on_surface,
+            ColorRole::Foreground(ForegroundRole::Primary),
         ),
         (
             caps.window_float,
             "winmenu:float",
             if menu.floating { "Tile" } else { "Float" },
-            on_surface,
+            ColorRole::Foreground(ForegroundRole::Primary),
         ),
-        (caps.window_pin, "winmenu:pin", "Toggle Pin", primary),
-        (caps.window_close, "winmenu:close", "Close Window", error),
+        (
+            caps.window_pin,
+            "winmenu:pin",
+            "Toggle Pin",
+            ColorRole::Accent(AccentRole::Accent, AccentPart::Ink),
+        ),
+        (
+            caps.window_close,
+            "winmenu:close",
+            "Close Window",
+            ColorRole::Accent(AccentRole::Danger, AccentPart::Ink),
+        ),
     ]
     .into_iter()
     .filter(|(supported, ..)| *supported)
@@ -3015,64 +3067,72 @@ fn build_win_menu_surface(
     if items.is_empty() {
         return None;
     }
-    let row_h = 28.0f32;
-    let h = 12 + (items.len() as u32) * 28;
-    let mut commands = Vec::new();
-    let mut hit_targets = Vec::new();
-    for (idx, (_, id, label, col)) in items.iter().enumerate() {
-        let rect = Rect::new(6.0, 6.0 + idx as f32 * row_h, w as f32 - 12.0, row_h - 2.0);
+
+    let w = 184u32.max(menu_metrics.min_width.0.ceil() as u32);
+    let h =
+        (pad_y * 2.0 + items.len() as f32 * row_h + items.len().saturating_sub(1) as f32 * row_gap)
+            .max(menu_metrics.height.0)
+            .ceil() as u32;
+    let mut commands = Vec::with_capacity(items.len() * 3 + 1);
+    let mut hit_targets = Vec::with_capacity(items.len());
+    draw_popover(
+        &mut commands,
+        tokens,
+        Rect::new(0.0, 0.0, w as f32, h as f32),
+    );
+
+    for (idx, (_, id, label, role)) in items.iter().enumerate() {
+        let rect = Rect::new(
+            pad_x,
+            pad_y + idx as f32 * (row_h + row_gap),
+            w as f32 - pad_x * 2.0,
+            row_h,
+        );
+        let control = ControlState {
+            hovered: hovered_item == Some(*id),
+            ..ControlState::default()
+        };
+        let layout = draw_list_row(
+            &mut commands,
+            tokens,
+            Control::new(rect, BackgroundRole::Popover).with_state(control),
+            Content::default(),
+        );
+        let fill = tokens.tonal_background(BackgroundRole::Popover, control, AccentRole::Accent);
+        let col = tokens.foreground_for(*role, fill, TEXT_CONTRAST);
         draw_text(
             &mut commands,
             tokens,
-            Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
+            layout.content,
             *label,
-            *col,
+            col,
             TypeRole::LabelMd,
             TextAlign::Left,
             1,
         );
-        hit_targets.push(HitTarget {
-            rect,
-            id: (*id).to_string(),
-        });
+        hit_targets.extend(layout.hit_target(*id));
     }
 
-    let (anchor, margin) = match menu.bar_position {
-        BarPosition::Left => (
-            Anchor::TOP | Anchor::LEFT,
-            EdgeInsets {
-                top: 56,
-                left: 56,
-                ..EdgeInsets::default()
+    let align = match menu.anchor_offset {
+        Some(pos) => BarPopoverAlign::Offset {
+            pos,
+            surface_span: if menu.bar_edge.position.is_vertical() {
+                h as i32
+            } else {
+                w as i32
             },
-        ),
-        BarPosition::Right => (
-            Anchor::TOP | Anchor::RIGHT,
-            EdgeInsets {
-                top: 56,
-                right: 56,
-                ..EdgeInsets::default()
+            output_span: if menu.bar_edge.position.is_vertical() {
+                output.height
+            } else {
+                output.width
             },
-        ),
-        BarPosition::Bottom => (
-            Anchor::BOTTOM | Anchor::LEFT,
-            EdgeInsets {
-                bottom: 56,
-                left: 56,
-                ..EdgeInsets::default()
-            },
-        ),
-        BarPosition::Top => (
-            Anchor::TOP | Anchor::LEFT,
-            EdgeInsets {
-                top: 56,
-                left: 56,
-                ..EdgeInsets::default()
-            },
-        ),
+        },
+        None => BarPopoverAlign::Start,
     };
+    let (anchor, margin) =
+        bar_anchored_placement(Some(menu.bar_edge), align, POPOVER_GAP, EDGE_MARGIN);
 
-    let mut spec = SurfaceSpec {
+    Some(SurfaceSpec {
         id: "bar:winmenu".to_string(),
         namespace: "kaze-bar-menu".to_string(),
         output: Some(output.name.clone()),
@@ -3083,7 +3143,7 @@ fn build_win_menu_surface(
         width: w,
         height: h,
         margin,
-        corner_radius: 0.0,
+        corner_radius: menu_metrics.radius.0,
         background: Color::TRANSPARENT,
         border_color: Color::TRANSPARENT,
         border_width: 0.0,
@@ -3092,10 +3152,8 @@ fn build_win_menu_surface(
         animating: false,
         input_regions: None,
         ime_cursor_rect: None,
-        track_pointer_motion: false,
-    };
-    draw_surface_frame(&mut spec, tokens, ElevationLevel::Level2);
-    Some(spec)
+        track_pointer_motion: true,
+    })
 }
 
 #[cfg(test)]
@@ -3136,25 +3194,31 @@ mod tests {
 
     #[test]
     fn focused_workspace_pill_uses_only_a_contrasting_fill_and_label() {
-        for mode in [kaze_core::ThemeMode::Dark, kaze_core::ThemeMode::Light] {
-            let mut state = AppState::new(Config::default());
-            state.layout_preset = LayoutPreset::Island;
-            state.theme_mode = mode;
-            state.refresh_design();
-            let tokens = &state.design;
-            let rect = Rect::new(0.0, 0.0, 36.0, 24.0);
-            let mut commands = Vec::new();
-            workspace_pill(&mut commands, tokens, rect, 1.0, "1".into());
-            let [PaintCmd::Design(DesignPaint::Frame { fill, .. }), PaintCmd::Design(DesignPaint::Text { color, .. })] =
-                commands.as_slice()
-            else {
-                panic!("expected only the workspace pill and label");
-            };
-            assert_eq!(
-                *fill,
-                tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Fill))
-            );
-            assert!(tokens.foreground_meets_contrast(*color, *fill, TEXT_CONTRAST));
+        for (preset, rect, expected_radius) in [
+            (LayoutPreset::Zentui, Rect::new(0.0, 0.0, 26.0, 36.0), 13.0),
+            (LayoutPreset::Island, Rect::new(0.0, 0.0, 36.0, 24.0), 12.0),
+            (LayoutPreset::Swiss, Rect::new(0.0, 0.0, 36.0, 24.0), 0.0),
+        ] {
+            for mode in [kaze_core::ThemeMode::Dark, kaze_core::ThemeMode::Light] {
+                let mut state = AppState::new(Config::default());
+                state.layout_preset = preset;
+                state.theme_mode = mode;
+                state.refresh_design();
+                let tokens = &state.design;
+                let mut commands = Vec::new();
+                workspace_pill(&mut commands, tokens, rect, 1.0, "1".into());
+                let [PaintCmd::Design(DesignPaint::Frame { fill, radii, .. }), PaintCmd::Design(DesignPaint::Text { color, .. })] =
+                    commands.as_slice()
+                else {
+                    panic!("expected only the workspace pill and label");
+                };
+                assert_eq!(*radii, CornerRadii::uniform(expected_radius));
+                assert_eq!(
+                    *fill,
+                    tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Fill))
+                );
+                assert!(tokens.foreground_meets_contrast(*color, *fill, TEXT_CONTRAST));
+            }
         }
     }
 
@@ -3162,8 +3226,8 @@ mod tests {
     fn workspace_geometry_and_hit_targets_morph_together_and_settle() {
         for (preset, position) in [
             (LayoutPreset::Island, BarPosition::Top),
-            (LayoutPreset::Omarchy, BarPosition::Left),
-            (LayoutPreset::Omarchy, BarPosition::Top),
+            (LayoutPreset::Zentui, BarPosition::Left),
+            (LayoutPreset::Zentui, BarPosition::Top),
         ] {
             let mut state = AppState::new(Config::default());
             state.compositor = CompositorKind::Hyprland;
@@ -4000,7 +4064,7 @@ mod tests {
     #[test]
     fn stock_bars_paint_each_tray_pixmap_and_target_the_correct_item() {
         for preset in [
-            LayoutPreset::Omarchy,
+            LayoutPreset::Zentui,
             LayoutPreset::Swiss,
             LayoutPreset::Island,
         ] {
@@ -4415,5 +4479,72 @@ mod tests {
         assert_eq!(notch_bar.margin.top, 0);
         assert_eq!(notch_bar.margin.left, 0);
         assert_eq!(notch_bar.height, 30);
+    }
+
+    #[test]
+    fn bar_window_menu_uses_popover_and_stays_close_to_bar_on_all_presets() {
+        use kaze_core::design::POPOVER_GAP;
+
+        for preset in [
+            LayoutPreset::Island,
+            LayoutPreset::Zentui,
+            LayoutPreset::Swiss,
+            LayoutPreset::Ghost,
+        ] {
+            let mut cfg = Config::default();
+            cfg.layout.preset = preset;
+            let mut state = AppState::new(cfg);
+            state.capabilities.window_close = true;
+            state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+            let bar_edge = state.primary_bar_edge().unwrap_or(BarEdgeInfo {
+                position: BarPosition::Left,
+                exclusive: false,
+                thickness: state.config.bar.thickness as i32,
+                margin_edge: state.config.bar.margin_edge,
+            });
+            let menu = WinMenuState {
+                bar_id: "bar:DP-1".into(),
+                output_name: "DP-1".into(),
+                window_addr: "0x1".into(),
+                floating: false,
+                fullscreen: false,
+                bar_edge,
+                anchor_offset: Some(120),
+            };
+            let spec = build_win_menu_surface(&state, &virtual_out("DP-1"), &menu, None)
+                .expect("window menu spec");
+            assert_eq!(spec.namespace, "kaze-bar-menu");
+            assert_eq!(spec.exclusive_zone, 0);
+            assert!(spec.track_pointer_motion);
+            let perp = match bar_edge.position {
+                BarPosition::Left => spec.margin.left,
+                BarPosition::Right => spec.margin.right,
+                BarPosition::Bottom => spec.margin.bottom,
+                BarPosition::Top => spec.margin.top,
+            };
+            let expected_gap = if bar_edge.exclusive {
+                POPOVER_GAP
+            } else {
+                bar_edge.thickness + bar_edge.margin_edge + POPOVER_GAP
+            };
+            assert_eq!(perp, expected_gap);
+            assert_eq!(
+                perp - if bar_edge.exclusive {
+                    0
+                } else {
+                    bar_edge.thickness + bar_edge.margin_edge
+                },
+                POPOVER_GAP
+            );
+            assert_eq!(
+                spec.corner_radius,
+                state
+                    .design
+                    .components
+                    .metrics(kaze_core::design::ComponentId::ContextMenu)
+                    .radius
+                    .0
+            );
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 use kaze_core::design::{
     AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
-    ElevationLevel, ForegroundRole, TypeRole, HAIRLINE, TEXT_CONTRAST,
+    ElevationLevel, ForegroundRole, TypeRole, EDGE_MARGIN, HAIRLINE, MENU_ROW_GAP, TEXT_CONTRAST,
 };
 use kaze_core::{
     find_desktop_app_for_class, Anchor, AppState, BarPosition, Color, CornerRadii, DesktopApp,
@@ -10,7 +10,7 @@ use kaze_core::{
     OutputInfo, PaintCmd, PointerButton, Rect, ShellAction, ShellContext, Spring, SurfaceSpec,
     SystemEvent, TextAlign, WindowGeometry,
 };
-use kaze_ui::primitives;
+use kaze_ui::primitives::{self, Content, Control};
 use std::collections::{BTreeSet, HashMap};
 
 const DOCK_ICON_TRAVEL_MARGIN: f32 = 14.0;
@@ -56,6 +56,7 @@ pub struct DockExtension {
     pending_reveal: BTreeSet<String>,
     manually_hidden: bool,
     menu: Option<DockMenuState>,
+    hovered_menu_item: Option<String>,
     drag: Option<DragState>,
 }
 
@@ -76,6 +77,7 @@ impl DockExtension {
             pending_reveal: BTreeSet::new(),
             manually_hidden: false,
             menu: None,
+            hovered_menu_item: None,
             drag: None,
         }
     }
@@ -223,9 +225,15 @@ impl DockExtension {
 
         if let Some(ref menu) = self.menu {
             if let Some(output) = state.outputs.get(&menu.output_name) {
-                self.cached_specs
-                    .push(build_dock_menu_surface(state, output, menu));
+                self.cached_specs.push(build_dock_menu_surface(
+                    state,
+                    output,
+                    menu,
+                    self.hovered_menu_item.as_deref(),
+                ));
             }
+        } else {
+            self.hovered_menu_item = None;
         }
     }
 
@@ -663,6 +671,20 @@ impl KazeExtension for DockExtension {
                     }
                     return DirtyFlags::NONE;
                 }
+                if surface_id == "dock:menu" {
+                    let next = self
+                        .cached_specs
+                        .iter()
+                        .find(|s| s.id == "dock:menu")
+                        .and_then(|s| s.hit_targets.iter().find(|h| h.rect.contains(*x, *y)))
+                        .map(|h| h.id.clone());
+                    if next != self.hovered_menu_item {
+                        self.hovered_menu_item = next;
+                        self.rebuild(ctx.state);
+                        return DirtyFlags::DOCK;
+                    }
+                    return DirtyFlags::NONE;
+                }
                 let Some(out) = surface_id
                     .strip_prefix("dock:")
                     .filter(|out| *out != "menu")
@@ -685,6 +707,13 @@ impl KazeExtension for DockExtension {
                 DirtyFlags::DOCK
             }
             SystemEvent::PointerLeave { surface_id } => {
+                if surface_id == "dock:menu" {
+                    if self.hovered_menu_item.take().is_some() {
+                        self.rebuild(ctx.state);
+                        return DirtyFlags::DOCK;
+                    }
+                    return DirtyFlags::NONE;
+                }
                 let Some(out) = surface_id
                     .strip_prefix(DOCK_TRIGGER_PREFIX)
                     .or_else(|| surface_id.strip_prefix("dock:"))
@@ -1278,23 +1307,20 @@ fn build_dock_menu_surface(
     state: &AppState,
     output: &OutputInfo,
     menu: &DockMenuState,
+    hovered_item: Option<&str>,
 ) -> SurfaceSpec {
     let tokens = state.design.as_ref();
     let on_surface = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
     let primary = tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Ink));
     let error = tokens.color(ColorRole::Accent(AccentRole::Danger, AccentPart::Ink));
 
-    let mut rows: Vec<(String, String, Color)> = Vec::new();
+    let mut rows: Vec<(String, String, Option<Color>)> = Vec::new();
     if let Some(ref d) = menu.entry.desktop {
         for act in d.actions.iter().take(4) {
-            rows.push((
-                format!("dockmenu:act:{}", act.id),
-                act.name.clone(),
-                on_surface,
-            ));
+            rows.push((format!("dockmenu:act:{}", act.id), act.name.clone(), None));
         }
     }
-    rows.push(("dockmenu:new".into(), "New Window".into(), on_surface));
+    rows.push(("dockmenu:new".into(), "New Window".into(), None));
     rows.push((
         "dockmenu:pin".into(),
         if menu.entry.pinned {
@@ -1302,7 +1328,7 @@ fn build_dock_menu_surface(
         } else {
             "Pin to Dock".into()
         },
-        primary,
+        Some(primary),
     ));
     if state.capabilities.window_close && !menu.entry.window_addrs.is_empty() {
         let label = if menu.entry.window_addrs.len() > 1 {
@@ -1310,15 +1336,18 @@ fn build_dock_menu_surface(
         } else {
             "Close Window".into()
         };
-        rows.push(("dockmenu:close".into(), label, error));
+        rows.push(("dockmenu:close".into(), label, Some(error)));
     }
 
-    let w = 210u32;
-    let pad = tokens.space.scale[4].0;
+    let menu_metrics = tokens.components.metrics(ComponentId::ContextMenu);
+    let pad_x = menu_metrics.pad_x.0;
+    let pad_y = menu_metrics.pad_y.0;
     let item_h = tokens.components.metrics(ComponentId::ListRow).height.0;
-    let row_gap = tokens.space.scale[1].0;
-    let h = (pad * 2.0 + rows.len() as f32 * item_h + rows.len().saturating_sub(1) as f32 * row_gap)
-        .ceil() as u32;
+    let row_gap = MENU_ROW_GAP.0;
+    let w = 216u32;
+    let h =
+        (pad_y * 2.0 + rows.len() as f32 * item_h + rows.len().saturating_sub(1) as f32 * row_gap)
+            .ceil() as u32;
     let mut commands = Vec::new();
     let mut hit_targets = Vec::new();
     primitives::draw_popover(
@@ -1326,49 +1355,135 @@ fn build_dock_menu_surface(
         tokens,
         Rect::new(0.0, 0.0, w as f32, h as f32),
     );
-    for (idx, (id, label, col)) in rows.into_iter().enumerate() {
+    for (idx, (id, label, accent_ink)) in rows.into_iter().enumerate() {
         let rect = Rect::new(
-            pad,
-            pad + idx as f32 * (item_h + row_gap),
-            w as f32 - pad * 2.0,
+            pad_x,
+            pad_y + idx as f32 * (item_h + row_gap),
+            w as f32 - pad_x * 2.0,
             item_h,
         );
-        primitives::draw_text(
+        let control = Control::new(rect, BackgroundRole::Popover).with_state(ControlState {
+            hovered: hovered_item == Some(id.as_str()),
+            ..ControlState::default()
+        });
+        let layout = primitives::draw_list_row(
             &mut commands,
             tokens,
-            rect,
-            label,
-            col,
-            TypeRole::LabelMd,
-            TextAlign::Left,
-            1,
+            control,
+            Content {
+                text: if accent_ink.is_some() { "" } else { &label },
+                icon: None,
+            },
         );
-        hit_targets.push(HitTarget { rect, id });
+        if let Some(col) = accent_ink {
+            primitives::draw_text(
+                &mut commands,
+                tokens,
+                layout.content,
+                label,
+                col,
+                TypeRole::LabelMd,
+                TextAlign::Left,
+                1,
+            );
+        }
+        hit_targets.extend(layout.hit_target(id));
     }
+    let _ = on_surface;
 
-    let anchor = match state.config.dock.position {
-        BarPosition::Bottom => Anchor::BOTTOM,
-        BarPosition::Top => Anchor::TOP,
-        BarPosition::Left => Anchor::LEFT,
-        BarPosition::Right => Anchor::RIGHT,
+    let dock = &state.config.dock;
+    let icon_sz = dock.icon_size.max(24) as f32;
+    let dock_pad = tokens.space.scale[5].0;
+    let dock_spacing = tokens.space.scale[4].0;
+    let dock_depth = (icon_sz + dock_pad * 2.0).ceil() as i32;
+    let perp = dock_depth + dock.margin_edge.max(0) + 6;
+
+    let entries = build_dock_entries(state);
+    let max_mag = dock.magnification.clamp(1.0, 2.2);
+    let mag_headroom = (icon_sz * (max_mag - 1.0)).ceil();
+    let panel_len = dock_length(state, entries.len()) as f32;
+    let is_vertical = dock.position.is_vertical();
+    let output_span = if is_vertical {
+        output.height as f32
+    } else {
+        output.width as f32
     };
-    let margin = match state.config.dock.position {
-        BarPosition::Bottom => EdgeInsets {
-            bottom: 72,
-            ..EdgeInsets::default()
-        },
-        BarPosition::Top => EdgeInsets {
-            top: 72,
-            ..EdgeInsets::default()
-        },
-        BarPosition::Left => EdgeInsets {
-            left: 72,
-            ..EdgeInsets::default()
-        },
-        BarPosition::Right => EdgeInsets {
-            right: 72,
-            ..EdgeInsets::default()
-        },
+    let menu_span = if is_vertical { h as f32 } else { w as f32 };
+    let axis_offset = entries
+        .iter()
+        .position(|e| e.app_id == menu.entry.app_id)
+        .filter(|_| output_span > 0.0)
+        .map(|idx| {
+            let center_in_panel = dock_pad
+                + mag_headroom * 0.25
+                + idx as f32 * (icon_sz + dock_spacing)
+                + icon_sz * 0.5;
+            let icon_center = (output_span - panel_len) * 0.5 + center_in_panel;
+            let max_off = (output_span as i32 - menu_span as i32 - EDGE_MARGIN).max(EDGE_MARGIN);
+            ((icon_center - menu_span * 0.5).round() as i32).clamp(EDGE_MARGIN, max_off)
+        });
+
+    let (anchor, margin) = match (dock.position, axis_offset) {
+        (BarPosition::Bottom, Some(left)) => (
+            Anchor::BOTTOM | Anchor::LEFT,
+            EdgeInsets {
+                bottom: perp,
+                left,
+                ..EdgeInsets::default()
+            },
+        ),
+        (BarPosition::Bottom, None) => (
+            Anchor::BOTTOM,
+            EdgeInsets {
+                bottom: perp,
+                ..EdgeInsets::default()
+            },
+        ),
+        (BarPosition::Top, Some(left)) => (
+            Anchor::TOP | Anchor::LEFT,
+            EdgeInsets {
+                top: perp,
+                left,
+                ..EdgeInsets::default()
+            },
+        ),
+        (BarPosition::Top, None) => (
+            Anchor::TOP,
+            EdgeInsets {
+                top: perp,
+                ..EdgeInsets::default()
+            },
+        ),
+        (BarPosition::Left, Some(top)) => (
+            Anchor::LEFT | Anchor::TOP,
+            EdgeInsets {
+                left: perp,
+                top,
+                ..EdgeInsets::default()
+            },
+        ),
+        (BarPosition::Left, None) => (
+            Anchor::LEFT,
+            EdgeInsets {
+                left: perp,
+                ..EdgeInsets::default()
+            },
+        ),
+        (BarPosition::Right, Some(top)) => (
+            Anchor::RIGHT | Anchor::TOP,
+            EdgeInsets {
+                right: perp,
+                top,
+                ..EdgeInsets::default()
+            },
+        ),
+        (BarPosition::Right, None) => (
+            Anchor::RIGHT,
+            EdgeInsets {
+                right: perp,
+                ..EdgeInsets::default()
+            },
+        ),
     };
 
     SurfaceSpec {
@@ -1378,11 +1493,11 @@ fn build_dock_menu_surface(
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::None,
         anchor,
-        exclusive_zone: 0,
+        exclusive_zone: -1,
         width: w,
         height: h,
         margin,
-        corner_radius: 0.0,
+        corner_radius: menu_metrics.radius.0,
         background: Color::TRANSPARENT,
         border_color: Color::TRANSPARENT,
         border_width: 0.0,
@@ -1391,7 +1506,7 @@ fn build_dock_menu_surface(
         animating: false,
         input_regions: None,
         ime_cursor_rect: None,
-        track_pointer_motion: false,
+        track_pointer_motion: true,
     }
 }
 
@@ -1417,7 +1532,7 @@ mod tests {
         for (preset, override_radius, radius) in [
             (LayoutPreset::Island, None, 24.0),
             (LayoutPreset::Island, Some(16.0), 16.0),
-            (LayoutPreset::Omarchy, None, 0.0),
+            (LayoutPreset::Zentui, None, 16.0),
             (LayoutPreset::Swiss, None, 0.0),
         ] {
             let mut cfg = Config::default();
@@ -1776,5 +1891,73 @@ mod tests {
             .actions
             .iter()
             .any(|a| matches!(a, ShellAction::SpawnDetachedApp { .. } | ShellAction::Wm(_))));
+    }
+
+    #[test]
+    fn dock_menu_stays_close_to_dock_and_aligns_near_icon_on_all_presets() {
+        use kaze_core::LayoutPreset;
+
+        for preset in [
+            LayoutPreset::Island,
+            LayoutPreset::Zentui,
+            LayoutPreset::Swiss,
+            LayoutPreset::Ghost,
+        ] {
+            let mut cfg = Config::default();
+            cfg.layout.preset = preset;
+            cfg.dock.enabled = true;
+            cfg.dock.pinned_apps = vec!["a.desktop".into(), "b.desktop".into(), "c.desktop".into()];
+            let mut state = AppState::new(cfg);
+            let out = virtual_out("DP-1");
+            state.outputs.insert("DP-1".into(), out.clone());
+            let mut ext = DockExtension::new();
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_init(&mut ctx);
+            ext.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: "dock:DP-1".into(),
+                    target_id: "dock:item:a.desktop".into(),
+                    button: PointerButton::Right,
+                },
+                &mut ctx,
+            );
+            let first = ext
+                .surfaces()
+                .into_iter()
+                .find(|s| s.id == "dock:menu")
+                .expect("dock menu for first icon");
+            let dock_pad = ctx.state.design.space.scale[5].0;
+            let dock_depth =
+                (ctx.state.config.dock.icon_size.max(24) as f32 + dock_pad * 2.0).ceil() as i32;
+            let expected_bottom = dock_depth + ctx.state.config.dock.margin_edge.max(0) + 6;
+            assert_eq!(first.exclusive_zone, -1);
+            assert_eq!(first.margin.bottom, expected_bottom);
+            assert!(first.margin.left >= EDGE_MARGIN);
+            assert!(first.margin.left + first.width as i32 <= out.width - EDGE_MARGIN);
+            assert_eq!(
+                first.corner_radius,
+                ctx.state
+                    .design
+                    .components
+                    .metrics(ComponentId::ContextMenu)
+                    .radius
+                    .0
+            );
+
+            ext.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: "dock:DP-1".into(),
+                    target_id: "dock:item:c.desktop".into(),
+                    button: PointerButton::Right,
+                },
+                &mut ctx,
+            );
+            let third = ext
+                .surfaces()
+                .into_iter()
+                .find(|s| s.id == "dock:menu")
+                .expect("dock menu for third icon");
+            assert!(third.margin.left > first.margin.left);
+        }
     }
 }

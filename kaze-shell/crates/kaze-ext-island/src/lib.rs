@@ -35,7 +35,7 @@ const SHADOW_PAD: f32 = 12.0;
 const NOTCH_FLARE: f32 = 12.0;
 const PANEL_PAD: f32 = 14.0;
 const ROW_GAP: f32 = 6.0;
-const BODY_TOP: f32 = 36.0;
+const BODY_TOP: f32 = 38.0;
 const MEDIA_HEIGHT: f32 = 80.0;
 const MEDIA_TRACK_HEIGHT: f32 = 10.0;
 const RECORD_HEIGHT: f32 = 48.0;
@@ -1258,7 +1258,7 @@ fn build_island_surface(
             }
         }
         IslandMode::Compact => {
-            let leading = Rect::new(inner_x + 8.0, (pill_h - 28.0) * 0.5, 28.0, 28.0);
+            let leading = Rect::new(inner_x + 12.0, (pill_h - 28.0) * 0.5, 28.0, 28.0);
             let trailing = inner_x + inner_w - PANEL_PAD;
             let label_x = leading.x + leading.w + 8.0;
             if let Some(record) = state
@@ -1526,7 +1526,7 @@ fn build_island_surface(
             let right = content_x + content_w;
             commands.push(primitives::text(
                 tokens,
-                Rect::new(content_x, 8.0, 56.0, 22.0),
+                Rect::new(content_x, 10.0, 56.0, 22.0),
                 state.clock.format_hh_mm(),
                 on_surface,
                 TypeRole::Clock,
@@ -1535,7 +1535,7 @@ fn build_island_surface(
             ));
             commands.push(primitives::text(
                 tokens,
-                Rect::new(content_x + 58.0, 8.0, 64.0, 22.0),
+                Rect::new(content_x + 58.0, 10.0, 64.0, 22.0),
                 format!("WS {ws_id}"),
                 tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Ink)),
                 TypeRole::LabelSm,
@@ -1547,7 +1547,7 @@ fn build_island_surface(
                 &mut commands,
                 &mut hit_targets,
                 Control {
-                    rect: Rect::new(right - 22.0, 8.0, 22.0, 22.0),
+                    rect: Rect::new(right - 22.0, 10.0, 22.0, 22.0),
                     id,
                 },
                 IconKind::Close,
@@ -2341,7 +2341,7 @@ mod tests {
     #[test]
     fn explicitly_absorbs_hardware_osd_without_an_always_visible_island() {
         let mut state = state_with_outputs();
-        state.layout_preset = kaze_core::LayoutPreset::Omarchy;
+        state.layout_preset = kaze_core::LayoutPreset::Zentui;
         state.config.island.enabled = false;
         state.config.island.absorb_osd = Some(true);
         let mut ext = IslandExtension::new();
@@ -2674,7 +2674,7 @@ mod tests {
     #[test]
     fn explicitly_absorbs_normal_notification_on_a_transient_island() {
         let mut st = state_with_outputs();
-        st.layout_preset = kaze_core::LayoutPreset::Omarchy;
+        st.layout_preset = kaze_core::LayoutPreset::Zentui;
         st.config.island.absorb_notify = Some(true);
         st.config.island.absorb_osd = Some(true);
         let mut ext = IslandExtension::new();
@@ -2719,7 +2719,7 @@ mod tests {
     #[test]
     fn suppresses_auto_island_overlap_when_top_bar_occupies_center() {
         let mut st = state_with_outputs();
-        st.layout_preset = kaze_core::LayoutPreset::Omarchy;
+        st.layout_preset = kaze_core::LayoutPreset::Zentui;
         st.config.island.enabled = false;
         st.config.bar.position = kaze_core::BarPosition::Top;
         st.media = MediaState {
