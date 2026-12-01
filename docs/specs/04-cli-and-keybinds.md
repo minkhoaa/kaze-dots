@@ -34,7 +34,7 @@ All 12 executables in `bin/` (`#!/usr/bin/env lua`, except `kaze-capture` POSIX 
 - Updates `zoxide` frecency and opens the selected directory in `kaze-footclient` (`shell`, `nvim`, or `split` for Neovim + companion terminal split).
 
 ### `kaze-style [PRESET | --menu | --hub | --theme [NAME] | --themes | --current | --list] [--no-reload]`
-- Thin wrapper over `kaze-shell`'s 4 native layout presets (`island`, `omarchy`, `swiss`, `ghost`, plus legacy aliases such as `dynamic-island` → `island`, `omarchy-rail` → `omarchy`, `swiss-grid` → `swiss`, `ghost-zero` → `ghost`).
+- Thin wrapper over `kaze-shell`'s 4 native layout presets (`island`, `zentui`, `swiss`, `ghost`, plus legacy aliases such as `dynamic-island` → `island`, `omarchy` / `omarchy-rail` → `zentui`, `swiss-grid` → `swiss`, `ghost-zero` → `ghost`).
 - Persists selection in `$XDG_STATE_HOME/kaze/layout-state.toml`, invokes `kaze-shell msg layout-set <preset>` live (unless `--no-reload`), opens the `kaze-shell dmenu` preset picker (`--menu`, bound to `Super + Shift + I`), routes `--hub` to `kaze-shell msg settings-open appearance`, and forwards `--themes` / `--theme <name>` to `kaze-shell msg theme-list` / `theme-set`.
 
 ### `kaze-tui <sysmon|wifi|bluetooth|audio>`

@@ -130,7 +130,7 @@ impl Field {
             .collect::<Vec<_>>()
             .as_slice()
         {
-            ["layout", "preset"] => &["omarchy", "island", "swiss", "ghost"],
+            ["layout", "preset"] => &["zentui", "island", "swiss", "ghost"],
             ["theme", "mode"] => &["dark", "light"],
             ["wallpaper", "fill_mode"] => &["fill", "fit", "stretch", "center", "tile", "span"],
             ["wallpaper", "transition"] => &[

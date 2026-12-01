@@ -871,7 +871,7 @@ test("palettes & kaze-style: validates 8 custom v2 palettes and wraps kaze-shell
     with_stubs(function(tmp, stub, run)
         local q = fs.shell_quote
         fs.mkdir_p(tmp .. "/cfg/kaze-shell")
-        fs.write_atomic(tmp .. "/cfg/kaze-shell/config.toml", '[layout]\npreset = "omarchy"\n')
+        fs.write_atomic(tmp .. "/cfg/kaze-shell/config.toml", '[layout]\npreset = "zentui"\n')
 
         stub("kaze-shell", [[
 case "${1:-}" in
@@ -893,7 +893,7 @@ esac
         local help_out = assert(fs.capture(run("kaze-style", "--help")))
         assert_contains(help_out, "Usage: kaze-style")
         assert_contains(help_out, "island")
-        assert_contains(help_out, "omarchy")
+        assert_contains(help_out, "zentui")
         assert_contains(help_out, "swiss")
         assert_contains(help_out, "ghost")
         local ok_bad, _, code_bad = os.execute(run("kaze-style", "--bogus") .. " 2>/dev/null")
@@ -902,9 +902,9 @@ esac
         assert_true(not ok_bad_p and code_bad_p == 2)
 
         local env_base = "XDG_CONFIG_HOME=" .. q(tmp .. "/cfg") .. " XDG_STATE_HOME=" .. q(tmp .. "/state")
-        assert_eq(assert(fs.capture(run("kaze-style", "--current", env_base))), "omarchy\n")
+        assert_eq(assert(fs.capture(run("kaze-style", "--current", env_base))), "zentui\n")
         local list_out = assert(fs.capture(run("kaze-style", "--list", env_base)))
-        assert_contains(list_out, "* omarchy")
+        assert_contains(list_out, "* zentui")
         assert_contains(list_out, "  island")
         assert_contains(list_out, "  swiss")
         assert_contains(list_out, "  ghost")

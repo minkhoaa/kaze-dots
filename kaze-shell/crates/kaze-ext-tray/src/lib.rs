@@ -2,15 +2,16 @@
 
 use kaze_core::design::{
     AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
-    ElevationLevel, ForegroundRole, IconSize, TypeRole, MARK_CONTRAST, TEXT_CONTRAST,
+    ForegroundRole, IconSize, TypeRole, EDGE_MARGIN, MARK_CONTRAST, MENU_ROW_GAP, POPOVER_GAP,
+    TEXT_CONTRAST,
 };
 use kaze_core::{
-    Anchor, AppState, Color, DirtyFlags, EdgeInsets, IconKind, IpcResult, KazeExtension, KeyEvent,
-    KeyboardMode, Layer, LayoutPreset, PointerButton, Rect, ShellAction, ShellContext, SurfaceSpec,
-    SystemEvent, TextAlign, TrayMenuState,
+    bar_anchored_placement, AppState, BarPopoverAlign, Color, DirtyFlags, IconKind, IpcResult,
+    KazeExtension, KeyEvent, KeyboardMode, Layer, PointerButton, Rect, ShellAction, ShellContext,
+    SurfaceSpec, SystemEvent, TextAlign, TrayMenuState,
 };
 use kaze_ui::primitives::{
-    draw_hairline, draw_icon, draw_list_row, draw_surface_frame, draw_text, Content, Control,
+    draw_hairline, draw_icon, draw_list_row, draw_popover, draw_text, Content, Control,
 };
 
 const SURFACE_ID: &str = "tray:menu";
@@ -249,8 +250,12 @@ fn build_tray_menu_surface(
 ) -> SurfaceSpec {
     let tokens = &state.design;
     let menu_metrics = tokens.components.metrics(ComponentId::ContextMenu);
-    let row_height = tokens.geometry.row_height.0;
-    let spacing = tokens.geometry.item_gap.0;
+    let row_metrics = tokens.components.metrics(ComponentId::ListRow);
+    let row_height = row_metrics.height.0;
+    let row_gap = MENU_ROW_GAP.0;
+    let icon_gap = tokens.geometry.item_gap.0;
+    let sep_pad = 4.0;
+    let sep_inset = menu_metrics.pad_x.0 + row_metrics.pad_x.0;
     let width = menu
         .items
         .iter()
@@ -262,11 +267,12 @@ fn build_tray_menu_surface(
             let check = tokens.icons.style(IconSize::Px12).slot.0;
             len.min(32) as f32 * label.size_px.0 * 0.6 * state.effective_font_scale
                 + check
-                + spacing * 2.0
-                + menu_metrics.pad_x.0 * 4.0
+                + icon_gap
+                + row_metrics.pad_x.0 * 2.0
+                + menu_metrics.pad_x.0 * 2.0
         })
         .clamp(menu_metrics.min_width.0, 360.0);
-    let mut commands = Vec::with_capacity(menu.items.len() * 3 + 1);
+    let mut commands = Vec::with_capacity(menu.items.len() * 3 + 2);
     let mut hit_targets = Vec::with_capacity(menu.items.len());
     let mut y = menu_metrics.pad_y.0;
     let mut has_item = false;
@@ -274,20 +280,20 @@ fn build_tray_menu_surface(
     for item in menu.items.iter().take(18) {
         if item.separator {
             if has_item {
-                y -= spacing;
+                y -= row_gap;
             }
             draw_hairline(
                 &mut commands,
                 Rect::new(
-                    menu_metrics.pad_x.0,
-                    y + spacing,
-                    width - menu_metrics.pad_x.0 * 2.0,
+                    sep_inset,
+                    y + sep_pad,
+                    (width - sep_inset * 2.0).max(1.0),
                     0.0,
                 ),
                 false,
                 tokens.color(ColorRole::Border(BorderRole::Divider)),
             );
-            y += spacing * 2.0;
+            y += sep_pad * 2.0;
             has_item = false;
             continue;
         }
@@ -349,8 +355,8 @@ fn build_tray_menu_surface(
                 false,
                 None,
             );
-            label_rect.x += side + spacing;
-            label_rect.w -= side + spacing;
+            label_rect.x += side + icon_gap;
+            label_rect.w = (label_rect.w - side - icon_gap).max(0.0);
         }
         draw_text(
             &mut commands,
@@ -362,34 +368,30 @@ fn build_tray_menu_surface(
             TextAlign::Left,
             1,
         );
-        y += row_height + spacing;
+        y += row_height + row_gap;
         has_item = true;
     }
     if has_item {
-        y -= spacing;
+        y -= row_gap;
     }
     y += menu_metrics.pad_y.0;
 
-    let (anchor, margin) = match state.layout_preset {
-        LayoutPreset::Omarchy => (
-            Anchor::BOTTOM | Anchor::LEFT,
-            EdgeInsets {
-                bottom: 12,
-                left: (state.config.bar.thickness as i32) + state.config.bar.margin_edge + 10,
-                ..EdgeInsets::default()
-            },
-        ),
-        LayoutPreset::Island | LayoutPreset::Swiss | LayoutPreset::Ghost => (
-            Anchor::TOP | Anchor::RIGHT,
-            EdgeInsets {
-                top: 48,
-                right: 12,
-                ..EdgeInsets::default()
-            },
-        ),
-    };
+    let (anchor, margin) = bar_anchored_placement(
+        state.primary_bar_edge(),
+        BarPopoverAlign::End,
+        POPOVER_GAP,
+        EDGE_MARGIN,
+    );
+    let height = y.max(menu_metrics.height.0).ceil() as u32;
+    let mut frame = Vec::with_capacity(1);
+    draw_popover(
+        &mut frame,
+        tokens,
+        Rect::new(0.0, 0.0, width, height as f32),
+    );
+    commands.splice(0..0, frame);
 
-    let mut spec = SurfaceSpec {
+    SurfaceSpec {
         id: SURFACE_ID.to_string(),
         namespace: NAMESPACE.to_string(),
         output: None,
@@ -398,7 +400,7 @@ fn build_tray_menu_surface(
         anchor,
         exclusive_zone: 0,
         width: width.ceil() as u32,
-        height: y.max(menu_metrics.height.0).ceil() as u32,
+        height,
         margin,
         corner_radius: menu_metrics.radius.0,
         background: Color::TRANSPARENT,
@@ -410,9 +412,7 @@ fn build_tray_menu_surface(
         input_regions: None,
         ime_cursor_rect: None,
         track_pointer_motion: true,
-    };
-    draw_surface_frame(&mut spec, tokens, ElevationLevel::Level2);
-    spec
+    }
 }
 
 #[cfg(test)]
@@ -494,5 +494,73 @@ mod tests {
         ext.on_event(&SystemEvent::TrayItemsChanged(Vec::new()), &mut ctx);
         assert!(ext.surfaces().is_empty());
         assert_eq!(ctx.actions, [ShellAction::TrayMenuVisibility(false)]);
+    }
+
+    #[test]
+    fn tray_menu_margin_stays_close_to_bar_on_all_presets() {
+        use kaze_core::design::{EDGE_MARGIN, POPOVER_GAP};
+        use kaze_core::{Anchor, LayoutPreset};
+
+        let menu = TrayMenuState {
+            service: ":1.99".into(),
+            menu_path: "/MenuBar".into(),
+            items: vec![TrayMenuEntry {
+                id: 1,
+                label: "Open".into(),
+                enabled: true,
+                separator: false,
+                toggle_state: -1,
+            }],
+        };
+        for (preset, expected_anchor, expected_perp) in [
+            (
+                LayoutPreset::Island,
+                Anchor::TOP | Anchor::RIGHT,
+                POPOVER_GAP,
+            ),
+            (
+                LayoutPreset::Zentui,
+                Anchor::BOTTOM | Anchor::LEFT,
+                POPOVER_GAP,
+            ),
+            (
+                LayoutPreset::Swiss,
+                Anchor::TOP | Anchor::RIGHT,
+                POPOVER_GAP,
+            ),
+            (
+                LayoutPreset::Ghost,
+                Anchor::TOP | Anchor::RIGHT,
+                EDGE_MARGIN,
+            ),
+        ] {
+            let mut cfg = Config::default();
+            cfg.layout.preset = preset;
+            let mut state = AppState::new(cfg);
+            let mut ext = TrayExtension::new();
+            ext.on_event(
+                &SystemEvent::TrayMenuLoaded(menu.clone()),
+                &mut ShellContext::new(&mut state),
+            );
+            let spec = &ext.surfaces()[0];
+            assert_eq!(spec.exclusive_zone, 0);
+            assert_eq!(spec.anchor, expected_anchor);
+            let perp = if expected_anchor.contains(Anchor::LEFT) {
+                spec.margin.left
+            } else {
+                spec.margin.top
+            };
+            assert_eq!(perp, expected_perp);
+            assert!(perp <= 12);
+            assert_eq!(
+                spec.corner_radius,
+                state
+                    .design
+                    .components
+                    .metrics(ComponentId::ContextMenu)
+                    .radius
+                    .0
+            );
+        }
     }
 }

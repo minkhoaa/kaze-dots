@@ -9,7 +9,7 @@ Layout geometry is unified across `kaze-shell` (`config/kaze-shell/config.toml` 
 - **No double animations:** `hypr/rules.lua` applies `no_anim = true` to `kaze-shell` animated layer namespaces (`^kaze-(bar|island|notify|notify-group|osd|launcher|cc|session|dock|switcher|lock|greeter|capture|canvas|corners).*$`).
 - **Hyprland framing grid:** `gaps_in = 4`, `gaps_out = 8` matching `margin_edge = 8`, `margin_ends = 8`. Optional native single-window smart gaps (`smart_gaps = true` in `user.lua`) collapse gaps/borders on `w[tv1]` and `f[1]`.
 
-## 2. Optional Vertical Left Rail (`omarchy`, `42px`)
+## 2. Optional Vertical Left Rail (`zentui`, `42px`)
 
 - Start: launcher and workspaces (1 through 5, spring-animated pills).
 - Center: stacked 24-hour clock.
@@ -21,9 +21,13 @@ Layout geometry is unified across `kaze-shell` (`config/kaze-shell/config.toml` 
 - `right_click_cmd = ["kaze-display", "toggle-window-share"]` (push/pull focused window to shared workspace)
 
 ### Floating Panels & Overlays
-- **Notifications & OSD:** anchored `top_right` (`offset_x = 12`, `offset_y = 12`, `width = 340` / `224`).
+- **Unified Bar/Dock Anchor Contract (`POPOVER_GAP = 8px`, `EDGE_MARGIN = 12px`):**
+  - Bar-anchored overlays (`kaze-cc`, `kaze-tray-menu`, `kaze-bar-menu`) use `exclusive_zone = 0` and compute `(Anchor, EdgeInsets)` through the shared `bar_anchored_placement` helper from `AppState::primary_bar_edge()`, placing popovers `8px` outside exclusive bars (`12px` from screen edges in `ghost`, or compensating for bar thickness only when the bar is non-exclusive).
+  - `kaze-dock-menu` uses `exclusive_zone = -1` at `dock_depth + dock.margin_edge + 6` (`6px` outside the actual dock panel) and aligns along the clicked app icon clamped within `[12, output_span - menu_span - 12]`.
+  - Context menus (`kaze-tray-menu`, `kaze-bar-menu`, `kaze-dock-menu`) share concentric popover geometry: outer radius `card_radius.min(14)` (`12px` on `island`/`zentui`/`ghost`, `0px` on `swiss`), `pad = 6px`, `MENU_ROW_GAP = 2px`, inner `ListRow` radius `concentric(r_outer, pad)`, and `ACTIVE_PILL_CLEARANCE = 13px`.
+- **Notifications & OSD:** both use `exclusive_zone = 0` anchored `top_right` (`offset_x = 12`, `offset_y = 12`, `width = 340` / `224`) so matching offsets align identically relative to any top bar.
 - **Control Center:** `width = 480`, `height = 560`, `sidebar_mode = "full"`.
-- **Launcher, Clipboard, Session:** floating centered (`launcher.width = 560`).
+- **Launcher, Clipboard, Session:** floating centered (`launcher.width = 560`); `Launcher` and `Clipboard` subtract the top bar's reserved exclusive height from `offset_y` (clamped at `>= 8px`).
 - **`kaze-shell` Settings (`kaze-settings`):** floats centered (`72% × 82%` of the active monitor).
 - **Floating TUI Drawer (`^kaze-tui$`):** slides in from the left edge (`x = 58`, `y = 12`, `42%` width × `monitor_h - 24`), flush next to the `42px` bar (`8px + 42px + 8px = 58px`).
 - **Mirror Optimizer TUI (`^kaze-mirror-tui$`):** centered floating Foot window (`62% × 78%`, `center = true`) with responsive wide/medium/compact table breakpoints.
@@ -36,7 +40,7 @@ Layout geometry is unified across `kaze-shell` (`config/kaze-shell/config.toml` 
 | Preset ID | Legacy Aliases | Bar / Dock / Hyprland Geometry |
 |---|---|---|
 | `island` *(New installs)* | `dynamic-island`, `hardware-notch`, `glass-studio`, `concave-notch`, `glass`, `macos` | Centered Dynamic Island pill expanding on media, record & share; `gaps_in = 6`, `gaps_out = 10`, `border_size = 2`, `rounding = 12`, `blur_enabled = true`; overlays use the shared tonal styling in all presets |
-| `omarchy` | `omarchy-rail`, `rail`, `brutalist`, `tui-hacker`, `floating-rail` | Flush left `42px` industrial rail, `gaps_in = 4`, `gaps_out = 8`, `border_size = 2`, `rounding = 0`, `blur_enabled = false`, solid `>= 0.96` overlay opacity |
+| `zentui` | `omarchy`, `omarchy-rail`, `rail`, `brutalist`, `tui-hacker`, `floating-rail` | Left `42px` Material 3 rail (`panel = 16px`, `card = 12px`, `control = 8px`, full-pill active workspace), `gaps_in = 4`, `gaps_out = 8`, `border_size = 2`, `rounding = 0`, `blur_enabled = false`, solid `>= 0.96` overlay opacity |
 | `swiss` | `swiss-grid`, `notion`, `corner-hud`, `floating-islands`, `retro-90s`, `cinema-frame` | `30px` paper-light text strip, `gaps_in = 6`, `gaps_out = 12`, `border_size = 1`, `rounding = 0`, `blur_enabled = false`, `1px` overlay borders |
 | `ghost` | `ghost-zero`, `zero-bar` | Auto-hide zero-chrome edge-to-edge workspace (`gaps_in = 0`, `gaps_out = 0`, `border_size = 1`, `rounding = 0`, `blur_enabled = false`) |
 

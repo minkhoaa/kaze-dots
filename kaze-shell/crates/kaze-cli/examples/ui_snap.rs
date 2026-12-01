@@ -35,7 +35,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "ui_snap [--out /tmp/kaze-snap] [--mode dark|light|both] [--preset island|omarchy|swiss|ghost|all] [--scale 1.0,1.25] [--surface all|bar,island,notify,osd,launcher,clipboard,cc,settings,dock,switcher,polkit,session] [--wallpaper PATH]";
+const USAGE: &str = "ui_snap [--out /tmp/kaze-snap] [--mode dark|light|both] [--preset island|zentui|swiss|ghost|all] [--scale 1.0,1.25] [--surface all|bar,island,notify,osd,launcher,clipboard,cc,settings,dock,switcher,polkit,session] [--wallpaper PATH]";
 const ALL_SURFACES: &[&str] = &[
     "bar",
     "island",
@@ -97,7 +97,7 @@ impl Options {
                     presets = if value == "all" {
                         vec![
                             LayoutPreset::Island,
-                            LayoutPreset::Omarchy,
+                            LayoutPreset::Zentui,
                             LayoutPreset::Swiss,
                             LayoutPreset::Ghost,
                         ]

@@ -1,6 +1,6 @@
 use kaze_core::design::{
-    AccentPart, AccentRole, BackgroundRole, ColorRole, ComponentId, ControlState, DesignTokens,
-    ForegroundRole, MotionTokens, TypeRole, TRACK,
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
+    DesignTokens, ForegroundRole, MotionTokens, TypeRole, TRACK,
 };
 use kaze_core::surface::DesignPaint;
 use kaze_core::Spring;
@@ -104,16 +104,31 @@ impl CcLayout {
         let mut max_height = u32::MAX;
         let mut available = width;
         if let Some(output) = output {
-            let left = if state.layout_preset == kaze_core::LayoutPreset::Omarchy {
-                (state.config.bar.thickness as i32 + state.config.bar.margin_edge + 10).max(12)
-            } else {
-                12
+            let (h_reserved, v_reserved) = match state.primary_bar_edge() {
+                Some(bar) if bar.position.is_vertical() => (
+                    bar.thickness
+                        + bar.margin_edge
+                        + kaze_core::design::POPOVER_GAP
+                        + kaze_core::design::EDGE_MARGIN,
+                    kaze_core::design::EDGE_MARGIN * 2,
+                ),
+                Some(bar) => (
+                    kaze_core::design::EDGE_MARGIN * 2,
+                    bar.thickness
+                        + bar.margin_edge
+                        + kaze_core::design::POPOVER_GAP
+                        + kaze_core::design::EDGE_MARGIN,
+                ),
+                None => (
+                    kaze_core::design::EDGE_MARGIN * 2,
+                    kaze_core::design::EDGE_MARGIN * 2,
+                ),
             };
             if output.width > 0 {
-                available = (output.width - left - 12).max(1) as f32;
+                available = (output.width - h_reserved).max(1) as f32;
             }
             if output.height > 0 {
-                max_height = (output.height - 60).max(1) as u32;
+                max_height = (output.height - v_reserved).max(1) as u32;
             }
         }
         let width = width.min(available);
@@ -239,6 +254,7 @@ pub fn render_sidebar(
     commands: &mut Vec<PaintCmd>,
     hit_targets: &mut Vec<HitTarget>,
     layout: CcLayout,
+    panel_height: f32,
     active_tab: CcTab,
     pal: &PaletteTheme<'_>,
     indicator_y: f32,
@@ -248,7 +264,18 @@ pub fn render_sidebar(
         return;
     }
     let compact = sb_w < 70.0;
-    let rect = Rect::new(8.0, indicator_y, sb_w - 16.0, SIDEBAR_ROW_H);
+    let pad_x = (layout.inset * 0.625).round().clamp(8.0, 12.0);
+    let pad_y = layout.inset;
+    let divider_h = (panel_height - pad_y * 2.0).max(0.0);
+    if divider_h > 0.0 {
+        paint::draw_hairline(
+            commands,
+            Rect::new(sb_w, pad_y, 0.0, divider_h),
+            true,
+            pal.design.color(ColorRole::Border(BorderRole::Divider)),
+        );
+    }
+    let rect = Rect::new(pad_x, indicator_y, sb_w - pad_x * 2.0, SIDEBAR_ROW_H);
     paint::draw_list_row(
         commands,
         pal.design,
@@ -258,12 +285,12 @@ pub fn render_sidebar(
         }),
         Content::default(),
     );
-    let mut y = 12.0;
+    let mut y = pad_y;
     let btn_h = SIDEBAR_ROW_H;
     for &(tab, label, icon) in CcTab::ALL {
         let selected = tab == active_tab;
         let id = format!("cc:tab:{}", tab.id_str());
-        let rect = Rect::new(8.0, y, sb_w - 16.0, btn_h);
+        let rect = Rect::new(pad_x, y, sb_w - pad_x * 2.0, btn_h);
         commands.extend(
             pal.hover(
                 &id,
@@ -281,21 +308,22 @@ pub fn render_sidebar(
         let icon_x = if compact {
             rect.x + (rect.w - 16.0) * 0.5
         } else {
-            rect.x + 12.0
+            rect.x + kaze_core::design::ACTIVE_PILL_CLEARANCE.0
         };
         paint::draw_icon(
             commands,
-            Rect::new(icon_x, y + 7.0, 16.0, 16.0),
+            Rect::new(icon_x, y + (btn_h - 16.0) * 0.5, 16.0, 16.0),
             icon,
             fg,
             selected,
             None,
         );
         if !compact {
+            let text_x = icon_x + 22.0;
             paint::draw_text(
                 commands,
                 pal.design,
-                Rect::new(rect.x + 36.0, y, rect.w - 44.0, btn_h),
+                Rect::new(text_x, y, (rect.x + rect.w - text_x - 8.0).max(1.0), btn_h),
                 t(label),
                 fg,
                 TypeRole::LabelSm,
@@ -328,7 +356,7 @@ impl Default for CcMotion {
 
 impl CcMotion {
     pub fn retarget(&mut self, state: &AppState, tab: CcTab, snap: bool) {
-        let tab_y = 12.0
+        let tab_y = state.design.geometry.panel_inset.0
             + CcTab::ALL.iter().position(|(t, ..)| *t == tab).unwrap_or(0) as f32
                 * (SIDEBAR_ROW_H + SIDEBAR_ROW_GAP);
         let update = |spring: &mut Spring, target| {
@@ -438,10 +466,19 @@ pub fn render_home_tab(
     let inner_w = layout.content_width();
     let gap = pal.design.geometry.item_gap.0.max(8.0);
 
-    // Lightweight User + Uptime + Host hero card
-    let hero_rect = Rect::new(x0, y, inner_w, 48.0);
+    let hero_pad = 12.0;
+    let hero_h = 56.0;
+    let hero_btn = 32.0;
+    let hero_btn_gap = 6.0;
+    let hero_av = 32.0;
+    let hero_rect = Rect::new(x0, y, inner_w, hero_h);
     paint::draw_card(commands, pal.design, hero_rect, pal.tile_r);
-    let h_av_rect = Rect::new(x0 + 12.0, y + 10.0, 28.0, 28.0);
+    let h_av_rect = Rect::new(
+        x0 + hero_pad,
+        y + (hero_h - hero_av) * 0.5,
+        hero_av,
+        hero_av,
+    );
     super::draw_account_avatar(commands, state, h_av_rect);
     let display_name = if !state.user_account.real_name.trim().is_empty() {
         state.user_account.real_name.as_str()
@@ -456,10 +493,13 @@ pub fn render_home_tab(
         state.user_account.username.as_str()
     };
     let up_str = format_uptime(live_uptime_secs(state.sysmon.uptime_secs));
+    let text_x = h_av_rect.x + hero_av + hero_pad;
+    let buttons_x = x0 + inner_w - hero_pad - hero_btn * 2.0 - hero_btn_gap;
+    let text_w = (buttons_x - text_x - hero_pad).max(25.0);
     paint::draw_text(
         commands,
         pal.design,
-        Rect::new(x0 + 48.0, y + 6.0, (inner_w - 124.0).max(25.0), 20.0),
+        Rect::new(text_x, y + 10.0, text_w, 20.0),
         display_name.to_string(),
         pal.on_surface,
         TypeRole::LabelMd,
@@ -469,7 +509,7 @@ pub fn render_home_tab(
     paint::draw_text(
         commands,
         pal.design,
-        Rect::new(x0 + 48.0, y + 26.0, (inner_w - 124.0).max(25.0), 16.0),
+        Rect::new(text_x, y + 30.0, text_w, 16.0),
         format!(
             "{user_handle}@{} | {up_str} | {}",
             local_hostname(),
@@ -485,10 +525,15 @@ pub fn render_home_tab(
         ("cc:op:session", IconKind::PowerOff),
     ];
     for (i, (id, kind)) in actions.into_iter().enumerate() {
-        let rect = Rect::new(x0 + inner_w - 72.0 + i as f32 * 32.0, y + 9.0, 30.0, 30.0);
+        let rect = Rect::new(
+            buttons_x + i as f32 * (hero_btn + hero_btn_gap),
+            y + (hero_h - hero_btn) * 0.5,
+            hero_btn,
+            hero_btn,
+        );
         add_button(commands, hit_targets, pal, rect, id, "", Some(kind), false);
     }
-    y += 56.0;
+    y += hero_h + gap;
     let wifi_sub = if !state.network.available {
         t(I18nKey::StateUnavailable).to_string()
     } else if state.network.connected {
@@ -915,23 +960,24 @@ pub fn render_network_tab(
             Content::default(),
         );
         pal.hover_frame(commands, &id, frame);
+        let lead_x = kaze_core::design::ACTIVE_PILL_CLEARANCE.0;
         let label_x = if ap.secured {
             paint::draw_icon(
                 commands,
-                Rect::new(x0 + 12.0, y + 8.0, 14.0, 14.0),
+                Rect::new(x0 + lead_x, y + 8.0, 14.0, 14.0),
                 IconKind::Lock,
                 pal.muted,
                 false,
                 None,
             );
-            32.0
+            lead_x + 20.0
         } else {
-            12.0
+            lead_x
         };
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + label_x, y + 6.0, inner_w - 64.0 - label_x, 18.0),
+            Rect::new(x0 + label_x, y + 6.0, inner_w - 78.0 - label_x, 18.0),
             format!("{} ({}%)", ap.ssid, ap.strength),
             pal.on_surface,
             TypeRole::Caption,
@@ -939,7 +985,7 @@ pub fn render_network_tab(
             1,
         );
         if ap.saved {
-            let frect = Rect::new(x0 + inner_w - 60.0, y + 4.0, 52.0, 22.0);
+            let frect = Rect::new(x0 + inner_w - 72.0, y + 4.0, 64.0, 22.0);
             push_pill_btn(
                 commands,
                 hit_targets,
@@ -1057,10 +1103,11 @@ pub fn render_bluetooth_tab(
         } else {
             dev.name.clone()
         };
+        let lead_x = kaze_core::design::ACTIVE_PILL_CLEARANCE.0;
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 12.0, y + 7.0, inner_w - 144.0, 20.0),
+            Rect::new(x0 + lead_x, y + 7.0, inner_w - 132.0 - lead_x, 20.0),
             format!("{title}{bat}"),
             pal.on_surface,
             TypeRole::Caption,
@@ -1368,7 +1415,7 @@ pub fn render_sysmon_tab(
         let x = x0 + (i % 2) as f32 * (card_w + 8.0);
         let top = y + (i / 2) as f32 * 74.0;
         let rect = Rect::new(x, top, card_w, 66.0);
-        paint::draw_card(commands, pal.design, rect, 16.0);
+        paint::draw_card(commands, pal.design, rect, pal.tile_r);
         paint::draw_gauge(
             commands,
             pal.design,
@@ -1379,7 +1426,7 @@ pub fn render_sysmon_tab(
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x + 48.0, top + 12.0, card_w - 56.0, 22.0),
+            Rect::new(x + 48.0, top + 12.0, card_w - 60.0, 22.0),
             label,
             pal.on_surface,
             TypeRole::LabelMd,
@@ -1389,7 +1436,7 @@ pub fn render_sysmon_tab(
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x + 48.0, top + 34.0, card_w - 56.0, 18.0),
+            Rect::new(x + 48.0, top + 34.0, card_w - 60.0, 18.0),
             value,
             pal.muted,
             TypeRole::MonoTabular,
@@ -1408,9 +1455,9 @@ pub fn render_sysmon_tab(
         format!("CPU: {}", sm.cpu_model),
         format!("Uptime: {}m", sm.uptime_secs / 60),
     ];
-    let info_card = Rect::new(x0, y, inner_w, 80.0);
-    paint::draw_card(commands, pal.design, info_card, 16.0);
-    let mut iy = y + 8.0;
+    let info_card = Rect::new(x0, y, inner_w, 84.0);
+    paint::draw_card(commands, pal.design, info_card, pal.tile_r);
+    let mut iy = y + 10.0;
     for line in info_lines {
         paint::draw_text(
             commands,
@@ -1424,7 +1471,7 @@ pub fn render_sysmon_tab(
         );
         iy += 16.0;
     }
-    y + 80.0
+    y + 84.0
 }
 
 pub fn render_weather_tab(
@@ -1625,14 +1672,13 @@ pub fn render_calendar_tab(
     let first_wd = weekday_mon0(year, month, 1);
     let num_rows = (first_wd + month_days as usize).div_ceil(7).max(5);
 
-    let grid_card_h = 36.0 + 18.0 + num_rows as f32 * 22.0 + 10.0;
+    let grid_card_h = 40.0 + 18.0 + num_rows as f32 * 22.0 + 12.0;
     let grid_card = Rect::new(x0, y, inner_w, grid_card_h);
     paint::draw_card(commands, pal.design, grid_card, pal.tile_r);
 
-    // Month header: `<`  [Month YYYY]  `>`
-    let prev_rect = Rect::new(x0 + 8.0, y + 8.0, 24.0, 22.0);
-    let next_rect = Rect::new(x0 + inner_w - 32.0, y + 8.0, 24.0, 22.0);
-    let title_rect = Rect::new(x0 + 36.0, y + 8.0, inner_w - 72.0, 22.0);
+    let prev_rect = Rect::new(x0 + 10.0, y + 10.0, 28.0, 24.0);
+    let next_rect = Rect::new(x0 + inner_w - 38.0, y + 10.0, 28.0, 24.0);
+    let title_rect = Rect::new(x0 + 42.0, y + 10.0, inner_w - 84.0, 24.0);
     for (r, txt, id) in [
         (prev_rect, "<", "cc:cal:prev"),
         (next_rect, ">", "cc:cal:next"),
@@ -1675,9 +1721,9 @@ pub fn render_calendar_tab(
         id: "cc:cal:today".into(),
     });
 
-    let col_w = (inner_w - 16.0) / 7.0;
-    let grid_x0 = x0 + 8.0;
-    let dow_y = y + 36.0;
+    let col_w = (inner_w - 20.0) / 7.0;
+    let grid_x0 = x0 + 10.0;
+    let dow_y = y + 40.0;
     let weekdays = [
         I18nKey::CalendarMonday,
         I18nKey::CalendarTuesday,
@@ -1876,7 +1922,7 @@ pub fn render_notif_list(
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 12.0, y + 5.0, inner_w - 42.0, 18.0),
+            Rect::new(x0 + 12.0, y + 5.0, inner_w - 46.0, 18.0),
             title.to_string(),
             pal.on_surface,
             TypeRole::Caption,
@@ -1886,14 +1932,14 @@ pub fn render_notif_list(
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 12.0, y + 23.0, inner_w - 42.0, 16.0),
+            Rect::new(x0 + 12.0, y + 23.0, inner_w - 46.0, 16.0),
             item.body.trim().to_string(),
             pal.muted,
             TypeRole::Micro,
             TextAlign::Left,
             1,
         );
-        let x_rect = Rect::new(x0 + inner_w - 30.0, y + 11.0, 22.0, 22.0);
+        let x_rect = Rect::new(x0 + inner_w - 32.0, y + 11.0, 22.0, 22.0);
         let id = format!("cc:notif:dismiss:{}", item.id);
         commands.extend(
             pal.hover(

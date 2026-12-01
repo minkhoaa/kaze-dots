@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, kaze-shell]
   pull_request:
 
 jobs:
@@ -53,3 +53,53 @@ jobs:
           ./scripts/install-packages.sh --profile full --dry-run
           ./scripts/install.sh --profile minimal --dry-run
           ./scripts/install.sh --profile full --dry-run
+
+  rust-shell:
+    name: Rust shell (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kaze-shell
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system link libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libpam0g-dev
+
+      - name: Read Rust toolchain channel
+        id: toolchain
+        working-directory: .
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' kaze-shell/rust-toolchain.toml)
+          test -n "${channel}"
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kaze-shell
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --frozen -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --frozen
+
+      - name: Run kaze-ui display-free tests
+        run: cargo test -p kaze-ui --no-default-features --frozen

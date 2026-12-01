@@ -26,8 +26,10 @@ What Gate 1 covers:
    - `scripts/apply.sh` reapply & rollback with spaces in XDG paths, `kaze-shell` config edit preservation, and `hypr/user.lua` preservation.
    - `scripts/install.sh`, `scripts/install-packages.sh`, and `scripts/bootstrap.sh` dry-run checks, package manifest parity (`minimal` = 26 official + `ttf-rubik-vf` AUR, `full` = 50 official + `ttf-rubik-vf` AUR), `install-lib.sh` GPU/conflict/system-setup/DM/AUR stubs, no installer log files, root/sh guards, and rollback.
    - `kaze-keys`, `kaze-tui`, `kaze-style`, `kaze-footclient`, `kaze-session`, `kaze-doctor` (including `--diff`), and `kaze-display` (monitor/workspace parsers, hotplug guards, Present Workspace, 1080p Virtual Share).
-3. **Python sampler tests (`tests/vm/test_idle_sampler.py`)**: validates process classification, thread stability checks, and budget attribution without requiring a running VM.
-4. **Shell checks (`bash -n` / `shellcheck`)**: verifies all scripts in `scripts/` and `tests/vm/`.
+3. **Python sampler & KDS chrome checks (`tests/vm/test_idle_sampler.py`, `tests/check_kds_chrome.py`)**: validates process classification, thread stability checks, budget attribution, and KDS chrome token compliance without requiring a running VM.
+4. **Shell checks (`bash -n` / `shellcheck --severity=error`)**: verifies all scripts in `scripts/` and `tests/vm/`.
+5. **Rust CI & workspace gates (`rust-shell` job in `.github/workflows/ci.yml`)**: runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --frozen -- -D warnings`, `cargo test --workspace --frozen`, and `cargo test -p kaze-ui --no-default-features --frozen` in parallel with `static-and-unit`.
+6. **Fast local visual inspection**: render all component matrices with `cargo run --release -p kaze-cli --example ui_snap --frozen -- --out <dir> --mode both --preset all --scale 1.0` and inspect live compositor layer placement via `scripts/dev-nested.sh --headless --preset <island|zentui|swiss|ghost>`.
 
 ### Gate 2 — Clean VM Cold-Boot & Live Session Checks
 Rebuild with `(cd kaze-shell && cargo build --release --frozen)` and use

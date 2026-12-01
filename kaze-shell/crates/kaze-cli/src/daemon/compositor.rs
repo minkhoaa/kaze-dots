@@ -336,7 +336,7 @@ impl Daemon {
         if config {
             let colors = self.state.palette.for_mode(self.state.theme_mode);
             self.wm.backend.theme_borders(colors);
-            if self.state.layout_preset != kaze_core::LayoutPreset::Omarchy
+            if self.state.layout_preset != kaze_core::LayoutPreset::Zentui
                 || self.layout_state_file.as_ref().is_some_and(|p| p.exists())
             {
                 self.push_compositor_layout(self.state.layout_preset);

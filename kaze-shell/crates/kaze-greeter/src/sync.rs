@@ -401,7 +401,7 @@ mod tests {
                 "Rubik",
                 "Rubik",
                 1.25,
-                LayoutPreset::Omarchy,
+                LayoutPreset::Zentui,
                 &PaletteColors::default(),
             ),
             wallpaper,

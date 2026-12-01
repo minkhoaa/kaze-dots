@@ -9,7 +9,7 @@ set -euo pipefail
 # - Gate 4 (Wallpaper, 4 Layout Presets, Dynamic Island, MPRIS, kaze-display/record, Absorption & kaze-share isolation)
 # - Gate 5 (Control Center, Caffeine, Night Light, System Tray SNI+DBusMenu, Clipboard, dmenu & detached App Launcher)
 # - Gate 6 (Hot-Reload Resilience & 20x kaze-share + 10x hyprctl reload stress test)
-# - Visual Audit: grim PNGs for omarchy, island, swiss, ghost-peek, cc, and tray-menu
+# - Visual Audit: grim PNGs for zentui, island, swiss, ghost-peek, cc, and tray-menu
 
 # shellcheck source=tests/vm/common.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
@@ -308,7 +308,7 @@ kaze-shell msg cc-toggle >/dev/null
 wait_layer_present "kaze-cc"
 kaze-shell msg cc-toggle >/dev/null
 wait_layer_absent "kaze-cc"
-kaze-shell msg layout-set omarchy >/dev/null
+kaze-shell msg layout-set zentui >/dev/null
 wait_layer_present "kaze-bar-Virtual-1"
 sleep 0.5
 
@@ -323,7 +323,7 @@ for _ in $(seq 1 50); do
     kaze-shell msg island-toggle >/dev/null
     sleep 0.02
 done
-kaze-shell msg layout-set omarchy >/dev/null
+kaze-shell msg layout-set zentui >/dev/null
 wait_layer_present "kaze-bar-Virtual-1"
 for _ in $(seq 1 30); do
     kaze-shell msg cc-toggle >/dev/null
@@ -399,7 +399,7 @@ fi
 notify-send -a "Messages" -u normal -t 15000 "New message" "The workspace is ready." >/dev/null
 wait_layer_present "kaze-notify"
 sleep 0.25
-kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-01-omarchy.png >/dev/null
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-01-zentui.png >/dev/null
 kaze-shell msg osd-show volume >/dev/null
 wait_layer_present "kaze-osd"
 hyprctl -j layers | python3 -c '
@@ -545,7 +545,7 @@ wait_layer_absent "kaze-bar-Virtual-1"
 echo "    [PASS] Gate 4: Wallpaper/Dynamic palette + 4 presets + Island + MPRIS + Absorption + kaze-share isolation"
 
 # --- Gate 5: Control Center, Caffeine, Night Light, Clipboard, System Tray (SNI+DBusMenu), dmenu & App Launcher ---
-kaze-shell msg layout-set omarchy >/dev/null
+kaze-shell msg layout-set zentui >/dev/null
 wait_layer_present "kaze-bar-Virtual-1"
 test "$(kaze-shell msg caffeine-toggle)" = "on"
 test "$(kaze-shell msg nightlight-set 4000)" = "on 4000K"
@@ -592,15 +592,15 @@ sleep 0.3
 kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-session.png >/dev/null
 kaze-shell msg session-menu-toggle >/dev/null
 wait_layer_absent "kaze-session-menu"
-test -s /tmp/shot-01-omarchy.png
-kaze-shell annotate /tmp/shot-01-omarchy.png --blur 20,20,80,80 --backdrop 24 --output /tmp/shot-01-annotated.png >/dev/null
+test -s /tmp/shot-01-zentui.png
+kaze-shell annotate /tmp/shot-01-zentui.png --blur 20,20,80,80 --backdrop 24 --output /tmp/shot-01-annotated.png >/dev/null
 python3 - <<'PY'
 import struct
 def png_dims(p):
     with open(p, "rb") as f:
         hdr = f.read(24)
     return struct.unpack(">II", hdr[16:24])
-ow, oh = png_dims("/tmp/shot-01-omarchy.png")
+ow, oh = png_dims("/tmp/shot-01-zentui.png")
 aw, ah = png_dims("/tmp/shot-01-annotated.png")
 assert (aw, ah) == (ow + 48, oh + 48), f"expected ({ow+48},{oh+48}), got ({aw},{ah})"
 PY
@@ -1079,14 +1079,14 @@ if [[ -n "$screenshot_out" ]]; then
     mkdir -p -- "$(dirname -- "$screenshot_out")"
     shot_dir=$(dirname -- "$screenshot_out")
     if [[ -z $stage ]]; then
-        principal=shot-01-omarchy.png
+        principal=shot-01-zentui.png
         shots=(shot-02-island-collapsed.png shot-02-island-notch.png shot-02-dock.png)
         gallery=(shot-notifications.png shot-clipboard.png shot-session.png shot-launcher.png shot-switcher.png shot-cc-sysmon.png shot-cc-calendar.png shot-07-canvas-edit.png)
         if (( smoke_status == 0 )); then
             shots+=("${gallery[@]}")
             gallery=()
         fi
-        for name in shot-01-omarchy.png shot-02-island.png shot-03-swiss.png shot-04-ghost-peek.png shot-05-cc.png shot-06-tray-menu.png "${gallery[@]}"; do
+        for name in shot-01-zentui.png shot-02-island.png shot-03-swiss.png shot-04-ghost-peek.png shot-05-cc.png shot-06-tray-menu.png "${gallery[@]}"; do
             scp -i "$VMDIR/bench_id_ed25519" -P 22222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 "bench@127.0.0.1:/tmp/$name" "$shot_dir/$name" 2>/dev/null || true
         done

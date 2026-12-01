@@ -335,7 +335,7 @@ fn build_osd_surface(state: &AppState, kind: OsdKind, value: Spring) -> SurfaceS
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::None,
         anchor,
-        exclusive_zone: -1,
+        exclusive_zone: 0,
         width: w as u32,
         height: h as u32,
         margin,
@@ -519,7 +519,7 @@ mod tests {
         }
         let spec = ext.surfaces();
         assert_eq!(spec[0].anchor, Anchor::empty());
-        assert_eq!(spec[0].exclusive_zone, -1);
+        assert_eq!(spec[0].exclusive_zone, 0);
         assert_eq!(spec[0].input_regions, Some(Vec::new()));
         assert!(spec[0]
             .commands

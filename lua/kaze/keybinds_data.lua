@@ -70,7 +70,7 @@ function M.build(cfg)
             group = "Launchers",
             chord = "SUPER + ALT + L",
             display = "Super + Alt + L",
-            desc = "Cycle Kaze layout preset (Omarchy/Island/Swiss/Ghost)",
+            desc = "Cycle Kaze layout preset (Zentui/Island/Swiss/Ghost)",
             kind = "exec",
             cmd = "kaze-shell msg layout-next",
         },

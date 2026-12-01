@@ -1773,6 +1773,51 @@ return M
       assert_true(value_has_kv(cap.config, "_kaze_bb_theme_applied", true), "kaze-theme.lua apply_theme() effects must reach hl.config")
     end)
   end)
+
+  test("bb.hypr.module_error_keeps_rescue_bind_and_later_modules", function()
+    with_sandbox({ minimal_bins = true }, function(sb)
+      assert_eq(run_apply(sb, { "--yes" }).rc, 0, "apply failed")
+
+      local core_path = sb.config .. "/hypr/core.lua"
+      assert(os.remove(core_path))
+      write_file(core_path, "error('simulated core failure')\n")
+      write_file(sb.config .. "/hypr/kaze-theme.lua", [[
+return {
+  apply_theme = function()
+    error("simulated theme failure")
+  end,
+}
+]])
+
+      local res, cap = eval_hyprland_lua(sb, abs_repo)
+      assert_eq(res.rc, 0, "module failure must not abort hyprland.lua:\n" .. res.combined)
+      assert_true(cap ~= nil and cap.ok == true, "hyprland.lua capture must report ok=true")
+      assert_contains(res.stderr, "simulated core failure", "module error must be logged to stderr")
+      assert_contains(res.stderr, "simulated theme failure", "theme error must be logged to stderr")
+
+      local has_rescue = list_has_matching_entry(cap.calls.bind, function(b)
+        return value_contains_str(b[1], "SUPER + SHIFT + Return", true)
+          and value_contains_str(b[2], "exec_cmd")
+          and value_contains_str(b[2], "foot", true)
+      end)
+      assert_true(has_rescue, "emergency terminal rescue bind must be registered before submodules")
+
+      local has_rules = list_has_matching_entry(cap.calls.layer_rule, function(lr)
+        return value_contains_str(lr, "kaze-shell-no-anim")
+      end)
+      assert_true(has_rules, "rules module must still load after core fails")
+
+      local has_execs = list_has_matching_entry(cap.calls.on, function(entry)
+        return entry.event == "hyprland.start" and entry.has_fn == true
+      end)
+      assert_true(has_execs, "execs module must still load after core fails")
+
+      local has_keybinds = list_has_matching_entry(cap.calls.bind, function(b)
+        return value_contains_str(b[1], "SUPER + Q", true)
+      end)
+      assert_true(has_keybinds, "keybinds module must still load after core fails")
+    end)
+  end)
 end
 
 return run_suite

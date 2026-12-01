@@ -3,7 +3,7 @@
 ## Reload and precedence
 
 - Use the native `hl.*` API. Write class, title and layer matches as compositor regexes, not Lua patterns.
-- [hyprland.lua](hyprland.lua) clears cached modules before rebuilding `kaze._ctx`.
+- [hyprland.lua](hyprland.lua) clears cached modules before rebuilding `kaze._ctx`, registers an early rescue terminal bind (`Super + Shift + Return` -> `foot`), and loads each sub-module (`env`, `core`, `rules`, `execs`, `keybinds`) plus `kaze_theme.apply_theme` via `pcall` so one failing module warns to `stderr` without blocking keybinds.
   Include new reloadable config modules in that reset or edits may take effect only on a new login.
 - Use the [settings loader](../lua/kaze/hypr_user.lua): defaults, profile, then user overrides.
   Keep `user.lua` optional and user-owned; edit the [seed template](../templates/hypr-user.lua.example), never the installed override.

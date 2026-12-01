@@ -7,7 +7,7 @@
 ```text
   ~/.config/kaze-shell/config.toml   (Layer 1 defaults; user-editable)
   ~/.config/kaze-shell/settings.toml (Layer 2 GUI/IPC overrides; atomic writes)
-  ~/.local/state/kaze/layout-state.toml (Active preset: island | omarchy | swiss | ghost)
+  ~/.local/state/kaze/layout-state.toml (Active preset: island | zentui | swiss | ghost)
          │
          ▼  [kaze-shell (Rust, kaze-shell.service)]
          │   ├─ Bar, Dynamic Island, Dock, Switcher, Launcher (dmenu), Control Center
@@ -55,8 +55,9 @@ Optional / on-demand units:
    - `config.toml` is seeded once as an editable copy from `config/kaze-shell/config.toml` on first `scripts/apply.sh`.
    - GUI/IPC edits persist atomically into `settings.toml` without rewriting `config.toml`; active layout preset persists in `$XDG_STATE_HOME/kaze/layout-state.toml`.
    - Run `kaze-doctor --diff` after updating the repo to inspect newly added upstream sections, keys, or list items in `config/kaze-shell/config.toml`.
-2. **Hyprland Settings (`lua/kaze/hypr_user.lua`)**:
+2. **Hyprland Settings (`lua/kaze/hypr_user.lua` & `hypr/hyprland.lua`)**:
    - Deep-merges built-in defaults → `~/.config/kaze/profile` → optional `~/.config/hypr/user.lua` (loaded in an isolated environment via `loadfile(..., "t", {})` with `pcall` fallback so syntax errors never break Hyprland startup).
+   - `hypr/hyprland.lua` registers an early rescue terminal bind (`Super + Shift + Return` → `foot`) immediately after loading `cfg`, and wraps each sub-module (`env`, `core`, `rules`, `execs`, `keybinds`) plus `kaze_theme.apply_theme()` in `pcall`, logging failures to `stderr` so a broken module never blocks `keybinds`.
    - Runtime display overrides (from `kaze-display`) are persisted per session in `$XDG_RUNTIME_DIR/kaze/monitors.lua` and re-applied on `hyprctl reload`.
 3. **Zsh & Daily-Driver Apps (`config/zsh/`, `config/starship/`, `config/yazi/`, `config/zathura/`, `config/imv/`, `config/mimeapps.list`)**:
    - Modular `conf.d/*.zsh` (`10-options`, `20-completion`, `30-keybinds`, `40-tools`, `50-aliases`, `60-prompt`) with guarded optional tool integration (`fzf`, `zoxide`, `eza`, `bat`, `ripgrep`, `fd`, `starship`).
@@ -111,5 +112,5 @@ lua/kaze/
 | `~/.zshrc`, `~/.zprofile`, `$XDG_CONFIG_HOME/zsh/conf.d` | Symlinks → `<repo>/config/zsh/{zshrc,zprofile,conf.d}` |
 | `$XDG_CONFIG_HOME/systemd/user/` | Symlinks → `<repo>/config/systemd/user/` units and `foot-server` drop-ins |
 | `~/.local/bin/kaze-*` | Symlinks → `<repo>/bin/kaze-*` (12 helper CLIs) + `<repo>/kaze-shell/target/release/kaze-shell` |
-| `$XDG_CONFIG_HOME/kaze/profile` & `$XDG_STATE_HOME/kaze/layout-state.toml` | Active profile (`minimal`/`full`) and active `kaze-shell` layout preset (`island`, `omarchy`, `swiss`, `ghost`) |
+| `$XDG_CONFIG_HOME/kaze/profile` & `$XDG_STATE_HOME/kaze/layout-state.toml` | Active profile (`minimal`/`full`) and active `kaze-shell` layout preset (`island`, `zentui`, `swiss`, `ghost`) |
 | `$XDG_RUNTIME_DIR/kaze/` | Private (`0700`) per-session runtime state (`session.env`, `display-state.json`, `monitors.lua`, `record.*`) |

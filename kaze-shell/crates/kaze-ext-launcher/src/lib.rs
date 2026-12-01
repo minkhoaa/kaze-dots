@@ -96,7 +96,7 @@ const PANELS: &[PanelItem] = &[
     PanelItem {
         id: "layout",
         title: I18nKey::LauncherPanelLayout,
-        subtitle: "Cycle Omarchy -> Island -> Swiss -> Ghost",
+        subtitle: "Cycle Zentui -> Island -> Swiss -> Ghost",
     },
     PanelItem {
         id: "offline",
@@ -1675,7 +1675,7 @@ fn build_launcher_surface(
                 );
             }
         } else {
-            let mut x = rect.x + row.pad_x.0;
+            let mut x = rect.x + row.pad_x.0.max(kaze_core::design::ACTIVE_PILL_CLEARANCE.0);
             if !item.icon.is_empty() || item.fallback_icon.is_some() {
                 let icon = tokens.icons.style(IconSize::Px20).slot.0 + tokens.space.scale[4].0;
                 paint_item_icon(
@@ -1722,7 +1722,8 @@ fn build_launcher_surface(
             width,
             height: total_h,
             margin: EdgeInsets {
-                top: cfg.offset_y,
+                top: (cfg.offset_y - state.top_bar_reserved_height())
+                    .max(kaze_core::design::POPOVER_GAP),
                 ..Default::default()
             },
             corner_radius: tokens.geometry.panel_radius.0,

@@ -38,7 +38,7 @@ IPC Commands (via `kaze-shell msg`):\n\
   bar-hide [bar] [monitor]          Hide bar globally or on a specific output\n\
   bar-show [bar] [monitor]          Show bar globally or on a specific output\n\
   bar-peek [on|off]                 Temporarily reveal Ghost-mode bar with spring animation\n\
-  layout-set <omarchy|island|swiss|ghost>  Switch active layout preset live\n\
+  layout-set <zentui|island|swiss|ghost>  Switch active layout preset live\n\
   layout-next                       Cycle to the next layout preset\n\
   layout-list | layout-status       List available presets or print active preset\n\
   workspace-switch <id>             Activate a workspace listed by inspect\n\

@@ -13,11 +13,140 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import zlib
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blind"))
-from harness.oracle_proc import read_fd_counts, read_pss_kib, read_stat
-from harness.oracle_visual import capture_png, capture_ppm
+
+class RawImage(NamedTuple):
+    width: int
+    height: int
+    data: bytes
+
+
+def _read_proc_text(path: Path) -> str:
+    try:
+        return path.read_text(errors="replace")
+    except PermissionError:
+        res = subprocess.run(
+            ["sudo", "-n", "/usr/bin/cat", str(path)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        return res.stdout
+
+
+def read_pss_kib(pid: int) -> int:
+    text = _read_proc_text(Path(f"/proc/{pid}/smaps_rollup"))
+    for line in text.splitlines():
+        if line.startswith("Pss:"):
+            return int(line.split()[1])
+    raise ValueError(f"Pss: not found in /proc/{pid}/smaps_rollup")
+
+
+def read_stat(pid: int) -> tuple[int, int]:
+    raw = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        raise ValueError(f"Malformed /proc/{pid}/stat")
+    fields = raw[rparen + 2 :].split()
+    return int(fields[19]), int(fields[11]) + int(fields[12])
+
+
+def read_fd_counts(pid: int) -> tuple[int, int]:
+    fd_dir = Path(f"/proc/{pid}/fd")
+    total = 0
+    memfd = 0
+    try:
+        for entry in fd_dir.iterdir():
+            total += 1
+            try:
+                if "memfd:" in os.readlink(entry):
+                    memfd += 1
+            except OSError:
+                pass
+        return total, memfd
+    except PermissionError:
+        res = subprocess.run(
+            ["sudo", "-n", "/usr/bin/ls", "-l", str(fd_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        for line in res.stdout.splitlines():
+            if " -> " in line:
+                total += 1
+                if "memfd:" in line.split(" -> ", 1)[1]:
+                    memfd += 1
+        return total, memfd
+
+
+def _parse_ppm(blob: bytes) -> RawImage:
+    if not blob.startswith(b"P6"):
+        raise ValueError("Not a P6 PPM stream")
+    idx = 2
+    n = len(blob)
+    tokens: list[bytes] = []
+    while len(tokens) < 3 and idx < n:
+        ch = blob[idx : idx + 1]
+        if ch in b" \t\r\n":
+            idx += 1
+            continue
+        if ch == b"#":
+            nl = blob.find(b"\n", idx)
+            if nl == -1:
+                break
+            idx = nl + 1
+            continue
+        start = idx
+        while idx < n and blob[idx : idx + 1] not in b" \t\r\n#":
+            idx += 1
+        tokens.append(blob[start:idx])
+    if len(tokens) < 3:
+        raise ValueError("Incomplete PPM header")
+    width, height, maxval = int(tokens[0]), int(tokens[1]), int(tokens[2])
+    if maxval != 255:
+        raise ValueError(f"Unsupported PPM maxval={maxval}")
+    if idx < n and blob[idx : idx + 1] in b" \t\r\n":
+        idx += 1
+    expected = width * height * 3
+    rgb = blob[idx : idx + expected]
+    if len(rgb) != expected:
+        raise ValueError(f"Truncated PPM payload: got {len(rgb)}, expected {expected}")
+    return RawImage(width, height, rgb)
+
+
+def _grim_args(region: tuple[int, int, int, int] | None, output: str | None) -> list[str]:
+    args = ["grim"]
+    if region is not None:
+        x, y, w, h = region
+        args.extend(["-g", f"{int(x)},{int(y)} {int(w)}x{int(h)}"])
+    elif output:
+        args.extend(["-o", output])
+    return args
+
+
+def capture_ppm(
+    region: tuple[int, int, int, int] | None = None,
+    output: str | None = "Virtual-1",
+) -> RawImage:
+    cmd = [*_grim_args(region, output), "-t", "ppm", "-"]
+    res = subprocess.run(cmd, check=True, capture_output=True, timeout=5)
+    return _parse_ppm(res.stdout)
+
+
+def capture_png(
+    path: str | Path,
+    region: tuple[int, int, int, int] | None = None,
+    output: str | None = "Virtual-1",
+) -> Path:
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [*_grim_args(region, output), "-t", "png", str(out_path)]
+    subprocess.run(cmd, check=True, capture_output=True, timeout=5)
+    return out_path
 
 EFFECTS = (
     "fade", "wipe", "disc", "stripes", "zoom", "honeycomb",

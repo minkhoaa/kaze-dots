@@ -2141,7 +2141,7 @@ mod tests {
     }
 
     #[test]
-    fn default_config_matches_omarchy_vertical_rail() {
+    fn default_config_matches_zentui_vertical_rail() {
         let cfg = Config::default();
         assert_eq!(cfg.bar.position, BarPosition::Left);
         assert_eq!(cfg.bar.thickness, 42);
