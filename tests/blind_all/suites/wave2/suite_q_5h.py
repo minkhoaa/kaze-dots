@@ -20,6 +20,7 @@ from suites._common import (
     hypr_clients,
     hypr_dispatch,
     hypr_layers,
+    hypr_monitors,
     inspect_json,
     launch_probe,
     read_click_probe_events,
@@ -113,15 +114,15 @@ type = "clock"
         if "clock-utc" not in info_txt or "clock-local" not in info_txt:
             raise AssertionError("Named widget instances clock-utc / clock-local missing in inspect")
 
-        # Open popover via click on top bar notifications/clock -> auto elevates to Overlay (level 3)
-        # Virtual-2 (1280x720 at 1920,0) extends QEMU usb-tablet absolute width to 3200px.
         top_bar = next(l for l in lays_v1 if l["y"] <= 16 and l["w"] > l["h"])
-        orig_in_w = ctx.input.width
-        ctx.input.width = 3200
-        try:
-            ctx.input.click(top_bar["x"] + top_bar["w"] - 24, top_bar["y"] + top_bar["h"] // 2, button="left")
-        finally:
-            ctx.input.width = orig_in_w
+        monitors = hypr_monitors(ctx)
+        v1_mon = next((m for m in monitors if m.get("name") == "Virtual-1"), {})
+        with ctx.input.monitor_layout(monitors):
+            ctx.input.click(
+                int(v1_mon.get("x", 0)) + top_bar["x"] + top_bar["w"] - 24,
+                int(v1_mon.get("y", 0)) + top_bar["y"] + top_bar["h"] // 2,
+                button="left",
+            )
         wait_until(
             lambda: any(
                 l["level"] == 3

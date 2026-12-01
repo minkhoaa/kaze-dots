@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import socket
 import time
-from typing import Iterable
+from typing import Any, Iterable, Iterator
 
 QCODE_ALIASES: dict[str, str] = {
     "shift_l": "shift",
@@ -82,7 +83,14 @@ def resolve_qcode(name: str) -> str:
 class MockInput:
     """QMP `input-send-event` client targeting `$VMDIR/qmp.sock` on a 1920x1080 output."""
 
-    def __init__(self, qmp_sock: str | Path | None = None, width: int = 1920, height: int = 1080) -> None:
+    def __init__(
+        self,
+        qmp_sock: str | Path | None = None,
+        width: int = 1920,
+        height: int = 1080,
+        origin_x: int = 0,
+        origin_y: int = 0,
+    ) -> None:
         if qmp_sock is None:
             vmdir = os.environ.get("KAZE_VM_DIR") or os.path.join(
                 os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")),
@@ -90,8 +98,47 @@ class MockInput:
             )
             qmp_sock = Path(vmdir) / "qmp.sock"
         self.qmp_sock = str(qmp_sock)
+        self.origin_x = origin_x
+        self.origin_y = origin_y
         self.width = width
         self.height = height
+
+    @staticmethod
+    def monitor_bounds(monitors: Iterable[dict[str, Any]]) -> tuple[int, int, int, int]:
+        rects: list[tuple[int, int, int, int]] = []
+        for mon in monitors:
+            if mon.get("disabled"):
+                continue
+            scale = float(mon.get("scale", 1.0) or 1.0)
+            if scale <= 0:
+                scale = 1.0
+            raw_w = float(mon.get("width", 0))
+            raw_h = float(mon.get("height", 0))
+            if int(mon.get("transform", 0) or 0) % 2 == 1:
+                raw_w, raw_h = raw_h, raw_w
+            w = round(raw_w / scale)
+            h = round(raw_h / scale)
+            if w <= 0 or h <= 0:
+                continue
+            x = int(mon.get("x", 0))
+            y = int(mon.get("y", 0))
+            rects.append((x, y, x + w, y + h))
+        if not rects:
+            raise ValueError("No enabled monitors found")
+        min_x = min(r[0] for r in rects)
+        min_y = min(r[1] for r in rects)
+        max_x = max(r[2] for r in rects)
+        max_y = max(r[3] for r in rects)
+        return min_x, min_y, max_x - min_x, max_y - min_y
+
+    @contextmanager
+    def monitor_layout(self, monitors: Iterable[dict[str, Any]]) -> Iterator[None]:
+        prev = (self.origin_x, self.origin_y, self.width, self.height)
+        self.origin_x, self.origin_y, self.width, self.height = self.monitor_bounds(monitors)
+        try:
+            yield
+        finally:
+            self.origin_x, self.origin_y, self.width, self.height = prev
 
     def _with_wire(self, fn) -> None:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
@@ -119,11 +166,15 @@ class MockInput:
                 fn(send)
 
     def _abs_events(self, x: int, y: int) -> list[dict]:
-        if not (0 <= x < self.width and 0 <= y < self.height):
-            raise ValueError(f"Coordinates ({x}, {y}) outside {self.width}x{self.height}")
+        rel_x = x - self.origin_x
+        rel_y = y - self.origin_y
+        if not (0 <= rel_x < self.width and 0 <= rel_y < self.height):
+            raise ValueError(
+                f"Coordinates ({x}, {y}) outside ({self.origin_x}, {self.origin_y})+{self.width}x{self.height}"
+            )
         return [
-            {"type": "abs", "data": {"axis": "x", "value": round(32767 * x / (self.width - 1))}},
-            {"type": "abs", "data": {"axis": "y", "value": round(32767 * y / (self.height - 1))}},
+            {"type": "abs", "data": {"axis": "x", "value": round(32767 * rel_x / max(1, self.width - 1))}},
+            {"type": "abs", "data": {"axis": "y", "value": round(32767 * rel_y / max(1, self.height - 1))}},
         ]
 
     @staticmethod
