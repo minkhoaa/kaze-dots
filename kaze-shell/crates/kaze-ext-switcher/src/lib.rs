@@ -2,7 +2,7 @@
 
 use kaze_core::design::{
     AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ControlState, DesignTokens,
-    ElevationLevel, ForegroundRole, TypeRole, FOCUS_LINE, HAIRLINE, MARK_CONTRAST, TEXT_CONTRAST,
+    ElevationLevel, ForegroundRole, TypeRole, FOCUS_LINE, MARK_CONTRAST, TEXT_CONTRAST,
 };
 use kaze_core::{
     find_desktop_app_for_class, Anchor, AppState, Color, CornerRadii, DirtyFlags, EdgeInsets,
@@ -857,22 +857,14 @@ fn build_switcher_surface(
 }
 
 fn switcher_card(commands: &mut Vec<PaintCmd>, tokens: &DesignTokens, rect: Rect, selected: bool) {
-    let fill = tokens.tonal_background(
-        BackgroundRole::Card,
-        ControlState {
+    primitives::draw_tonal_card(
+        commands,
+        tokens,
+        primitives::Control::new(rect, BackgroundRole::Panel).with_state(ControlState {
             selected,
             ..ControlState::default()
-        },
-        AccentRole::Accent,
-    );
-    primitives::draw_frame(
-        commands,
-        rect,
-        CornerRadii::uniform(tokens.geometry.card_radius.0),
-        fill,
-        tokens.color(ColorRole::Border(BorderRole::Decorative)),
-        HAIRLINE.0,
-        Color::TRANSPARENT,
+        }),
+        tokens.geometry.card_radius.0,
     );
 }
 
@@ -883,15 +875,12 @@ fn draw_close(
     rect: Rect,
     win: &WindowGeometry,
 ) {
-    let fill = tokens.color(ColorRole::Background(BackgroundRole::Modal));
-    primitives::draw_frame(
+    let fill = tokens.color(ColorRole::Background(BackgroundRole::Card));
+    primitives::draw_tonal_card(
         commands,
-        rect,
-        CornerRadii::uniform(tokens.geometry.control_radius.0),
-        fill,
-        tokens.color(ColorRole::Border(BorderRole::Control)),
-        HAIRLINE.0,
-        Color::TRANSPARENT,
+        tokens,
+        primitives::Control::new(rect, BackgroundRole::Modal),
+        tokens.geometry.control_radius.0,
     );
     let ink = tokens.foreground_for(
         ColorRole::Accent(AccentRole::Danger, AccentPart::Mark),
@@ -1018,7 +1007,12 @@ fn draw_icon_or_monogram(
             .unwrap_or('W')
             .to_uppercase()
             .to_string();
-        primitives::draw_card(commands, tokens, rect, tokens.geometry.card_radius.0);
+        primitives::draw_tonal_card(
+            commands,
+            tokens,
+            primitives::Control::new(rect, BackgroundRole::Modal),
+            tokens.geometry.card_radius.0,
+        );
         primitives::draw_text(
             commands,
             tokens,

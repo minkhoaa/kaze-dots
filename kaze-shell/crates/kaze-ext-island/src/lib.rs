@@ -30,16 +30,17 @@ const TIMER_MEDIA_TICK: &str = "island:media-tick";
 const TIMER_AUTO_COLLAPSE: &str = "island:auto-collapse";
 
 const ANIM_CANVAS_W: u32 = 448;
-const ANIM_CANVAS_H: u32 = 344;
+const ANIM_CANVAS_H: u32 = 272;
+const SHADOW_PAD: f32 = 12.0;
 const NOTCH_FLARE: f32 = 12.0;
-const PANEL_PAD: f32 = 12.0;
+const PANEL_PAD: f32 = 14.0;
 const ROW_GAP: f32 = 6.0;
-const BODY_TOP: f32 = 48.0;
-const MEDIA_HEIGHT: f32 = 116.0;
-const MEDIA_TRACK_HEIGHT: f32 = 8.0;
-const RECORD_HEIGHT: f32 = 48.0;
-const DISPLAY_HEIGHT: f32 = 60.0;
-const CUSTOM_HEIGHT: f32 = 36.0;
+const BODY_TOP: f32 = 36.0;
+const MEDIA_HEIGHT: f32 = 80.0;
+const MEDIA_TRACK_HEIGHT: f32 = 10.0;
+const RECORD_HEIGHT: f32 = 40.0;
+const DISPLAY_HEIGHT: f32 = 50.0;
+const CUSTOM_HEIGHT: f32 = 34.0;
 const EMPTY_HEIGHT: f32 = 40.0;
 
 struct ExpandedRows {
@@ -1184,25 +1185,24 @@ fn build_island_surface(
 ) -> (SurfaceSpec, usize) {
     let tokens = state.design.as_ref();
     let is_notch = state.config.island.style == IslandStyle::Notch;
-    let bg = tokens.color(ColorRole::Background(BackgroundRole::Popover));
+    let bg = tokens.color(ColorRole::Background(BackgroundRole::Panel));
     let hover = |id: &str| hovered == Some(id);
     let on_surface = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
     let muted = tokens.color(ColorRole::Foreground(ForegroundRole::Muted));
 
+    let shadow_pad = if is_notch { 0.0 } else { SHADOW_PAD };
     let ear_extra = if is_notch { NOTCH_FLARE * 2.0 } else { 0.0 };
     let pill_w = (cur_w + ear_extra).clamp(160.0, ANIM_CANVAS_W as f32);
     let pill_h = cur_h.clamp(32.0, ANIM_CANVAS_H as f32);
 
-    // Keep the expanded controls in the same surface coordinates through the last
-    // morph frame: a queued wl_pointer press can still carry the old surface origin.
     let fixed_canvas = animating || mode == IslandMode::Expanded;
     let (content_w, content_h) = if fixed_canvas {
         (ANIM_CANVAS_W, ANIM_CANVAS_H)
     } else {
         (pill_w.ceil() as u32, pill_h.ceil() as u32)
     };
-    let surf_w = content_w;
-    let surf_h = content_h;
+    let surf_w = content_w + 2 * shadow_pad as u32;
+    let surf_h = content_h + shadow_pad as u32;
     let pill_x = (surf_w as f32 - pill_w) * 0.5;
 
     let pill_rect = Rect::new(pill_x, 0.0, pill_w, pill_h);
@@ -1221,7 +1221,7 @@ fn build_island_surface(
             tokens,
             pill_rect,
             cur_r,
-            ElevationLevel::Level2,
+            ElevationLevel::Level1,
         );
     }
     let content_start = commands.len();
@@ -1239,10 +1239,10 @@ fn build_island_surface(
             );
             commands.push(primitives::text(
                 tokens,
-                Rect::new(inner_x + 60.0, 0.0, inner_w - 120.0, pill_h),
+                Rect::new(inner_x + 56.0, 0.0, inner_w - 112.0, pill_h),
                 state.clock.format_hh_mm(),
                 on_surface,
-                TypeRole::MonoTabular,
+                TypeRole::Clock,
                 TextAlign::Center,
                 1,
             ));
@@ -1333,7 +1333,7 @@ fn build_island_surface(
                     Rect::new(trailing - 55.0, 0.0, 55.0, pill_h),
                     state.clock.format_hh_mm(),
                     muted,
-                    TypeRole::MonoTabular,
+                    TypeRole::Clock,
                     TextAlign::Right,
                     1,
                 ));
@@ -1368,7 +1368,7 @@ fn build_island_surface(
                     Rect::new(trailing - 55.0, 0.0, 55.0, pill_h),
                     state.clock.format_hh_mm(),
                     muted,
-                    TypeRole::MonoTabular,
+                    TypeRole::Clock,
                     TextAlign::Right,
                     1,
                 ));
@@ -1453,10 +1453,10 @@ fn build_island_surface(
                 } else {
                     item.app_name.as_str()
                 };
-                let text_x = inner_x + 52.0;
+                let text_x = inner_x + PANEL_PAD + 40.0;
                 commands.push(primitives::text(
                     tokens,
-                    Rect::new(text_x, 10.0, inner_w - 100.0, 16.0),
+                    Rect::new(text_x, 12.0, inner_w - 108.0, 16.0),
                     app,
                     muted,
                     TypeRole::Caption,
@@ -1465,7 +1465,7 @@ fn build_island_surface(
                 ));
                 commands.push(primitives::text(
                     tokens,
-                    Rect::new(text_x, 27.0, inner_w - 100.0, 21.0),
+                    Rect::new(text_x, 29.0, inner_w - 108.0, 22.0),
                     item.summary.clone(),
                     on_surface,
                     TypeRole::TitleMd,
@@ -1476,7 +1476,7 @@ fn build_island_surface(
                     primitives::draw_text(
                         &mut commands,
                         tokens,
-                        Rect::new(text_x, 49.0, inner_w - 64.0, 36.0),
+                        Rect::new(text_x, 52.0, inner_w - 72.0, 36.0),
                         item.body.trim(),
                         muted,
                         TypeRole::BodyMd,
@@ -1489,7 +1489,7 @@ fn build_island_surface(
                     &mut commands,
                     &mut hit_targets,
                     Control {
-                        rect: Rect::new(inner_x + inner_w - 40.0, 10.0, 28.0, 28.0),
+                        rect: Rect::new(inner_x + inner_w - PANEL_PAD - 28.0, 14.0, 28.0, 28.0),
                         id,
                     },
                     IconKind::Close,
@@ -1504,18 +1504,21 @@ fn build_island_surface(
             let content_x = inner_x + PANEL_PAD;
             let content_w = (inner_w - PANEL_PAD * 2.0).max(96.0);
             let right = content_x + content_w;
-            workspace_chip(
-                &mut commands,
-                Rect::new(right - 110.0, 12.0, 66.0, 24.0),
-                ws_id,
-                tokens,
-            );
             commands.push(primitives::text(
                 tokens,
-                Rect::new(content_x + 4.0, 6.0, (content_w - 120.0).max(0.0), 36.0),
+                Rect::new(content_x, 8.0, 56.0, 22.0),
                 state.clock.format_hh_mm(),
                 on_surface,
-                TypeRole::MonoTabular,
+                TypeRole::Clock,
+                TextAlign::Left,
+                1,
+            ));
+            commands.push(primitives::text(
+                tokens,
+                Rect::new(content_x + 58.0, 8.0, 64.0, 22.0),
+                format!("WS {ws_id}"),
+                tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Ink)),
+                TypeRole::LabelSm,
                 TextAlign::Left,
                 1,
             ));
@@ -1524,7 +1527,7 @@ fn build_island_surface(
                 &mut commands,
                 &mut hit_targets,
                 Control {
-                    rect: Rect::new(right - 32.0, 8.0, 32.0, 32.0),
+                    rect: Rect::new(right - 22.0, 8.0, 22.0, 22.0),
                     id,
                 },
                 IconKind::Close,
@@ -1551,11 +1554,11 @@ fn build_island_surface(
             if let (Some(y), Some(record)) = (rows.record, state.record_activity.as_ref()) {
                 let card = Rect::new(content_x, y, content_w, RECORD_HEIGHT);
                 primitives::draw_card(&mut commands, tokens, card, tokens.geometry.card_radius.0);
-                let stop = Rect::new(right - 76.0, y + 8.0, 68.0, 32.0);
+                let stop = Rect::new(right - 80.0, y + 4.0, 68.0, 32.0);
                 let timer_width = if content_w >= 244.0 { 82.0 } else { 0.0 };
                 icon_chip(
                     &mut commands,
-                    Rect::new(content_x + 8.0, y + 8.0, 32.0, 32.0),
+                    Rect::new(content_x + 12.0, y + 4.0, 32.0, 32.0),
                     IconKind::Record,
                     tokens,
                     AccentRole::Danger,
@@ -1565,12 +1568,12 @@ fn build_island_surface(
                     (false, true) => "With audio",
                     (false, false) => "",
                 };
-                let label_x = content_x + 50.0;
+                let label_x = content_x + 54.0;
                 let label_w = (stop.x - label_x - timer_width - 16.0).max(0.0);
                 let label_rect = if detail.is_empty() {
                     Rect::new(label_x, y, label_w, card.h)
                 } else {
-                    Rect::new(label_x, y + 5.0, label_w, 22.0)
+                    Rect::new(label_x, y + 2.0, label_w, 18.0)
                 };
                 commands.push(primitives::text(
                     tokens,
@@ -1584,7 +1587,7 @@ fn build_island_surface(
                 if !detail.is_empty() {
                     commands.push(primitives::text(
                         tokens,
-                        Rect::new(label_x, y + 27.0, label_w, 16.0),
+                        Rect::new(label_x, y + 20.0, label_w, 18.0),
                         detail,
                         muted,
                         TypeRole::BodyMd,
@@ -1627,19 +1630,19 @@ fn build_island_surface(
                 };
                 let gap = 6.0;
                 let action_area = (content_w * 0.53).min(208.0);
-                let action_x = right - action_area - 8.0;
+                let action_x = right - action_area - 12.0;
                 icon_chip(
                     &mut commands,
-                    Rect::new(content_x + 8.0, y + 14.0, 32.0, 32.0),
+                    Rect::new(content_x + 12.0, y + 9.0, 32.0, 32.0),
                     IconKind::Cast,
                     tokens,
                     role,
                 );
-                let x = content_x + 50.0;
-                let w = (action_x - x - 8.0).max(0.0);
+                let x = content_x + 54.0;
+                let w = (action_x - x - 10.0).max(0.0);
                 commands.push(primitives::text(
                     tokens,
-                    Rect::new(x, y + 10.0, w, 22.0),
+                    Rect::new(x, y + 5.0, w, 20.0),
                     title,
                     on_surface,
                     TypeRole::TitleMd,
@@ -1648,7 +1651,7 @@ fn build_island_surface(
                 ));
                 commands.push(primitives::text(
                     tokens,
-                    Rect::new(x, y + 33.0, w, 17.0),
+                    Rect::new(x, y + 26.0, w, 18.0),
                     detail,
                     muted,
                     TypeRole::BodyMd,
@@ -1665,7 +1668,7 @@ fn build_island_surface(
                 ] {
                     let w = action_width * proportion;
                     let control = Control {
-                        rect: Rect::new(x, y + 14.0, w, 32.0),
+                        rect: Rect::new(x, y + 9.0, w, 32.0),
                         id,
                     };
                     activity_button(
@@ -1688,18 +1691,18 @@ fn build_island_surface(
                 primitives::draw_badge(
                     &mut commands,
                     tokens,
-                    Rect::new(content_x + 8.0, y + 6.0, 64.0, 24.0),
+                    Rect::new(content_x + 10.0, y + 4.0, 64.0, 24.0),
                     &custom.badge,
                     AccentRole::Accent,
                 );
                 let label_y = if custom.subtitle.is_empty() {
-                    y + 9.0
+                    y + 7.0
                 } else {
-                    y + 2.0
+                    y + 1.0
                 };
                 commands.push(primitives::text(
                     tokens,
-                    Rect::new(content_x + 80.0, label_y, content_w - 88.0, 18.0),
+                    Rect::new(content_x + 82.0, label_y, content_w - 92.0, 16.0),
                     custom.title.clone(),
                     on_surface,
                     TypeRole::LabelSm,
@@ -1709,7 +1712,7 @@ fn build_island_surface(
                 if !custom.subtitle.is_empty() {
                     commands.push(primitives::text(
                         tokens,
-                        Rect::new(content_x + 80.0, y + 19.0, content_w - 88.0, 14.0),
+                        Rect::new(content_x + 82.0, y + 17.0, content_w - 92.0, 14.0),
                         custom.subtitle.clone(),
                         muted,
                         TypeRole::Caption,
@@ -1811,15 +1814,7 @@ fn icon_chip(
         fill,
         MARK_CONTRAST,
     );
-    primitives::draw_frame(
-        commands,
-        rect,
-        CornerRadii::uniform(tokens.geometry.control_radius.0),
-        fill,
-        Color::TRANSPARENT,
-        0,
-        Color::TRANSPARENT,
-    );
+    primitives::fill_rect(commands, rect, tokens.geometry.control_radius.0, fill);
     let side = tokens
         .components
         .metrics(kaze_core::design::ComponentId::IconButton)
@@ -1882,17 +1877,43 @@ fn icon_button(
         selected,
         ..ControlState::default()
     };
-    let layout = primitives::draw_button(
+    let fill = if selected {
+        tokens.tonal_background(BackgroundRole::Card, state, AccentRole::Accent)
+    } else {
+        tokens.color(ColorRole::Background(BackgroundRole::Popover))
+    };
+    let ink = if selected {
+        tokens.foreground_for(
+            ColorRole::Accent(AccentRole::Accent, AccentPart::Ink),
+            fill,
+            MARK_CONTRAST,
+        )
+    } else {
+        tokens.foreground_for(
+            ColorRole::Foreground(ForegroundRole::Primary),
+            fill,
+            MARK_CONTRAST,
+        )
+    };
+    primitives::fill_rect(commands, control.rect, control.rect.h * 0.5, fill);
+    let side = (control.rect.w.min(control.rect.h) * 0.56).clamp(11.0, 18.0);
+    primitives::draw_icon(
         commands,
-        tokens,
-        primitives::Control::new(control.rect, BackgroundRole::Popover).with_state(state),
-        primitives::Button::Icon,
-        primitives::Content {
-            text: "",
-            icon: Some(icon),
-        },
+        Rect::new(
+            control.rect.x + (control.rect.w - side) * 0.5,
+            control.rect.y + (control.rect.h - side) * 0.5,
+            side,
+            side,
+        ),
+        icon,
+        ink,
+        selected,
+        None,
     );
-    hits.extend(layout.hit_target(control.id));
+    hits.push(HitTarget {
+        rect: control.rect,
+        id: control.id.to_string(),
+    });
 }
 
 fn playback_icon(state: &AppState) -> IconKind {
@@ -1938,33 +1959,25 @@ fn media_card(
     let muted = tokens.color(ColorRole::Foreground(ForegroundRole::Muted));
     let hover = |id| hovered == Some(id);
     primitives::draw_card(commands, tokens, card, tokens.geometry.card_radius.0);
-    icon_chip(
-        commands,
-        Rect::new(card.x + card.w - 50.0, card.y + 12.0, 36.0, 36.0),
-        IconKind::Music,
-        tokens,
-        AccentRole::Accent,
-    );
-    let x = card.x + 14.0;
-    let width = card.w - 74.0;
+    let x = card.x + 10.0;
+    let width = card.w - 20.0;
     let (title, byline) = media_labels(state);
-    let title_y = card.y + if byline.is_empty() { 14.0 } else { 7.0 };
     commands.push(primitives::text(
         tokens,
-        Rect::new(x, title_y, width, 32.0),
+        Rect::new(x, card.y + 5.0, width, 16.0),
         title,
         ink,
-        TypeRole::TitleLg,
+        TypeRole::LabelMd,
         TextAlign::Left,
         1,
     ));
     if !byline.is_empty() {
         commands.push(primitives::text(
             tokens,
-            Rect::new(x, card.y + 37.0, width, 20.0),
+            Rect::new(x, card.y + 20.0, width, 14.0),
             byline,
             muted,
-            TypeRole::LabelSm,
+            TypeRole::Caption,
             TextAlign::Left,
             1,
         ));
@@ -1972,44 +1985,15 @@ fn media_card(
 
     let progress = preview.or_else(|| state.media.interpolated_progress(now_epoch_ms()));
     let track = Rect::new(
-        card.x + 14.0,
-        card.y + 62.0,
-        card.w - 28.0,
+        card.x + 10.0,
+        card.y + 36.0,
+        card.w - 20.0,
         MEDIA_TRACK_HEIGHT,
     );
-    if let Some(fraction) = progress.filter(|_| card.w >= 240.0) {
-        let duration = state.media.length_us.max(0) as u64;
-        let elapsed = (duration as f64 * f64::from(fraction)) as u64;
-        let time_width = (card.w * 0.20).min(78.0);
-        commands.push(primitives::text(
-            tokens,
-            Rect::new(track.x, card.y + 80.0, time_width, 24.0),
-            format_mm_ss(elapsed / 1_000_000),
-            ink,
-            TypeRole::MonoTabular,
-            TextAlign::Left,
-            1,
-        ));
-        commands.push(primitives::text(
-            tokens,
-            Rect::new(
-                track.x + track.w - time_width,
-                card.y + 80.0,
-                time_width,
-                24.0,
-            ),
-            format_mm_ss(duration / 1_000_000),
-            muted,
-            TypeRole::MonoTabular,
-            TextAlign::Right,
-            1,
-        ));
-    }
-    let hit = Rect::new(track.x, card.y + 58.0, track.w, 16.0);
     let seekable = state.media.seek_track.is_some() && progress.is_some();
-    if !animating && hit.y + hit.h <= pill_height {
+    if !animating && track.y + track.h <= pill_height {
         hits.push(HitTarget {
-            rect: hit,
+            rect: track,
             id: if seekable {
                 SEEK_ID
             } else {
@@ -2025,25 +2009,9 @@ fn media_card(
         progress.unwrap_or(0.0),
         AccentRole::Accent,
     );
-    if let Some(fraction) = progress.filter(|_| seekable && track.w > 0.0) {
-        let dot = kaze_core::design::THUMB.0;
-        let center = track.x + track.w * fraction;
-        primitives::draw_status_dot(
-            commands,
-            tokens,
-            Rect::new(
-                center - dot * 0.5,
-                track.y + (track.h - dot) * 0.5,
-                dot,
-                dot,
-            ),
-            BackgroundRole::Track,
-            AccentRole::Accent,
-        );
-    }
 
-    let button_y = card.y + 76.0;
-    if button_y + 32.0 <= pill_height {
+    let button_y = card.y + 50.0;
+    if button_y + 24.0 <= pill_height {
         let center = card.x + card.w * 0.5;
         for (index, (id, kind)) in [
             ("island:media:prev", IconKind::Prev),
@@ -2054,10 +2022,10 @@ fn media_card(
         .enumerate()
         {
             let rect = Rect::new(
-                center - 16.0 + (index as f32 - 1.0) * 40.0,
+                center - 12.0 + (index as f32 - 1.0) * 32.0,
                 button_y,
-                32.0,
-                32.0,
+                24.0,
+                24.0,
             );
             icon_button(
                 commands,

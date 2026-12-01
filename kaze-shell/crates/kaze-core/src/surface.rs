@@ -384,6 +384,7 @@ pub enum PaintCmd {
         fill: Color,
         stroke: Option<Color>,
         stroke_width: f32,
+        specular: Color,
     },
     Circle {
         cx: f32,

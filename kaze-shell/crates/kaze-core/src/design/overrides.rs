@@ -4,7 +4,8 @@ use super::Alpha;
 
 pub const ACCENT_CHROMA_MIN: f64 = 0.045;
 pub const ACCENT_CHROMA_MAX: f64 = 0.100;
-pub const BLUR_OPACITY_MIN: f32 = 0.92;
+pub const BLUR_OPACITY_MIN: f32 = 0.88;
+pub const DEFAULT_BLUR_OPACITY: f32 = 0.90;
 pub const PRIMARY_BUTTON_MIN_WIDTH: u16 = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -36,6 +37,8 @@ pub enum SelectionTint {
     Alpha06,
     #[serde(rename = "alpha_08")]
     Alpha08,
+    #[serde(rename = "alpha_12")]
+    Alpha12,
 }
 
 impl SelectionTint {
@@ -44,6 +47,7 @@ impl SelectionTint {
             Self::Alpha04 => Alpha::A04,
             Self::Alpha06 => Alpha::A06,
             Self::Alpha08 => Alpha::A08,
+            Self::Alpha12 => Alpha::A12,
         }
     }
 }
@@ -86,7 +90,7 @@ impl DesignOverrides {
             .blur_opacity
             .is_some_and(|opacity| !(BLUR_OPACITY_MIN..=1.0).contains(&opacity))
         {
-            return Err("design.elevation.blur_opacity must be in 0.92..=1.0".into());
+            return Err("design.elevation.blur_opacity must be in 0.88..=1.0".into());
         }
         if self
             .components
@@ -110,7 +114,7 @@ impl DesignOverrides {
     pub(super) fn selection_alpha(&self) -> Alpha {
         self.interactive
             .selection_tint
-            .unwrap_or(SelectionTint::Alpha08)
+            .unwrap_or(SelectionTint::Alpha12)
             .alpha()
     }
 
@@ -119,7 +123,7 @@ impl DesignOverrides {
             self.elevation
                 .blur_opacity
                 .filter(|alpha| (BLUR_OPACITY_MIN..=1.0).contains(alpha))
-                .unwrap_or(BLUR_OPACITY_MIN),
+                .unwrap_or(DEFAULT_BLUR_OPACITY),
         )
     }
 

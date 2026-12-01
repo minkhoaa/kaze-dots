@@ -797,6 +797,7 @@ pub struct AppState {
     pub nightlight_manual_override: bool,
     pub caffeine_enabled: bool,
     pub cc_open: bool,
+    pub popover_open: bool,
     pub tray_bus_owned: bool,
     pub tray_menu_open: bool,
     pub tray_items: Vec<TrayItem>,
@@ -812,6 +813,7 @@ pub struct AppState {
     pub user_account: UserAccountState,
     pub clock: ClockTime,
     pub hypr_connected: bool,
+    pub compositor_blur: bool,
     pub compositor_connected: bool,
     pub compositor: crate::compositor::CompositorKind,
     pub capabilities: crate::compositor::CompositorCapabilities,
@@ -843,13 +845,18 @@ impl AppState {
             None if self.config.theme.palette.eq_ignore_ascii_case("dynamic") => ThemeSeed::Default,
             None => ThemeSeed::Static(self.palette.for_mode(self.theme_mode).primary_color()),
         };
-        self.design = Arc::new(DesignTokens::resolve(
+        let design = DesignTokens::resolve(
             self.theme_mode,
             self.layout_preset,
             seed,
             self.config.accessibility.high_contrast,
             &self.config.design,
-        ));
+        );
+        self.design = Arc::new(if self.compositor_blur {
+            design
+        } else {
+            design.without_compositor_blur()
+        });
     }
 
     pub fn compute_effective_font_scale(config: &Config) -> f32 {
@@ -879,13 +886,16 @@ impl AppState {
         } else {
             ThemeSeed::Static(palette.for_mode(theme_mode).primary_color())
         };
-        let design = Arc::new(DesignTokens::resolve(
-            theme_mode,
-            layout_preset,
-            seed,
-            config.accessibility.high_contrast,
-            &config.design,
-        ));
+        let design = Arc::new(
+            DesignTokens::resolve(
+                theme_mode,
+                layout_preset,
+                seed,
+                config.accessibility.high_contrast,
+                &config.design,
+            )
+            .without_compositor_blur(),
+        );
         let (clock, _) = ClockTime::now_and_duration_to_next_minute();
         let fallback_user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
         let user_account = UserAccountState::from_username(&fallback_user, "");
@@ -926,6 +936,7 @@ impl AppState {
             nightlight_manual_override: false,
             caffeine_enabled: false,
             cc_open: false,
+            popover_open: false,
             tray_bus_owned: false,
             tray_menu_open: false,
             tray_items: Vec::new(),
@@ -941,6 +952,7 @@ impl AppState {
             user_account,
             clock,
             hypr_connected: false,
+            compositor_blur: false,
             compositor_connected: false,
             compositor: crate::compositor::CompositorKind::Hyprland,
             capabilities: Default::default(),

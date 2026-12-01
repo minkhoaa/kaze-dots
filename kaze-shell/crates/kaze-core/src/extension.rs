@@ -284,6 +284,7 @@ pub enum SystemEvent {
     },
     CaffeineChanged(bool),
     ControlCenterChanged(bool),
+    PopoverChanged(bool),
     TrayBusStatus {
         owned: bool,
     },

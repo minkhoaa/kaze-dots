@@ -460,8 +460,17 @@ fn build_session_surface(
         let ink = tokens.foreground_for(ink, fill, TEXT_CONTRAST);
         let edge = if is_sel {
             tokens.foreground_for(ColorRole::Border(BorderRole::Focus), fill, MARK_CONTRAST)
+        } else if tokens.high_contrast {
+            tokens.color(ColorRole::Border(BorderRole::ControlEmphasis))
         } else {
-            tokens.color(ColorRole::Border(BorderRole::Decorative))
+            Color::TRANSPARENT
+        };
+        let edge_w = if is_sel {
+            FOCUS_LINE.0
+        } else if tokens.high_contrast {
+            HAIRLINE.0
+        } else {
+            0
         };
         primitives::draw_frame(
             &mut commands,
@@ -469,7 +478,7 @@ fn build_session_surface(
             CornerRadii::uniform(inner_r),
             fill,
             edge,
-            if is_sel { FOCUS_LINE.0 } else { HAIRLINE.0 },
+            edge_w,
             Color::TRANSPARENT,
         );
 

@@ -100,6 +100,7 @@ impl Daemon {
             Ok(_) => {
                 self.wm.connected = true;
                 self.wm.backoff.reset();
+                self.refresh_compositor_blur();
                 self.dispatch_system_event(SystemEvent::CompositorConnectionChanged {
                     connected: true,
                 });
@@ -113,6 +114,7 @@ impl Daemon {
 
     fn compositor_disconnected(&mut self) {
         self.wm.connected = false;
+        self.update_compositor_blur(false);
         self.wm.native = None;
         self.wm.shift_keys = [None; 2];
         for (id, _) in DOCK_SETTLE_TIMERS {
@@ -142,6 +144,20 @@ impl Daemon {
             .is_err()
         {
             self.wm.reconnecting = false;
+        }
+    }
+
+    pub(super) fn refresh_compositor_blur(&mut self) {
+        let enabled = self.state.layout_preset.hypr_geometry().blur_enabled
+            && self.wm.backend.layer_blur_enabled();
+        self.update_compositor_blur(enabled);
+    }
+
+    fn update_compositor_blur(&mut self, enabled: bool) {
+        if self.state.compositor_blur != enabled {
+            self.state.compositor_blur = enabled;
+            self.state.refresh_design();
+            self.dispatch_system_event(SystemEvent::ThemeChanged(self.state.theme_mode));
         }
     }
 
@@ -325,6 +341,7 @@ impl Daemon {
             {
                 self.push_compositor_layout(self.state.layout_preset);
             }
+            self.refresh_compositor_blur();
         }
     }
 

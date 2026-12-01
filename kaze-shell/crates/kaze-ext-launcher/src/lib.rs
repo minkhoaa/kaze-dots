@@ -880,7 +880,7 @@ impl LauncherExtension {
                 paint::draw_list_row(
                     &mut selection_commands,
                     tokens,
-                    Control::new(r, BackgroundRole::Popover).with_state(selection),
+                    Control::new(r, BackgroundRole::Panel).with_state(selection),
                     Content::default(),
                 );
             }
@@ -888,7 +888,7 @@ impl LauncherExtension {
                 .splice(selection_layer..selection_layer, selection_commands);
             spec.animating = self.selection.iter().any(|s| !s.is_settled());
         }
-        paint::draw_surface_frame(&mut spec, tokens, ElevationLevel::Level2);
+        paint::draw_surface_frame(&mut spec, tokens, ElevationLevel::Level1);
         self.cached_spec = Some(spec);
     }
 }
@@ -1347,7 +1347,7 @@ fn build_launcher_surface(
 ) -> (SurfaceSpec, usize) {
     let cfg = &state.config.launcher;
     let tokens = &state.design;
-    let parent = BackgroundRole::Popover;
+    let parent = BackgroundRole::Panel;
     let foreground = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
     let muted = tokens.color(ColorRole::Foreground(ForegroundRole::Muted));
     let divider = tokens.color(ColorRole::Border(BorderRole::Divider));
@@ -1748,26 +1748,13 @@ fn draw_grid_selection(
 ) {
     let radius = tokens.geometry.card_radius.0.min(rect.w.min(rect.h) * 0.5);
     let fill = tokens.tonal_background(BackgroundRole::Card, selection, AccentRole::Accent);
-    let mark = tokens.foreground_for(
-        ColorRole::Accent(AccentRole::Accent, AccentPart::Mark),
-        fill,
-        MARK_CONTRAST,
-    );
-    paint::draw_frame(
+    paint::draw_tonal_card(
         commands,
-        rect,
-        CornerRadii::uniform(radius),
-        fill,
-        Color::TRANSPARENT,
-        0,
-        Color::TRANSPARENT,
+        tokens,
+        Control::new(rect, BackgroundRole::Panel).with_state(selection),
+        radius,
     );
-    paint::draw_hairline(
-        commands,
-        Rect::new(rect.x, rect.y + radius, 0.0, rect.h - 2.0 * radius),
-        true,
-        mark,
-    );
+    paint::draw_active_indicator(commands, tokens, rect, fill);
 }
 
 fn paint_wallpaper(
@@ -1797,15 +1784,7 @@ fn paint_wallpaper(
         ]);
     } else {
         let image_well = tokens.color(ColorRole::Background(BackgroundRole::ImageWell));
-        paint::draw_frame(
-            commands,
-            rect,
-            CornerRadii::uniform(radius),
-            image_well,
-            Color::TRANSPARENT,
-            0,
-            Color::TRANSPARENT,
-        );
+        paint::fill_rect(commands, rect, radius, image_well);
         let side = tokens.icons.style(IconSize::Px24).slot.0;
         let icon = Rect::new(
             rect.x + (rect.w - side) * 0.5,
@@ -1862,7 +1841,7 @@ fn paint_item_label(
     let parent = if align == TextAlign::Center {
         BackgroundRole::Card
     } else {
-        BackgroundRole::Popover
+        BackgroundRole::Panel
     };
     let fill = tokens.tonal_background(parent, style, AccentRole::Accent);
     let title_role = if align == TextAlign::Center {

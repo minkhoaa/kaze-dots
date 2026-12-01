@@ -1,10 +1,12 @@
 use kaze_core::design::{
-    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
-    DesignTokens, ElevationLevel, ForegroundRole, TypeRole, FOCUS_GAP, FOCUS_LINE, HAIRLINE,
-    HIGH_TEXT_CONTRAST, MARK_CONTRAST, MIN_TARGET, TEXT_CONTRAST, THUMB, TRACK,
+    AccentPart, AccentRole, Alpha, BackgroundRole, BorderRole, ColorRole, ComponentId,
+    ControlState, DesignTokens, ElevationLevel, ForegroundRole, TypeRole, FOCUS_GAP, FOCUS_LINE,
+    HAIRLINE, HIGH_TEXT_CONTRAST, MARK_CONTRAST, MIN_TARGET, TEXT_CONTRAST, THUMB, TRACK,
 };
 use kaze_core::surface::{DesignInputPaint, DesignPaint};
-use kaze_core::{Color, CornerRadii, HitTarget, IconKind, PaintCmd, Rect, SurfaceSpec, TextAlign};
+use kaze_core::{
+    Color, CornerRadii, HitTarget, IconKind, PaintCmd, Rect, SurfaceSpec, TextAlign, ThemeMode,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ControlLayout {
@@ -211,7 +213,7 @@ pub fn hover_feedback(rect: Rect, radius: f32, backing: Color, progress: f32) ->
     })
 }
 
-fn fill_rect(commands: &mut Vec<PaintCmd>, rect: Rect, radius: f32, fill: Color) {
+pub fn fill_rect(commands: &mut Vec<PaintCmd>, rect: Rect, radius: f32, fill: Color) {
     draw_frame(
         commands,
         rect,
@@ -233,14 +235,12 @@ fn outline(
     rest_border: Option<BorderRole>,
 ) {
     let state = control.state;
-    let backing = if fill.a == 0 {
-        tokens.color(ColorRole::Background(control.parent))
-    } else {
-        fill
-    };
-    let emphasized = !state.disabled && (state.hovered || state.pressed || tokens.high_contrast);
+    let backing = tokens
+        .color(ColorRole::Background(control.parent))
+        .blend_over(fill, 1.0);
+    let emphasized = !state.disabled && tokens.high_contrast;
     let border = rest_border.map(|role| {
-        if emphasized || role == BorderRole::ControlEmphasis {
+        if role == BorderRole::ControlEmphasis || (emphasized && role == BorderRole::Control) {
             tokens.foreground_for(
                 ColorRole::Border(BorderRole::ControlEmphasis),
                 backing,
@@ -250,7 +250,7 @@ fn outline(
             tokens.color(ColorRole::Border(role))
         }
     });
-    let width = if tokens.high_contrast && !state.disabled {
+    let width = if emphasized && rest_border != Some(BorderRole::Decorative) {
         FOCUS_LINE.0
     } else {
         HAIRLINE.0
@@ -390,10 +390,17 @@ pub fn draw_button(
         ColorRole::Foreground(ForegroundRole::Primary)
     };
     let ink = text_foreground(tokens, ink, if fill.a > 0 { fill } else { parent }, state);
-    let border = if matches!(variant, Button::Secondary | Button::Danger) || tokens.high_contrast {
+    let border = if tokens.high_contrast || variant == Button::Danger {
         Some(BorderRole::Control)
+    } else if raised && !state.disabled && (state.hovered || state.pressed) {
+        Some(BorderRole::Decorative)
     } else {
         None
+    };
+    let paint_fill = if raised {
+        raised_panel_fill(tokens, control.parent, fill)
+    } else {
+        fill
     };
     outline(
         commands,
@@ -401,7 +408,7 @@ pub fn draw_button(
         layout,
         control,
         metrics.radius.0,
-        fill,
+        paint_fill,
         border,
     );
     control_content(
@@ -425,22 +432,29 @@ pub fn draw_list_row(
 ) -> ControlLayout {
     let component = ComponentId::ListRow;
     let layout = layout_control(tokens, control, component);
-    let fill = tokens.tonal_background(control.parent, control.state, AccentRole::Accent);
+    let state = control.state;
+    let backing = tokens.color(ColorRole::Background(control.parent));
+    let tint = tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Tint));
+    let selected = state.selected && !state.disabled;
+    let hover = !state.disabled && (state.hovered || state.pressed);
+    let fill = if hover {
+        tokens.tonal_background(control.parent, state, AccentRole::Accent)
+    } else if selected {
+        tint
+    } else {
+        Color::TRANSPARENT
+    };
+    let background = backing.blend_over(fill, 1.0);
     let foreground = text_foreground(
         tokens,
         ColorRole::Foreground(ForegroundRole::Primary),
-        fill,
-        control.state,
+        background,
+        state,
     );
     let radius = tokens.components.metrics(component).radius.0;
     outline(commands, tokens, layout, control, radius, fill, None);
-    if control.state.selected && !control.state.disabled {
-        let mark = tokens.foreground_for(
-            ColorRole::Accent(AccentRole::Accent, AccentPart::Mark),
-            fill,
-            MARK_CONTRAST,
-        );
-        draw_hairline(commands, layout.visual, true, mark);
+    if selected {
+        draw_active_indicator(commands, tokens, layout.visual, background);
     }
     control_content(
         commands,
@@ -453,6 +467,26 @@ pub fn draw_list_row(
         TextAlign::Left,
     );
     layout
+}
+
+pub fn draw_active_indicator(
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
+    row: Rect,
+    background: Color,
+) {
+    let height = (row.h * 0.48).clamp(12.0, 20.0).min(row.h);
+    let mark = tokens.foreground_for(
+        ColorRole::Accent(AccentRole::Accent, AccentPart::Mark),
+        background,
+        MARK_CONTRAST,
+    );
+    fill_rect(
+        commands,
+        Rect::new(row.x + 4.0, row.y + (row.h - height) * 0.5, 3.0, height),
+        1.5,
+        mark,
+    );
 }
 
 pub fn draw_input(
@@ -503,7 +537,7 @@ fn draw_editor(
         control,
         metrics.radius.0,
         fill,
-        Some(BorderRole::ControlEmphasis),
+        Some(BorderRole::Decorative),
     );
     if value.error {
         let error = tokens.foreground_for(
@@ -572,7 +606,7 @@ pub fn draw_toggle(
     mut control: Control,
     on: bool,
 ) -> ControlLayout {
-    control.state.selected = on;
+    control.state.selected = on && !control.state.disabled;
     let layout = layout_control(tokens, control, ComponentId::Toggle);
     let state = control.state;
     let track = inset(control.rect, 2.0, 2.0);
@@ -593,7 +627,13 @@ pub fn draw_toggle(
         control,
         radius,
         fill,
-        Some(BorderRole::Control),
+        if tokens.high_contrast {
+            Some(BorderRole::Control)
+        } else if !state.disabled && (state.hovered || state.pressed) {
+            Some(BorderRole::Decorative)
+        } else {
+            None
+        },
     );
     let side = (track.h - 4.0).max(0.0);
     let x = if on {
@@ -629,8 +669,10 @@ pub fn draw_progress(
         track,
         CornerRadii::uniform(track_radius),
         fill,
-        tokens.color(ColorRole::Border(BorderRole::Control)),
-        HAIRLINE.0,
+        tokens
+            .color(ColorRole::Border(BorderRole::Control))
+            .with_opacity(if tokens.high_contrast { 1.0 } else { 0.0 }),
+        if tokens.high_contrast { HAIRLINE.0 } else { 0 },
         Color::TRANSPARENT,
     );
     let mark = tokens.foreground_for(
@@ -683,11 +725,19 @@ pub fn draw_slider_with_accent(
         fill,
         control.state,
     );
-    let halo = tokens.foreground_for(
-        ColorRole::Foreground(ForegroundRole::OnLight),
-        thumb_color,
-        MARK_CONTRAST,
-    );
+    let halo = if tokens.high_contrast {
+        tokens.foreground_for(
+            ColorRole::Foreground(ForegroundRole::OnLight),
+            thumb_color,
+            MARK_CONTRAST,
+        )
+    } else if control.state.hovered || control.state.pressed {
+        tokens
+            .color(ColorRole::Foreground(ForegroundRole::OnLight))
+            .with_opacity(Alpha::A12.0)
+    } else {
+        Color::TRANSPARENT
+    };
     draw_frame(
         commands,
         thumb,
@@ -716,6 +766,51 @@ pub fn draw_slider_with_accent(
     layout
 }
 
+pub fn panel_background(
+    tokens: &DesignTokens,
+    elevation: ElevationLevel,
+    opacity: Option<f32>,
+) -> Color {
+    tokens
+        .color(ColorRole::Background(
+            tokens.elevation.style(elevation).background,
+        ))
+        .with_opacity(tokens.elevation.opacity(elevation, opacity))
+}
+
+pub fn draw_panel_frame(
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
+    rect: Rect,
+    radius: f32,
+    elevation: ElevationLevel,
+    fill: Color,
+    bordered: bool,
+) {
+    let style = tokens.elevation.style(elevation);
+    draw_frame(
+        commands,
+        rect,
+        CornerRadii::uniform(radius),
+        fill,
+        panel_border(tokens, fill),
+        if bordered { style.border_width.0 } else { 0 },
+        tokens.color(ColorRole::Border(BorderRole::Specular(elevation))),
+    );
+}
+
+fn panel_border(tokens: &DesignTokens, fill: Color) -> Color {
+    if tokens.high_contrast {
+        tokens.foreground_for(
+            ColorRole::Border(BorderRole::ControlEmphasis),
+            fill,
+            MARK_CONTRAST,
+        )
+    } else {
+        tokens.color(ColorRole::Border(BorderRole::Decorative))
+    }
+}
+
 pub fn draw_panel(
     commands: &mut Vec<PaintCmd>,
     tokens: &DesignTokens,
@@ -723,25 +818,32 @@ pub fn draw_panel(
     radius: f32,
     elevation: ElevationLevel,
 ) {
-    let role = match elevation {
-        ElevationLevel::Level0 => BackgroundRole::Bar,
-        ElevationLevel::Level1 => BackgroundRole::Panel,
-        ElevationLevel::Level2 => BackgroundRole::Popover,
-        ElevationLevel::Level3 => BackgroundRole::Modal,
-    };
-    let border = if elevation == ElevationLevel::Level0 {
-        BorderRole::Divider
-    } else {
-        BorderRole::Decorative
-    };
-    draw_frame(
+    draw_panel_frame(
         commands,
+        tokens,
         rect,
-        CornerRadii::uniform(radius),
-        tokens.color(ColorRole::Background(role)),
-        tokens.color(ColorRole::Border(border)),
-        HAIRLINE.0,
-        tokens.color(ColorRole::Border(BorderRole::Specular(elevation))),
+        radius,
+        elevation,
+        panel_background(tokens, elevation, None),
+        true,
+    );
+}
+
+pub fn draw_opaque_panel(
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
+    rect: Rect,
+    radius: f32,
+    elevation: ElevationLevel,
+) {
+    draw_panel_frame(
+        commands,
+        tokens,
+        rect,
+        radius,
+        elevation,
+        panel_background(tokens, elevation, Some(1.0)),
+        true,
     );
 }
 
@@ -772,30 +874,86 @@ pub fn draw_notch(
     bottom_radius: f32,
     flare_radius: f32,
 ) {
+    let elevation = ElevationLevel::Level1;
+    let style = tokens.elevation.style(elevation);
+    let fill = panel_background(tokens, elevation, None);
     commands.push(PaintCmd::NotchPill {
         rect,
         bottom_radius,
         flare_radius,
-        fill: tokens.color(ColorRole::Background(BackgroundRole::Popover)),
-        stroke: None,
-        stroke_width: 0.0,
+        fill,
+        stroke: Some(panel_border(tokens, fill)),
+        stroke_width: f32::from(style.border_width.0),
+        specular: tokens.color(ColorRole::Border(BorderRole::Specular(elevation))),
     });
 }
 
 pub fn draw_card(commands: &mut Vec<PaintCmd>, tokens: &DesignTokens, rect: Rect, radius: f32) {
-    draw_frame(
+    draw_tonal_card(
         commands,
-        rect,
-        CornerRadii::uniform(radius.min(tokens.geometry.card_radius.0)),
-        tokens.color(ColorRole::Background(BackgroundRole::Card)),
-        tokens.color(ColorRole::Border(BorderRole::Decorative)),
-        HAIRLINE.0,
-        Color::TRANSPARENT,
+        tokens,
+        Control::new(rect, BackgroundRole::Panel),
+        radius,
     );
 }
 
+pub fn draw_tonal_card(
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
+    control: Control,
+    radius: f32,
+) {
+    let fill = tokens.tonal_background(BackgroundRole::Card, control.state, AccentRole::Accent);
+    let radius = radius.min(tokens.geometry.card_radius.0);
+    if tokens.high_contrast {
+        draw_frame(
+            commands,
+            control.rect,
+            CornerRadii::uniform(radius),
+            fill,
+            panel_border(tokens, fill),
+            HAIRLINE.0,
+            Color::TRANSPARENT,
+        );
+    } else {
+        fill_rect(
+            commands,
+            control.rect,
+            radius,
+            raised_panel_fill(tokens, control.parent, fill),
+        );
+    }
+}
+
+fn raised_panel_fill(tokens: &DesignTokens, parent: BackgroundRole, fill: Color) -> Color {
+    if parent != BackgroundRole::Panel
+        || tokens.mode != ThemeMode::Dark
+        || tokens.elevation.opacity(ElevationLevel::Level1, None) >= 1.0
+    {
+        return fill;
+    }
+    let backing = tokens.color(ColorRole::Background(parent));
+    let base = [backing.r, backing.g, backing.b].map(f32::from);
+    let target = [fill.r, fill.g, fill.b].map(f32::from);
+    let delta: [f32; 3] = std::array::from_fn(|i| target[i] - base[i]);
+    let coverage = (0..3)
+        .map(|i| {
+            if delta[i] > 0.0 {
+                delta[i] / (255.0 - base[i])
+            } else if delta[i] < 0.0 {
+                -delta[i] / base[i]
+            } else {
+                0.0
+            }
+        })
+        .fold(0.0_f32, f32::max);
+    let alpha = (coverage * 255.0).ceil().max(1.0);
+    let [r, g, b] = std::array::from_fn(|i| (base[i] + delta[i] * 255.0 / alpha).round() as u8);
+    Color::rgba(r, g, b, alpha as u8)
+}
+
 pub fn draw_popover(commands: &mut Vec<PaintCmd>, tokens: &DesignTokens, rect: Rect) {
-    draw_panel(
+    draw_opaque_panel(
         commands,
         tokens,
         rect,
@@ -812,19 +970,31 @@ pub fn draw_badge(
     role: AccentRole,
 ) {
     let metrics = tokens.components.metrics(ComponentId::LabelBadge);
-    let fill = tokens.tonal_background(
-        BackgroundRole::Card,
-        ControlState {
-            selected: true,
-            ..ControlState::default()
-        },
-        role,
-    );
-    let ink = tokens.foreground_for(
-        ColorRole::Accent(role, AccentPart::Ink),
-        fill,
-        TEXT_CONTRAST,
-    );
+    let (fill, ink) = if role == AccentRole::Danger && tokens.mode == ThemeMode::Dark {
+        let base = tokens.tonal_background(BackgroundRole::Card, ControlState::default(), role);
+        let fill = base.blend_over(tokens.color(ColorRole::Accent(role, AccentPart::Ink)), 0.72);
+        let ink = tokens.foreground_for(
+            ColorRole::Foreground(ForegroundRole::Primary),
+            fill,
+            TEXT_CONTRAST,
+        );
+        (fill, ink)
+    } else {
+        let fill = tokens.tonal_background(
+            BackgroundRole::Card,
+            ControlState {
+                selected: true,
+                ..ControlState::default()
+            },
+            role,
+        );
+        let ink = tokens.foreground_for(
+            ColorRole::Accent(role, AccentPart::Ink),
+            fill,
+            TEXT_CONTRAST,
+        );
+        (fill, ink)
+    };
     fill_rect(commands, rect, metrics.radius.0.min(rect.h * 0.5), fill);
     draw_text(
         commands,
@@ -1042,6 +1212,37 @@ pub fn draw_gauge(
                 color: ink,
                 width: stroke,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaze_core::{
+        design::{DesignOverrides, ThemeSeed},
+        LayoutPreset,
+    };
+
+    #[test]
+    fn raised_card_stays_lighter_over_a_bright_blurred_backdrop() {
+        let tokens = DesignTokens::resolve(
+            ThemeMode::Dark,
+            LayoutPreset::Island,
+            ThemeSeed::Wallpaper(Color::rgba(234, 209, 169, 255)),
+            false,
+            &DesignOverrides::default(),
+        );
+        let parent = BackgroundRole::Panel;
+        let base = tokens.color(ColorRole::Background(parent));
+        let card = tokens.color(ColorRole::Background(BackgroundRole::Card));
+        let paint = raised_panel_fill(&tokens, parent, card);
+        assert_eq!(base.blend_over(paint, 1.0), card);
+        for shade in [0, 128, 255] {
+            let backdrop = Color::rgba(shade, shade, shade, 255);
+            let panel = backdrop.blend_over(base.with_opacity(0.90), 1.0);
+            let raised = panel.blend_over(paint, 1.0);
+            assert!(raised.r > panel.r && raised.g > panel.g && raised.b > panel.b);
         }
     }
 }

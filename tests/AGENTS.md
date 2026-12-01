@@ -48,6 +48,16 @@
 - Repeat the cold gate with `--wallpaper` for the 80 MiB shell limit. It stages a 1920×1080
   image plus one enabled test plugin before boot; check residency only after the cold sample.
 
+## Manual installer testing
+
+Run [new-test-vm.sh](../scripts/new-test-vm.sh) from the host to open a fresh Arch guest for each test.
+It uses `arch-base.qcow2`, `seed.iso` and `bench_id_ed25519` from
+`${KAZE_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/shell-bench-vm}` and creates a private 25 GiB
+CoW disk with its own EFI variables. It uses `xorriso` on the host to prepare the guest's cloud-init
+seed. Sign in as `bench` with password `bench` and type `install` in the guest Bash login shell to run
+the interactive bootstrap from `main`. The script prints the command to reopen that guest. Shut it
+down before starting another test VM or deleting its directory.
+
 ## Blind verification
 
 - Exclude `tests/blind_all` from public guest staging.

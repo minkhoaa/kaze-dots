@@ -84,6 +84,9 @@ pub trait CompositorBackend {
     fn apply_layout(&self, _preset: LayoutPreset) -> Result<(), String> {
         Ok(())
     }
+    fn layer_blur_enabled(&self) -> bool {
+        false
+    }
     fn theme_borders(&self, _colors: &PaletteColors) {}
     fn hide_on_share(&self, _rules: &[String], _active: bool) {}
 }

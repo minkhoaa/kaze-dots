@@ -94,6 +94,11 @@ impl DesignTokens {
         }
     }
 
+    pub fn without_compositor_blur(mut self) -> Self {
+        self.elevation.disable_blur();
+        self
+    }
+
     pub fn color(&self, role: ColorRole) -> Color {
         self.colors.for_mode(self.mode).color(role)
     }
@@ -157,12 +162,12 @@ mod tests {
     #[test]
     fn default_chips_match_the_approved_palette_in_both_modes() {
         let dark = [
-            "#080a0d", "#0e1013", "#131619", "#191c20", "#202226", "#26292c", "#2c2f33", "#080a0d",
-            "#080a0d",
+            "#080a0d", "#0c0f12", "#0d1013", "#171a1d", "#1c1e22", "#15171b", "#1c1e22", "#06080b",
+            "#06080b",
         ];
         let light = [
-            "#e6eaef", "#e9edf2", "#edf0f5", "#f1f4f7", "#f5f7fa", "#f9fafc", "#fdfdfe", "#dce0e6",
-            "#d1d6dc",
+            "#e6eaef", "#edf0f5", "#edf0f5", "#f8fafd", "#fcfdff", "#f6f9fc", "#fcfdff", "#e1e5ea",
+            "#e1e5ea",
         ];
         for (mode, hex) in [(ThemeMode::Dark, dark), (ThemeMode::Light, light)] {
             let tokens = tokens(mode);
@@ -183,6 +188,43 @@ mod tests {
                 .to_hex_rgb(),
             "#f2be61"
         );
+    }
+
+    #[test]
+    fn elevation_uses_glass_only_on_blurred_shell_layers() {
+        let levels = [
+            (ElevationLevel::Level0, BackgroundRole::Bar),
+            (ElevationLevel::Level1, BackgroundRole::Panel),
+            (ElevationLevel::Level2, BackgroundRole::Popover),
+        ];
+        let defaults = DesignOverrides::default();
+        for (preset, high_contrast, opacity) in [
+            (LayoutPreset::Island, false, 0.90),
+            (LayoutPreset::Island, true, 1.0),
+            (LayoutPreset::Omarchy, false, 1.0),
+            (LayoutPreset::Swiss, false, 1.0),
+        ] {
+            let tokens = DesignTokens::resolve(
+                ThemeMode::Dark,
+                preset,
+                ThemeSeed::Default,
+                high_contrast,
+                &defaults,
+            );
+            for (level, role) in levels {
+                assert_eq!(tokens.elevation.style(level).background, role);
+                assert_eq!(tokens.elevation.opacity(level, None), opacity);
+                assert_eq!(
+                    tokens
+                        .clone()
+                        .without_compositor_blur()
+                        .elevation
+                        .opacity(level, Some(0.90)),
+                    1.0
+                );
+            }
+            assert_eq!(tokens.elevation.opacity(ElevationLevel::Level3, None), 1.0);
+        }
     }
 
     #[test]
@@ -293,7 +335,7 @@ min_width = 72
         for invalid in [
             "[design.accent]\nmax_chroma = 0.2",
             "[design.elevation]\nblur_opacity = nan",
-            "[design.interactive]\nselection_tint = 'alpha_12'",
+            "[design.interactive]\nselection_tint = 'alpha_16'",
             "[design.components.button.primary]\nmin_width = 23",
         ] {
             assert!(Config::parse_toml(invalid).is_err(), "{invalid}");

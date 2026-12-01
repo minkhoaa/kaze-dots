@@ -190,13 +190,11 @@ impl ControlCenterExtension {
                 layout,
                 self.active_tab,
                 &palette,
-                spec.height as f32,
                 self.motion.tab.value,
-                spec.corner_radius,
             );
         }
         spec.animating = self.motion.animating() || !self.hover_fade.is_settled();
-        paint::draw_surface_frame(&mut spec, &state.design, ElevationLevel::Level2);
+        paint::draw_surface_frame(&mut spec, &state.design, ElevationLevel::Level1);
         self.cached_spec = Some(spec);
     }
 

@@ -542,7 +542,12 @@ impl CanvasExtension {
                 240.0,
                 46.0,
             );
-            paint::draw_card(&mut commands, design, rect, design.geometry.card_radius.0);
+            paint::draw_tonal_card(
+                &mut commands,
+                design,
+                paint::Control::new(rect, BackgroundRole::Base),
+                design.geometry.card_radius.0,
+            );
             let backing = design.color(ColorRole::Background(BackgroundRole::Card));
             let color = Color::from_hex(&card.color)
                 .filter(|ink| design.foreground_meets_contrast(*ink, backing, TEXT_CONTRAST))

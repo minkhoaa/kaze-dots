@@ -376,7 +376,8 @@ impl RichTextEngine {
         let line_height = style
             .design
             .map_or((px_size * 1.32).max(px_size + 2.0), |style| {
-                style.line_height.0.min(rh).max(1.0)
+                let scaled = style.line_height.0 * (px_size / style.size_px.0.max(1.0));
+                scaled.min(rh).max(1.0)
             });
         self.ensure_scripts(text);
         let limit = if style.max_lines == 0 {
@@ -1441,41 +1442,17 @@ impl Renderer {
                     fill,
                     stroke,
                     stroke_width,
-                } => {
-                    let Rect { x, y, w, h } = s.map_rect(*rect);
-                    let br = (*bottom_radius * s.nominal).min(h * 0.85).min(w * 0.4);
-                    let fr = (*flare_radius * s.nominal).min(h * 0.5).min(w * 0.25);
-                    if let Some(path) = notch_pill_path(x, y, w, h, br, fr) {
-                        let mut paint = Paint::default();
-                        paint.set_color(to_skia_color(*fill));
-                        paint.anti_alias = true;
-                        pixmap.fill_path(
-                            &path,
-                            &paint,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
-                        if let Some(stroke_col) = stroke {
-                            if *stroke_width > 0.0 {
-                                let mut spaint = Paint::default();
-                                spaint.set_color(to_skia_color(*stroke_col));
-                                spaint.anti_alias = true;
-                                let st = Stroke {
-                                    width: *stroke_width * s.nominal,
-                                    ..Stroke::default()
-                                };
-                                pixmap.stroke_path(
-                                    &path,
-                                    &spaint,
-                                    &st,
-                                    Transform::identity(),
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                }
+                    specular,
+                } => kds_render::draw_notch_frame(
+                    pixmap,
+                    s.map_rect(*rect),
+                    bottom_radius * s.nominal,
+                    flare_radius * s.nominal,
+                    *fill,
+                    stroke.unwrap_or(Color::TRANSPARENT),
+                    *stroke_width,
+                    *specular,
+                ),
                 PaintCmd::Circle {
                     cx,
                     cy,
@@ -2239,7 +2216,22 @@ impl Renderer {
             TextAlign::Center => rx + (rw - total) * 0.5,
             TextAlign::Right => rx + rw - total,
         };
-        let baseline = ry + (rh - scaled.height()) * 0.5 + scaled.ascent();
+        let line_center = ry + rh * 0.5;
+        let mut baseline = line_center + scaled.ascent() - scaled.height() * 0.5;
+        if design.is_some() {
+            let cap = scaled.glyph_id('H');
+            let key = (face, cap, size_key, weight_key);
+            if self.glyph_cache.len() >= GLYPH_CAP && !self.glyph_cache.contains_key(&key) {
+                self.glyph_cache.clear();
+            }
+            let glyph = self
+                .glyph_cache
+                .entry(key)
+                .or_insert_with(|| rasterize_glyph(&font, cap, scaled.scale().x));
+            if glyph.height != 0 {
+                baseline = line_center - glyph.offset_y - glyph.height as f32 * 0.5;
+            }
+        }
         let w = pixmap.width() as i32;
         let h = pixmap.height() as i32;
         let (x0, y0, x1, y1) = if ellipsize.is_some() {
@@ -3451,6 +3443,7 @@ mod tests {
             fill: Color::rgba(0x1f, 0x1f, 0x28, 0xff),
             stroke: None,
             stroke_width: 0.0,
+            specular: Color::TRANSPARENT,
         }]);
         spec.height = 44;
         spec.background = Color::TRANSPARENT;

@@ -2,7 +2,7 @@
 
 use kaze_core::design::{
     AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
-    ElevationLevel, ForegroundRole, TypeRole, HAIRLINE,
+    ElevationLevel, ForegroundRole, TypeRole, HAIRLINE, TEXT_CONTRAST,
 };
 use kaze_core::{
     find_desktop_app_for_class, Anchor, AppState, BarPosition, Color, CornerRadii, DesktopApp,
@@ -312,34 +312,32 @@ impl DockExtension {
             .or_else(|| dock.compositor_blur.get("*"))
             .copied()
             .unwrap_or(true);
-        let style = tokens.elevation.style(ElevationLevel::Level2);
-        let fill = tokens.color(ColorRole::Background(BackgroundRole::Popover));
-        let soft_background =
-            fill.with_opacity(dock.background_opacity.max(0.92).min(style.blur_opacity.0));
-        let fill = if blur_enabled
-            && style.blur_opacity.0 < 1.0
-            && tokens.foreground_meets_contrast(on_surface, soft_background, 4.5)
-        {
-            soft_background
+        let level = ElevationLevel::Level1;
+        let opacity = if blur_enabled {
+            dock.background_opacity
         } else {
-            fill
+            1.0
         };
-        primitives::draw_frame(
+        let translucent = primitives::panel_background(tokens, level, Some(opacity));
+        let fill = if tokens.foreground_meets_contrast(on_surface, translucent, TEXT_CONTRAST) {
+            translucent
+        } else {
+            primitives::panel_background(tokens, level, Some(1.0))
+        };
+        primitives::draw_panel_frame(
             &mut commands,
+            tokens,
             panel_rect,
-            CornerRadii::uniform(dock.corner_radius.min(tokens.geometry.panel_radius.0)),
+            dock.corner_radius.min(tokens.geometry.panel_radius.0),
+            level,
             fill,
-            tokens.color(ColorRole::Border(BorderRole::Decorative)),
-            HAIRLINE.0,
-            tokens.color(ColorRole::Border(BorderRole::Specular(
-                ElevationLevel::Level2,
-            ))),
+            true,
         );
         let focus = self.focus_springs.get(&output.name);
 
         let mag_radius = icon_sz * 2.4;
         let colorize = if dock.app_icon_colorize {
-            Some(primary)
+            Some(tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Fill)))
         } else {
             None
         };
@@ -407,28 +405,37 @@ impl DockExtension {
                     shadow: false,
                 });
             } else {
-                let fill = tokens.tonal_background(
-                    BackgroundRole::Card,
-                    ControlState {
-                        selected: entry.focused,
-                        ..ControlState::default()
-                    },
-                    AccentRole::Accent,
-                );
-                let edge = if entry.focused {
-                    primary
+                if entry.focused || tokens.high_contrast {
+                    let fill = tokens.tonal_background(
+                        BackgroundRole::Card,
+                        ControlState {
+                            selected: entry.focused,
+                            ..ControlState::default()
+                        },
+                        AccentRole::Accent,
+                    );
+                    let edge = if entry.focused {
+                        primary
+                    } else {
+                        tokens.color(ColorRole::Border(BorderRole::ControlEmphasis))
+                    };
+                    primitives::draw_frame(
+                        &mut commands,
+                        item_rect,
+                        CornerRadii::uniform(tokens.geometry.card_radius.0),
+                        fill,
+                        edge,
+                        HAIRLINE.0,
+                        Color::TRANSPARENT,
+                    );
                 } else {
-                    tokens.color(ColorRole::Border(BorderRole::Decorative))
-                };
-                primitives::draw_frame(
-                    &mut commands,
-                    item_rect,
-                    CornerRadii::uniform(tokens.geometry.card_radius.0),
-                    fill,
-                    edge,
-                    HAIRLINE.0,
-                    Color::TRANSPARENT,
-                );
+                    primitives::draw_tonal_card(
+                        &mut commands,
+                        tokens,
+                        primitives::Control::new(item_rect, BackgroundRole::Panel),
+                        tokens.geometry.card_radius.0,
+                    );
+                }
                 let ch = entry
                     .title
                     .chars()

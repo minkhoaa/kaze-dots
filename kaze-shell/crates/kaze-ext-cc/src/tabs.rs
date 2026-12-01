@@ -1,18 +1,20 @@
 use kaze_core::design::{
-    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
-    DesignTokens, ForegroundRole, MotionTokens, TypeRole, HAIRLINE, TRACK,
+    AccentPart, AccentRole, BackgroundRole, ColorRole, ComponentId, ControlState, DesignTokens,
+    ForegroundRole, MotionTokens, TypeRole, TRACK,
 };
 use kaze_core::surface::DesignPaint;
+use kaze_core::Spring;
 use kaze_core::{
     t, AppState, ClockTime, Color, HitTarget, I18nKey, IconKind, MediaPlayback, NetworkKind,
     PaintCmd, Rect, TextAlign, TextInputState,
 };
-use kaze_core::{CornerRadii, Spring};
 use kaze_ui::primitives::{self as paint, Button, Content, Control, Input};
 use std::sync::OnceLock;
 
 const SIDEBAR_FULL_W: f32 = 144.0;
 const SIDEBAR_COMPACT_W: f32 = 48.0;
+const SIDEBAR_ROW_H: f32 = 30.0;
+const SIDEBAR_ROW_GAP: f32 = 8.0;
 const SLIDER_LEFT: f32 = 30.0;
 const SLIDER_RIGHT: f32 = 36.0;
 const SLIDER_ROW_HEIGHT: f32 = 30.0;
@@ -176,8 +178,6 @@ pub struct PaletteTheme<'a> {
     pub on_surface: Color,
     pub muted: Color,
     pub surface_container: Color,
-    pub surface_variant: Color,
-    pub outline_variant: Color,
     pub tile_r: f32,
     hovered: Option<&'a HitTarget>,
     hover_progress: f32,
@@ -201,8 +201,6 @@ impl<'a> PaletteTheme<'a> {
             on_surface: design.color(ColorRole::Foreground(ForegroundRole::Primary)),
             muted: design.color(ColorRole::Foreground(ForegroundRole::Muted)),
             surface_container: design.color(ColorRole::Background(BackgroundRole::Card)),
-            surface_variant: design.color(ColorRole::Background(BackgroundRole::Top)),
-            outline_variant: design.color(ColorRole::Border(BorderRole::Decorative)),
             tile_r: design.geometry.card_radius.0,
             hovered,
             hover_progress,
@@ -226,12 +224,10 @@ impl<'a> PaletteTheme<'a> {
             rect, radii, fill, ..
         })) = commands.get(index)
         {
-            let backing = if fill.a > 0 {
-                *fill
-            } else {
-                self.design
-                    .color(ColorRole::Background(BackgroundRole::Popover))
-            };
+            let backing = self
+                .design
+                .color(ColorRole::Background(BackgroundRole::Panel))
+                .blend_over(*fill, 1.0);
             if let Some(feedback) = self.hover(id, *rect, radii.tl, backing) {
                 commands.insert(index + 1, feedback);
             }
@@ -239,56 +235,31 @@ impl<'a> PaletteTheme<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_sidebar(
     commands: &mut Vec<PaintCmd>,
     hit_targets: &mut Vec<HitTarget>,
     layout: CcLayout,
     active_tab: CcTab,
     pal: &PaletteTheme<'_>,
-    total_h: f32,
     indicator_y: f32,
-    panel_radius: f32,
-) -> f32 {
+) {
     let sb_w = layout.sidebar;
     if sb_w <= 0.0 {
-        return 0.0;
+        return;
     }
     let compact = sb_w < 70.0;
-    paint::draw_frame(
+    let rect = Rect::new(8.0, indicator_y, sb_w - 16.0, SIDEBAR_ROW_H);
+    paint::draw_list_row(
         commands,
-        Rect::new(1.0, 1.0, (sb_w - 1.0).max(0.0), (total_h - 2.0).max(0.0)),
-        CornerRadii {
-            tl: (panel_radius - 1.0).max(0.0),
-            bl: (panel_radius - 1.0).max(0.0),
-            ..CornerRadii::default()
-        },
-        pal.design
-            .color(ColorRole::Background(BackgroundRole::Panel)),
-        Color::TRANSPARENT,
-        0,
-        Color::TRANSPARENT,
-    );
-    let rect = Rect::new(8.0, indicator_y, sb_w - 16.0, 30.0);
-    let fill = pal.design.tonal_background(
-        BackgroundRole::Panel,
-        ControlState {
+        pal.design,
+        Control::new(rect, BackgroundRole::Panel).with_state(ControlState {
             selected: true,
             ..ControlState::default()
-        },
-        AccentRole::Accent,
-    );
-    paint::draw_frame(
-        commands,
-        rect,
-        CornerRadii::uniform(pal.design.geometry.control_radius.0),
-        fill,
-        Color::TRANSPARENT,
-        0,
-        Color::TRANSPARENT,
+        }),
+        Content::default(),
     );
     let mut y = 12.0;
-    let btn_h = 30.0;
+    let btn_h = SIDEBAR_ROW_H;
     for &(tab, label, icon) in CcTab::ALL {
         let selected = tab == active_tab;
         let id = format!("cc:tab:{}", tab.id_str());
@@ -310,7 +281,7 @@ pub fn render_sidebar(
         let icon_x = if compact {
             rect.x + (rect.w - 16.0) * 0.5
         } else {
-            rect.x + 8.0
+            rect.x + 12.0
         };
         paint::draw_icon(
             commands,
@@ -324,7 +295,7 @@ pub fn render_sidebar(
             paint::draw_text(
                 commands,
                 pal.design,
-                Rect::new(rect.x + 28.0, y, rect.w - 32.0, btn_h),
+                Rect::new(rect.x + 36.0, y, rect.w - 44.0, btn_h),
                 t(label),
                 fg,
                 TypeRole::LabelSm,
@@ -333,9 +304,8 @@ pub fn render_sidebar(
             );
         }
         hit_targets.push(HitTarget { rect, id });
-        y += btn_h + 4.0;
+        y += btn_h + SIDEBAR_ROW_GAP;
     }
-    sb_w
 }
 
 pub(crate) struct CcMotion {
@@ -358,8 +328,9 @@ impl Default for CcMotion {
 
 impl CcMotion {
     pub fn retarget(&mut self, state: &AppState, tab: CcTab, snap: bool) {
-        let tab_y =
-            12.0 + CcTab::ALL.iter().position(|(t, ..)| *t == tab).unwrap_or(0) as f32 * 34.0;
+        let tab_y = 12.0
+            + CcTab::ALL.iter().position(|(t, ..)| *t == tab).unwrap_or(0) as f32
+                * (SIDEBAR_ROW_H + SIDEBAR_ROW_GAP);
         let update = |spring: &mut Spring, target| {
             if snap {
                 spring.snap(target)
@@ -465,12 +436,12 @@ pub fn render_home_tab(
 ) -> f32 {
     let x0 = layout.content_x();
     let inner_w = layout.content_width();
-    let gap = 8.0f32;
+    let gap = pal.design.geometry.item_gap.0.max(8.0);
 
     // Lightweight User + Uptime + Host hero card
-    let hero_rect = Rect::new(x0, y, inner_w, 44.0);
-    paint::draw_card(commands, pal.design, hero_rect, 16.0);
-    let h_av_rect = Rect::new(x0 + 10.0, y + 8.0, 28.0, 28.0);
+    let hero_rect = Rect::new(x0, y, inner_w, 48.0);
+    paint::draw_card(commands, pal.design, hero_rect, pal.tile_r);
+    let h_av_rect = Rect::new(x0 + 12.0, y + 10.0, 28.0, 28.0);
     super::draw_account_avatar(commands, state, h_av_rect);
     let display_name = if !state.user_account.real_name.trim().is_empty() {
         state.user_account.real_name.as_str()
@@ -488,7 +459,7 @@ pub fn render_home_tab(
     paint::draw_text(
         commands,
         pal.design,
-        Rect::new(x0 + 46.0, y + 6.0, (inner_w - 122.0).max(25.0), 17.0),
+        Rect::new(x0 + 48.0, y + 6.0, (inner_w - 124.0).max(25.0), 20.0),
         display_name.to_string(),
         pal.on_surface,
         TypeRole::LabelMd,
@@ -498,7 +469,7 @@ pub fn render_home_tab(
     paint::draw_text(
         commands,
         pal.design,
-        Rect::new(x0 + 46.0, y + 23.0, (inner_w - 122.0).max(25.0), 15.0),
+        Rect::new(x0 + 48.0, y + 26.0, (inner_w - 124.0).max(25.0), 16.0),
         format!(
             "{user_handle}@{} | {up_str} | {}",
             local_hostname(),
@@ -514,10 +485,10 @@ pub fn render_home_tab(
         ("cc:op:session", IconKind::PowerOff),
     ];
     for (i, (id, kind)) in actions.into_iter().enumerate() {
-        let rect = Rect::new(x0 + inner_w - 70.0 + i as f32 * 32.0, y + 7.0, 30.0, 30.0);
+        let rect = Rect::new(x0 + inner_w - 72.0 + i as f32 * 32.0, y + 9.0, 30.0, 30.0);
         add_button(commands, hit_targets, pal, rect, id, "", Some(kind), false);
     }
-    y += 52.0;
+    y += 56.0;
     let wifi_sub = if !state.network.available {
         t(I18nKey::StateUnavailable).to_string()
     } else if state.network.connected {
@@ -621,24 +592,18 @@ pub fn render_home_tab(
             selected,
             ..ControlState::default()
         };
-        let fill = pal
-            .design
-            .tonal_background(BackgroundRole::Card, tint, AccentRole::Accent);
         let frame = commands.len();
-        paint::draw_frame(
+        paint::draw_tonal_card(
             commands,
-            rect,
-            CornerRadii::uniform(pal.tile_r),
-            fill,
-            pal.outline_variant,
-            HAIRLINE.0,
-            Color::TRANSPARENT,
+            pal.design,
+            Control::new(rect, BackgroundRole::Panel).with_state(tint),
+            pal.tile_r,
         );
         pal.hover_frame(commands, tile.id, frame);
         let side = 20.0;
         paint::draw_icon(
             commands,
-            Rect::new(rect.x + 8.0, rect.y + (rect.h - side) * 0.5, side, side),
+            Rect::new(rect.x + 12.0, rect.y + (rect.h - side) * 0.5, side, side),
             tile.icon,
             if selected {
                 pal.primary
@@ -648,8 +613,8 @@ pub fn render_home_tab(
             selected,
             None,
         );
-        let label_x = rect.x + 36.0;
-        let label_w = (rect.w - 44.0).max(0.0);
+        let label_x = rect.x + 40.0;
+        let label_w = (rect.w - 52.0).max(0.0);
         paint::draw_text(
             commands,
             pal.design,
@@ -726,7 +691,7 @@ pub fn render_home_tab(
         ("cc:op:record", IconKind::Record, t(I18nKey::OpRecord)),
         ("cc:op:settings", IconKind::Settings, t(I18nKey::OpSettings)),
     ];
-    let op_gap = 6.0;
+    let op_gap = gap;
     let op_w = (inner_w - op_gap * 3.0) / 4.0;
     let op_h = 32.0;
     y += 4.0;
@@ -746,16 +711,8 @@ pub fn render_home_tab(
     y += op_h + 10.0;
 
     if state.media.active {
-        let mrect = Rect::new(x0, y, inner_w, 44.0);
-        paint::draw_frame(
-            commands,
-            mrect,
-            CornerRadii::uniform(pal.tile_r),
-            pal.surface_container,
-            pal.outline_variant,
-            HAIRLINE.0,
-            Color::TRANSPARENT,
-        );
+        let mrect = Rect::new(x0, y, inner_w, 48.0);
+        paint::draw_card(commands, pal.design, mrect, pal.tile_r);
         let title = if state.media.title.trim().is_empty() {
             "Media Playing"
         } else {
@@ -764,7 +721,7 @@ pub fn render_home_tab(
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 10.0, y + 5.0, inner_w - 104.0, 18.0),
+            Rect::new(x0 + 12.0, y + 14.0, inner_w - 114.0, 20.0),
             title.to_string(),
             pal.on_surface,
             TypeRole::Caption,
@@ -783,41 +740,13 @@ pub fn render_home_tab(
             ),
             ("cc:media:next", IconKind::Next),
         ];
-        let mut bx = x0 + inner_w - 92.0;
+        let mut bx = x0 + inner_w - 98.0;
         for (id, icon) in btns {
-            let brect = Rect::new(bx, y + 8.0, 26.0, 28.0);
-            let frame = commands.len();
-            paint::draw_frame(
-                commands,
-                brect,
-                CornerRadii::uniform(
-                    pal.design
-                        .components
-                        .metrics(ComponentId::CompactIconButton)
-                        .radius
-                        .0,
-                ),
-                pal.surface_variant,
-                Color::TRANSPARENT,
-                0,
-                Color::TRANSPARENT,
-            );
-            pal.hover_frame(commands, id, frame);
-            paint::draw_icon(
-                commands,
-                Rect::new(bx + 7.0, y + 16.0, 12.0, 12.0),
-                icon,
-                pal.on_surface,
-                false,
-                None,
-            );
-            hit_targets.push(HitTarget {
-                rect: brect,
-                id: id.to_string(),
-            });
+            let brect = Rect::new(bx, y + 10.0, 28.0, 28.0);
+            add_button(commands, hit_targets, pal, brect, id, "", Some(icon), false);
             bx += 30.0;
         }
-        y += 52.0;
+        y += 56.0;
     }
 
     y = render_notif_list(commands, hit_targets, state, pal, x0, inner_w, y, 2) + 8.0;
@@ -904,12 +833,12 @@ pub fn render_network_tab(
         "cc:net:scan",
         pal,
     );
-    let radio_card = Rect::new(x0, y, inner_w, 32.0);
+    let radio_card = Rect::new(x0, y, inner_w, 34.0);
     paint::draw_card(commands, pal.design, radio_card, pal.tile_r);
     paint::draw_text(
         commands,
         pal.design,
-        Rect::new(x0 + 10.0, y + 6.0, inner_w - 64.0, 20.0),
+        Rect::new(x0 + 12.0, y + 7.0, inner_w - 66.0, 20.0),
         "Wi-Fi Adapter",
         pal.on_surface,
         TypeRole::Caption,
@@ -919,38 +848,38 @@ pub fn render_network_tab(
     push_toggle_switch(
         commands,
         hit_targets,
-        x0 + inner_w - 10.0,
-        y + 16.0,
+        x0 + inner_w - 12.0,
+        y + 17.0,
         state.network.wifi_enabled,
         "cc:toggle:wifi",
         pal,
     );
-    y += 38.0;
+    y += 42.0;
     if state.network.connected && state.network.kind == NetworkKind::Wifi {
         y = push_pill_btn(
             commands,
             hit_targets,
-            Rect::new(x0, y, inner_w, 26.0),
+            Rect::new(x0, y, inner_w, 28.0),
             "Disconnect Wi-Fi",
             "cc:net:disconnect",
             false,
             pal,
-        ) + 6.0;
+        ) + 8.0;
     }
 
     if let Some(ssid) = wifi_prompt_ssid {
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0, y, inner_w, 16.0),
+            Rect::new(x0, y, inner_w, 18.0),
             format!("Password for {ssid} (Enter to connect):"),
             pal.primary,
             TypeRole::Caption,
             TextAlign::Left,
             1,
         );
-        y += 18.0;
-        let box_rect = Rect::new(x0, y, inner_w, 28.0);
+        y += 20.0;
+        let box_rect = Rect::new(x0, y, inner_w, 36.0);
         let masked = "*".repeat(wifi_input.text.chars().count());
         paint::draw_input(
             commands,
@@ -969,43 +898,35 @@ pub fn render_network_tab(
                 error: false,
             },
         );
-        y += 34.0;
+        y += 44.0;
     }
 
     for ap in state.network.access_points.iter().take(6) {
         let id = format!("cc:net:ap:{}", ap.ssid);
         let row_rect = Rect::new(x0, y, inner_w, 30.0);
         let frame = commands.len();
-        paint::draw_frame(
+        paint::draw_list_row(
             commands,
-            row_rect,
-            CornerRadii::uniform(pal.design.components.metrics(ComponentId::ListRow).radius.0),
-            if ap.active {
-                pal.surface_variant
-            } else {
-                pal.surface_container
-            },
-            if ap.active {
-                pal.primary
-            } else {
-                pal.outline_variant
-            },
-            HAIRLINE.0,
-            Color::TRANSPARENT,
+            pal.design,
+            Control::new(row_rect, BackgroundRole::Panel).with_state(ControlState {
+                selected: ap.active,
+                ..ControlState::default()
+            }),
+            Content::default(),
         );
         pal.hover_frame(commands, &id, frame);
         let label_x = if ap.secured {
             paint::draw_icon(
                 commands,
-                Rect::new(x0 + 8.0, y + 8.0, 14.0, 14.0),
+                Rect::new(x0 + 12.0, y + 8.0, 14.0, 14.0),
                 IconKind::Lock,
                 pal.muted,
                 false,
                 None,
             );
-            26.0
+            32.0
         } else {
-            8.0
+            12.0
         };
         paint::draw_text(
             commands,
@@ -1030,7 +951,7 @@ pub fn render_network_tab(
             );
         }
         hit_targets.push(HitTarget { rect: row_rect, id });
-        y += 34.0;
+        y += 38.0;
     }
 
     if !state.network.vpns.is_empty() {
@@ -1119,22 +1040,14 @@ pub fn render_bluetooth_tab(
     }
     for (idx, dev) in state.bluetooth.devices.iter().take(6).enumerate() {
         let r = Rect::new(x0, y, inner_w, 34.0);
-        paint::draw_frame(
+        paint::draw_list_row(
             commands,
-            r,
-            CornerRadii::uniform(pal.design.components.metrics(ComponentId::ListRow).radius.0),
-            if dev.connected {
-                pal.surface_variant
-            } else {
-                pal.surface_container
-            },
-            if dev.connected {
-                pal.primary
-            } else {
-                pal.outline_variant
-            },
-            HAIRLINE.0,
-            Color::TRANSPARENT,
+            pal.design,
+            Control::new(r, BackgroundRole::Panel).with_state(ControlState {
+                selected: dev.connected,
+                ..ControlState::default()
+            }),
+            Content::default(),
         );
         let bat = dev
             .battery_pct
@@ -1147,7 +1060,7 @@ pub fn render_bluetooth_tab(
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 8.0, y + 8.0, inner_w - 138.0, 18.0),
+            Rect::new(x0 + 12.0, y + 7.0, inner_w - 144.0, 20.0),
             format!("{title}{bat}"),
             pal.on_surface,
             TypeRole::Caption,
@@ -1246,19 +1159,19 @@ pub fn render_audio_tab(
         } else {
             state.audio.sink_name.as_str()
         };
-        let card = Rect::new(x0, y, inner_w, 28.0);
+        let card = Rect::new(x0, y, inner_w, 34.0);
         paint::draw_card(commands, pal.design, card, pal.tile_r);
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 8.0, y + 5.0, inner_w - 16.0, 18.0),
+            Rect::new(x0 + 12.0, y + 7.0, inner_w - 24.0, 20.0),
             label.to_string(),
             pal.on_surface,
             TypeRole::Caption,
             TextAlign::Left,
             1,
         );
-        y += 34.0;
+        y += 42.0;
     } else {
         for (idx, sink) in state.audio.sinks.iter().take(4).enumerate() {
             let label = if sink.description.trim().is_empty() {
@@ -1306,19 +1219,19 @@ pub fn render_audio_tab(
         } else {
             state.audio.source_name.as_str()
         };
-        let card = Rect::new(x0, y, inner_w, 28.0);
+        let card = Rect::new(x0, y, inner_w, 34.0);
         paint::draw_card(commands, pal.design, card, pal.tile_r);
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 8.0, y + 5.0, inner_w - 16.0, 18.0),
+            Rect::new(x0 + 12.0, y + 7.0, inner_w - 24.0, 20.0),
             label.to_string(),
             pal.on_surface,
             TypeRole::Caption,
             TextAlign::Left,
             1,
         );
-        y += 34.0;
+        y += 42.0;
     } else {
         for (idx, src) in state.audio.sources.iter().take(4).enumerate() {
             let label = if src.description.trim().is_empty() {
@@ -1459,7 +1372,7 @@ pub fn render_sysmon_tab(
         paint::draw_gauge(
             commands,
             pal.design,
-            Rect::new(x + 10.0, top + 17.0, 32.0, 32.0),
+            Rect::new(x + 12.0, top + 17.0, 32.0, 32.0),
             percent / 100.0,
             ink,
         );
@@ -1502,7 +1415,7 @@ pub fn render_sysmon_tab(
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 10.0, iy, inner_w - 20.0, 16.0),
+            Rect::new(x0 + 12.0, iy, inner_w - 24.0, 16.0),
             line,
             pal.muted,
             TypeRole::MonoTabular,
@@ -1641,14 +1554,14 @@ pub fn render_screentime_tab(
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0, y, inner_w, 15.0),
+            Rect::new(x0, y, inner_w, 18.0),
             format!("{} - {}m {:02}s", app.app_id, m, app.seconds % 60),
             pal.on_surface,
             TypeRole::MonoTabular,
             TextAlign::Left,
             1,
         );
-        y += 16.0;
+        y += 20.0;
         paint::draw_progress(
             commands,
             pal.design,
@@ -1724,37 +1637,7 @@ pub fn render_calendar_tab(
         (prev_rect, "<", "cc:cal:prev"),
         (next_rect, ">", "cc:cal:next"),
     ] {
-        let frame = commands.len();
-        paint::draw_frame(
-            commands,
-            r,
-            CornerRadii::uniform(
-                pal.design
-                    .components
-                    .metrics(ComponentId::CompactIconButton)
-                    .radius
-                    .0,
-            ),
-            pal.surface_variant,
-            pal.outline_variant,
-            HAIRLINE.0,
-            Color::TRANSPARENT,
-        );
-        pal.hover_frame(commands, id, frame);
-        paint::draw_text(
-            commands,
-            pal.design,
-            r,
-            txt,
-            pal.on_surface,
-            TypeRole::Caption,
-            TextAlign::Center,
-            1,
-        );
-        hit_targets.push(HitTarget {
-            rect: r,
-            id: id.into(),
-        });
+        add_button(commands, hit_targets, pal, r, id, txt, None, false);
     }
     let months = [
         I18nKey::CalendarJanuary,
@@ -1828,14 +1711,11 @@ pub fn render_calendar_tab(
         let cell_rect = Rect::new(cx, cy, col_w, 20.0);
         if is_today {
             let pill_w = col_w.min(26.0);
-            paint::draw_frame(
+            paint::fill_rect(
                 commands,
                 Rect::new(cx + (col_w - pill_w) * 0.5, cy + 1.0, pill_w, 18.0),
-                CornerRadii::uniform((9.0_f32).min(pal.tile_r)),
+                (9.0_f32).min(pal.tile_r),
                 pal.accent_fill,
-                Color::TRANSPARENT,
-                0,
-                Color::TRANSPARENT,
             );
         }
         paint::draw_text(
@@ -1882,28 +1762,25 @@ pub fn render_calendar_tab(
         return y + 26.0;
     }
     for ev in state.calendar.events.iter().take(6) {
-        let card = Rect::new(x0, y, inner_w, 30.0);
-        paint::draw_card(commands, pal.design, card, 12.0);
-        paint::draw_frame(
+        let card = Rect::new(x0, y, inner_w, 34.0);
+        paint::draw_card(commands, pal.design, card, pal.tile_r);
+        paint::fill_rect(
             commands,
-            Rect::new(x0 + 7.0, y + 7.0, 3.0, 16.0),
-            CornerRadii::uniform((1.5_f32).min(pal.tile_r)),
+            Rect::new(x0 + 8.0, y + 8.0, 3.0, 18.0),
+            (1.5_f32).min(pal.tile_r),
             pal.accent_fill,
-            Color::TRANSPARENT,
-            0,
-            Color::TRANSPARENT,
         );
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 16.0, y + 6.0, inner_w - 24.0, 18.0),
+            Rect::new(x0 + 18.0, y + 7.0, inner_w - 28.0, 20.0),
             ev.title.clone(),
             pal.on_surface,
             TypeRole::Caption,
             TextAlign::Left,
             1,
         );
-        y += 34.0;
+        y += 40.0;
     }
     y - 4.0
 }
@@ -1959,46 +1836,22 @@ pub fn render_notif_list(
         pal,
     );
     if has_clear {
-        let clear_rect = Rect::new(x0 + inner_w - 70.0, y - 2.0, 70.0, 20.0);
-        let frame = commands.len();
-        paint::draw_frame(
+        let clear_rect = Rect::new(x0 + inner_w - 76.0, y - 3.0, 76.0, 24.0);
+        push_pill_btn(
             commands,
+            hit_targets,
             clear_rect,
-            CornerRadii::uniform(pal.design.geometry.control_radius.0),
-            pal.surface_container,
-            pal.outline_variant,
-            HAIRLINE.0,
-            Color::TRANSPARENT,
+            t(I18nKey::NotificationsClearAll),
+            "cc:notif:clear",
+            false,
+            pal,
         );
-        pal.hover_frame(commands, "cc:notif:clear", frame);
-        paint::draw_text(
-            commands,
-            pal.design,
-            clear_rect,
-            t(I18nKey::NotificationsClearAll).to_string(),
-            pal.primary,
-            TypeRole::Micro,
-            TextAlign::Center,
-            1,
-        );
-        hit_targets.push(HitTarget {
-            rect: clear_rect,
-            id: "cc:notif:clear".to_string(),
-        });
     }
-    y += 22.0;
+    y += 26.0;
 
     if state.notification_history.is_empty() {
-        let empty_rect = Rect::new(x0, y, inner_w, 28.0);
-        paint::draw_frame(
-            commands,
-            empty_rect,
-            CornerRadii::uniform(pal.tile_r),
-            pal.surface_container,
-            Color::TRANSPARENT,
-            0,
-            Color::TRANSPARENT,
-        );
+        let empty_rect = Rect::new(x0, y, inner_w, 34.0);
+        paint::draw_card(commands, pal.design, empty_rect, pal.tile_r);
         paint::draw_text(
             commands,
             pal.design,
@@ -2009,20 +1862,12 @@ pub fn render_notif_list(
             TextAlign::Center,
             1,
         );
-        return y + 28.0;
+        return y + 34.0;
     }
 
     for item in state.notification_history.iter().take(limit) {
-        let nrect = Rect::new(x0, y, inner_w, 34.0);
-        paint::draw_frame(
-            commands,
-            nrect,
-            CornerRadii::uniform(pal.tile_r),
-            pal.surface_container,
-            pal.outline_variant,
-            HAIRLINE.0,
-            Color::TRANSPARENT,
-        );
+        let nrect = Rect::new(x0, y, inner_w, 44.0);
+        paint::draw_card(commands, pal.design, nrect, pal.tile_r);
         let title = if item.summary.trim().is_empty() {
             item.app_name.as_str()
         } else {
@@ -2031,7 +1876,7 @@ pub fn render_notif_list(
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 8.0, y + 4.0, inner_w - 34.0, 15.0),
+            Rect::new(x0 + 12.0, y + 5.0, inner_w - 42.0, 18.0),
             title.to_string(),
             pal.on_surface,
             TypeRole::Caption,
@@ -2041,14 +1886,14 @@ pub fn render_notif_list(
         paint::draw_text(
             commands,
             pal.design,
-            Rect::new(x0 + 8.0, y + 18.0, inner_w - 34.0, 13.0),
+            Rect::new(x0 + 12.0, y + 23.0, inner_w - 42.0, 16.0),
             item.body.trim().to_string(),
             pal.muted,
             TypeRole::Micro,
             TextAlign::Left,
             1,
         );
-        let x_rect = Rect::new(x0 + inner_w - 26.0, y + 6.0, 20.0, 22.0);
+        let x_rect = Rect::new(x0 + inner_w - 30.0, y + 11.0, 22.0, 22.0);
         let id = format!("cc:notif:dismiss:{}", item.id);
         commands.extend(
             pal.hover(
@@ -2064,14 +1909,14 @@ pub fn render_notif_list(
         );
         paint::draw_icon(
             commands,
-            Rect::new(x_rect.x + 5.0, x_rect.y + 6.0, 10.0, 10.0),
+            Rect::new(x_rect.x + 6.0, x_rect.y + 6.0, 10.0, 10.0),
             IconKind::Close,
             pal.muted,
             false,
             None,
         );
         hit_targets.push(HitTarget { rect: x_rect, id });
-        y += 38.0;
+        y += 50.0;
     }
     y - 4.0
 }
@@ -2094,20 +1939,15 @@ fn push_slider_row(
     let x0 = layout.content_x();
     let icon_btn = Rect::new(x0, y + 2.0, 26.0, 26.0);
     let icon_frame = commands.len();
-    paint::draw_frame(
+    paint::draw_card(
         commands,
+        pal.design,
         icon_btn,
-        CornerRadii::uniform(
-            pal.design
-                .components
-                .metrics(ComponentId::CompactIconButton)
-                .radius
-                .0,
-        ),
-        pal.surface_container,
-        Color::TRANSPARENT,
-        0,
-        Color::TRANSPARENT,
+        pal.design
+            .components
+            .metrics(ComponentId::CompactIconButton)
+            .radius
+            .0,
     );
     if let Some(id) = icon_target {
         pal.hover_frame(commands, id, icon_frame);

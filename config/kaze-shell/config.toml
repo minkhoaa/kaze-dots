@@ -36,12 +36,12 @@ thickness = 42
 length = 0
 margin_edge = 8
 margin_ends = 8
-corner_radius = 0.0
-border_width = 2.0
-background_opacity = 0.94
+corner_radius = 18.0
+border_width = 1.0
+background_opacity = 0.90
 exclusive = true
 persistent_workspaces = 5
-font = "CaskaydiaCove Nerd Font"
+font = "Rubik"
 end_slots = ["tray", "display", "net", "vol", "bat", "notifications", "cc"]
 
 [island]

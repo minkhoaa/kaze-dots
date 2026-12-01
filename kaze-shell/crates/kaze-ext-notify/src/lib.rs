@@ -730,7 +730,7 @@ fn build_notify_surface(
 
     let cfg = &state.config.notifications;
     let tokens = &state.design;
-    let panel_role = BackgroundRole::Popover;
+    let panel_role = BackgroundRole::Panel;
     let fill = tokens.color(ColorRole::Background(panel_role));
     let foreground = |role, threshold| tokens.foreground_for(role, fill, threshold);
     let on_surface = foreground(
@@ -776,8 +776,8 @@ fn build_notify_surface(
     let card_w = cfg.width.clamp(220, 640) as f32;
     let gap = cfg.gap.max(0) as f32;
     let radius = tokens.geometry.panel_radius.0;
-    let panel_inset = 12.0;
-    let item_gap = 8.0;
+    let panel_inset = tokens.geometry.panel_inset.0;
+    let item_gap = 10.0;
     let expiry_h = 2.0;
     let close_size = tokens
         .components
@@ -936,7 +936,7 @@ fn build_notify_surface(
             tokens,
             card_rect,
             radius,
-            ElevationLevel::Level2,
+            ElevationLevel::Level1,
         );
         if critical {
             let line_y = radius.max(panel_inset);
@@ -1658,7 +1658,7 @@ mod tests {
         let tokens = &state.design;
         let error = tokens.foreground_for(
             ColorRole::Accent(AccentRole::Danger, AccentPart::Mark),
-            tokens.color(ColorRole::Background(BackgroundRole::Popover)),
+            tokens.color(ColorRole::Background(BackgroundRole::Panel)),
             MARK_CONTRAST,
         );
         for urgency in [NotificationUrgency::Normal, NotificationUrgency::Critical] {
