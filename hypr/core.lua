@@ -57,6 +57,7 @@ hl.config({
     input = {
         kb_layout = cfg.kb_layout or "us",
         accel_profile = cfg.accel_profile or "flat",
+        sensitivity = tonumber(cfg.sensitivity) or 0.5,
         numlock_by_default = false,
         repeat_delay = 240,
         repeat_rate = 35,

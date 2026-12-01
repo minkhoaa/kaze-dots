@@ -31,6 +31,7 @@ local DEFAULTS = {
     cursor_size = 24,
     kb_layout = "us",
     accel_profile = "flat",
+    sensitivity = 0.5,
     workspace_swipe = true,
     persistent_workspaces = 5,
     display_hotplug_menu = true,

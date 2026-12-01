@@ -163,6 +163,7 @@ printf '%s\n' "$@" > "$HOME/noc-args"
         end)
         assert_eq(#seen_core.configs, 1)
         assert_eq(seen_core.configs[1].input.accel_profile, "flat")
+        assert_eq(seen_core.configs[1].input.sensitivity, 0.5)
         assert_eq(#seen_core.gestures, 1)
 
         local binds, by_chord, exec_calls, dispatches, submaps, ws_windows, hl_configs = {}, {}, {}, {}, {}, {}, {}

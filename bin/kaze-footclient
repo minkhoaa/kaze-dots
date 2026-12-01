@@ -44,7 +44,7 @@ local function read_overrides(path)
     for line in ini:lines() do
         section = line:match("^%[([^%]]+)%]$") or section
         local key, value = line:match("^([%w-]+)=(.+)$")
-        if key and (section == "colors-dark" or section == "colors-light" or (section == "main" and key == "font")) then
+        if key and (section == "colors-dark" or section == "colors-light" or (section == "main" and (key == "font" or key == "dpi-aware"))) then
             command[#command + 1] = "-o " .. fs.shell_quote(section .. "." .. key .. "=" .. value)
         end
     end
