@@ -8,10 +8,10 @@ use kaze_core::{
     DiskMountInfo, DisplayActivity, DisplayStatus, DockHideMode, EdgeInsets, IslandStyle,
     KazeExtension, KeyEvent, KeyModifiers, KeyboardMode, Layer, LayoutPreset, MediaPlayback,
     MediaState, MonitorState, NetworkKind, NetworkState, NotificationAction, NotificationItem,
-    NotificationUrgency, OsdKind, OutputInfo, PaintCmd, PolkitRequest, PowerCapabilities,
-    PowerProfileState, RecordActivity, Rect, ShellAction, ShellContext, SurfaceSpec, SysmonState,
-    SystemEvent, ThemeMode, TrayItem, UserAccountState, VpnInfo, WifiApInfo, WindowGeometry,
-    WorkspaceState,
+    NotificationUrgency, OsdKind, OutputInfo, PaintCmd, PointerButton, PolkitRequest,
+    PowerCapabilities, PowerProfileState, RecordActivity, Rect, ShellAction, ShellContext,
+    SurfaceSpec, SysmonState, SystemEvent, ThemeMode, TrayItem, TrayMenuEntry, TrayMenuState,
+    TrayMenuToggle, UserAccountState, VpnInfo, WifiApInfo, WindowGeometry, WorkspaceState,
 };
 use kaze_ext_bar::BarExtension;
 use kaze_ext_cc::ControlCenterExtension;
@@ -25,6 +25,7 @@ use kaze_ext_polkit::PolkitExtension;
 use kaze_ext_session::SessionMenuExtension;
 use kaze_ext_settings::SettingsExtension;
 use kaze_ext_switcher::SwitcherExtension;
+use kaze_ext_tray::TrayExtension;
 use kaze_ui::render::Renderer;
 use std::collections::BTreeSet;
 use std::env;
@@ -35,7 +36,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const USAGE: &str = "ui_snap [--out /tmp/kaze-snap] [--mode dark|light|both] [--preset island|zentui|swiss|ghost|all] [--scale 1.0,1.25] [--surface all|bar,island,notify,osd,launcher,clipboard,cc,settings,dock,switcher,polkit,session] [--wallpaper PATH]";
+const USAGE: &str = "ui_snap [--out /tmp/kaze-snap] [--mode dark|light|both] [--preset island|zentui|swiss|ghost|all] [--scale 1.0,1.25] [--surface all|bar,island,notify,osd,launcher,clipboard,cc,settings,dock,switcher,polkit,session,menu] [--wallpaper PATH]";
 const ALL_SURFACES: &[&str] = &[
     "bar",
     "island",
@@ -49,6 +50,7 @@ const ALL_SURFACES: &[&str] = &[
     "switcher",
     "polkit",
     "session",
+    "menu",
 ];
 const OUTPUT_NAME: &str = "Virtual-1";
 const OUTPUT_W: i32 = 1920;
@@ -542,6 +544,7 @@ fn sample_windows() -> Vec<WindowGeometry> {
             h: 820,
             floating: false,
             fullscreen: false,
+            pinned: false,
             focused: true,
             pid: 1001,
             focus_history_id: 0,
@@ -559,6 +562,7 @@ fn sample_windows() -> Vec<WindowGeometry> {
             h: 860,
             floating: false,
             fullscreen: false,
+            pinned: false,
             focused: false,
             pid: 1002,
             focus_history_id: 1,
@@ -576,6 +580,7 @@ fn sample_windows() -> Vec<WindowGeometry> {
             h: 640,
             floating: false,
             fullscreen: false,
+            pinned: false,
             focused: false,
             pid: 1003,
             focus_history_id: 2,
@@ -593,6 +598,7 @@ fn sample_windows() -> Vec<WindowGeometry> {
             h: 620,
             floating: true,
             fullscreen: false,
+            pinned: false,
             focused: false,
             pid: 1004,
             focus_history_id: 3,
@@ -1567,6 +1573,185 @@ fn collect_surfaces(
         }
         if let Some(spec) = ext.surfaces().into_iter().next() {
             out.push(("session_confirm".into(), spec));
+        }
+    }
+
+    if wanted.contains("menu") {
+        let mut state = build_fixture_state(preset, mode);
+        let mut tray = TrayExtension::new();
+        let tray_menu = TrayMenuState {
+            service: ":1.88".into(),
+            menu_path: "/MenuBar".into(),
+            items: vec![
+                TrayMenuEntry {
+                    id: 1,
+                    label: "Open Dashboard".into(),
+                    enabled: true,
+                    icon_name: "window-new".into(),
+                    shortcut: Some("Ctrl+O".into()),
+                    ..TrayMenuEntry::default()
+                },
+                TrayMenuEntry {
+                    id: 2,
+                    label: "Auto-Sync Enabled".into(),
+                    enabled: true,
+                    toggle_type: TrayMenuToggle::Check,
+                    toggle_state: 1,
+                    ..TrayMenuEntry::default()
+                },
+                TrayMenuEntry {
+                    id: 3,
+                    label: "Audio Profile".into(),
+                    enabled: true,
+                    icon_name: "preferences-system".into(),
+                    children: vec![
+                        TrayMenuEntry {
+                            id: 31,
+                            label: "Balanced".into(),
+                            enabled: true,
+                            toggle_type: TrayMenuToggle::Radio,
+                            toggle_state: 1,
+                            ..TrayMenuEntry::default()
+                        },
+                        TrayMenuEntry {
+                            id: 32,
+                            label: "Low Latency".into(),
+                            enabled: true,
+                            toggle_type: TrayMenuToggle::Radio,
+                            toggle_state: 0,
+                            ..TrayMenuEntry::default()
+                        },
+                        TrayMenuEntry {
+                            id: 33,
+                            label: "Studio Direct".into(),
+                            enabled: false,
+                            toggle_type: TrayMenuToggle::Radio,
+                            toggle_state: 0,
+                            ..TrayMenuEntry::default()
+                        },
+                    ],
+                    ..TrayMenuEntry::default()
+                },
+                TrayMenuEntry {
+                    id: 4,
+                    separator: true,
+                    ..TrayMenuEntry::default()
+                },
+                TrayMenuEntry {
+                    id: 5,
+                    label: "Quit Application".into(),
+                    enabled: true,
+                    icon_name: "application-exit".into(),
+                    shortcut: Some("Ctrl+Q".into()),
+                    ..TrayMenuEntry::default()
+                },
+            ],
+        };
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            tray.on_event(&SystemEvent::TrayMenuLoaded(tray_menu), &mut ctx);
+            tray.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: "tray:menu".into(),
+                    key: KeyEvent {
+                        keysym: 0xff54,
+                        utf8: None,
+                        modifiers: KeyModifiers::default(),
+                        pressed: true,
+                    },
+                },
+                &mut ctx,
+            );
+        }
+        if let Some(spec) = tray.surfaces().into_iter().next() {
+            out.push(("tray_menu".into(), spec));
+        }
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            tray.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: "tray:menu".into(),
+                    target_id: "tray:menu-item:3".into(),
+                    button: PointerButton::Left,
+                },
+                &mut ctx,
+            );
+            tray.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: "tray:menu".into(),
+                    key: KeyEvent {
+                        keysym: 0xff54,
+                        utf8: None,
+                        modifiers: KeyModifiers::default(),
+                        pressed: true,
+                    },
+                },
+                &mut ctx,
+            );
+        }
+        if let Some(spec) = tray.surfaces().into_iter().next() {
+            out.push(("tray_submenu".into(), spec));
+        }
+
+        let mut dock_state = build_fixture_state(preset, mode);
+        dock_state.capabilities.window_close = true;
+        let mut dock = DockExtension::new();
+        {
+            let mut ctx = ShellContext::new(&mut dock_state);
+            dock.on_init(&mut ctx);
+            dock.on_ipc("dock-menu-open", &["firefox.desktop".into()], &mut ctx);
+            dock.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: "dock:menu".into(),
+                    key: KeyEvent {
+                        keysym: 0xff57,
+                        utf8: None,
+                        modifiers: KeyModifiers::default(),
+                        pressed: true,
+                    },
+                },
+                &mut ctx,
+            );
+        }
+        if let Some(spec) = dock.surfaces().into_iter().find(|s| s.id == "dock:menu") {
+            out.push(("dock_menu".into(), spec));
+        }
+
+        let mut bar_state = build_fixture_state(preset, mode);
+        bar_state.capabilities.window_fullscreen = true;
+        bar_state.capabilities.window_float = true;
+        bar_state.capabilities.window_pin = true;
+        bar_state.capabilities.window_close = true;
+        if let Some(first) = bar_state.windows.first_mut() {
+            first.pinned = true;
+        }
+        let mut bar = BarExtension::new();
+        {
+            let mut ctx = ShellContext::new(&mut bar_state);
+            bar.on_init(&mut ctx);
+            bar.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: format!("bar:{OUTPUT_NAME}"),
+                    target_id: "active_window".into(),
+                    button: PointerButton::Right,
+                },
+                &mut ctx,
+            );
+            bar.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: "bar:winmenu".into(),
+                    key: KeyEvent {
+                        keysym: 0xff57,
+                        utf8: None,
+                        modifiers: KeyModifiers::default(),
+                        pressed: true,
+                    },
+                },
+                &mut ctx,
+            );
+        }
+        if let Some(spec) = bar.surfaces().into_iter().find(|s| s.id == "bar:winmenu") {
+            out.push(("win_menu".into(), spec));
         }
     }
 

@@ -2,7 +2,7 @@ use calloop::channel::Sender as CalloopSender;
 use futures_util::StreamExt;
 use kaze_core::{
     resolve_icon_path_with_theme, system_icon_kind, SystemEvent, TrayItem, TrayMenuEntry,
-    TrayMenuState,
+    TrayMenuState, TrayMenuToggle,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -269,23 +269,82 @@ async fn fetch_sni_item(conn: &Connection, service: &str, object_path: &str) -> 
     })
 }
 
-/// Parses `com.canonical.dbusmenu` `GetLayout` result `(u32, (i32, a{sv}, av))` into flat menu entries.
+const MAX_DBUSMENU_DEPTH: usize = 4;
+
+fn unwrap_variant<'a>(mut value: &'a Value<'a>) -> &'a Value<'a> {
+    while let Value::Value(inner) = value {
+        value = inner.as_ref();
+    }
+    value
+}
+
+fn format_shortcut_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "control" | "ctrl" => "Ctrl".into(),
+        "shift" => "Shift".into(),
+        "alt" => "Alt".into(),
+        "super" | "meta" => "Super".into(),
+        "return" => "Enter".into(),
+        "escape" => "Esc".into(),
+        "backspace" => "Bksp".into(),
+        _ if trimmed.len() == 1
+            && trimmed
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic) =>
+        {
+            trimmed.to_ascii_uppercase()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+fn parse_dbusmenu_shortcut(value: &Value<'_>) -> Option<String> {
+    let Value::Array(outer) = unwrap_variant(value) else {
+        return None;
+    };
+    for combo in outer.iter() {
+        let Value::Array(keys) = unwrap_variant(combo) else {
+            continue;
+        };
+        let parts: Vec<String> = keys
+            .iter()
+            .filter_map(|part| match unwrap_variant(part) {
+                Value::Str(s) if !s.trim().is_empty() => Some(format_shortcut_token(s.as_str())),
+                _ => None,
+            })
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("+"));
+        }
+    }
+    None
+}
+
 fn parse_dbusmenu_children(children: &[OwnedValue]) -> Vec<TrayMenuEntry> {
+    parse_dbusmenu_values(children.iter().map(|v| &**v), 0)
+}
+
+fn parse_dbusmenu_values<'a, I>(children: I, depth: usize) -> Vec<TrayMenuEntry>
+where
+    I: IntoIterator<Item = &'a Value<'a>>,
+{
     let mut out = Vec::new();
     for child in children {
-        let Value::Structure(s) = &**child else {
+        let Value::Structure(s) = unwrap_variant(child) else {
             continue;
         };
         let fields = s.fields();
         if fields.len() < 2 {
             continue;
         }
-        let id = match &fields[0] {
+        let id = match unwrap_variant(&fields[0]) {
             Value::I32(n) => *n,
             Value::U32(n) => *n as i32,
             _ => continue,
         };
-        let Value::Dict(dict) = &fields[1] else {
+        let Value::Dict(dict) = unwrap_variant(&fields[1]) else {
             continue;
         };
 
@@ -294,13 +353,13 @@ fn parse_dbusmenu_children(children: &[OwnedValue]) -> Vec<TrayMenuEntry> {
         let mut separator = false;
         let mut label = String::new();
         let mut toggle_state = -1i32;
+        let mut toggle_type = TrayMenuToggle::None;
+        let mut icon_name = String::new();
+        let mut shortcut = None;
 
         for (k, v) in dict.iter() {
             let Value::Str(key) = k else { continue };
-            let inner = match v {
-                Value::Value(boxed) => boxed.as_ref(),
-                other => other,
-            };
+            let inner = unwrap_variant(v);
             match key.as_str() {
                 "visible" => {
                     if let Value::Bool(b) = inner {
@@ -322,13 +381,34 @@ fn parse_dbusmenu_children(children: &[OwnedValue]) -> Vec<TrayMenuEntry> {
                         label = strip_mnemonic(l.as_str());
                     }
                 }
-                "toggle-state" => {
-                    if let Value::I32(n) = inner {
-                        toggle_state = *n;
+                "toggle-type" => {
+                    if let Value::Str(t) = inner {
+                        toggle_type = match t.as_str() {
+                            "checkmark" => TrayMenuToggle::Check,
+                            "radio" => TrayMenuToggle::Radio,
+                            _ => TrayMenuToggle::None,
+                        };
                     }
+                }
+                "toggle-state" => match inner {
+                    Value::I32(n) => toggle_state = *n,
+                    Value::U32(n) => toggle_state = *n as i32,
+                    Value::I64(n) => toggle_state = *n as i32,
+                    _ => {}
+                },
+                "icon-name" => {
+                    if let Value::Str(name) = inner {
+                        icon_name = name.as_str().trim().to_string();
+                    }
+                }
+                "shortcut" => {
+                    shortcut = parse_dbusmenu_shortcut(inner);
                 }
                 _ => {}
             }
+        }
+        if toggle_type == TrayMenuToggle::None && toggle_state >= 0 {
+            toggle_type = TrayMenuToggle::Check;
         }
         if !visible {
             continue;
@@ -336,12 +416,24 @@ fn parse_dbusmenu_children(children: &[OwnedValue]) -> Vec<TrayMenuEntry> {
         if !separator && label.trim().is_empty() {
             continue;
         }
+        let sub_children = if !separator && depth + 1 < MAX_DBUSMENU_DEPTH {
+            match fields.get(2).map(unwrap_variant) {
+                Some(Value::Array(arr)) => parse_dbusmenu_values(arr.iter(), depth + 1),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         out.push(TrayMenuEntry {
             id,
             label,
             enabled,
             separator,
             toggle_state,
+            toggle_type,
+            icon_name,
+            shortcut,
+            children: sub_children,
         });
     }
     out
@@ -373,8 +465,10 @@ async fn fetch_dbusmenu(
         .ok()?;
     let props: Vec<&str> = Vec::new();
     type DbusMenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
-    let (_rev, (_root_id, _root_props, children)): (u32, DbusMenuNode) =
-        proxy.call("GetLayout", &(0i32, 1i32, props)).await.ok()?;
+    let (_rev, (_root_id, _root_props, children)): (u32, DbusMenuNode) = proxy
+        .call("GetLayout", &(0i32, MAX_DBUSMENU_DEPTH as i32, props))
+        .await
+        .ok()?;
     let items = parse_dbusmenu_children(&children);
     Some(TrayMenuState {
         service: service.to_string(),
@@ -635,5 +729,86 @@ mod tests {
     fn strips_dbusmenu_mnemonics() {
         assert_eq!(strip_mnemonic("_Quit"), "Quit");
         assert_eq!(strip_mnemonic("Open __Settings"), "Open _Settings");
+    }
+
+    #[test]
+    fn parses_dbusmenu_toggles_icons_shortcuts_and_recursive_submenus() {
+        let leaf = OwnedValue::try_from(Value::from((
+            41i32,
+            HashMap::from([
+                ("label", Value::from("Deep Item")),
+                ("toggle-type", Value::from("radio")),
+                ("toggle-state", Value::from(1i32)),
+            ]),
+            Vec::<OwnedValue>::new(),
+        )))
+        .expect("leaf");
+
+        let sub = OwnedValue::try_from(Value::from((
+            20i32,
+            HashMap::from([
+                ("label", Value::from("_Profiles")),
+                ("icon-name", Value::from("preferences-system")),
+            ]),
+            vec![leaf],
+        )))
+        .expect("submenu");
+
+        let quit = OwnedValue::try_from(Value::from((
+            30i32,
+            HashMap::from([
+                ("label", Value::from("_Quit")),
+                ("icon-name", Value::from("application-exit")),
+                (
+                    "shortcut",
+                    Value::from(vec![vec!["Control".to_string(), "q".to_string()]]),
+                ),
+                ("toggle-type", Value::from("checkmark")),
+                ("toggle-state", Value::from(0i32)),
+            ]),
+            Vec::<OwnedValue>::new(),
+        )))
+        .expect("quit");
+
+        let parsed = parse_dbusmenu_children(&[sub, quit]);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].label, "Profiles");
+        assert_eq!(parsed[0].icon_name, "preferences-system");
+        assert_eq!(parsed[0].children.len(), 1);
+        assert_eq!(parsed[0].children[0].id, 41);
+        assert_eq!(parsed[0].children[0].toggle_type, TrayMenuToggle::Radio);
+        assert_eq!(parsed[0].children[0].toggle_state, 1);
+
+        assert_eq!(parsed[1].label, "Quit");
+        assert_eq!(parsed[1].icon_name, "application-exit");
+        assert_eq!(parsed[1].shortcut.as_deref(), Some("Ctrl+Q"));
+        assert_eq!(parsed[1].toggle_type, TrayMenuToggle::Check);
+        assert_eq!(parsed[1].toggle_state, 0);
+    }
+
+    #[test]
+    fn caps_dbusmenu_recursion_at_max_depth() {
+        let mut node = OwnedValue::try_from(Value::from((
+            6i32,
+            HashMap::from([("label", Value::from("Level 6"))]),
+            Vec::<OwnedValue>::new(),
+        )))
+        .expect("level 6");
+        for level in (1..=5).rev() {
+            node = OwnedValue::try_from(Value::from((
+                level,
+                HashMap::from([("label", Value::from(format!("Level {level}")))]),
+                vec![node],
+            )))
+            .expect("nested node");
+        }
+        let parsed = parse_dbusmenu_children(&[node]);
+        let mut depth = 0usize;
+        let mut cur = parsed.as_slice();
+        while let Some(first) = cur.first() {
+            depth += 1;
+            cur = first.children.as_slice();
+        }
+        assert_eq!(depth, MAX_DBUSMENU_DEPTH);
     }
 }

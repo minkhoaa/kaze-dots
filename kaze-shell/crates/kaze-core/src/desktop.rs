@@ -220,8 +220,62 @@ pub fn system_icon_kind(icon_name: &str) -> Option<IconKind> {
     if key.starts_with("media-playback-pause") {
         return Some(IconKind::Pause);
     }
+    if key.starts_with("media-skip-forward") {
+        return Some(IconKind::Next);
+    }
+    if key.starts_with("media-skip-backward") {
+        return Some(IconKind::Prev);
+    }
+    if key.starts_with("media-record") {
+        return Some(IconKind::Record);
+    }
     if key.starts_with("system-lock-screen") {
         return Some(IconKind::Lock);
+    }
+    if key.starts_with("system-shutdown") {
+        return Some(IconKind::PowerOff);
+    }
+    if key.starts_with("system-reboot") {
+        return Some(IconKind::Reboot);
+    }
+    if key.starts_with("system-log-out") {
+        return Some(IconKind::Logout);
+    }
+    if key.starts_with("system-suspend") {
+        return Some(IconKind::Suspend);
+    }
+    if key.starts_with("application-exit")
+        || key.starts_with("window-close")
+        || key.starts_with("process-stop")
+    {
+        return Some(IconKind::Close);
+    }
+    if key.starts_with("preferences-") || key == "configure" || key == "settings" {
+        return Some(IconKind::Settings);
+    }
+    if key.starts_with("view-refresh") || key == "reload" {
+        return Some(IconKind::Refresh);
+    }
+    if key.starts_with("edit-copy") {
+        return Some(IconKind::ContentCopy);
+    }
+    if key.starts_with("edit-delete") || key.starts_with("user-trash") {
+        return Some(IconKind::Trash);
+    }
+    if key.starts_with("document-save") {
+        return Some(IconKind::Save);
+    }
+    if key.starts_with("list-add") || key.starts_with("window-new") {
+        return Some(IconKind::Plus);
+    }
+    if key.starts_with("view-fullscreen") {
+        return Some(IconKind::FitScreen);
+    }
+    if key == "pin" || key.starts_with("view-pin") {
+        return Some(IconKind::Pin);
+    }
+    if key.starts_with("edit-find") || key.starts_with("system-search") {
+        return Some(IconKind::Search);
     }
     None
 }

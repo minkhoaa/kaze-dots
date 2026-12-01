@@ -1,6 +1,7 @@
 #![deny(clippy::unwrap_used)]
 
 pub mod buffer;
+pub mod menu;
 pub mod primitives;
 
 #[cfg(feature = "backend")]

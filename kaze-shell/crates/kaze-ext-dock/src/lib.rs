@@ -1,16 +1,20 @@
 #![deny(clippy::unwrap_used)]
 
 use kaze_core::design::{
-    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
-    ElevationLevel, ForegroundRole, TypeRole, EDGE_MARGIN, HAIRLINE, MENU_ROW_GAP, TEXT_CONTRAST,
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ControlState, ElevationLevel,
+    ForegroundRole, TypeRole, HAIRLINE, TEXT_CONTRAST,
 };
 use kaze_core::{
     find_desktop_app_for_class, Anchor, AppState, BarPosition, Color, CornerRadii, DesktopApp,
-    DirtyFlags, DockHideMode, EdgeInsets, HitTarget, IpcResult, KazeExtension, KeyboardMode, Layer,
-    OutputInfo, PaintCmd, PointerButton, Rect, ShellAction, ShellContext, Spring, SurfaceSpec,
-    SystemEvent, TextAlign, WindowGeometry,
+    DirtyFlags, DockHideMode, EdgeInsets, HitTarget, IconKind, IpcResult, KazeExtension,
+    KeyboardMode, Layer, OutputInfo, PaintCmd, PointerButton, Rect, ShellAction, ShellContext,
+    Spring, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
 };
-use kaze_ui::primitives::{self, Content, Control};
+use kaze_ui::menu::{
+    build_menu_surface, visible_row_cap, MenuAnchor, MenuBuildParams, MenuEntry, MenuNavState,
+    MenuOutcome, MenuToggle,
+};
+use kaze_ui::primitives;
 use std::collections::{BTreeSet, HashMap};
 
 const DOCK_ICON_TRAVEL_MARGIN: f32 = 14.0;
@@ -33,6 +37,7 @@ struct DockEntry {
 struct DockMenuState {
     output_name: String,
     entry: DockEntry,
+    nav: MenuNavState,
 }
 
 #[derive(Debug, Clone)]
@@ -43,10 +48,6 @@ struct DragState {
     active: bool,
 }
 
-/// Standalone multi-edge application Dock extension (`kaze-dock-<output>`):
-/// pinned + running app merge, cosine pointer magnification, `icon_shadow`/`icon_saturation`/
-/// `app_icon_colorize`, drag-reorder persisted via `toml_edit`, right-click `.desktop` action
-/// context menu, and smart auto-hide (`dodge_active` / `dodge_any`) with reveal delay.
 pub struct DockExtension {
     cached_specs: Vec<SurfaceSpec>,
     pointer_axis: HashMap<String, (f32, bool)>,
@@ -56,7 +57,6 @@ pub struct DockExtension {
     pending_reveal: BTreeSet<String>,
     manually_hidden: bool,
     menu: Option<DockMenuState>,
-    hovered_menu_item: Option<String>,
     drag: Option<DragState>,
 }
 
@@ -77,7 +77,6 @@ impl DockExtension {
             pending_reveal: BTreeSet::new(),
             manually_hidden: false,
             menu: None,
-            hovered_menu_item: None,
             drag: None,
         }
     }
@@ -225,15 +224,35 @@ impl DockExtension {
 
         if let Some(ref menu) = self.menu {
             if let Some(output) = state.outputs.get(&menu.output_name) {
-                self.cached_specs.push(build_dock_menu_surface(
-                    state,
-                    output,
-                    menu,
-                    self.hovered_menu_item.as_deref(),
-                ));
+                self.cached_specs
+                    .push(build_dock_menu_surface(state, output, menu));
             }
-        } else {
-            self.hovered_menu_item = None;
+        }
+    }
+
+    fn apply_menu_outcome(&mut self, outcome: MenuOutcome, ctx: &mut ShellContext) -> DirtyFlags {
+        match outcome {
+            MenuOutcome::Ignored | MenuOutcome::OpenSubmenu(_) | MenuOutcome::Back => {
+                DirtyFlags::NONE
+            }
+            MenuOutcome::Redraw => {
+                self.rebuild(ctx.state);
+                DirtyFlags::DOCK
+            }
+            MenuOutcome::Close => {
+                if self.menu.take().is_some() {
+                    self.rebuild(ctx.state);
+                    DirtyFlags::DOCK
+                } else {
+                    DirtyFlags::NONE
+                }
+            }
+            MenuOutcome::Activate(target_id) => {
+                let dirty = handle_menu_click(&mut self.menu, &target_id, ctx);
+                self.sync_springs(ctx.state, false);
+                self.rebuild(ctx.state);
+                dirty
+            }
         }
     }
 
@@ -614,7 +633,12 @@ impl KazeExtension for DockExtension {
             | SystemEvent::SessionUnlockRequested
             | SystemEvent::LockWorkerCommitted
             | SystemEvent::LockWorkerExited => {
-                if ctx.state.session_locked {
+                if ctx.state.session_locked
+                    || matches!(
+                        event,
+                        SystemEvent::SessionLockRequested | SystemEvent::LockWorkerCommitted
+                    )
+                {
                     self.reset_hover(ctx);
                 }
                 self.sync_springs(ctx.state, false);
@@ -672,14 +696,17 @@ impl KazeExtension for DockExtension {
                     return DirtyFlags::NONE;
                 }
                 if surface_id == "dock:menu" {
-                    let next = self
+                    let hit = self
                         .cached_specs
                         .iter()
                         .find(|s| s.id == "dock:menu")
                         .and_then(|s| s.hit_targets.iter().find(|h| h.rect.contains(*x, *y)))
                         .map(|h| h.id.clone());
-                    if next != self.hovered_menu_item {
-                        self.hovered_menu_item = next;
+                    let changed = self
+                        .menu
+                        .as_mut()
+                        .is_some_and(|menu| menu.nav.hover_at(hit.as_deref()));
+                    if changed {
                         self.rebuild(ctx.state);
                         return DirtyFlags::DOCK;
                     }
@@ -708,7 +735,11 @@ impl KazeExtension for DockExtension {
             }
             SystemEvent::PointerLeave { surface_id } => {
                 if surface_id == "dock:menu" {
-                    if self.hovered_menu_item.take().is_some() {
+                    let changed = self
+                        .menu
+                        .as_mut()
+                        .is_some_and(|menu| menu.nav.clear_hover());
+                    if changed {
                         self.rebuild(ctx.state);
                         return DirtyFlags::DOCK;
                     }
@@ -771,9 +802,7 @@ impl KazeExtension for DockExtension {
                 y,
             } => {
                 if surface_id == "dock:menu" {
-                    return handle_menu_click(&mut self.menu, target_id, ctx, |ext_dirty| {
-                        let _ = ext_dirty;
-                    });
+                    return DirtyFlags::NONE;
                 }
                 if surface_id.starts_with("dock:") && *button == PointerButton::Left {
                     if let Some(app_id) = target_id.strip_prefix("dock:item:") {
@@ -857,10 +886,19 @@ impl KazeExtension for DockExtension {
                 button,
             } => {
                 if surface_id == "dock:menu" {
-                    let dirty = handle_menu_click(&mut self.menu, target_id, ctx, |_| {});
-                    self.sync_springs(ctx.state, false);
-                    self.rebuild(ctx.state);
-                    return dirty;
+                    let Some(entries) = self
+                        .menu
+                        .as_ref()
+                        .map(|menu| dock_menu_entries(ctx.state, menu))
+                    else {
+                        return DirtyFlags::NONE;
+                    };
+                    let outcome = self
+                        .menu
+                        .as_mut()
+                        .map(|menu| menu.nav.handle_click(target_id, *button, &entries, false))
+                        .unwrap_or(MenuOutcome::Ignored);
+                    return self.apply_menu_outcome(outcome, ctx);
                 }
                 let Some(out) = surface_id.strip_prefix("dock:") else {
                     return DirtyFlags::NONE;
@@ -893,6 +931,7 @@ impl KazeExtension for DockExtension {
                                 Some(DockMenuState {
                                     output_name: out.to_string(),
                                     entry,
+                                    nav: MenuNavState::default(),
                                 })
                             };
                             self.rebuild(ctx.state);
@@ -902,9 +941,59 @@ impl KazeExtension for DockExtension {
                 }
                 DirtyFlags::NONE
             }
-            SystemEvent::SurfaceClosed { surface_id } => {
-                if surface_id == "dock:menu" && self.menu.is_some() {
-                    self.menu = None;
+            SystemEvent::PointerScroll {
+                surface_id,
+                delta_y,
+                ..
+            } if surface_id == "dock:menu" => {
+                let Some((entries, out_h)) = self.menu.as_ref().map(|menu| {
+                    let out_h = ctx
+                        .state
+                        .outputs
+                        .get(&menu.output_name)
+                        .map(|o| o.height.max(0) as u32)
+                        .unwrap_or(1080);
+                    (dock_menu_entries(ctx.state, menu), out_h)
+                }) else {
+                    return DirtyFlags::NONE;
+                };
+                let cap = visible_row_cap(ctx.state.design.as_ref(), out_h, false);
+                let changed = self
+                    .menu
+                    .as_mut()
+                    .is_some_and(|menu| menu.nav.scroll_by(*delta_y, &entries, cap));
+                if changed {
+                    self.rebuild(ctx.state);
+                    DirtyFlags::DOCK
+                } else {
+                    DirtyFlags::NONE
+                }
+            }
+            SystemEvent::KeyInput { surface_id, key } if surface_id == "dock:menu" => {
+                let Some((entries, out_h)) = self.menu.as_ref().map(|menu| {
+                    let out_h = ctx
+                        .state
+                        .outputs
+                        .get(&menu.output_name)
+                        .map(|o| o.height.max(0) as u32)
+                        .unwrap_or(1080);
+                    (dock_menu_entries(ctx.state, menu), out_h)
+                }) else {
+                    return DirtyFlags::NONE;
+                };
+                let cap = visible_row_cap(ctx.state.design.as_ref(), out_h, false);
+                let outcome = self
+                    .menu
+                    .as_mut()
+                    .map(|menu| menu.nav.handle_key(key, &entries, false, cap))
+                    .unwrap_or(MenuOutcome::Ignored);
+                self.apply_menu_outcome(outcome, ctx)
+            }
+            SystemEvent::SurfaceClosed { surface_id }
+            | SystemEvent::KeyboardFocusLost { surface_id }
+                if surface_id == "dock:menu" =>
+            {
+                if self.menu.take().is_some() {
                     self.rebuild(ctx.state);
                     return DirtyFlags::DOCK;
                 }
@@ -1037,6 +1126,7 @@ impl KazeExtension for DockExtension {
                         self.menu = Some(DockMenuState {
                             output_name: out,
                             entry,
+                            nav: MenuNavState::default(),
                         });
                         self.rebuild(ctx.state);
                         return IpcResult::Handled {
@@ -1128,7 +1218,6 @@ fn handle_menu_click(
     menu_slot: &mut Option<DockMenuState>,
     target_id: &str,
     ctx: &mut ShellContext,
-    _cb: fn(DirtyFlags),
 ) -> DirtyFlags {
     let Some(menu) = menu_slot.take() else {
         return DirtyFlags::NONE;
@@ -1303,211 +1392,123 @@ fn build_dock_trigger_strip(state: &AppState, output: &OutputInfo, count: usize)
     }
 }
 
-fn build_dock_menu_surface(
-    state: &AppState,
-    output: &OutputInfo,
-    menu: &DockMenuState,
-    hovered_item: Option<&str>,
-) -> SurfaceSpec {
-    let tokens = state.design.as_ref();
-    let on_surface = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
-    let primary = tokens.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Ink));
-    let error = tokens.color(ColorRole::Accent(AccentRole::Danger, AccentPart::Ink));
-
-    let mut rows: Vec<(String, String, Option<Color>)> = Vec::new();
+fn dock_menu_entries(state: &AppState, menu: &DockMenuState) -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
     if let Some(ref d) = menu.entry.desktop {
         for act in d.actions.iter().take(4) {
-            rows.push((format!("dockmenu:act:{}", act.id), act.name.clone(), None));
+            entries.push(MenuEntry::Action {
+                id: format!("dockmenu:act:{}", act.id),
+                label: act.name.clone(),
+                icon: None,
+                shortcut: None,
+                toggle: MenuToggle::None,
+                danger: false,
+                enabled: true,
+                has_submenu: false,
+            });
         }
     }
-    rows.push(("dockmenu:new".into(), "New Window".into(), None));
-    rows.push((
-        "dockmenu:pin".into(),
-        if menu.entry.pinned {
+    entries.push(MenuEntry::Action {
+        id: "dockmenu:new".into(),
+        label: "New Window".into(),
+        icon: Some(IconKind::Plus),
+        shortcut: None,
+        toggle: MenuToggle::None,
+        danger: false,
+        enabled: true,
+        has_submenu: false,
+    });
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::Action {
+        id: "dockmenu:pin".into(),
+        label: if menu.entry.pinned {
             "Unpin from Dock".into()
         } else {
             "Pin to Dock".into()
         },
-        Some(primary),
-    ));
+        icon: Some(IconKind::Pin),
+        shortcut: None,
+        toggle: MenuToggle::Check(menu.entry.pinned),
+        danger: false,
+        enabled: true,
+        has_submenu: false,
+    });
     if state.capabilities.window_close && !menu.entry.window_addrs.is_empty() {
         let label = if menu.entry.window_addrs.len() > 1 {
             format!("Close All ({})", menu.entry.window_addrs.len())
         } else {
             "Close Window".into()
         };
-        rows.push(("dockmenu:close".into(), label, Some(error)));
-    }
-
-    let menu_metrics = tokens.components.metrics(ComponentId::ContextMenu);
-    let pad_x = menu_metrics.pad_x.0;
-    let pad_y = menu_metrics.pad_y.0;
-    let item_h = tokens.components.metrics(ComponentId::ListRow).height.0;
-    let row_gap = MENU_ROW_GAP.0;
-    let w = 216u32;
-    let h =
-        (pad_y * 2.0 + rows.len() as f32 * item_h + rows.len().saturating_sub(1) as f32 * row_gap)
-            .ceil() as u32;
-    let mut commands = Vec::new();
-    let mut hit_targets = Vec::new();
-    primitives::draw_popover(
-        &mut commands,
-        tokens,
-        Rect::new(0.0, 0.0, w as f32, h as f32),
-    );
-    for (idx, (id, label, accent_ink)) in rows.into_iter().enumerate() {
-        let rect = Rect::new(
-            pad_x,
-            pad_y + idx as f32 * (item_h + row_gap),
-            w as f32 - pad_x * 2.0,
-            item_h,
-        );
-        let control = Control::new(rect, BackgroundRole::Popover).with_state(ControlState {
-            hovered: hovered_item == Some(id.as_str()),
-            ..ControlState::default()
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Action {
+            id: "dockmenu:close".into(),
+            label,
+            icon: Some(IconKind::Close),
+            shortcut: None,
+            toggle: MenuToggle::None,
+            danger: true,
+            enabled: true,
+            has_submenu: false,
         });
-        let layout = primitives::draw_list_row(
-            &mut commands,
-            tokens,
-            control,
-            Content {
-                text: if accent_ink.is_some() { "" } else { &label },
-                icon: None,
-            },
-        );
-        if let Some(col) = accent_ink {
-            primitives::draw_text(
-                &mut commands,
-                tokens,
-                layout.content,
-                label,
-                col,
-                TypeRole::LabelMd,
-                TextAlign::Left,
-                1,
-            );
-        }
-        hit_targets.extend(layout.hit_target(id));
     }
-    let _ = on_surface;
+    entries
+}
+
+fn build_dock_menu_surface(
+    state: &AppState,
+    output: &OutputInfo,
+    menu: &DockMenuState,
+) -> SurfaceSpec {
+    let tokens = state.design.as_ref();
+    let menu_entries = dock_menu_entries(state, menu);
 
     let dock = &state.config.dock;
     let icon_sz = dock.icon_size.max(24) as f32;
     let dock_pad = tokens.space.scale[5].0;
     let dock_spacing = tokens.space.scale[4].0;
     let dock_depth = (icon_sz + dock_pad * 2.0).ceil() as i32;
-    let perp = dock_depth + dock.margin_edge.max(0) + 6;
 
-    let entries = build_dock_entries(state);
+    let dock_entries = build_dock_entries(state);
     let max_mag = dock.magnification.clamp(1.0, 2.2);
     let mag_headroom = (icon_sz * (max_mag - 1.0)).ceil();
-    let panel_len = dock_length(state, entries.len()) as f32;
+    let panel_len = dock_length(state, dock_entries.len()) as f32;
     let is_vertical = dock.position.is_vertical();
     let output_span = if is_vertical {
-        output.height as f32
+        output.height
     } else {
-        output.width as f32
+        output.width
     };
-    let menu_span = if is_vertical { h as f32 } else { w as f32 };
-    let axis_offset = entries
+    let icon_center = dock_entries
         .iter()
         .position(|e| e.app_id == menu.entry.app_id)
-        .filter(|_| output_span > 0.0)
+        .filter(|_| output_span > 0)
         .map(|idx| {
             let center_in_panel = dock_pad
                 + mag_headroom * 0.25
                 + idx as f32 * (icon_sz + dock_spacing)
                 + icon_sz * 0.5;
-            let icon_center = (output_span - panel_len) * 0.5 + center_in_panel;
-            let max_off = (output_span as i32 - menu_span as i32 - EDGE_MARGIN).max(EDGE_MARGIN);
-            ((icon_center - menu_span * 0.5).round() as i32).clamp(EDGE_MARGIN, max_off)
+            ((output_span as f32 - panel_len) * 0.5 + center_in_panel).round() as i32
         });
 
-    let (anchor, margin) = match (dock.position, axis_offset) {
-        (BarPosition::Bottom, Some(left)) => (
-            Anchor::BOTTOM | Anchor::LEFT,
-            EdgeInsets {
-                bottom: perp,
-                left,
-                ..EdgeInsets::default()
+    build_menu_surface(
+        state,
+        MenuBuildParams {
+            id: "dock:menu",
+            namespace: "kaze-dock-menu",
+            output_name: Some(output.name.clone()),
+            output_height: output.height.max(0) as u32,
+            entries: &menu_entries,
+            header_back: None,
+            nav: &menu.nav,
+            anchor: MenuAnchor::Dock {
+                position: dock.position,
+                depth: dock_depth,
+                margin_edge: dock.margin_edge,
+                icon_center,
+                output_span,
             },
-        ),
-        (BarPosition::Bottom, None) => (
-            Anchor::BOTTOM,
-            EdgeInsets {
-                bottom: perp,
-                ..EdgeInsets::default()
-            },
-        ),
-        (BarPosition::Top, Some(left)) => (
-            Anchor::TOP | Anchor::LEFT,
-            EdgeInsets {
-                top: perp,
-                left,
-                ..EdgeInsets::default()
-            },
-        ),
-        (BarPosition::Top, None) => (
-            Anchor::TOP,
-            EdgeInsets {
-                top: perp,
-                ..EdgeInsets::default()
-            },
-        ),
-        (BarPosition::Left, Some(top)) => (
-            Anchor::LEFT | Anchor::TOP,
-            EdgeInsets {
-                left: perp,
-                top,
-                ..EdgeInsets::default()
-            },
-        ),
-        (BarPosition::Left, None) => (
-            Anchor::LEFT,
-            EdgeInsets {
-                left: perp,
-                ..EdgeInsets::default()
-            },
-        ),
-        (BarPosition::Right, Some(top)) => (
-            Anchor::RIGHT | Anchor::TOP,
-            EdgeInsets {
-                right: perp,
-                top,
-                ..EdgeInsets::default()
-            },
-        ),
-        (BarPosition::Right, None) => (
-            Anchor::RIGHT,
-            EdgeInsets {
-                right: perp,
-                ..EdgeInsets::default()
-            },
-        ),
-    };
-
-    SurfaceSpec {
-        id: "dock:menu".to_string(),
-        namespace: "kaze-dock-menu".to_string(),
-        output: Some(output.name.clone()),
-        layer: Layer::Overlay,
-        keyboard_interactivity: KeyboardMode::None,
-        anchor,
-        exclusive_zone: -1,
-        width: w,
-        height: h,
-        margin,
-        corner_radius: menu_metrics.radius.0,
-        background: Color::TRANSPARENT,
-        border_color: Color::TRANSPARENT,
-        border_width: 0.0,
-        commands,
-        hit_targets,
-        animating: false,
-        input_regions: None,
-        ime_cursor_rect: None,
-        track_pointer_motion: true,
-    }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1895,6 +1896,7 @@ mod tests {
 
     #[test]
     fn dock_menu_stays_close_to_dock_and_aligns_near_icon_on_all_presets() {
+        use kaze_core::design::{ComponentId, EDGE_MARGIN};
         use kaze_core::LayoutPreset;
 
         for preset in [
@@ -1959,5 +1961,115 @@ mod tests {
                 .expect("dock menu for third icon");
             assert!(third.margin.left > first.margin.left);
         }
+    }
+
+    #[test]
+    fn dock_menu_dispatches_single_click_once_and_closes_on_escape_and_focus_loss() {
+        let mut cfg = Config::default();
+        cfg.dock.enabled = true;
+        cfg.dock.pinned_apps = vec!["foot.desktop".into()];
+        let mut state = AppState::new(cfg);
+        state.capabilities.window_close = true;
+        state.outputs.insert("DP-1".into(), virtual_out("DP-1"));
+        state.desktop_apps.push(DesktopApp {
+            id: "foot.desktop".into(),
+            name: "Foot".into(),
+            generic_name: String::new(),
+            comment: String::new(),
+            keywords: String::new(),
+            exec: "foot".into(),
+            icon: String::new(),
+            terminal: false,
+            startup_wm_class: String::new(),
+            categories: Vec::new(),
+            actions: Vec::new(),
+        });
+        let mut ext = DockExtension::new();
+        let mut ctx = ShellContext::new(&mut state);
+        ext.on_init(&mut ctx);
+
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: "dock:DP-1".into(),
+                target_id: "dock:item:foot.desktop".into(),
+                button: PointerButton::Right,
+            },
+            &mut ctx,
+        );
+        let spec = ext
+            .surfaces()
+            .into_iter()
+            .find(|s| s.id == "dock:menu")
+            .expect("dock menu open");
+        assert_eq!(spec.keyboard_interactivity, KeyboardMode::Exclusive);
+
+        ctx.actions.clear();
+        ext.on_event(
+            &SystemEvent::PointerClickAt {
+                surface_id: "dock:menu".into(),
+                target_id: "dockmenu:new".into(),
+                button: PointerButton::Left,
+                x: 20.0,
+                y: 20.0,
+            },
+            &mut ctx,
+        );
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: "dock:menu".into(),
+                target_id: "dockmenu:new".into(),
+                button: PointerButton::Left,
+            },
+            &mut ctx,
+        );
+        let spawns = ctx
+            .actions
+            .iter()
+            .filter(
+                |a| matches!(a, ShellAction::SpawnDetachedApp { program, .. } if program == "foot"),
+            )
+            .count();
+        assert_eq!(spawns, 1);
+        assert!(!ext.surfaces().iter().any(|s| s.id == "dock:menu"));
+
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: "dock:DP-1".into(),
+                target_id: "dock:item:foot.desktop".into(),
+                button: PointerButton::Right,
+            },
+            &mut ctx,
+        );
+        assert!(ext.surfaces().iter().any(|s| s.id == "dock:menu"));
+        ext.on_event(
+            &SystemEvent::KeyInput {
+                surface_id: "dock:menu".into(),
+                key: kaze_core::KeyEvent {
+                    keysym: 0xff1b,
+                    utf8: None,
+                    modifiers: kaze_core::KeyModifiers::default(),
+                    pressed: true,
+                },
+            },
+            &mut ctx,
+        );
+        assert!(!ext.surfaces().iter().any(|s| s.id == "dock:menu"));
+
+        ext.on_event(
+            &SystemEvent::PointerClick {
+                surface_id: "dock:DP-1".into(),
+                target_id: "dock:item:foot.desktop".into(),
+                button: PointerButton::Right,
+            },
+            &mut ctx,
+        );
+        assert!(ext.surfaces().iter().any(|s| s.id == "dock:menu"));
+        ext.on_event(
+            &SystemEvent::KeyboardFocusLost {
+                surface_id: "dock:menu".into(),
+            },
+            &mut ctx,
+        );
+        assert!(!ext.surfaces().iter().any(|s| s.id == "dock:menu"));
     }
 }

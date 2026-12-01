@@ -277,6 +277,8 @@ pub enum IconKind {
     PaintBucket,
     ContentCopy,
     Save,
+    ChevronLeft,
+    ChevronRight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

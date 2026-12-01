@@ -1,32 +1,22 @@
 #![deny(clippy::unwrap_used)]
 
-use kaze_core::design::{
-    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
-    ForegroundRole, IconSize, TypeRole, EDGE_MARGIN, MARK_CONTRAST, MENU_ROW_GAP, POPOVER_GAP,
-    TEXT_CONTRAST,
-};
 use kaze_core::{
-    bar_anchored_placement, AppState, BarPopoverAlign, Color, DirtyFlags, IconKind, IpcResult,
-    KazeExtension, KeyEvent, KeyboardMode, Layer, PointerButton, Rect, ShellAction, ShellContext,
-    SurfaceSpec, SystemEvent, TextAlign, TrayMenuState,
+    system_icon_kind, AppState, DirtyFlags, IpcResult, KazeExtension, ShellAction, ShellContext,
+    SurfaceSpec, SystemEvent, TrayMenuEntry, TrayMenuState, TrayMenuToggle,
 };
-use kaze_ui::primitives::{
-    draw_hairline, draw_icon, draw_list_row, draw_popover, draw_text, Content, Control,
+use kaze_ui::menu::{
+    build_menu_surface, visible_row_cap, MenuAnchor, MenuBarAlign, MenuBuildParams, MenuEntry,
+    MenuNavState, MenuOutcome, MenuToggle,
 };
 
 const SURFACE_ID: &str = "tray:menu";
 const NAMESPACE: &str = "kaze-tray-menu";
-const KEY_ESCAPE: u32 = 0xff1b;
 
-/// Transient System Tray DBusMenu popup extension (`kaze-tray-menu`).
-///
-/// Opens strictly on demand when `SystemEvent::TrayMenuLoaded` arrives (right-click on an SNI
-/// tray icon in the bar), dispatches `ShellAction::TrayMenuClick` on selection, and immediately
-/// drops its Wayland layer surface & SHM `SlotPool` on close.
 pub struct TrayExtension {
     menu: Option<TrayMenuState>,
     cached_spec: Option<SurfaceSpec>,
-    hovered_item: Option<String>,
+    nav: MenuNavState,
+    submenu_stack: Vec<i32>,
 }
 
 impl Default for TrayExtension {
@@ -40,7 +30,8 @@ impl TrayExtension {
         Self {
             menu: None,
             cached_spec: None,
-            hovered_item: None,
+            nav: MenuNavState::default(),
+            submenu_stack: Vec::new(),
         }
     }
 
@@ -51,7 +42,8 @@ impl TrayExtension {
     fn close(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
         if self.menu.take().is_some() {
             self.cached_spec = None;
-            self.hovered_item = None;
+            self.nav.reset();
+            self.submenu_stack.clear();
             ctx.push_action(ShellAction::TrayMenuVisibility(false));
             DirtyFlags::TRAY | DirtyFlags::LAYOUT
         } else {
@@ -59,28 +51,106 @@ impl TrayExtension {
         }
     }
 
-    fn rebuild(&mut self, state: &AppState) {
-        self.cached_spec = self
-            .menu
-            .as_ref()
-            .map(|m| build_tray_menu_surface(state, m, self.hovered_item.as_deref()));
+    fn active_entries(&self) -> Option<(Option<String>, Vec<MenuEntry>)> {
+        let menu = self.menu.as_ref()?;
+        let (title, slice) = resolve_level(menu, &self.submenu_stack);
+        Some((title.map(str::to_string), to_menu_entries(slice)))
     }
 
-    fn set_hover(&mut self, state: &AppState, at: Option<(f32, f32)>) -> DirtyFlags {
-        let next = at.and_then(|(x, y)| {
-            self.cached_spec
-                .as_ref()?
-                .hit_targets
-                .iter()
-                .find(|hit| hit.rect.contains(x, y))
-                .map(|hit| hit.id.as_str())
-        });
-        if next == self.hovered_item.as_deref() {
-            return DirtyFlags::NONE;
+    fn rebuild(&mut self, state: &AppState) {
+        let Some(menu) = self.menu.as_ref() else {
+            self.cached_spec = None;
+            return;
+        };
+        let (title, slice) = resolve_level(menu, &self.submenu_stack);
+        let entries = to_menu_entries(slice);
+        let output_height = active_output_height(state);
+        self.cached_spec = Some(build_menu_surface(
+            state,
+            MenuBuildParams {
+                id: SURFACE_ID,
+                namespace: NAMESPACE,
+                output_name: None,
+                output_height,
+                entries: &entries,
+                header_back: title,
+                nav: &self.nav,
+                anchor: MenuAnchor::Bar {
+                    bar: state.primary_bar_edge(),
+                    align: MenuBarAlign::End,
+                },
+            },
+        ));
+    }
+
+    fn apply_outcome(&mut self, outcome: MenuOutcome, ctx: &mut ShellContext) -> DirtyFlags {
+        match outcome {
+            MenuOutcome::Ignored => DirtyFlags::NONE,
+            MenuOutcome::Redraw => {
+                self.rebuild(ctx.state);
+                DirtyFlags::TRAY
+            }
+            MenuOutcome::Close => self.close(ctx),
+            MenuOutcome::Back => {
+                let prev = self.submenu_stack.pop();
+                self.nav.reset();
+                if let Some(id) = prev {
+                    self.nav.focused = Some(format!("tray:menu-item:{id}"));
+                }
+                self.rebuild(ctx.state);
+                DirtyFlags::TRAY | DirtyFlags::LAYOUT
+            }
+            MenuOutcome::OpenSubmenu(target_id) => {
+                let Some(item_id) = parse_item_id(&target_id) else {
+                    return DirtyFlags::NONE;
+                };
+                let Some(menu) = self.menu.as_ref() else {
+                    return DirtyFlags::NONE;
+                };
+                let (_, slice) = resolve_level(menu, &self.submenu_stack);
+                if slice
+                    .iter()
+                    .any(|it| it.id == item_id && it.enabled && !it.children.is_empty())
+                {
+                    self.submenu_stack.push(item_id);
+                    self.nav.reset();
+                    self.rebuild(ctx.state);
+                    DirtyFlags::TRAY | DirtyFlags::LAYOUT
+                } else {
+                    DirtyFlags::NONE
+                }
+            }
+            MenuOutcome::Activate(target_id) => {
+                let Some(item_id) = parse_item_id(&target_id) else {
+                    return DirtyFlags::NONE;
+                };
+                let Some(menu) = self.menu.as_ref() else {
+                    return DirtyFlags::NONE;
+                };
+                let (_, slice) = resolve_level(menu, &self.submenu_stack);
+                let valid = slice
+                    .iter()
+                    .any(|it| it.id == item_id && it.enabled && !it.separator);
+                if valid {
+                    ctx.push_action(ShellAction::TrayMenuClick {
+                        service: menu.service.clone(),
+                        menu_path: menu.menu_path.clone(),
+                        item_id,
+                    });
+                    return self.close(ctx);
+                }
+                DirtyFlags::NONE
+            }
         }
-        self.hovered_item = next.map(str::to_owned);
-        self.rebuild(state);
-        DirtyFlags::TRAY
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<String> {
+        self.cached_spec
+            .as_ref()?
+            .hit_targets
+            .iter()
+            .find(|hit| hit.rect.contains(x, y))
+            .map(|hit| hit.id.clone())
     }
 }
 
@@ -100,7 +170,8 @@ impl KazeExtension for TrayExtension {
                 if self.menu.replace(menu.clone()).is_none() {
                     ctx.push_action(ShellAction::TrayMenuVisibility(true));
                 }
-                self.hovered_item = None;
+                self.nav.reset();
+                self.submenu_stack.clear();
                 self.rebuild(ctx.state);
                 DirtyFlags::TRAY | DirtyFlags::LAYOUT
             }
@@ -108,50 +179,63 @@ impl KazeExtension for TrayExtension {
             | SystemEvent::PointerMotion { surface_id, x, y }
                 if surface_id == SURFACE_ID =>
             {
-                self.set_hover(ctx.state, Some((*x, *y)))
+                let hit = self.hit_at(*x, *y);
+                if self.nav.hover_at(hit.as_deref()) {
+                    self.rebuild(ctx.state);
+                    DirtyFlags::TRAY
+                } else {
+                    DirtyFlags::NONE
+                }
             }
             SystemEvent::PointerLeave { surface_id } if surface_id == SURFACE_ID => {
-                self.set_hover(ctx.state, None)
+                if self.nav.clear_hover() {
+                    self.rebuild(ctx.state);
+                    DirtyFlags::TRAY
+                } else {
+                    DirtyFlags::NONE
+                }
+            }
+            SystemEvent::PointerScroll {
+                surface_id,
+                delta_y,
+                ..
+            } if surface_id == SURFACE_ID => {
+                let Some((title, entries)) = self.active_entries() else {
+                    return DirtyFlags::NONE;
+                };
+                let output_height = active_output_height(ctx.state);
+                let cap =
+                    visible_row_cap(ctx.state.design.as_ref(), output_height, title.is_some());
+                if self.nav.scroll_by(*delta_y, &entries, cap) {
+                    self.rebuild(ctx.state);
+                    DirtyFlags::TRAY
+                } else {
+                    DirtyFlags::NONE
+                }
             }
             SystemEvent::PointerClick {
                 surface_id,
                 target_id,
                 button,
             } if surface_id == SURFACE_ID => {
-                if *button == PointerButton::Right {
-                    return self.close(ctx);
-                }
-                if *button == PointerButton::Left {
-                    if let Some(id_str) = target_id.strip_prefix("tray:menu-item:") {
-                        if let Ok(item_id) = id_str.parse::<i32>() {
-                            if let Some(ref menu) = self.menu {
-                                let valid = menu
-                                    .items
-                                    .iter()
-                                    .any(|it| it.id == item_id && it.enabled && !it.separator);
-                                if valid {
-                                    ctx.push_action(ShellAction::TrayMenuClick {
-                                        service: menu.service.clone(),
-                                        menu_path: menu.menu_path.clone(),
-                                        item_id,
-                                    });
-                                    return self.close(ctx);
-                                }
-                            }
-                        }
-                    }
-                }
-                DirtyFlags::NONE
+                let Some((title, entries)) = self.active_entries() else {
+                    return DirtyFlags::NONE;
+                };
+                let outcome = self
+                    .nav
+                    .handle_click(target_id, *button, &entries, title.is_some());
+                self.apply_outcome(outcome, ctx)
             }
-            SystemEvent::KeyInput {
-                surface_id,
-                key:
-                    KeyEvent {
-                        keysym: KEY_ESCAPE,
-                        pressed: true,
-                        ..
-                    },
-            } if surface_id == SURFACE_ID => self.close(ctx),
+            SystemEvent::KeyInput { surface_id, key } if surface_id == SURFACE_ID => {
+                let Some((title, entries)) = self.active_entries() else {
+                    return DirtyFlags::NONE;
+                };
+                let output_height = active_output_height(ctx.state);
+                let cap =
+                    visible_row_cap(ctx.state.design.as_ref(), output_height, title.is_some());
+                let outcome = self.nav.handle_key(key, &entries, title.is_some(), cap);
+                self.apply_outcome(outcome, ctx)
+            }
             SystemEvent::SurfaceClosed { surface_id }
             | SystemEvent::KeyboardFocusLost { surface_id }
                 if surface_id == SURFACE_ID =>
@@ -167,7 +251,7 @@ impl KazeExtension for TrayExtension {
             {
                 self.close(ctx)
             }
-            SystemEvent::LockWorkerCommitted => self.close(ctx),
+            SystemEvent::LockWorkerCommitted | SystemEvent::SessionLockRequested => self.close(ctx),
             SystemEvent::ConfigReloaded
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::LayoutPresetChanged(_) => {
@@ -243,182 +327,96 @@ impl KazeExtension for TrayExtension {
     }
 }
 
-fn build_tray_menu_surface(
-    state: &AppState,
-    menu: &TrayMenuState,
-    hovered_item: Option<&str>,
-) -> SurfaceSpec {
-    let tokens = &state.design;
-    let menu_metrics = tokens.components.metrics(ComponentId::ContextMenu);
-    let row_metrics = tokens.components.metrics(ComponentId::ListRow);
-    let row_height = row_metrics.height.0;
-    let row_gap = MENU_ROW_GAP.0;
-    let icon_gap = tokens.geometry.item_gap.0;
-    let sep_pad = 4.0;
-    let sep_inset = menu_metrics.pad_x.0 + row_metrics.pad_x.0;
-    let width = menu
-        .items
+fn active_output_height(state: &AppState) -> u32 {
+    if let Some(mon) = state.focused_monitor.as_deref() {
+        if let Some(out) = state.outputs.get(mon) {
+            return out.height.max(0) as u32;
+        }
+    }
+    state
+        .outputs
+        .values()
+        .next()
+        .map(|o| o.height.max(0) as u32)
+        .unwrap_or(1080)
+}
+
+fn parse_item_id(target_id: &str) -> Option<i32> {
+    target_id
+        .strip_prefix("tray:menu-item:")?
+        .parse::<i32>()
+        .ok()
+}
+
+fn resolve_level<'a>(
+    menu: &'a TrayMenuState,
+    stack: &[i32],
+) -> (Option<&'a str>, &'a [TrayMenuEntry]) {
+    let mut title = None;
+    let mut slice = menu.items.as_slice();
+    for &id in stack {
+        let Some(next) = slice
+            .iter()
+            .find(|item| item.id == id && !item.children.is_empty())
+        else {
+            break;
+        };
+        title = Some(next.label.as_str());
+        slice = next.children.as_slice();
+    }
+    (title, slice)
+}
+
+fn to_menu_entries(items: &[TrayMenuEntry]) -> Vec<MenuEntry> {
+    items
         .iter()
-        .take(18)
-        .map(|item| item.label.chars().count())
-        .max()
-        .map_or(menu_metrics.min_width.0, |len| {
-            let label = tokens.typography.style(TypeRole::LabelMd);
-            let check = tokens.icons.style(IconSize::Px12).slot.0;
-            len.min(32) as f32 * label.size_px.0 * 0.6 * state.effective_font_scale
-                + check
-                + icon_gap
-                + row_metrics.pad_x.0 * 2.0
-                + menu_metrics.pad_x.0 * 2.0
-        })
-        .clamp(menu_metrics.min_width.0, 360.0);
-    let mut commands = Vec::with_capacity(menu.items.len() * 3 + 2);
-    let mut hit_targets = Vec::with_capacity(menu.items.len());
-    let mut y = menu_metrics.pad_y.0;
-    let mut has_item = false;
-
-    for item in menu.items.iter().take(18) {
-        if item.separator {
-            if has_item {
-                y -= row_gap;
+        .map(|item| {
+            if item.separator {
+                return MenuEntry::Separator;
             }
-            draw_hairline(
-                &mut commands,
-                Rect::new(
-                    sep_inset,
-                    y + sep_pad,
-                    (width - sep_inset * 2.0).max(1.0),
-                    0.0,
-                ),
-                false,
-                tokens.color(ColorRole::Border(BorderRole::Divider)),
-            );
-            y += sep_pad * 2.0;
-            has_item = false;
-            continue;
-        }
-        let rect = Rect::new(
-            menu_metrics.pad_x.0,
-            y,
-            width - menu_metrics.pad_x.0 * 2.0,
-            row_height,
-        );
-        let id = format!("tray:menu-item:{}", item.id);
-        let control = ControlState {
-            hovered: hovered_item == Some(id.as_str()),
-            selected: item.toggle_state == 1,
-            disabled: !item.enabled,
-            ..ControlState::default()
-        };
-        let layout = draw_list_row(
-            &mut commands,
-            tokens,
-            Control::new(rect, BackgroundRole::Popover).with_state(control),
-            Content::default(),
-        );
-        if let Some(hit) = layout.hit_target(id) {
-            hit_targets.push(hit);
-        }
-        let fill = tokens.tonal_background(BackgroundRole::Popover, control, AccentRole::Accent);
-        let role = ColorRole::Foreground(if item.enabled {
-            ForegroundRole::Primary
-        } else {
-            ForegroundRole::Disabled
-        });
-        let ink = if item.enabled {
-            tokens.foreground_for(role, fill, TEXT_CONTRAST)
-        } else {
-            tokens.color(role)
-        };
-        let mut label_rect = layout.content;
-        if item.toggle_state == 1 {
-            let side = tokens.icons.style(IconSize::Px12).slot.0;
-            let check = Rect::new(
-                label_rect.x,
-                label_rect.y + (label_rect.h - side) * 0.5,
-                side,
-                side,
-            );
-            draw_icon(
-                &mut commands,
-                check,
-                IconKind::Check,
-                if item.enabled {
-                    tokens.foreground_for(
-                        ColorRole::Accent(AccentRole::Accent, AccentPart::Mark),
-                        fill,
-                        MARK_CONTRAST,
-                    )
-                } else {
-                    ink
-                },
-                false,
-                None,
-            );
-            label_rect.x += side + icon_gap;
-            label_rect.w = (label_rect.w - side - icon_gap).max(0.0);
-        }
-        draw_text(
-            &mut commands,
-            tokens,
-            label_rect,
-            &item.label,
-            ink,
-            TypeRole::LabelMd,
-            TextAlign::Left,
-            1,
-        );
-        y += row_height + row_gap;
-        has_item = true;
-    }
-    if has_item {
-        y -= row_gap;
-    }
-    y += menu_metrics.pad_y.0;
-
-    let (anchor, margin) = bar_anchored_placement(
-        state.primary_bar_edge(),
-        BarPopoverAlign::End,
-        POPOVER_GAP,
-        EDGE_MARGIN,
-    );
-    let height = y.max(menu_metrics.height.0).ceil() as u32;
-    let mut frame = Vec::with_capacity(1);
-    draw_popover(
-        &mut frame,
-        tokens,
-        Rect::new(0.0, 0.0, width, height as f32),
-    );
-    commands.splice(0..0, frame);
-
-    SurfaceSpec {
-        id: SURFACE_ID.to_string(),
-        namespace: NAMESPACE.to_string(),
-        output: None,
-        layer: Layer::Overlay,
-        keyboard_interactivity: KeyboardMode::Exclusive,
-        anchor,
-        exclusive_zone: 0,
-        width: width.ceil() as u32,
-        height,
-        margin,
-        corner_radius: menu_metrics.radius.0,
-        background: Color::TRANSPARENT,
-        border_color: Color::TRANSPARENT,
-        border_width: 0.0,
-        commands,
-        hit_targets,
-        animating: false,
-        input_regions: None,
-        ime_cursor_rect: None,
-        track_pointer_motion: true,
-    }
+            let toggle = match item.toggle_type {
+                TrayMenuToggle::Check => MenuToggle::Check(item.toggle_state == 1),
+                TrayMenuToggle::Radio => MenuToggle::Radio(item.toggle_state == 1),
+                TrayMenuToggle::None => {
+                    if item.toggle_state == 1 {
+                        MenuToggle::Check(true)
+                    } else {
+                        MenuToggle::None
+                    }
+                }
+            };
+            let icon = (!item.icon_name.is_empty())
+                .then(|| system_icon_kind(&item.icon_name))
+                .flatten();
+            MenuEntry::Action {
+                id: format!("tray:menu-item:{}", item.id),
+                label: item.label.clone(),
+                icon,
+                shortcut: item.shortcut.clone(),
+                toggle,
+                danger: false,
+                enabled: item.enabled,
+                has_submenu: !item.children.is_empty(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kaze_core::{Config, TrayMenuEntry};
+    use kaze_core::design::{ComponentId, EDGE_MARGIN, POPOVER_GAP};
+    use kaze_core::{Anchor, Config, KeyEvent, KeyModifiers, LayoutPreset, PointerButton};
+    use kaze_ui::menu::BACK_TARGET_ID;
+
+    fn key(keysym: u32) -> KeyEvent {
+        KeyEvent {
+            keysym,
+            utf8: None,
+            modifiers: KeyModifiers::default(),
+            pressed: true,
+        }
+    }
 
     #[test]
     fn opens_on_menu_loaded_dispatches_click_and_frees_surface() {
@@ -436,6 +434,7 @@ mod tests {
                     enabled: true,
                     separator: false,
                     toggle_state: -1,
+                    ..TrayMenuEntry::default()
                 },
                 TrayMenuEntry {
                     id: 2,
@@ -443,6 +442,7 @@ mod tests {
                     enabled: false,
                     separator: true,
                     toggle_state: -1,
+                    ..TrayMenuEntry::default()
                 },
                 TrayMenuEntry {
                     id: 3,
@@ -450,6 +450,7 @@ mod tests {
                     enabled: true,
                     separator: false,
                     toggle_state: -1,
+                    ..TrayMenuEntry::default()
                 },
             ],
         };
@@ -497,10 +498,134 @@ mod tests {
     }
 
     #[test]
-    fn tray_menu_margin_stays_close_to_bar_on_all_presets() {
-        use kaze_core::design::{EDGE_MARGIN, POPOVER_GAP};
-        use kaze_core::{Anchor, LayoutPreset};
+    fn submenu_drill_down_and_back_reuse_single_surface() {
+        let mut state = AppState::new(Config::default());
+        let mut ext = TrayExtension::new();
+        let menu = TrayMenuState {
+            service: ":1.55".into(),
+            menu_path: "/MenuBar".into(),
+            items: vec![
+                TrayMenuEntry {
+                    id: 10,
+                    label: "Profile".into(),
+                    enabled: true,
+                    children: vec![
+                        TrayMenuEntry {
+                            id: 11,
+                            label: "Balanced".into(),
+                            enabled: true,
+                            toggle_type: TrayMenuToggle::Radio,
+                            toggle_state: 1,
+                            ..TrayMenuEntry::default()
+                        },
+                        TrayMenuEntry {
+                            id: 12,
+                            label: "Performance".into(),
+                            enabled: true,
+                            toggle_type: TrayMenuToggle::Radio,
+                            toggle_state: 0,
+                            ..TrayMenuEntry::default()
+                        },
+                    ],
+                    ..TrayMenuEntry::default()
+                },
+                TrayMenuEntry {
+                    id: 20,
+                    label: "Quit".into(),
+                    enabled: true,
+                    icon_name: "application-exit".into(),
+                    shortcut: Some("Ctrl+Q".into()),
+                    ..TrayMenuEntry::default()
+                },
+            ],
+        };
 
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(&SystemEvent::TrayMenuLoaded(menu), &mut ctx);
+        }
+        assert_eq!(ext.surfaces().len(), 1);
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: SURFACE_ID.into(),
+                    key: key(0xff54),
+                },
+                &mut ctx,
+            );
+            ext.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: SURFACE_ID.into(),
+                    key: key(0xff53),
+                },
+                &mut ctx,
+            );
+            assert!(ctx.actions.is_empty());
+        }
+        let sub_specs = ext.surfaces();
+        assert_eq!(sub_specs.len(), 1);
+        assert!(sub_specs[0]
+            .hit_targets
+            .iter()
+            .any(|h| h.id == BACK_TARGET_ID));
+        assert!(sub_specs[0]
+            .hit_targets
+            .iter()
+            .any(|h| h.id == "tray:menu-item:12"));
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(
+                &SystemEvent::KeyInput {
+                    surface_id: SURFACE_ID.into(),
+                    key: key(0xff51),
+                },
+                &mut ctx,
+            );
+        }
+        let back_specs = ext.surfaces();
+        assert_eq!(back_specs.len(), 1);
+        assert!(!back_specs[0]
+            .hit_targets
+            .iter()
+            .any(|h| h.id == BACK_TARGET_ID));
+
+        {
+            let mut ctx = ShellContext::new(&mut state);
+            ext.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: SURFACE_ID.into(),
+                    target_id: "tray:menu-item:10".into(),
+                    button: PointerButton::Left,
+                },
+                &mut ctx,
+            );
+            ext.on_event(
+                &SystemEvent::PointerClick {
+                    surface_id: SURFACE_ID.into(),
+                    target_id: "tray:menu-item:12".into(),
+                    button: PointerButton::Left,
+                },
+                &mut ctx,
+            );
+            assert_eq!(
+                ctx.actions,
+                [
+                    ShellAction::TrayMenuClick {
+                        service: ":1.55".into(),
+                        menu_path: "/MenuBar".into(),
+                        item_id: 12,
+                    },
+                    ShellAction::TrayMenuVisibility(false),
+                ]
+            );
+        }
+        assert!(ext.surfaces().is_empty());
+    }
+
+    #[test]
+    fn tray_menu_margin_stays_close_to_bar_on_all_presets() {
         let menu = TrayMenuState {
             service: ":1.99".into(),
             menu_path: "/MenuBar".into(),
@@ -510,6 +635,7 @@ mod tests {
                 enabled: true,
                 separator: false,
                 toggle_state: -1,
+                ..TrayMenuEntry::default()
             }],
         };
         for (preset, expected_anchor, expected_perp) in [

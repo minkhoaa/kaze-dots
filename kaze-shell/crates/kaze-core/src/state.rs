@@ -347,13 +347,27 @@ pub struct TrayItem {
     pub icon_rgba: Option<Arc<[u8]>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayMenuToggle {
+    #[default]
+    None,
+    Check,
+    Radio,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TrayMenuEntry {
     pub id: i32,
     pub label: String,
     pub enabled: bool,
     pub separator: bool,
     pub toggle_state: i32,
+    pub toggle_type: TrayMenuToggle,
+    pub icon_name: String,
+    pub shortcut: Option<String>,
+    pub children: Vec<TrayMenuEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

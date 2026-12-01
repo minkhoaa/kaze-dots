@@ -397,6 +397,10 @@ def _case_n06(ctx: SuiteContext) -> None:
             raise AssertionError("Session Menu shortcut [P] did not enter visual step-2 confirmation prompt")
 
         ctx.input.key("esc")
+        time.sleep(0.2)
+        if not find_layers(ctx, "session", "power"):
+            raise AssertionError("First Esc while armed closed Session Menu instead of cancelling confirmation")
+        ctx.input.key("esc")
         wait_until(lambda: not find_layers(ctx, "session", "power"), timeout=3.0, desc="session menu esc close")
         time.sleep(0.3)
         ok, msg = ctx.proc.check_memfd_stable(m0, ctx.proc.proc_metrics(iso_pid), max_delta=1)

@@ -61,8 +61,8 @@ pub use state::{
     NetworkKind, NetworkState, NotificationAction, NotificationItem, NotificationUrgency,
     OutputInfo, PowerCapabilities, PowerProfileState, PrivacyState, RecordActivity,
     ScreenTimeAppUsage, ScreenTimeState, SysmonState, ThemeMode, TrayItem, TrayMenuEntry,
-    TrayMenuState, UserAccountState, VpnInfo, WeatherDaily, WeatherHourly, WeatherState,
-    WifiApInfo, WorkspaceState,
+    TrayMenuState, TrayMenuToggle, UserAccountState, VpnInfo, WeatherDaily, WeatherHourly,
+    WeatherState, WifiApInfo, WorkspaceState,
 };
 pub use surface::{
     Anchor, Color, CornerPos, CornerRadii, EdgeInsets, FontWeight, HitTarget, IconKind,
