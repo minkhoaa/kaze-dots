@@ -6,13 +6,19 @@ pub mod editor;
 use color_picker::{format_color, ColorFormat};
 use editor::{default_screenshot_path, AnnotationCanvas, ToolKind};
 use kaze_core::compositor::CompositorKind;
+use kaze_core::design::{
+    BackgroundRole, CaptureRole, ColorRole, ControlState, DesignTokens, ElevationLevel,
+    ForegroundRole, TypeRole, FOCUS_LINE, HAIRLINE,
+};
 use kaze_core::surface::PICKER_CURSOR_GUARD_PREFIX;
 use kaze_core::text_input::{TextInputOutcome, TextInputState};
 use kaze_core::{
-    t, Anchor, AppState, CapturedOutputFrame, Color, DirtyFlags, EdgeInsets, HitTarget, I18nKey,
-    IpcResult, KazeExtension, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction,
-    ShellContext, SurfaceSpec, SystemEvent, TextAlign, WindowGeometry,
+    t, Anchor, AppState, CapturedOutputFrame, Color, CornerRadii, DirtyFlags, EdgeInsets,
+    HitTarget, I18nKey, IconKind, IpcResult, KazeExtension, KeyboardMode, Layer, PaintCmd,
+    PointerButton, Rect, ShellAction, ShellContext, SurfaceSpec, SystemEvent, TextAlign,
+    WindowGeometry,
 };
+use kaze_ui::primitives::{self as paint, Button, Content, Control, Input};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +26,17 @@ use std::sync::Arc;
 const SURFACE_REGION: &str = "capture:region";
 const SURFACE_EDITOR: &str = "capture:editor";
 const PICKER_PREFIX: &str = "picker:output:";
+const LOUPE_INSET: f32 = 8.0;
+const LOUPE_GAP: f32 = 8.0;
+const LOUPE_SWATCH: f32 = 24.0;
+const LOUPE_HEIGHT: f32 = 40.0;
+const EDITOR_INSET: f32 = 8.0;
+const EDITOR_GAP: f32 = 4.0;
+const EDITOR_TOOL_SIZE: f32 = 32.0;
+const EDITOR_ACTION_SIZE: f32 = 64.0;
+const EDITOR_FOOTER_HEIGHT: u32 = 24;
+const EDITOR_MIN_IMAGE_HEIGHT: u32 = 32;
+const EDITOR_ACTION_COUNT: usize = 7;
 const PICKER_CURSOR_TIMEOUT: &str = "capture:picker-cursor-timeout";
 
 const KEY_ESCAPE: u32 = 0xff1b;
@@ -458,11 +475,8 @@ impl CaptureExtension {
 
     fn rebuild(&mut self, state: &AppState) {
         self.cached_specs.clear();
-        let colors = state.palette.for_mode(state.theme_mode);
-        let accent = colors.primary_color();
-        let fg = colors.on_surface_color();
-        let surface_bg = colors.surface_color().with_opacity(0.94);
-        let border = colors.surface_variant_color();
+        let design = &state.design;
+        let fg = design.color(ColorRole::Foreground(ForegroundRole::Primary));
 
         match &self.ui {
             ActiveCaptureUi::None => {}
@@ -497,14 +511,6 @@ impl CaptureExtension {
                     height: frame.pixel_h,
                     rgba_premul: Arc::clone(preview),
                 });
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(0.0, 0.0, lw, lh),
-                    radius: 0.0,
-                    fill: Some(Color::rgba(0, 0, 0, 88)),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-
                 let active_rect = if let Some((sx, sy)) = *drag_start {
                     let rx = sx.min(cursor.0);
                     let ry = sy.min(cursor.1);
@@ -524,67 +530,55 @@ impl CaptureExtension {
                     None
                 };
 
-                if let Some((rx, ry, rw, rh)) = active_rect {
-                    commands.push(PaintCmd::RoundedRect {
-                        rect: Rect::new(rx, ry, rw, rh),
-                        radius: 2.0,
-                        fill: Some(Color::rgba(255, 255, 255, 18)),
-                        stroke: Some(accent),
-                        stroke_width: 2.0,
-                    });
-                    let dim_label = format!("{}x{}", rw.round() as i32, rh.round() as i32);
-                    commands.push(PaintCmd::RoundedRect {
-                        rect: Rect::new(rx, (ry - 28.0).max(4.0), 110.0, 24.0),
-                        radius: 6.0,
-                        fill: Some(surface_bg),
-                        stroke: Some(accent),
-                        stroke_width: 1.0,
-                    });
-                    commands.push(PaintCmd::Text {
-                        rect: Rect::new(rx, (ry - 28.0).max(4.0), 110.0, 24.0),
-                        text: dim_label,
-                        color: fg,
-                        size: 12.0,
-                        bold: true,
-                        align: TextAlign::Center,
-                    });
+                let screen = Rect::new(0.0, 0.0, lw, lh);
+                let selection = active_rect.map(|(x, y, w, h)| Rect::new(x, y, w, h));
+                draw_crop_scrim(&mut commands, design, screen, selection);
+                let hint_w = 340.0_f32.min(lw);
+                let hint_rect = Rect::new((lw - hint_w) * 0.5, 14.0, hint_w, 26.0);
+                paint::draw_popover(&mut commands, design, hint_rect);
+                paint::draw_text(
+                    &mut commands,
+                    design,
+                    hint_rect,
+                    t(I18nKey::CaptureHint),
+                    fg,
+                    TypeRole::Caption,
+                    TextAlign::Center,
+                    1,
+                );
+                if let Some(rect) = selection {
+                    draw_selection_outline(&mut commands, design, rect);
+                    let label = format!("{}x{}", rect.w.round() as i32, rect.h.round() as i32);
+                    let label_width = 110.0_f32.min(lw);
+                    let label_rect = Rect::new(
+                        rect.x.clamp(0.0, lw - label_width),
+                        (rect.y - 28.0).clamp(0.0, (lh - 24.0).max(0.0)),
+                        label_width,
+                        24.0,
+                    );
+                    paint::draw_popover(&mut commands, design, label_rect);
+                    paint::draw_text(
+                        &mut commands,
+                        design,
+                        label_rect,
+                        label,
+                        fg,
+                        TypeRole::MonoTabular,
+                        TextAlign::Center,
+                        1,
+                    );
                 }
 
-                // Pixel loupe near cursor
-                let px = Self::sample_pixel_in_frame(frame, cursor.0, cursor.1);
-                let lx = (cursor.0 + 18.0).min(lw - 148.0);
-                let ly = (cursor.1 + 18.0).min(lh - 42.0);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(lx, ly, 140.0, 32.0),
-                    radius: 8.0,
-                    fill: Some(surface_bg),
-                    stroke: Some(border),
-                    stroke_width: 1.0,
-                });
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(lx + 6.0, ly + 6.0, 20.0, 20.0),
-                    radius: 4.0,
-                    fill: Some(Color::rgba(px[0], px[1], px[2], 255)),
-                    stroke: Some(fg),
-                    stroke_width: 1.0,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: Rect::new(lx + 32.0, ly + 4.0, 102.0, 24.0),
-                    text: format!("#{:02X}{:02X}{:02X}", px[0], px[1], px[2]),
-                    color: fg,
-                    size: 12.0,
-                    bold: true,
-                    align: TextAlign::Left,
-                });
-
-                commands.push(PaintCmd::Text {
-                    rect: Rect::new(0.0, 14.0, lw, 26.0),
-                    text: t(I18nKey::CaptureHint).to_string(),
-                    color: fg,
-                    size: 13.0,
-                    bold: true,
-                    align: TextAlign::Center,
-                });
+                let [r, g, b, _] = Self::sample_pixel_in_frame(frame, cursor.0, cursor.1);
+                draw_loupe(
+                    &mut commands,
+                    design,
+                    screen,
+                    *cursor,
+                    Color::rgba(r, g, b, 255),
+                    format_color(r, g, b, ColorFormat::Hex),
+                    140.0,
+                );
 
                 self.cached_specs.push(SurfaceSpec {
                     id: SURFACE_REGION.into(),
@@ -598,7 +592,7 @@ impl CaptureExtension {
                     height: h,
                     margin: EdgeInsets::default(),
                     corner_radius: 0.0,
-                    background: Color::rgba(0, 0, 0, 255),
+                    background: design.color(ColorRole::Capture(CaptureRole::Chrome)),
                     border_color: Color::TRANSPARENT,
                     border_width: 0.0,
                     commands,
@@ -632,32 +626,15 @@ impl CaptureExtension {
                         .filter(|(name, ..)| name == &frame.output_name)
                     {
                         let [r, g, b, _] = Self::sample_pixel_in_frame(frame, *x, *y);
-                        let lx = (x + 16.0).min(lw - 250.0).max(0.0);
-                        let ly = (y + 16.0).min(lh - 52.0).max(0.0);
-                        commands.extend([
-                            PaintCmd::RoundedRect {
-                                rect: Rect::new(lx, ly, 240.0, 42.0),
-                                radius: 10.0,
-                                fill: Some(surface_bg),
-                                stroke: Some(accent),
-                                stroke_width: 1.5,
-                            },
-                            PaintCmd::RoundedRect {
-                                rect: Rect::new(lx + 8.0, ly + 8.0, 26.0, 26.0),
-                                radius: 6.0,
-                                fill: Some(Color::rgba(r, g, b, 255)),
-                                stroke: Some(fg),
-                                stroke_width: 1.0,
-                            },
-                            PaintCmd::Text {
-                                rect: Rect::new(lx + 42.0, ly + 8.0, 192.0, 26.0),
-                                text: format_color(r, g, b, *format),
-                                color: fg,
-                                size: 12.5,
-                                bold: true,
-                                align: TextAlign::Left,
-                            },
-                        ]);
+                        draw_loupe(
+                            &mut commands,
+                            design,
+                            Rect::new(0.0, 0.0, lw, lh),
+                            (*x, *y),
+                            Color::rgba(r, g, b, 255),
+                            format_color(r, g, b, *format),
+                            240.0,
+                        );
                     }
                     self.cached_specs.push(SurfaceSpec {
                         width: w,
@@ -691,84 +668,85 @@ impl CaptureExtension {
                 let mut commands = Vec::new();
                 let mut hit_targets = Vec::new();
 
-                // Top toolbar
-                let bar_y = 10.0;
-                let mut tx = 14.0;
+                let toolbar = EditorToolbar::new(win_w);
+                let outer = Rect::new(0.0, 0.0, fw, fh);
+                paint::draw_panel(
+                    &mut commands,
+                    design,
+                    outer,
+                    design.geometry.panel_radius.0,
+                    ElevationLevel::Level3,
+                );
+                paint::draw_popover(
+                    &mut commands,
+                    design,
+                    Rect::new(
+                        EDITOR_INSET,
+                        EDITOR_INSET,
+                        fw - 2.0 * EDITOR_INSET,
+                        toolbar.height - EDITOR_INSET,
+                    ),
+                );
                 for (idx, tk) in ToolKind::ALL.iter().enumerate() {
-                    let bw = ((fw - 28.0) / ToolKind::ALL.len() as f32 - 4.0).min(74.0);
-                    let rect = Rect::new(tx, bar_y, bw, 28.0);
-                    let active = *tk == *tool;
-                    commands.push(PaintCmd::RoundedRect {
-                        rect,
-                        radius: 6.0,
-                        fill: Some(if active {
-                            accent
-                        } else {
-                            colors.surface_container_color()
-                        }),
-                        stroke: None,
-                        stroke_width: 0.0,
-                    });
-                    commands.push(PaintCmd::Text {
-                        rect,
-                        text: tk.label().to_string(),
-                        color: if active {
-                            colors.on_primary_color()
-                        } else {
-                            fg
+                    let rect = toolbar.tool_rect(idx);
+                    let control =
+                        Control::new(rect, BackgroundRole::Popover).with_state(ControlState {
+                            selected: *tk == *tool,
+                            ..ControlState::default()
+                        });
+                    let layout = paint::draw_button(
+                        &mut commands,
+                        design,
+                        control,
+                        toolbar.icon_button(),
+                        Content {
+                            text: "",
+                            icon: Some(tool_icon(*tk)),
                         },
-                        size: 11.0,
-                        bold: active,
-                        align: TextAlign::Center,
-                    });
-                    hit_targets.push(HitTarget {
-                        rect,
-                        id: format!("capture:tool:{idx}"),
-                    });
-                    tx += bw + 4.0;
+                    );
+                    hit_targets.extend(layout.hit_target(format!("capture:tool:{idx}")));
                 }
 
                 let action_btns = [
                     (
                         "capture:backdrop",
-                        if canvas.backdrop_enabled {
-                            "Pad*"
-                        } else {
-                            "Pad"
-                        },
+                        "Pad",
+                        IconKind::FitScreen,
+                        canvas.backdrop_enabled,
                     ),
-                    ("capture:fill", if *opaque_fill { "Fill*" } else { "Fill" }),
-                    ("capture:undo", "Undo"),
-                    ("capture:redo", "Redo"),
-                    ("capture:copy", "Copy"),
-                    ("capture:save", "Save"),
-                    ("capture:close", "Close"),
+                    ("capture:fill", "Fill", IconKind::PaintBucket, *opaque_fill),
+                    ("capture:undo", "Undo", IconKind::Undo, false),
+                    ("capture:redo", "Redo", IconKind::Redo, false),
+                    ("capture:copy", "Copy", IconKind::ContentCopy, false),
+                    ("capture:save", "Save", IconKind::Save, false),
+                    ("capture:close", "Close", IconKind::Close, false),
                 ];
-                let mut bx = fw - 14.0;
-                let bw = ((fw - 28.0) / action_btns.len() as f32 - 4.0).min(58.0);
-                for (id, label) in action_btns.iter().rev() {
-                    bx -= bw;
-                    let rect = Rect::new(bx, 42.0, bw, 28.0);
-                    commands.push(PaintCmd::RoundedRect {
-                        rect,
-                        radius: 6.0,
-                        fill: Some(colors.surface_container_color()),
-                        stroke: Some(border),
-                        stroke_width: 1.0,
-                    });
-                    commands.push(PaintCmd::Text {
-                        rect,
-                        text: (*label).to_string(),
-                        color: fg,
-                        size: 11.0,
-                        bold: true,
-                        align: TextAlign::Center,
-                    });
-                    hit_targets.push(HitTarget {
-                        rect,
-                        id: (*id).to_string(),
-                    });
-                    bx -= 4.0;
+                for (idx, (id, label, icon, selected)) in action_btns.into_iter().enumerate() {
+                    let control = Control::new(toolbar.action_rect(idx), BackgroundRole::Popover)
+                        .with_state(ControlState {
+                            selected,
+                            ..ControlState::default()
+                        });
+                    let (button, content) = if toolbar.action_labels {
+                        (
+                            Button::Secondary,
+                            Content {
+                                text: label,
+                                icon: None,
+                            },
+                        )
+                    } else {
+                        (
+                            toolbar.icon_button(),
+                            Content {
+                                text: "",
+                                icon: Some(icon),
+                            },
+                        )
+                    };
+                    let layout =
+                        paint::draw_button(&mut commands, design, control, button, content);
+                    hit_targets.extend(layout.hit_target(id));
                 }
 
                 commands.push(PaintCmd::Image {
@@ -787,43 +765,64 @@ impl CaptureExtension {
                     let ry = sy.min(cursor.1);
                     let rw = (cursor.0 - sx).abs().max(2.0);
                     let rh = (cursor.1 - sy).abs().max(2.0);
-                    let sw = SWATCH_COLORS[*color_idx % SWATCH_COLORS.len()];
-                    commands.push(PaintCmd::RoundedRect {
-                        rect: Rect::new(rx, ry, rw, rh),
-                        radius: 2.0,
-                        fill: None,
-                        stroke: Some(Color::rgba(sw[0], sw[1], sw[2], 220)),
-                        stroke_width: 2.0,
-                    });
+                    draw_selection_outline(&mut commands, design, Rect::new(rx, ry, rw, rh));
                 }
 
                 if let Some((tx_pos, ty_pos, ref ti)) = *text_editing {
-                    commands.push(PaintCmd::TextInputField {
-                        rect: Rect::new(tx_pos, ty_pos, 260.0, 32.0),
-                        text: ti.text.clone(),
-                        preedit: ti.preedit.clone(),
-                        cursor_byte: ti.cursor,
-                        selection: ti.selection_range(),
-                        placeholder: "Type annotation...".into(),
-                        password_mode: false,
-                        color: fg,
-                        preedit_color: accent,
-                        selection_color: colors.surface_container_color(),
-                        placeholder_color: colors.on_surface_variant_color(),
-                        size: 14.0,
-                    });
+                    let rect = Rect::new(
+                        tx_pos.clamp(0.0, (fw - 260.0).max(0.0)),
+                        ty_pos.clamp(0.0, (fh - 32.0).max(0.0)),
+                        fw.min(260.0),
+                        fh.min(32.0),
+                    );
+                    let control =
+                        Control::new(rect, BackgroundRole::Modal).with_state(ControlState {
+                            keyboard_focus: true,
+                            ..ControlState::default()
+                        });
+                    paint::draw_input(
+                        &mut commands,
+                        design,
+                        control,
+                        Input {
+                            text: &ti.text,
+                            preedit: &ti.preedit,
+                            cursor_byte: ti.cursor,
+                            selection: ti.selection_range(),
+                            placeholder: "Type annotation...",
+                            password: false,
+                            error: false,
+                        },
+                    );
                 }
 
-                if let Some(ref msg) = *status {
-                    commands.push(PaintCmd::Text {
-                        rect: Rect::new(14.0, fh - 18.0, fw - 28.0, 16.0),
-                        text: msg.clone(),
-                        color: accent,
-                        size: 11.0,
-                        bold: true,
-                        align: TextAlign::Left,
-                    });
-                }
+                let footer_y = fh - EDITOR_FOOTER_HEIGHT as f32;
+                let [r, g, b, a] = SWATCH_COLORS[*color_idx % SWATCH_COLORS.len()];
+                paint::draw_swatch(
+                    &mut commands,
+                    design,
+                    Rect::new(EDITOR_INSET, footer_y + 4.0, 16.0, 16.0),
+                    Color::rgba(r, g, b, a),
+                );
+                let footer = status.as_deref().map_or_else(
+                    || tool.label().into(),
+                    |message| format!("{}  |  {message}", tool.label()),
+                );
+                paint::draw_text(
+                    &mut commands,
+                    design,
+                    Rect::new(
+                        EDITOR_INSET + 24.0,
+                        footer_y,
+                        fw - 2.0 * EDITOR_INSET - 24.0,
+                        EDITOR_FOOTER_HEIGHT as f32,
+                    ),
+                    footer,
+                    design.color(ColorRole::Foreground(ForegroundRole::Primary)),
+                    TypeRole::Caption,
+                    TextAlign::Left,
+                    1,
+                );
 
                 self.cached_specs.push(SurfaceSpec {
                     id: SURFACE_EDITOR.into(),
@@ -840,10 +839,10 @@ impl CaptureExtension {
                     width: win_w,
                     height: win_h,
                     margin: EdgeInsets::default(),
-                    corner_radius: 12.0,
-                    background: surface_bg,
-                    border_color: border,
-                    border_width: 1.5,
+                    corner_radius: 0.0,
+                    background: Color::TRANSPARENT,
+                    border_color: Color::TRANSPARENT,
+                    border_width: 0.0,
                     commands,
                     hit_targets,
                     animating: false,
@@ -856,6 +855,195 @@ impl CaptureExtension {
     }
 }
 
+fn draw_crop_scrim(
+    commands: &mut Vec<PaintCmd>,
+    design: &DesignTokens,
+    bounds: Rect,
+    selection: Option<Rect>,
+) {
+    let scrim = design.color(ColorRole::Capture(CaptureRole::CropScrim));
+    let pieces = if let Some(rect) = selection {
+        let left = rect.x.clamp(0.0, bounds.w);
+        let top = rect.y.clamp(0.0, bounds.h);
+        let right = (rect.x + rect.w).clamp(left, bounds.w);
+        let bottom = (rect.y + rect.h).clamp(top, bounds.h);
+        [
+            Rect::new(0.0, 0.0, bounds.w, top),
+            Rect::new(0.0, bottom, bounds.w, bounds.h - bottom),
+            Rect::new(0.0, top, left, bottom - top),
+            Rect::new(right, top, bounds.w - right, bottom - top),
+        ]
+    } else {
+        [bounds, Rect::default(), Rect::default(), Rect::default()]
+    };
+    for rect in pieces
+        .into_iter()
+        .filter(|rect| rect.w > 0.0 && rect.h > 0.0)
+    {
+        paint::draw_frame(
+            commands,
+            rect,
+            CornerRadii::default(),
+            scrim,
+            Color::TRANSPARENT,
+            0,
+            Color::TRANSPARENT,
+        );
+    }
+}
+
+fn draw_selection_outline(commands: &mut Vec<PaintCmd>, design: &DesignTokens, rect: Rect) {
+    paint::draw_frame(
+        commands,
+        rect,
+        CornerRadii::default(),
+        design.color(ColorRole::Capture(CaptureRole::SelectionFill)),
+        design.color(ColorRole::Foreground(ForegroundRole::OnDark)),
+        FOCUS_LINE.0,
+        Color::TRANSPARENT,
+    );
+    paint::draw_frame(
+        commands,
+        rect,
+        CornerRadii::default(),
+        Color::TRANSPARENT,
+        design.color(ColorRole::Foreground(ForegroundRole::OnLight)),
+        HAIRLINE.0,
+        Color::TRANSPARENT,
+    );
+}
+
+fn draw_loupe(
+    commands: &mut Vec<PaintCmd>,
+    design: &DesignTokens,
+    screen: Rect,
+    cursor: (f32, f32),
+    sample: Color,
+    label: String,
+    width: f32,
+) {
+    let w = width.min(screen.w);
+    let h = LOUPE_HEIGHT.min(screen.h);
+    let x = (cursor.0 + 2.0 * LOUPE_GAP).clamp(0.0, screen.w - w);
+    let y = (cursor.1 + 2.0 * LOUPE_GAP).clamp(0.0, screen.h - h);
+    let rect = Rect::new(x, y, w, h);
+    let radius = design.geometry.panel_radius.0.min(design.radius.sm.0);
+    paint::draw_panel(commands, design, rect, radius, ElevationLevel::Level2);
+    paint::draw_swatch(
+        commands,
+        design,
+        Rect::new(x + LOUPE_INSET, y + LOUPE_INSET, LOUPE_SWATCH, LOUPE_SWATCH),
+        sample,
+    );
+    let leading = LOUPE_INSET + LOUPE_SWATCH + LOUPE_GAP;
+    paint::draw_text(
+        commands,
+        design,
+        Rect::new(x + leading, y, (w - leading - LOUPE_INSET).max(0.0), h),
+        label,
+        design.color(ColorRole::Foreground(ForegroundRole::Primary)),
+        TypeRole::MonoTabular,
+        TextAlign::Left,
+        1,
+    );
+}
+
+fn tool_icon(tool: ToolKind) -> IconKind {
+    match tool {
+        ToolKind::Select => IconKind::SelectTool,
+        ToolKind::Arrow => IconKind::ArrowOutward,
+        ToolKind::Rect => IconKind::Rectangle,
+        ToolKind::Ellipse => IconKind::Circle,
+        ToolKind::Line => IconKind::HorizontalRule,
+        ToolKind::Pen => IconKind::Pen,
+        ToolKind::Highlighter => IconKind::Highlighter,
+        ToolKind::Text => IconKind::TextStyle,
+        ToolKind::Blur => IconKind::Blur,
+        ToolKind::Pixelate => IconKind::Pixelate,
+        ToolKind::StepCounter => IconKind::NumberedList,
+        ToolKind::Crop => IconKind::Crop,
+    }
+}
+
+struct EditorToolbar {
+    width: f32,
+    tool_size: f32,
+    action_width: f32,
+    action_labels: bool,
+    tool_columns: usize,
+    action_columns: usize,
+    tool_rows: usize,
+    height: f32,
+}
+
+impl EditorToolbar {
+    fn new(width: u32) -> Self {
+        let width = width as f32;
+        let available = width - 2.0 * EDITOR_INSET + EDITOR_GAP;
+        let action_labels =
+            available >= (EDITOR_ACTION_SIZE + EDITOR_GAP) * EDITOR_ACTION_COUNT as f32;
+        let tool_size = if available < (EDITOR_TOOL_SIZE + EDITOR_GAP) * EDITOR_ACTION_COUNT as f32
+        {
+            24.0
+        } else {
+            EDITOR_TOOL_SIZE
+        };
+        let action_width = if action_labels {
+            EDITOR_ACTION_SIZE
+        } else {
+            tool_size
+        };
+        let tool_columns = (available / (tool_size + EDITOR_GAP)).floor() as usize;
+        let action_columns =
+            ((available / (action_width + EDITOR_GAP)).floor() as usize).min(EDITOR_ACTION_COUNT);
+        let tool_rows = ToolKind::ALL.len().div_ceil(tool_columns);
+        let rows = tool_rows + EDITOR_ACTION_COUNT.div_ceil(action_columns);
+        let height = 2.0 * EDITOR_INSET + rows as f32 * (tool_size + EDITOR_GAP) - EDITOR_GAP;
+        Self {
+            width,
+            tool_size,
+            action_width,
+            action_labels,
+            tool_columns,
+            action_columns,
+            tool_rows,
+            height,
+        }
+    }
+
+    fn icon_button(&self) -> Button {
+        if self.tool_size < EDITOR_TOOL_SIZE {
+            Button::CompactIcon
+        } else {
+            Button::Icon
+        }
+    }
+
+    fn tool_rect(&self, index: usize) -> Rect {
+        Rect::new(
+            EDITOR_INSET + (index % self.tool_columns) as f32 * (self.tool_size + EDITOR_GAP),
+            EDITOR_INSET + (index / self.tool_columns) as f32 * (self.tool_size + EDITOR_GAP),
+            self.tool_size,
+            self.tool_size,
+        )
+    }
+
+    fn action_rect(&self, index: usize) -> Rect {
+        let row = index / self.action_columns;
+        let count = (EDITOR_ACTION_COUNT - row * self.action_columns).min(self.action_columns);
+        Rect::new(
+            self.width
+                - EDITOR_INSET
+                - self.action_width
+                - (count - 1 - (index % self.action_columns)) as f32
+                    * (self.action_width + EDITOR_GAP),
+            EDITOR_INSET + (self.tool_rows + row) as f32 * (self.tool_size + EDITOR_GAP),
+            self.action_width,
+            self.tool_size,
+        )
+    }
+}
+
 fn editor_layout(canvas: &AnnotationCanvas, state: &AppState) -> (u32, u32, Rect) {
     let output = state
         .focused_monitor
@@ -864,12 +1052,21 @@ fn editor_layout(canvas: &AnnotationCanvas, state: &AppState) -> (u32, u32, Rect
         .or_else(|| state.outputs.values().next());
     let max_w = output.map_or(1560, |o| (o.width - 24).clamp(240, 1560) as u32);
     let max_h = output.map_or(940, |o| (o.height - 24).clamp(180, 940) as u32);
-    let w = (canvas.width + 28).max(760).min(max_w);
-    let h = (canvas.height + 104).max(360).min(max_h);
-    let scale =
-        ((w - 28) as f32 / canvas.width as f32).min((h - 104) as f32 / canvas.height as f32);
+    let w = (canvas.width + (2.0 * EDITOR_INSET) as u32)
+        .max(760)
+        .min(max_w);
+    let toolbar_bottom = EditorToolbar::new(w).height + EDITOR_GAP;
+    let chrome_h = toolbar_bottom as u32 + EDITOR_FOOTER_HEIGHT;
+    let h = canvas
+        .height
+        .saturating_add(chrome_h)
+        .max(360)
+        .min(max_h)
+        .max(chrome_h + EDITOR_MIN_IMAGE_HEIGHT);
+    let scale = ((w as f32 - 2.0 * EDITOR_INSET) / canvas.width as f32)
+        .min((h - chrome_h) as f32 / canvas.height as f32);
     let (image_w, image_h) = (canvas.width as f32 * scale, canvas.height as f32 * scale);
-    let rect = Rect::new((w as f32 - image_w) / 2.0, 78.0, image_w, image_h);
+    let rect = Rect::new((w as f32 - image_w) / 2.0, toolbar_bottom, image_w, image_h);
     (w, h, rect)
 }
 
@@ -1560,6 +1757,37 @@ impl KazeExtension for CaptureExtension {
 mod tests {
     use super::*;
     use kaze_core::{Config, KeyEvent};
+
+    #[test]
+    fn narrow_editor_keeps_every_tool_and_action_clear_of_the_source_preview() {
+        let mut state = AppState::new(Config::default());
+        state.outputs.insert(
+            "Virtual-1".into(),
+            kaze_core::OutputInfo::new("Virtual-1", 264, 204, 1),
+        );
+        let mut ext = CaptureExtension::new();
+        let source = vec![255; 128 * 128 * 4];
+        let canvas = AnnotationCanvas::from_rgba(128, 128, source.clone()).expect("valid source");
+        ext.open_editor(canvas, None, &mut ShellContext::new(&mut state));
+        let spec = ext.surfaces().remove(0);
+        assert_eq!((spec.width, spec.height), (240, 180));
+        assert_eq!(
+            spec.hit_targets.len(),
+            ToolKind::ALL.len() + EDITOR_ACTION_COUNT + 1
+        );
+        let preview = spec.hit_targets.last().expect("source preview");
+        assert_eq!(preview.id, "capture:canvas");
+        for hit in &spec.hit_targets[..spec.hit_targets.len() - 1] {
+            assert!(hit.rect.w >= 24.0 && hit.rect.h >= 24.0);
+            assert!(hit.rect.x >= 0.0 && hit.rect.y >= 0.0);
+            assert!(hit.rect.x + hit.rect.w <= spec.width as f32);
+            assert!(hit.rect.y + hit.rect.h <= preview.rect.y);
+        }
+        assert!(spec.commands.iter().any(|command| matches!(
+            command,
+            PaintCmd::Image { width: 128, height: 128, rgba_premul, .. } if rgba_premul.as_ref() == source
+        )));
+    }
 
     #[test]
     fn output_and_full_save_normalized_portrait_pixels_without_rescaling() {

@@ -2,13 +2,18 @@
 
 pub mod render;
 
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, BorderRole, CaptureRole, ColorRole, ControlState,
+    DesignTokens, TypeRole, FOCUS_LINE, HAIRLINE, MIN_TARGET, TEXT_CONTRAST,
+};
 use kaze_core::surface::CANVAS_EDIT_PREFIX as EDIT_ID_PREFIX;
 use kaze_core::{
     snap_rotation_15, Anchor, AppState, CanvasLayer, CanvasWidget, CanvasWidgetKind, Color,
-    DirtyFlags, EdgeInsets, HitTarget, IpcResult, KazeExtension, KeyModifiers, KeyboardMode, Layer,
-    OutputInfo, PaintCmd, PointerButton, Rect, ShellAction, ShellContext, SurfaceSpec, SystemEvent,
-    TextAlign, UndoStack, CANVAS_MIN_DIM, CANVAS_UNDO_CAP,
+    CornerRadii, DirtyFlags, EdgeInsets, HitTarget, IpcResult, KazeExtension, KeyModifiers,
+    KeyboardMode, Layer, OutputInfo, PaintCmd, PointerButton, Rect, ShellAction, ShellContext,
+    SurfaceSpec, SystemEvent, TextAlign, UndoStack, CANVAS_MIN_DIM, CANVAS_UNDO_CAP,
 };
+use kaze_ui::primitives::{self as paint, Button, Content, Control};
 use std::collections::{BTreeSet, HashMap};
 
 pub use render::{render_lockscreen_widgets, render_widget_group, CanvasPalette, ImageCache};
@@ -529,7 +534,7 @@ impl CanvasExtension {
             }
         }
 
-        let colors = state.palette.for_mode(state.theme_mode);
+        let design = &state.design;
         for (i, (id, card)) in plugin_cards.enumerate() {
             let rect = Rect::new(
                 (out.width - 280).max(10) as f32,
@@ -537,22 +542,21 @@ impl CanvasExtension {
                 240.0,
                 46.0,
             );
-            commands.push(PaintCmd::RoundedRect {
-                rect,
-                radius: 10.0,
-                fill: Some(colors.surface_container_color()),
-                stroke: Some(colors.outline_variant_color()),
-                stroke_width: 1.0,
-            });
-            commands.push(PaintCmd::RichText {
-                rect: Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
-                text: card.text.clone(),
-                color: Color::from_hex_or(&card.color, colors.on_surface_color()),
-                size: 15.0,
-                bold: false,
-                align: TextAlign::Center,
-                max_lines: 2,
-            });
+            paint::draw_card(&mut commands, design, rect, design.geometry.card_radius.0);
+            let backing = design.color(ColorRole::Background(BackgroundRole::Card));
+            let color = Color::from_hex(&card.color)
+                .filter(|ink| design.foreground_meets_contrast(*ink, backing, TEXT_CONTRAST))
+                .unwrap_or(pal.fg);
+            paint::draw_text(
+                &mut commands,
+                design,
+                Rect::new(rect.x + 8.0, rect.y, rect.w - 16.0, rect.h),
+                card.text.as_str(),
+                color,
+                TypeRole::BodyMd,
+                TextAlign::Center,
+                2,
+            );
             hit_targets.push(HitTarget {
                 rect,
                 id: format!("canvas:plugin:{id}"),
@@ -593,6 +597,7 @@ impl CanvasExtension {
         state: &AppState,
     ) -> SurfaceSpec {
         let pal = CanvasPalette::from_state(state);
+        let design = &state.design;
         let (width, height) = self
             .edit_sizes
             .get(&out.name)
@@ -602,38 +607,31 @@ impl CanvasExtension {
         let mut commands = Vec::new();
         let mut hit_targets = Vec::new();
 
-        commands.push(PaintCmd::RoundedRect {
-            rect: Rect::new(0.0, 0.0, ow, oh),
-            radius: 0.0,
-            fill: Some(Color::rgba(8, 10, 14, 118)),
-            stroke: None,
-            stroke_width: 0.0,
-        });
+        paint::draw_frame(
+            &mut commands,
+            Rect::new(0.0, 0.0, ow, oh),
+            CornerRadii::default(),
+            design.color(ColorRole::Background(BackgroundRole::Scrim)),
+            Color::TRANSPARENT,
+            0,
+            Color::TRANSPARENT,
+        );
         if state.config.canvas.snap_to_grid {
             let g = state.config.canvas.grid_size.clamp(4, 64) as f32 * 2.0;
-            let grid_col = Color::rgba(255, 255, 255, 16);
+            let grid_col = design.color(ColorRole::Border(BorderRole::Divider));
             let mut gx = g;
             while gx < ow {
-                commands.push(PaintCmd::Line {
-                    x1: gx,
-                    y1: 54.0,
-                    x2: gx,
-                    y2: oh,
-                    color: grid_col,
-                    width: 1.0,
-                });
+                paint::draw_hairline(
+                    &mut commands,
+                    Rect::new(gx, 54.0, 1.0, (oh - 54.0).max(0.0)),
+                    true,
+                    grid_col,
+                );
                 gx += g;
             }
             let mut gy = 54.0 + g;
             while gy < oh {
-                commands.push(PaintCmd::Line {
-                    x1: 0.0,
-                    y1: gy,
-                    x2: ow,
-                    y2: gy,
-                    color: grid_col,
-                    width: 1.0,
-                });
+                paint::draw_hairline(&mut commands, Rect::new(0.0, gy, ow, 1.0), false, grid_col);
                 gy += g;
             }
         }
@@ -644,6 +642,9 @@ impl CanvasExtension {
         });
 
         let items = self.matching_widgets(self.active_layer, mid, &out.name, is_primary);
+        let handle_color = design.color(ColorRole::Capture(CaptureRole::Handle));
+        let guide_color = design.color(ColorRole::Capture(CaptureRole::Guides));
+        let guide_outline = design.color(ColorRole::Background(BackgroundRole::Base));
         for (_, w) in &items {
             let selected = self.selected_ids.contains(&w.id);
             commands.push(render_widget_group(
@@ -659,60 +660,61 @@ impl CanvasExtension {
                 id: format!("edit:widget:{}", w.id),
             });
             if selected {
-                commands.push(PaintCmd::RoundedRect {
+                paint::draw_frame(
+                    &mut commands,
                     rect,
-                    radius: 8.0,
-                    fill: None,
-                    stroke: Some(pal.primary),
-                    stroke_width: 2.0,
-                });
+                    CornerRadii::uniform(design.geometry.card_radius.0),
+                    Color::TRANSPARENT,
+                    handle_color,
+                    FOCUS_LINE.0,
+                    Color::TRANSPARENT,
+                );
                 for (handle, hx, hy) in handle_positions(rect) {
-                    let hrect = Rect::new(hx - 5.0, hy - 5.0, 10.0, 10.0);
-                    commands.push(PaintCmd::RoundedRect {
-                        rect: hrect,
-                        radius: 2.0,
-                        fill: Some(pal.bg),
-                        stroke: Some(pal.primary),
-                        stroke_width: 1.5,
-                    });
+                    paint::draw_frame(
+                        &mut commands,
+                        centered_rect(hx, hy, 10.0),
+                        CornerRadii::uniform(design.geometry.control_radius.0.min(2.0)),
+                        guide_outline,
+                        handle_color,
+                        FOCUS_LINE.0,
+                        Color::TRANSPARENT,
+                    );
                     hit_targets.push(HitTarget {
-                        rect: hrect,
+                        rect: centered_rect(hx, hy, MIN_TARGET.0),
                         id: format!("edit:rs:{}:{}", handle.tag(), w.id),
                     });
                 }
                 let rcx = rect.x + rect.w * 0.5;
-                let rcy = (rect.y - 22.0).max(58.0);
-                commands.push(PaintCmd::Line {
-                    x1: rcx,
-                    y1: rect.y,
-                    x2: rcx,
-                    y2: rcy,
-                    color: pal.primary,
-                    width: 1.5,
-                });
-                commands.push(PaintCmd::Circle {
-                    cx: rcx,
-                    cy: rcy,
-                    radius: 6.0,
-                    fill: pal.primary,
-                });
+                let (stem_y, rcy) = if rect.y >= 80.0 {
+                    (rect.y, rect.y - 22.0)
+                } else {
+                    (rect.y + rect.h, rect.y + rect.h + 22.0)
+                };
+                draw_guide(
+                    &mut commands,
+                    (rcx, stem_y, rcx, rcy),
+                    guide_outline,
+                    handle_color,
+                );
+                paint::draw_frame(
+                    &mut commands,
+                    centered_rect(rcx, rcy, 12.0),
+                    CornerRadii::uniform(6.0),
+                    handle_color,
+                    guide_outline,
+                    HAIRLINE.0,
+                    Color::TRANSPARENT,
+                );
                 hit_targets.push(HitTarget {
-                    rect: Rect::new(rcx - 8.0, rcy - 8.0, 16.0, 16.0),
+                    rect: centered_rect(rcx, rcy, MIN_TARGET.0),
                     id: format!("edit:rot:{}", w.id),
                 });
             }
         }
 
         if let Some(lines) = self.guides.get(&out.name) {
-            for &(x1, y1, x2, y2) in lines {
-                commands.push(PaintCmd::Line {
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    color: pal.secondary,
-                    width: 1.5,
-                });
+            for &line in lines {
+                draw_guide(&mut commands, line, guide_outline, guide_color);
             }
         }
 
@@ -729,13 +731,15 @@ impl CanvasExtension {
                 let ly = start_y.min(*cur_y);
                 let lw = (cur_x - start_x).abs();
                 let lh = (cur_y - start_y).abs();
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(lx, ly, lw, lh),
-                    radius: 4.0,
-                    fill: Some(Color::rgba(pal.primary.r, pal.primary.g, pal.primary.b, 48)),
-                    stroke: Some(pal.primary),
-                    stroke_width: 1.5,
-                });
+                paint::draw_frame(
+                    &mut commands,
+                    Rect::new(lx, ly, lw, lh),
+                    CornerRadii::uniform(design.geometry.control_radius.0),
+                    design.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Tint)),
+                    handle_color,
+                    FOCUS_LINE.0,
+                    Color::TRANSPARENT,
+                );
             }
         }
 
@@ -743,7 +747,7 @@ impl CanvasExtension {
             &mut commands,
             &mut hit_targets,
             ow,
-            &pal,
+            design,
             self.active_layer,
             state.config.canvas.snap_to_grid,
             self.undo.can_undo(),
@@ -1587,107 +1591,115 @@ fn render_edit_toolbar(
     commands: &mut Vec<PaintCmd>,
     hit_targets: &mut Vec<HitTarget>,
     screen_w: f32,
-    pal: &CanvasPalette,
+    design: &DesignTokens,
     layer: CanvasLayer,
     snap_on: bool,
     can_undo: bool,
     can_redo: bool,
     has_sel: bool,
 ) {
-    let mut items: Vec<(&str, String, bool)> = vec![
+    let items = [
         (
             "edit:tb:layer",
             match layer {
-                CanvasLayer::Desktop => "Desktop".into(),
-                CanvasLayer::Lockscreen => "Lockscreen".into(),
+                CanvasLayer::Desktop => "Desktop",
+                CanvasLayer::Lockscreen => "Lockscreen",
             },
             true,
         ),
-        ("edit:tb:add:clock", "+Clock".into(), true),
-        ("edit:tb:add:system_monitor", "+Sysmon".into(), true),
-        ("edit:tb:add:weather", "+Weather".into(), true),
-        ("edit:tb:add:todo_note", "+Note".into(), true),
-        ("edit:tb:add:sticker", "+Sticker".into(), true),
+        ("edit:tb:add:clock", "+Clock", true),
+        ("edit:tb:add:system_monitor", "+Sysmon", true),
+        ("edit:tb:add:weather", "+Weather", true),
+        ("edit:tb:add:todo_note", "+Note", true),
+        ("edit:tb:add:sticker", "+Sticker", true),
         (
             "edit:tb:snap",
-            if snap_on {
-                "Snap:On".into()
-            } else {
-                "Snap:Off".into()
-            },
-            snap_on,
+            if snap_on { "Snap:On" } else { "Snap:Off" },
+            true,
         ),
-        ("edit:tb:undo", "Undo".into(), can_undo),
-        ("edit:tb:redo", "Redo".into(), can_redo),
-        ("edit:tb:fliph", "FlipX".into(), has_sel),
-        ("edit:tb:flipv", "FlipY".into(), has_sel),
-        ("edit:tb:rot-", "-15 deg".into(), has_sel),
-        ("edit:tb:rot+", "+15 deg".into(), has_sel),
-        ("edit:tb:back", "Back".into(), has_sel),
-        ("edit:tb:front", "Front".into(), has_sel),
-        ("edit:tb:del", "Del".into(), has_sel),
-        ("edit:tb:done", "Done".into(), true),
+        ("edit:tb:undo", "Undo", can_undo),
+        ("edit:tb:redo", "Redo", can_redo),
+        ("edit:tb:fliph", "FlipX", has_sel),
+        ("edit:tb:flipv", "FlipY", has_sel),
+        ("edit:tb:rot-", "-15 deg", has_sel),
+        ("edit:tb:rot+", "+15 deg", has_sel),
+        ("edit:tb:back", "Back", has_sel),
+        ("edit:tb:front", "Front", has_sel),
+        ("edit:tb:del", "Del", has_sel),
     ];
-    let btn_w = (screen_w - 32.0).clamp(1.0, 68.0);
-    let gap = 6.0f32;
-    let max_fit = ((screen_w - 32.0) / (btn_w + gap)).floor().max(1.0) as usize;
-    if items.len() > max_fit {
-        let done = items.pop();
-        items.truncate(max_fit - 1);
-        items.extend(done);
+    let gap = 6.0;
+    let content_w = (screen_w - 32.0).max(1.0);
+    let done_width = content_w.min(68.0);
+    let mut used_w = done_width + gap;
+    let pad = 2.0 * design.geometry.control_pad_x.0;
+    let mut visible = Vec::new();
+    for (id, label, enabled) in items {
+        let width = pad + (label.len() as f32 * 7.4).max(44.0);
+        if used_w + width + gap > content_w {
+            break;
+        }
+        visible.push((id, label, enabled, width));
+        used_w += width + gap;
     }
-    let bar_w = (items.len() as f32) * (btn_w + gap) + 14.0;
+    visible.push(("edit:tb:done", "Done", true, done_width));
+    let bar_w = used_w + 14.0;
     let bar_x = (screen_w - bar_w - 8.0).max(0.0);
-    let bar_y = 10.0f32;
-    commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(bar_x, bar_y, bar_w, 38.0),
-        radius: 12.0,
-        fill: Some(Color::rgba(
-            pal.surface_0.r,
-            pal.surface_0.g,
-            pal.surface_0.b,
-            240,
-        )),
-        stroke: Some(pal.border),
-        stroke_width: 1.0,
-    });
-    for (idx, (id, label, active)) in items.into_iter().enumerate() {
-        let bx = bar_x + 8.0 + (idx as f32) * (btn_w + gap);
-        let rect = Rect::new(bx, bar_y + 5.0, btn_w, 28.0);
-        let fill = if id == "edit:tb:done" {
-            pal.primary
-        } else if active {
-            pal.surface_1
-        } else {
-            Color::rgba(pal.surface_1.r, pal.surface_1.g, pal.surface_1.b, 90)
+    let bar_y = 10.0;
+    paint::draw_popover(commands, design, Rect::new(bar_x, bar_y, bar_w, 38.0));
+    let mut x = bar_x + 8.0;
+    for (id, label, enabled, width) in visible {
+        let rect = Rect::new(x, bar_y + 5.0, width, 28.0);
+        let state = ControlState {
+            disabled: !enabled,
+            selected: id == "edit:tb:snap" && snap_on,
+            ..ControlState::default()
         };
-        let fg = if id == "edit:tb:done" {
-            pal.bg
-        } else if active {
-            pal.fg
+        let button = if id == "edit:tb:done" {
+            Button::Primary
         } else {
-            Color::rgba(pal.fg.r, pal.fg.g, pal.fg.b, 100)
+            Button::Secondary
         };
-        commands.push(PaintCmd::RoundedRect {
-            rect,
-            radius: 7.0,
-            fill: Some(fill),
-            stroke: None,
-            stroke_width: 0.0,
-        });
-        commands.push(PaintCmd::Text {
-            rect,
-            text: label,
-            color: fg,
-            size: 10.5,
-            bold: id == "edit:tb:done" || id == "edit:tb:layer",
-            align: TextAlign::Center,
-        });
-        hit_targets.push(HitTarget {
-            rect,
-            id: id.to_string(),
-        });
+        let layout = paint::draw_button(
+            commands,
+            design,
+            Control::new(rect, BackgroundRole::Popover).with_state(state),
+            button,
+            Content {
+                text: label,
+                icon: None,
+            },
+        );
+        hit_targets.extend(layout.hit_target(id));
+        x += width + gap;
     }
+}
+
+fn centered_rect(x: f32, y: f32, size: f32) -> Rect {
+    Rect::new(x - size * 0.5, y - size * 0.5, size, size)
+}
+
+fn draw_guide(commands: &mut Vec<PaintCmd>, line: GuideLine, backing: Color, ink: Color) {
+    let (x1, y1, x2, y2) = line;
+    let vertical = x1 == x2;
+    let (outline, hairline) = if vertical {
+        let y = y1.min(y2);
+        let h = (y1 - y2).abs();
+        (Rect::new(x1 - 1.0, y, 3.0, h), Rect::new(x1, y, 1.0, h))
+    } else {
+        let x = x1.min(x2);
+        let w = (x1 - x2).abs();
+        (Rect::new(x, y1 - 1.0, w, 3.0), Rect::new(x, y1, w, 1.0))
+    };
+    paint::draw_frame(
+        commands,
+        outline,
+        CornerRadii::default(),
+        backing,
+        Color::TRANSPARENT,
+        0,
+        Color::TRANSPARENT,
+    );
+    paint::draw_hairline(commands, hairline, vertical, ink);
 }
 
 fn handle_positions(r: Rect) -> [(ResizeHandle, f32, f32); 8] {

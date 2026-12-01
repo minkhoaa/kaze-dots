@@ -1,8 +1,9 @@
-use crate::decode::{self, validate_dimensions};
-use crate::extract_dynamic_palette;
+use crate::decode;
+use crate::extract_dynamic_palette_with_seed;
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use kaze_core::config::WallpaperFillMode;
+use kaze_core::wallpaper_render::{validate_dimensions, OverviewBackdrop};
 use kaze_core::{Color, ResolvedPalette};
 use std::path::Path;
 
@@ -50,6 +51,23 @@ pub fn load_wallpaper_job_with_layout(
     fill_mode: WallpaperFillMode,
     background: Color,
 ) -> Result<(Option<ResolvedPalette>, Vec<WallpaperFrame>), String> {
+    load_wallpaper_job_with_seed(path, outputs, extract_palette, fill_mode, background)
+        .map(|loaded| (loaded.palette, loaded.frames))
+}
+
+pub struct WallpaperJobOutput {
+    pub palette: Option<ResolvedPalette>,
+    pub seed: Option<Color>,
+    pub frames: Vec<WallpaperFrame>,
+}
+
+pub fn load_wallpaper_job_with_seed(
+    path: &Path,
+    outputs: &[WallpaperOutput],
+    extract_palette: bool,
+    fill_mode: WallpaperFillMode,
+    background: Color,
+) -> Result<WallpaperJobOutput, String> {
     let outputs = outputs
         .iter()
         .filter(|output| output.width > 0 && output.height > 0 && output.name != "kaze-share")
@@ -63,19 +81,25 @@ pub fn load_wallpaper_job_with_layout(
             .into_iter()
             .map(|output| make_frame(output, solid_frame(output.width, output.height, color)))
             .collect();
-        return Ok((Some(palette), frames));
+        return Ok(WallpaperJobOutput {
+            palette: Some(palette),
+            seed: Some(color),
+            frames,
+        });
     }
 
     let image = decode::decode(path)?;
     validate_dimensions(image.width(), image.height())?;
-    let palette = extract_palette.then(|| {
-        extract_dynamic_palette(
-            &image,
-            path.file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Wallpaper"),
-        )
-    });
+    let (palette, seed) = extract_palette
+        .then(|| {
+            extract_dynamic_palette_with_seed(
+                &image,
+                path.file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Wallpaper"),
+            )
+        })
+        .unzip();
     let frames = if fill_mode == WallpaperFillMode::Span {
         let rgba = image.into_rgba8();
         let bounds = SpanBounds::new(&outputs);
@@ -94,7 +118,11 @@ pub fn load_wallpaper_job_with_layout(
             })
             .collect()
     };
-    Ok((palette, frames))
+    Ok(WallpaperJobOutput {
+        palette,
+        seed,
+        frames,
+    })
 }
 
 fn make_frame(output: &WallpaperOutput, frame: Vec<u8>) -> WallpaperFrame {
@@ -335,23 +363,6 @@ fn interpolate(a: [u8; 4], b: [u8; 4], weight: u16) -> [u8; 4] {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OverviewBackdrop {
-    width: u32,
-    height: u32,
-    bgra: Vec<u8>,
-}
-
-impl OverviewBackdrop {
-    pub fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
-    pub fn pixels(&self) -> &[u8] {
-        &self.bgra
-    }
-}
-
 /// Blur and darken on a compact worker-generated frame. BGRA channel ordering
 /// is preserved through imageops, which filters each color channel separately.
 pub fn prepare_overview(width: u32, height: u32, bgra: &[u8]) -> Option<OverviewBackdrop> {
@@ -381,11 +392,7 @@ pub fn prepare_overview(width: u32, height: u32, bgra: &[u8]) -> Option<Overview
         Rgba([b, g, r, 255])
     });
     let blurred = imageops::blur(&reduced, 2.8);
-    Some(OverviewBackdrop {
-        width: small_width,
-        height: small_height,
-        bgra: blurred.into_raw(),
-    })
+    OverviewBackdrop::from_bgra(small_width, small_height, blurred.into_raw())
 }
 
 #[cfg(test)]
@@ -404,6 +411,19 @@ mod tests {
         assert_eq!(
             buffers,
             [("DP-1".into(), 3, 2, [0x3c, 0x2b, 0x1a, 255].repeat(6))]
+        );
+        let loaded = load_wallpaper_job_with_seed(
+            Path::new("color:#1A2B3C"),
+            &[],
+            false,
+            WallpaperFillMode::Fill,
+            Color::TRANSPARENT,
+        )
+        .expect("solid seed");
+        assert_eq!(loaded.seed, Some(Color::rgba(0x1a, 0x2b, 0x3c, 255)));
+        assert_eq!(
+            loaded.palette.expect("solid palette").name,
+            "Dynamic:#1a2b3c"
         );
         for invalid in [
             "color:#\u{3b1}\u{3b2}ff",

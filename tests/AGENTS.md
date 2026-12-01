@@ -8,6 +8,8 @@
   Keep Lua tests independent of the operator's display, user bus and installed dotfiles.
 - Test sampler classification and thresholds with [synthetic process data](vm/test_idle_sampler.py).
   A passing sampler unit test is not an idle measurement.
+- Run `python3 -B tests/check_kds_chrome.py` for the [KDS chrome guard](check_kds_chrome.py).
+  Keep exceptions scoped by function and count for source imagery, asset decoding and data colors.
 
 ## Arch KVM: guest only
 
@@ -24,6 +26,8 @@
 - The default verifier runs the Hyprland stress/lock regression. It uses QMP and a throwaway
   PAM password on the overlay's `bench` account to unlock the surviving lock worker.
   `--screenshot PATH` exports preset, Island and Dock shots and the overlay gallery from Gates 5–8.
+  After `cargo build -p kaze-ui --release --example kds_gallery --frozen`, add `--kds-gallery`
+  to capture the standalone control gallery in four presets, two theme modes and four output scales.
   Gate 4 checks the standalone notification and OSD bounds on the 1920x1080 guest output.
   Gallery fixtures use English. The dmenu probe exercises app-supplied Unicode, and the Launcher probe
   checks that the removed emoji provider returns no results.

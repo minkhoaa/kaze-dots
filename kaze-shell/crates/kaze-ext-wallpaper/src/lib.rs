@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 
 mod decode;
 mod frame;
-mod transition;
 
 pub use frame::{
-    cover_scale_to_bgra, load_wallpaper_job, load_wallpaper_job_with_layout, prepare_overview,
-    scale_to_bgra, OverviewBackdrop, WallpaperFrame, WallpaperOutput,
+    cover_scale_to_bgra, load_wallpaper_job, load_wallpaper_job_with_layout,
+    load_wallpaper_job_with_seed, prepare_overview, scale_to_bgra, WallpaperFrame,
+    WallpaperJobOutput, WallpaperOutput,
 };
-pub use transition::TransitionRenderer;
+pub use kaze_core::wallpaper_render::{OverviewBackdrop, TransitionRenderer};
 
 /// Requests worker decoding and tracks the outputs that received wallpaper frames.
 pub struct WallpaperExtension {
@@ -409,6 +409,13 @@ pub fn list_wallpapers(dir: &Path) -> Vec<PathBuf> {
 /// Pick a representative seed from a small median-cut histogram, preferring
 /// colorful, prominent clusters. Both palette modes use the same Material generator.
 pub fn extract_dynamic_palette(img: &DynamicImage, name: &str) -> ResolvedPalette {
+    extract_dynamic_palette_with_seed(img, name).0
+}
+
+pub fn extract_dynamic_palette_with_seed(
+    img: &DynamicImage,
+    name: &str,
+) -> (ResolvedPalette, Color) {
     let small = img.resize_exact(64, 64, FilterType::Nearest).to_rgb8();
     let pixels: Vec<[u8; 3]> = small.pixels().map(|p| p.0).collect();
     let score = |rgb: [u8; 3], count: usize| {
@@ -424,7 +431,11 @@ pub fn extract_dynamic_palette(img: &DynamicImage, name: &str) -> ResolvedPalett
         .max_by(|(a, a_count), (b, b_count)| score(*a, *a_count).total_cmp(&score(*b, *b_count)))
         .map(|(rgb, _)| rgb)
         .unwrap_or([0x6d, 0x87, 0xb5]);
-    ResolvedPalette::from_seed(format!("Dynamic:{name}"), Color::rgba(r, g, b, 255))
+    let seed = Color::rgba(r, g, b, 255);
+    (
+        ResolvedPalette::from_seed(format!("Dynamic:{name}"), seed),
+        seed,
+    )
 }
 
 fn median_cut(pixels: &[[u8; 3]], target_buckets: usize) -> Vec<([u8; 3], usize)> {

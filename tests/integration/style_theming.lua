@@ -378,7 +378,7 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       assert_contains(edited_res.combined, "Status: up to date")
 
       local drifted = assert(read_file(tpl))
-        :gsub('corner_radius = 8.0\n', '')
+        :gsub('corner_radius = 0.0\n', '')
         :gsub('"tray", "display", "net"', '"tray", "net"')
         :gsub('%[corners%].-%[control_center%]', '[control_center]')
       write_file(sb:config_toml_path(), drifted)

@@ -11,5 +11,6 @@ workspace = true
 cosmic-text.workspace = true
 image.workspace = true
 kaze-core.workspace = true
+kaze-ui.workspace = true
 tiny-skia.workspace = true
 unicode-segmentation.workspace = true

@@ -6,10 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::{BarPosition, Config};
 use crate::dconf_read::read_gnome_text_scaling_factor;
+use crate::design::{DesignTokens, ThemeSeed};
 use crate::desktop::DesktopApp;
 use crate::extension::WindowGeometry;
 use crate::layout::LayoutPreset;
 use crate::theme::ResolvedPalette;
+use crate::Color;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -763,6 +765,8 @@ pub struct AppState {
     pub layout_preset: LayoutPreset,
     pub theme_mode: ThemeMode,
     pub palette: ResolvedPalette,
+    pub wallpaper_design_seed: Option<Color>,
+    pub design: Arc<DesignTokens>,
     pub outputs: BTreeMap<String, OutputInfo>,
     pub monitors: Vec<MonitorState>,
     pub workspaces: Vec<WorkspaceState>,
@@ -833,6 +837,21 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn refresh_design(&mut self) {
+        let seed = match self.wallpaper_design_seed {
+            Some(color) => ThemeSeed::Wallpaper(color),
+            None if self.config.theme.palette.eq_ignore_ascii_case("dynamic") => ThemeSeed::Default,
+            None => ThemeSeed::Static(self.palette.for_mode(self.theme_mode).primary_color()),
+        };
+        self.design = Arc::new(DesignTokens::resolve(
+            self.theme_mode,
+            self.layout_preset,
+            seed,
+            self.config.accessibility.high_contrast,
+            &self.config.design,
+        ));
+    }
+
     pub fn compute_effective_font_scale(config: &Config) -> f32 {
         let mut scale = config.accessibility.font_scale.clamp(0.75, 2.0);
         if config.accessibility.sync_gnome_text_scale {
@@ -855,6 +874,18 @@ impl AppState {
         let effective_font_scale = Self::compute_effective_font_scale(&config);
         let palette =
             ResolvedPalette::load(&config.theme.palette, config.theme.palettes_dir.as_deref());
+        let seed = if config.theme.palette.eq_ignore_ascii_case("dynamic") {
+            ThemeSeed::Default
+        } else {
+            ThemeSeed::Static(palette.for_mode(theme_mode).primary_color())
+        };
+        let design = Arc::new(DesignTokens::resolve(
+            theme_mode,
+            layout_preset,
+            seed,
+            config.accessibility.high_contrast,
+            &config.design,
+        ));
         let (clock, _) = ClockTime::now_and_duration_to_next_minute();
         let fallback_user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
         let user_account = UserAccountState::from_username(&fallback_user, "");
@@ -863,6 +894,8 @@ impl AppState {
             layout_preset,
             theme_mode,
             palette,
+            wallpaper_design_seed: None,
+            design,
             outputs: BTreeMap::new(),
             monitors: Vec::new(),
             workspaces: Vec::new(),

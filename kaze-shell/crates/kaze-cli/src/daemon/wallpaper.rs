@@ -2,7 +2,7 @@ use super::Daemon;
 use calloop::channel::Sender;
 use kaze_core::{trim_glibc_heap, AppState, Color, ResolvedPalette, SystemEvent};
 use kaze_ext_wallpaper::{
-    default_wallpaper_dir, list_wallpapers, load_wallpaper_job_with_layout, prepare_overview,
+    default_wallpaper_dir, list_wallpapers, load_wallpaper_job_with_seed, prepare_overview,
     OverviewBackdrop, WallpaperFrame, WallpaperOutput,
 };
 use kaze_ipc::IpcResponse;
@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 const SLIDESHOW_TIMER: &str = "wallpaper:slideshow";
 const TRANSITION_TIMER: &str = "wallpaper:transition";
 
-type Loaded = (
-    Option<ResolvedPalette>,
-    Vec<WallpaperFrame>,
-    Vec<Option<OverviewBackdrop>>,
-);
+struct Loaded {
+    palette: Option<ResolvedPalette>,
+    seed: Option<Color>,
+    frames: Vec<WallpaperFrame>,
+    overview: Vec<Option<OverviewBackdrop>>,
+}
 
 pub(super) struct WallpaperResult {
     path: PathBuf,
@@ -164,9 +165,14 @@ impl Daemon {
         self.wallpaper_jobs.in_flight = None;
         if self.wallpaper_jobs.generation == result.generation {
             match result.payload {
-                Ok((palette, buffers, overview)) => {
-                    let mut uploaded = Vec::with_capacity(buffers.len());
-                    for ((name, w, h, pixels), backdrop) in buffers.into_iter().zip(overview) {
+                Ok(Loaded {
+                    palette,
+                    seed,
+                    frames,
+                    overview,
+                }) => {
+                    let mut uploaded = Vec::with_capacity(frames.len());
+                    for ((name, w, h, pixels), backdrop) in frames.into_iter().zip(overview) {
                         if !self.state.outputs.contains_key(&name)
                             || (result.slideshow
                                 && self.state.config.wallpaper.pause_on_fullscreen
@@ -187,12 +193,28 @@ impl Daemon {
                     trim_glibc_heap();
                     self.finish_wallpaper_transitions();
                     if !result.slideshow || !uploaded.is_empty() {
+                        let previous_seed = self.state.wallpaper_design_seed;
+                        if seed.is_some()
+                            || self.state.wallpaper_path.as_ref() != Some(&result.path)
+                        {
+                            self.state.wallpaper_design_seed = seed;
+                        }
+                        let seed_changed_without_palette =
+                            palette.is_none() && previous_seed != self.state.wallpaper_design_seed;
+                        if seed_changed_without_palette {
+                            self.state.refresh_design();
+                        }
                         self.with_hook_depth(result.hook_depth, |daemon| {
                             daemon.dispatch_system_event(SystemEvent::WallpaperReady {
                                 path: result.path,
                                 palette: palette.map(Box::new),
                                 buffers: uploaded,
                             });
+                            if seed_changed_without_palette {
+                                daemon.dispatch_system_event(SystemEvent::ThemeChanged(
+                                    daemon.state.theme_mode,
+                                ));
+                            }
                         });
                     }
                 }
@@ -215,7 +237,9 @@ impl Daemon {
         self.cancel_named_timer(TRANSITION_TIMER);
         self.ui.clear_wallpapers();
         let _ = self.wayland_conn.flush();
-        if restore_palette_after_wallpaper_clear(&mut self.state) {
+        let seed_cleared = self.state.wallpaper_design_seed.take().is_some();
+        if restore_palette_after_wallpaper_clear(&mut self.state) || seed_cleared {
+            self.state.refresh_design();
             self.dispatch_system_event(SystemEvent::ThemeChanged(self.state.theme_mode));
         }
     }
@@ -359,20 +383,28 @@ fn decode(
     fill: kaze_core::config::WallpaperFillMode,
     background: Color,
 ) {
-    let payload = load_wallpaper_job_with_layout(
+    let payload = load_wallpaper_job_with_seed(
         &job.path,
         &job.layout,
         job.extract_palette,
         fill,
         background,
     )
-    .map(|(palette, mut frames)| {
-        frames.retain(|(name, ..)| job.targets.contains(name));
-        let overview = frames
+    .map(|mut loaded| {
+        loaded
+            .frames
+            .retain(|(name, ..)| job.targets.contains(name));
+        let overview = loaded
+            .frames
             .iter()
             .map(|(_, w, h, pixels)| prepare_overview(*w, *h, pixels))
             .collect();
-        (palette, frames, overview)
+        Loaded {
+            palette: loaded.palette,
+            seed: loaded.seed,
+            frames: loaded.frames,
+            overview,
+        }
     });
     let _ = tx.send(WallpaperResult {
         path: job.path,

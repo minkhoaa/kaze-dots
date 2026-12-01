@@ -219,6 +219,7 @@ pub enum IconKind {
     Record,
     Cast,
     Close,
+    Check,
     Bluetooth,
     NightLight,
     Caffeine,
@@ -260,6 +261,22 @@ pub enum IconKind {
     FlipV,
     Rotate,
     Grid,
+    SelectTool,
+    ArrowOutward,
+    Rectangle,
+    Circle,
+    HorizontalRule,
+    Pen,
+    Highlighter,
+    TextStyle,
+    Blur,
+    Pixelate,
+    NumberedList,
+    Crop,
+    FitScreen,
+    PaintBucket,
+    ContentCopy,
+    Save,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,7 +288,58 @@ pub enum CornerPos {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct DesignInputPaint {
+    pub rect: Rect,
+    pub text: String,
+    pub preedit: String,
+    pub cursor_byte: usize,
+    pub selection: Option<(usize, usize)>,
+    pub placeholder: String,
+    pub password: bool,
+    pub focused: bool,
+    pub color: Color,
+    pub preedit_color: Color,
+    pub selection_color: Color,
+    pub placeholder_color: Color,
+    pub style: crate::design::TypeStyle,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DesignPaint {
+    Frame {
+        rect: Rect,
+        radii: CornerRadii,
+        fill: Color,
+        border: Color,
+        border_pixels: u8,
+        specular: Color,
+    },
+    Hairline {
+        rect: Rect,
+        vertical: bool,
+        color: Color,
+    },
+    Text {
+        rect: Rect,
+        text: String,
+        color: Color,
+        style: crate::design::TypeStyle,
+        align: TextAlign,
+        max_lines: u8,
+    },
+    Icon {
+        rect: Rect,
+        kind: IconKind,
+        color: Color,
+        filled: bool,
+        level: Option<u8>,
+    },
+    Input(Box<DesignInputPaint>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum PaintCmd {
+    Design(DesignPaint),
     RoundedRect {
         rect: Rect,
         radius: f32,

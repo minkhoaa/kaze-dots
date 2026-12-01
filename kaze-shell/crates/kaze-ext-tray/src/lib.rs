@@ -1,9 +1,16 @@
 #![deny(clippy::unwrap_used)]
 
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
+    ElevationLevel, ForegroundRole, IconSize, TypeRole, MARK_CONTRAST, TEXT_CONTRAST,
+};
 use kaze_core::{
-    Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, IpcResult, KazeExtension, KeyEvent,
-    KeyboardMode, Layer, LayoutPreset, PaintCmd, PointerButton, Rect, ShellAction, ShellContext,
-    SurfaceSpec, SystemEvent, TextAlign, TrayMenuState,
+    Anchor, AppState, Color, DirtyFlags, EdgeInsets, IconKind, IpcResult, KazeExtension, KeyEvent,
+    KeyboardMode, Layer, LayoutPreset, PointerButton, Rect, ShellAction, ShellContext, SurfaceSpec,
+    SystemEvent, TextAlign, TrayMenuState,
+};
+use kaze_ui::primitives::{
+    draw_hairline, draw_icon, draw_list_row, draw_surface_frame, draw_text, Content, Control,
 };
 
 const SURFACE_ID: &str = "tray:menu";
@@ -18,6 +25,7 @@ const KEY_ESCAPE: u32 = 0xff1b;
 pub struct TrayExtension {
     menu: Option<TrayMenuState>,
     cached_spec: Option<SurfaceSpec>,
+    hovered_item: Option<String>,
 }
 
 impl Default for TrayExtension {
@@ -31,6 +39,7 @@ impl TrayExtension {
         Self {
             menu: None,
             cached_spec: None,
+            hovered_item: None,
         }
     }
 
@@ -41,6 +50,7 @@ impl TrayExtension {
     fn close(&mut self, ctx: &mut ShellContext) -> DirtyFlags {
         if self.menu.take().is_some() {
             self.cached_spec = None;
+            self.hovered_item = None;
             ctx.push_action(ShellAction::TrayMenuVisibility(false));
             DirtyFlags::TRAY | DirtyFlags::LAYOUT
         } else {
@@ -52,7 +62,24 @@ impl TrayExtension {
         self.cached_spec = self
             .menu
             .as_ref()
-            .map(|m| build_tray_menu_surface(state, m));
+            .map(|m| build_tray_menu_surface(state, m, self.hovered_item.as_deref()));
+    }
+
+    fn set_hover(&mut self, state: &AppState, at: Option<(f32, f32)>) -> DirtyFlags {
+        let next = at.and_then(|(x, y)| {
+            self.cached_spec
+                .as_ref()?
+                .hit_targets
+                .iter()
+                .find(|hit| hit.rect.contains(x, y))
+                .map(|hit| hit.id.as_str())
+        });
+        if next == self.hovered_item.as_deref() {
+            return DirtyFlags::NONE;
+        }
+        self.hovered_item = next.map(str::to_owned);
+        self.rebuild(state);
+        DirtyFlags::TRAY
     }
 }
 
@@ -72,8 +99,18 @@ impl KazeExtension for TrayExtension {
                 if self.menu.replace(menu.clone()).is_none() {
                     ctx.push_action(ShellAction::TrayMenuVisibility(true));
                 }
+                self.hovered_item = None;
                 self.rebuild(ctx.state);
                 DirtyFlags::TRAY | DirtyFlags::LAYOUT
+            }
+            SystemEvent::PointerEnter { surface_id, x, y }
+            | SystemEvent::PointerMotion { surface_id, x, y }
+                if surface_id == SURFACE_ID =>
+            {
+                self.set_hover(ctx.state, Some((*x, *y)))
+            }
+            SystemEvent::PointerLeave { surface_id } if surface_id == SURFACE_ID => {
+                self.set_hover(ctx.state, None)
             }
             SystemEvent::PointerClick {
                 surface_id,
@@ -205,88 +242,133 @@ impl KazeExtension for TrayExtension {
     }
 }
 
-fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpec {
-    let colors = state.palette.for_mode(state.theme_mode);
-    let bg = colors.surface_color().with_opacity(
-        state
-            .layout_preset
-            .overlay_bg_opacity(state.config.bar.background_opacity),
-    );
-    let on_surface = colors.on_surface_color();
-    let muted = colors.on_surface_variant_color();
-    let outline_variant = colors.outline_variant_color();
-    let surface_container = colors.surface_container_color();
-
-    let radius = state
-        .config
-        .bar
-        .corner_radius
-        .max(state.layout_preset.overlay_corner_radius());
-    let border_w = state.layout_preset.overlay_border_width();
-
-    let w = 232.0f32;
-    let pad = 6.0f32;
-    let row_h = 26.0f32;
-    let row_gap = 2.0f32;
-    let sep_h = 9.0f32;
-
-    let mut commands = Vec::with_capacity(menu.items.len() * 2 + 2);
+fn build_tray_menu_surface(
+    state: &AppState,
+    menu: &TrayMenuState,
+    hovered_item: Option<&str>,
+) -> SurfaceSpec {
+    let tokens = &state.design;
+    let menu_metrics = tokens.components.metrics(ComponentId::ContextMenu);
+    let row_height = tokens.geometry.row_height.0;
+    let spacing = tokens.geometry.item_gap.0;
+    let width = menu
+        .items
+        .iter()
+        .take(18)
+        .map(|item| item.label.chars().count())
+        .max()
+        .map_or(menu_metrics.min_width.0, |len| {
+            let label = tokens.typography.style(TypeRole::LabelMd);
+            let check = tokens.icons.style(IconSize::Px12).slot.0;
+            len.min(32) as f32 * label.size_px.0 * 0.6 * state.effective_font_scale
+                + check
+                + spacing * 2.0
+                + menu_metrics.pad_x.0 * 4.0
+        })
+        .clamp(menu_metrics.min_width.0, 360.0);
+    let mut commands = Vec::with_capacity(menu.items.len() * 3 + 1);
     let mut hit_targets = Vec::with_capacity(menu.items.len());
-    let mut y = border_w + pad;
+    let mut y = menu_metrics.pad_y.0;
     let mut has_item = false;
 
     for item in menu.items.iter().take(18) {
         if item.separator {
             if has_item {
-                y -= row_gap;
+                y -= spacing;
             }
-            commands.push(PaintCmd::Line {
-                x1: border_w + pad + 4.0,
-                y1: y + sep_h * 0.5,
-                x2: w - border_w - pad - 4.0,
-                y2: y + sep_h * 0.5,
-                color: outline_variant,
-                width: 1.0,
-            });
-            y += sep_h;
+            draw_hairline(
+                &mut commands,
+                Rect::new(
+                    menu_metrics.pad_x.0,
+                    y + spacing,
+                    width - menu_metrics.pad_x.0 * 2.0,
+                    0.0,
+                ),
+                false,
+                tokens.color(ColorRole::Border(BorderRole::Divider)),
+            );
+            y += spacing * 2.0;
             has_item = false;
             continue;
         }
-        let rect = Rect::new(border_w + pad, y, w - (border_w + pad) * 2.0, row_h);
-        if item.enabled {
-            commands.push(PaintCmd::RoundedRect {
-                rect,
-                radius: 10.0,
-                fill: Some(surface_container.with_opacity(0.65)),
-                stroke: None,
-                stroke_width: 0.0,
-            });
-            hit_targets.push(HitTarget {
-                rect,
-                id: format!("tray:menu-item:{}", item.id),
-            });
-        }
-        let label = if item.toggle_state == 1 {
-            format!("[x] {}", item.label)
-        } else {
-            item.label.clone()
+        let rect = Rect::new(
+            menu_metrics.pad_x.0,
+            y,
+            width - menu_metrics.pad_x.0 * 2.0,
+            row_height,
+        );
+        let id = format!("tray:menu-item:{}", item.id);
+        let control = ControlState {
+            hovered: hovered_item == Some(id.as_str()),
+            selected: item.toggle_state == 1,
+            disabled: !item.enabled,
+            ..ControlState::default()
         };
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(rect.x + 10.0, rect.y + 4.0, rect.w - 20.0, row_h - 8.0),
-            text: label,
-            color: if item.enabled { on_surface } else { muted },
-            size: 11.5,
-            bold: false,
-            align: TextAlign::Left,
-            max_lines: 1,
+        let layout = draw_list_row(
+            &mut commands,
+            tokens,
+            Control::new(rect, BackgroundRole::Popover).with_state(control),
+            Content::default(),
+        );
+        if let Some(hit) = layout.hit_target(id) {
+            hit_targets.push(hit);
+        }
+        let fill = tokens.tonal_background(BackgroundRole::Popover, control, AccentRole::Accent);
+        let role = ColorRole::Foreground(if item.enabled {
+            ForegroundRole::Primary
+        } else {
+            ForegroundRole::Disabled
         });
-        y += row_h + row_gap;
+        let ink = if item.enabled {
+            tokens.foreground_for(role, fill, TEXT_CONTRAST)
+        } else {
+            tokens.color(role)
+        };
+        let mut label_rect = layout.content;
+        if item.toggle_state == 1 {
+            let side = tokens.icons.style(IconSize::Px12).slot.0;
+            let check = Rect::new(
+                label_rect.x,
+                label_rect.y + (label_rect.h - side) * 0.5,
+                side,
+                side,
+            );
+            draw_icon(
+                &mut commands,
+                check,
+                IconKind::Check,
+                if item.enabled {
+                    tokens.foreground_for(
+                        ColorRole::Accent(AccentRole::Accent, AccentPart::Mark),
+                        fill,
+                        MARK_CONTRAST,
+                    )
+                } else {
+                    ink
+                },
+                false,
+                None,
+            );
+            label_rect.x += side + spacing;
+            label_rect.w -= side + spacing;
+        }
+        draw_text(
+            &mut commands,
+            tokens,
+            label_rect,
+            &item.label,
+            ink,
+            TypeRole::LabelMd,
+            TextAlign::Left,
+            1,
+        );
+        y += row_height + spacing;
         has_item = true;
     }
     if has_item {
-        y -= row_gap;
+        y -= spacing;
     }
-    y += pad + border_w;
+    y += menu_metrics.pad_y.0;
 
     let (anchor, margin) = match state.layout_preset {
         LayoutPreset::Omarchy => (
@@ -315,13 +397,13 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
         keyboard_interactivity: KeyboardMode::Exclusive,
         anchor,
         exclusive_zone: 0,
-        width: w as u32,
-        height: (y.ceil() as u32).max(40),
+        width: width.ceil() as u32,
+        height: y.max(menu_metrics.height.0).ceil() as u32,
         margin,
-        corner_radius: radius,
-        background: bg,
-        border_color: outline_variant,
-        border_width: border_w,
+        corner_radius: menu_metrics.radius.0,
+        background: Color::TRANSPARENT,
+        border_color: Color::TRANSPARENT,
+        border_width: 0.0,
         commands,
         hit_targets,
         animating: false,
@@ -329,7 +411,7 @@ fn build_tray_menu_surface(state: &AppState, menu: &TrayMenuState) -> SurfaceSpe
         ime_cursor_rect: None,
         track_pointer_motion: true,
     };
-    kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
+    draw_surface_frame(&mut spec, tokens, ElevationLevel::Level2);
     spec
 }
 

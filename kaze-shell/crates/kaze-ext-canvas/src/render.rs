@@ -2,10 +2,15 @@
 
 use image::imageops::FilterType;
 use image::ImageReader;
-use kaze_core::{
-    AppState, CanvasLayer, CanvasWidget, CanvasWidgetKind, Color, IconKind, MediaPlayback,
-    PaintCmd, Rect, TextAlign, ThemeMode, CANVAS_MIN_DIM,
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, DesignTokens, ForegroundRole,
+    TypeRole, FOCUS_LINE, HAIRLINE, MARK_CONTRAST, TEXT_CONTRAST, TRACK,
 };
+use kaze_core::{
+    AppState, CanvasLayer, CanvasWidget, CanvasWidgetKind, Color, CornerRadii, IconKind,
+    MediaPlayback, PaintCmd, Rect, TextAlign, CANVAS_MIN_DIM,
+};
+use kaze_ui::primitives as paint;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,19 +31,15 @@ pub struct CanvasPalette {
 
 impl CanvasPalette {
     pub fn from_state(state: &AppState) -> Self {
-        let p = match state.theme_mode {
-            ThemeMode::Dark => &state.palette.dark,
-            ThemeMode::Light => &state.palette.light,
-        };
-        let col = |s: &str, fb: Color| Color::from_hex(s).unwrap_or(fb);
+        let design = &state.design;
         Self {
-            primary: col(&p.primary, Color::rgba(126, 156, 216, 255)),
-            secondary: col(&p.secondary, Color::rgba(152, 187, 108, 255)),
-            surface_0: col(&p.surface, Color::rgba(31, 31, 40, 255)),
-            surface_1: col(&p.surface_container, Color::rgba(42, 42, 55, 255)),
-            fg: col(&p.on_surface, Color::rgba(220, 215, 186, 255)),
-            bg: col(&p.on_primary, Color::rgba(22, 22, 29, 255)),
-            border: col(&p.outline, Color::rgba(84, 84, 109, 255)),
+            primary: design.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Mark)),
+            secondary: design.color(ColorRole::Accent(AccentRole::Info, AccentPart::Mark)),
+            surface_0: design.color(ColorRole::Background(BackgroundRole::Base)),
+            surface_1: design.color(ColorRole::Background(BackgroundRole::Card)),
+            fg: design.color(ColorRole::Foreground(ForegroundRole::Primary)),
+            bg: design.color(ColorRole::Accent(AccentRole::Accent, AccentPart::OnFill)),
+            border: design.color(ColorRole::Border(BorderRole::Decorative)),
         }
     }
 }
@@ -122,6 +123,7 @@ pub fn render_widget_group(
     let w = widget.width.max(CANVAS_MIN_DIM);
     let h = widget.height.max(CANVAS_MIN_DIM);
     let local_rect = Rect::new(0.0, 0.0, w, h);
+    let design = &state.design;
     let mut commands = Vec::new();
     let accent = widget
         .color
@@ -136,28 +138,19 @@ pub fn render_widget_group(
                 widget,
                 local_rect,
                 accent,
-                pal,
+                design,
                 cache,
                 selected,
             );
         }
         _ => {
-            commands.push(PaintCmd::RoundedRect {
-                rect: local_rect,
-                radius: 16.0,
-                fill: Some(Color::rgba(
-                    pal.surface_0.r,
-                    pal.surface_0.g,
-                    pal.surface_0.b,
-                    224,
-                )),
-                stroke: Some(if selected {
-                    pal.primary
-                } else {
-                    Color::rgba(pal.border.r, pal.border.g, pal.border.b, 175)
-                }),
-                stroke_width: if selected { 2.0 } else { 1.0 },
-            });
+            draw_widget_frame(
+                &mut commands,
+                design,
+                local_rect,
+                BackgroundRole::Card,
+                selected,
+            );
             render_standard_widget_body(&mut commands, widget, state, local_rect, accent, pal);
         }
     }
@@ -173,6 +166,30 @@ pub fn render_widget_group(
     }
 }
 
+fn draw_widget_frame(
+    commands: &mut Vec<PaintCmd>,
+    design: &DesignTokens,
+    rect: Rect,
+    background: BackgroundRole,
+    selected: bool,
+) {
+    let fill = design.color(ColorRole::Background(background));
+    let border = if selected {
+        BorderRole::Focus
+    } else {
+        BorderRole::Decorative
+    };
+    paint::draw_frame(
+        commands,
+        rect,
+        CornerRadii::uniform(design.geometry.card_radius.0),
+        fill,
+        design.color(ColorRole::Border(border)),
+        if selected { FOCUS_LINE.0 } else { HAIRLINE.0 },
+        Color::TRANSPARENT,
+    );
+}
+
 fn render_standard_widget_body(
     commands: &mut Vec<PaintCmd>,
     widget: &CanvasWidget,
@@ -183,21 +200,46 @@ fn render_standard_widget_body(
 ) {
     let w = rect.w;
     let h = rect.h;
-    let pad = 12.0;
+    let design = &state.design;
+    let pad = design.space.scale[6].0;
     let iw = (w - pad * 2.0).max(8.0);
-    let muted = Color::rgba(pal.fg.r, pal.fg.g, pal.fg.b, 165);
+    let muted = design.foreground_for(
+        ColorRole::Foreground(ForegroundRole::Muted),
+        pal.surface_1,
+        TEXT_CONTRAST,
+    );
+    let accent_ink = if design.foreground_meets_contrast(accent, pal.surface_1, TEXT_CONTRAST) {
+        accent
+    } else {
+        design.foreground_for(
+            ColorRole::Accent(AccentRole::Accent, AccentPart::Ink),
+            pal.surface_1,
+            TEXT_CONTRAST,
+        )
+    };
+    let accent = if design.foreground_meets_contrast(accent, pal.surface_1, MARK_CONTRAST) {
+        accent
+    } else {
+        design.foreground_for(
+            ColorRole::Accent(AccentRole::Accent, AccentPart::Mark),
+            pal.surface_1,
+            MARK_CONTRAST,
+        )
+    };
 
     match widget.kind {
         CanvasWidgetKind::Clock => {
             let hhmm = state.clock.format_hh_mm();
-            commands.push(PaintCmd::TabularText {
-                rect: Rect::new(pad, 10.0, iw, (h * 0.56).max(28.0)),
-                text: hhmm,
-                color: pal.fg,
-                size: (h * 0.34).clamp(18.0, 44.0),
-                bold: true,
-                align: TextAlign::Center,
-            });
+            paint::draw_text(
+                commands,
+                design,
+                Rect::new(pad, 10.0, iw, (h * 0.56).max(28.0)),
+                hhmm,
+                pal.fg,
+                TypeRole::DisplaySm,
+                TextAlign::Center,
+                1,
+            );
             let subtitle = if !widget.title.is_empty() {
                 widget.title.clone()
             } else {
@@ -207,75 +249,73 @@ fn render_standard_widget_body(
                 )
             };
             if h >= 68.0 {
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(pad, (h * 0.64).min(h - 24.0), iw, 20.0),
-                    text: subtitle,
-                    color: accent,
-                    size: 12.0,
-                    bold: false,
-                    align: TextAlign::Center,
-                    max_lines: 1,
-                });
+                paint::draw_text(
+                    commands,
+                    design,
+                    Rect::new(pad, (h * 0.64).min(h - 24.0), iw, 20.0),
+                    subtitle,
+                    accent_ink,
+                    TypeRole::LabelSm,
+                    TextAlign::Center,
+                    1,
+                );
             }
         }
         CanvasWidgetKind::SystemMonitor => {
             let sm = &state.sysmon;
-            commands.push(PaintCmd::Icon {
-                rect: Rect::new(pad, 10.0, 16.0, 16.0),
-                kind: IconKind::Cpu,
-                color: accent,
-                stroke_width: 1.6,
-                level: None,
-            });
+            paint::draw_icon(
+                commands,
+                Rect::new(pad, 10.0, 16.0, 16.0),
+                IconKind::Cpu,
+                accent,
+                false,
+                None,
+            );
             let title = if widget.title.is_empty() {
                 "SYSTEM"
             } else {
                 widget.title.as_str()
             };
-            commands.push(PaintCmd::Text {
-                rect: Rect::new(pad + 22.0, 10.0, (iw - 22.0).max(8.0), 16.0),
-                text: title.to_string(),
-                color: muted,
-                size: 10.5,
-                bold: true,
-                align: TextAlign::Left,
-            });
+            paint::draw_text(
+                commands,
+                design,
+                Rect::new(pad + 22.0, 10.0, (iw - 22.0).max(8.0), 16.0),
+                title.to_string(),
+                muted,
+                TypeRole::Caption,
+                TextAlign::Left,
+                1,
+            );
             let cpu_pct = sm.cpu_pct.clamp(0.0, 100.0);
-            commands.push(PaintCmd::TabularText {
-                rect: Rect::new(pad, 34.0, iw, 22.0),
-                text: format!("CPU {cpu_pct:.0}%"),
-                color: pal.fg,
-                size: 14.0,
-                bold: true,
-                align: TextAlign::Left,
-            });
-            let bar_w = (iw * (cpu_pct / 100.0)).round();
-            commands.push(PaintCmd::RoundedRect {
-                rect: Rect::new(pad, 58.0, iw, 6.0),
-                radius: 3.0,
-                fill: Some(pal.surface_1),
-                stroke: None,
-                stroke_width: 0.0,
-            });
-            if bar_w >= 1.0 {
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(pad, 58.0, bar_w, 6.0),
-                    radius: 3.0,
-                    fill: Some(accent),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-            }
+            paint::draw_text(
+                commands,
+                design,
+                Rect::new(pad, 34.0, iw, 22.0),
+                format!("CPU {cpu_pct:.0}%"),
+                pal.fg,
+                TypeRole::MonoTabular,
+                TextAlign::Left,
+                1,
+            );
+            paint::draw_progress(
+                commands,
+                design,
+                Rect::new(pad, 58.0, iw, TRACK.0),
+                cpu_pct / 100.0,
+                AccentRole::Accent,
+            );
             if h >= 92.0 {
                 let mem_line = format!("RAM {}/{} MiB", sm.ram_used_mib, sm.ram_total_mib);
-                commands.push(PaintCmd::TabularText {
-                    rect: Rect::new(pad, 72.0, iw, 18.0),
-                    text: mem_line,
-                    color: muted,
-                    size: 11.0,
-                    bold: false,
-                    align: TextAlign::Left,
-                });
+                paint::draw_text(
+                    commands,
+                    design,
+                    Rect::new(pad, 72.0, iw, 18.0),
+                    mem_line,
+                    muted,
+                    TypeRole::MonoTabular,
+                    TextAlign::Left,
+                    1,
+                );
             }
             if h >= 116.0 {
                 let net_line = format!(
@@ -285,48 +325,53 @@ fn render_standard_widget_body(
                     sm.temp_c
                         .map_or_else(|| "--".into(), |t| format!("{t:.0} C"))
                 );
-                commands.push(PaintCmd::TabularText {
-                    rect: Rect::new(pad, 94.0, iw, 18.0),
-                    text: net_line,
-                    color: muted,
-                    size: 10.5,
-                    bold: false,
-                    align: TextAlign::Left,
-                });
+                paint::draw_text(
+                    commands,
+                    design,
+                    Rect::new(pad, 94.0, iw, 18.0),
+                    net_line,
+                    muted,
+                    TypeRole::MonoTabular,
+                    TextAlign::Left,
+                    1,
+                );
             }
         }
         CanvasWidgetKind::MediaPlayer => {
-            commands.push(PaintCmd::Icon {
-                rect: Rect::new(pad, 12.0, 18.0, 18.0),
-                kind: IconKind::Music,
-                color: accent,
-                stroke_width: 1.6,
-                level: None,
-            });
+            paint::draw_icon(
+                commands,
+                Rect::new(pad, 12.0, 18.0, 18.0),
+                IconKind::Music,
+                accent,
+                false,
+                None,
+            );
             let title = if state.media.active && !state.media.title.is_empty() {
                 state.media.title.clone()
             } else {
                 "No media playing".to_string()
             };
-            commands.push(PaintCmd::RichText {
-                rect: Rect::new(pad + 24.0, 10.0, (iw - 24.0).max(8.0), 22.0),
-                text: title,
-                color: pal.fg,
-                size: 12.5,
-                bold: true,
-                align: TextAlign::Left,
-                max_lines: 1,
-            });
+            paint::draw_text(
+                commands,
+                design,
+                Rect::new(pad + 24.0, 10.0, (iw - 24.0).max(8.0), 22.0),
+                title,
+                pal.fg,
+                TypeRole::LabelSm,
+                TextAlign::Left,
+                1,
+            );
             if state.media.active && !state.media.artist.is_empty() && h >= 68.0 {
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(pad + 24.0, 32.0, (iw - 24.0).max(8.0), 18.0),
-                    text: state.media.artist.clone(),
-                    color: muted,
-                    size: 11.0,
-                    bold: false,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                });
+                paint::draw_text(
+                    commands,
+                    design,
+                    Rect::new(pad + 24.0, 32.0, (iw - 24.0).max(8.0), 18.0),
+                    state.media.artist.clone(),
+                    muted,
+                    TypeRole::Caption,
+                    TextAlign::Left,
+                    1,
+                );
             }
             if h >= 88.0 {
                 let cy = h - 32.0;
@@ -336,50 +381,56 @@ fn render_standard_widget_body(
                 } else {
                     IconKind::Play
                 };
-                commands.push(PaintCmd::Icon {
-                    rect: Rect::new(cx - 40.0, cy, 18.0, 18.0),
-                    kind: IconKind::Prev,
-                    color: pal.fg,
-                    stroke_width: 1.6,
-                    level: None,
-                });
-                commands.push(PaintCmd::Icon {
-                    rect: Rect::new(cx - 9.0, cy, 18.0, 18.0),
-                    kind: play_icon,
-                    color: accent,
-                    stroke_width: 1.8,
-                    level: None,
-                });
-                commands.push(PaintCmd::Icon {
-                    rect: Rect::new(cx + 22.0, cy, 18.0, 18.0),
-                    kind: IconKind::Next,
-                    color: pal.fg,
-                    stroke_width: 1.6,
-                    level: None,
-                });
+                paint::draw_icon(
+                    commands,
+                    Rect::new(cx - 40.0, cy, 18.0, 18.0),
+                    IconKind::Prev,
+                    pal.fg,
+                    false,
+                    None,
+                );
+                paint::draw_icon(
+                    commands,
+                    Rect::new(cx - 9.0, cy, 18.0, 18.0),
+                    play_icon,
+                    accent,
+                    false,
+                    None,
+                );
+                paint::draw_icon(
+                    commands,
+                    Rect::new(cx + 22.0, cy, 18.0, 18.0),
+                    IconKind::Next,
+                    pal.fg,
+                    false,
+                    None,
+                );
             }
         }
         CanvasWidgetKind::Weather => {
-            commands.push(PaintCmd::Icon {
-                rect: Rect::new(pad, 12.0, 22.0, 22.0),
-                kind: IconKind::Weather,
-                color: accent,
-                stroke_width: 1.6,
-                level: None,
-            });
+            paint::draw_icon(
+                commands,
+                Rect::new(pad, 12.0, 22.0, 22.0),
+                IconKind::Weather,
+                accent,
+                false,
+                None,
+            );
             let temp = if state.weather.available {
                 format!("{:.0} C", state.weather.temp_c)
             } else {
                 "-- C".to_string()
             };
-            commands.push(PaintCmd::TabularText {
-                rect: Rect::new(pad + 28.0, 10.0, (iw - 28.0).max(8.0), 28.0),
-                text: temp,
-                color: pal.fg,
-                size: 21.0,
-                bold: true,
-                align: TextAlign::Left,
-            });
+            paint::draw_text(
+                commands,
+                design,
+                Rect::new(pad + 28.0, 10.0, (iw - 28.0).max(8.0), 28.0),
+                temp,
+                pal.fg,
+                TypeRole::DisplaySm,
+                TextAlign::Left,
+                1,
+            );
             let cond = if state.weather.available {
                 format!(
                     "{} - {}",
@@ -391,62 +442,69 @@ fn render_standard_widget_body(
                 "Weather unavailable".to_string()
             };
             if h >= 68.0 {
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(pad, 44.0, iw, 20.0),
-                    text: cond,
-                    color: muted,
-                    size: 11.5,
-                    bold: false,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                });
+                paint::draw_text(
+                    commands,
+                    design,
+                    Rect::new(pad, 44.0, iw, 20.0),
+                    cond,
+                    muted,
+                    TypeRole::Caption,
+                    TextAlign::Left,
+                    1,
+                );
             }
             if state.weather.available && h >= 92.0 {
-                commands.push(PaintCmd::TabularText {
-                    rect: Rect::new(pad, 68.0, iw, 18.0),
-                    text: format!(
+                paint::draw_text(
+                    commands,
+                    design,
+                    Rect::new(pad, 68.0, iw, 18.0),
+                    format!(
                         "H {}%  W {:.0} km/h",
                         state.weather.humidity_pct, state.weather.wind_kph
                     ),
-                    color: muted,
-                    size: 10.5,
-                    bold: false,
-                    align: TextAlign::Left,
-                });
+                    muted,
+                    TypeRole::MonoTabular,
+                    TextAlign::Left,
+                    1,
+                );
             }
         }
         CanvasWidgetKind::CalendarAgenda => {
-            commands.push(PaintCmd::Icon {
-                rect: Rect::new(pad, 10.0, 16.0, 16.0),
-                kind: IconKind::Calendar,
-                color: accent,
-                stroke_width: 1.6,
-                level: None,
-            });
+            paint::draw_icon(
+                commands,
+                Rect::new(pad, 10.0, 16.0, 16.0),
+                IconKind::Calendar,
+                accent,
+                false,
+                None,
+            );
             let hdr = if widget.title.is_empty() {
                 "AGENDA"
             } else {
                 widget.title.as_str()
             };
-            commands.push(PaintCmd::Text {
-                rect: Rect::new(pad + 22.0, 10.0, (iw - 22.0).max(8.0), 16.0),
-                text: hdr.to_string(),
-                color: muted,
-                size: 10.5,
-                bold: true,
-                align: TextAlign::Left,
-            });
+            paint::draw_text(
+                commands,
+                design,
+                Rect::new(pad + 22.0, 10.0, (iw - 22.0).max(8.0), 16.0),
+                hdr.to_string(),
+                muted,
+                TypeRole::Caption,
+                TextAlign::Left,
+                1,
+            );
             let mut y = 34.0;
             if state.calendar.events.is_empty() {
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(pad, y, iw, 20.0),
-                    text: "No upcoming events".into(),
-                    color: muted,
-                    size: 11.5,
-                    bold: false,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                });
+                paint::draw_text(
+                    commands,
+                    design,
+                    Rect::new(pad, y, iw, 20.0),
+                    "No upcoming events",
+                    muted,
+                    TypeRole::Caption,
+                    TextAlign::Left,
+                    1,
+                );
             } else {
                 for ev in state.calendar.events.iter().take(4) {
                     if y + 20.0 > h - 8.0 {
@@ -457,15 +515,16 @@ fn render_standard_widget_body(
                     } else {
                         format!("{} ({})", ev.title, ev.location)
                     };
-                    commands.push(PaintCmd::RichText {
-                        rect: Rect::new(pad, y, iw, 20.0),
-                        text: line,
-                        color: pal.fg,
-                        size: 11.5,
-                        bold: false,
-                        align: TextAlign::Left,
-                        max_lines: 1,
-                    });
+                    paint::draw_text(
+                        commands,
+                        design,
+                        Rect::new(pad, y, iw, 20.0),
+                        line,
+                        pal.fg,
+                        TypeRole::Caption,
+                        TextAlign::Left,
+                        1,
+                    );
                     y += 22.0;
                 }
             }
@@ -476,15 +535,16 @@ fn render_standard_widget_body(
             } else {
                 widget.title.as_str()
             };
-            commands.push(PaintCmd::RichText {
-                rect: Rect::new(pad, 10.0, iw, 18.0),
-                text: hdr.to_string(),
-                color: accent,
-                size: 11.5,
-                bold: true,
-                align: TextAlign::Left,
-                max_lines: 1,
-            });
+            paint::draw_text(
+                commands,
+                design,
+                Rect::new(pad, 10.0, iw, 18.0),
+                hdr.to_string(),
+                accent_ink,
+                TypeRole::Caption,
+                TextAlign::Left,
+                1,
+            );
             let body = if widget.text.trim().is_empty() {
                 "[ ] Add tasks in config"
             } else {
@@ -495,15 +555,16 @@ fn render_standard_widget_body(
                 if y + 18.0 > h - 8.0 {
                     break;
                 }
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(pad, y, iw, 18.0),
-                    text: line.to_string(),
-                    color: pal.fg,
-                    size: 11.5,
-                    bold: false,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                });
+                paint::draw_text(
+                    commands,
+                    design,
+                    Rect::new(pad, y, iw, 18.0),
+                    line.to_string(),
+                    pal.fg,
+                    TypeRole::Caption,
+                    TextAlign::Left,
+                    1,
+                );
                 y += 20.0;
             }
         }
@@ -517,46 +578,55 @@ fn render_standard_widget_body(
             } else {
                 "Launch Terminal".to_string()
             };
-            commands.push(PaintCmd::RoundedRect {
-                rect: Rect::new(pad, (h - 36.0) * 0.5, 36.0, 36.0),
-                radius: 10.0,
-                fill: Some(accent),
-                stroke: None,
-                stroke_width: 0.0,
-            });
-            commands.push(PaintCmd::Icon {
-                rect: Rect::new(pad + 9.0, (h - 18.0) * 0.5, 18.0, 18.0),
-                kind: IconKind::Windows,
-                color: pal.bg,
-                stroke_width: 1.8,
-                level: None,
-            });
-            commands.push(PaintCmd::RichText {
-                rect: Rect::new(pad + 46.0, (h - 22.0) * 0.5, (iw - 46.0).max(8.0), 22.0),
-                text: label,
-                color: pal.fg,
-                size: 13.0,
-                bold: true,
-                align: TextAlign::Left,
-                max_lines: 1,
-            });
+            let tile = Rect::new(pad, (h - 36.0) * 0.5, 36.0, 36.0);
+            let fill = design.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Fill));
+            paint::draw_frame(
+                commands,
+                tile,
+                CornerRadii::uniform(design.geometry.control_radius.0),
+                fill,
+                Color::TRANSPARENT,
+                0,
+                Color::TRANSPARENT,
+            );
+            paint::draw_icon(
+                commands,
+                Rect::new(pad + 9.0, (h - 18.0) * 0.5, 18.0, 18.0),
+                IconKind::Windows,
+                pal.bg,
+                false,
+                None,
+            );
+            paint::draw_text(
+                commands,
+                design,
+                Rect::new(pad + 46.0, (h - 22.0) * 0.5, (iw - 46.0).max(8.0), 22.0),
+                label,
+                pal.fg,
+                TypeRole::LabelMd,
+                TextAlign::Left,
+                1,
+            );
         }
         CanvasWidgetKind::HardwareStatus => {
-            commands.push(PaintCmd::Icon {
-                rect: Rect::new(pad, 10.0, 16.0, 16.0),
-                kind: IconKind::Sliders,
-                color: accent,
-                stroke_width: 1.6,
-                level: None,
-            });
-            commands.push(PaintCmd::Text {
-                rect: Rect::new(pad + 22.0, 10.0, (iw - 22.0).max(8.0), 16.0),
-                text: "HARDWARE".into(),
-                color: muted,
-                size: 10.5,
-                bold: true,
-                align: TextAlign::Left,
-            });
+            paint::draw_icon(
+                commands,
+                Rect::new(pad, 10.0, 16.0, 16.0),
+                IconKind::Sliders,
+                accent,
+                false,
+                None,
+            );
+            paint::draw_text(
+                commands,
+                design,
+                Rect::new(pad + 22.0, 10.0, (iw - 22.0).max(8.0), 16.0),
+                "HARDWARE",
+                muted,
+                TypeRole::Caption,
+                TextAlign::Left,
+                1,
+            );
             let bat = if state.battery.present {
                 format!("Bat {}%", state.battery.percentage)
             } else {
@@ -571,18 +641,22 @@ fn render_standard_widget_body(
             } else {
                 "Offline".to_string()
             };
-            commands.push(PaintCmd::TabularText {
-                rect: Rect::new(pad, 34.0, iw, 20.0),
-                text: format!("{bat} | Vol {}%", state.audio.volume_pct),
-                color: pal.fg,
-                size: 12.0,
-                bold: true,
-                align: TextAlign::Left,
-            });
+            paint::draw_text(
+                commands,
+                design,
+                Rect::new(pad, 34.0, iw, 20.0),
+                format!("{bat} | Vol {}%", state.audio.volume_pct),
+                pal.fg,
+                TypeRole::MonoTabular,
+                TextAlign::Left,
+                1,
+            );
             if h >= 76.0 {
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(pad, 58.0, iw, 18.0),
-                    text: format!(
+                paint::draw_text(
+                    commands,
+                    design,
+                    Rect::new(pad, 58.0, iw, 18.0),
+                    format!(
                         "{net}{}{}",
                         if state.nightlight_enabled {
                             " | Night"
@@ -595,12 +669,11 @@ fn render_standard_widget_body(
                             ""
                         }
                     ),
-                    color: muted,
-                    size: 11.0,
-                    bold: false,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                });
+                    muted,
+                    TypeRole::Caption,
+                    TextAlign::Left,
+                    1,
+                );
             }
         }
         CanvasWidgetKind::Image | CanvasWidgetKind::Sticker => {}
@@ -612,7 +685,7 @@ fn render_media_widget_body(
     widget: &CanvasWidget,
     rect: Rect,
     accent: Color,
-    pal: &CanvasPalette,
+    design: &DesignTokens,
     cache: &mut ImageCache,
     selected: bool,
 ) {
@@ -630,22 +703,7 @@ fn render_media_widget_body(
     let path_candidate = expanded.as_deref().or(path_candidate);
 
     if widget.kind == CanvasWidgetKind::Image {
-        commands.push(PaintCmd::RoundedRect {
-            rect,
-            radius: 14.0,
-            fill: Some(Color::rgba(
-                pal.surface_0.r,
-                pal.surface_0.g,
-                pal.surface_0.b,
-                200,
-            )),
-            stroke: Some(if selected {
-                pal.primary
-            } else {
-                Color::rgba(pal.border.r, pal.border.g, pal.border.b, 140)
-            }),
-            stroke_width: if selected { 2.0 } else { 1.0 },
-        });
+        draw_widget_frame(commands, design, rect, BackgroundRole::ImageWell, selected);
         if let Some((iw, ih, rgba)) = path_candidate.and_then(|p| cache.get_or_load(p)) {
             commands.push(PaintCmd::Image {
                 rect: Rect::new(4.0, 4.0, (w - 8.0).max(8.0), (h - 8.0).max(8.0)),
@@ -655,13 +713,14 @@ fn render_media_widget_body(
             });
         } else {
             let icon_s = (w.min(h) * 0.35).clamp(16.0, 40.0);
-            commands.push(PaintCmd::Icon {
-                rect: Rect::new((w - icon_s) * 0.5, (h - icon_s) * 0.5, icon_s, icon_s),
-                kind: IconKind::Camera,
-                color: accent,
-                stroke_width: 1.6,
-                level: None,
-            });
+            paint::draw_icon(
+                commands,
+                Rect::new((w - icon_s) * 0.5, (h - icon_s) * 0.5, icon_s, icon_s),
+                IconKind::Camera,
+                accent,
+                false,
+                None,
+            );
         }
         return;
     }
@@ -699,20 +758,28 @@ fn render_media_widget_body(
     }
 
     if !rendered_svg {
-        render_builtin_sticker(commands, &widget.text, rect, accent);
+        render_builtin_sticker(commands, &widget.text, rect, accent, design);
     }
     if selected {
-        commands.push(PaintCmd::RoundedRect {
+        paint::draw_frame(
+            commands,
             rect,
-            radius: 12.0,
-            fill: None,
-            stroke: Some(pal.primary),
-            stroke_width: 2.0,
-        });
+            CornerRadii::uniform(design.geometry.card_radius.0),
+            Color::TRANSPARENT,
+            design.color(ColorRole::Border(BorderRole::Focus)),
+            FOCUS_LINE.0,
+            Color::TRANSPARENT,
+        );
     }
 }
 
-fn render_builtin_sticker(commands: &mut Vec<PaintCmd>, preset: &str, rect: Rect, accent: Color) {
+fn render_builtin_sticker(
+    commands: &mut Vec<PaintCmd>,
+    preset: &str,
+    rect: Rect,
+    accent: Color,
+    design: &DesignTokens,
+) {
     let cx = rect.x + rect.w * 0.5;
     let cy = rect.y + rect.h * 0.5;
     let r = (rect.w.min(rect.h) * 0.42).max(10.0);
@@ -748,7 +815,7 @@ fn render_builtin_sticker(commands: &mut Vec<PaintCmd>, preset: &str, rect: Rect
                 cx: cx + r * 0.35,
                 cy: cy - r * 0.2,
                 radius: r * 0.72,
-                fill: Color::rgba(20, 22, 30, 240),
+                fill: design.color(ColorRole::Background(BackgroundRole::Base)),
             });
         }
         "bolt" => {
@@ -1106,7 +1173,7 @@ mod tests {
         };
         assert!(commands.iter().any(|cmd| matches!(
             cmd,
-            PaintCmd::RichText { text, .. } if text == "Open Terminal"
+            PaintCmd::Design(kaze_core::surface::DesignPaint::Text { text, .. }) if text == "Open Terminal"
         )));
     }
 }

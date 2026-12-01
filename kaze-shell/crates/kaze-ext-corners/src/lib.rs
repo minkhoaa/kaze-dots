@@ -1,10 +1,12 @@
 #![deny(clippy::unwrap_used)]
 
+use kaze_core::design::DesignTokens;
 use kaze_core::{
     Anchor, AppState, Color, CornerPos, DirtyFlags, EdgeInsets, HotCornerActionConfig, IpcResult,
-    KazeExtension, KeyboardMode, Layer, OutputInfo, PaintCmd, Rect, ShellAction, ShellContext,
-    SurfaceSpec, SystemEvent,
+    KazeExtension, KeyboardMode, Layer, OutputInfo, Rect, ShellAction, ShellContext, SurfaceSpec,
+    SystemEvent,
 };
+use kaze_ui::primitives::draw_concave_corner;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -118,7 +120,6 @@ impl CornersExtension {
         }
         let corners_cfg = &state.config.corners;
         let radius = corners_cfg.screen_corners_radius.clamp(0.0, 64.0);
-        let mask_col = Color::rgba(0, 0, 0, 255);
 
         for output in state.outputs.values() {
             if state.is_output_excluded(&output.name) {
@@ -128,7 +129,11 @@ impl CornersExtension {
                 let side = radius.ceil() as u32;
                 for c in &CORNERS {
                     self.cached_specs.push(build_screen_corner_surface(
-                        output, *c, side, radius, mask_col,
+                        output,
+                        *c,
+                        side,
+                        radius,
+                        &state.design,
                     ));
                 }
             }
@@ -309,7 +314,7 @@ fn build_screen_corner_surface(
     corner: CornerDescriptor,
     side: u32,
     radius: f32,
-    color: Color,
+    tokens: &DesignTokens,
 ) -> SurfaceSpec {
     SurfaceSpec {
         id: format!("corners:mask:{}:{}", corner.key, output.name),
@@ -326,11 +331,7 @@ fn build_screen_corner_surface(
         background: Color::TRANSPARENT,
         border_color: Color::TRANSPARENT,
         border_width: 0.0,
-        commands: vec![PaintCmd::ConcaveCorner {
-            corner: corner.pos,
-            radius,
-            color,
-        }],
+        commands: vec![draw_concave_corner(tokens, corner.pos, radius)],
         hit_targets: Vec::new(),
         animating: false,
         // Pure click-through empty wl_region.
@@ -344,6 +345,7 @@ fn build_screen_corner_surface(
 mod tests {
     use super::*;
     use kaze_core::Config;
+    use kaze_core::PaintCmd;
     use std::time::Duration;
 
     fn virtual_out(name: &str) -> OutputInfo {

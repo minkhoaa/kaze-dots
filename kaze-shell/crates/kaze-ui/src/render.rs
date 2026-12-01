@@ -1,4 +1,9 @@
+use crate::buffer::{BufferLayout, RasterScale};
 use crate::icons::draw_material_icon;
+use kaze_core::design::TypeStyle;
+
+#[path = "kds_render.rs"]
+mod kds_render;
 use ab_glyph::{point, Font, FontRef, GlyphId, ScaleFont, VariableFont};
 use cosmic_text::{
     fontdb, Align as CosmicAlign, Attrs, Buffer as CosmicBuffer, Ellipsize, EllipsizeHeightLimit,
@@ -28,8 +33,10 @@ const ARCH_NOTO_REGULAR: &str = "/usr/share/fonts/noto/NotoSans-Regular.ttf";
 const ARCH_NOTO_MEDIUM: &str = "/usr/share/fonts/noto/NotoSans-Medium.ttf";
 const ARCH_NOTO_BOLD: &str = "/usr/share/fonts/noto/NotoSans-Bold.ttf";
 const ARCH_CASKAYDIA_REGULAR: &str = "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Regular.ttf";
+const ARCH_CASKAYDIA_SEMIBOLD: &str = "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-SemiBold.ttf";
 const ARCH_CASKAYDIA_BOLD: &str = "/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Bold.ttf";
 const ARCH_JETBRAINS_REGULAR: &str = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf";
+const ARCH_JETBRAINS_MEDIUM: &str = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Medium.ttf";
 const ARCH_JETBRAINS_BOLD: &str = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf";
 const ARCH_EMOJI_FONT: &str = "/usr/share/fonts/noto/NotoColorEmoji.ttf";
 const ARCH_ARABIC_FONT: &str = "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf";
@@ -99,21 +106,21 @@ fn resolve_named_font_spec(hint: &str, weight_idx: usize) -> Option<(String, Pat
     } else if trimmed.eq_ignore_ascii_case("CaskaydiaCove Nerd Font")
         || trimmed.eq_ignore_ascii_case("CaskaydiaCove NF")
     {
-        let path = if weight_idx == 2 {
-            ARCH_CASKAYDIA_BOLD
-        } else {
-            ARCH_CASKAYDIA_REGULAR
-        };
+        let path = [
+            ARCH_CASKAYDIA_REGULAR,
+            ARCH_CASKAYDIA_SEMIBOLD,
+            ARCH_CASKAYDIA_BOLD,
+        ][weight_idx];
         let p = FsPath::new(path);
         if p.is_file() {
             return Some(("CaskaydiaCove Nerd Font".to_string(), p.to_path_buf()));
         }
     } else if trimmed.eq_ignore_ascii_case("JetBrainsMono Nerd Font") {
-        let path = if weight_idx == 2 {
-            ARCH_JETBRAINS_BOLD
-        } else {
-            ARCH_JETBRAINS_REGULAR
-        };
+        let path = [
+            ARCH_JETBRAINS_REGULAR,
+            ARCH_JETBRAINS_MEDIUM,
+            ARCH_JETBRAINS_BOLD,
+        ][weight_idx];
         let p = FsPath::new(path);
         if p.is_file() {
             return Some(("JetBrainsMono Nerd Font".to_string(), p.to_path_buf()));
@@ -163,7 +170,7 @@ fn resolve_rich_base_font_paths(
     }
 
     let mut mono_family = String::new();
-    for idx in [0usize, 2usize] {
+    for idx in 0..=2 {
         if let Some((fam, p)) = resolve_named_font_spec(font_hint, idx) {
             if mono_family.is_empty() && !fam.is_empty() {
                 mono_family = fam;
@@ -242,6 +249,7 @@ struct RichStyle {
     max_lines: u8,
     ellipsize: bool,
     mono: bool,
+    design: Option<TypeStyle>,
 }
 
 impl RichStyle {
@@ -256,6 +264,7 @@ impl RichStyle {
             max_lines,
             ellipsize: false,
             mono: false,
+            design: None,
         }
     }
 }
@@ -352,19 +361,23 @@ impl RichTextEngine {
         color: Color,
         px_size: f32,
         style: RichStyle,
-        scale: f32,
+        scale: RasterScale,
     ) {
         if rect.w <= 0.0 || rect.h <= 0.0 || text.is_empty() {
             return;
         }
-        let rx = rect.x * scale;
-        let ry = rect.y * scale;
-        let rw = (rect.w * scale).max(1.0);
-        let rh = (rect.h * scale).max(1.0);
+        let rx = rect.x * scale.x;
+        let ry = rect.y * scale.y;
+        let rw = (rect.w * scale.x).max(1.0);
+        let rh = (rect.h * scale.y).max(1.0);
         let quantize = |v: f32| (v * 4.0).round() * 0.25;
         let [width, height, px_size] = [rw, rh, px_size].map(quantize);
         let metrics = [width, height, px_size];
-        let line_height = (px_size * 1.32).max(px_size + 2.0);
+        let line_height = style
+            .design
+            .map_or((px_size * 1.32).max(px_size + 2.0), |style| {
+                style.line_height.0.min(rh).max(1.0)
+            });
         self.ensure_scripts(text);
         let limit = if style.max_lines == 0 {
             usize::MAX
@@ -399,7 +412,11 @@ impl RichTextEngine {
                     FontWeight::Medium => Weight::MEDIUM,
                     FontWeight::Bold => Weight::BOLD,
                 };
-                let attrs = Attrs::new().family(family).weight(weight);
+                let attrs = design_attrs(
+                    Attrs::new().family(family).weight(weight),
+                    style.design,
+                    px_size,
+                );
                 let align = match style.align {
                     TextAlign::Left => CosmicAlign::Left,
                     TextAlign::Center => CosmicAlign::Center,
@@ -564,16 +581,23 @@ impl RichTextEngine {
         selection_color: Color,
         placeholder_color: Color,
         px_size: f32,
-        scale: f32,
-    ) {
-        let rx = rect.x * scale;
-        let ry = rect.y * scale;
-        let rw = (rect.w * scale).max(1.0);
-        let rh = (rect.h * scale).max(1.0);
-        let line_height = (px_size * 1.32).max(px_size + 2.0);
+        scale: RasterScale,
+        design: Option<(TypeStyle, bool)>,
+    ) -> Rect {
+        let rx = rect.x * scale.x;
+        let ry = rect.y * scale.y;
+        let rw = (rect.w * scale.x).max(1.0);
+        let rh = (rect.h * scale.y).max(1.0);
+
+        let style = design.map(|(style, _)| style);
+        let show_caret = design.is_none_or(|(_, focus)| focus);
+        let line_height = style.map_or((px_size * 1.32).max(px_size + 2.0), |style| {
+            style.line_height.0.min(rh).max(1.0)
+        });
+
         let y_off = ((rh - line_height) * 0.5).max(0.0);
-        let caret_h = line_height.min((rh - 4.0 * scale).max(6.0));
-        let caret_y = ry + ((rh - caret_h) * 0.5).max(2.0 * scale);
+        let caret_h = line_height.min((rh - 4.0 * scale.y).max(6.0));
+        let caret_y = ry + ((rh - caret_h) * 0.5).max(2.0 * scale.y);
 
         if text.is_empty() && preedit.is_empty() {
             if !placeholder.is_empty() {
@@ -583,16 +607,21 @@ impl RichTextEngine {
                     placeholder,
                     placeholder_color,
                     px_size,
-                    RichStyle::legacy(false, TextAlign::Left, 1),
+                    RichStyle {
+                        design: style,
+                        ..RichStyle::legacy(false, TextAlign::Left, 1)
+                    },
                     scale,
                 );
             }
-            if let Some(caret) = SkiaRect::from_xywh(rx, caret_y, (2.0 * scale).max(1.0), caret_h) {
+            if let Some(caret) = SkiaRect::from_xywh(rx, caret_y, (2.0 * scale.x).max(1.0), caret_h)
+                .filter(|_| show_caret)
+            {
                 let mut paint = Paint::default();
                 paint.set_color(to_skia_color(color));
                 pixmap.fill_rect(caret, &paint, Transform::identity(), None);
             }
-            return;
+            return caret_rect(rx, caret_y, caret_h, scale);
         }
 
         let safe_cursor = clamp_char_boundary(text, cursor_byte.min(text.len()));
@@ -677,11 +706,19 @@ impl RichTextEngine {
         let mut buffer =
             CosmicBuffer::new(&mut self.font_system, Metrics::new(px_size, line_height));
         buffer.set_wrap(Wrap::None);
-        buffer.set_size(Some(rw * 4.0), Some(rh));
+        buffer.set_size(design.is_none().then_some(rw * 4.0), Some(rh));
 
-        let attrs = Attrs::new().family(Family::SansSerif);
+        let attrs = design_attrs(Attrs::new().family(Family::SansSerif), style, px_size);
         buffer.set_text(&display, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
+
+        let visual_caret = design.and_then(|_| {
+            buffer
+                .layout_runs()
+                .next()?
+                .cursor_position(&cosmic_text::Cursor::new(0, pre_end_disp))
+        });
+        let text_x = rx - visual_caret.map_or(0.0, |x| (x - rw + 2.0 * scale.x).max(0.0));
 
         let pm_w = pixmap.width() as i32;
         let pm_h = pixmap.height() as i32;
@@ -691,12 +728,12 @@ impl RichTextEngine {
         let clip_y1 = (ry + rh).ceil() as i32;
 
         // First pass: selection highlights & preedit underlines + compute visual caret X.
-        let mut caret_x = rx;
+        let mut caret_x = visual_caret.map_or(rx, |x| text_x + x);
         if let Some(run) = buffer.layout_runs().next() {
             let baseline_y = ry + y_off + run.line_y;
             let caret_target = pre_end_disp;
             for glyph in run.glyphs.iter() {
-                let gx = rx + glyph.x;
+                let gx = text_x + glyph.x;
                 let gw = glyph.w.max(1.0);
                 if let Some((ss, se)) = sel_disp {
                     if glyph.start < se && glyph.end > ss {
@@ -723,9 +760,9 @@ impl RichTextEngine {
                     if max_w > 0.0 {
                         if let Some(ur) = SkiaRect::from_xywh(
                             clamped_x,
-                            (baseline_y + 2.0 * scale).min(ry + rh - 2.0),
+                            (baseline_y + 2.0 * scale.y).min(ry + rh - 2.0),
                             gw.min(max_w),
-                            (1.5 * scale).max(1.0),
+                            (1.5 * scale.y).max(1.0),
                         ) {
                             let mut paint = Paint::default();
                             paint.set_color(to_skia_color(preedit_color));
@@ -733,8 +770,8 @@ impl RichTextEngine {
                         }
                     }
                 }
-                if glyph.end <= caret_target {
-                    caret_x = (gx + gw).min(rx + rw - 2.0 * scale);
+                if visual_caret.is_none() && glyph.end <= caret_target {
+                    caret_x = (gx + gw).min(rx + rw - 2.0 * scale.x);
                 }
             }
         }
@@ -747,7 +784,7 @@ impl RichTextEngine {
                     && glyph.start >= pre_start_disp
                     && glyph.end <= pre_end_disp;
                 let glyph_color = if is_preedit { preedit_color } else { color };
-                let physical = glyph.physical((rx, ry + y_off + run.line_y), 1.0);
+                let physical = glyph.physical((text_x, ry + y_off + run.line_y), 1.0);
                 let Some(image) = self.glyph_image(physical.cache_key) else {
                     continue;
                 };
@@ -850,17 +887,35 @@ impl RichTextEngine {
         }
 
         // Third pass: draw vertical caret bar.
-        if let Some(caret) = SkiaRect::from_xywh(
-            caret_x.clamp(rx, (rx + rw - 2.0).max(rx)),
-            caret_y,
-            (2.0 * scale).max(1.0),
-            caret_h,
-        ) {
+        let caret_x = caret_x.clamp(rx, (rx + rw - 2.0).max(rx));
+        if let Some(caret) =
+            SkiaRect::from_xywh(caret_x, caret_y, (2.0 * scale.x).max(1.0), caret_h)
+                .filter(|_| show_caret)
+        {
             let mut paint = Paint::default();
             paint.set_color(to_skia_color(color));
             pixmap.fill_rect(caret, &paint, Transform::identity(), None);
         }
+        caret_rect(caret_x, caret_y, caret_h, scale)
     }
+}
+
+fn caret_rect(x: f32, y: f32, height: f32, scale: RasterScale) -> Rect {
+    Rect::new(x / scale.x, y / scale.y, 2.0, height / scale.y)
+}
+
+fn design_attrs(mut attrs: Attrs<'_>, design: Option<TypeStyle>, px_size: f32) -> Attrs<'_> {
+    if let Some(style) = design {
+        attrs = attrs
+            .weight(Weight(style.weight))
+            .letter_spacing(style.letter_spacing.0 / px_size);
+        if style.tabular_nums {
+            let mut features = cosmic_text::FontFeatures::new();
+            features.enable(cosmic_text::FeatureTag::new(b"tnum"));
+            attrs = attrs.font_features(features);
+        }
+    }
+    attrs
 }
 
 fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -885,8 +940,9 @@ pub struct Renderer {
     sans_hint: String,
     clock_hint: String,
     regular_font: Option<MmappedFont>,
+    medium_mono_font: Option<Option<MmappedFont>>,
     bold_font: Option<MmappedFont>,
-    glyph_cache: HashMap<(FastFace, GlyphId, u16), CachedGlyph>,
+    glyph_cache: HashMap<(FastFace, GlyphId, u16, u16), CachedGlyph>,
     sans: Option<[Option<MmappedFont>; 3]>,
     clock: Option<[Option<MmappedFont>; 3]>,
     scratch_pixmaps: Vec<Pixmap>,
@@ -897,6 +953,7 @@ pub struct Renderer {
     rich_text: Option<RichTextEngine>,
     font_scale: f32,
     high_contrast: bool,
+    design_caret: Option<Rect>,
 }
 
 impl Renderer {
@@ -912,6 +969,7 @@ impl Renderer {
             sans_hint: sans_hint.to_string(),
             clock_hint: clock_hint.to_string(),
             regular_font,
+            medium_mono_font: None,
             bold_font,
             glyph_cache: HashMap::new(),
             sans: None,
@@ -924,7 +982,12 @@ impl Renderer {
             rich_text: None,
             font_scale: 1.0,
             high_contrast: false,
+            design_caret: None,
         }
+    }
+
+    pub(crate) fn take_design_caret(&mut self) -> Option<Rect> {
+        self.design_caret.take()
     }
 
     fn rich_text_engine(&mut self) -> &mut RichTextEngine {
@@ -1001,6 +1064,7 @@ impl Renderer {
         if self.font_hint != font_hint {
             self.font_hint = font_hint.to_string();
             self.regular_font = load_system_font(font_hint, false);
+            self.medium_mono_font = None;
             self.bold_font = load_system_font(font_hint, true);
         }
         if self.sans_hint != sans_hint {
@@ -1044,18 +1108,53 @@ impl Renderer {
         s: f32,
         out_argb8888: &mut [u8],
     ) {
-        self.render_layer(spec, pixels, s, out_argb8888, None, None);
+        self.render_layer(
+            spec,
+            pixels,
+            RasterScale::uniform(s),
+            out_argb8888,
+            None,
+            None,
+        );
     }
 
-    pub(crate) fn render_layer(
+    pub fn render_spec_layout(
         &mut self,
         spec: &SurfaceSpec,
-        (px_w, px_h): (u32, u32),
-        s: f32,
+        layout: BufferLayout,
+        out_argb8888: &mut [u8],
+    ) {
+        self.render_layer_layout(spec, layout, out_argb8888, None, None);
+    }
+
+    pub(crate) fn render_layer_layout(
+        &mut self,
+        spec: &SurfaceSpec,
+        layout: BufferLayout,
         out_argb8888: &mut [u8],
         motion: Option<crate::OverlayFrame>,
         hover: Option<PaintCmd>,
     ) {
+        self.render_layer(
+            spec,
+            layout.pixels,
+            layout.scale,
+            out_argb8888,
+            motion,
+            hover,
+        );
+    }
+
+    fn render_layer(
+        &mut self,
+        spec: &SurfaceSpec,
+        (px_w, px_h): (u32, u32),
+        s: RasterScale,
+        out_argb8888: &mut [u8],
+        motion: Option<crate::OverlayFrame>,
+        hover: Option<PaintCmd>,
+    ) {
+        self.design_caret = None;
         // At rest paint directly into the caller's SHM slot.
         let len = u64::from(px_w) * u64::from(px_h);
         let pixels = usize::try_from(len).ok().and_then(|n| n.checked_mul(4));
@@ -1085,7 +1184,7 @@ impl Renderer {
                     let transform = Transform::from_scale(motion.scale, motion.scale)
                         .post_translate(
                             inset * px_w as f32,
-                            inset * px_h as f32 + motion.shift_y * s,
+                            inset * px_h as f32 + motion.shift_y * s.y,
                         );
                     pixmap.draw_pixmap(0, 0, scratch.as_ref(), &paint, transform, None);
                     self.recycle_pixmap(scratch);
@@ -1102,10 +1201,10 @@ impl Renderer {
         }
     }
 
-    fn paint_spec(&mut self, pixmap: &mut PixmapMut<'_>, spec: &SurfaceSpec, s: f32) {
+    fn paint_spec(&mut self, pixmap: &mut PixmapMut<'_>, spec: &SurfaceSpec, s: RasterScale) {
         let w = pixmap.width() as f32;
         let h = pixmap.height() as f32;
-        let radius = (spec.corner_radius * s).clamp(0.0, w.min(h) * 0.5);
+        let radius = (spec.corner_radius * s.nominal).clamp(0.0, w.min(h) * 0.5);
         if spec.background.a == 0 {
             pixmap.data_mut().fill(0);
         } else if radius <= 0.01 {
@@ -1127,12 +1226,19 @@ impl Renderer {
         }
 
         // Border frame (inset by half stroke width so edges stay crisp and unclipped)
-        let eff_border_w = if self.high_contrast && spec.background.a > 0 {
+        let legacy_high_contrast = self.high_contrast
+            && spec.background.a > 0
+            && (spec.border_width > 0.0
+                || !spec
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, PaintCmd::Design(_))));
+        let eff_border_w = if legacy_high_contrast {
             spec.border_width.max(2.0)
         } else {
             spec.border_width
         };
-        let eff_border_color = if self.high_contrast && spec.background.a > 0 {
+        let eff_border_color = if legacy_high_contrast {
             Color::rgba(
                 spec.border_color.r.max(0xb0),
                 spec.border_color.g.max(0xb0),
@@ -1143,7 +1249,7 @@ impl Renderer {
             spec.border_color
         };
         if eff_border_w > 0.0 && eff_border_color.a > 0 {
-            let bw = eff_border_w * s;
+            let bw = eff_border_w * s.nominal;
             let inset = bw * 0.5;
             if w > bw && h > bw {
                 if let Some(border_path) =
@@ -1166,10 +1272,16 @@ impl Renderer {
         self.render_commands(pixmap, &spec.commands, s);
     }
 
-    fn render_commands(&mut self, pixmap: &mut PixmapMut<'_>, commands: &[PaintCmd], s: f32) {
+    fn render_commands(
+        &mut self,
+        pixmap: &mut PixmapMut<'_>,
+        commands: &[PaintCmd],
+        s: RasterScale,
+    ) {
         let mut remaining = commands.iter();
         while let Some(cmd) = remaining.next() {
             match cmd {
+                PaintCmd::Design(command) => self.draw_design(pixmap, command, s),
                 PaintCmd::ClipPush { rect, radii } => {
                     let children = remaining.as_slice();
                     let mut depth = 0;
@@ -1224,8 +1336,8 @@ impl Renderer {
                         .map(|(t, c)| GradientStop::new(*t, to_skia_color(*c)))
                         .collect();
                     let paint = LinearGradient::new(
-                        Point::from_xy(start.0 * s, start.1 * s),
-                        Point::from_xy(end.0 * s, end.1 * s),
+                        Point::from_xy(start.0 * s.x, start.1 * s.y),
+                        Point::from_xy(end.0 * s.x, end.1 * s.y),
                         color_stops,
                         SpreadMode::Pad,
                         Transform::identity(),
@@ -1272,14 +1384,11 @@ impl Renderer {
                     stroke,
                     stroke_width,
                 } => {
-                    let rx = rect.x * s;
-                    let ry = rect.y * s;
-                    let rw = rect.w * s;
-                    let rh = rect.h * s;
-                    let rr = (*radius * s).min(rw * 0.5).min(rh * 0.5);
+                    let outer = s.map_rect(*rect);
+                    let rr = (*radius).min(rect.w * 0.5).min(rect.h * 0.5);
 
                     if let Some(fill_col) = fill {
-                        if let Some(path) = rounded_rect_path(rx, ry, rw, rh, rr) {
+                        if let Some(path) = round_ex_scaled(*rect, CornerRadii::uniform(rr), s) {
                             let mut paint = Paint::default();
                             paint.set_color(to_skia_color(*fill_col));
                             paint.anti_alias = rr > 0.0;
@@ -1295,21 +1404,22 @@ impl Renderer {
 
                     if let Some(stroke_col) = stroke {
                         if *stroke_width > 0.0 {
-                            let sw = *stroke_width * s;
-                            let inset = sw * 0.5;
-                            if rw > sw && rh > sw {
-                                if let Some(path) = rounded_rect_path(
-                                    rx + inset,
-                                    ry + inset,
-                                    rw - sw,
-                                    rh - sw,
-                                    (rr - inset).max(0.0),
-                                ) {
+                            let width = *stroke_width * s.nominal;
+                            let inset = *stroke_width * 0.5;
+                            if outer.w > width && outer.h > width {
+                                let inner = Rect::new(
+                                    rect.x + inset,
+                                    rect.y + inset,
+                                    rect.w - *stroke_width,
+                                    rect.h - *stroke_width,
+                                );
+                                let inner_radii = CornerRadii::uniform((rr - inset).max(0.0));
+                                if let Some(path) = round_ex_scaled(inner, inner_radii, s) {
                                     let mut paint = Paint::default();
                                     paint.set_color(to_skia_color(*stroke_col));
                                     paint.anti_alias = rr > 0.0;
                                     let st = Stroke {
-                                        width: sw,
+                                        width,
                                         ..Stroke::default()
                                     };
                                     pixmap.stroke_path(
@@ -1332,13 +1442,10 @@ impl Renderer {
                     stroke,
                     stroke_width,
                 } => {
-                    let rx = rect.x * s;
-                    let ry = rect.y * s;
-                    let rw = rect.w * s;
-                    let rh = rect.h * s;
-                    let br = (*bottom_radius * s).min(rh * 0.85).min(rw * 0.4);
-                    let fr = (*flare_radius * s).min(rh * 0.5).min(rw * 0.25);
-                    if let Some(path) = notch_pill_path(rx, ry, rw, rh, br, fr) {
+                    let Rect { x, y, w, h } = s.map_rect(*rect);
+                    let br = (*bottom_radius * s.nominal).min(h * 0.85).min(w * 0.4);
+                    let fr = (*flare_radius * s.nominal).min(h * 0.5).min(w * 0.25);
+                    if let Some(path) = notch_pill_path(x, y, w, h, br, fr) {
                         let mut paint = Paint::default();
                         paint.set_color(to_skia_color(*fill));
                         paint.anti_alias = true;
@@ -1355,7 +1462,7 @@ impl Renderer {
                                 spaint.set_color(to_skia_color(*stroke_col));
                                 spaint.anti_alias = true;
                                 let st = Stroke {
-                                    width: *stroke_width * s,
+                                    width: *stroke_width * s.nominal,
                                     ..Stroke::default()
                                 };
                                 pixmap.stroke_path(
@@ -1375,7 +1482,13 @@ impl Renderer {
                     radius,
                     fill,
                 } => {
-                    if let Some(path) = PathBuilder::from_circle(*cx * s, *cy * s, *radius * s) {
+                    let path = if s.x == s.y {
+                        PathBuilder::from_circle(*cx * s.x, *cy * s.y, *radius * s.x)
+                    } else {
+                        PathBuilder::from_circle(*cx, *cy, *radius)
+                            .and_then(|path| path.transform(Transform::from_scale(s.x, s.y)))
+                    };
+                    if let Some(path) = path {
                         let mut paint = Paint::default();
                         paint.set_color(to_skia_color(*fill));
                         paint.anti_alias = true;
@@ -1397,21 +1510,29 @@ impl Renderer {
                     width,
                 } => {
                     let mut pb = PathBuilder::new();
-                    pb.move_to(*x1 * s, *y1 * s);
-                    pb.line_to(*x2 * s, *y2 * s);
+                    pb.move_to(*x1 * s.x, *y1 * s.y);
+                    pb.line_to(*x2 * s.x, *y2 * s.y);
                     if let Some(path) = pb.finish() {
                         let mut paint = Paint::default();
                         paint.set_color(to_skia_color(*color));
                         paint.anti_alias = false;
                         let st = Stroke {
-                            width: (*width * s).max(1.0),
+                            width: (*width * s.nominal).max(1.0),
                             ..Stroke::default()
                         };
                         pixmap.stroke_path(&path, &paint, &st, Transform::identity(), None);
                     }
                 }
                 PaintCmd::MonitorIcon { rect, color, .. } => {
-                    draw_material_icon(pixmap, IconKind::Display, *rect, *color, false, None, s);
+                    draw_material_icon(
+                        pixmap,
+                        IconKind::Display,
+                        s.map_rect(*rect),
+                        *color,
+                        false,
+                        None,
+                        1.0,
+                    );
                 }
                 PaintCmd::Icon {
                     rect,
@@ -1429,11 +1550,11 @@ impl Renderer {
                     draw_material_icon(
                         pixmap,
                         *kind,
-                        *rect,
+                        s.map_rect(*rect),
                         *color,
                         matches!(cmd, PaintCmd::FilledIcon { .. }),
                         *level,
-                        s,
+                        1.0,
                     );
                 }
                 PaintCmd::ThemeIcon {
@@ -1520,7 +1641,7 @@ impl Renderer {
                     radius,
                     color,
                 } => {
-                    draw_concave_corner(pixmap, *corner, *radius * s, *color);
+                    draw_concave_corner(pixmap, *corner, *radius, *color, s);
                 }
                 PaintCmd::Polyline {
                     points,
@@ -1552,8 +1673,9 @@ impl Renderer {
                     bold,
                     align,
                 } => {
-                    let eff_size = (*size * self.font_scale * s)
-                        .clamp(6.0 * s, (rect.h * s * 0.92).max(6.0 * s));
+                    let min_size = 6.0 * s.nominal;
+                    let eff_size = (*size * self.font_scale * s.nominal)
+                        .clamp(min_size, (rect.h * s.y * 0.92).max(min_size));
                     self.draw_text(
                         pixmap, *rect, text, *color, eff_size, *bold, *align, false, s,
                     );
@@ -1566,8 +1688,9 @@ impl Renderer {
                     bold,
                     align,
                 } => {
-                    let eff_size = (*size * self.font_scale * s)
-                        .clamp(6.0 * s, (rect.h * s * 0.92).max(6.0 * s));
+                    let min_size = 6.0 * s.nominal;
+                    let eff_size = (*size * self.font_scale * s.nominal)
+                        .clamp(min_size, (rect.h * s.y * 0.92).max(min_size));
                     self.draw_text(
                         pixmap, *rect, text, *color, eff_size, *bold, *align, true, s,
                     );
@@ -1581,8 +1704,9 @@ impl Renderer {
                     align,
                     max_lines,
                 } => {
-                    let eff_size = (*size * self.font_scale * s)
-                        .clamp(6.0 * s, (rect.h * s * 0.92).max(6.0 * s));
+                    let min_size = 6.0 * s.nominal;
+                    let eff_size = (*size * self.font_scale * s.nominal)
+                        .clamp(min_size, (rect.h * s.y * 0.92).max(min_size));
                     let engine = self.rich_text_engine();
                     engine.draw(
                         pixmap,
@@ -1605,8 +1729,9 @@ impl Renderer {
                     ellipsize,
                     mono,
                 } => {
-                    let eff_size = (*size * self.font_scale * s)
-                        .clamp(6.0 * s, (rect.h * s * 0.92).max(6.0 * s));
+                    let min_size = 6.0 * s.nominal;
+                    let eff_size = (*size * self.font_scale * s.nominal)
+                        .clamp(min_size, (rect.h * s.y * 0.92).max(min_size));
                     if ui_text_fast(text, *max_lines) {
                         self.draw_fast_text(
                             pixmap,
@@ -1626,6 +1751,7 @@ impl Renderer {
                             *mono,
                             Some(*ellipsize),
                             s,
+                            None,
                         );
                     } else {
                         let style = RichStyle {
@@ -1634,6 +1760,7 @@ impl Renderer {
                             max_lines: *max_lines,
                             ellipsize: *ellipsize,
                             mono: *mono,
+                            design: None,
                         };
                         self.rich_text_engine()
                             .draw(pixmap, *rect, text, *color, eff_size, style, s);
@@ -1653,8 +1780,9 @@ impl Renderer {
                     placeholder_color,
                     size,
                 } => {
-                    let eff_size = (*size * self.font_scale * s)
-                        .clamp(6.0 * s, (rect.h * s * 0.92).max(6.0 * s));
+                    let min_size = 6.0 * s.nominal;
+                    let eff_size = (*size * self.font_scale * s.nominal)
+                        .clamp(min_size, (rect.h * s.y * 0.92).max(min_size));
                     let engine = self.rich_text_engine();
                     engine.draw_text_input(
                         pixmap,
@@ -1671,6 +1799,7 @@ impl Renderer {
                         *placeholder_color,
                         eff_size,
                         s,
+                        None,
                     );
                 }
             }
@@ -1688,17 +1817,26 @@ impl Renderer {
         saturation: f32,
         colorize: Option<Color>,
         shadow: bool,
-        s: f32,
+        s: RasterScale,
     ) {
         if rect.w <= 0.5 || rect.h <= 0.5 {
             return;
         }
         let key = name.trim();
         if let Some(kind) = (!key.is_empty()).then(|| system_icon_kind(key)).flatten() {
-            draw_material_icon(pixmap, kind, rect, fallback_color, false, None, s);
+            draw_material_icon(
+                pixmap,
+                kind,
+                s.map_rect(rect),
+                fallback_color,
+                false,
+                None,
+                1.0,
+            );
             return;
         }
-        let target_px = snap_icon_px(rect.w.max(rect.h), s);
+        let device_rect = s.map_rect(rect);
+        let target_px = snap_icon_px(device_rect.w.max(device_rect.h), 1.0);
         if let Some((iw, ih, rgba)) = self.load_theme_icon_bitmap(key, target_px) {
             let fit = aspect_fit_rect(rect, iw, ih);
             if saturation < 0.999 || colorize.is_some() || shadow {
@@ -1713,16 +1851,12 @@ impl Renderer {
         }
 
         if let Some(kind) = fallback_kind {
-            draw_material_icon(pixmap, kind, rect, fallback_color, false, None, s);
+            draw_material_icon(pixmap, kind, device_rect, fallback_color, false, None, 1.0);
             return;
         }
 
-        let rx = rect.x * s;
-        let ry = rect.y * s;
-        let rw = rect.w * s;
-        let rh = rect.h * s;
-        let rr = (rw.min(rh) * 0.24).clamp(2.0 * s, 10.0 * s);
-        if let Some(path) = rounded_rect_path(rx, ry, rw, rh, rr) {
+        let rr = (rect.w.min(rect.h) * 0.24).clamp(2.0, 10.0);
+        if let Some(path) = round_ex_scaled(rect, CornerRadii::uniform(rr), s) {
             let mut fill_p = Paint::default();
             fill_p.set_color(to_skia_color(fallback_color.with_opacity(0.16)));
             fill_p.anti_alias = true;
@@ -1737,7 +1871,7 @@ impl Renderer {
             stroke_p.set_color(to_skia_color(fallback_color.with_opacity(0.55)));
             stroke_p.anti_alias = true;
             let st = Stroke {
-                width: (1.0 * s).max(1.0),
+                width: s.nominal.max(1.0),
                 ..Stroke::default()
             };
             pixmap.stroke_path(&path, &stroke_p, &st, Transform::identity(), None);
@@ -1750,7 +1884,8 @@ impl Renderer {
             .find(|c| c.is_ascii_alphanumeric())
             .unwrap_or('A')
             .to_ascii_uppercase();
-        let text_sz = (rect.w.min(rect.h) * 0.46 * s).clamp(8.0 * s, 22.0 * s);
+        let text_sz =
+            (rect.w.min(rect.h) * 0.46 * s.nominal).clamp(8.0 * s.nominal, 22.0 * s.nominal);
         let mut buf = [0u8; 4];
         let label = ch.encode_utf8(&mut buf);
         self.draw_text(
@@ -1828,9 +1963,9 @@ impl Renderer {
         rect: Rect,
         radii: CornerRadii,
         children: &[PaintCmd],
-        s: f32,
+        s: RasterScale,
     ) {
-        let Some(path) = round_ex(rect, radii, s) else {
+        let Some(path) = round_ex_scaled(rect, radii, s) else {
             return;
         };
         let (w, h) = (parent.width(), parent.height());
@@ -1878,7 +2013,7 @@ impl Renderer {
         flip_y: bool,
         opacity: f32,
         children: &[PaintCmd],
-        s: f32,
+        s: RasterScale,
     ) {
         if !rect.w.is_finite()
             || !rect.h.is_finite()
@@ -1892,15 +2027,15 @@ impl Renderer {
         {
             return;
         }
-        let pw = (rect.w * s).ceil().clamp(1.0, 4096.0) as u32;
-        let ph = (rect.h * s).ceil().clamp(1.0, 4096.0) as u32;
+        let pw = (rect.w * s.x).ceil().clamp(1.0, 4096.0) as u32;
+        let ph = (rect.h * s.y).ceil().clamp(1.0, 4096.0) as u32;
         let Some(mut local) = self.take_pixmap(pw, ph) else {
             return;
         };
         self.render_commands(&mut local.as_mut(), children, s);
 
-        let cx = (rect.x + rect.w * 0.5) * s;
-        let cy = (rect.y + rect.h * 0.5) * s;
+        let cx = (rect.x + rect.w * 0.5) * s.x;
+        let cy = (rect.y + rect.h * 0.5) * s.y;
         let sx = if flip_x { -1.0 } else { 1.0 };
         let sy = if flip_y { -1.0 } else { 1.0 };
         let rad = if rotation_deg.is_finite() {
@@ -1908,10 +2043,18 @@ impl Renderer {
         } else {
             0.0
         };
-        let transform = Transform::from_translate(-(pw as f32) * 0.5, -(ph as f32) * 0.5)
-            .post_scale(sx * group_scale, sy * group_scale)
-            .post_rotate(rad)
-            .post_translate(cx, cy);
+        let transform = Transform::from_translate(-(pw as f32) * 0.5, -(ph as f32) * 0.5);
+        let transform = if s.x == s.y {
+            transform
+                .post_scale(sx * group_scale, sy * group_scale)
+                .post_rotate(rad)
+        } else {
+            transform
+                .post_scale(sx * group_scale / s.x, sy * group_scale / s.y)
+                .post_rotate(rad)
+                .post_scale(s.x, s.y)
+        }
+        .post_translate(cx, cy);
         let paint = PixmapPaint {
             opacity: opacity.clamp(0.0, 1.0),
             blend_mode: BlendMode::SourceOver,
@@ -1928,6 +2071,17 @@ impl Renderer {
             self.regular_font.as_ref()
         };
         let font = match face.family {
+            FastFamily::Mono if face.weight == FontWeight::Medium => {
+                let hint = &self.font_hint;
+                self.medium_mono_font
+                    .get_or_insert_with(|| {
+                        resolve_named_font_spec(hint, 1)
+                            .and_then(|(_, path)| MmappedFont::open(&path, Some(500.0)))
+                    })
+                    .as_ref()
+                    .or(self.bold_font.as_ref())
+                    .or(legacy)
+            }
             FastFamily::Mono => legacy,
             FastFamily::Sans => {
                 let hint = &self.sans_hint;
@@ -1965,7 +2119,7 @@ impl Renderer {
         bold: bool,
         align: TextAlign,
         tabular: bool,
-        scale: f32,
+        scale: RasterScale,
     ) {
         if !text.is_ascii() {
             self.rich_text_engine().draw(
@@ -1989,6 +2143,7 @@ impl Renderer {
                 tabular,
                 None,
                 scale,
+                None,
             );
         }
     }
@@ -2005,19 +2160,20 @@ impl Renderer {
         face: FastFace,
         tabular: bool,
         ellipsize: Option<bool>,
-        scale: f32,
+        scale: RasterScale,
+        design: Option<TypeStyle>,
     ) {
         if rect.w <= 0.0 || rect.h <= 0.0 || text.is_empty() {
             return;
         }
-        let (rx, ry, rw, rh) = (
-            rect.x * scale,
-            rect.y * scale,
-            rect.w * scale,
-            rect.h * scale,
-        );
+        let Rect {
+            x: rx,
+            y: ry,
+            w: rw,
+            h: rh,
+        } = scale.map_rect(rect);
         let selected = self.select_fast_font(face);
-        let Some(font) = selected.as_ref().and_then(MmappedFont::as_font_ref) else {
+        let Some(mut font) = selected.as_ref().and_then(MmappedFont::as_font_ref) else {
             if ellipsize.is_some() {
                 self.rich_text_engine().draw(
                     pixmap,
@@ -2031,20 +2187,33 @@ impl Renderer {
                         max_lines: 1,
                         ellipsize: ellipsize == Some(true),
                         mono: face.family == FastFamily::Mono,
+                        design,
                     },
                     scale,
                 );
             } else {
-                draw_bitmap_fallback_text(pixmap, Rect::new(rx, ry, rw, rh), text, color, scale);
+                draw_bitmap_fallback_text(
+                    pixmap,
+                    Rect::new(rx, ry, rw, rh),
+                    text,
+                    color,
+                    scale.nominal,
+                );
             }
             return;
         };
+
+        if let Some(style) = design {
+            let _ = font.set_variation(b"wght", f32::from(style.weight));
+        }
+        let weight_key = design.map_or(0, |style| style.weight);
+        let tracking = design.map_or(0.0, |style| style.letter_spacing.0);
         let size_key = glyph_size_key(px_size);
         let scaled = font.as_scaled(f32::from(size_key) * 0.25);
         let digits = if tabular { digit_width(&scaled) } else { 0.0 };
         let kern = |prev: Option<GlyphId>, next| {
             if ellipsize.is_some() && !tabular {
-                prev.map_or(0.0, |p| scaled.kern(p, next))
+                prev.map_or(0.0, |p| scaled.kern(p, next) + tracking)
             } else {
                 0.0
             }
@@ -2090,7 +2259,7 @@ impl Renderer {
             pen += kern(prev, id);
             prev = Some(id);
             let adv = advance(ch, id);
-            let key = (face, id, size_key);
+            let key = (face, id, size_key, weight_key);
             if self.glyph_cache.len() >= GLYPH_CAP && !self.glyph_cache.contains_key(&key) {
                 self.glyph_cache.clear();
             }
@@ -2332,11 +2501,11 @@ fn paint_rounded(
     fill: Option<&Paint<'_>>,
     stroke: Option<Color>,
     stroke_width: f32,
-    s: f32,
+    s: RasterScale,
 ) {
     let radii = normalized_radii(rect, radii);
     if let Some(paint) = fill {
-        if let Some(path) = round_ex(rect, radii, s) {
+        if let Some(path) = round_ex_scaled(rect, radii, s) {
             pixmap.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
         }
     }
@@ -2348,9 +2517,9 @@ fn paint_rounded(
             rect.w - stroke_width,
             rect.h - stroke_width,
         );
-        if let Some(path) = round_ex(inner, radii.map(|v| (v - d).max(0.0)), s) {
+        if let Some(path) = round_ex_scaled(inner, radii.map(|v| (v - d).max(0.0)), s) {
             let stroke = Stroke {
-                width: stroke_width * s,
+                width: stroke_width * s.nominal,
                 ..Stroke::default()
             };
             pixmap.stroke_path(
@@ -2366,6 +2535,14 @@ fn paint_rounded(
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     round_ex(Rect::new(x, y, w, h), CornerRadii::uniform(r), 1.0)
+}
+
+fn round_ex_scaled(rect: Rect, radii: CornerRadii, scale: RasterScale) -> Option<Path> {
+    if scale.x == scale.y {
+        round_ex(rect, radii, scale.x)
+    } else {
+        round_ex(rect, radii, 1.0)?.transform(Transform::from_scale(scale.x, scale.y))
+    }
 }
 
 fn round_ex(r: Rect, radii: CornerRadii, s: f32) -> Option<Path> {
@@ -2455,7 +2632,7 @@ fn draw_styled_premul_image(
     rotation_deg: f32,
     flip_x: bool,
     flip_y: bool,
-    scale: f32,
+    scale: RasterScale,
 ) {
     if src_w == 0
         || src_h == 0
@@ -2503,17 +2680,21 @@ fn draw_styled_premul_image(
         return;
     };
 
-    let dst_sx = (rect.w * scale) / (src_w as f32);
-    let dst_sy = (rect.h * scale) / (src_h as f32);
+    let dst_sx = rect.w / src_w as f32;
+    let dst_sy = rect.h / src_h as f32;
     let fx = if flip_x { -1.0 } else { 1.0 };
     let fy = if flip_y { -1.0 } else { 1.0 };
-    let cx = (rect.x + rect.w * 0.5) * scale;
-    let cy = (rect.y + rect.h * 0.5) * scale;
+    let cx = (rect.x + rect.w * 0.5) * scale.x;
+    let cy = (rect.y + rect.h * 0.5) * scale.y;
     let rad = if rotation_deg.is_finite() {
         rotation_deg
     } else {
         0.0
     };
+    let transform = Transform::from_translate(-(src_w as f32) * 0.5, -(src_h as f32) * 0.5)
+        .post_scale(dst_sx * fx, dst_sy * fy)
+        .post_rotate(rad)
+        .post_scale(scale.x, scale.y);
 
     if shadow {
         let mut sh_buf = buf.clone();
@@ -2527,10 +2708,7 @@ fn draw_styled_premul_image(
         if let Some(sh_pm) =
             tiny_skia::PixmapRef::from_bytes(&sh_buf, src_w, src_h).map(|r| r.to_owned())
         {
-            let sh_tr = Transform::from_translate(-(src_w as f32) * 0.5, -(src_h as f32) * 0.5)
-                .post_scale(dst_sx * fx, dst_sy * fy)
-                .post_rotate(rad)
-                .post_translate(cx + 1.0 * scale, cy + 2.0 * scale);
+            let sh_tr = transform.post_translate(cx + scale.x, cy + 2.0 * scale.y);
             let sh_paint = PixmapPaint {
                 opacity: opacity.clamp(0.0, 1.0),
                 blend_mode: BlendMode::SourceOver,
@@ -2540,24 +2718,33 @@ fn draw_styled_premul_image(
         }
     }
 
-    let transform = Transform::from_translate(-(src_w as f32) * 0.5, -(src_h as f32) * 0.5)
-        .post_scale(dst_sx * fx, dst_sy * fy)
-        .post_rotate(rad)
-        .post_translate(cx, cy);
     let paint = PixmapPaint {
         opacity: opacity.clamp(0.0, 1.0),
         blend_mode: BlendMode::SourceOver,
         quality: FilterQuality::Bilinear,
     };
-    pixmap.draw_pixmap(0, 0, src_pm.as_ref(), &paint, transform, None);
+    pixmap.draw_pixmap(
+        0,
+        0,
+        src_pm.as_ref(),
+        &paint,
+        transform.post_translate(cx, cy),
+        None,
+    );
 }
 
-fn draw_concave_corner(pixmap: &mut PixmapMut<'_>, corner: CornerPos, r: f32, color: Color) {
-    if !r.is_finite() || r <= 0.5 || color.a == 0 {
+fn draw_concave_corner(
+    pixmap: &mut PixmapMut<'_>,
+    corner: CornerPos,
+    r: f32,
+    color: Color,
+    scale: RasterScale,
+) {
+    if !r.is_finite() || r * scale.nominal <= 0.5 || color.a == 0 {
         return;
     }
-    let w = pixmap.width() as f32;
-    let h = pixmap.height() as f32;
+    let w = pixmap.width() as f32 / scale.x;
+    let h = pixmap.height() as f32 / scale.y;
     let r = r.min(w).min(h);
     let k = r * KAPPA;
     let mut pb = PathBuilder::new();
@@ -2595,7 +2782,7 @@ fn draw_concave_corner(pixmap: &mut PixmapMut<'_>, corner: CornerPos, r: f32, co
             &path,
             &paint,
             FillRule::Winding,
-            Transform::identity(),
+            Transform::from_scale(scale.x, scale.y),
             None,
         );
     }
@@ -2608,16 +2795,16 @@ fn draw_polyline(
     width: f32,
     closed: bool,
     fill: Option<Color>,
-    scale: f32,
+    scale: RasterScale,
 ) {
     let Some((first, rest)) = points.split_first() else {
         return;
     };
     let mut pb = PathBuilder::new();
-    pb.move_to(first.0 * scale, first.1 * scale);
+    pb.move_to(first.0 * scale.x, first.1 * scale.y);
     for &(px, py) in rest {
         if px.is_finite() && py.is_finite() {
-            pb.line_to(px * scale, py * scale);
+            pb.line_to(px * scale.x, py * scale.y);
         }
     }
     if closed {
@@ -2641,7 +2828,7 @@ fn draw_polyline(
             paint.set_color(to_skia_color(color));
             paint.anti_alias = true;
             let st = Stroke {
-                width: (width * scale).max(1.0),
+                width: (width * scale.nominal).max(1.0),
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Stroke::default()
@@ -2661,7 +2848,7 @@ fn draw_arc(
     sweep_deg: f32,
     color: Color,
     width: f32,
-    scale: f32,
+    scale: RasterScale,
 ) {
     if radius <= 0.5 || sweep_deg.abs() < 0.5 || color.a == 0 {
         return;
@@ -2671,8 +2858,8 @@ fn draw_arc(
     for i in 0..=steps {
         let frac = i as f32 / steps as f32;
         let rad = (start_deg + sweep_deg * frac).to_radians();
-        let px = (cx + radius * rad.cos()) * scale;
-        let py = (cy + radius * rad.sin()) * scale;
+        let px = (cx + radius * rad.cos()) * scale.x;
+        let py = (cy + radius * rad.sin()) * scale.y;
         if i == 0 {
             pb.move_to(px, py);
         } else {
@@ -2684,7 +2871,7 @@ fn draw_arc(
         paint.set_color(to_skia_color(color));
         paint.anti_alias = true;
         let st = Stroke {
-            width: (width * scale).max(1.0),
+            width: (width * scale.nominal).max(1.0),
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
@@ -2699,15 +2886,26 @@ fn draw_premul_rgba_image(
     src_w: u32,
     src_h: u32,
     rgba_premul: &[u8],
-    scale: f32,
+    scale: RasterScale,
 ) {
     if src_w == 0 || src_h == 0 || rgba_premul.len() < (src_w as usize) * (src_h as usize) * 4 {
         return;
     }
-    let dst_x0 = (rect.x * scale).round() as i32;
-    let dst_y0 = (rect.y * scale).round() as i32;
-    let dst_w = (rect.w * scale).round().max(1.0) as i32;
-    let dst_h = (rect.h * scale).round().max(1.0) as i32;
+    let rect = scale.map_rect(rect);
+    let x0 = rect.x.round();
+    let y0 = rect.y.round();
+    let dst_x0 = x0 as i32;
+    let dst_y0 = y0 as i32;
+    let (w, h) = if scale == RasterScale::uniform(scale.nominal) {
+        (rect.w.round(), rect.h.round())
+    } else {
+        (
+            (rect.x + rect.w).round() - x0,
+            (rect.y + rect.h).round() - y0,
+        )
+    };
+    let dst_w = w.max(1.0) as i32;
+    let dst_h = h.max(1.0) as i32;
     let pm_w = pixmap.width() as i32;
     let pm_h = pixmap.height() as i32;
     let dst = pixmap.data_mut();
@@ -3512,6 +3710,32 @@ mod tests {
             .expect("rich text reinitialized");
         assert!(rt2.emoji_checked);
         assert!(rt2.rtl_checked);
+    }
+
+    #[test]
+    fn static_mono_medium_draws_more_ink_than_regular() {
+        if !FsPath::new(ARCH_CASKAYDIA_REGULAR).is_file()
+            || !FsPath::new(ARCH_CASKAYDIA_SEMIBOLD).is_file()
+        {
+            return;
+        }
+        let mut renderer = Renderer::new("CaskaydiaCove Nerd Font");
+        let mut coverage = |weight| {
+            let font = renderer
+                .select_fast_font(FastFace {
+                    family: FastFamily::Mono,
+                    weight,
+                })
+                .expect("static mono face");
+            let font = font.as_font_ref().expect("valid mono font");
+            rasterize_glyph(&font, font.glyph_id('8'), 12.0)
+                .alpha
+                .into_iter()
+                .map(u32::from)
+                .sum::<u32>()
+        };
+        assert!(coverage(FontWeight::Medium) > coverage(FontWeight::Regular));
+        assert!(!renderer.has_rich_text_engine());
     }
 
     #[test]

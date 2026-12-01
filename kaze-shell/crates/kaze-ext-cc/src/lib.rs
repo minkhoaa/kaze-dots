@@ -2,16 +2,20 @@
 
 mod tabs;
 
-use kaze_core::{
-    t, Anchor, AppState, DirtyFlags, EdgeInsets, I18nKey, IpcResult, KazeExtension, KeyboardMode,
-    Layer, LayoutPreset, PaintCmd, PointerButton, Rect, ShellAction, ShellContext, Spring,
-    SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
+use kaze_core::design::{
+    contrast_ratio, BackgroundRole, ColorRole, ElevationLevel, ForegroundRole, MotionTokens,
+    TypeRole, TEXT_CONTRAST,
 };
+use kaze_core::{
+    t, Anchor, AppState, Color, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IpcResult,
+    KazeExtension, KeyboardMode, Layer, LayoutPreset, PaintCmd, PointerButton, Rect, ShellAction,
+    ShellContext, Spring, SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
+};
+use kaze_ui::primitives as paint;
 use tabs::{
     render_audio_tab, render_bluetooth_tab, render_calendar_tab, render_home_tab,
     render_network_tab, render_notif_list, render_screentime_tab, render_sidebar,
-    render_sysmon_tab, render_weather_tab, slider_bounds, surface_width, CcMotion, CcTab,
-    PaletteTheme,
+    render_sysmon_tab, render_weather_tab, CcLayout, CcMotion, CcTab, PaletteTheme,
 };
 
 const SURFACE_ID: &str = "cc:main";
@@ -21,7 +25,8 @@ const POWER_CONFIRM_MS: u64 = 4000;
 const KEY_ESCAPE: u32 = 0xff1b;
 const KEY_RETURN: u32 = 0xff0d;
 
-const PAD_X: f32 = 14.0;
+#[cfg(test)]
+use tabs::slider_bounds;
 
 /// Multi-Tab Control Center (`kaze-cc`, `Layer::Overlay`):
 /// Configurable sidebar (`full`, `compact`, `none`) across 9 sub-panels:
@@ -41,7 +46,7 @@ pub struct ControlCenterExtension {
     sysmon_active: bool,
     cached_spec: Option<SurfaceSpec>,
     motion: CcMotion,
-    hover: Option<String>,
+    hover: Option<HitTarget>,
     hover_fade: Spring,
 }
 
@@ -67,7 +72,7 @@ impl ControlCenterExtension {
             cached_spec: None,
             motion: CcMotion::default(),
             hover: None,
-            hover_fade: Spring::effects_fast(0.0),
+            hover_fade: MotionTokens::DEFAULT.micro.spring(0.0, true),
         }
     }
 
@@ -117,6 +122,14 @@ impl ControlCenterExtension {
             self.hover = None;
             self.hover_fade.snap(0.0);
         } else {
+            if self.output.is_none() {
+                self.output = ctx
+                    .state
+                    .focused_monitor
+                    .as_ref()
+                    .filter(|name| ctx.state.outputs.contains_key(*name))
+                    .cloned();
+            }
             self.refresh_calendar_tab(ctx);
             self.rebuild(ctx.state);
         }
@@ -157,42 +170,39 @@ impl ControlCenterExtension {
         }
         self.motion
             .retarget(state, self.active_tab, self.cached_spec.is_none());
-        let mut spec = build_cc_surface(
-            state,
-            self.active_tab,
-            self.calendar_month_offset,
-            self.pending_power_confirm.as_deref(),
-            self.wifi_prompt_ssid.as_deref(),
-            &self.wifi_password,
-            &self.motion,
-        );
+        let layout = CcLayout::new(state, self.output.as_deref());
+        let palette = PaletteTheme::from_state(state, self.hover.as_ref(), self.hover_fade.value);
+        let mut spec = build_cc_surface(state, layout, self, &palette);
         spec.output.clone_from(&self.output);
         append_plugin_cards(
             &mut spec,
             state,
+            &palette,
+            layout,
             self.active_tab,
             self.plugin_panel.as_deref(),
         );
-        if let Some(target) = self
-            .hover
-            .as_ref()
-            .and_then(|id| spec.hit_targets.iter().find(|target| target.id == *id))
-        {
-            let ink = state.palette.for_mode(state.theme_mode).on_surface_color();
-            spec.commands.push(kaze_core::ui::state_layer(
-                target.rect,
-                12.0,
-                ink,
-                self.hover_fade.value,
-            ));
+        spec.height = layout.panel_height(spec.height);
+        if self.plugin_panel.is_none() {
+            render_sidebar(
+                &mut spec.commands,
+                &mut spec.hit_targets,
+                layout,
+                self.active_tab,
+                &palette,
+                spec.height as f32,
+                self.motion.tab.value,
+                spec.corner_radius,
+            );
         }
         spec.animating = self.motion.animating() || !self.hover_fade.is_settled();
-        kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
+        paint::draw_surface_frame(&mut spec, &state.design, ElevationLevel::Level2);
         self.cached_spec = Some(spec);
     }
 
     fn handle_slider(&self, target_id: &str, x: f32, ctx: &mut ShellContext) -> DirtyFlags {
-        let (track_x, track_w) = slider_bounds(ctx.state);
+        let (track_x, track_w) =
+            CcLayout::new(ctx.state, self.output.as_deref()).slider_bounds(&ctx.state.design);
         let ratio = ((x - track_x) / track_w).clamp(0.0, 1.0);
         let pct = (ratio * 100.0).round() as u8;
         if target_id == "cc:slider:vol" {
@@ -545,23 +555,19 @@ impl KazeExtension for ControlCenterExtension {
             | SystemEvent::PointerMotion { surface_id, x, y }
                 if surface_id == SURFACE_ID && self.open =>
             {
-                let next = self
-                    .cached_spec
-                    .as_ref()
-                    .and_then(|s| {
-                        s.hit_targets
-                            .iter()
-                            .find(|target| target.rect.contains(*x, *y))
-                    })
-                    .map(|target| target.id.as_str());
-                if next == self.hover.as_deref() && self.hover_fade.target > 0.0 {
+                let next = self.cached_spec.as_ref().and_then(|s| {
+                    s.hit_targets
+                        .iter()
+                        .find(|target| target.rect.contains(*x, *y))
+                });
+                if next == self.hover.as_ref() && self.hover_fade.target > 0.0 {
                     return DirtyFlags::NONE;
                 }
                 if let Some(next) = next {
-                    if self.hover.as_deref() != Some(next) {
+                    if self.hover.as_ref() != Some(next) {
                         self.hover_fade.snap(0.0);
+                        self.hover = Some(next.clone());
                     }
-                    self.hover = Some(next.to_string());
                     self.hover_fade.set_target(1.0);
                 } else {
                     self.hover_fade.set_target(0.0);
@@ -720,6 +726,8 @@ impl KazeExtension for ControlCenterExtension {
             | SystemEvent::CalendarUpdated(_)
             | SystemEvent::UserAccountChanged(_)
             | SystemEvent::LayoutPresetChanged(_)
+            | SystemEvent::OutputAdded(_)
+            | SystemEvent::OutputUpdated(_)
             | SystemEvent::ThemeChanged(_)
             | SystemEvent::ConfigReloaded => {
                 if self.open {
@@ -812,12 +820,13 @@ impl KazeExtension for ControlCenterExtension {
 fn append_plugin_cards(
     spec: &mut SurfaceSpec,
     state: &AppState,
+    palette: &PaletteTheme<'_>,
+    layout: CcLayout,
     tab: CcTab,
     selected: Option<&str>,
 ) {
-    let palette = state.palette.for_mode(state.theme_mode);
-    let x = tabs::sidebar_width(state) + PAD_X;
-    let w = (spec.width as f32 - x - PAD_X).max(120.0);
+    let x = layout.content_x();
+    let w = layout.content_width();
     let mut y = spec.height as f32;
     if let Some((id, card)) =
         selected.and_then(|id| Some((id, state.plugin_ui.get(id)?.panel.as_ref()?)))
@@ -879,103 +888,76 @@ fn append_plugin_cards(
 
 fn append_plugin_row(
     spec: &mut SurfaceSpec,
-    palette: &kaze_core::PaletteColors,
+    palette: &PaletteTheme<'_>,
     rect: Rect,
     text: String,
     id: String,
     color: Option<&str>,
 ) {
-    spec.commands.push(PaintCmd::RoundedRect {
+    let tokens = palette.design;
+    let frame = spec.commands.len();
+    paint::draw_card(
+        &mut spec.commands,
+        tokens,
         rect,
-        radius: 8.0,
-        fill: Some(palette.surface_container_color()),
-        stroke: Some(palette.outline_variant_color()),
-        stroke_width: 1.0,
-    });
-    spec.commands.push(PaintCmd::RichText {
+        tokens.geometry.card_radius.0,
+    );
+    palette.hover_frame(&mut spec.commands, &id, frame);
+    let background = tokens.color(ColorRole::Background(BackgroundRole::Card));
+    let default = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
+    let preferred = color.map(|value| Color::from_hex_or(value, default));
+    let ink = preferred
+        .filter(|color| contrast_ratio(*color, background) >= TEXT_CONTRAST)
+        .unwrap_or(default);
+    paint::draw_text(
+        &mut spec.commands,
+        tokens,
         rect,
         text,
-        color: kaze_core::Color::from_hex_or(color.unwrap_or(""), palette.on_surface_color()),
-        size: 13.0,
-        bold: false,
-        align: TextAlign::Center,
-        max_lines: 2,
-    });
+        ink,
+        TypeRole::BodyMd,
+        TextAlign::Center,
+        2,
+    );
     spec.hit_targets.push(kaze_core::HitTarget { rect, id });
 }
 
 fn build_cc_surface(
     state: &AppState,
-    active_tab: CcTab,
-    calendar_month_offset: i32,
-    pending_power: Option<&str>,
-    wifi_prompt_ssid: Option<&str>,
-    wifi_input: &TextInputState,
-    motion: &CcMotion,
+    layout: CcLayout,
+    cc: &ControlCenterExtension,
+    pal: &PaletteTheme<'_>,
 ) -> SurfaceSpec {
-    let colors = state.palette.for_mode(state.theme_mode);
-    let bg = colors.surface_color().with_opacity(
-        state
-            .layout_preset
-            .overlay_bg_opacity(state.config.bar.background_opacity),
-    );
-    let pal = PaletteTheme::from_state(state);
-    let radius = state
-        .config
-        .bar
-        .corner_radius
-        .max(state.layout_preset.overlay_corner_radius())
-        .max(24.0);
-    let border_w = state.layout_preset.overlay_border_width();
-
-    let total_w = surface_width(state);
-    let sb_w = tabs::sidebar_width(state);
-    let x0 = sb_w + PAD_X;
-    let inner_w = (total_w - x0 - PAD_X).max(220.0);
+    let active_tab = cc.active_tab;
+    let radius = state.design.geometry.panel_radius.0;
+    let total_w = layout.width;
+    let sb_w = layout.sidebar;
+    let x0 = layout.content_x();
+    let inner_w = layout.content_width();
 
     let mut commands = Vec::with_capacity(96);
     let mut hit_targets = Vec::with_capacity(40);
 
-    let mut y = border_w + 12.0;
-    let avatar_rect = Rect::new(x0, y, 20.0, 20.0);
-    if let Some((width, height, pixels)) = &state.user_account.avatar {
-        commands.push(PaintCmd::Image {
-            rect: avatar_rect,
-            width: *width,
-            height: *height,
-            rgba_premul: pixels.clone(),
-        });
-    } else {
-        commands.push(PaintCmd::Circle {
-            cx: avatar_rect.x + 10.0,
-            cy: avatar_rect.y + 10.0,
-            radius: 10.0,
-            fill: pal.primary,
-        });
-        commands.push(PaintCmd::RichText {
-            rect: avatar_rect,
-            text: state.user_account.initials.clone(),
-            color: pal.on_primary,
-            size: 10.0,
-            bold: true,
-            align: TextAlign::Center,
-            max_lines: 1,
-        });
-    }
+    let mut y = layout.inset;
+    draw_account_avatar(&mut commands, state, Rect::new(x0, y, 20.0, 20.0));
     let header_left = format!(
         "{} - {}",
         t(I18nKey::ControlCenterTitle),
-        active_tab.id_str().to_uppercase()
+        CcTab::ALL
+            .iter()
+            .find(|(tab, _, _)| *tab == active_tab)
+            .map_or("", |(_, label, _)| t(*label)),
     );
-    commands.push(PaintCmd::RichText {
-        rect: Rect::new(x0 + 26.0, y + 1.0, inner_w - 112.0, 18.0),
-        text: header_left,
-        color: pal.muted,
-        size: 10.5,
-        bold: true,
-        align: TextAlign::Left,
-        max_lines: 1,
-    });
+    paint::draw_text(
+        &mut commands,
+        &state.design,
+        Rect::new(x0 + 28.0, y, (inner_w - 116.0).max(1.0), 28.0),
+        header_left,
+        pal.on_surface,
+        TypeRole::TitleLg,
+        TextAlign::Left,
+        1,
+    );
     let header_right = if state.battery.present {
         format!(
             "{} / {}%",
@@ -985,72 +967,72 @@ fn build_cc_surface(
     } else {
         state.clock.format_hh_mm()
     };
-    commands.push(PaintCmd::TabularText {
-        rect: Rect::new(total_w - PAD_X - 86.0, y, 86.0, 18.0),
-        text: header_right,
-        color: pal.on_surface,
-        size: 10.5,
-        bold: true,
-        align: TextAlign::Right,
-    });
-    y += 30.0;
+    paint::draw_text(
+        &mut commands,
+        &state.design,
+        Rect::new(total_w - layout.inset - 86.0, y, 86.0, 28.0),
+        header_right,
+        pal.on_surface,
+        TypeRole::MonoTabular,
+        TextAlign::Right,
+        1,
+    );
+    y += 34.0;
 
     let end_y = match active_tab {
         CcTab::Home => render_home_tab(
             &mut commands,
             &mut hit_targets,
             state,
-            &pal,
-            pending_power,
-            motion,
-            x0,
-            inner_w,
+            pal,
+            cc.pending_power_confirm.as_deref(),
+            &cc.motion,
+            layout,
             y,
         ),
         CcTab::Network => render_network_tab(
             &mut commands,
             &mut hit_targets,
             state,
-            &pal,
-            wifi_prompt_ssid,
-            wifi_input,
+            pal,
+            cc.wifi_prompt_ssid.as_deref(),
+            &cc.wifi_password,
             x0,
             inner_w,
             y,
         ),
         CcTab::Bluetooth => {
-            render_bluetooth_tab(&mut commands, &mut hit_targets, state, &pal, x0, inner_w, y)
+            render_bluetooth_tab(&mut commands, &mut hit_targets, state, pal, x0, inner_w, y)
         }
         CcTab::Audio => render_audio_tab(
             &mut commands,
             &mut hit_targets,
             state,
-            &pal,
-            x0,
-            inner_w,
-            motion.volume.value,
+            pal,
+            layout,
+            cc.motion.volume.value,
             y,
         ),
-        CcTab::Sysmon => render_sysmon_tab(&mut commands, state, &pal, x0, inner_w, y),
+        CcTab::Sysmon => render_sysmon_tab(&mut commands, state, pal, x0, inner_w, y),
         CcTab::Weather => {
-            render_weather_tab(&mut commands, &mut hit_targets, state, &pal, x0, inner_w, y)
+            render_weather_tab(&mut commands, &mut hit_targets, state, pal, x0, inner_w, y)
         }
         CcTab::ScreenTime => {
-            render_screentime_tab(&mut commands, &mut hit_targets, state, &pal, x0, inner_w, y)
+            render_screentime_tab(&mut commands, &mut hit_targets, state, pal, x0, inner_w, y)
         }
         CcTab::Calendar => render_calendar_tab(
             &mut commands,
             &mut hit_targets,
             state,
-            &pal,
-            calendar_month_offset,
+            pal,
+            cc.calendar_month_offset,
             Rect::new(x0, y, inner_w, 0.0),
         ),
         CcTab::Notifications => render_notif_list(
             &mut commands,
             &mut hit_targets,
             state,
-            &pal,
+            pal,
             x0,
             inner_w,
             y,
@@ -1059,17 +1041,7 @@ fn build_cc_surface(
     };
 
     let min_sidebar_h = if sb_w > 0.0 { 330.0 } else { 200.0 };
-    let total_h = (end_y + 12.0 + border_w).max(min_sidebar_h).ceil() as u32;
-    render_sidebar(
-        &mut commands,
-        &mut hit_targets,
-        state,
-        active_tab,
-        &pal,
-        total_h as f32,
-        motion.tab.value,
-        radius,
-    );
+    let total_h = (end_y + layout.inset).max(min_sidebar_h).ceil() as u32;
 
     let (anchor, margin) = match state.layout_preset {
         LayoutPreset::Omarchy => (
@@ -1102,9 +1074,9 @@ fn build_cc_surface(
         height: total_h,
         margin,
         corner_radius: radius,
-        background: bg,
-        border_color: pal.outline_variant,
-        border_width: border_w,
+        background: Color::TRANSPARENT,
+        border_color: Color::TRANSPARENT,
+        border_width: 0.0,
         commands,
         hit_targets,
         animating: false,
@@ -1114,12 +1086,114 @@ fn build_cc_surface(
     }
 }
 
+fn draw_account_avatar(commands: &mut Vec<PaintCmd>, state: &AppState, rect: Rect) {
+    let image = state
+        .user_account
+        .avatar
+        .as_ref()
+        .map(|(width, height, pixels)| PaintCmd::Image {
+            rect,
+            width: *width,
+            height: *height,
+            rgba_premul: pixels.clone(),
+        });
+    paint::draw_avatar(
+        commands,
+        &state.design,
+        rect,
+        image,
+        &state.user_account.initials,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaze_core::surface::DesignPaint;
     use kaze_core::{
         AudioStreamInfo, Config, KeyEvent, KeyModifiers, NotificationItem, NotificationUrgency,
     };
+
+    #[test]
+    fn hover_keeps_the_painted_contour_for_cards_and_compact_buttons() {
+        for (preset, card, compact) in [
+            (LayoutPreset::Island, 12.0, 4.0),
+            (LayoutPreset::Omarchy, 0.0, 0.0),
+            (LayoutPreset::Swiss, 0.0, 0.0),
+        ] {
+            let mut config = Config::default();
+            config.layout.preset = preset;
+            let mut state = AppState::new(config);
+            let mut extension = ControlCenterExtension::new();
+            extension.on_ipc("cc-open", &[], &mut ShellContext::new(&mut state));
+            for (id, radius) in [("cc:toggle:wifi", card), ("cc:op:settings", compact)] {
+                extension.hover = None;
+                extension.hover_fade.snap(0.0);
+                extension.rebuild(&state);
+                let specs = extension.surfaces();
+                let target = specs[0]
+                    .hit_targets
+                    .iter()
+                    .find(|target| target.id == id)
+                    .expect("native target");
+                extension.on_event(
+                    &SystemEvent::PointerEnter {
+                        surface_id: SURFACE_ID.into(),
+                        x: target.rect.x + target.rect.w * 0.5,
+                        y: target.rect.y + target.rect.h * 0.5,
+                    },
+                    &mut ShellContext::new(&mut state),
+                );
+                extension.hover_fade.snap(1.0);
+                extension.rebuild(&state);
+
+                let expected = kaze_core::CornerRadii::uniform(radius);
+                let commands = &extension.surfaces()[0].commands;
+                assert_eq!(commands.len(), specs[0].commands.len() + 1);
+                assert!(commands.windows(2).any(|frames| matches!(
+                    frames,
+                    [
+                        PaintCmd::Design(DesignPaint::Frame { rect: backing, radii, .. }),
+                        PaintCmd::Design(DesignPaint::Frame { rect, radii: hover, fill, .. }),
+                    ] if backing == rect && *radii == expected && *hover == expected && (1..255).contains(&fill.a)
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_defaults_and_explicit_width_fit_the_target_output() {
+        let mut config = Config::default();
+        config.layout.preset = LayoutPreset::Island;
+        config.control_center.width = None;
+        let mut state = AppState::new(config);
+        for (mode, width) in [("full", 600.0), ("compact", 504.0), ("none", 456.0)] {
+            state.config.control_center.sidebar_mode = mode.into();
+            let layout = CcLayout::new(&state, None);
+            assert_eq!(layout.width, width);
+            assert_eq!(layout.content_width(), 424.0);
+        }
+
+        let mut extension = ControlCenterExtension::new();
+        state.config.control_center.sidebar_mode = "full".into();
+        extension.on_ipc("cc-open", &[], &mut ShellContext::new(&mut state));
+        assert_eq!(extension.surfaces()[0].width, 600);
+        assert_eq!(extension.surfaces()[0].height, 560);
+
+        state.config.control_center.sidebar_mode = "full".into();
+        state.config.control_center.width = Some(480);
+        assert_eq!(CcLayout::new(&state, None).width, 480.0);
+        state.outputs.insert(
+            "narrow".into(),
+            kaze_core::OutputInfo::new("narrow", 410, 360, 1),
+        );
+        let layout = CcLayout::new(&state, Some("narrow"));
+        assert_eq!(layout.width, 386.0);
+        assert_eq!(layout.panel_height(560), 300);
+        assert_eq!(layout.content_width(), 306.0);
+        let (x, width) = layout.slider_bounds(&state.design);
+        assert!(x > layout.content_x() && x + width < layout.width);
+    }
 
     #[test]
     fn account_refresh_rebuilds_avatar_and_initials() {
@@ -1135,10 +1209,9 @@ mod tests {
         ctx.state.user_account.initials = "AB".into();
         let event = SystemEvent::UserAccountChanged(ctx.state.user_account.clone());
         ext.on_event(&event, &mut ctx);
-        assert!(ext.surfaces()[0]
-            .commands
-            .iter()
-            .any(|cmd| matches!(cmd, PaintCmd::RichText { text, .. } if text == "AB")));
+        assert!(ext.surfaces()[0].commands.iter().any(
+            |cmd| matches!(cmd, PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "AB")
+        ));
     }
 
     #[test]
@@ -1217,7 +1290,7 @@ mod tests {
         assert!(ext.surfaces()[0]
             .commands
             .iter()
-            .any(|command| matches!(command, PaintCmd::Text { text, .. } if text == "Mon")));
+            .any(|command| matches!(command, PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "Mon")));
     }
 
     #[test]
@@ -1404,15 +1477,15 @@ mod tests {
         let spec = &surfaces[0];
         assert!(spec.commands.iter().any(|cmd| matches!(
             cmd,
-            PaintCmd::Icon {
+            PaintCmd::Design(DesignPaint::Icon {
                 kind: kaze_core::IconKind::Lock,
                 ..
-            }
+            })
         )));
         assert!(spec
             .commands
             .iter()
-            .any(|cmd| matches!(cmd, PaintCmd::UiText { text, .. } if text == "Caf\u{e9} (75%)")));
+            .any(|cmd| matches!(cmd, PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "Caf\u{e9} (75%)")));
         assert!(spec
             .hit_targets
             .iter()
@@ -1514,10 +1587,9 @@ mod tests {
             // Calendar tab renders Mon..Sun grid and `< >` month navigation
             ext.on_ipc("cc-open", &["calendar".into()], &mut ctx);
             let cal_spec = &ext.surfaces()[0];
-            assert!(cal_spec
-                .commands
-                .iter()
-                .any(|c| matches!(c, PaintCmd::Text { text, .. } if text == "Mon")));
+            assert!(cal_spec.commands.iter().any(
+                |c| matches!(c, PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "Mon")
+            ));
             assert!(cal_spec.hit_targets.iter().any(|h| h.id == "cc:cal:prev"));
             assert!(cal_spec.hit_targets.iter().any(|h| h.id == "cc:cal:next"));
             ext.handle_click("cc:cal:next", PointerButton::Left, &mut ctx);

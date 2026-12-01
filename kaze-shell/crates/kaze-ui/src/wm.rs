@@ -28,7 +28,7 @@ pub(crate) struct WaylandWm {
     workspaces: HashMap<ObjectId, Workspace>,
     toplevel: Option<ZwlrForeignToplevelManagerV1>,
     windows: HashMap<ObjectId, Window>,
-    pub dwl: crate::dwl::Dwl,
+    pub dwl: super::dwl::Dwl,
 }
 
 #[derive(Default)]
@@ -68,7 +68,7 @@ impl WaylandWm {
             },
             workspace,
             toplevel: globals.bind(qh, 1..=3, ()).ok(),
-            dwl: crate::dwl::Dwl::bind(globals, qh),
+            dwl: super::dwl::Dwl::bind(globals, qh),
             ..Self::default()
         }
     }

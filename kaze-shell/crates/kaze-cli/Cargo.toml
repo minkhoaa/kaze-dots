@@ -40,7 +40,7 @@ kaze-ipc.workspace = true
 kaze-lock.workspace = true
 kaze-plugin-rt.workspace = true
 kaze-sys.workspace = true
-kaze-ui.workspace = true
+kaze-ui = { workspace = true, features = ["backend"] }
 kaze-wm.workspace = true
 libc.workspace = true
 notify.workspace = true

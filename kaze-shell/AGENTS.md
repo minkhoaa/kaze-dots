@@ -26,6 +26,8 @@
   The worker reports `ext_session_lock_v1.locked` and closes its control stream for writing after
   the compositor's unlock roundtrip. `SIGCHLD` is the exit fallback. Canvas edit IPC racing resume
   waits at most one second for both resume and unlock; a new sleep or explicit close cancels the request.
+  For the daemon, `lockscreen.background_color = "auto"` selects KDS `bg.base` when there is no wallpaper.
+  Explicit hex values remain solid background overrides.
 - Power capabilities are refreshed off the UI loop only at startup and while the session menu is open.
   Polkit queues requests in the service coordinator; cancel only that request's socket or owned child.
   The system authority receives its response from the privileged helper. An explicit local
@@ -52,14 +54,16 @@
 ## Rendering and lifetime
 
 - Render in software into `wl_shm`; do not link GTK, Qt, EGL or wgpu into the shell.
-- Keep a `SlotPool` per managed surface in the [UI backend](crates/kaze-ui/src/lib.rs).
+- Keep a `SlotPool` per managed surface in the [UI backend](crates/kaze-ui/src/backend.rs).
   Keep layout and hit testing in logical coordinates; scale buffer dimensions and damage in pixels.
 - Draw configured, dirty surfaces. Drive animation with frame callbacks and stop requesting frames at rest.
   Use the unit/effect springs in [`anim.rs`](crates/kaze-core/src/anim.rs) for normalized values and spatial springs for pixels.
-  The [Wayland backend](crates/kaze-ui/src/lib.rs) owns layer overlay presence, while extensions close logical state immediately.
+  The [Wayland backend](crates/kaze-ui/src/backend.rs) owns layer overlay presence, while extensions close logical state immediately.
   A closing overlay releases keyboard, pointer and IME before fading. The daemon schedules one deadline
   for blocked frame callbacks; compositor teardown, lock handoff, authentication prompts and committing
   the switcher bypass visual retention. Keep raster transforms and pointer hit coordinates in sync.
+  Set `accessibility.reduced_motion = true` to open backend popups at their final geometry and close
+  them immediately.
   The lock shake starts on PAM rejection, before any PAM retry delay has elapsed, and uses a bounded
   timer because compositors can withhold session-lock frame callbacks.
 - Paint directly into the SHM slot and convert to Wayland channel order in place. On close or output
@@ -67,8 +71,9 @@
   rich-text engine when no rich-text surface stays mapped, and trim renderer scratch and free glibc
   pages. Keep base font mappings reusable. Check retained PSS after repeated popup or hotplug cycles,
   not just after the first draw.
-- Build tonal panels and controls with the display-free [M3 helpers](crates/kaze-core/src/ui.rs).
-  `UiText` uses lazily mapped sans faces for single-line ASCII; keep numbers tabular. Rich text stays
+- Build shell chrome with the display-free [KDS primitives](crates/kaze-ui/src/primitives.rs) and
+  [design tokens](crates/kaze-core/src/design.rs). Extensions inherit `kaze-ui` with default features
+  disabled. CLI, Lock and Greeter explicitly enable `backend`. Keep baseline text ASCII fast and numbers tabular. Rich text stays
   lazy, with bounded shaped-layout and glyph caches. [Material Symbols](crates/kaze-ui/src/icons.rs)
   are embedded and parsed on demand, not loaded via icon fonts or the network.
 - [Capture](crates/kaze-ext-capture/src/lib.rs) uses Wayland output geometry and native clipboard actions.
@@ -112,9 +117,11 @@
   Track Hyprland layout events per keyboard so a duplicate report from another device cannot mask a switch.
   `island.absorb_notify = true` allows transient
   Island notifications outside its preset, while critical alerts and explicit grouping stay standalone.
-  Keep Expanded Island's centered playback controls below progress and at fixed logical coordinates
-  during morphs. Enable scrubbing only when MPRIS advertises a seekable track; preview locally during
-  drag and send one track-scoped `SetPosition` on release. Active recording is allowed on the presentation output, never on `kaze-share`.
+  Derive Expanded Island's spring height and card positions from the same row layout. Put media first
+  so recording and display activity cannot move the centered playback controls below progress.
+  Keep those controls at fixed logical coordinates during morphs. Enable scrubbing only when MPRIS
+  advertises a seekable track; preview locally during drag and send one track-scoped `SetPosition`
+  on release. Active recording is allowed on the presentation output, never on `kaze-share`.
 - The enabled dock defaults to `hide_mode = "dodge_active"`; set `hide_mode = "never"` to opt out.
   Dodge drops the panel immediately; the separate `kaze-edge-trigger-*` layer owns the reveal dwell.
   Hyprland refreshes geometry on compositor events, with two one-shot settle reads after
@@ -159,6 +166,7 @@
 ## Headless checks
 
 - From this directory, use `cargo fmt --all -- --check` and `cargo check --workspace --frozen`.
+- Use `cargo test -p kaze-ui --no-default-features --frozen` to check the primitives without Wayland.
 - Run the workspace tests and all-target Clippy commands in the [root gates](../AGENTS.md#local-verification);
   a passing leaf-crate test does not check consumers of shared state or protocol changes.
 - For renderer timing, run `cargo test --release -p kaze-cli --test render_budget --frozen -- --ignored --nocapture`.

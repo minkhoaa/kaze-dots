@@ -414,6 +414,7 @@ impl Daemon {
                 }
                 if let Some(pal) = palette {
                     self.state.palette = *pal;
+                    self.state.refresh_design();
                     if let Err(err) = self.apply_templates() {
                         eprintln!("kaze-shell: dynamic wallpaper template apply failed: {err}");
                     }
@@ -523,6 +524,9 @@ impl Daemon {
                 let prev_mode = self.state.theme_mode;
                 self.state.theme_mode = *mode;
                 if prev_mode != *mode {
+                    self.state.refresh_design();
+                }
+                if prev_mode != *mode {
                     self.fire_hook(
                         "theme_mode_changed",
                         Some(prev_mode.as_str().to_string()),
@@ -534,6 +538,9 @@ impl Daemon {
             SystemEvent::LayoutPresetChanged(preset) => {
                 let prev_preset = self.state.layout_preset;
                 self.state.layout_preset = *preset;
+                if prev_preset != *preset {
+                    self.state.refresh_design();
+                }
                 if prev_preset != *preset {
                     self.fire_hook(
                         "layout_changed",
@@ -1757,6 +1764,8 @@ impl Daemon {
         let exe = std::env::current_exe()?;
         let (parent_sock, child_sock) = UnixStream::pair()?;
         parent_sock.set_nonblocking(true)?;
+        let presentation = kaze_core::greeter::AuthPresentation::from_state(&self.state);
+        kaze_lock::send_auth_presentation(&parent_sock, &presentation);
         let child_raw = child_sock.into_raw_fd();
 
         let cfg = &self.state.config.lockscreen;
@@ -2134,6 +2143,7 @@ impl Daemon {
                     || wallpaper_source_changed
                     || (theme_changed && new_cfg.theme.palette.eq_ignore_ascii_case("dynamic"));
                 if theme_changed {
+                    self.state.wallpaper_design_seed = None;
                     self.state.palette = ResolvedPalette::load(
                         &new_cfg.theme.palette,
                         new_cfg.theme.palettes_dir.as_deref(),
@@ -2145,12 +2155,17 @@ impl Daemon {
                     &new_cfg.theme.clock_font,
                 );
                 self.ui.set_accessibility(new_font_scale, high_contrast);
+                self.ui
+                    .set_reduced_motion(new_cfg.accessibility.reduced_motion);
                 self.ui.configure_clipboard(
                     new_cfg.clipboard.ignore_mimes.clone(),
                     new_cfg.clipboard.max_item_bytes,
                     new_cfg.clipboard.persist,
                 );
                 self.state.config = new_cfg;
+                if !mode_changed {
+                    self.state.refresh_design();
+                }
                 self.state.offline_mode = offline;
                 self.configure_calendar();
                 self.state.effective_font_scale = new_font_scale;
@@ -3378,6 +3393,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
         state.effective_font_scale,
         state.config.accessibility.high_contrast,
     );
+    ui.set_reduced_motion(state.config.accessibility.reduced_motion);
     ui.configure_clipboard(
         state.config.clipboard.ignore_mimes.clone(),
         state.config.clipboard.max_item_bytes,
@@ -3386,6 +3402,7 @@ pub fn run(config_path: PathBuf) -> Result<(), String> {
     let last_persisted_layout = layout_state_file.as_deref().and_then(load_persisted_preset);
     let has_persisted_layout = if let Some(saved) = last_persisted_layout {
         state.layout_preset = saved;
+        state.refresh_design();
         true
     } else {
         false

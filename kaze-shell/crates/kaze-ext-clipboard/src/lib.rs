@@ -1,13 +1,17 @@
 #![deny(clippy::unwrap_used)]
 
 use kaze_core::crypto::{default_master_key_path, EncryptedRecordStore, MasterKey};
+use kaze_core::design::{
+    AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState, ElevationLevel,
+    ForegroundRole, TypeRole, HAIRLINE, TEXT_CONTRAST,
+};
 use kaze_core::layout::xdg_state_home;
-use kaze_core::ui;
 use kaze_core::{
-    t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IconKind, ImeEvent, IpcResult,
+    t, Anchor, AppState, Color, DirtyFlags, EdgeInsets, I18nKey, IconKind, ImeEvent, IpcResult,
     KazeExtension, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction, ShellContext,
     SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
 };
+use kaze_ui::primitives::{self as paint, Button, Content, Control, Input};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -113,6 +117,7 @@ pub struct ClipboardExtension {
     selected: usize,
     scroll_offset: usize,
     cached_spec: Option<SurfaceSpec>,
+    hover: Option<String>,
     store_path: Option<PathBuf>,
     master_key: Option<MasterKey>,
 }
@@ -134,6 +139,7 @@ impl ClipboardExtension {
             selected: 0,
             scroll_offset: 0,
             cached_spec: None,
+            hover: None,
             store_path,
             master_key,
         };
@@ -324,6 +330,7 @@ impl ClipboardExtension {
             return DirtyFlags::NONE;
         }
         self.open = false;
+        self.hover = None;
         self.input.clear();
         self.filtered.clear();
         self.selected = 0;
@@ -388,6 +395,7 @@ impl ClipboardExtension {
             &self.filtered,
             self.selected,
             self.scroll_offset,
+            self.hover.as_deref(),
         ));
     }
 }
@@ -440,6 +448,32 @@ impl KazeExtension for ClipboardExtension {
                     return DirtyFlags::CLIPBOARD;
                 }
                 DirtyFlags::NONE
+            }
+            SystemEvent::PointerEnter { surface_id, x, y }
+            | SystemEvent::PointerMotion { surface_id, x, y }
+                if surface_id == SURFACE_ID && self.open =>
+            {
+                let next = self
+                    .cached_spec
+                    .as_ref()
+                    .and_then(|spec| {
+                        spec.hit_targets
+                            .iter()
+                            .find(|hit| hit.rect.contains(*x, *y))
+                    })
+                    .map(|hit| hit.id.as_str());
+                if self.hover.as_deref() == next {
+                    return DirtyFlags::NONE;
+                }
+                self.hover = next.map(str::to_owned);
+                self.rebuild(ctx.state);
+                DirtyFlags::CLIPBOARD
+            }
+            SystemEvent::PointerLeave { surface_id }
+                if surface_id == SURFACE_ID && self.hover.take().is_some() =>
+            {
+                self.rebuild(ctx.state);
+                DirtyFlags::CLIPBOARD
             }
             SystemEvent::PointerClick {
                 surface_id,
@@ -814,6 +848,10 @@ impl KazeExtension for ClipboardExtension {
     }
 }
 
+const MIN_CLIPBOARD_WIDTH: u32 = 560;
+const PREVIEW_MIN_HEIGHT: f32 = 160.0;
+const MAX_PREVIEW_CHARACTERS: usize = 800;
+
 fn build_clipboard_surface(
     state: &AppState,
     input: &TextInputState,
@@ -821,393 +859,405 @@ fn build_clipboard_surface(
     filtered: &[usize],
     selected: usize,
     scroll_offset: usize,
+    hover: Option<&str>,
 ) -> SurfaceSpec {
     let cfg = &state.config.launcher;
-    let bar = &state.config.bar;
-    let colors = state.palette.for_mode(state.theme_mode);
-
-    let bg = colors.surface_color().with_opacity(
-        state
-            .layout_preset
-            .overlay_bg_opacity(bar.background_opacity),
-    );
-    let primary = colors.primary_color();
-    let on_primary = colors.on_primary_color();
-    let tertiary = colors.tertiary_color();
-    let error = colors.error_color();
-    let on_surface = colors.on_surface_color();
-    let muted = colors.on_surface_variant_color();
-    let outline_variant = colors.outline_variant_color();
-    let surface_container = colors.surface_container_color();
-    let surface_variant = colors.surface_container_high_color();
-    let selection_color = colors.secondary_color().with_opacity(0.35);
-
-    let border_w = state.layout_preset.overlay_border_width();
-    let w = cfg.width.max(720).clamp(640, 960) as f32;
-    let outer_pad = border_w + 10.0;
-    let pad_x = outer_pad + 8.0;
-    let input_h = 48.0f32;
-    let pill_h = 36.0f32;
-    let pill_y = border_w + (input_h - pill_h) * 0.5;
-    let divider_h = 1.0f32;
-    let row_gap = 4.0f32;
-    let row_h = 48.0f32;
-    let visible_rows = filtered.len().clamp(1, cfg.max_rows.max(1));
-    let list_pad_y = 10.0f32;
-    let rows_h = visible_rows as f32 * row_h - row_gap;
-    let content_h = rows_h.max(if filtered.is_empty() {
-        row_h - row_gap
+    let tokens = &state.design;
+    let parent = BackgroundRole::Popover;
+    let foreground = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
+    let muted = tokens.color(ColorRole::Foreground(ForegroundRole::Muted));
+    let divider = tokens.color(ColorRole::Border(BorderRole::Divider));
+    let inset = tokens.geometry.panel_inset.0;
+    let gap = tokens.geometry.item_gap.0;
+    let search = tokens.components.metrics(ComponentId::SearchInput);
+    let badge = tokens.components.metrics(ComponentId::LabelBadge);
+    let row = tokens.components.metrics(ComponentId::DetailRow);
+    let thumb = tokens.components.metrics(ComponentId::Thumbnail);
+    let pin = tokens.components.metrics(ComponentId::CompactIconButton);
+    let title = tokens.typography.style(TypeRole::LabelMd);
+    let caption = tokens.typography.style(TypeRole::Caption);
+    let preferred = cfg.width.clamp(MIN_CLIPBOARD_WIDTH, 960);
+    let width = state
+        .focused_monitor
+        .as_ref()
+        .and_then(|name| state.outputs.get(name))
+        .filter(|output| output.width > 0)
+        .map_or(preferred, |output| {
+            preferred.min((output.width as f32 - 2.0 * inset).max(1.0) as u32)
+        });
+    let w = width as f32;
+    let inner = (w - inset * 2.0).max(1.0);
+    let row_count = filtered.len().clamp(1, cfg.max_rows.max(1));
+    let rows_h = row_count as f32 * row.height.0 + row_count.saturating_sub(1) as f32 * gap;
+    let divider_y = inset + search.height.0 + gap;
+    let list_y = divider_y + gap;
+    let list_w = (inner - 2.0 * gap).max(1.0) * 0.47;
+    let split_x = inset + list_w + gap;
+    let prev_x = split_x + gap;
+    let prev_w = (w - inset - prev_x).max(1.0);
+    let btn_h = tokens.geometry.control_height.0;
+    let btn_widths = [
+        tokens
+            .components
+            .metrics(ComponentId::PrimaryButton)
+            .min_width
+            .0,
+        tokens
+            .components
+            .metrics(ComponentId::SecondaryButton)
+            .min_width
+            .0,
+        tokens
+            .components
+            .metrics(ComponentId::DangerButton)
+            .min_width
+            .0,
+    ];
+    let buttons_w = btn_widths.iter().sum::<f32>() + gap * 2.0;
+    let stacked = buttons_w > prev_w;
+    let buttons_h = if stacked {
+        btn_h * 3.0 + gap * 2.0
     } else {
-        268.0
-    });
-    let total_h =
-        (border_w * 2.0 + input_h + divider_h + list_pad_y * 2.0 + content_h).ceil() as u32;
-    let list_w = ((w - border_w * 2.0) * 0.47).clamp(280.0, 380.0);
+        btn_h
+    };
+    let content_h = if filtered.is_empty() {
+        rows_h
+    } else {
+        rows_h.max(buttons_h + caption.line_height.0 + gap * 2.0 + PREVIEW_MIN_HEIGHT)
+    };
+    let total_h = (list_y + content_h + inset).ceil() as u32;
+    let mut commands = Vec::with_capacity(row_count * 6 + 20);
+    let mut hit_targets = Vec::with_capacity(row_count * 2 + 3);
 
-    let mut commands = Vec::with_capacity(visible_rows * 6 + 24);
-    let mut hit_targets = Vec::with_capacity(visible_rows * 2 + 6);
-
-    commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(outer_pad, pill_y, w - outer_pad * 2.0, pill_h),
-        radius: pill_h * 0.5,
-        fill: Some(colors.surface_container_high_color()),
-        stroke: None,
-        stroke_width: 0.0,
-    });
-
-    let prompt = t(I18nKey::LauncherPromptClip).to_string();
-    let prompt_w = ((prompt.chars().count() as f32) * 8.0 + 10.0).clamp(52.0, 140.0);
-    let count_w = 64.0f32;
-    let input_y = pill_y + (pill_h - 24.0) * 0.5;
-
-    commands.push(PaintCmd::RichText {
-        rect: Rect::new(pad_x, input_y, prompt_w, 24.0),
-        text: prompt,
-        color: primary,
-        size: 13.5,
-        bold: true,
-        align: TextAlign::Left,
-        max_lines: 1,
-    });
-
-    let query_x = pad_x + prompt_w + 6.0;
-    let query_w = (w - query_x - count_w - pad_x - 8.0).max(80.0);
-    commands.push(PaintCmd::TextInputField {
-        rect: Rect::new(query_x, input_y, query_w, 24.0),
-        text: input.text.clone(),
-        preedit: input.preedit.clone(),
-        cursor_byte: input.cursor,
-        selection: input.selection_range(),
-        placeholder: t(I18nKey::LauncherPlaceholderClip).to_string(),
-        password_mode: false,
-        color: on_surface,
-        preedit_color: tertiary,
-        selection_color,
-        placeholder_color: muted,
-        size: 13.0,
-    });
-    let safe_cur = input.cursor.min(input.text.len());
-    let chars_before = input.text[..safe_cur].chars().count() + input.preedit.chars().count();
-    let caret_x = (query_x + (chars_before as f32) * 7.8).min(query_x + query_w - 4.0);
-    let ime_cursor_rect = Some(Rect::new(caret_x, input_y, 2.0, 24.0));
-
-    ui::badge_chip(
+    let prompt = t(I18nKey::LauncherPromptClip);
+    let count_w = (badge.min_width.0 + 2.0 * badge.pad_x.0 + title.size_px.0).min(inner * 0.2);
+    let prompt_w = (prompt.chars().count() as f32 * title.size_px.0 * 0.62 + title.size_px.0)
+        .min((inner - search.min_width.0 - count_w - 2.0 * gap).max(0.0));
+    paint::draw_text(
         &mut commands,
-        Rect::new(w - pad_x - count_w, input_y, count_w, 24.0),
+        tokens,
+        Rect::new(inset, inset, prompt_w, search.height.0),
+        prompt,
+        foreground,
+        TypeRole::LabelMd,
+        TextAlign::Left,
+        1,
+    );
+    let search_x = inset + prompt_w + gap;
+    let search_layout = paint::draw_search(
+        &mut commands,
+        tokens,
+        Control::new(
+            Rect::new(
+                search_x,
+                inset,
+                (inner - prompt_w - count_w - 2.0 * gap).max(1.0),
+                search.height.0,
+            ),
+            parent,
+        )
+        .with_state(ControlState {
+            keyboard_focus: true,
+            ..Default::default()
+        }),
+        Input {
+            text: &input.text,
+            preedit: &input.preedit,
+            cursor_byte: input.cursor,
+            selection: input.selection_range(),
+            placeholder: t(I18nKey::LauncherPlaceholderClip),
+            password: false,
+            error: false,
+        },
+    );
+    let caret = search_layout.content;
+    paint::draw_badge(
+        &mut commands,
+        tokens,
+        Rect::new(
+            w - inset - count_w,
+            inset + (search.height.0 - badge.height.0) * 0.5,
+            count_w,
+            badge.height.0,
+        ),
         &format!("{}/{}", filtered.len(), entries.len()),
-        colors.surface_container_highest_color(),
-        muted,
+        AccentRole::Accent,
+    );
+    paint::draw_hairline(
+        &mut commands,
+        Rect::new(inset, divider_y, inner, 0.0),
+        false,
+        divider,
     );
 
-    let div_y = border_w + input_h;
-    commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(border_w, div_y, w - border_w * 2.0, divider_h),
-        radius: 0.0,
-        fill: Some(outline_variant),
-        stroke: None,
-        stroke_width: 0.0,
-    });
-
-    let list_y = div_y + divider_h + list_pad_y;
     if filtered.is_empty() {
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(pad_x, list_y + 6.0, w - pad_x * 2.0, row_h - row_gap - 8.0),
-            text: t(I18nKey::ClipboardEmpty).to_string(),
-            color: muted,
-            size: 12.5,
-            bold: false,
-            align: TextAlign::Center,
-            max_lines: 1,
-        });
-    } else {
-        let pane_x = outer_pad;
-        let split_x = border_w + list_w;
-        let left_inner_w = (split_x - 10.0 - pane_x).max(220.0);
-        let row_pill_h = row_h - row_gap;
-        let end = (scroll_offset + visible_rows).min(filtered.len());
-        for (vis_idx, &entry_idx) in filtered[scroll_offset..end].iter().enumerate() {
-            let entry = &entries[entry_idx];
-            let list_pos = scroll_offset + vis_idx;
-            let ry = list_y + vis_idx as f32 * row_h;
-            let row_rect = Rect::new(pane_x, ry, left_inner_w, row_pill_h);
-            let is_sel = list_pos == selected;
+        paint::draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(inset, list_y, inner, row.height.0),
+            t(I18nKey::ClipboardEmpty),
+            muted,
+            TypeRole::BodyMd,
+            TextAlign::Center,
+            1,
+        );
+    }
+    let end = scroll_offset.saturating_add(row_count).min(filtered.len());
+    let start = scroll_offset.min(end);
+    for (vis_idx, &entry_idx) in filtered[start..end].iter().enumerate() {
+        let entry = &entries[entry_idx];
+        let list_pos = start + vis_idx;
+        let row_id = format!("clip:row:{list_pos}");
+        let pin_id = format!("clip:pin:{list_pos}");
+        let style = ControlState {
+            selected: list_pos == selected,
+            hovered: hover == Some(row_id.as_str()),
+            ..Default::default()
+        };
+        let rect = Rect::new(
+            inset,
+            list_y + vis_idx as f32 * (row.height.0 + gap),
+            list_w,
+            row.height.0,
+        );
+        let layout = paint::draw_list_row(
+            &mut commands,
+            tokens,
+            Control::new(rect, parent).with_state(style),
+            Content::default(),
+        );
 
-            if is_sel {
-                commands.push(PaintCmd::RoundedRect {
-                    rect: row_rect,
-                    radius: if bar.corner_radius > 0.0 { 8.0 } else { 0.0 },
-                    fill: Some(surface_variant),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-                commands.push(PaintCmd::RoundedRect {
-                    rect: Rect::new(row_rect.x, row_rect.y, 3.0, row_rect.h),
-                    radius: 0.0,
-                    fill: Some(primary),
-                    stroke: None,
-                    stroke_width: 0.0,
-                });
-            }
-
-            let mut text_x = row_rect.x + 10.0;
-            if let Some((tw, th, ref rgba)) = entry.thumb_rgba {
-                let thumb_box = 32.0f32;
-                commands.push(PaintCmd::Image {
-                    rect: Rect::new(
-                        text_x,
-                        ry + (row_pill_h - thumb_box) * 0.5,
-                        thumb_box,
-                        thumb_box,
-                    ),
-                    width: tw,
-                    height: th,
-                    rgba_premul: Arc::clone(rgba),
-                });
-                text_x += thumb_box + 8.0;
+        let mut text_x = layout.content.x;
+        let pin_rect = Rect::new(
+            rect.x + rect.w - row.pad_x.0 - pin.min_width.0,
+            rect.y + (rect.h - pin.height.0) * 0.5,
+            pin.min_width.0,
+            pin.height.0,
+        );
+        let pin_layout = paint::draw_button(
+            &mut commands,
+            tokens,
+            Control::new(pin_rect, parent).with_state(ControlState {
+                selected: entry.pinned,
+                hovered: hover == Some(pin_id.as_str()),
+                ..Default::default()
+            }),
+            Button::CompactIcon,
+            Content {
+                icon: Some(IconKind::Pin),
+                text: "",
+            },
+        );
+        hit_targets.extend(pin_layout.hit_target(pin_id));
+        hit_targets.extend(layout.hit_target(row_id));
+        let fill = tokens.tonal_background(parent, style, AccentRole::Accent);
+        if let Some((tw, th, rgba)) = &entry.thumb_rgba {
+            let thumb_w = thumb.min_width.0.min((pin_rect.x - text_x).max(1.0) * 0.4);
+            let thumb_h = thumb.height.0;
+            let thumbnail = Rect::new(text_x, rect.y + (rect.h - thumb_h) * 0.5, thumb_w, thumb_h);
+            commands.push(preview_image(thumbnail, *tw, *th, rgba));
+            text_x += thumb_w + row.icon_gap.0;
+        } else {
+            let side = row.icon_size.0;
+            let icon = if entry.is_image {
+                IconKind::Photo
             } else {
-                commands.push(PaintCmd::Icon {
-                    rect: Rect::new(text_x, ry + (row_pill_h - 18.0) * 0.5, 18.0, 18.0),
-                    kind: if entry.is_image {
-                        IconKind::Photo
-                    } else {
-                        IconKind::FileText
-                    },
-                    color: if is_sel { primary } else { muted },
-                    stroke_width: 1.5,
-                    level: None,
-                });
-                text_x += 26.0;
-            }
-
-            let pin_w = if entry.pinned { 54.0 } else { 26.0 };
-            let text_w = (row_rect.x + row_rect.w - text_x - pin_w - 8.0).max(72.0);
-            commands.push(PaintCmd::RichText {
-                rect: Rect::new(text_x, ry + 4.0, text_w, 20.0),
-                text: entry.preview_text.clone(),
-                color: on_surface,
-                size: 12.0,
-                bold: is_sel,
-                align: TextAlign::Left,
-                max_lines: 1,
-            });
-            commands.push(PaintCmd::Text {
-                rect: Rect::new(text_x, ry + 24.0, text_w, 14.0),
-                text: format!("#{} - {}", entry.id, entry.mime),
-                color: muted,
-                size: 9.5,
-                bold: false,
-                align: TextAlign::Left,
-            });
-
-            let pin_rect = Rect::new(
-                row_rect.x + row_rect.w - pin_w - 6.0,
-                ry + (row_pill_h - 24.0) * 0.5,
-                pin_w,
-                24.0,
+                IconKind::FileText
+            };
+            let ink = tokens.foreground_for(
+                ColorRole::Foreground(ForegroundRole::Muted),
+                fill,
+                TEXT_CONTRAST,
             );
-            commands.push(PaintCmd::Text {
-                rect: pin_rect,
-                text: if entry.pinned {
-                    t(I18nKey::ClipboardPinned).to_string()
-                } else {
-                    "PIN".to_string()
-                },
-                color: if entry.pinned { tertiary } else { muted },
-                size: 10.0,
-                bold: entry.pinned,
-                align: TextAlign::Right,
-            });
-            hit_targets.push(HitTarget {
-                rect: pin_rect,
-                id: format!("clip:pin:{list_pos}"),
-            });
-            hit_targets.push(HitTarget {
-                rect: row_rect,
-                id: format!("clip:row:{list_pos}"),
-            });
+            paint::draw_icon(
+                &mut commands,
+                Rect::new(text_x, rect.y + (rect.h - side) * 0.5, side, side),
+                icon,
+                ink,
+                false,
+                None,
+            );
+            text_x += side + row.icon_gap.0;
         }
-
-        commands.push(PaintCmd::Line {
-            x1: split_x,
-            y1: div_y + 1.0,
-            x2: split_x,
-            y2: total_h as f32 - border_w,
-            color: outline_variant,
-            width: 1.0,
-        });
-        let prev_x = split_x + 12.0;
-        let prev_w = (w - border_w - 12.0 - prev_x).max(160.0);
-        let prev_y = list_y;
-        let prev_bottom = total_h as f32 - border_w - list_pad_y;
-        if let Some(&sel_idx) = filtered.get(selected) {
-            let entry = &entries[sel_idx];
-            let btn_h = 26.0f32;
-            let btn_gap = 8.0f32;
-            let btns = [
-                ("clip:preview:copy", "Copy", primary, on_primary),
-                (
-                    "clip:preview:pin",
-                    if entry.pinned { "Unpin" } else { "Pin" },
-                    if entry.pinned {
-                        tertiary
-                    } else {
-                        surface_variant
-                    },
-                    if entry.pinned { on_primary } else { on_surface },
-                ),
-                (
-                    "clip:preview:delete",
-                    "Delete",
-                    error.with_opacity(0.18),
-                    error,
-                ),
-            ];
-            let btn_w = ((prev_w - btn_gap * 2.0) / 3.0).max(52.0);
-            for (bi, (id, lbl, fill_c, txt_c)) in btns.into_iter().enumerate() {
-                let bx = prev_x + bi as f32 * (btn_w + btn_gap);
-                let brect = Rect::new(bx, prev_y, btn_w, btn_h);
-                commands.push(PaintCmd::RoundedRect {
-                    rect: brect,
-                    radius: 8.0,
-                    fill: Some(fill_c),
-                    stroke: Some(if id == "clip:preview:delete" {
-                        error.with_opacity(0.6)
-                    } else {
-                        outline_variant
-                    }),
-                    stroke_width: 0.8,
-                });
-                commands.push(PaintCmd::Text {
-                    rect: brect,
-                    text: lbl.into(),
-                    color: txt_c,
-                    size: 11.0,
-                    bold: true,
-                    align: TextAlign::Center,
-                });
-                hit_targets.push(HitTarget {
-                    rect: brect,
-                    id: id.into(),
-                });
-            }
-
-            let meta_y = prev_y + btn_h + 10.0;
-            commands.push(PaintCmd::Text {
-                rect: Rect::new(prev_x, meta_y, prev_w, 16.0),
-                text: format!(
-                    "#{} - {} - {} B{}",
-                    entry.id,
-                    entry.mime,
-                    entry.payload.len(),
-                    if entry.pinned { " - Pinned" } else { "" }
-                ),
-                color: muted,
-                size: 10.0,
-                bold: true,
-                align: TextAlign::Left,
-            });
-
-            let box_y = meta_y + 22.0;
-            let box_h = (prev_bottom - box_y).max(120.0);
-            let box_rect = Rect::new(prev_x, box_y, prev_w, box_h);
-            commands.push(PaintCmd::RoundedRect {
-                rect: box_rect,
-                radius: 6.0,
-                fill: Some(surface_container),
-                stroke: Some(outline_variant),
-                stroke_width: 1.0,
-            });
-            if let Some((tw, th, ref rgba)) = entry.thumb_rgba {
-                let pad_img = 10.0f32;
-                let max_w = (prev_w - pad_img * 2.0).max(40.0);
-                let max_h = (box_h - pad_img * 2.0).max(40.0);
-                let aspect = tw as f32 / th.max(1) as f32;
-                let (dw, dh) = if max_w / max_h > aspect {
-                    (max_h * aspect, max_h)
-                } else {
-                    (max_w, max_w / aspect.max(0.01))
-                };
-                commands.push(PaintCmd::Image {
-                    rect: Rect::new(
-                        box_rect.x + (box_rect.w - dw) * 0.5,
-                        box_rect.y + (box_rect.h - dh) * 0.5,
-                        dw,
-                        dh,
-                    ),
-                    width: tw,
-                    height: th,
-                    rgba_premul: Arc::clone(rgba),
-                });
-            } else {
-                let raw = String::from_utf8_lossy(&entry.payload);
-                let full_preview: String = raw.chars().take(800).collect();
-                commands.push(PaintCmd::RichText {
-                    rect: Rect::new(
-                        box_rect.x + 10.0,
-                        box_rect.y + 8.0,
-                        (box_rect.w - 20.0).max(60.0),
-                        (box_rect.h - 16.0).max(40.0),
-                    ),
-                    text: full_preview,
-                    color: on_surface,
-                    size: 11.5,
-                    bold: false,
-                    align: TextAlign::Left,
-                    max_lines: 10,
-                });
-            }
-        }
+        let text_w = (pin_rect.x - row.icon_gap.0 - text_x).max(0.0);
+        let text_y = rect.y + (rect.h - title.line_height.0 - caption.line_height.0).max(0.0) * 0.5;
+        let ink = tokens.foreground_for(
+            ColorRole::Foreground(ForegroundRole::Primary),
+            fill,
+            TEXT_CONTRAST,
+        );
+        let hint = tokens.foreground_for(
+            ColorRole::Foreground(ForegroundRole::Muted),
+            fill,
+            TEXT_CONTRAST,
+        );
+        paint::draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(text_x, text_y, text_w, title.line_height.0),
+            entry.preview_text.as_str(),
+            ink,
+            TypeRole::LabelMd,
+            TextAlign::Left,
+            1,
+        );
+        paint::draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(
+                text_x,
+                text_y + title.line_height.0,
+                text_w,
+                caption.line_height.0,
+            ),
+            format!("#{} - {}", entry.id, entry.mime),
+            hint,
+            TypeRole::Caption,
+            TextAlign::Left,
+            1,
+        );
     }
 
+    if let Some(entry) = filtered.get(selected).and_then(|idx| entries.get(*idx)) {
+        paint::draw_hairline(
+            &mut commands,
+            Rect::new(
+                split_x,
+                divider_y,
+                0.0,
+                (total_h as f32 - inset - divider_y).max(0.0),
+            ),
+            true,
+            divider,
+        );
+        let actions = [
+            ("clip:preview:copy", "Copy", Button::Primary, false),
+            (
+                "clip:preview:pin",
+                if entry.pinned { "Unpin" } else { "Pin" },
+                Button::Secondary,
+                entry.pinned,
+            ),
+            ("clip:preview:delete", "Delete", Button::Danger, false),
+        ];
+        let extra_w = (prev_w - buttons_w).max(0.0) / actions.len() as f32;
+        let mut x = prev_x;
+        let mut y = list_y;
+        for ((id, text, variant, selected), min_w) in actions.into_iter().zip(btn_widths) {
+            let btn_w = if stacked { prev_w } else { min_w + extra_w };
+            let rect = Rect::new(x, y, btn_w, btn_h);
+            let layout = paint::draw_button(
+                &mut commands,
+                tokens,
+                Control::new(rect, parent).with_state(ControlState {
+                    selected,
+                    hovered: hover == Some(id),
+                    ..Default::default()
+                }),
+                variant,
+                Content { text, icon: None },
+            );
+            hit_targets.extend(layout.hit_target(id));
+            if stacked {
+                y += btn_h + gap;
+            } else {
+                x += btn_w + gap;
+            }
+        }
+        let meta_y = list_y + buttons_h + gap;
+        paint::draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(prev_x, meta_y, prev_w, caption.line_height.0),
+            format!(
+                "#{} - {} - {} B{}",
+                entry.id,
+                entry.mime,
+                entry.payload.len(),
+                if entry.pinned { " - Pinned" } else { "" }
+            ),
+            muted,
+            TypeRole::Caption,
+            TextAlign::Left,
+            1,
+        );
+
+        let box_y = meta_y + caption.line_height.0 + gap;
+        let box_h = (list_y + content_h - box_y).max(1.0);
+        let preview = Rect::new(prev_x, box_y, prev_w, box_h);
+        paint::draw_card(
+            &mut commands,
+            tokens,
+            preview,
+            tokens.geometry.card_radius.0,
+        );
+        let padded = Rect::new(
+            preview.x + gap,
+            preview.y + gap,
+            (preview.w - 2.0 * gap).max(1.0),
+            (preview.h - 2.0 * gap).max(1.0),
+        );
+        if let Some((tw, th, rgba)) = &entry.thumb_rgba {
+            commands.push(preview_image(padded, *tw, *th, rgba));
+        } else {
+            let raw = String::from_utf8_lossy(&entry.payload);
+            let full_preview: String = raw.chars().take(MAX_PREVIEW_CHARACTERS).collect();
+            paint::draw_text(
+                &mut commands,
+                tokens,
+                padded,
+                full_preview,
+                foreground,
+                TypeRole::BodyMd,
+                TextAlign::Left,
+                10,
+            );
+        }
+    }
     let mut spec = SurfaceSpec {
-        id: SURFACE_ID.to_string(),
-        namespace: NAMESPACE.to_string(),
+        id: SURFACE_ID.into(),
+        namespace: NAMESPACE.into(),
         output: None,
         layer: Layer::Overlay,
         keyboard_interactivity: KeyboardMode::Exclusive,
         anchor: Anchor::TOP,
         exclusive_zone: 0,
-        width: w as u32,
+        width,
         height: total_h,
         margin: EdgeInsets {
             top: cfg.offset_y,
-            ..EdgeInsets::default()
+            ..Default::default()
         },
-        corner_radius: bar
-            .corner_radius
-            .max(state.layout_preset.overlay_corner_radius()),
-        background: bg,
-        border_color: outline_variant,
-        border_width: border_w,
+        corner_radius: tokens.geometry.panel_radius.0,
+        background: Color::TRANSPARENT,
+        border_color: Color::TRANSPARENT,
+        border_width: 0.0,
         commands,
         hit_targets,
         animating: false,
         input_regions: None,
-        ime_cursor_rect,
+        ime_cursor_rect: Some(Rect::new(caret.x, caret.y, f32::from(HAIRLINE.0), caret.h)),
         track_pointer_motion: true,
     };
-    kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
+    paint::draw_surface_frame(&mut spec, tokens, ElevationLevel::Level2);
     spec
+}
+
+fn preview_image(rect: Rect, width: u32, height: u32, rgba: &Arc<[u8]>) -> PaintCmd {
+    let scale = (rect.w / width.max(1) as f32).min(rect.h / height.max(1) as f32);
+    let w = width as f32 * scale;
+    let h = height as f32 * scale;
+    PaintCmd::Image {
+        rect: Rect::new(
+            rect.x + (rect.w - w) * 0.5,
+            rect.y + (rect.h - h) * 0.5,
+            w,
+            h,
+        ),
+        width,
+        height,
+        rgba_premul: Arc::clone(rgba),
+    }
 }
 
 #[cfg(test)]
@@ -1262,7 +1312,7 @@ mod tests {
         ext.on_ipc("clipboard-toggle", &[], &mut ctx);
         let specs = ext.surfaces();
         assert_eq!(specs.len(), 1);
-        assert!(specs[0].width >= 720);
+        assert_eq!(specs[0].width, MIN_CLIPBOARD_WIDTH);
         assert!(specs[0]
             .commands
             .iter()

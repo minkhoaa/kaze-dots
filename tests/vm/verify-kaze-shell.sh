@@ -18,6 +18,7 @@ samples=1
 sample_wallpaper=0
 screenshot_out=""
 stage=""
+kds_gallery=0
 while (( $# )); do
     case "$1" in
         --samples)
@@ -29,6 +30,8 @@ while (( $# )); do
             shift ;;
         --wallpaper)
             sample_wallpaper=1 ;;
+        --kds-gallery)
+            kds_gallery=1 ;;
         --stage)
             case ${2:-} in
                 5L|5M|5N|5O) stage=$2 ;;
@@ -36,7 +39,7 @@ while (( $# )); do
             esac
             shift ;;
         -h|--help)
-            echo "Usage: $0 [--samples N] [--wallpaper] [--screenshot PATH] [--stage 5L|5M|5N|5O]"
+            echo "Usage: $0 [--samples N] [--wallpaper] [--screenshot PATH] [--stage 5L|5M|5N|5O] [--kds-gallery]"
             exit 0 ;;
         *)
             echo "Unknown option: $1" >&2
@@ -44,6 +47,12 @@ while (( $# )); do
     esac
     shift
 done
+
+gallery_binary="$REPO_DIR/kaze-shell/target/release/examples/kds_gallery"
+if (( kds_gallery )) && { [[ ! -x "$gallery_binary" ]] || [[ -z "$screenshot_out" ]]; }; then
+    echo '--kds-gallery requires a release kds_gallery example and --screenshot PATH.' >&2
+    exit 2
+fi
 
 if [[ ! -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]]; then
     echo "==> Building kaze-shell release binary..."
@@ -991,7 +1000,7 @@ kaze-shell msg canvas-edit-open >/dev/null
 wait_layer_present "kaze-canvas-edit-Virtual-1"
 kaze-shell msg canvas-add clock >/dev/null
 sleep 0.2
-grim -t png /tmp/shot-07-canvas-edit.png 2>/dev/null || true
+kaze-shell msg capture output Virtual-1 --save-only /tmp/shot-07-canvas-edit.png >/dev/null
 kaze-shell msg canvas-undo >/dev/null
 kaze-shell msg canvas-edit-close >/dev/null
 wait_layer_absent "kaze-canvas-edit-Virtual-1"
@@ -1027,6 +1036,17 @@ if ! command -v grim >/dev/null; then
 fi
 GUEST
 
+gallery_status=0
+if (( kds_gallery )); then
+    shot_dir=$(dirname -- "$screenshot_out")
+    mkdir -p -- "$shot_dir"
+    if ! { ssh_guest 'cat > /tmp/kds_gallery && chmod 700 /tmp/kds_gallery' < "$gallery_binary" &&
+        in_session python3 -B -u /home/bench/kaze-dots/tests/vm/kds_gallery.py /tmp/kds_gallery /tmp/kds-gallery &&
+        ssh_guest 'tar -C /tmp/kds-gallery -cf - .' | tar -C "$shot_dir" -xf -; }; then
+        gallery_status=1
+    fi
+fi
+
 shots=()
 if [[ $stage == 5O ]]; then
     echo "==> [Stage 5O] Hyprland regression and nested compositor matrix"
@@ -1061,12 +1081,12 @@ if [[ -n "$screenshot_out" ]]; then
     if [[ -z $stage ]]; then
         principal=shot-01-omarchy.png
         shots=(shot-02-island-collapsed.png shot-02-island-notch.png shot-02-dock.png)
-        gallery=(shot-notifications.png shot-clipboard.png shot-session.png shot-launcher.png shot-switcher.png shot-cc-sysmon.png shot-cc-calendar.png)
+        gallery=(shot-notifications.png shot-clipboard.png shot-session.png shot-launcher.png shot-switcher.png shot-cc-sysmon.png shot-cc-calendar.png shot-07-canvas-edit.png)
         if (( smoke_status == 0 )); then
             shots+=("${gallery[@]}")
             gallery=()
         fi
-        for name in shot-01-omarchy.png shot-02-island.png shot-03-swiss.png shot-04-ghost-peek.png shot-05-cc.png shot-06-tray-menu.png shot-07-canvas-edit.png "${gallery[@]}"; do
+        for name in shot-01-omarchy.png shot-02-island.png shot-03-swiss.png shot-04-ghost-peek.png shot-05-cc.png shot-06-tray-menu.png "${gallery[@]}"; do
             scp -i "$VMDIR/bench_id_ed25519" -P 22222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 "bench@127.0.0.1:/tmp/$name" "$shot_dir/$name" 2>/dev/null || true
         done
@@ -1081,7 +1101,7 @@ if [[ -n "$screenshot_out" ]]; then
 fi
 
 stop_vm
-if (( boot_status || bench_status || smoke_status )); then
+if (( boot_status || bench_status || smoke_status || gallery_status )); then
     exit 1
 fi
 echo "==> All selected kaze-shell KVM acceptance gates passed."

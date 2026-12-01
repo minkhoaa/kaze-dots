@@ -62,6 +62,7 @@ fn symbol(kind: IconKind, level: Option<u8>) -> Symbol {
         IconKind::Record => Symbol::Record,
         IconKind::Cast => Symbol::Cast,
         IconKind::Close => Symbol::Close,
+        IconKind::Check => Symbol::Check,
         IconKind::Bluetooth => Symbol::Bluetooth,
         IconKind::NightLight => Symbol::NightLight,
         IconKind::Caffeine => Symbol::Caffeine,
@@ -103,6 +104,22 @@ fn symbol(kind: IconKind, level: Option<u8>) -> Symbol {
         IconKind::FlipV => Symbol::FlipV,
         IconKind::Rotate => Symbol::Rotate,
         IconKind::Grid => Symbol::Grid,
+        IconKind::SelectTool => Symbol::SelectTool,
+        IconKind::ArrowOutward => Symbol::ArrowOutward,
+        IconKind::Rectangle => Symbol::Rectangle,
+        IconKind::Circle => Symbol::Circle,
+        IconKind::HorizontalRule => Symbol::HorizontalRule,
+        IconKind::Pen => Symbol::Pen,
+        IconKind::Highlighter => Symbol::Highlighter,
+        IconKind::TextStyle => Symbol::TextStyle,
+        IconKind::Blur => Symbol::Blur,
+        IconKind::Pixelate => Symbol::Pixelate,
+        IconKind::NumberedList => Symbol::NumberedList,
+        IconKind::Crop => Symbol::Crop,
+        IconKind::FitScreen => Symbol::FitScreen,
+        IconKind::PaintBucket => Symbol::PaintBucket,
+        IconKind::ContentCopy => Symbol::ContentCopy,
+        IconKind::Save => Symbol::Save,
     }
 }
 
@@ -119,6 +136,18 @@ fn parse_path(data: &str) -> Option<Path> {
         .transform(Transform::from_translate(0.0, 960.0).post_scale(0.025, 0.025))
 }
 
+fn material_path(kind: IconKind, filled: bool, level: Option<u8>) -> Option<&'static Path> {
+    type IconCache = [OnceLock<Option<Path>>; 2];
+    static CACHE: [IconCache; PATHS.len()] =
+        [const { [const { OnceLock::new() }; 2] }; PATHS.len()];
+    let idx = symbol(kind, level) as usize;
+    let (outline, fill_path) = PATHS[idx];
+    let variant = if filled { fill_path } else { None };
+    CACHE[idx][usize::from(variant.is_some())]
+        .get_or_init(|| parse_path(variant.unwrap_or(outline)))
+        .as_ref()
+}
+
 pub(crate) fn draw_material_icon(
     pixmap: &mut PixmapMut<'_>,
     kind: IconKind,
@@ -128,15 +157,7 @@ pub(crate) fn draw_material_icon(
     level: Option<u8>,
     scale: f32,
 ) {
-    type IconCache = [OnceLock<Option<Path>>; 2];
-    static CACHE: [IconCache; PATHS.len()] =
-        [const { [const { OnceLock::new() }; 2] }; PATHS.len()];
-    let idx = symbol(kind, level) as usize;
-    let (outline, fill_path) = PATHS[idx];
-    let variant = if filled { fill_path } else { None };
-    let Some(path) = CACHE[idx][usize::from(variant.is_some())]
-        .get_or_init(|| parse_path(variant.unwrap_or(outline)))
-    else {
+    let Some(path) = material_path(kind, filled, level) else {
         return;
     };
     let side = rect.w.min(rect.h);
@@ -147,6 +168,35 @@ pub(crate) fn draw_material_icon(
     let y = (rect.y + (rect.h - side) * 0.5) * scale;
     let size = side * scale / 24.0;
     let transform = Transform::from_scale(size, size).post_translate(x, y);
+    fill_symbol(pixmap, path, color, transform);
+}
+
+pub(crate) fn draw_optical_icon(
+    pixmap: &mut PixmapMut<'_>,
+    kind: IconKind,
+    rect: Rect,
+    color: Color,
+    filled: bool,
+    level: Option<u8>,
+    ink_fraction: f32,
+) {
+    let Some(path) = material_path(kind, filled, level) else {
+        return;
+    };
+    let bounds = path.bounds();
+    let axis = bounds.width().max(bounds.height());
+    let ink = (rect.w.min(rect.h) * ink_fraction).round();
+    if axis <= 0.0 || ink <= 0.0 {
+        return;
+    }
+    let size = ink / axis;
+    let x = (rect.x + (rect.w - bounds.width() * size) * 0.5).round() - bounds.left() * size;
+    let y = (rect.y + (rect.h - bounds.height() * size) * 0.5).round() - bounds.top() * size;
+    let transform = Transform::from_scale(size, size).post_translate(x, y);
+    fill_symbol(pixmap, path, color, transform);
+}
+
+fn fill_symbol(pixmap: &mut PixmapMut<'_>, path: &Path, color: Color, transform: Transform) {
     let mut paint = Paint::default();
     paint.set_color_rgba8(color.r, color.g, color.b, color.a);
     paint.anti_alias = true;

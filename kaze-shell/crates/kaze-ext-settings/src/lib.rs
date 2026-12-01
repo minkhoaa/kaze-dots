@@ -70,7 +70,9 @@ impl SettingsView {
             width: 980,
             height: 680,
             page: 0,
-            sidebar: kaze_core::Spring::expressive_fast(60.0),
+            sidebar: kaze_core::design::MotionTokens::DEFAULT
+                .snappy
+                .spring(60.0, false),
             hovered: None,
             focus: Vec::new(),
             scroll: 0,
@@ -917,7 +919,10 @@ mod tests {
             .filter_map(|cmd| match cmd {
                 PaintCmd::UiText { text, .. }
                 | PaintCmd::Text { text, .. }
-                | PaintCmd::RichText { text, .. } => Some(text.clone()),
+                | PaintCmd::RichText { text, .. }
+                | PaintCmd::Design(kaze_core::surface::DesignPaint::Text { text, .. }) => {
+                    Some(text.clone())
+                }
                 _ => None,
             })
             .collect()

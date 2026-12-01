@@ -275,6 +275,13 @@ pub(crate) fn fields(state: &AppState, focus: &[String]) -> Vec<Field> {
     if let Some(layout) = table.get_mut("layout").and_then(Value::as_table_mut) {
         layout.insert("preset".into(), state.layout_preset.as_str().into());
     }
+    if let Some(cc) = table
+        .get_mut("control_center")
+        .and_then(Value::as_table_mut)
+    {
+        cc.entry("width")
+            .or_insert_with(|| i64::from(state.config.control_center.effective_width()).into());
+    }
     if let Some(island) = table.get_mut("island").and_then(Value::as_table_mut) {
         for key in ["absorb_osd", "absorb_notify"] {
             island

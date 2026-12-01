@@ -1,5 +1,6 @@
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-use kaze_core::greeter::{GreeterBundle, BUNDLE};
+use kaze_core::design::DesignTokens;
+use kaze_core::greeter::{AuthPresentation, GreeterBundle, AUTH_PRESENTATION_LIMIT, BUNDLE};
 use kaze_core::Color;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,48 @@ pub struct SyncSource {
     pub bundle: GreeterBundle,
     pub wallpaper: Option<PathBuf>,
     pub avatar: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<AuthPresentation>,
+}
+
+const PRESENTATION: &str = "greeter-design-v1.toml";
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestGeneration {
+    device: u64,
+    inode: u64,
+    changed_seconds: i64,
+    changed_nanos: i64,
+    sha256: String,
+}
+
+impl ManifestGeneration {
+    fn new(file: &File, bytes: &[u8]) -> std::io::Result<Self> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed_seconds: metadata.ctime(),
+            changed_nanos: metadata.ctime_nsec(),
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sidecar {
+    generation: ManifestGeneration,
+    presentation: AuthPresentation,
+}
+
+#[derive(Default)]
+pub(crate) struct Loaded {
+    pub(crate) bundle: GreeterBundle,
+    pub(crate) design: DesignTokens,
+    pub(crate) wallpaper: Option<File>,
+    pub(crate) avatar: Option<File>,
 }
 
 impl SyncSource {
@@ -37,6 +80,7 @@ impl SyncSource {
                 .avatar
                 .clone()
                 .or_else(|| state.user_account.icon_path.clone()),
+            presentation: Some(AuthPresentation::from_state(state)),
         }
     }
 }
@@ -134,8 +178,12 @@ pub fn export(
     let _lock = lock_export(&paths)?;
     let wallpaper = source.wallpaper.as_deref().map(load_source).transpose()?;
     if let (Some(wallpaper), Some(mode)) = (&wallpaper, dynamic) {
-        let theme = kaze_ext_wallpaper::extract_dynamic_palette(wallpaper, "Wallpaper");
+        let (theme, seed) =
+            kaze_ext_wallpaper::extract_dynamic_palette_with_seed(wallpaper, "Wallpaper");
         source.bundle.colors = theme.for_mode(mode).into();
+        source.presentation = source
+            .presentation
+            .map(|presentation| presentation.with_wallpaper_seed(seed, mode));
     }
     let wallpaper = wallpaper.unwrap_or_else(|| plain_color(&source.bundle.colors.surface));
     let avatar = source
@@ -162,6 +210,27 @@ pub fn export(
     source.bundle.avatar = assets.get(1).cloned();
     let manifest = toml::to_string(&source.bundle).map_err(|err| err.to_string())?;
     kaze_core::theme::write_atomic_bytes(&paths.join(BUNDLE), manifest.as_bytes(), Some(0o644))?;
+    if let Some(presentation) = source
+        .presentation
+        .filter(|snapshot| snapshot.resolve().is_some())
+    {
+        let legacy = open_asset(&paths.join(BUNDLE), 16 * 1024)?;
+        let generation =
+            ManifestGeneration::new(&legacy, manifest.as_bytes()).map_err(|err| err.to_string())?;
+        let sidecar = toml::to_string(&Sidecar {
+            generation,
+            presentation,
+        })
+        .map_err(|err| err.to_string())?;
+        if sidecar.len() > AUTH_PRESENTATION_LIMIT {
+            return Err("greeter presentation exceeds its byte budget".into());
+        }
+        kaze_core::theme::write_atomic_bytes(
+            &paths.join(PRESENTATION),
+            sidecar.as_bytes(),
+            Some(0o644),
+        )?;
+    }
     let entries = fs::read_dir(&paths).map_err(|err| err.to_string())?;
     for entry in entries.flatten() {
         if let Some(name) = entry.file_name().to_str() {
@@ -185,7 +254,7 @@ fn lock_export(dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-pub(crate) fn load(root: &Path) -> Result<(GreeterBundle, Option<File>, Option<File>), String> {
+pub(crate) fn load(root: &Path) -> Result<Loaded, String> {
     let directory = open_dir(root)?;
     let metadata = directory.metadata().map_err(|err| err.to_string())?;
     if metadata.mode() & 0o022 != 0 {
@@ -198,7 +267,7 @@ pub(crate) fn load(root: &Path) -> Result<(GreeterBundle, Option<File>, Option<F
     let path = fd_path(&directory);
     let bound = open_asset(&path.join(BUNDLE), 16 * 1024)?;
     let mut raw = String::new();
-    bound
+    (&bound)
         .take(16 * 1024 + 1)
         .read_to_string(&mut raw)
         .map_err(|err| err.to_string())?;
@@ -206,6 +275,11 @@ pub(crate) fn load(root: &Path) -> Result<(GreeterBundle, Option<File>, Option<F
         return Err("greeter manifest too large".into());
     }
     let config: GreeterBundle = toml::from_str(&raw).map_err(|err| err.to_string())?;
+    let design = ManifestGeneration::new(&bound, raw.as_bytes())
+        .ok()
+        .and_then(|generation| load_presentation(&path, metadata.uid(), &generation))
+        .or_else(|| AuthPresentation::from_legacy_bundle(&config).resolve())
+        .unwrap_or_default();
     let asset = |name: Option<&str>, kind, limit| match name {
         Some(name) if is_asset(name, kind) => open_asset(&path.join(name), limit).map(Some),
         Some(_) => Err("invalid asset name in greeter bundle".into()),
@@ -213,7 +287,36 @@ pub(crate) fn load(root: &Path) -> Result<(GreeterBundle, Option<File>, Option<F
     };
     let wallpaper = asset(config.wallpaper.as_deref(), "wallpaper", 12 * 1024 * 1024)?;
     let avatar = asset(config.avatar.as_deref(), "avatar", 512 * 1024)?;
-    Ok((config, wallpaper, avatar))
+    Ok(Loaded {
+        bundle: config,
+        design,
+        wallpaper,
+        avatar,
+    })
+}
+
+fn load_presentation(
+    path: &Path,
+    owner: u32,
+    generation: &ManifestGeneration,
+) -> Option<DesignTokens> {
+    let file = open_asset(&path.join(PRESENTATION), AUTH_PRESENTATION_LIMIT as u64).ok()?;
+    let metadata = file.metadata().ok()?;
+    if metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+        return None;
+    }
+    let mut data = String::new();
+    file.take(AUTH_PRESENTATION_LIMIT as u64 + 1)
+        .read_to_string(&mut data)
+        .ok()?;
+    if data.len() > AUTH_PRESENTATION_LIMIT {
+        return None;
+    }
+    let sidecar: Sidecar = toml::from_str(&data).ok()?;
+    if &sidecar.generation != generation {
+        return None;
+    }
+    sidecar.presentation.resolve()
 }
 
 pub(crate) fn public_pixels(
@@ -242,7 +345,11 @@ pub(crate) fn public_pixels(
 
 pub fn verify(target: &Path) -> Result<(), String> {
     match load(target)? {
-        (_, Some(_), Some(_)) => Ok(()),
+        Loaded {
+            wallpaper: Some(_),
+            avatar: Some(_),
+            ..
+        } => Ok(()),
         _ => Err("greeter bundle does not contain both public images".into()),
     }
 }
@@ -299,7 +406,36 @@ mod tests {
             ),
             wallpaper,
             avatar,
+            presentation: None,
         }
+    }
+
+    #[test]
+    fn presentation_tracks_the_published_generation_and_falls_back_for_legacy() {
+        let dir = TempDir::new("presentation");
+        let target = dir.path().join("public");
+        let mut source = sample_source(None, None);
+        source.presentation = Some(
+            AuthPresentation::from_legacy_bundle(&source.bundle)
+                .with_wallpaper_seed(Color::rgba(80, 130, 185, 255), ThemeMode::Light),
+        );
+        export(&target, source, None).expect("export new greeter bundle");
+        assert_eq!(
+            load(&target).expect("load v1").design.mode,
+            ThemeMode::Light
+        );
+        let old_schema = fs::read_to_string(target.join(BUNDLE)).expect("legacy manifest");
+        assert!(toml::from_str::<GreeterBundle>(&old_schema).is_ok());
+
+        export(&target, sample_source(None, None), None).expect("republish legacy bundle");
+        assert_eq!(
+            old_schema,
+            fs::read_to_string(target.join(BUNDLE)).expect("republished bytes")
+        );
+        assert_eq!(
+            load(&target).expect("ignore stale sidecar").design.mode,
+            ThemeMode::Dark
+        );
     }
 
     #[test]

@@ -7,19 +7,40 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["backend"]
+backend = [
+    "dep:ab_glyph",
+    "dep:cosmic-text",
+    "dep:image",
+    "dep:kaze-wm",
+    "dep:libc",
+    "dep:memmap2",
+    "dep:resvg",
+    "dep:smithay-client-toolkit",
+    "dep:tiny-skia",
+    "dep:wayland-client",
+    "dep:wayland-scanner",
+    "dep:wayland-protocols",
+    "dep:wayland-protocols-wlr",
+]
+
 [dependencies]
-ab_glyph.workspace = true
-cosmic-text.workspace = true
-image.workspace = true
+ab_glyph = { workspace = true, optional = true }
+cosmic-text = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 kaze-core.workspace = true
-kaze-wm.workspace = true
-kaze-ext-wallpaper.workspace = true
-libc.workspace = true
-memmap2.workspace = true
-resvg.workspace = true
-smithay-client-toolkit.workspace = true
-tiny-skia.workspace = true
-wayland-client = "0.31"
-wayland-scanner = "0.31"
-wayland-protocols.workspace = true
-wayland-protocols-wlr.workspace = true
+kaze-wm = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+memmap2 = { workspace = true, optional = true }
+resvg = { workspace = true, optional = true }
+smithay-client-toolkit = { workspace = true, optional = true }
+tiny-skia = { workspace = true, optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-scanner = { version = "0.31", optional = true }
+wayland-protocols = { workspace = true, optional = true }
+wayland-protocols-wlr = { workspace = true, optional = true }
+
+[[example]]
+name = "kds_gallery"
+required-features = ["backend"]

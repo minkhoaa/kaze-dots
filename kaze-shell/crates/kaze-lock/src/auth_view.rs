@@ -1,11 +1,17 @@
-use kaze_core::{
-    greeter::GreeterColors,
-    ui::{self, M3Theme, ShapeScale},
-    ClockTime, Color, CornerRadii, FontWeight, PaintCmd, PaletteColors, Rect, TextAlign,
-    TextInputState,
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, ColorRole, ComponentId, ControlState, DesignTokens,
+    ElevationLevel, ForegroundRole, TypeRole, HIGH_TEXT_CONTRAST, TEXT_CONTRAST,
 };
+use kaze_core::{ClockTime, PaintCmd, Rect, TextAlign, TextInputState};
+use kaze_ui::primitives::{self, Control, Input};
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
+
+const CARD_MAX_WIDTH: f32 = 384.0;
+const CLOCK_PLATE_WIDTH: f32 = 240.0;
+const AVATAR_SIZE: f32 = 72.0;
+const FIELD_HEIGHT: f32 = 40.0;
+const MESSAGE_HEIGHT: f32 = 36.0;
 
 pub fn mask_password(input: &str) -> String {
     "*".repeat(input.graphemes(true).count())
@@ -14,7 +20,8 @@ pub fn mask_password(input: &str) -> String {
 pub struct AuthView<'a> {
     pub width: f32,
     pub height: f32,
-    pub corner_radius: f32,
+    pub top_reserve: f32,
+    pub bottom_reserve: f32,
     pub dx: f32,
     pub clock: ClockTime,
     pub display_name: &'a str,
@@ -24,119 +31,152 @@ pub struct AuthView<'a> {
     pub placeholder: &'a str,
     pub message: &'a str,
     pub error: bool,
-    pub colors: &'a GreeterColors,
+    pub badge: Option<&'a str>,
+    pub waiting: bool,
+    pub design: &'a DesignTokens,
 }
 
 pub fn paint_auth(commands: &mut Vec<PaintCmd>, view: AuthView<'_>) -> Rect {
-    let to = Color::from_hex_or;
-    let foreground = to(&view.colors.on_surface, Color::rgba(235, 238, 245, 255));
-    let muted = to(&view.colors.on_surface_variant, foreground);
-    let accent = to(&view.colors.accent, Color::rgba(122, 162, 247, 255));
-    let card_color = to(&view.colors.surface_container, Color::rgba(22, 22, 30, 255));
-    let error = to(&view.colors.error, Color::rgba(243, 139, 168, 255));
-    let clock_y = (view.height * 0.13).max(12.0);
-    commands.push(PaintCmd::TabularText {
-        rect: Rect::new(0.0, clock_y, view.width, 96.0),
-        text: view.clock.format_hh_mm(),
-        color: foreground,
-        size: 84.0,
-        bold: true,
-        align: TextAlign::Center,
-    });
+    let design = view.design;
+    let modal = design.color(ColorRole::Background(BackgroundRole::Modal));
+    let foreground = design.foreground_for(
+        ColorRole::Foreground(ForegroundRole::Primary),
+        modal,
+        if design.high_contrast {
+            HIGH_TEXT_CONTRAST
+        } else {
+            TEXT_CONTRAST
+        },
+    );
+    let muted = design.foreground_for(
+        ColorRole::Foreground(ForegroundRole::Muted),
+        modal,
+        TEXT_CONTRAST,
+    );
+
+    let inset = design.geometry.panel_inset.0;
+    let gap = design.geometry.item_gap.0;
+    let clock_line = design.typography.style(TypeRole::DisplayXl).line_height.0;
+    let title_line = design.typography.style(TypeRole::TitleMd).line_height.0;
+    let clock_height = clock_line + title_line + inset;
+    let preferred_card_height =
+        inset * 2.0 + AVATAR_SIZE + title_line + FIELD_HEIGHT + MESSAGE_HEIGHT + gap * 3.0;
+    let vertical_space =
+        (view.height - view.top_reserve - view.bottom_reserve - gap * 3.0).max(0.0);
+    let fit = (vertical_space / (clock_height + preferred_card_height)).clamp(0.0, 1.0);
+    let clock_height = clock_height * fit;
+    let card_height = preferred_card_height * fit;
+    let clock_top = (view.height
+        - card_height
+        - clock_height
+        - view.top_reserve
+        - view.bottom_reserve
+        - gap * 2.0)
+        .max(0.0);
+    let clock_y = (view.height * 0.13).min(clock_top);
+    let clock_w = CLOCK_PLATE_WIDTH.min((view.width - inset * 2.0).max(0.0));
+    let card_w = CARD_MAX_WIDTH.min((view.width - inset * 2.0).max(0.0));
+    let clock = Rect::new((view.width - clock_w) * 0.5, clock_y, clock_w, clock_height);
+    let radius = design.geometry.panel_radius.0;
+    primitives::draw_panel(commands, design, clock, radius, ElevationLevel::Level3);
+    primitives::draw_text(
+        commands,
+        design,
+        Rect::new(clock.x, clock.y, clock.w, clock_line * fit),
+        view.clock.format_hh_mm(),
+        foreground,
+        TypeRole::DisplayXl,
+        TextAlign::Center,
+        1,
+    );
     let (year, month, day) = ClockTime::local_ymd();
-    commands.push(ui::label(
-        Rect::new(0.0, clock_y + 90.0, view.width, 27.0),
+    primitives::draw_text(
+        commands,
+        design,
+        Rect::new(
+            clock.x,
+            clock.y + clock_line * fit,
+            clock.w,
+            title_line * fit,
+        ),
         format!("{year:04}-{month:02}-{day:02}"),
         muted,
-        16.0,
-        FontWeight::Medium,
+        TypeRole::TitleMd,
         TextAlign::Center,
-    ));
-    let card_w = 380.0_f32.min((view.width - 32.0).max(200.0));
+        1,
+    );
+
+    let card_y = ((view.height - card_height) * 0.52)
+        .max(clock.y + clock.h + view.top_reserve + gap * 2.0)
+        .min((view.height - card_height - view.bottom_reserve).max(0.0));
     let card = Rect::new(
         (view.width - card_w) * 0.5 + view.dx,
-        ((view.height - 250.0) * 0.52)
-            .max(clock_y + 122.0)
-            .min((view.height - 252.0).max(0.0)),
+        card_y,
         card_w,
-        250.0,
+        card_height,
     );
-    let palette = PaletteColors {
-        surface_container_low: view.colors.surface_container.clone(),
-        on_surface: view.colors.on_surface.clone(),
-        outline_variant: view.colors.on_surface_variant.clone(),
-        ..PaletteColors::default()
-    };
-    ui::panel_shell(
-        commands,
-        card,
-        CornerRadii::uniform(view.corner_radius.max(28.0)),
-        M3Theme {
-            colors: &palette,
-            opacity: 0.97,
-            shapes: ShapeScale {
-                panel: 28.0,
-                card: 16.0,
-                tile: 16.0,
-                segmented: 16.0,
-            },
-            high_contrast: false,
-        },
-        true,
+    primitives::draw_panel(commands, design, card, radius, ElevationLevel::Level3);
+
+    let avatar_side = (AVATAR_SIZE * fit).min(card.w);
+    let avatar = Rect::new(
+        card.x + (card.w - avatar_side) * 0.5,
+        card.y + inset * fit,
+        avatar_side,
+        avatar_side,
     );
-    let avatar = Rect::new(card.x + (card.w - 56.0) * 0.5, card.y + 20.0, 56.0, 56.0);
-    if let Some((size, rgba)) = view.avatar {
-        commands.push(PaintCmd::ClipPush {
-            rect: avatar,
-            radii: CornerRadii::uniform(28.0),
-        });
-        commands.push(PaintCmd::Image {
-            rect: avatar,
-            width: *size,
-            height: *size,
-            rgba_premul: Arc::clone(rgba),
-        });
-        commands.push(PaintCmd::ClipPop);
-    } else {
-        commands.push(PaintCmd::Circle {
-            cx: avatar.x + 28.0,
-            cy: avatar.y + 28.0,
-            radius: 28.0,
-            fill: accent,
-        });
-        commands.push(PaintCmd::RichText {
-            rect: avatar,
-            text: view.initials.into(),
-            color: to(&view.colors.on_accent, card_color),
-            size: 20.0,
-            bold: true,
-            align: TextAlign::Center,
-            max_lines: 1,
-        });
+    let image = view.avatar.map(|(size, pixels)| PaintCmd::Image {
+        rect: avatar,
+        width: *size,
+        height: *size,
+        rgba_premul: Arc::clone(pixels),
+    });
+    primitives::draw_avatar(commands, design, avatar, image, view.initials);
+    if let Some(label) = view.badge {
+        let badge = design.components.metrics(ComponentId::LabelBadge);
+        let width = (inset * 6.0).min(card.w * 0.35);
+        primitives::draw_badge(
+            commands,
+            design,
+            Rect::new(
+                card.x + card.w - inset - width,
+                avatar.y,
+                width,
+                badge.height.0,
+            ),
+            label,
+            AccentRole::Warning,
+        );
     }
-    commands.push(PaintCmd::RichText {
-        rect: Rect::new(card.x + 16.0, card.y + 86.0, card.w - 32.0, 26.0),
-        text: view.display_name.into(),
-        color: foreground,
-        size: 16.0,
-        bold: true,
-        align: TextAlign::Center,
-        max_lines: 1,
+
+    let text_x = card.x + inset.min(card.w * 0.5);
+    let text_w = (card.w - inset * 2.0).max(0.0);
+    let title_y = avatar.y + avatar.h + gap * fit;
+    primitives::draw_text(
+        commands,
+        design,
+        Rect::new(text_x, title_y, text_w, title_line * fit),
+        view.display_name,
+        foreground,
+        TypeRole::TitleMd,
+        TextAlign::Center,
+        1,
+    );
+    let field = Rect::new(
+        text_x,
+        title_y + (title_line + gap) * fit,
+        text_w,
+        FIELD_HEIGHT * fit,
+    );
+    let focused = Control::new(field, BackgroundRole::Modal).with_state(ControlState {
+        keyboard_focus: !view.waiting,
+        disabled: view.waiting,
+        ..ControlState::default()
     });
-    let field = Rect::new(card.x + 24.0, card.y + 128.0, card.w - 48.0, 44.0);
-    commands.push(PaintCmd::RoundedRect {
-        rect: field,
-        radius: 22.0,
-        fill: Some(card_color.blend_over(foreground, 0.06)),
-        stroke: Some(if view.error { error } else { accent }),
-        stroke_width: 1.5,
-    });
-    let masked = if view.input.password_mode {
-        mask_password(&view.input.text)
-    } else {
-        view.input.text.clone()
-    };
-    let cursor = if view.input.password_mode {
+    let masked = view
+        .input
+        .password_mode
+        .then(|| mask_password(&view.input.text));
+    let cursor = if masked.is_some() {
         view.input
             .text
             .get(..view.input.cursor)
@@ -146,30 +186,45 @@ pub fn paint_auth(commands: &mut Vec<PaintCmd>, view: AuthView<'_>) -> Rect {
     } else {
         view.input.cursor
     };
-    commands.push(PaintCmd::TextInputField {
-        rect: Rect::new(field.x + 12.0, field.y, field.w - 24.0, field.h),
-        text: masked,
-        preedit: String::new(),
-        cursor_byte: cursor,
-        selection: None,
-        placeholder: view.placeholder.into(),
-        password_mode: view.input.password_mode,
-        color: foreground,
-        preedit_color: accent,
-        selection_color: accent.with_opacity(0.35),
-        placeholder_color: muted.with_opacity(0.75),
-        size: 15.0,
-    });
+    primitives::draw_input(
+        commands,
+        design,
+        focused,
+        Input {
+            text: masked.as_deref().unwrap_or(&view.input.text),
+            preedit: "",
+            cursor_byte: cursor,
+            selection: None,
+            placeholder: view.placeholder,
+            password: view.input.password_mode,
+            error: view.error,
+        },
+    );
     if !view.message.is_empty() {
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(card.x + 16.0, field.y + field.h + 9.0, card.w - 32.0, 39.0),
-            text: view.message.into(),
-            color: if view.error { error } else { muted },
-            size: 12.5,
-            bold: false,
-            align: TextAlign::Center,
-            max_lines: 2,
-        });
+        let color = if view.error {
+            design.foreground_for(
+                ColorRole::Accent(AccentRole::Danger, AccentPart::Ink),
+                modal,
+                TEXT_CONTRAST,
+            )
+        } else {
+            muted
+        };
+        primitives::draw_text(
+            commands,
+            design,
+            Rect::new(
+                text_x,
+                field.y + field.h + gap * fit,
+                text_w,
+                MESSAGE_HEIGHT * fit,
+            ),
+            view.message,
+            color,
+            TypeRole::Caption,
+            TextAlign::Center,
+            2,
+        );
     }
     card
 }

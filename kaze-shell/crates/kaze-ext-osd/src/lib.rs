@@ -1,11 +1,15 @@
 #![deny(clippy::unwrap_used)]
 
-use kaze_core::{
-    ui::{self, M3Theme, Slider, SHADOW_PAD},
-    Anchor, AppState, Color, CornerRadii, DirtyFlags, EdgeInsets, FontWeight, IconKind, IpcResult,
-    KazeExtension, KeyboardMode, Layer, OsdKind, Rect, ShellAction, ShellContext, Spring,
-    SurfaceSpec, SystemEvent, TextAlign,
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, ColorRole, ElevationLevel, ForegroundRole, IconSize,
+    MotionTokens, TypeRole, MARK_CONTRAST, TEXT_CONTRAST, TRACK,
 };
+use kaze_core::{
+    Anchor, AppState, Color, DirtyFlags, EdgeInsets, IconKind, IpcResult, KazeExtension,
+    KeyboardMode, Layer, OsdKind, Rect, ShellAction, ShellContext, Spring, SurfaceSpec,
+    SystemEvent, TextAlign,
+};
+use kaze_ui::primitives::{draw_icon, draw_panel, draw_progress, draw_text};
 
 const OSD_TIMER_ID: &str = "osd:hide";
 
@@ -28,7 +32,7 @@ impl OsdExtension {
     pub fn new() -> Self {
         Self {
             active_kind: None,
-            value: Spring::effects_fast(0.0),
+            value: MotionTokens::DEFAULT.snappy.spring(0.0, true),
             cached_spec: None,
             last_lock_bits: None,
         }
@@ -174,10 +178,9 @@ fn resolve_osd_anchor(position: &str, ox: i32, oy: i32) -> (Anchor, EdgeInsets) 
     }
 }
 
-fn osd_content(state: &AppState, kind: OsdKind) -> (IconKind, u8, Color, String) {
-    let colors = state.palette.for_mode(state.theme_mode);
-    let primary = colors.primary_color();
-    let error_col = colors.error_color();
+fn osd_content(state: &AppState, kind: OsdKind) -> (IconKind, u8, AccentRole, String) {
+    let primary = AccentRole::Accent;
+    let error_col = AccentRole::Danger;
     match kind {
         OsdKind::Volume if !state.audio.available => (IconKind::Volume, 0, error_col, "N/A".into()),
         OsdKind::Mic if state.audio.source_name.is_empty() => {
@@ -226,20 +229,43 @@ fn osd_content(state: &AppState, kind: OsdKind) -> (IconKind, u8, Color, String)
 
 fn build_osd_surface(state: &AppState, kind: OsdKind, value: Spring) -> SurfaceSpec {
     let osd = &state.config.osd;
-    let theme = M3Theme::from_state(state);
-    let (icon, _, accent, status) = osd_content(state, kind);
+    let tokens = &state.design;
+    let (icon, pct, role, status) = osd_content(state, kind);
     let w = osd.width.max(160) as f32;
-    let h = osd.height.max(52) as f32;
-    let panel = Rect::new(SHADOW_PAD, SHADOW_PAD, w, h);
-    let mut commands = Vec::with_capacity(10);
-    ui::panel_shell(
+    let h = osd.height.max(48) as f32;
+    let panel = Rect::new(0.0, 0.0, w, h);
+    let mut commands = Vec::with_capacity(6);
+    draw_panel(
         &mut commands,
+        tokens,
         panel,
-        CornerRadii::uniform(h * 0.5),
-        theme,
-        true,
+        tokens.radius.md.0.min(tokens.geometry.panel_radius.0),
+        ElevationLevel::Level2,
     );
-    let row = Rect::new(panel.x + 10.0, panel.y + (h - 30.0) * 0.5, w - 20.0, 30.0);
+
+    let background = tokens.color(ColorRole::Background(BackgroundRole::Popover));
+    let icon_size = tokens.icons.style(IconSize::Px20).slot.0;
+    let icon_x = 12.0;
+    let content_x = icon_x + icon_size + 8.0;
+    let content_w = w - content_x - 12.0;
+    let ink = tokens.foreground_for(
+        ColorRole::Foreground(ForegroundRole::Primary),
+        background,
+        TEXT_CONTRAST,
+    );
+    let icon_ink = tokens.foreground_for(
+        ColorRole::Accent(role, AccentPart::Mark),
+        background,
+        MARK_CONTRAST,
+    );
+    draw_icon(
+        &mut commands,
+        Rect::new(icon_x, (h - icon_size) * 0.5, icon_size, icon_size),
+        icon,
+        icon_ink,
+        true,
+        matches!(kind, OsdKind::Volume | OsdKind::Brightness).then_some(pct.min(100)),
+    );
     if kind == OsdKind::KeyboardLayout {
         let name = state.keyboard.layout_raw.trim();
         let text = if name.is_empty() {
@@ -249,41 +275,55 @@ fn build_osd_surface(state: &AppState, kind: OsdKind, value: Spring) -> SurfaceS
         } else {
             format!("{status} - {name}")
         };
-        commands.push(ui::icon(
-            Rect::new(row.x, row.y + 4.0, 22.0, 22.0),
-            icon,
-            accent,
-            true,
-        ));
-        commands.push(ui::label(
-            Rect::new(row.x + 33.0, row.y, row.w - 33.0, row.h),
-            text,
-            theme.colors.on_surface_color(),
-            14.0,
-            FontWeight::Medium,
-            TextAlign::Left,
-        ));
-    } else {
-        ui::thick_slider(
+        draw_text(
             &mut commands,
-            &mut Vec::new(),
-            Slider {
-                rect: row,
-                id: None,
-                icon,
-                label: &status,
-                accent,
+            tokens,
+            Rect::new(content_x, 8.0, content_w, h - 16.0),
+            text,
+            ink,
+            TypeRole::LabelMd,
+            TextAlign::Left,
+            1,
+        );
+    } else {
+        let has_progress = matches!(kind, OsdKind::Volume | OsdKind::Mic | OsdKind::Brightness);
+        let status_w = if has_progress { 64.0 } else { content_w };
+        let status_x = w - 12.0 - status_w;
+        if has_progress {
+            draw_progress(
+                &mut commands,
+                tokens,
+                Rect::new(
+                    content_x,
+                    (h - TRACK.0) * 0.5,
+                    status_x - content_x - 8.0,
+                    TRACK.0,
+                ),
+                value.value,
+                role,
+            );
+        }
+        draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(status_x, 8.0, status_w, h - 16.0),
+            status,
+            ink,
+            if matches!(kind, OsdKind::Volume | OsdKind::Brightness) {
+                TypeRole::MonoTabular
+            } else {
+                TypeRole::LabelMd
             },
-            value.value,
-            0.0,
-            theme,
+            if has_progress {
+                TextAlign::Right
+            } else {
+                TextAlign::Left
+            },
+            1,
         );
     }
-    let (anchor, margin) = resolve_osd_anchor(
-        &osd.position,
-        ui::shadow_margin(osd.offset_x),
-        ui::shadow_margin(osd.offset_y),
-    );
+    let (anchor, margin) =
+        resolve_osd_anchor(&osd.position, osd.offset_x.max(0), osd.offset_y.max(0));
     SurfaceSpec {
         id: "osd:main".to_string(),
         namespace: "kaze-osd".to_string(),
@@ -296,8 +336,8 @@ fn build_osd_surface(state: &AppState, kind: OsdKind, value: Spring) -> SurfaceS
         keyboard_interactivity: KeyboardMode::None,
         anchor,
         exclusive_zone: -1,
-        width: (w + SHADOW_PAD * 2.0) as u32,
-        height: (h + SHADOW_PAD * 2.0) as u32,
+        width: w as u32,
+        height: h as u32,
         margin,
         corner_radius: 0.0,
         background: Color::TRANSPARENT,
@@ -315,6 +355,7 @@ fn build_osd_surface(state: &AppState, kind: OsdKind, value: Spring) -> SurfaceS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaze_core::surface::DesignPaint;
     use kaze_core::{AudioState, Config, PaintCmd};
 
     #[test]
@@ -364,7 +405,16 @@ mod tests {
             assert_eq!(specs[0].id, "osd:main");
             assert_eq!(specs[0].namespace, "kaze-osd");
             assert_eq!(specs[0].layer, Layer::Overlay);
-            assert_eq!(specs[0].margin, EdgeInsets::default());
+            assert_eq!(
+                specs[0].margin,
+                EdgeInsets {
+                    top: state.config.osd.offset_y,
+                    right: state.config.osd.offset_x,
+                    ..EdgeInsets::default()
+                },
+            );
+            assert_eq!(specs[0].width, state.config.osd.width);
+            assert_eq!(specs[0].height, state.config.osd.height);
         }
 
         {
@@ -434,7 +484,7 @@ mod tests {
         assert!(ext.surfaces()[0]
             .commands
             .iter()
-            .any(|cmd| matches!(cmd, PaintCmd::UiText { text, .. } if text == "DE - German")));
+            .any(|cmd| matches!(cmd, PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "DE - German")));
         assert!(
             matches!(ctx.actions.as_slice(), [ShellAction::ScheduleTimer { id, .. }] if id == OSD_TIMER_ID)
         );
@@ -474,7 +524,7 @@ mod tests {
         assert!(spec[0]
             .commands
             .iter()
-            .any(|c| matches!(c, PaintCmd::UiText { text, .. } if text == "VI - bamboo")));
+            .any(|c| matches!(c, PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "VI - bamboo")));
 
         state.keyboard.caps_lock = true;
         {
@@ -488,9 +538,8 @@ mod tests {
                 &mut ctx,
             );
         }
-        assert!(ext.surfaces()[0]
-            .commands
-            .iter()
-            .any(|c| matches!(c, PaintCmd::TabularText { text, .. } if text == "CAPS")));
+        assert!(ext.surfaces()[0].commands.iter().any(
+            |c| matches!(c, PaintCmd::Design(DesignPaint::Text { text, .. }) if text == "CAPS")
+        ));
     }
 }

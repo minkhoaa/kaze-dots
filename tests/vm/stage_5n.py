@@ -130,11 +130,17 @@ def sync_assets():
     bundle = tomllib.loads((cache / "greeter.toml").read_text())
     require(bundle["locale"] == "en", "greeter must use English regardless of legacy config and system locale")
     require(bundle["colors"] and bundle["font"] and bundle["wallpaper"] and bundle["avatar"], "greeter bundle incomplete")
-    require({entry.name for entry in cache.iterdir()} == {"greeter.toml", bundle["wallpaper"], bundle["avatar"]}, "unexpected public paths")
+    sidecar = "greeter-design-v1.toml"
+    require({entry.name for entry in cache.iterdir()} == {"greeter.toml", sidecar, bundle["wallpaper"], bundle["avatar"]}, "unexpected public paths")
+    presentation = (cache / sidecar).read_bytes()
+    require(len(presentation) <= 4096, "greeter presentation exceeds its byte budget")
+    design = tomllib.loads(presentation.decode())["presentation"]
+    require(design["version"] == 1 and design["mode"] in {"dark", "light"}, "invalid presentation snapshot")
+    require(set(design) <= {"version", "mode", "preset", "high_contrast", "seed", "design"}, "unexpected presentation fields")
     for entry in cache.iterdir():
         require(stat.S_IMODE(entry.stat().st_mode) == 0o644, "greeter asset permissions incorrect")
         require(secret.encode() not in entry.read_bytes(), "private fixture data in greeter bundle")
-    print("    greeter public bundle: manifest and two 0644 images only")
+    print("    greeter public bundle: manifest, bounded design sidecar and two 0644 images")
 
 
 def recv_frame(conn):

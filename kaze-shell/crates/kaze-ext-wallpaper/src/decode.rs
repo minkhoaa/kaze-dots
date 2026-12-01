@@ -1,25 +1,9 @@
 use image::{DynamicImage, ImageReader, Limits, RgbaImage};
+use kaze_core::wallpaper_render::{validate_dimensions, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION};
 use kaze_core::Color;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::Path;
-
-const MAX_IMAGE_DIMENSION: u32 = 16_384;
-const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
-
-pub fn validate_dimensions(width: u32, height: u32) -> Result<(), String> {
-    if width == 0
-        || height == 0
-        || width > MAX_IMAGE_DIMENSION
-        || height > MAX_IMAGE_DIMENSION
-        || u64::from(width) * u64::from(height) * 4 > MAX_IMAGE_BYTES
-    {
-        return Err(format!(
-            "unsupported wallpaper dimensions: {width}x{height}"
-        ));
-    }
-    Ok(())
-}
 
 pub fn solid_color(path: &Path) -> Result<Option<Color>, String> {
     let Some(value) = path.to_str().and_then(|path| path.strip_prefix("color:")) else {

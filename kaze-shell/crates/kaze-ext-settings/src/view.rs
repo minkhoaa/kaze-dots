@@ -2,34 +2,37 @@ use super::{
     fields::{Field, PAGES},
     SettingsView,
 };
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, ColorRole, ControlState, DesignTokens, ForegroundRole,
+    TypeRole,
+};
 use kaze_core::I18nKey::*;
 use kaze_core::{
     surface::{TextAlign, SETTINGS_SURFACE},
-    t,
-    ui::{self, Control, M3Theme, Segment},
-    AppState, Color, FontWeight, HitTarget, I18nKey, IconKind, KeyboardMode, PaintCmd, Rect,
+    t, AppState, Color, CornerRadii, HitTarget, I18nKey, IconKind, KeyboardMode, PaintCmd, Rect,
     SurfaceSpec, TextInputState,
 };
+use kaze_ui::primitives::{self as paint, Button, Content, Control, Input};
 use toml::Value;
 
 struct Ui<'a> {
     spec: SurfaceSpec,
-    theme: M3Theme<'a>,
+    design: &'a DesignTokens,
+    hovered: Option<String>,
     accent: Color,
-    on_accent: Color,
     fg: Color,
     muted: Color,
     panel: Color,
-    row: Color,
     error: Color,
     font_scale: f32,
 }
 
 impl<'a> Ui<'a> {
     fn new(view: &SettingsView, state: &'a AppState) -> Self {
-        let colors = state.palette.for_mode(state.theme_mode);
+        let design = state.design.as_ref();
         Self {
-            theme: M3Theme::from_state(state),
+            design,
+            hovered: view.hovered.clone(),
             spec: SurfaceSpec {
                 id: SETTINGS_SURFACE.into(),
                 namespace: SETTINGS_SURFACE.into(),
@@ -42,7 +45,7 @@ impl<'a> Ui<'a> {
                 height: view.height,
                 margin: Default::default(),
                 corner_radius: 0.0,
-                background: colors.surface_color(),
+                background: design.color(ColorRole::Background(BackgroundRole::Base)),
                 border_color: Color::TRANSPARENT,
                 border_width: 0.0,
                 commands: Vec::new(),
@@ -52,25 +55,25 @@ impl<'a> Ui<'a> {
                 ime_cursor_rect: None,
                 track_pointer_motion: true,
             },
-            accent: colors.primary_color(),
-            on_accent: colors.on_primary_color(),
-            fg: colors.on_surface_color(),
-            muted: colors.on_surface_variant_color(),
-            panel: colors.surface_container_color(),
-            row: colors.surface_container_high_color(),
-            error: colors.error_color(),
+            accent: design.color(ColorRole::Accent(AccentRole::Accent, AccentPart::Ink)),
+            fg: design.color(ColorRole::Foreground(ForegroundRole::Primary)),
+            muted: design.color(ColorRole::Foreground(ForegroundRole::Muted)),
+            panel: design.color(ColorRole::Background(BackgroundRole::Panel)),
+            error: design.color(ColorRole::Accent(AccentRole::Danger, AccentPart::Ink)),
             font_scale: state.effective_font_scale,
         }
     }
 
     fn rect(&mut self, rect: Rect, color: Color, radius: f32) {
-        self.spec.commands.push(PaintCmd::RoundedRect {
+        paint::draw_frame(
+            &mut self.spec.commands,
             rect,
-            radius,
-            fill: Some(color),
-            stroke: None,
-            stroke_width: 0.0,
-        });
+            CornerRadii::uniform(radius.min(self.design.geometry.control_radius.0)),
+            color,
+            Color::TRANSPARENT,
+            0,
+            Color::TRANSPARENT,
+        );
     }
 
     fn text(
@@ -78,18 +81,27 @@ impl<'a> Ui<'a> {
         rect: Rect,
         text: impl Into<String>,
         color: Color,
-        size: f32,
-        bold: bool,
+        role: TypeRole,
         align: TextAlign,
     ) {
-        let weight = if bold {
-            FontWeight::Bold
-        } else {
-            FontWeight::Regular
-        };
-        self.spec
-            .commands
-            .push(ui::label(rect, text, color, size, weight, align));
+        paint::draw_text(
+            &mut self.spec.commands,
+            self.design,
+            rect,
+            text,
+            color,
+            role,
+            align,
+            1,
+        );
+    }
+
+    fn control(&self, rect: Rect, id: &str, selected: bool) -> Control {
+        Control::new(rect, BackgroundRole::Panel).with_state(ControlState {
+            hovered: self.hovered.as_deref() == Some(id),
+            selected,
+            ..ControlState::default()
+        })
     }
 
     fn hit(&mut self, rect: Rect, id: impl Into<String>) {
@@ -100,58 +112,62 @@ impl<'a> Ui<'a> {
     }
 
     fn button(&mut self, rect: Rect, id: impl Into<String>, text: impl Into<String>, active: bool) {
-        let (bg, fg) = if active {
-            (self.accent, self.on_accent)
-        } else {
-            (self.row, self.fg)
-        };
-        self.rect(rect, bg, rect.h * 0.5);
-        self.text(
-            Rect::new(rect.x + 4.0, rect.y, rect.w - 8.0, rect.h),
-            text,
-            fg,
-            12.5,
-            active,
-            TextAlign::Center,
+        let id = id.into();
+        let text = text.into();
+        let control = self.control(rect, &id, active);
+        let layout = paint::draw_button(
+            &mut self.spec.commands,
+            self.design,
+            control,
+            if active {
+                Button::Primary
+            } else {
+                Button::Secondary
+            },
+            Content {
+                text: &text,
+                icon: None,
+            },
         );
-        self.hit(rect, id);
+        self.spec.hit_targets.extend(layout.hit_target(id));
     }
 
     fn input(&mut self, rect: Rect, input: &TextInputState, placeholder: I18nKey, focused: bool) {
-        self.rect(rect, self.row, rect.h * 0.5);
-        let area = Rect::new(rect.x + 10.0, rect.y, rect.w - 20.0, rect.h);
-        if focused {
-            self.spec.ime_cursor_rect = Some(Rect::new(area.x, rect.y + rect.h, area.w, 1.0));
-        }
-        if input.text.is_empty() && input.preedit.is_empty() {
-            self.text(
-                area,
-                t(placeholder),
-                self.muted,
-                14.0,
-                false,
-                TextAlign::Left,
-            );
-            return;
-        }
-        self.spec.commands.push(PaintCmd::TextInputField {
-            rect: area,
-            text: input.text.clone(),
-            preedit: input.preedit.clone(),
+        let control = Control::new(rect, BackgroundRole::Base).with_state(ControlState {
+            keyboard_focus: focused,
+            ..ControlState::default()
+        });
+        let state = Input {
+            text: &input.text,
+            preedit: &input.preedit,
             cursor_byte: input.cursor,
             selection: focused.then(|| input.selection_range()).flatten(),
-            placeholder: t(placeholder).into(),
-            password_mode: false,
-            color: self.fg,
-            preedit_color: self.accent,
-            selection_color: self.accent.with_opacity(0.45),
-            placeholder_color: self.muted,
-            size: 14.0,
-        });
+            placeholder: t(placeholder),
+            password: false,
+            error: false,
+        };
+        let layout = if placeholder == SettingsSearch {
+            paint::draw_search(&mut self.spec.commands, self.design, control, state)
+        } else {
+            paint::draw_input(&mut self.spec.commands, self.design, control, state)
+        };
+        if focused {
+            self.spec.ime_cursor_rect = Some(Rect::new(
+                layout.content.x,
+                rect.y + rect.h,
+                layout.content.w,
+                1.0,
+            ));
+        }
     }
 
     fn field(&mut self, rect: Rect, index: usize, field: &Field, value: &Value, result: bool) {
-        self.rect(rect, self.panel, 16.0);
+        paint::draw_card(
+            &mut self.spec.commands,
+            self.design,
+            rect,
+            self.design.geometry.card_radius.0,
+        );
         let left = rect.x + 11.0;
         let button_width = 74.0 * self.font_scale.max(1.0);
         let label_width = if result {
@@ -163,16 +179,14 @@ impl<'a> Ui<'a> {
             Rect::new(left, rect.y + 1.0, label_width, rect.h * 0.54),
             field.title(),
             self.fg,
-            14.0,
-            true,
+            TypeRole::TitleMd,
             TextAlign::Left,
         );
         self.text(
             Rect::new(left, rect.y + rect.h * 0.50, label_width, rect.h * 0.45),
             field.key.join(" / "),
             self.muted,
-            11.0,
-            false,
+            TypeRole::Caption,
             TextAlign::Left,
         );
         let row_y = rect.y + (rect.h - 34.0) * 0.5;
@@ -200,23 +214,24 @@ impl<'a> Ui<'a> {
                 .or_else(|| value.as_integer().map(|n| n as f64))
                 .unwrap_or(min);
             let position = ((number - min) / (max - min)).clamp(0.0, 1.0) as f32;
-            let track = Rect::new(control.x, control.y + 15.0, control.w, 17.0);
-            ui::slider_track(
-                &mut self.spec.commands,
-                track,
-                position,
-                self.accent,
-                self.row,
+            let id = format!("settings:slider:{index}");
+            let slider = self.control(
+                Rect::new(control.x, control.y + 11.0, control.w, 23.0),
+                &id,
+                false,
             );
+            let layout = paint::draw_slider(&mut self.spec.commands, self.design, slider, position);
             self.text(
                 Rect::new(control.x, control.y - 3.0, control.w, 16.0),
                 format!("{number:.2}"),
                 self.muted,
-                11.0,
-                false,
+                TypeRole::Caption,
                 TextAlign::Center,
             );
-            self.hit(control, format!("settings:slider:{index}"));
+            self.hit(
+                Rect::new(layout.content.x, control.y, layout.content.w, control.h),
+                id,
+            );
         } else if let Some(enabled) = value.as_bool() {
             let id = format!("settings:field:{index}");
             let switch = Rect::new(
@@ -225,23 +240,15 @@ impl<'a> Ui<'a> {
                 control.w.min(46.0),
                 26.0,
             );
-            ui::expressive_switch(
-                &mut self.spec.commands,
-                &mut self.spec.hit_targets,
-                Control {
-                    rect: switch,
-                    id: &id,
-                },
-                if enabled { 1.0 } else { 0.0 },
-                0.0,
-                self.theme,
-            );
+            let control_state = self.control(switch, &id, enabled);
+            let layout =
+                paint::draw_toggle(&mut self.spec.commands, self.design, control_state, enabled);
+            self.spec.hit_targets.extend(layout.hit_target(id));
             self.text(
                 Rect::new(control.x, control.y, (control.w - 50.0).max(0.0), control.h),
                 t(if enabled { StateOn } else { StateOff }),
                 self.muted,
-                12.0,
-                false,
+                TypeRole::LabelMd,
                 TextAlign::Center,
             );
         } else if matches!(field.key.as_slice(), [a, b] if matches!((a.as_str(), b.as_str()), ("layout", "preset") | ("theme", "mode") | ("control_center", "sidebar_mode")))
@@ -257,25 +264,7 @@ impl<'a> Ui<'a> {
                     part - 2.0,
                     control.h - 4.0,
                 );
-                let active = if value.as_str() == Some(choice) {
-                    1.0
-                } else {
-                    0.0
-                };
-                ui::segmented_button(
-                    &mut self.spec.commands,
-                    &mut self.spec.hit_targets,
-                    Segment {
-                        control: Control { rect, id: &id },
-                        first: i == 0,
-                        last: i + 1 == choices.len(),
-                        active,
-                        label: choice,
-                        icon: None,
-                    },
-                    0.0,
-                    self.theme,
-                );
+                self.button(rect, id, choice.to_string(), value.as_str() == Some(choice));
             }
         } else {
             let summary = match value {
@@ -308,8 +297,7 @@ impl SettingsView {
             Rect::new(18.0, 12.0, side - 30.0, 43.0),
             t(SettingsTitle),
             ui.fg,
-            22.0,
-            true,
+            TypeRole::TitleLg,
             TextAlign::Left,
         );
         let nav_h = ((h - 75.0) / PAGES.len() as f32).clamp(23.0, 43.0);
@@ -321,7 +309,14 @@ impl SettingsView {
         if !searching {
             ui.rect(
                 Rect::new(9.0, self.sidebar.value, side - 18.0, nav_h - 3.0),
-                ui.theme.colors.primary_container_color(),
+                ui.design.tonal_background(
+                    BackgroundRole::Panel,
+                    ControlState {
+                        selected: true,
+                        ..ControlState::default()
+                    },
+                    AccentRole::Accent,
+                ),
                 20.0,
             );
         }
@@ -329,6 +324,15 @@ impl SettingsView {
         for (index, page) in PAGES.iter().enumerate() {
             let selected = index == self.page && !searching;
             let r = Rect::new(9.0, 60.0 + index as f32 * nav_h, side - 18.0, nav_h - 3.0);
+            let id = format!("settings:page:{index}");
+            if ui.hovered.as_deref() == Some(id.as_str()) {
+                ui.spec.commands.push(paint::hover_feedback(
+                    r,
+                    ui.design.geometry.control_radius.0,
+                    ui.panel,
+                    1.0,
+                ));
+            }
             let icon = match page.id {
                 "appearance" => IconKind::ThemeMode,
                 "wallpaper" => IconKind::Photo,
@@ -343,21 +347,22 @@ impl SettingsView {
                 "services" => IconKind::Shield,
                 _ => IconKind::Settings,
             };
-            ui.spec.commands.push(ui::icon(
+            paint::draw_icon(
+                &mut ui.spec.commands,
                 Rect::new(r.x + 8.0, r.y + (r.h - 16.0) * 0.5, 16.0, 16.0),
                 icon,
                 if selected { ui.accent } else { ui.muted },
                 selected,
-            ));
+                None,
+            );
             ui.text(
                 Rect::new(r.x + 31.0, r.y, r.w - 38.0, r.h),
                 t(page.title),
                 if selected { ui.accent } else { ui.fg },
-                12.5,
-                selected,
+                TypeRole::LabelMd,
                 TextAlign::Left,
             );
-            ui.hit(r, format!("settings:page:{index}"));
+            ui.hit(r, id);
         }
         let search = Rect::new(x, 15.0, (content_w - 175.0).max(100.0), 36.0);
         ui.input(
@@ -401,8 +406,7 @@ impl SettingsView {
             Rect::new(x, 59.0, content_w - 5.0, 36.0),
             title,
             ui.fg,
-            20.0,
-            true,
+            TypeRole::TitleLg,
             TextAlign::Left,
         );
         let mut y = 102.0;
@@ -416,8 +420,7 @@ impl SettingsView {
                 Rect::new(x + 8.0, y, content_w - 16.0, 30.0),
                 error,
                 ui.error,
-                12.0,
-                false,
+                TypeRole::LabelMd,
                 TextAlign::Left,
             );
             y += 36.0;
@@ -510,8 +513,7 @@ impl SettingsView {
                     Rect::new(x, y, content_w, 24.0),
                     monitors,
                     ui.muted,
-                    12.0,
-                    false,
+                    TypeRole::LabelMd,
                     TextAlign::Left,
                 );
                 y += 26.0;
@@ -523,8 +525,7 @@ impl SettingsView {
                         Rect::new(x, y, content_w, 23.0),
                         format!("{}: {status}", source.name),
                         if source.ok { ui.muted } else { ui.error },
-                        12.0,
-                        false,
+                        TypeRole::LabelMd,
                         TextAlign::Left,
                     );
                     y += 24.0;
@@ -538,8 +539,7 @@ impl SettingsView {
                         Rect::new(x, y, content_w, 28.0),
                         format!("{label}: {active}"),
                         ui.muted,
-                        12.0,
-                        false,
+                        TypeRole::LabelMd,
                         TextAlign::Left,
                     );
                     y += 31.0;
@@ -582,8 +582,7 @@ impl SettingsView {
                 Rect::new(x + 10.0, y, content_w - 190.0, 34.0),
                 warning,
                 ui.error,
-                12.0,
-                true,
+                TypeRole::LabelMd,
                 TextAlign::Left,
             );
             ui.button(
@@ -608,8 +607,7 @@ impl SettingsView {
                 Rect::new(x, y, content_w, row_h),
                 editor.field.title(),
                 ui.fg,
-                17.0,
-                true,
+                TypeRole::TitleMd,
                 TextAlign::Left,
             );
             let input = Rect::new(x, y + row_h, content_w, 44.0);
@@ -642,7 +640,7 @@ impl SettingsView {
                 .enumerate()
                 {
                     let rect = Rect::new(x + i as f32 * 38.0, input.y + 98.0, 32.0, 28.0);
-                    ui.rect(rect, color, 5.0);
+                    paint::draw_swatch(&mut ui.spec.commands, ui.design, rect, color);
                     ui.hit(rect, format!("settings:swatch:{}", color.to_hex_rgb()));
                 }
             }
@@ -677,8 +675,7 @@ impl SettingsView {
                         .map(|name| name.to_string_lossy())
                         .unwrap_or_default(),
                     ui.fg,
-                    12.0,
-                    false,
+                    TypeRole::LabelMd,
                     TextAlign::Center,
                 );
                 ui.hit(rect, format!("settings:image:{i}"));
@@ -688,8 +685,7 @@ impl SettingsView {
                     Rect::new(x, y, content_w, 37.0),
                     t(SettingsNoWallpaperPreviews),
                     ui.muted,
-                    13.0,
-                    false,
+                    TypeRole::LabelMd,
                     TextAlign::Left,
                 );
             }
@@ -779,16 +775,14 @@ impl SettingsView {
                     Rect::new(x, at, text_w, 23.0),
                     format!("{id} {}", plugin.version),
                     ui.fg,
-                    14.0,
-                    true,
+                    TypeRole::TitleMd,
                     TextAlign::Left,
                 );
                 ui.text(
                     Rect::new(x, at + 22.0, text_w, 24.0),
                     subtitle,
                     ui.muted,
-                    11.0,
-                    false,
+                    TypeRole::Caption,
                     TextAlign::Left,
                 );
             }
@@ -797,8 +791,7 @@ impl SettingsView {
                     Rect::new(x, y, content_w, 33.0),
                     t(SettingsNoPlugins),
                     ui.muted,
-                    13.0,
-                    false,
+                    TypeRole::LabelMd,
                     TextAlign::Left,
                 );
             }
@@ -808,28 +801,27 @@ impl SettingsView {
                 Rect::new(x, y, content_w, 22.0),
                 status,
                 ui.fg,
-                13.0,
-                true,
+                TypeRole::LabelMd,
                 TextAlign::Left,
             );
             let caps = compositor_capabilities(state);
-            ui.spec.commands.push(PaintCmd::RichText {
-                rect: Rect::new(x, y + 21.0, content_w, 28.0),
-                text: caps,
-                color: ui.muted,
-                size: 11.0,
-                bold: false,
-                align: TextAlign::Left,
-                max_lines: 2,
-            });
+            paint::draw_text(
+                &mut ui.spec.commands,
+                ui.design,
+                Rect::new(x, y + 21.0, content_w, 28.0),
+                caps,
+                ui.muted,
+                TypeRole::Caption,
+                TextAlign::Left,
+                2,
+            );
             y += 52.0;
             if self.warnings.is_empty() && self.diagnostics.is_empty() {
                 ui.text(
                     Rect::new(x, y, content_w, 34.0),
                     t(SettingsNoWarnings),
                     ui.muted,
-                    13.0,
-                    false,
+                    TypeRole::LabelMd,
                     TextAlign::Left,
                 );
             }
@@ -844,15 +836,16 @@ impl SettingsView {
                 .enumerate()
             {
                 let rect = Rect::new(x, y + index as f32 * (row_h + 6.0), content_w, row_h);
-                ui.spec.commands.push(PaintCmd::RichText {
+                paint::draw_text(
+                    &mut ui.spec.commands,
+                    ui.design,
                     rect,
-                    text: line.clone(),
-                    color: if warn { ui.error } else { ui.fg },
-                    size: 12.0,
-                    bold: false,
-                    align: TextAlign::Left,
-                    max_lines: 3,
-                });
+                    line.clone(),
+                    if warn { ui.error } else { ui.fg },
+                    TypeRole::LabelMd,
+                    TextAlign::Left,
+                    3,
+                );
             }
         } else if let Some(items) = self
             .items
@@ -932,8 +925,7 @@ impl SettingsView {
                     Rect::new(x, y, content_w, 38.0),
                     t(SettingsNoMatches),
                     ui.muted,
-                    13.0,
-                    false,
+                    TypeRole::LabelMd,
                     TextAlign::Left,
                 );
             }
@@ -942,23 +934,13 @@ impl SettingsView {
             Rect::new(x, h - 31.0, content_w, 26.0),
             t(SettingsStorageHint),
             ui.muted,
-            10.5,
-            false,
+            TypeRole::Caption,
             TextAlign::Left,
         );
         ui.hit(
             Rect::new(x, 98.0, content_w, (h - 98.0).max(1.0)),
             "settings:scroll",
         );
-        if let Some(hit) = self
-            .hovered
-            .as_deref()
-            .and_then(|id| ui.spec.hit_targets.iter().find(|hit| hit.id == id))
-        {
-            ui.spec
-                .commands
-                .push(ui::state_layer(hit.rect, 12.0, ui.fg, 1.0));
-        }
         self.spec = Some(ui.spec);
     }
 }

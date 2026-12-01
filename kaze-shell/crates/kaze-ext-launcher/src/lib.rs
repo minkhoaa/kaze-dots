@@ -8,16 +8,19 @@ use calc::{evaluate_calculator, looks_like_math_expression};
 use desktop::{scan_applications, AppCategory, DesktopApp};
 use frecency::FrecencyStore;
 use kaze_core::config::LauncherProvider;
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ComponentId, ControlState,
+    DesignTokens, ElevationLevel, ForegroundRole, IconSize, LogicalPx, MotionTokens, TypeRole,
+    HAIRLINE, MARK_CONTRAST, TEXT_CONTRAST,
+};
 use kaze_core::text_input::matches_binding;
 use kaze_core::{
-    t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IconKind, ImeEvent, IpcResult,
+    t, Anchor, AppState, DirtyFlags, EdgeInsets, I18nKey, IconKind, ImeEvent, IpcResult,
     KazeExtension, KeyEvent, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction,
     ShellContext, SurfaceSpec, SystemEvent, TextAlign, TextInputOutcome, TextInputState,
 };
-use kaze_core::{
-    ui::{self, Control, M3Theme},
-    CornerRadii, FontWeight, Spring,
-};
+use kaze_core::{Color, CornerRadii, Spring};
+use kaze_ui::primitives::{self as paint, Button, Content, Control, Input};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -171,7 +174,7 @@ impl LauncherExtension {
             plugin_query: None,
             plugin_matches: Vec::new(),
             selected: 0,
-            selection: [Spring::expressive_fast(0.0); 2],
+            selection: [MotionTokens::DEFAULT.snappy.spring(0.0, false); 2],
             hover: None,
             scroll_offset: 0,
             cached_spec: None,
@@ -477,9 +480,9 @@ impl LauncherExtension {
     fn visible_capacity(&self, max_rows: usize) -> usize {
         let rows = max_rows.max(1);
         if self.wall_mode_active && matches!(self.mode, LauncherMode::Apps) {
-            rows.min(2) * 3
+            rows.min(WALLPAPER_ROWS) * GRID_COLUMNS
         } else if self.grid_mode && matches!(self.mode, LauncherMode::Apps) {
-            rows * 3
+            rows * GRID_COLUMNS
         } else {
             rows
         }
@@ -844,8 +847,9 @@ impl LauncherExtension {
             &self.filtered,
             self.selected,
             self.scroll_offset,
+            self.hover.as_deref(),
         );
-        let theme = M3Theme::from_state(state);
+        let tokens = &state.design;
         let target_id = format!("launcher:row:{}", self.selected);
         if let Some(hit) = spec.hit_targets.iter().find(|hit| hit.id == target_id) {
             let mut r = hit.rect;
@@ -863,31 +867,28 @@ impl LauncherExtension {
             }
             r.x = self.selection[0].value;
             r.y = self.selection[1].value;
-            spec.commands.insert(
-                selection_layer,
-                PaintCmd::RoundedRect {
-                    rect: r,
-                    radius: 12.0,
-                    fill: Some(theme.colors.primary_container_color()),
-                    stroke: None,
-                    stroke_width: 0.0,
-                },
-            );
+            let mut selection_commands = Vec::with_capacity(2);
+            let selection = ControlState {
+                selected: true,
+                hovered: self.hover.as_deref() == Some(target_id.as_str()),
+                ..Default::default()
+            };
+            if matches!(self.mode, LauncherMode::Apps) && (self.grid_mode || self.wall_mode_active)
+            {
+                draw_grid_selection(&mut selection_commands, tokens, r, selection);
+            } else {
+                paint::draw_list_row(
+                    &mut selection_commands,
+                    tokens,
+                    Control::new(r, BackgroundRole::Popover).with_state(selection),
+                    Content::default(),
+                );
+            }
+            spec.commands
+                .splice(selection_layer..selection_layer, selection_commands);
             spec.animating = self.selection.iter().any(|s| !s.is_settled());
         }
-        if let Some(hit) = self.hover.as_deref().and_then(|id| {
-            spec.hit_targets
-                .iter()
-                .find(|hit| hit.id == id && hit.id != target_id)
-        }) {
-            spec.commands.push(ui::state_layer(
-                hit.rect,
-                12.0,
-                theme.colors.on_surface_color(),
-                1.0,
-            ));
-        }
-        ui::frame_surface(&mut spec, theme);
+        paint::draw_surface_frame(&mut spec, tokens, ElevationLevel::Level2);
         self.cached_spec = Some(spec);
     }
 }
@@ -1326,6 +1327,10 @@ fn fuzzy_token_score(needle: &[char], haystack: &[char]) -> Option<i32> {
     Some(score)
 }
 
+const GRID_COLUMNS: usize = 3;
+const WALLPAPER_ROWS: usize = 2;
+const BRAND_SATURATION: f32 = 0.88;
+
 #[allow(clippy::too_many_arguments)]
 fn build_launcher_surface(
     state: &AppState,
@@ -1338,505 +1343,580 @@ fn build_launcher_surface(
     filtered: &[FilteredItem],
     selected: usize,
     scroll_offset: usize,
+    hover: Option<&str>,
 ) -> (SurfaceSpec, usize) {
     let cfg = &state.config.launcher;
-    let bar = &state.config.bar;
-    let colors = state.palette.for_mode(state.theme_mode);
-
-    let bg = colors.surface_color().with_opacity(
-        state
-            .layout_preset
-            .overlay_bg_opacity(bar.background_opacity),
-    );
-    let primary = colors.primary_color();
-    let theme = M3Theme::from_state(state);
-    let tertiary = colors.tertiary_color();
-    let on_surface = colors.on_surface_color();
-    let muted = colors.on_surface_variant_color();
-    let outline_variant = colors.outline_variant_color();
-    let surface_container = colors.surface_container_color();
-    let selection_color = colors.secondary_color().with_opacity(0.35);
-
+    let tokens = &state.design;
+    let parent = BackgroundRole::Popover;
+    let foreground = tokens.color(ColorRole::Foreground(ForegroundRole::Primary));
+    let muted = tokens.color(ColorRole::Foreground(ForegroundRole::Muted));
+    let divider = tokens.color(ColorRole::Border(BorderRole::Divider));
+    let inset = tokens.geometry.panel_inset.0;
+    let gap = tokens.geometry.item_gap.0;
+    let label = tokens.typography.style(TypeRole::LabelMd);
+    let badge = tokens.components.metrics(ComponentId::LabelBadge);
+    let search = tokens.components.metrics(ComponentId::SearchInput);
+    let row = tokens.components.metrics(ComponentId::ListRow);
+    let detail = tokens.components.metrics(ComponentId::DetailRow);
+    let category_metrics = tokens.components.metrics(ComponentId::PillButton);
     let is_apps = matches!(mode, LauncherMode::Apps);
     let prompt = match mode {
-        LauncherMode::Apps => t(I18nKey::LauncherPromptApps).to_string(),
-        LauncherMode::Dmenu { prompt, .. } => prompt.clone(),
-        LauncherMode::Closed => String::new(),
+        LauncherMode::Apps => t(I18nKey::LauncherPromptApps),
+        LauncherMode::Dmenu { prompt, .. } => prompt,
+        LauncherMode::Closed => "",
     };
-    let total_count = match mode {
-        LauncherMode::Apps => filtered.len(),
-        LauncherMode::Dmenu { items, .. } => items.len(),
-        LauncherMode::Closed => 0,
+    let count = match mode {
+        LauncherMode::Dmenu { items, .. } => format!("{}/{}", filtered.len(), items.len()),
+        _ => filtered.len().to_string(),
     };
-
-    let border_w = state.layout_preset.overlay_border_width();
-    let w = cfg.width.clamp(420, 960) as f32;
-    let outer_pad = border_w + 10.0;
-    let pad_x = outer_pad + 8.0;
-    let input_h = 48.0f32;
-    let pill_h = 36.0f32;
-    let pill_y = border_w + (input_h - pill_h) * 0.5;
-    let cat_bar_h = if is_apps { 32.0f32 } else { 0.0f32 };
-    let divider_h = 1.0f32;
-    let row_gap = 4.0f32;
-    let row_h = if is_apps { 48.0f32 } else { 38.0f32 };
+    let preferred = cfg.width.clamp(420, 960);
+    let width = state
+        .focused_monitor
+        .as_ref()
+        .and_then(|name| state.outputs.get(name))
+        .filter(|output| output.width > 0)
+        .map_or(preferred, |output| {
+            preferred.min((output.width as f32 - 2.0 * inset).max(1.0) as u32)
+        });
+    let w = width as f32;
+    let inner = (w - inset * 2.0).max(1.0);
     let max_rows = cfg.max_rows.max(1);
-    let eff_grid_rows = if wall_mode { max_rows.min(2) } else { max_rows };
-    let grid_active = is_apps && (grid_mode || wall_mode) && !filtered.is_empty();
-    let visible_rows = if grid_active {
-        let vis_items = filtered
-            .len()
-            .saturating_sub(scroll_offset)
-            .min(eff_grid_rows * 3);
-        vis_items.div_ceil(3).max(1)
+    let grid = is_apps && (grid_mode || wall_mode) && !filtered.is_empty();
+    let max_grid_rows = if wall_mode {
+        max_rows.min(WALLPAPER_ROWS)
     } else {
-        filtered.len().clamp(1, max_rows)
+        max_rows
     };
-    let tile_gap = 6.0f32;
-    let tile_h = if wall_mode { 114.0f32 } else { 84.0f32 };
-    let list_h = if grid_active {
-        visible_rows as f32 * tile_h - tile_gap
+    let cap = if grid {
+        max_grid_rows * GRID_COLUMNS
     } else {
-        visible_rows as f32 * row_h - row_gap
+        max_rows
     };
-    let list_pad_y = 10.0f32;
-    let total_h = (border_w * 2.0 + input_h + cat_bar_h + divider_h + list_pad_y * 2.0 + list_h)
-        .ceil() as u32;
-
-    let mut commands = Vec::with_capacity(visible_rows * 6 + 24);
-    let mut hit_targets = Vec::with_capacity(visible_rows * 3 + 8);
-
-    commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(outer_pad, pill_y, w - outer_pad * 2.0, pill_h),
-        radius: pill_h * 0.5,
-        fill: Some(colors.surface_container_high_color()),
-        stroke: None,
-        stroke_width: 0.0,
-    });
-
-    let count_text = if is_apps {
-        format!("{}", filtered.len())
+    let visible = filtered.len().saturating_sub(scroll_offset).min(cap);
+    let rows = if grid {
+        visible.div_ceil(GRID_COLUMNS)
     } else {
-        format!("{}/{total_count}", filtered.len())
-    };
-    let count_w = 56.0f32;
-    let prompt_w = ((prompt.chars().count() as f32) * 8.0 + 10.0).clamp(44.0, 180.0);
-    let input_y = pill_y + (pill_h - 24.0) * 0.5;
-
-    commands.push(ui::icon(
-        Rect::new(pad_x, pill_y + (pill_h - 17.0) * 0.5, 17.0, 17.0),
-        IconKind::Search,
-        primary,
-        false,
-    ));
-    commands.push(PaintCmd::UiText {
-        rect: Rect::new(pad_x + 24.0, input_y, prompt_w, 24.0),
-        text: prompt,
-        color: primary,
-        size: 13.5,
-        weight: FontWeight::Bold,
-        align: TextAlign::Left,
-        max_lines: 1,
-        ellipsize: true,
-        mono: false,
-    });
-
-    let query_x = pad_x + 24.0 + prompt_w + 6.0;
-    let query_w = (w - query_x - count_w - pad_x - 8.0).max(80.0);
-    let placeholder = if is_apps {
-        t(I18nKey::LauncherPlaceholderApps)
+        visible
+    }
+    .max(1);
+    let search_box = Rect::new(inset, inset, inner, search.height.0);
+    let category_y = search_box.y + search_box.h + gap;
+    let divider_y = category_y
+        + if is_apps {
+            category_metrics.height.0 + gap
+        } else {
+            0.0
+        };
+    let list_y = divider_y + gap;
+    let wall_preview_h = tokens.space.scale[11].0 + tokens.space.scale[9].0;
+    let grid_icon = tokens.icons.style(IconSize::Px24).slot.0 + gap;
+    let row_h = if grid {
+        if wall_mode {
+            wall_preview_h + label.line_height.0 + 2.0 * gap
+        } else {
+            (grid_icon
+                + label.line_height.0
+                + tokens.typography.style(TypeRole::Caption).line_height.0
+                + 2.0 * gap)
+                .max(tokens.components.metrics(ComponentId::QuickTile).height.0)
+        }
+    } else if is_apps {
+        detail.height.0
     } else {
-        t(I18nKey::LauncherPlaceholderFilter)
+        row.height.0
     };
-    commands.push(PaintCmd::TextInputField {
-        rect: Rect::new(query_x, input_y, query_w, 24.0),
-        text: input.text.clone(),
-        preedit: input.preedit.clone(),
-        cursor_byte: input.cursor,
-        selection: input.selection_range(),
-        placeholder: placeholder.to_string(),
-        password_mode: false,
-        color: on_surface,
-        preedit_color: tertiary,
-        selection_color,
-        placeholder_color: muted,
-        size: 13.5,
-    });
-    let safe_cur = input.cursor.min(input.text.len());
-    let chars_before = input.text[..safe_cur].chars().count() + input.preedit.chars().count();
-    let caret_x = (query_x + (chars_before as f32) * 8.0).min(query_x + query_w - 4.0);
-    let ime_cursor_rect = Some(Rect::new(caret_x, input_y, 2.0, 24.0));
+    let total_h =
+        (list_y + rows as f32 * row_h + rows.saturating_sub(1) as f32 * gap + inset).ceil() as u32;
+    let mut commands = Vec::with_capacity(visible * 5 + 24);
+    let mut hit_targets = Vec::with_capacity(visible + AppCategory::ALL.len() + 1);
 
-    ui::badge_chip(
+    let count_w = (badge.min_width.0 + 2.0 * badge.pad_x.0 + label.size_px.0).min(inner * 0.2);
+    let prompt_w = (prompt.chars().count() as f32 * label.size_px.0 * 0.62 + label.size_px.0)
+        .clamp(category_metrics.min_width.0, 180.0)
+        .min((inner - count_w - search.min_width.0 - 2.0 * gap).max(0.0));
+    paint::draw_text(
         &mut commands,
-        Rect::new(w - pad_x - count_w, input_y, count_w, 24.0),
-        &count_text,
-        colors.surface_container_highest_color(),
-        muted,
+        tokens,
+        Rect::new(inset, inset, prompt_w, search_box.h),
+        prompt,
+        foreground,
+        TypeRole::LabelMd,
+        TextAlign::Left,
+        1,
+    );
+    let search_x = inset + prompt_w + gap;
+    let search_layout = paint::draw_search(
+        &mut commands,
+        tokens,
+        Control::new(
+            Rect::new(
+                search_x,
+                inset,
+                (inner - count_w - prompt_w - 2.0 * gap).max(1.0),
+                search_box.h,
+            ),
+            parent,
+        )
+        .with_state(ControlState {
+            keyboard_focus: true,
+            ..Default::default()
+        }),
+        Input {
+            text: &input.text,
+            preedit: &input.preedit,
+            cursor_byte: input.cursor,
+            selection: input.selection_range(),
+            placeholder: if is_apps {
+                t(I18nKey::LauncherPlaceholderApps)
+            } else {
+                t(I18nKey::LauncherPlaceholderFilter)
+            },
+            password: false,
+            error: false,
+        },
+    );
+    paint::draw_badge(
+        &mut commands,
+        tokens,
+        Rect::new(
+            w - inset - count_w,
+            inset + (search_box.h - badge.height.0) * 0.5,
+            count_w,
+            badge.height.0,
+        ),
+        &count,
+        AccentRole::Accent,
+    );
+    let caret = search_layout.content;
+
+    if is_apps {
+        let mut chip = |id: String, text: &str, active: bool, rect: Rect| {
+            let layout = paint::draw_button(
+                &mut commands,
+                tokens,
+                Control::new(rect, parent).with_state(ControlState {
+                    selected: active,
+                    hovered: hover == Some(id.as_str()),
+                    ..Default::default()
+                }),
+                Button::Pill,
+                Content { text, icon: None },
+            );
+            hit_targets.extend(layout.hit_target(id));
+        };
+        if wall_mode {
+            let is_dynamic = state.palette.name.starts_with("Dynamic:");
+            let pills = [
+                (
+                    "launcher:wall:dark",
+                    t(I18nKey::StateDark),
+                    state.theme_mode == kaze_core::ThemeMode::Dark,
+                ),
+                (
+                    "launcher:wall:light",
+                    t(I18nKey::StateLight),
+                    state.theme_mode == kaze_core::ThemeMode::Light,
+                ),
+                ("launcher:wall:dynamic", "Dynamic", is_dynamic),
+            ];
+            let chip_widths = pills.map(|(_, text, _)| {
+                (text.len() as f32 * label.size_px.0 * 0.62 + category_metrics.pad_x.0 * 2.0)
+                    .max(category_metrics.min_width.0)
+            });
+            let mut x = w - inset - chip_widths.iter().sum::<f32>() - gap * 2.0;
+            let hint_w = (x - inset - gap).max(0.0);
+            for ((id, text, active), width) in pills.into_iter().zip(chip_widths) {
+                chip(
+                    id.into(),
+                    text,
+                    active,
+                    Rect::new(x, category_y, width, category_metrics.height.0),
+                );
+                x += width + gap;
+            }
+            paint::draw_text(
+                &mut commands,
+                tokens,
+                Rect::new(inset, category_y, hint_w, category_metrics.height.0),
+                format!("Wallpaper ({} in 3x2)", filtered.len()),
+                muted,
+                TypeRole::Caption,
+                TextAlign::Left,
+                1,
+            );
+        } else {
+            let chip_gap = tokens.space.scale[1].0;
+            let cols = AppCategory::ALL.len() + 1;
+            let tab_w = ((inner - chip_gap * (cols - 1) as f32) / cols as f32)
+                .min(category_metrics.min_width.0 + 2.0 * gap)
+                .max(1.0);
+            for (idx, cat) in AppCategory::ALL.iter().enumerate() {
+                chip(
+                    format!("launcher:cat:{idx}"),
+                    cat.label(),
+                    *cat == category,
+                    Rect::new(
+                        inset + idx as f32 * (tab_w + chip_gap),
+                        category_y,
+                        tab_w,
+                        category_metrics.height.0,
+                    ),
+                );
+            }
+            chip(
+                "launcher:view-toggle".into(),
+                if grid_mode { "Grid" } else { "List" },
+                grid_mode,
+                Rect::new(
+                    w - inset - tab_w,
+                    category_y,
+                    tab_w,
+                    category_metrics.height.0,
+                ),
+            );
+        }
+    }
+    paint::draw_hairline(
+        &mut commands,
+        Rect::new(inset, divider_y, inner, 0.0),
+        false,
+        divider,
     );
 
-    let mut div_y = border_w + input_h;
-    if is_apps && wall_mode {
-        let bar_y = div_y + (cat_bar_h - 22.0) * 0.5 - 2.0;
-        commands.push(PaintCmd::Icon {
-            rect: Rect::new(outer_pad, bar_y + 3.5, 15.0, 15.0),
-            kind: IconKind::Photo,
-            color: primary,
-            stroke_width: 1.5,
-            level: None,
-        });
-        commands.push(PaintCmd::Text {
-            rect: Rect::new(outer_pad + 22.0, bar_y, 180.0, 22.0),
-            text: format!("Wallpaper ({} in 3x2)", filtered.len()),
-            color: muted,
-            size: 11.0,
-            bold: true,
-            align: TextAlign::Left,
-        });
-        let is_dynamic = state.palette.name.starts_with("Dynamic:");
-        let pills = [
-            (
-                "launcher:wall:dark",
-                t(I18nKey::StateDark),
-                state.theme_mode == kaze_core::ThemeMode::Dark,
-            ),
-            (
-                "launcher:wall:light",
-                t(I18nKey::StateLight),
-                state.theme_mode == kaze_core::ThemeMode::Light,
-            ),
-            ("launcher:wall:dynamic", "Dynamic", is_dynamic),
-        ];
-        let mut px_right = w - outer_pad;
-        for (id, label, active) in pills.into_iter().rev() {
-            let pw = if id.ends_with("dynamic") { 72.0 } else { 54.0 };
-            let rx = px_right - pw;
-            let prect = Rect::new(rx, bar_y, pw, 22.0);
-            ui::filter_chip(
-                &mut commands,
-                &mut hit_targets,
-                Control { rect: prect, id },
-                label,
-                active,
-                0.0,
-                theme,
-            );
-            px_right = rx - 6.0;
-        }
-        div_y += cat_bar_h;
-    } else if is_apps {
-        let chip_y = div_y + (cat_bar_h - 22.0) * 0.5 - 2.0;
-        let mut cx = outer_pad;
-        for (idx, cat) in AppCategory::ALL.iter().enumerate() {
-            let active = *cat == category;
-            let tab_w = 50.0f32;
-            let tab_rect = Rect::new(cx, chip_y, tab_w, 22.0);
-            let id = format!("launcher:cat:{idx}");
-            ui::filter_chip(
-                &mut commands,
-                &mut hit_targets,
-                Control {
-                    rect: tab_rect,
-                    id: &id,
-                },
-                cat.label(),
-                active,
-                0.0,
-                theme,
-            );
-            cx += tab_w + 4.0;
-        }
-        let view_rect = Rect::new(w - outer_pad - 56.0, chip_y, 56.0, 22.0);
-        ui::filter_chip(
-            &mut commands,
-            &mut hit_targets,
-            Control {
-                rect: view_rect,
-                id: "launcher:view-toggle",
-            },
-            if grid_mode { "Grid" } else { "List" },
-            grid_mode,
-            0.0,
-            theme,
-        );
-        div_y += cat_bar_h;
-    }
-
-    commands.push(PaintCmd::RoundedRect {
-        rect: Rect::new(border_w, div_y, w - border_w * 2.0, divider_h),
-        radius: 0.0,
-        fill: Some(outline_variant),
-        stroke: None,
-        stroke_width: 0.0,
-    });
-
-    let list_y = div_y + divider_h + list_pad_y;
     let mut selection_layer = commands.len();
+    let mut tile_backgrounds = Vec::new();
     if filtered.is_empty() {
-        commands.push(PaintCmd::UiText {
-            rect: Rect::new(pad_x, list_y + 4.0, w - pad_x * 2.0, row_h - row_gap - 8.0),
-            text: t(I18nKey::LauncherNoMatches).to_string(),
-            color: muted,
-            size: 12.5,
-            weight: FontWeight::Regular,
-            align: TextAlign::Center,
-            max_lines: 1,
-            ellipsize: true,
-            mono: false,
-        });
-    } else if grid_active {
-        let cap = eff_grid_rows * 3;
-        let end = (scroll_offset + cap).min(filtered.len());
-        let inner_w = w - outer_pad * 2.0;
-        let col_gap = 8.0f32;
-        let tile_w = (inner_w - col_gap * 2.0) / 3.0;
-        for (vis_idx, item_idx) in (scroll_offset..end).enumerate() {
-            let item = &filtered[item_idx];
-            let col = vis_idx % 3;
-            let row = vis_idx / 3;
-            let tx = outer_pad + col as f32 * (tile_w + col_gap);
-            let ty = list_y + row as f32 * tile_h;
-            let tile_rect = Rect::new(tx, ty, tile_w, tile_h - tile_gap);
-            let is_sel = item_idx == selected;
-            if !is_sel {
-                commands.insert(
-                    selection_layer,
-                    PaintCmd::RoundedRect {
-                        rect: tile_rect,
-                        radius: 12.0,
-                        fill: Some(surface_container),
-                        stroke: None,
-                        stroke_width: 0.0,
-                    },
+        paint::draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(inset, list_y, inner, row_h),
+            t(I18nKey::LauncherNoMatches),
+            muted,
+            TypeRole::BodyMd,
+            TextAlign::Center,
+            1,
+        );
+    }
+    let end = scroll_offset.saturating_add(cap).min(filtered.len());
+    let start = scroll_offset.min(end);
+    let tile_w = ((inner - (GRID_COLUMNS - 1) as f32 * gap) / GRID_COLUMNS as f32).max(1.0);
+    for (vis_idx, item) in filtered[start..end].iter().enumerate() {
+        let item_idx = start + vis_idx;
+        let id = format!("launcher:row:{item_idx}");
+        let selected = item_idx == selected;
+        let rect = if grid {
+            let col = vis_idx % GRID_COLUMNS;
+            let line = vis_idx / GRID_COLUMNS;
+            Rect::new(
+                inset + col as f32 * (tile_w + gap),
+                list_y + line as f32 * (row_h + gap),
+                tile_w,
+                row_h,
+            )
+        } else {
+            Rect::new(inset, list_y + vis_idx as f32 * (row_h + gap), inner, row_h)
+        };
+        let style = ControlState {
+            selected,
+            ..Default::default()
+        };
+        if grid {
+            if !selected {
+                paint::draw_card(
+                    &mut tile_backgrounds,
+                    tokens,
+                    rect,
+                    tokens.geometry.card_radius.0,
                 );
-                selection_layer += 1;
             }
-            if wall_mode {
-                let thumb_rect = Rect::new(tx + 8.0, ty + 6.0, tile_w - 16.0, 74.0);
-                if let ItemKind::Wallpaper(ref wp) = item.kind {
-                    if let Some((iw, ih, rgba)) = wall_thumbs.get(wp) {
-                        commands.push(PaintCmd::ClipPush {
-                            rect: thumb_rect,
-                            radii: CornerRadii::uniform(10.0),
-                        });
-                        commands.push(PaintCmd::Image {
-                            rect: thumb_rect,
-                            width: *iw,
-                            height: *ih,
-                            rgba_premul: Arc::clone(rgba),
-                        });
-                        commands.push(PaintCmd::ClipPop);
-                    } else {
-                        commands.push(PaintCmd::RoundedRect {
-                            rect: thumb_rect,
-                            radius: 4.0,
-                            fill: Some(bg.with_opacity(0.6)),
-                            stroke: None,
-                            stroke_width: 0.0,
-                        });
-                        commands.push(PaintCmd::Icon {
-                            rect: Rect::new(
-                                thumb_rect.x + (thumb_rect.w - 28.0) * 0.5,
-                                thumb_rect.y + (thumb_rect.h - 28.0) * 0.5,
-                                28.0,
-                                28.0,
-                            ),
-                            kind: IconKind::Photo,
-                            color: muted,
-                            stroke_width: 1.5,
-                            level: None,
-                        });
-                    }
-                }
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(tx + 6.0, ty + 84.0, tile_w - 12.0, 20.0),
-                    text: item.title.clone(),
-                    color: if is_sel { primary } else { on_surface },
-                    size: 11.0,
-                    weight: if is_sel {
-                        FontWeight::Bold
-                    } else {
-                        FontWeight::Regular
-                    },
-                    align: TextAlign::Center,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
-            } else {
-                let icon_rect = Rect::new(tx + (tile_w - 36.0) * 0.5, ty + 6.0, 36.0, 36.0);
-                if !item.icon.is_empty() {
-                    commands.push(PaintCmd::theme_icon(
-                        icon_rect,
-                        item.icon.as_str(),
-                        on_surface,
-                        item.fallback_icon,
-                    ));
-                } else if let Some(kind) = item.fallback_icon {
-                    commands.push(PaintCmd::Icon {
-                        rect: Rect::new(tx + (tile_w - 28.0) * 0.5, ty + 10.0, 28.0, 28.0),
-                        kind,
-                        color: primary,
-                        stroke_width: 1.6,
-                        level: None,
-                    });
-                }
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(tx + 8.0, ty + 45.0, tile_w - 16.0, 18.0),
-                    text: item.title.clone(),
-                    color: on_surface,
-                    size: 11.5,
-                    weight: if is_sel {
-                        FontWeight::Bold
-                    } else {
-                        FontWeight::Regular
-                    },
-                    align: TextAlign::Center,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
-                if !item.subtitle.is_empty() {
-                    commands.push(PaintCmd::UiText {
-                        rect: Rect::new(tx + 8.0, ty + 62.0, tile_w - 16.0, 14.0),
-                        text: item.subtitle.clone(),
-                        color: muted,
-                        size: 9.0,
-                        weight: FontWeight::Regular,
-                        align: TextAlign::Center,
-                        max_lines: 1,
-                        ellipsize: true,
-                        mono: false,
-                    });
-                }
-            }
-            hit_targets.push(HitTarget {
-                rect: tile_rect,
-                id: format!("launcher:row:{item_idx}"),
-            });
-        }
-    } else {
-        let end = (scroll_offset + max_rows).min(filtered.len());
-        for (vis_idx, item_idx) in (scroll_offset..end).enumerate() {
-            let item = &filtered[item_idx];
-            let ry = list_y + vis_idx as f32 * row_h;
-            let row_rect = Rect::new(outer_pad, ry, w - outer_pad * 2.0, row_h - row_gap);
-            let is_sel = item_idx == selected;
-
-            let mut text_x = row_rect.x + 12.0;
-            if !item.icon.is_empty() {
-                let icon_rect = Rect::new(
-                    row_rect.x + 10.0,
-                    ry + (row_rect.h - 28.0) * 0.5,
-                    28.0,
-                    28.0,
-                );
-                commands.push(PaintCmd::theme_icon(
-                    icon_rect,
-                    item.icon.as_str(),
-                    on_surface,
-                    item.fallback_icon,
-                ));
-                text_x = row_rect.x + 48.0;
-            } else if let Some(kind) = item.fallback_icon {
-                commands.push(PaintCmd::Icon {
-                    rect: Rect::new(
-                        row_rect.x + 12.0,
-                        ry + (row_rect.h - 20.0) * 0.5,
-                        20.0,
-                        20.0,
+            let thumbnail = Rect::new(
+                rect.x + gap,
+                rect.y + gap,
+                (rect.w - 2.0 * gap).max(1.0),
+                wall_preview_h,
+            );
+            if let ItemKind::Wallpaper(path) = &item.kind {
+                paint_wallpaper(&mut commands, tokens, thumbnail, gap, wall_thumbs.get(path));
+                paint::draw_text(
+                    &mut commands,
+                    tokens,
+                    Rect::new(
+                        thumbnail.x,
+                        thumbnail.y + thumbnail.h + gap,
+                        thumbnail.w,
+                        label.line_height.0,
                     ),
-                    kind,
-                    color: primary,
-                    stroke_width: 1.6,
-                    level: None,
-                });
-                text_x = row_rect.x + 42.0;
-            }
-            let text_w = (row_rect.x + row_rect.w - text_x - 10.0).max(80.0);
-            if is_apps && !item.subtitle.is_empty() {
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(text_x, ry + 4.0, text_w, 19.0),
-                    text: item.title.clone(),
-                    color: on_surface,
-                    size: 13.0,
-                    weight: if is_sel {
-                        FontWeight::Bold
-                    } else {
-                        FontWeight::Regular
-                    },
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(text_x, ry + 23.0, text_w, 16.0),
-                    text: item.subtitle.clone(),
-                    color: muted,
-                    size: 10.5,
-                    weight: FontWeight::Regular,
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
+                    item.title.as_str(),
+                    foreground,
+                    TypeRole::LabelSm,
+                    TextAlign::Center,
+                    1,
+                );
             } else {
-                let text_y = ry + (row_rect.h - 20.0) * 0.5;
-                commands.push(PaintCmd::UiText {
-                    rect: Rect::new(text_x, text_y, text_w, 22.0),
-                    text: item.title.clone(),
-                    color: on_surface,
-                    size: 13.0,
-                    weight: if is_sel {
-                        FontWeight::Bold
-                    } else {
-                        FontWeight::Regular
-                    },
-                    align: TextAlign::Left,
-                    max_lines: 1,
-                    ellipsize: true,
-                    mono: false,
-                });
+                let icon = Rect::new(
+                    rect.x + (rect.w - grid_icon) * 0.5,
+                    rect.y + gap,
+                    grid_icon,
+                    grid_icon,
+                );
+                paint_item_icon(&mut commands, tokens, item, icon, foreground);
+                paint_item_label(
+                    &mut commands,
+                    tokens,
+                    item,
+                    Rect::new(
+                        rect.x + gap,
+                        icon.y + icon.h,
+                        (rect.w - 2.0 * gap).max(1.0),
+                        rect.h - grid_icon - gap,
+                    ),
+                    style,
+                    TextAlign::Center,
+                );
             }
-
-            hit_targets.push(HitTarget {
-                rect: row_rect,
-                id: format!("launcher:row:{item_idx}"),
-            });
+        } else {
+            let mut x = rect.x + row.pad_x.0;
+            if !item.icon.is_empty() || item.fallback_icon.is_some() {
+                let icon = tokens.icons.style(IconSize::Px20).slot.0 + tokens.space.scale[4].0;
+                paint_item_icon(
+                    &mut commands,
+                    tokens,
+                    item,
+                    Rect::new(x, rect.y + (rect.h - icon) * 0.5, icon, icon),
+                    foreground,
+                );
+                x += icon + row.icon_gap.0;
+            }
+            paint_item_label(
+                &mut commands,
+                tokens,
+                item,
+                Rect::new(
+                    x,
+                    rect.y,
+                    (rect.x + rect.w - x - row.pad_x.0).max(1.0),
+                    rect.h,
+                ),
+                style,
+                TextAlign::Left,
+            );
         }
+        hit_targets.extend(
+            paint::layout_control(tokens, Control::new(rect, parent), ComponentId::ListRow)
+                .hit_target(id),
+        );
     }
 
+    let background_count = tile_backgrounds.len();
+    commands.splice(selection_layer..selection_layer, tile_backgrounds);
+    selection_layer += background_count;
     (
         SurfaceSpec {
-            id: SURFACE_ID.to_string(),
-            namespace: NAMESPACE.to_string(),
+            id: SURFACE_ID.into(),
+            namespace: NAMESPACE.into(),
             output: None,
             layer: Layer::Overlay,
             keyboard_interactivity: KeyboardMode::Exclusive,
             anchor: Anchor::TOP,
             exclusive_zone: 0,
-            width: cfg.width.clamp(420, 960),
+            width,
             height: total_h,
             margin: EdgeInsets {
                 top: cfg.offset_y,
-                ..EdgeInsets::default()
+                ..Default::default()
             },
-            corner_radius: bar
-                .corner_radius
-                .max(state.layout_preset.overlay_corner_radius()),
-            background: bg,
-            border_color: outline_variant,
-            border_width: border_w,
+            corner_radius: tokens.geometry.panel_radius.0,
+            background: Color::TRANSPARENT,
+            border_color: Color::TRANSPARENT,
+            border_width: 0.0,
             commands,
             hit_targets,
             animating: false,
             input_regions: None,
-            ime_cursor_rect,
+            ime_cursor_rect: Some(Rect::new(caret.x, caret.y, HAIRLINE.0 as f32, caret.h)),
             track_pointer_motion: true,
         },
         selection_layer,
     )
+}
+
+fn draw_grid_selection(
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
+    rect: Rect,
+    selection: ControlState,
+) {
+    let radius = tokens.geometry.card_radius.0.min(rect.w.min(rect.h) * 0.5);
+    let fill = tokens.tonal_background(BackgroundRole::Card, selection, AccentRole::Accent);
+    let mark = tokens.foreground_for(
+        ColorRole::Accent(AccentRole::Accent, AccentPart::Mark),
+        fill,
+        MARK_CONTRAST,
+    );
+    paint::draw_frame(
+        commands,
+        rect,
+        CornerRadii::uniform(radius),
+        fill,
+        Color::TRANSPARENT,
+        0,
+        Color::TRANSPARENT,
+    );
+    paint::draw_hairline(
+        commands,
+        Rect::new(rect.x, rect.y + radius, 0.0, rect.h - 2.0 * radius),
+        true,
+        mark,
+    );
+}
+
+fn paint_wallpaper(
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
+    rect: Rect,
+    inset: f32,
+    image: Option<&(u32, u32, Arc<[u8]>)>,
+) {
+    let radius = tokens
+        .radius
+        .concentric(tokens.geometry.card_radius, LogicalPx(inset))
+        .0;
+    if let Some((width, height, rgba)) = image {
+        commands.extend([
+            PaintCmd::ClipPush {
+                rect,
+                radii: CornerRadii::uniform(radius),
+            },
+            PaintCmd::Image {
+                rect,
+                width: *width,
+                height: *height,
+                rgba_premul: Arc::clone(rgba),
+            },
+            PaintCmd::ClipPop,
+        ]);
+    } else {
+        let image_well = tokens.color(ColorRole::Background(BackgroundRole::ImageWell));
+        paint::draw_frame(
+            commands,
+            rect,
+            CornerRadii::uniform(radius),
+            image_well,
+            Color::TRANSPARENT,
+            0,
+            Color::TRANSPARENT,
+        );
+        let side = tokens.icons.style(IconSize::Px24).slot.0;
+        let icon = Rect::new(
+            rect.x + (rect.w - side) * 0.5,
+            rect.y + (rect.h - side) * 0.5,
+            side,
+            side,
+        );
+        let ink = tokens.foreground_for(
+            ColorRole::Foreground(ForegroundRole::Muted),
+            image_well,
+            MARK_CONTRAST,
+        );
+        paint::draw_icon(commands, icon, IconKind::Photo, ink, false, None);
+    }
+}
+
+fn paint_item_icon(
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
+    item: &FilteredItem,
+    rect: Rect,
+    ink: Color,
+) {
+    if !item.icon.is_empty() {
+        commands.push(PaintCmd::ThemeIcon {
+            rect,
+            name: item.icon.clone(),
+            fallback_color: ink,
+            fallback_kind: item.fallback_icon,
+            saturation: BRAND_SATURATION,
+            colorize: None,
+            shadow: false,
+        });
+    } else if let Some(kind) = item.fallback_icon {
+        let side = tokens.icons.style(IconSize::Px20).slot.0.min(rect.h);
+        let rect = Rect::new(
+            rect.x + (rect.w - side) * 0.5,
+            rect.y + (rect.h - side) * 0.5,
+            side,
+            side,
+        );
+        paint::draw_icon(commands, rect, kind, ink, false, None);
+    }
+}
+
+fn paint_item_label(
+    commands: &mut Vec<PaintCmd>,
+    tokens: &DesignTokens,
+    item: &FilteredItem,
+    rect: Rect,
+    style: ControlState,
+    align: TextAlign,
+) {
+    let parent = if align == TextAlign::Center {
+        BackgroundRole::Card
+    } else {
+        BackgroundRole::Popover
+    };
+    let fill = tokens.tonal_background(parent, style, AccentRole::Accent);
+    let title_role = if align == TextAlign::Center {
+        TypeRole::LabelSm
+    } else {
+        TypeRole::LabelMd
+    };
+    let title_h = tokens.typography.style(title_role).line_height.0;
+    let detail_h = tokens.typography.style(TypeRole::Caption).line_height.0;
+    let has_detail = !item.subtitle.is_empty();
+    let total = title_h + if has_detail { detail_h } else { 0.0 };
+    let y = rect.y + (rect.h - total).max(0.0) * 0.5;
+    let title = tokens.foreground_for(
+        ColorRole::Foreground(ForegroundRole::Primary),
+        fill,
+        TEXT_CONTRAST,
+    );
+    paint::draw_text(
+        commands,
+        tokens,
+        Rect::new(rect.x, y, rect.w, title_h),
+        item.title.as_str(),
+        title,
+        title_role,
+        align,
+        1,
+    );
+    if has_detail {
+        let (role, type_role) = match item.kind {
+            ItemKind::Calc { is_error: true, .. } => (
+                ColorRole::Accent(AccentRole::Danger, AccentPart::Ink),
+                TypeRole::Caption,
+            ),
+            ItemKind::Calc { .. } => (
+                ColorRole::Foreground(ForegroundRole::Muted),
+                TypeRole::MonoTabular,
+            ),
+            _ => (
+                ColorRole::Foreground(ForegroundRole::Muted),
+                TypeRole::Caption,
+            ),
+        };
+        let color = tokens.foreground_for(role, fill, TEXT_CONTRAST);
+        paint::draw_text(
+            commands,
+            tokens,
+            Rect::new(rect.x, y + title_h, rect.w, detail_h),
+            item.subtitle.as_str(),
+            color,
+            type_role,
+            align,
+            1,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2066,7 +2146,9 @@ mod tests {
 
     #[test]
     fn app_launcher_supports_categories_grid_toggle_and_calculator() {
-        let mut state = AppState::new(Config::default());
+        let mut config = Config::default();
+        config.layout.preset = kaze_core::LayoutPreset::Island;
+        let mut state = AppState::new(config);
         state.offline_mode = true;
         let mut ext = LauncherExtension::new();
         let mut apps = sample_apps();
@@ -2084,7 +2166,20 @@ mod tests {
             assert!(!ext.is_grid_mode());
             ext.on_event(&key(b'g'.into(), None, true), &mut ctx);
             assert!(ext.is_grid_mode());
-            assert_ne!(ext.surfaces()[0].height, list_height);
+            let grid = &ext.surfaces()[0];
+            assert_ne!(grid.height, list_height);
+            for id in ["launcher:row:0", "launcher:row:1"] {
+                let tile = grid
+                    .hit_targets
+                    .iter()
+                    .find(|hit| hit.id == id)
+                    .expect("grid tile");
+                assert!(grid.commands.iter().any(|command| matches!(
+                    command,
+                    PaintCmd::Design(kaze_core::surface::DesignPaint::Frame { rect, radii, .. })
+                        if *rect == tile.rect && *radii == CornerRadii::uniform(12.0)
+                )));
+            }
             ext.on_event(&key(b'g'.into(), None, true), &mut ctx);
             assert!(!ext.is_grid_mode());
             assert_eq!(ext.surfaces()[0].height, list_height);

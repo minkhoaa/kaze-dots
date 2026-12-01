@@ -1,10 +1,15 @@
 #![deny(clippy::unwrap_used)]
 
+use kaze_core::design::{
+    AccentPart, AccentRole, BackgroundRole, BorderRole, ColorRole, ControlState, ElevationLevel,
+    ForegroundRole, TypeRole, FOCUS_LINE, HAIRLINE, MARK_CONTRAST, TEXT_CONTRAST,
+};
 use kaze_core::{
-    t, Anchor, AppState, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IconKind, IpcResult,
-    KazeExtension, KeyEvent, KeyboardMode, Layer, PaintCmd, PointerButton, Rect, ShellAction,
+    t, Anchor, AppState, Color, CornerRadii, DirtyFlags, EdgeInsets, HitTarget, I18nKey, IconKind,
+    IpcResult, KazeExtension, KeyEvent, KeyboardMode, Layer, PointerButton, Rect, ShellAction,
     ShellContext, SurfaceSpec, SystemEvent, TextAlign,
 };
+use kaze_ui::primitives;
 
 const SURFACE_ID: &str = "session:main";
 const NAMESPACE: &str = "kaze-session-menu";
@@ -383,30 +388,22 @@ fn build_session_surface(
     pending_confirm: Option<SessionActionKind>,
 ) -> SurfaceSpec {
     let actions = SessionMenuExtension::visible_actions(state);
-    let colors = state.palette.for_mode(state.theme_mode);
-    let bar = &state.config.bar;
-
-    let bg = colors.surface_color().with_opacity(
-        state
-            .layout_preset
-            .overlay_bg_opacity(bar.background_opacity),
+    let tokens = state.design.as_ref();
+    let bg = tokens.color(ColorRole::Background(BackgroundRole::Modal));
+    let muted = tokens.foreground_for(
+        ColorRole::Foreground(ForegroundRole::Muted),
+        bg,
+        TEXT_CONTRAST,
     );
-    let primary = colors.primary_color();
-    let error = colors.error_color();
-    let on_surface = colors.on_surface_color();
-    let muted = colors.on_surface_variant_color();
-    let outline_variant = colors.outline_variant_color();
-    let surface_container = colors.surface_container_color();
-    let surface_variant = colors.surface_variant_color();
-
-    let border_w = state.layout_preset.overlay_border_width();
-    let radius = bar
-        .corner_radius
-        .max(state.layout_preset.overlay_corner_radius());
-    let inner_r = 16.0;
+    let on_surface = tokens.foreground_for(
+        ColorRole::Foreground(ForegroundRole::Primary),
+        bg,
+        TEXT_CONTRAST,
+    );
+    let inner_r = tokens.geometry.card_radius.0;
     let count = actions.len().max(1);
-    let pad = border_w + 16.0;
-    let pad_y = border_w + 14.0;
+    let pad = tokens.geometry.panel_inset.0;
+    let pad_y = pad;
     let title_h = 22.0f32;
     let section_gap = 10.0f32;
     let card_w = 112.0f32;
@@ -422,15 +419,16 @@ fn build_session_surface(
     let mut commands = Vec::with_capacity(count * 5 + 4);
     let mut hit_targets = Vec::with_capacity(count);
 
-    commands.push(PaintCmd::RichText {
-        rect: Rect::new(pad, pad_y, w as f32 - pad * 2.0, title_h),
-        text: t(I18nKey::SessionMenuTitle).to_string(),
-        color: primary,
-        size: 13.0,
-        bold: true,
-        align: TextAlign::Center,
-        max_lines: 1,
-    });
+    primitives::draw_text(
+        &mut commands,
+        tokens,
+        Rect::new(pad, pad_y, w as f32 - pad * 2.0, title_h),
+        t(I18nKey::SessionMenuTitle),
+        on_surface,
+        TypeRole::TitleMd,
+        TextAlign::Center,
+        1,
+    );
 
     for (idx, act) in actions.iter().enumerate() {
         let cx = start_x + idx as f32 * (card_w + gap);
@@ -438,88 +436,73 @@ fn build_session_surface(
         let is_confirm = pending_confirm == Some(*act);
         let is_sel = *act == selected;
         let is_danger = *act == SessionActionKind::Shutdown;
-
-        commands.push(PaintCmd::RoundedRect {
+        let role = if is_danger || is_confirm {
+            AccentRole::Danger
+        } else {
+            AccentRole::Accent
+        };
+        let control = ControlState {
+            selected: is_sel || is_danger,
+            ..ControlState::default()
+        };
+        let fill = if is_confirm {
+            tokens.solid_background(role, control)
+        } else {
+            tokens.tonal_background(BackgroundRole::Card, control, role)
+        };
+        let ink = if is_confirm {
+            ColorRole::Accent(role, AccentPart::OnFill)
+        } else if is_danger {
+            ColorRole::Accent(role, AccentPart::Ink)
+        } else {
+            ColorRole::Foreground(ForegroundRole::Primary)
+        };
+        let ink = tokens.foreground_for(ink, fill, TEXT_CONTRAST);
+        let edge = if is_sel {
+            tokens.foreground_for(ColorRole::Border(BorderRole::Focus), fill, MARK_CONTRAST)
+        } else {
+            tokens.color(ColorRole::Border(BorderRole::Decorative))
+        };
+        primitives::draw_frame(
+            &mut commands,
             rect,
-            radius: inner_r,
-            fill: Some(if is_confirm {
-                colors.error_container_color().blend_over(error, 0.12)
-            } else if is_danger {
-                colors.error_container_color()
-            } else if is_sel {
-                colors.primary_container_color()
-            } else {
-                surface_container
-            }),
-            stroke: if is_confirm {
-                Some(error)
-            } else if is_sel {
-                Some(primary)
-            } else if is_danger {
-                Some(error.with_opacity(0.45))
-            } else {
-                Some(outline_variant)
-            },
-            stroke_width: if is_confirm || is_sel { 1.5 } else { 1.0 },
-        });
+            CornerRadii::uniform(inner_r),
+            fill,
+            edge,
+            if is_sel { FOCUS_LINE.0 } else { HAIRLINE.0 },
+            Color::TRANSPARENT,
+        );
 
         let shortcut_rect = Rect::new(cx + card_w - 28.0, card_y + 8.0, 20.0, 16.0);
-        commands.push(PaintCmd::RoundedRect {
-            rect: shortcut_rect,
-            radius: if inner_r > 4.0 { 4.0 } else { 2.0 },
-            fill: Some(bg.with_opacity(0.65)),
-            stroke: Some(outline_variant.with_opacity(0.6)),
-            stroke_width: 0.75,
-        });
-        commands.push(PaintCmd::Text {
-            rect: shortcut_rect,
-            text: format!("{}", act.shortcut_char().to_ascii_uppercase()),
-            color: if is_danger || is_confirm {
-                error
-            } else if is_sel {
-                primary
-            } else {
-                muted
-            },
-            size: 10.0,
-            bold: true,
-            align: TextAlign::Center,
-        });
-
-        let icon_color = if is_confirm || is_danger {
-            error
-        } else if is_sel {
-            primary
-        } else {
-            on_surface
-        };
-        let badge = Rect::new(cx + (card_w - 28.0) * 0.5, card_y + 28.0, 28.0, 28.0);
-        commands.push(PaintCmd::Circle {
-            cx: badge.x + 14.0,
-            cy: badge.y + 14.0,
-            radius: 21.0,
-            fill: surface_variant,
-        });
-        commands.push(kaze_core::ui::icon(
+        primitives::draw_text(
+            &mut commands,
+            tokens,
+            shortcut_rect,
+            act.shortcut_char().to_ascii_uppercase().to_string(),
+            ink,
+            TypeRole::Micro,
+            TextAlign::Center,
+            1,
+        );
+        let badge = Rect::new(cx + (card_w - 24.0) * 0.5, card_y + 28.0, 24.0, 24.0);
+        primitives::draw_icon(
+            &mut commands,
             badge,
             act.icon_kind(),
-            icon_color,
+            ink,
             is_sel || is_danger,
-        ));
-
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(cx + 6.0, card_y + 66.0, card_w - 12.0, 36.0),
-            text: act.label().to_string(),
-            color: if is_confirm || is_danger {
-                error
-            } else {
-                on_surface
-            },
-            size: 11.5,
-            bold: is_sel || is_confirm || is_danger,
-            align: TextAlign::Center,
-            max_lines: 2,
-        });
+            None,
+        );
+        primitives::draw_text(
+            &mut commands,
+            tokens,
+            Rect::new(cx + 6.0, card_y + 66.0, card_w - 12.0, 36.0),
+            act.label(),
+            ink,
+            TypeRole::LabelMd,
+            TextAlign::Center,
+            2,
+        );
 
         hit_targets.push(HitTarget {
             rect,
@@ -529,44 +512,33 @@ fn build_session_surface(
 
     let footer_y = card_y + card_h + section_gap;
     let footer_rect = Rect::new(pad, footer_y, w as f32 - pad * 2.0, footer_h);
-    if let Some(pending) = pending_confirm {
-        commands.push(PaintCmd::RoundedRect {
-            rect: footer_rect,
-            radius: if inner_r > 4.0 { 4.0 } else { 2.0 },
-            fill: Some(error.with_opacity(0.16)),
-            stroke: Some(error.with_opacity(0.55)),
-            stroke_width: 1.0,
-        });
-        commands.push(PaintCmd::RichText {
-            rect: Rect::new(
-                footer_rect.x + 8.0,
-                footer_y + 1.0,
-                footer_rect.w - 16.0,
-                20.0,
-            ),
-            text: format!(
+    let (hint, ink) = if let Some(pending) = pending_confirm {
+        (
+            format!(
                 "{} - {} ([{}])",
                 pending.label(),
                 t(I18nKey::ConfirmPrompt),
                 pending.shortcut_char().to_ascii_uppercase()
             ),
-            color: error,
-            size: 11.5,
-            bold: true,
-            align: TextAlign::Center,
-            max_lines: 1,
-        });
+            tokens.foreground_for(
+                ColorRole::Accent(AccentRole::Danger, AccentPart::Ink),
+                bg,
+                TEXT_CONTRAST,
+            ),
+        )
     } else {
-        commands.push(PaintCmd::RichText {
-            rect: footer_rect,
-            text: "L Lock | S Suspend | H Hibernate | E Logout | R Reboot | U UEFI | P Shutdown | Esc Close".to_string(),
-            color: muted,
-            size: 10.5,
-            bold: false,
-            align: TextAlign::Center,
-            max_lines: 1,
-        });
-    }
+        ("L Lock | S Suspend | H Hibernate | E Logout | R Reboot | U UEFI | P Shutdown | Esc Close".into(), muted)
+    };
+    primitives::draw_text(
+        &mut commands,
+        tokens,
+        footer_rect,
+        hint,
+        ink,
+        TypeRole::Caption,
+        TextAlign::Center,
+        1,
+    );
 
     let mut spec = SurfaceSpec {
         id: SURFACE_ID.to_string(),
@@ -579,10 +551,10 @@ fn build_session_surface(
         width: w,
         height: total_h,
         margin: EdgeInsets::default(),
-        corner_radius: radius,
-        background: bg,
-        border_color: outline_variant,
-        border_width: border_w,
+        corner_radius: tokens.geometry.panel_radius.0,
+        background: Color::TRANSPARENT,
+        border_color: Color::TRANSPARENT,
+        border_width: 0.0,
         commands,
         hit_targets,
         animating: false,
@@ -590,13 +562,14 @@ fn build_session_surface(
         ime_cursor_rect: None,
         track_pointer_motion: true,
     };
-    kaze_core::ui::frame_surface(&mut spec, kaze_core::ui::M3Theme::from_state(state));
+    primitives::draw_surface_frame(&mut spec, tokens, ElevationLevel::Level3);
     spec
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaze_core::surface::DesignPaint;
     use kaze_core::{Config, KeyModifiers, PowerCapabilities};
 
     #[test]
@@ -691,10 +664,10 @@ mod tests {
             .all(|cards| cards[0].rect.x < cards[1].rect.x));
         assert!(surface.commands.iter().any(|cmd| matches!(
             cmd,
-            PaintCmd::Icon {
+            kaze_core::PaintCmd::Design(DesignPaint::Icon {
                 kind: IconKind::Hibernate,
                 ..
-            }
+            })
         )));
         assert_eq!(ext.pending_confirm, Some(SessionActionKind::Logout));
         assert_eq!(ext.selected, SessionActionKind::Logout);
