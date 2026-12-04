@@ -54,7 +54,13 @@ if (( kds_gallery )) && { [[ ! -x "$gallery_binary" ]] || [[ -z "$screenshot_out
     exit 2
 fi
 
-if [[ ! -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]]; then
+shell_bin=${KAZE_SHELL_BIN-$DEFAULT_KAZE_SHELL_BIN}
+if [[ -v KAZE_SHELL_BIN ]]; then
+    if [[ ! -f "$shell_bin" || ! -x "$shell_bin" ]]; then
+        printf 'KAZE_SHELL_BIN is not an executable file: %q\n' "$shell_bin" >&2
+        exit 2
+    fi
+elif [[ ! -x "$shell_bin" ]]; then
     echo "==> Building kaze-shell release binary..."
     (cd "$REPO_DIR/kaze-shell" && cargo build --release)
 fi

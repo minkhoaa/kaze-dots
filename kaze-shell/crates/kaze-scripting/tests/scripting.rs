@@ -1,0 +1,834 @@
+#![deny(clippy::unwrap_used)]
+
+use kaze_config::{
+    config_types::{default_plugin_sources, PluginSourceConfig, PluginSourceKind, PluginsConfig},
+    widget_setting_value::WidgetSettingValue,
+};
+use kaze_ipc::ipc_service::IpcService;
+use kaze_scripting::{
+    luau_host::{LuauHost, LuauLimits},
+    plugin_api::CURRENT_PLUGIN_API_VERSION,
+    plugin_catalog::parse_catalog_toml,
+    plugin_i18n::PluginTranslationCatalog,
+    plugin_ipc::{IpcOutput, PluginIpcRouter, RuntimeIpcEndpoint},
+    plugin_lint::{lint_plugin_dir, FindingKind},
+    plugin_manager::PluginManager,
+    plugin_manifest::{parse_manifest, PanelExtent, PluginEntryKind},
+    plugin_recommendations::{
+        voter_token, PluginRecommendations, RecommendationError, RecommendationResponse,
+    },
+    plugin_runtime_context::PluginRuntimeContext,
+    plugin_source_paths::PluginPaths,
+    plugin_state_store::PluginStateStore,
+    script_api_context::ScriptApiContext,
+    script_io_pool::ScriptIoPool,
+    script_runtime::{ScriptRuntime, ScriptRuntimePool},
+    script_runtime_types::{
+        ScriptCallOptions, ScriptExitReason, ScriptResult, ScriptSettings, ScriptSideEffect,
+        ScriptSnapshot,
+    },
+    script_worker_pool::{PoolError, ScriptWorkerPool},
+    ui::{
+        ui_tree::UiTreeValue,
+        ui_tree_reconciler::{UiChange, UiTreeReconciler},
+    },
+};
+use serde_json::json;
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    rc::Rc,
+    sync::{mpsc, Arc},
+    time::{Duration, Instant},
+};
+
+const CALLBACK: Duration = Duration::from_secs(2);
+const META: &str = "id = 'test/demo'\nname = 'Demo'\nversion = '1.2.3'\nplugin_api = 60\n";
+
+fn context(dir: &Path, id: &str, kind: PluginEntryKind) -> PluginRuntimeContext {
+    PluginRuntimeContext {
+        entry_id: id.into(),
+        kind,
+        plugin_api: CURRENT_PLUGIN_API_VERSION,
+        plugin_dir: dir.into(),
+        data_dir: Some(dir.join("data")),
+        source_path: dir.join("main.luau"),
+        api: ScriptApiContext::default(),
+        translations: PluginTranslationCatalog::default(),
+    }
+}
+
+fn call(vm: &LuauHost, name: &str) -> ScriptResult {
+    vm.call(name, &Vec::new(), ScriptSnapshot::default(), CALLBACK)
+}
+fn load(vm: &LuauHost, source: &str) -> ScriptResult {
+    vm.load(source, "=test", ScriptSnapshot::default(), CALLBACK)
+}
+fn good(result: &ScriptResult) {
+    assert!(result.is_ok(), "{:?}", result.error);
+}
+fn runtime(
+    pool: &ScriptRuntimePool,
+    cx: PluginRuntimeContext,
+) -> (Rc<ScriptRuntime>, mpsc::Receiver<()>) {
+    let (send, receive) = mpsc::channel();
+    (
+        Rc::new(pool.runtime(
+            cx,
+            LuauLimits::default(),
+            Some(Arc::new(move || {
+                let _ = send.send(());
+            })),
+        )),
+        receive,
+    )
+}
+fn receive(
+    runtime: &ScriptRuntime,
+    wake: &mpsc::Receiver<()>,
+    predicate: impl Fn(&ScriptResult) -> bool,
+) -> ScriptResult {
+    let deadline = Instant::now() + CALLBACK;
+    loop {
+        if let Some(result) = runtime.take_results().into_iter().find(|r| predicate(r)) {
+            return result;
+        }
+        wake.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("result wake");
+    }
+}
+
+#[test]
+fn sandbox_blocks_libraries_mutation_and_outside_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let plugin = dir.path().join("plugin");
+    fs::create_dir(&plugin).expect("plugin dir");
+    fs::write(dir.path().join("outside.luau"), "return 42").expect("outside file");
+    let vm = LuauHost::new(
+        context(&plugin, "test/demo:widget", PluginEntryKind::Widget),
+        ScriptSettings::new(),
+        LuauLimits::default(),
+        None,
+    )
+    .expect("host");
+    let result = load(
+        &vm,
+        r#"
+        assert(io == nil and package == nil and debug == nil)
+        assert(loadstring == nil and getfenv == nil and setfenv == nil)
+        assert(os.execute == nil and os.remove == nil and kaze.runAsync == nil)
+        assert(not pcall(function() string.sub = nil end))
+        assert(not pcall(function() rawset(kaze.state, 'set', nil) end))
+        assert(not pcall(function() require('../outside.luau') end))
+        assert(kaze.readFile('../outside.luau') == nil)
+        local ok = kaze.writeFile('../outside.luau', 'bad')
+        assert(not ok)
+        function update()
+            local n: number = 3
+            n += 1
+            widget.setText(tostring(n))
+        end
+    "#,
+    );
+    good(&result);
+    assert_eq!(call(&vm, "update").patch.text.as_deref(), Some("4"));
+}
+
+#[test]
+fn instruction_and_wall_budgets_interrupt_real_luau_and_recover() {
+    let vm = LuauHost::new(
+        context(Path::new("."), "test/demo:widget", PluginEntryKind::Widget),
+        ScriptSettings::new(),
+        LuauLimits {
+            interrupts: 64,
+            ..LuauLimits::default()
+        },
+        None,
+    )
+    .expect("host");
+    good(&load(&vm, "function spin() widget.setText('bad'); while true do end end; function ok() widget.setText('good') end"));
+    let result = call(&vm, "spin");
+    assert!(result.timed_out && result.patch.is_empty());
+    assert!(
+        vm.call("ok", &Vec::new(), ScriptSnapshot::default(), Duration::ZERO)
+            .timed_out
+    );
+    assert_eq!(call(&vm, "ok").patch.text.as_deref(), Some("good"));
+}
+
+#[test]
+fn allocator_limit_reports_memory_error() {
+    let limit = 512 * 1024;
+    let vm = LuauHost::new(
+        context(Path::new("."), "test/demo:widget", PluginEntryKind::Widget),
+        ScriptSettings::new(),
+        LuauLimits {
+            memory_bytes: limit,
+            ..LuauLimits::default()
+        },
+        None,
+    )
+    .expect("host");
+    good(&load(&vm, "function grow() local keep = {}; for i=1,10000 do keep[i] = string.rep(tostring(i), 500) end end"));
+    let result = call(&vm, "grow");
+    assert!(!result.timed_out);
+    assert!(result
+        .error
+        .expect("out of memory")
+        .to_lowercase()
+        .contains("memory"));
+    assert!(vm.used_memory() <= limit);
+}
+
+#[test]
+fn modules_have_lexical_require_private_globals_and_a_cache() {
+    let dir = tempfile::tempdir().expect("dir");
+    fs::create_dir(dir.path().join("lib")).expect("lib");
+    for (path, body) in [
+        (
+            "lib/mod.luau",
+            "private = 10; return function() return require('./data.luau') + private end",
+        ),
+        ("lib/data.luau", "return 32"),
+        ("loop.luau", "return require('./loop.luau')"),
+    ] {
+        fs::write(dir.path().join(path), body).expect("module");
+    }
+    let vm = LuauHost::new(
+        context(dir.path(), "test/demo:widget", PluginEntryKind::Widget),
+        ScriptSettings::new(),
+        LuauLimits::default(),
+        None,
+    )
+    .expect("host");
+    good(&load(
+        &vm,
+        r#"
+        local f = require('./lib/mod.luau')
+        assert(f == require('./lib/../lib/mod.luau'))
+        assert(private == nil)
+        local ok, err = pcall(require, './loop.luau')
+        assert(not ok and tostring(err):find('circular require'))
+        function update() widget.setText(tostring(f())) end
+    "#,
+    ));
+    assert_eq!(call(&vm, "update").patch.text.as_deref(), Some("42"));
+    assert_eq!(vm.module_paths().len(), 2);
+}
+
+#[test]
+fn state_watchers_scope_values_and_can_reenter() {
+    let store = Arc::new(PluginStateStore::default());
+    let (send, receive) = mpsc::channel();
+    let weak = Arc::downgrade(&store);
+    store.watch(
+        "test/demo",
+        "key",
+        17,
+        Arc::new(move |value| {
+            assert_eq!(
+                weak.upgrade()
+                    .expect("store")
+                    .get("test/demo", "key")
+                    .as_deref(),
+                Some(value.as_ref())
+            );
+            send.send(value).expect("receiver");
+        }),
+    );
+    store.set("other/demo", "key", json!(1));
+    assert!(receive.try_recv().is_err());
+    store.set("test/demo", "key", json!({"a": [1, false]}));
+    assert_eq!(
+        *receive.recv_timeout(CALLBACK).expect("watch"),
+        json!({"a": [1, false]})
+    );
+    store.remove_watchers(17);
+    store.set("test/demo", "key", json!(null));
+    assert!(receive.try_recv().is_err());
+}
+
+#[test]
+fn state_watches_and_io_completions_return_to_luau_worker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("text"), "payload").expect("write file");
+    let mut cx = context(dir.path(), "test/demo:widget", PluginEntryKind::Widget);
+    cx.api.io = Some(ScriptIoPool::new(1, 8).expect("IO pool"));
+    let pool = ScriptRuntimePool::new(2, 8).expect("runtime pool");
+    let (runtime, wake) = runtime(&pool, cx.clone());
+    runtime
+        .load_source(
+            r#"
+        kaze.state.watch('item', function(value)
+            widget.setGlyph(value.name)
+        end)
+        function beginRead()
+            assert(kaze.readFileAsync('text', function(data, error)
+                assert(data ~= nil and error == nil)
+                widget.setText(data)
+            end))
+        end
+    "#
+            .into(),
+            "=watch".into(),
+            ScriptSettings::new(),
+        )
+        .expect("load");
+    good(&receive(&runtime, &wake, |r| r.callback_name == "=watch"));
+    cx.api
+        .state
+        .set("test/demo", "item", json!({"name":"updated"}));
+    assert_eq!(
+        receive(&runtime, &wake, |r| r.patch.glyph.is_some())
+            .patch
+            .glyph
+            .as_deref(),
+        Some("updated")
+    );
+    runtime
+        .call(
+            "beginRead",
+            Vec::new(),
+            ScriptSnapshot::default(),
+            ScriptCallOptions::default(),
+        )
+        .expect("enqueue");
+    let result = receive(&runtime, &wake, |r| r.patch.text.is_some() || !r.is_ok());
+    good(&result);
+    assert_eq!(result.patch.text.as_deref(), Some("payload"));
+}
+
+#[test]
+fn worker_and_io_pools_are_bounded_and_reuse_the_worker() {
+    let workers = ScriptWorkerPool::new(1, 1, || 0usize).expect("pool");
+    let lane = workers.lane();
+    let (started, running) = mpsc::channel();
+    let (release, guard) = mpsc::channel();
+    lane.submit(move |state| {
+        *state += 4;
+        started.send(()).expect("start");
+        guard.recv_timeout(CALLBACK).expect("release");
+    })
+    .expect("first job");
+    running.recv_timeout(CALLBACK).expect("running");
+    let (done, result) = mpsc::channel();
+    lane.submit(move |state| {
+        done.send(*state + 1).expect("result");
+    })
+    .expect("second job");
+    assert_eq!(lane.submit(|_| {}), Err(PoolError::Full));
+    release.send(()).expect("release");
+    assert_eq!(result.recv_timeout(CALLBACK).expect("second result"), 5);
+    let io = ScriptIoPool::new(1, 2).expect("IO pool");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("data");
+    fs::write(&path, b"1234").expect("fixture");
+    assert_eq!(
+        io.read(path.clone(), 4)
+            .expect("read")
+            .recv_timeout(CALLBACK)
+            .expect("result")
+            .expect("file"),
+        b"1234"
+    );
+    assert!(io
+        .read(path, 3)
+        .expect("read")
+        .recv_timeout(CALLBACK)
+        .expect("result")
+        .is_err());
+}
+
+#[test]
+fn manifest_gates_typed_settings_and_injects_panel_options() {
+    let body = format!("{META}unexpected = true\n[[setting]]\nkey = 'token'\ntype = 'string_map'\nlabel_key = 'token'\ndefault = {{ a = 'x' }}\nsecret = true\n[[panel]]\nid = 'pop'\nentry = 'main.luau'\nheight = 'content'\nmax_height = 320\nlayer = 'follow'\ncapture_keys = ['ctrl+r']\n[[panel.setting]]\nkey = 'token'\ntype = 'int'\nlabel_key = 'count'\ndefault = 3\nmin = 1\nmax = 5\n");
+    let (manifest, problems) = parse_manifest(&body).expect("manifest");
+    assert_eq!(problems, ["unknown key 'unexpected'"]);
+    assert!(manifest.settings[0].secret);
+    let entry = manifest.find_entry("pop").expect("panel");
+    assert_eq!(entry.panel.height, PanelExtent::Content { max: 320.0 });
+    assert_eq!(entry.settings.len(), 5);
+    let seeded = manifest.seed_settings(
+        entry,
+        &BTreeMap::new(),
+        &BTreeMap::from([("not_declared".into(), WidgetSettingValue::Bool(true))]),
+    );
+    assert_eq!(seeded.get("token"), Some(&WidgetSettingValue::Integer(3)));
+    assert!(!seeded.contains_key("not_declared"));
+    assert!(parse_manifest(&body.replace("plugin_api = 60", "plugin_api = 41")).is_err());
+    assert!(parse_manifest(&body.replace("max = 5", "max = 2")).is_err());
+    assert!(parse_manifest(&body.replace("height = 'content'", "height = 'fill'")).is_err());
+}
+
+#[test]
+fn lint_follows_modules_and_ignores_quoted_or_commented_code() {
+    let dir = tempfile::tempdir().expect("dir");
+    fs::create_dir(dir.path().join("translations")).expect("translations");
+    fs::write(
+        dir.path().join("translations/en.json"),
+        r#"{"speed":"Speed"}"#,
+    )
+    .expect("dictionary");
+    fs::write(dir.path().join("plugin.toml"), format!("{META}[[setting]]\nkey = 'speed'\nlabel_key = 'speed'\ntype = 'int'\ndefault = 2\n[[widget]]\nid = 'bar'\nentry = 'main.luau'\n")).expect("manifest");
+    fs::write(dir.path().join("main.luau"), "--[=[ kaze.getConfig('fake') ]=]\nlocal text = [[ kaze.getConfig('also_fake') ]]\nrequire('./settings.luau')\nwidget.getConfig('speed')\n").expect("script");
+    fs::write(
+        dir.path().join("settings.luau"),
+        "return kaze.getConfig('sped')\n",
+    )
+    .expect("module");
+    let report = lint_plugin_dir(dir.path());
+    assert!(!report.ok());
+    assert_eq!(report.findings.len(), 3, "{:?}", report.findings);
+    let typo = report
+        .findings
+        .iter()
+        .find(|f| f.kind == FindingKind::ReadUndeclared)
+        .expect("typo");
+    assert_eq!(typo.key, "sped");
+    assert_eq!(typo.line, 1);
+    assert_eq!(typo.suggestion.as_deref(), Some("speed"));
+}
+
+#[test]
+fn translations_merge_fallback_and_format_in_luau() {
+    let dir = tempfile::tempdir().expect("dir");
+    fs::create_dir(dir.path().join("translations")).expect("translations");
+    fs::write(dir.path().join("translations/en.json"), r#"{"item":{"label":"Hello {name}","one":"One","other":"{count} items"},"fallback":"English"}"#).expect("english");
+    fs::write(
+        dir.path().join("translations/fr.json"),
+        r#"{"item":{"label":"Bonjour {name} {unknown}"}}"#,
+    )
+    .expect("french");
+    let mut cx = context(dir.path(), "test/demo:widget", PluginEntryKind::Widget);
+    let (catalog, errors) = PluginTranslationCatalog::load(dir.path(), "fr");
+    assert!(errors.is_empty());
+    cx.translations = catalog;
+    let vm = LuauHost::new(cx, ScriptSettings::new(), LuauLimits::default(), None).expect("host");
+    let result = load(
+        &vm,
+        r#"
+        assert(kaze.tr('fallback') == 'English')
+        assert(kaze.tr('absent') == 'absent')
+        assert(kaze.trp('item', 3) == '3 items')
+        widget.setText(kaze.tr('item.label', { name = 'Ada' }))
+    "#,
+    );
+    good(&result);
+    assert_eq!(result.patch.text.as_deref(), Some("Bonjour Ada {unknown}"));
+}
+
+#[test]
+fn keyed_ui_keeps_identity_and_routes_only_current_closures() {
+    let vm = LuauHost::new(
+        context(Path::new("."), "test/demo:widget", PluginEntryKind::Widget),
+        ScriptSettings::new(),
+        LuauLimits::default(),
+        None,
+    )
+    .expect("host");
+    let first = load(
+        &vm,
+        r#"
+        local function button(key, text)
+            return ui.button({ key = key, text = text, onClick = function() widget.setText(text) end })
+        end
+        function change() widget.render(ui.row({}, {button('b','B'),button('a','changed')})) end
+        function bad()
+            widget.render(ui.row({}, {button('a','1'),button('a','2')}))
+        end
+        widget.render(ui.row({}, {button('a','A'),button('b','B')}))
+    "#,
+    );
+    good(&first);
+    let mut reconciler = UiTreeReconciler::default();
+    let tree = first.patch.ui_tree.expect("tree");
+    let UiTreeValue::String(click) = tree.children[0].props.get("onClick").expect("handler") else {
+        panic!("wrong handler type")
+    };
+    assert_eq!(call(&vm, click).patch.text.as_deref(), Some("A"));
+    let old_click = click.clone();
+    let changes = reconciler.apply(Some(tree));
+    assert_eq!(
+        changes
+            .iter()
+            .filter(|c| matches!(c, UiChange::Create { .. }))
+            .count(),
+        3
+    );
+    let before: Vec<_> = reconciler
+        .root()
+        .expect("root")
+        .children
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    let result = call(&vm, "change");
+    good(&result);
+    let changes = reconciler.apply(result.patch.ui_tree);
+    assert!(!changes
+        .iter()
+        .any(|c| matches!(c, UiChange::Create { .. } | UiChange::Remove(_))));
+    let root = reconciler.root().expect("root");
+    assert_eq!(
+        root.children.iter().map(|c| c.id).collect::<Vec<_>>(),
+        [before[1], before[0]]
+    );
+    assert_eq!(call(&vm, &old_click).patch.text.as_deref(), Some("changed"));
+    assert!(!call(&vm, "bad").is_ok());
+    let UiTreeValue::String(click) = root.children[1].props.get("onClick").expect("handler") else {
+        panic!("wrong handler type")
+    };
+    assert_eq!(call(&vm, click).patch.text.as_deref(), Some("changed"));
+}
+
+#[test]
+fn ipc_routes_focus_and_bar_and_delivers_exact_payload_to_real_script() {
+    let pool = ScriptRuntimePool::new(1, 8).expect("pool");
+    let (runtime, wake) = runtime(
+        &pool,
+        context(Path::new("."), "test/demo:widget", PluginEntryKind::Widget),
+    );
+    runtime.load_source("function onIpc(event, payload) widget.setText(widget.outputName() .. ':' .. event .. ':' .. payload) end".into(), "=ipc".into(), ScriptSettings::new()).expect("load");
+    assert_eq!(
+        receive(&runtime, &wake, |r| r.callback_name == "=ipc").has_on_ipc,
+        Some(true)
+    );
+    let router = Rc::new(RefCell::new(PluginIpcRouter::default()));
+    router.borrow_mut().set_outputs(
+        vec![IpcOutput {
+            connector: "DP-1".into(),
+            model: "Display".into(),
+            ..IpcOutput::default()
+        }],
+        "DP-1".into(),
+    );
+    for bar in ["main", "extra"] {
+        router.borrow_mut().register(Rc::new(RuntimeIpcEndpoint {
+            entry: "test/demo:widget".into(),
+            output: "DP-1".into(),
+            bar: bar.into(),
+            runtime: Rc::clone(&runtime),
+        }));
+    }
+    let mut ipc = IpcService::new();
+    assert!(PluginIpcRouter::bind(Rc::clone(&router), &mut ipc));
+    assert!(ipc
+        .execute("plugin test/demo:widget DP-1 ping")
+        .contains("multiple plugin instances"));
+    assert_eq!(
+        ipc.execute("plugin test/demo:widget focused:main ping {\"a\": \"two words\"}"),
+        "ok: dispatched 1\n"
+    );
+    let result = receive(&runtime, &wake, |r| r.callback_name == "onIpc");
+    good(&result);
+    assert_eq!(
+        result.patch.text.as_deref(),
+        Some("DP-1:ping:{\"a\": \"two words\"}")
+    );
+    runtime.stop(ScriptExitReason::Disable, 0).expect("stop");
+}
+
+#[test]
+fn catalog_selects_compatible_release_and_manager_respects_local_precedence() {
+    let sha = "0123456789012345678901234567890123456789";
+    let body = format!("[[plugin]]\nid = 'test/demo'\nname = 'Demo'\nversion = '2.0.0'\nplugin_api = 61\n[[plugin.release]]\nversion = '1.2.3'\nplugin_api = 60\nrev = '{sha}'");
+    let entries = parse_catalog_toml(&body, sha).expect("catalog");
+    assert!(entries[0].held_back);
+    assert_eq!(
+        entries[0].resolved.as_ref().expect("release").version,
+        "1.2.3"
+    );
+    assert!(parse_catalog_toml(&body, "").expect("path")[0]
+        .resolved
+        .is_none());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = PluginPaths {
+        state: tmp.path().join("state"),
+        local: tmp.path().join("local"),
+    };
+    let source = tmp.path().join("source");
+    for (root, name) in [(&source, "Demo"), (&paths.local, "Sideloaded")] {
+        fs::create_dir_all(root.join("demo")).expect("plugin dir");
+        fs::write(
+            root.join("demo/plugin.toml"),
+            format!(
+                "{}[[service]]\nid = 'core'\nentry = 'main.luau'\n",
+                META.replace("Demo", name)
+            ),
+        )
+        .expect("manifest");
+        fs::write(
+            root.join("demo/main.luau"),
+            "function update() kaze.log('loaded') end",
+        )
+        .expect("script");
+    }
+    let config = PluginsConfig {
+        sources: vec![PluginSourceConfig {
+            name: "extra".into(),
+            kind: PluginSourceKind::Path,
+            location: source.display().to_string(),
+            enabled: true,
+        }],
+        ..PluginsConfig::default()
+    };
+    let mut manager = PluginManager::new(paths, config);
+    assert!(manager.enable("test/demo").expect("enable").is_empty());
+    assert_eq!(
+        manager
+            .registry()
+            .resolve("test/demo:core")
+            .expect("entry")
+            .manifest
+            .name,
+        "Sideloaded"
+    );
+    manager.disable("test/demo");
+    assert!(manager.registry().resolve("test/demo:core").is_none());
+    assert!(source.join("demo").exists());
+}
+
+#[test]
+fn recommendation_is_explicit_persistent_and_rate_limited() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = tmp.path().join("state.toml");
+    let now = Instant::now();
+    let mut recommendations = PluginRecommendations::load(state.clone()).expect("new state");
+    let sources = default_plugin_sources();
+    let source = sources
+        .iter()
+        .find(|s| s.name == "official")
+        .expect("official");
+    assert!(matches!(
+        recommendations.begin_vote(source, "test/demo", true, false, now),
+        Err(RecommendationError::NotRecommendable)
+    ));
+    let (key, request) = recommendations
+        .begin_vote(source, "test/demo", true, true, now)
+        .expect("request");
+    assert_eq!(request.method, "PUT");
+    assert!(!recommendations.state(&key).recommended);
+    recommendations
+        .finish_vote(
+            &key,
+            RecommendationResponse {
+                status: Some(200),
+                body: r#"{"recommended":true,"recommendations":9}"#.into(),
+                ..RecommendationResponse::default()
+            },
+            now,
+        )
+        .expect("vote");
+    assert_eq!(recommendations.count(&key), Some(9));
+    let restored = PluginRecommendations::load(state).expect("saved state");
+    assert!(restored.state(&key).recommended);
+    recommendations
+        .begin_vote(source, "test/demo", false, false, now)
+        .expect("unvote");
+    assert_eq!(
+        recommendations.finish_vote(
+            &key,
+            RecommendationResponse {
+                status: Some(429),
+                ..RecommendationResponse::default()
+            },
+            now
+        ),
+        Err(RecommendationError::RateLimited)
+    );
+    assert!(matches!(
+        recommendations.begin_vote(source, "test/demo", false, true, now),
+        Err(RecommendationError::RateLimited)
+    ));
+    assert!(voter_token(&"A".repeat(43), &key).is_some());
+    assert!(voter_token(&"A".repeat(43), "local:test/demo").is_none());
+}
+
+#[test]
+fn reload_replaces_vm_and_on_exit_gets_reason() {
+    let pool = ScriptRuntimePool::new(1, 8).expect("pool");
+    let (runtime, wake) = runtime(
+        &pool,
+        context(Path::new("."), "test/demo:widget", PluginEntryKind::Widget),
+    );
+    runtime.load_source("counter = 1; function onExit(signal,why) kaze.log(tostring(signal)..why) end; function update() widget.setText(tostring(counter)) end".into(), "=first".into(), ScriptSettings::new()).expect("load");
+    let first = receive(&runtime, &wake, |r| r.callback_name == "=first");
+    good(&first);
+    runtime.load_source("assert(counter == nil); function onExit(signal,why) kaze.log(tostring(signal)..why) end".into(), "=second".into(), ScriptSettings::new()).expect("reload");
+    let second = receive(&runtime, &wake, |r| r.callback_name == "=second");
+    good(&second);
+    assert!(first.host_id != second.host_id && first.generation < second.generation);
+    assert!(second
+        .side_effects
+        .contains(&ScriptSideEffect::Log("0reload".into())));
+    assert_eq!(
+        runtime.complete(first.host_id, 1, Vec::new(), true),
+        Err(PoolError::Closed)
+    );
+    runtime.stop(ScriptExitReason::Shutdown, 15).expect("stop");
+    assert!(receive(&runtime, &wake, |r| r.callback_name == "onExit")
+        .side_effects
+        .contains(&ScriptSideEffect::Log("15shutdown".into())));
+}
+
+#[test]
+fn binary_async_read_and_argv_keep_upstream_callback_shapes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("binary"), [0, 255, 42]).expect("file");
+    let mut cx = context(dir.path(), "test/demo:widget", PluginEntryKind::Widget);
+    cx.api.allow_processes = true;
+    cx.api.io = Some(ScriptIoPool::new(1, 8).expect("IO"));
+    let pool = ScriptRuntimePool::new(1, 8).expect("pool");
+    let (runtime, wake) = runtime(&pool, cx);
+    runtime
+        .load_source(
+            r#"
+        assert(kaze.readFileAsync('binary', function(data, err)
+            assert(err == nil and #data == 3)
+            assert(data:byte(1) == 0 and data:byte(2) == 255)
+            assert(kaze.runAsync({'/usr/bin/printf','hello world'}, function(result)
+                assert(result.exitCode == 0 and not result.timedOut)
+                assert(result.stdout == 'hello world' and result.stderr == '')
+                widget.setText(result.stdout)
+            end))
+        end))
+    "#
+            .into(),
+            "=async".into(),
+            ScriptSettings::new(),
+        )
+        .expect("script");
+    let result = receive(&runtime, &wake, |r| r.patch.text.is_some() || !r.is_ok());
+    good(&result);
+    assert_eq!(result.patch.text.as_deref(), Some("hello world"));
+}
+
+#[test]
+fn event_driven_service_reloads_and_preserves_new_settings() {
+    use kaze_core::core::file_watcher::FileWatcher;
+    use kaze_scripting::{plugin_registry::PluginRegistry, plugin_service_host::PluginServiceHost};
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("plugins");
+    let plugin = root.join("demo");
+    fs::create_dir_all(&plugin).expect("plugin dir");
+    fs::write(plugin.join("plugin.toml"), format!("{META}[[setting]]\nkey='name'\nlabel_key='name'\ndefault='original'\n[[service]]\nid='svc'\nentry='main.luau'\n")).expect("manifest");
+    let script = plugin.join("main.luau");
+    fs::write(&script, "kaze.log(kaze.getConfig('name')); function onConfigChanged() kaze.log(kaze.getConfig('name')) end").expect("script");
+    let mut registry = PluginRegistry::default();
+    registry.set_sources(vec![root.clone()]);
+    assert!(registry.scan().is_empty());
+    let watcher = Rc::new(RefCell::new(FileWatcher::new().expect("watcher")));
+    let mut host = PluginServiceHost::new(
+        ScriptRuntimePool::new(1, 8).expect("pool"),
+        ScriptApiContext::default(),
+        PluginPaths {
+            state: tmp.path().join("state"),
+            local: root,
+        },
+        Some(Rc::clone(&watcher)),
+        Rc::new(RefCell::new(PluginIpcRouter::default())),
+        "en".into(),
+    )
+    .expect("host");
+    assert!(host.refresh(&registry, &BTreeMap::new()).is_empty());
+    let wait = |host: &mut PluginServiceHost, expected: &str| {
+        let mut fd = libc::pollfd {
+            fd: host.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&raw mut fd, 1, 2000) }, 1);
+        let (results, errors) = host.dispatch(Instant::now());
+        assert!(errors.is_empty());
+        assert!(
+            results.iter().any(|(_, result)| result
+                .side_effects
+                .contains(&ScriptSideEffect::Log(expected.into()))),
+            "{results:?}"
+        );
+    };
+    wait(&mut host, "original");
+    assert!(host.next_deadline().is_none());
+    let settings = BTreeMap::from([(
+        "test/demo".into(),
+        ScriptSettings::from([("name".into(), WidgetSettingValue::String("new".into()))]),
+    )]);
+    assert!(host.refresh(&registry, &settings).is_empty());
+    wait(&mut host, "new");
+    fs::write(&script, "kaze.log('reloaded:' .. kaze.getConfig('name'))").expect("update");
+    watcher.borrow_mut().dispatch().expect("inotify event");
+    wait(&mut host, "reloaded:new");
+}
+
+#[test]
+fn git_source_catalog_export_and_cache_use_exact_revision() {
+    use kaze_scripting::{
+        plugin_catalog::{discover_catalog, CatalogAccess},
+        plugin_file_cache::PluginFileCache,
+        plugin_manager::materialize,
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let remote = tmp.path().join("remote");
+    fs::create_dir_all(remote.join("demo")).expect("remote worktree");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&remote)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    fs::write(
+        remote.join("catalog.toml"),
+        "[[plugin]]\nid='test/demo'\nname='Demo'\nplugin_api=60\nversion='1.2.3'\n",
+    )
+    .expect("catalog");
+    fs::write(remote.join("demo/plugin.toml"), META).expect("manifest");
+    fs::write(remote.join("demo/demo.dat"), b"\0data\xff").expect("data");
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    let source = PluginSourceConfig {
+        kind: PluginSourceKind::Git,
+        name: "fixture".into(),
+        location: remote.to_string_lossy().into_owned(),
+        enabled: true,
+    };
+    let paths = PluginPaths {
+        state: tmp.path().join("state"),
+        local: tmp.path().join("local"),
+    };
+    assert!(discover_catalog(&paths, &source, CatalogAccess::LocalOnly).is_err());
+    let catalog = discover_catalog(&paths, &source, CatalogAccess::Network).expect("clone locally");
+    assert_eq!(catalog.entries.len(), 1);
+    materialize(&paths, &source, &catalog.entries[0]).expect("export");
+    let cache = PluginFileCache::new(paths);
+    let saved = cache
+        .resolve(&source, &catalog.revision, "test/demo", "demo.dat")
+        .expect("cache")
+        .expect("cached file");
+    assert_eq!(fs::read(&saved).expect("content"), b"\0data\xff");
+    assert!(cache
+        .resolve(&source, &catalog.revision, "test/demo", "../demo.dat")
+        .is_err());
+    cache.invalidate_source(&source).expect("invalidate");
+    assert!(!saved.exists());
+}

@@ -1,0 +1,549 @@
+use kaze_config::color_spec::{ColorRole, ColorSpec};
+use kaze_config::config_types::WidgetConfig;
+use kaze_render::core::styles::ColorF;
+use kaze_render::PaintOp;
+use kaze_ui::kit_layout::{Palette, Rect, Style};
+
+use super::renderer::{
+    color, glyph_op, pill, render_rect, Axes, BarMotion, BarPaintResources, BarText, Icon, Settings,
+};
+use crate::widget::{BarSnapshot, WidgetSubItem, WidgetSubItemKind};
+
+const FOCUS_DOT_RATIO: f32 = 0.28;
+const FOCUS_ICON_RATIO: f32 = 0.75;
+const LABEL_PADDING_RATIO: f32 = 0.6;
+const BAR_HOVER_ALPHA: f32 = 0.1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    Regular,
+    Minimal,
+    FocusHint,
+    Dots,
+    Icons,
+}
+
+struct Slot<'a> {
+    item: &'a WidgetSubItem,
+    workspace_id: i32,
+    active: bool,
+    start: f32,
+    len: f32,
+    cross_len: f32,
+    dot: bool,
+    fill: ColorSpec,
+    inactive_fill: ColorSpec,
+    alpha: f32,
+    inactive_alpha: f32,
+    morph: f32,
+    text: Option<BarText>,
+    icon: Option<Icon>,
+    text_color: ColorF,
+    tooltip: Option<String>,
+}
+
+pub(super) struct Layout<'a> {
+    mode: Mode,
+    slots: Vec<Slot<'a>>,
+    separator: Option<BarText>,
+    gap: f32,
+    indicator: f32,
+    icon_gap: f32,
+    hover_color: bool,
+    hover_overlay: bool,
+    radius: Option<f32>,
+    size: (f32, f32),
+    active_color: ColorSpec,
+    motion: BarMotion,
+}
+
+impl<'a> Layout<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn measure(
+        items: &'a [WidgetSubItem],
+        config: Option<&WidgetConfig>,
+        snapshot: &BarSnapshot,
+        axes: Axes,
+        settings: &Settings<'_>,
+        resources: &BarPaintResources<'_>,
+        radius: Option<f32>,
+        hover_overlay: bool,
+        motion: BarMotion,
+    ) -> Self {
+        let mode = match config.map_or("regular", |c| c.get_string("style", "regular")) {
+            "minimal" | "labels" => Mode::Minimal,
+            "focus_hint" => Mode::FocusHint,
+            "dots" => Mode::Dots,
+            "icons" => Mode::Icons,
+            _ => Mode::Regular,
+        };
+        let boolean = |key, default| config.map_or(default, |c| c.get_bool(key, default));
+        let number = |key, default| config.map_or(default, |c| c.get_double(key, default)) as f32;
+        let spec = |key, role| {
+            let fallback = ColorSpec::Role(role);
+            config.map_or(fallback, |c| {
+                c.get_color_spec(key, fallback).unwrap_or(fallback)
+            })
+        };
+        let monitors = config
+            .and_then(|c| c.find_setting("monitors"))
+            .and_then(|v| v.as_strings());
+        let hide_empty = boolean("hide_when_empty", !boolean("show_empty", true));
+        let labels = boolean("show_labels", mode != Mode::Dots && mode != Mode::Icons);
+        let occupied_only = boolean("labels_only_when_occupied", false);
+        let show_icons = boolean("show_icons", true);
+        let focused_only = boolean("focused_output_only", false);
+        let use_id = config.is_none_or(|c| c.get_string("label_source", "id") != "name");
+        let max_chars = number("max_label_chars", 1.0).max(0.0) as usize;
+        let active_ratio = number("active_pill_size", 2.2).clamp(0.25, 8.0);
+        let inactive_ratio = number("inactive_pill_size", 1.0).clamp(0.25, 8.0);
+        let scale = settings.scale;
+        let pill_scale = number("pill_scale", 1.0).clamp(0.1, 1.0);
+        let base = (Style::BASE_GLYPH_SIZE * scale * pill_scale)
+            .round()
+            .max(1.0);
+        let dot_size = (Style::SPACE_XS * scale).max((base * FOCUS_DOT_RATIO).round());
+        let icon_size = Style::BASE_GLYPH_SIZE * FOCUS_ICON_RATIO * scale * pill_scale;
+        let icon_gap = Style::SPACE_XS * scale;
+        let padding = if mode == Mode::Minimal {
+            icon_gap * 2.0
+        } else {
+            base * LABEL_PADDING_RATIO
+        };
+        let font_size = if mode == Mode::Minimal {
+            Style::FONT_SIZE_BODY
+        } else {
+            Style::FONT_SIZE_MINI
+        };
+        let separator = config
+            .map(|c| c.get_string("separator", ""))
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                settings.text(
+                    s,
+                    font_size,
+                    color(
+                        resources.palette,
+                        spec("separator_color", ColorRole::OnSurface),
+                    ),
+                )
+            });
+        let gap = separator
+            .as_ref()
+            .map_or(icon_gap, |text| 2.0 * icon_gap + axes.main(text.size));
+        let mut indicator = if mode == Mode::Minimal {
+            font_size * settings.font_scale
+        } else {
+            base
+        };
+        let active_color = spec("focused_color", ColorRole::Primary);
+        let active_ws_id = items.iter().find_map(|item| match item.kind {
+            WidgetSubItemKind::Workspace {
+                id, active: true, ..
+            } => Some(id),
+            _ => None,
+        });
+        let liquid_ws = motion.prev_workspace.is_some_and(|prev| {
+            Some(prev) != active_ws_id && (motion.workspace_progress - 1.0).abs() > 0.001
+        });
+        let ws_p = motion.workspace_progress.clamp(0.0, 1.0);
+        let mut cursor = 0.0;
+        let mut slots = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let WidgetSubItemKind::Workspace {
+                id,
+                active,
+                occupied,
+                urgent,
+                alerted,
+            } = item.kind
+            else {
+                continue;
+            };
+            let attention = urgent || alerted;
+            if hide_empty && !active && !occupied && !attention {
+                continue;
+            }
+            let monitor = snapshot
+                .workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .map_or("", |w| w.monitor.as_str());
+            if !monitor.is_empty() {
+                let selected = monitors.filter(|list| !list.is_empty()).map_or_else(
+                    || snapshot.monitor_name.is_empty() || monitor == snapshot.monitor_name,
+                    |list| list.iter().any(|name| name == "*" || name == monitor),
+                );
+                if !selected {
+                    continue;
+                }
+            }
+            let label = if use_id && id > 0 {
+                id.to_string()
+            } else if !item.label.is_empty() {
+                item.label.clone()
+            } else if use_id {
+                (index + 1).to_string()
+            } else {
+                id.to_string()
+            };
+            let label = if max_chars != 0 && !label.bytes().all(|b| b.is_ascii_digit()) {
+                label.chars().take(max_chars).collect()
+            } else {
+                label
+            };
+            let show_label = labels
+                && match mode {
+                    Mode::FocusHint => active,
+                    _ => !occupied_only || active || occupied,
+                };
+            let (inactive_fill, inactive_alpha) = if attention {
+                (spec("urgent_color", ColorRole::Error), 1.0)
+            } else if occupied {
+                (spec("occupied_color", ColorRole::Secondary), 1.0)
+            } else {
+                (
+                    spec("empty_color", ColorRole::Secondary),
+                    Style::DISABLED_ALPHA,
+                )
+            };
+            let (fill, alpha) = if active
+                && (!focused_only || monitor.is_empty() || monitor == snapshot.monitor_name)
+            {
+                (active_color, 1.0)
+            } else if attention && !active {
+                (spec("urgent_color", ColorRole::Error), 1.0)
+            } else if occupied || active {
+                (spec("occupied_color", ColorRole::Secondary), 1.0)
+            } else {
+                (
+                    spec("empty_color", ColorRole::Secondary),
+                    Style::DISABLED_ALPHA,
+                )
+            };
+            let text_color = if mode == Mode::Minimal && attention {
+                color(resources.palette, spec("urgent_color", ColorRole::Error))
+            } else if mode == Mode::Minimal {
+                color(resources.palette, fill).multiply_alpha(alpha)
+            } else {
+                readable(
+                    resources.palette,
+                    if attention {
+                        spec("urgent_color", ColorRole::Error)
+                    } else {
+                        fill
+                    },
+                )
+            };
+            let text = (show_label && !label.is_empty())
+                .then(|| settings.text(&label, font_size, text_color));
+            let show_icon =
+                show_icons && (mode == Mode::Icons || mode == Mode::FocusHint && active);
+            let icon_name = show_icon
+                .then(|| {
+                    item.icon.as_deref().or(if active {
+                        Some(snapshot.active_window_class.as_str())
+                    } else {
+                        None
+                    })
+                })
+                .flatten()
+                .filter(|name| !name.is_empty());
+            let icon = icon_name.and_then(|name| Icon::resolve(name, icon_size, resources));
+            let morph = if liquid_ws {
+                if active {
+                    ws_p
+                } else if motion.prev_workspace == Some(id) {
+                    1.0 - ws_p
+                } else {
+                    0.0
+                }
+            } else if active {
+                1.0
+            } else {
+                0.0
+            };
+            let dot = mode == Mode::Dots || (mode == Mode::FocusHint && !active && morph < 0.01);
+            let active_len = {
+                let text_main = text.as_ref().map_or(0.0, |text| {
+                    if axes.vertical && mode == Mode::FocusHint {
+                        text.size.1
+                    } else {
+                        text.extent
+                    }
+                });
+                let min = if mode == Mode::Minimal {
+                    base
+                } else {
+                    base * active_ratio
+                };
+                if text.is_some() || icon_name.is_some() {
+                    min.max(text_main + padding + icon_name.map_or(0.0, |_| icon_size + icon_gap))
+                } else {
+                    min
+                }
+            };
+            let inactive_len = if mode == Mode::Dots || mode == Mode::FocusHint {
+                dot_size
+            } else if mode == Mode::Minimal {
+                active_len
+            } else {
+                base * inactive_ratio
+            };
+            let (len, cross_len) = if liquid_ws && mode != Mode::Minimal && mode != Mode::Dots {
+                let l = inactive_len + (active_len - inactive_len) * morph;
+                let c = if mode == Mode::FocusHint {
+                    dot_size + (indicator - dot_size) * morph
+                } else {
+                    indicator
+                };
+                (l, c)
+            } else if dot {
+                (dot_size, dot_size)
+            } else {
+                let len = if active {
+                    active_len
+                } else {
+                    let text_main = text.as_ref().map_or(0.0, |text| {
+                        if axes.vertical && mode == Mode::FocusHint {
+                            text.size.1
+                        } else {
+                            text.extent
+                        }
+                    });
+                    let min = if mode == Mode::Minimal {
+                        base
+                    } else {
+                        base * inactive_ratio
+                    };
+                    if text.is_some() || icon_name.is_some() {
+                        min.max(
+                            text_main + padding + icon_name.map_or(0.0, |_| icon_size + icon_gap),
+                        )
+                    } else {
+                        min
+                    }
+                };
+                (len, indicator)
+            };
+            if mode == Mode::Minimal {
+                indicator = indicator.max(text.as_ref().map_or(0.0, |text| text.size.1));
+            }
+            if !slots.is_empty() {
+                cursor += gap;
+            }
+            slots.push(Slot {
+                item,
+                workspace_id: id,
+                active,
+                start: cursor,
+                len,
+                cross_len,
+                dot,
+                fill,
+                inactive_fill,
+                alpha,
+                inactive_alpha,
+                morph,
+                text,
+                icon,
+                text_color,
+                tooltip: (!item.tooltip.is_empty() && !(show_label && item.tooltip == label))
+                    .then(|| item.tooltip.clone()),
+            });
+            cursor += len;
+        }
+        if mode == Mode::Minimal {
+            indicator = (indicator + icon_gap).round();
+        }
+        let cross = indicator.max(separator.as_ref().map_or(0.0, |text| axes.cross(text.size)));
+        Self {
+            mode,
+            slots,
+            separator,
+            gap,
+            indicator,
+            icon_gap,
+            hover_color: boolean("change_color_on_hover", true),
+            hover_overlay,
+            radius,
+            size: axes.xy(cursor, cross),
+            active_color,
+            motion,
+        }
+    }
+
+    pub(super) fn size(&self) -> (f32, f32) {
+        self.size
+    }
+
+    pub(super) fn paint(
+        &self,
+        ops: &mut Vec<PaintOp>,
+        axes: Axes,
+        origin: Rect,
+        palette: &Palette,
+        hovered: Option<&str>,
+        foreground: ColorF,
+    ) -> Vec<(Rect, &WidgetSubItem, Option<String>)> {
+        let (main, cross) = axes.position(origin);
+        let middle = cross + axes.cross(self.size) * 0.5;
+        let prev_slot = self
+            .motion
+            .prev_workspace
+            .and_then(|id| self.slots.iter().find(|slot| slot.workspace_id == id));
+        let active_slot = self.slots.iter().find(|slot| slot.active);
+        let liquid_glide = self.mode != Mode::Minimal
+            && (self.motion.workspace_progress - 1.0).abs() > 0.001
+            && prev_slot.is_some()
+            && active_slot.is_some()
+            && prev_slot.map(|s| s.workspace_id) != active_slot.map(|s| s.workspace_id);
+        let mut hits = Vec::with_capacity(self.slots.len());
+        for (index, slot) in self.slots.iter().enumerate() {
+            let is_hovered = self.hover_color && hovered == Some(slot.item.id.as_str());
+            let rect = axes.rect(
+                main + slot.start.round(),
+                middle - self.indicator * 0.5,
+                slot.len,
+                self.indicator,
+            );
+            let fill_rect = if slot.dot {
+                axes.rect(
+                    main + slot.start.round(),
+                    middle - slot.len * 0.5,
+                    slot.len,
+                    slot.len,
+                )
+            } else if liquid_glide {
+                axes.rect(
+                    main + slot.start,
+                    middle - slot.cross_len * 0.5,
+                    slot.len,
+                    slot.cross_len,
+                )
+            } else {
+                rect
+            };
+            let radius = if slot.dot {
+                slot.len * 0.5
+            } else {
+                self.radius.unwrap_or(f32::INFINITY)
+            };
+            if self.mode != Mode::Minimal {
+                let fill = if is_hovered {
+                    color(palette, ColorSpec::Role(ColorRole::Hover))
+                } else if liquid_glide {
+                    let base_c =
+                        color(palette, slot.inactive_fill).multiply_alpha(slot.inactive_alpha);
+                    let active_c = color(palette, slot.fill).multiply_alpha(slot.alpha);
+                    base_c.lerp_srgb(active_c, (slot.morph * 0.35).clamp(0.0, 1.0))
+                } else {
+                    color(palette, slot.fill).multiply_alpha(slot.alpha)
+                };
+                pill(ops, fill_rect, radius, fill, None);
+            }
+            if index > 0 {
+                if let Some(separator) = &self.separator {
+                    let bound =
+                        axes.centered(main + slot.start - self.gap * 0.5, middle, separator.size);
+                    separator.paint(ops, bound, None);
+                }
+            }
+            let gap = if slot.text.is_some() && slot.icon.is_some() {
+                self.icon_gap
+            } else {
+                0.0
+            };
+            let text_len = slot.text.as_ref().map_or(0.0, |text| axes.main(text.size));
+            let icon_len = slot.icon.as_ref().map_or(0.0, |icon| icon.size());
+            let mut cursor =
+                main + slot.start.round() + (slot.len - text_len - gap - icon_len) * 0.5;
+            if slot.text.is_some() || slot.icon.is_some() {
+                ops.push(PaintOp::PushClip {
+                    rect: render_rect(rect),
+                    radius: 0.0,
+                });
+            }
+            if let Some(text) = &slot.text {
+                let override_color = is_hovered.then(|| {
+                    color(
+                        palette,
+                        ColorSpec::Role(if self.mode == Mode::Minimal {
+                            ColorRole::Hover
+                        } else {
+                            ColorRole::OnHover
+                        }),
+                    )
+                });
+                let bound = axes.centered(cursor + text_len * 0.5, middle, text.size);
+                text.paint(ops, bound, override_color.or(Some(slot.text_color)));
+                cursor += text_len + gap;
+            }
+            if let Some(icon) = &slot.icon {
+                let bound = axes.centered(cursor + icon_len * 0.5, middle, (icon_len, icon_len));
+                glyph_op(ops, icon, bound, slot.text_color);
+            }
+            if slot.text.is_some() || slot.icon.is_some() {
+                ops.push(PaintOp::PopClip);
+            }
+            if self.mode == Mode::Minimal && is_hovered && self.hover_overlay {
+                pill(
+                    ops,
+                    rect,
+                    radius,
+                    foreground.with_alpha(BAR_HOVER_ALPHA),
+                    None,
+                );
+            }
+            hits.push((rect, slot.item, slot.tooltip.clone()));
+        }
+        if liquid_glide {
+            if let (Some(prev), Some(curr)) = (prev_slot, active_slot) {
+                let p = self.motion.workspace_progress;
+                let p_unit = p.clamp(0.0, 1.0);
+                let c0 = main + prev.start + prev.len * 0.5;
+                let c1 = main + curr.start + curr.len * 0.5;
+                let cx = c0 + (c1 - c0) * p;
+                let flight = (p_unit * std::f32::consts::PI).sin();
+                let dist = (c1 - c0).abs();
+                let target_len = curr.len.max(prev.len).max(self.indicator);
+                let stretch = (dist * 0.36).min(target_len * 0.85) * flight;
+                let pill_len = target_len + stretch;
+                let pill_cross = self.indicator * (1.0 - 0.14 * flight);
+                let min_edge = main;
+                let max_edge = main + axes.main(self.size);
+                let left = (cx - pill_len * 0.5).clamp(min_edge - 4.0, max_edge - pill_len + 4.0);
+                let liquid_rect = axes.rect(left, middle - pill_cross * 0.5, pill_len, pill_cross);
+                let radius = self.radius.unwrap_or(f32::INFINITY);
+                let primary = color(palette, self.active_color);
+                pill(ops, liquid_rect, radius, primary, None);
+            }
+        }
+        hits
+    }
+}
+
+fn readable(palette: &Palette, fill: ColorSpec) -> ColorF {
+    let role = match fill {
+        ColorSpec::Role(role) => match role {
+            ColorRole::Primary => ColorRole::OnPrimary,
+            ColorRole::PrimaryContainer => ColorRole::OnPrimaryContainer,
+            ColorRole::Secondary => ColorRole::OnSecondary,
+            ColorRole::SecondaryContainer => ColorRole::OnSecondaryContainer,
+            ColorRole::Tertiary => ColorRole::OnTertiary,
+            ColorRole::TertiaryContainer => ColorRole::OnTertiaryContainer,
+            ColorRole::Error => ColorRole::OnError,
+            ColorRole::ErrorContainer => ColorRole::OnErrorContainer,
+            _ => ColorRole::OnSurface,
+        },
+        ColorSpec::Fixed(_) => {
+            let ColorF { r, g, b, .. } = color(palette, fill);
+            return if 0.2126 * r + 0.7152 * g + 0.0722 * b >= 0.5 {
+                ColorF::black()
+            } else {
+                ColorF::white()
+            };
+        }
+    };
+    color(palette, ColorSpec::Role(role))
+}

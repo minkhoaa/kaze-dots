@@ -1,0 +1,17 @@
+#![deny(clippy::unwrap_used)]
+
+pub mod animation;
+pub mod backend;
+pub mod codecs;
+pub mod core;
+pub mod icons;
+pub mod scene;
+pub mod text;
+
+pub use backend::paint_scene::{render_paint_scene, with_exact_text};
+pub use backend::{RenderError, SoftwareRenderer};
+pub use codecs::{load_icon_texture, load_scaled_image_texture};
+pub use core::{Color, DamageRegion, Point, Rect, Size};
+pub use icons::{draw_icon_pixmap, has_icon_glyph, rasterize_icon_mask, KAZE_MARK_SVG};
+pub use scene::graph::{NodeId, NodeKind, PaintOp, PaintScene, SceneGraph};
+pub use scene::{FramePixmap, RenderCommand, Scene, SurfaceTransition};

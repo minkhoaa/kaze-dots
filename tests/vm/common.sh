@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Shared host-side plumbing; callers use strict mode and own all launched VMs.
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DEFAULT_KAZE_SHELL_BIN="$REPO_DIR/kaze-shell/target/release/kaze-shell"
 VMDIR="${KAZE_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/shell-bench-vm}"
 
 ssh_guest() {
@@ -108,6 +109,7 @@ in_session() { ssh_guest "\$HOME/kaze-dots/tests/vm/in_session.sh" "$@"; }
 qmp() { python3 "$REPO_DIR/tests/vm/input.py" "$VMDIR/qmp.sock" "$@"; }
 
 stage_guest() {
+    local shell_bin=${KAZE_SHELL_BIN-$DEFAULT_KAZE_SHELL_BIN}
     # Avoid drawing with files being replaced and never mutate the backing image.
     ssh_guest 'bash -s' <<'GUEST'
 set -euo pipefail
@@ -125,15 +127,26 @@ GUEST
     {
         git -C "$REPO_DIR" ls-files --cached --others --exclude-standard --deduplicate -z "$@" |
             while IFS= read -r -d '' file; do
+                if [[ "$shell_bin" != "$DEFAULT_KAZE_SHELL_BIN" && "$REPO_DIR/$file" == "$DEFAULT_KAZE_SHELL_BIN" ]]; then
+                    continue
+                fi
                 if [[ -e "$REPO_DIR/$file" || -L "$REPO_DIR/$file" ]]; then
                     printf '%s\0' "$file"
                 fi
             done || return
-        if [[ -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]]; then
+        if [[ "$shell_bin" == "$DEFAULT_KAZE_SHELL_BIN" && -x "$shell_bin" ]]; then
             printf '%s\0' kaze-shell/target/release/kaze-shell
         fi
     } | tar -C "$REPO_DIR" --null --no-recursion -czf - -T - |
-        ssh_guest 'tar xzf - -C ~/kaze-dots'
+        ssh_guest 'tar xzf - -C ~/kaze-dots' || return
+    if [[ "$shell_bin" != "$DEFAULT_KAZE_SHELL_BIN" ]]; then
+        ssh_guest 'set -e
+            dest=~/kaze-dots/kaze-shell/target/release/kaze-shell
+            mkdir -p "${dest%/*}"
+            rm -f "$dest"
+            cat > "$dest"
+            chmod +x "$dest"' < "$shell_bin"
+    fi
 }
 
 make_overlay() {

@@ -1,0 +1,584 @@
+use crate::widget::{
+    resolve_common_options, BarSnapshot, BarWidget, CommonWidgetOptions, WidgetView,
+};
+use crate::widget_action::{find_action_table, WidgetActionBindings, WidgetActionInputs};
+use crate::widget_gesture::{
+    builtin_gesture_defaults, widget_type_gesture_defaults, widget_type_reserved_gestures,
+};
+use kaze_config::color_spec::{ColorRole, ColorSpec};
+use kaze_config::config_types::{BarConfig, WidgetConfig};
+
+struct SystemWidget {
+    name: String,
+    kind: String,
+    options: CommonWidgetOptions,
+    bindings: WidgetActionBindings,
+    setting: SystemSettings,
+}
+
+struct SystemSettings {
+    format: String,
+    show_seconds: bool,
+    show_date: bool,
+    stat: String,
+    warning: f64,
+    critical: f64,
+    device: String,
+    show_percentage: bool,
+    show_ssid: bool,
+    hide_when_off: bool,
+    always_show: bool,
+}
+
+impl BarWidget for SystemWidget {
+    fn config_name(&self) -> &str {
+        &self.name
+    }
+
+    fn widget_type(&self) -> &str {
+        &self.kind
+    }
+
+    fn options(&self) -> &CommonWidgetOptions {
+        &self.options
+    }
+
+    fn bindings(&self) -> &WidgetActionBindings {
+        &self.bindings
+    }
+
+    fn view(&self, s: &BarSnapshot) -> WidgetView {
+        let mut v = WidgetView {
+            visible: true,
+            ..WidgetView::default()
+        };
+        match self.kind.as_str() {
+            "clock" => {
+                v.label = Some(if self.setting.show_date {
+                    format!("{} {}", s.clock, s.date)
+                } else {
+                    s.clock.clone()
+                });
+                v.tooltip = s.date.clone();
+                v.wants_second_ticks =
+                    self.setting.show_seconds || self.setting.format.contains("%S");
+            }
+            "sysmon" => {
+                let (value, icon, measured) = match self.setting.stat.as_str() {
+                    "ram" | "mem" => (
+                        format!("{:.0}%", s.ram_percent),
+                        "memory",
+                        Some(s.ram_percent),
+                    ),
+                    "temp" => (
+                        s.temp_celsius
+                            .map(|x| format!("{x:.0} C"))
+                            .unwrap_or_default(),
+                        "thermometer",
+                        None,
+                    ),
+                    "disk" => (
+                        format!("{:.0}%", s.disk_percent),
+                        "hard-drive",
+                        Some(s.disk_percent),
+                    ),
+                    "gpu" => (
+                        s.gpu_percent
+                            .map(|x| format!("{x:.0}%"))
+                            .unwrap_or_default(),
+                        "cpu",
+                        s.gpu_percent,
+                    ),
+                    "net" => (
+                        format!("{:.0}/{:.0} KB/s", s.net_rx_kbps, s.net_tx_kbps),
+                        "wifi-high",
+                        None,
+                    ),
+                    _ => (format!("{:.0}%", s.cpu_percent), "cpu", Some(s.cpu_percent)),
+                };
+                if let Some(amount) = measured {
+                    if amount >= self.setting.critical as f32 {
+                        v.urgent = true;
+                        v.accent_override = Some(ColorSpec::Role(ColorRole::Error));
+                    } else if amount >= self.setting.warning as f32 {
+                        v.accent_override = Some(ColorSpec::Role(ColorRole::Tertiary));
+                    }
+                }
+                v.icon = Some(icon.into());
+                v.label = Some(self.options.custom_label.clone().unwrap_or(value));
+                v.tooltip = self.setting.stat.clone();
+            }
+            "volume" => {
+                let input = self.setting.device == "input";
+                let (pct, muted) = if input {
+                    (s.mic_percent, s.mic_muted)
+                } else {
+                    (s.volume_percent, s.volume_muted)
+                };
+                v.icon = Some(
+                    if muted || pct == 0 {
+                        if input {
+                            "mic-off"
+                        } else {
+                            "volume-mute"
+                        }
+                    } else if input {
+                        "mic"
+                    } else if pct >= 67 {
+                        "volume-high"
+                    } else if pct >= 34 {
+                        "volume-medium"
+                    } else {
+                        "volume-low"
+                    }
+                    .into(),
+                );
+                v.label = self.setting.show_percentage.then(|| format!("{pct}%"));
+                v.tooltip = format!("{} {}%", if input { "Input" } else { "Output" }, pct);
+            }
+            "brightness" => {
+                if let Some(pct) = s.brightness_percent {
+                    v.icon = Some(
+                        if pct < 35 {
+                            "brightness-low"
+                        } else if pct < 70 {
+                            "brightness-medium"
+                        } else {
+                            "brightness-high"
+                        }
+                        .into(),
+                    );
+                    v.label = self.setting.show_percentage.then(|| format!("{pct}%"));
+                    v.tooltip = format!("{pct}%");
+                } else {
+                    v.visible = false;
+                }
+            }
+            "battery" => {
+                if let Some(pct) = s.battery_percent {
+                    let charging = s.battery_charging || s.battery_plugged;
+                    v.icon = Some(
+                        if charging {
+                            "battery-charging"
+                        } else if pct <= 15 {
+                            "battery-critical"
+                        } else if pct < 35 {
+                            "battery-low"
+                        } else if pct < 60 {
+                            "battery-medium"
+                        } else if pct < 85 {
+                            "battery-high"
+                        } else {
+                            "battery-full"
+                        }
+                        .into(),
+                    );
+                    v.label = Some(format!("{pct}%"));
+                    v.urgent = !charging && pct <= 15;
+                    if v.urgent {
+                        v.accent_override = Some(ColorSpec::Role(ColorRole::Error));
+                    }
+                    v.tooltip = if s.battery_time_remaining.is_empty() {
+                        format!("{pct}%")
+                    } else {
+                        format!("{pct}% - {}", s.battery_time_remaining)
+                    };
+                } else {
+                    v.visible = false;
+                }
+            }
+            "power_profile" => {
+                if s.power_profile.is_empty() {
+                    v.visible = false;
+                } else {
+                    let (icon, label) = match s.power_profile.as_str() {
+                        "power-saver" => ("power-saver", "Power Saver"),
+                        "performance" => ("power-performance", "Performance"),
+                        _ => ("power-balanced", "Balanced"),
+                    };
+                    v.icon = Some(icon.into());
+                    v.label = Some(label.into());
+                    v.tooltip = label.into();
+                }
+            }
+            "network" => {
+                v.icon = Some(
+                    if !s.network_connected {
+                        "wifi-off"
+                    } else if s.network_kind == "ethernet" {
+                        "ethernet"
+                    } else if s.network_signal >= 67 {
+                        "wifi-high"
+                    } else if s.network_signal >= 34 {
+                        "wifi-medium"
+                    } else {
+                        "wifi-low"
+                    }
+                    .into(),
+                );
+                if s.network_connected && self.setting.show_ssid {
+                    v.label = Some(if s.network_kind == "ethernet" {
+                        "Ethernet".into()
+                    } else {
+                        s.network_ssid.clone()
+                    });
+                } else if !s.network_connected {
+                    v.label = Some("Disconnected".into());
+                }
+                if s.network_vpn {
+                    v.badge = Some("VPN".into());
+                }
+                v.tooltip = if s.network_vpn {
+                    format!("{} VPN", s.network_status)
+                } else {
+                    s.network_status.clone()
+                };
+            }
+            "bluetooth" => {
+                let adapter_present =
+                    s.bluetooth_adapter_present || s.bluetooth_powered || s.bluetooth_connected;
+                v.visible = adapter_present && (!self.setting.hide_when_off || s.bluetooth_powered);
+                v.icon = Some(
+                    if !s.bluetooth_powered {
+                        "bluetooth-off"
+                    } else if s.bluetooth_connected {
+                        "bluetooth-connected"
+                    } else {
+                        "bluetooth"
+                    }
+                    .into(),
+                );
+                if s.bluetooth_connected {
+                    v.label = Some(if s.bluetooth_device_name.is_empty() {
+                        format!("{}", s.bluetooth_connected_count)
+                    } else {
+                        s.bluetooth_device_name.clone()
+                    });
+                }
+                v.tooltip = format!("{} connected", s.bluetooth_connected_count);
+            }
+            "privacy" => {
+                v.visible = s.privacy_mic || s.privacy_camera || s.privacy_screen;
+                v.urgent = v.visible;
+                if v.urgent {
+                    v.accent_override = Some(ColorSpec::Role(ColorRole::Error));
+                }
+                v.icon = Some("shield-alert".into());
+                v.label = Some(
+                    [
+                        ("Microphone", s.privacy_mic),
+                        ("Camera", s.privacy_camera),
+                        ("Screen", s.privacy_screen),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, active)| active.then_some(label))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                );
+                v.tooltip = v.label.clone().unwrap_or_default();
+            }
+            "weather" => {
+                if let Some(temp) = &s.weather_temp {
+                    v.icon = Some(if s.weather_icon.is_empty() {
+                        "weather-clear".into()
+                    } else {
+                        s.weather_icon.clone()
+                    });
+                    v.label = Some(temp.clone());
+                    v.tooltip = s.weather_desc.clone();
+                } else {
+                    v.visible = false;
+                }
+            }
+            "keyboard_layout" => {
+                v.visible = !s.keyboard_layout.is_empty();
+                v.icon = Some("keyboard".into());
+                v.label = Some(
+                    s.keyboard_layout
+                        .chars()
+                        .take(3)
+                        .collect::<String>()
+                        .to_uppercase(),
+                );
+                v.tooltip = s.keyboard_layout.clone();
+            }
+            "lock_keys" => {
+                let active = [
+                    ("CAPS", s.caps_lock),
+                    ("NUM", s.num_lock),
+                    ("SCRL", s.scroll_lock),
+                ]
+                .into_iter()
+                .filter_map(|(label, on)| on.then_some(label))
+                .collect::<Vec<_>>();
+                v.visible = self.setting.always_show || !active.is_empty();
+                v.icon = Some("lock".into());
+                v.label = Some(active.join(" "));
+                v.tooltip = v.label.clone().unwrap_or_default();
+            }
+            "debug_indicator" => {
+                v.icon = Some("bug".into());
+                v.label = Some("DEBUG".into());
+            }
+            "test" => {
+                v.icon = Some("flask".into());
+                v.label = Some("TEST".into());
+            }
+            _ => return WidgetView::default(),
+        }
+        if !self.options.show_icon {
+            v.icon = None;
+        }
+        if !self.options.show_label {
+            v.label = None;
+        }
+        v
+    }
+}
+
+pub fn create_system_widget(
+    name: &str,
+    widget_type: &str,
+    bar: &BarConfig,
+    config: Option<&WidgetConfig>,
+) -> Option<Box<dyn BarWidget>> {
+    if !matches!(
+        widget_type,
+        "clock"
+            | "sysmon"
+            | "volume"
+            | "brightness"
+            | "battery"
+            | "power_profile"
+            | "network"
+            | "bluetooth"
+            | "privacy"
+            | "weather"
+            | "keyboard_layout"
+            | "lock_keys"
+            | "debug_indicator"
+            | "test"
+    ) {
+        return None;
+    }
+    let string = |key, fallback| {
+        config
+            .map(|c| c.get_string(key, fallback))
+            .unwrap_or(fallback)
+    };
+    let boolean = |key, fallback| {
+        config
+            .map(|c| c.get_bool(key, fallback))
+            .unwrap_or(fallback)
+    };
+    let number = |key, fallback| {
+        config
+            .map(|c| c.get_double(key, fallback))
+            .unwrap_or(fallback)
+    };
+    let options = resolve_common_options(bar, config);
+    let bindings = WidgetActionBindings::resolve(WidgetActionInputs {
+        widget_type,
+        widget_config: config,
+        builtin_defaults: builtin_gesture_defaults(),
+        widget_defaults: widget_type_gesture_defaults(widget_type, config),
+        bar_actions: Some(&bar.actions),
+        widget_actions: find_action_table(config),
+        reserved: widget_type_reserved_gestures(widget_type),
+    });
+    Some(Box::new(SystemWidget {
+        name: name.into(),
+        kind: widget_type.into(),
+        options,
+        bindings,
+        setting: SystemSettings {
+            format: string("format", "%H:%M").into(),
+            show_seconds: boolean("show_seconds", false),
+            show_date: boolean("show_date", false),
+            stat: string("stat", "cpu").into(),
+            warning: number("warning_threshold", 80.0),
+            critical: number("critical_threshold", 90.0),
+            device: string("device", "output").into(),
+            show_percentage: boolean("show_percentage", true),
+            show_ssid: boolean("show_ssid", true),
+            hide_when_off: boolean("hide_when_off", false),
+            always_show: boolean("always_show", false),
+        },
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+
+    fn widget(kind: &str, config: Option<&WidgetConfig>) -> Box<dyn BarWidget> {
+        create_system_widget(kind, kind, &BarConfig::default(), config)
+            .unwrap_or_else(|| panic!("missing widget: {kind}"))
+    }
+
+    fn config(values: &[(&str, WidgetSettingValue)]) -> WidgetConfig {
+        let mut config = WidgetConfig::default();
+        for (key, value) in values {
+            config.settings.insert((*key).into(), value.clone());
+        }
+        config
+    }
+
+    #[test]
+    fn system_widgets_cover_populated_snapshots_and_visibility() {
+        let mut snapshot = BarSnapshot {
+            clock: "12:34:56".into(),
+            date: "Monday, January 1, 2024".into(),
+            cpu_percent: 95.0,
+            ram_percent: 45.0,
+            temp_celsius: Some(62.0),
+            disk_percent: 50.0,
+            gpu_percent: Some(71.0),
+            net_rx_kbps: 10.0,
+            net_tx_kbps: 20.0,
+            volume_percent: 50,
+            mic_percent: 25,
+            brightness_percent: Some(70),
+            battery_percent: Some(8),
+            battery_time_remaining: "1h 20m".into(),
+            power_profile: "performance".into(),
+            network_connected: true,
+            network_kind: "wifi".into(),
+            network_ssid: "Kaze".into(),
+            network_signal: 80,
+            network_vpn: true,
+            network_status: "Connected to Kaze".into(),
+            bluetooth_powered: true,
+            bluetooth_connected: true,
+            bluetooth_connected_count: 2,
+            bluetooth_device_name: "Headphones".into(),
+            keyboard_layout: "us".into(),
+            caps_lock: true,
+            weather_temp: Some("20 C".into()),
+            weather_icon: "weather-cloud".into(),
+            weather_desc: "Cloudy".into(),
+            privacy_mic: true,
+            ..BarSnapshot::default()
+        };
+        for kind in [
+            "clock",
+            "sysmon",
+            "volume",
+            "brightness",
+            "battery",
+            "power_profile",
+            "network",
+            "bluetooth",
+            "privacy",
+            "weather",
+            "keyboard_layout",
+            "lock_keys",
+            "debug_indicator",
+            "test",
+        ] {
+            assert_eq!(widget(kind, None).widget_type(), kind);
+            assert!(widget(kind, None).view(&snapshot).visible, "{kind}");
+        }
+        assert!(
+            widget(
+                "clock",
+                Some(&config(&[("show_seconds", WidgetSettingValue::Bool(true))]))
+            )
+            .view(&snapshot)
+            .wants_second_ticks
+        );
+        assert!(
+            widget(
+                "clock",
+                Some(&config(&[(
+                    "format",
+                    WidgetSettingValue::String("%H:%M:%S".into())
+                )]))
+            )
+            .view(&snapshot)
+            .wants_second_ticks
+        );
+        assert!(
+            !widget(
+                "clock",
+                Some(&config(&[(
+                    "format",
+                    WidgetSettingValue::String("%H:%M".into())
+                )]))
+            )
+            .view(&snapshot)
+            .wants_second_ticks
+        );
+        assert!(widget("sysmon", None).view(&snapshot).urgent);
+        assert_eq!(
+            widget("sysmon", None).view(&snapshot).accent_override,
+            Some(ColorSpec::Role(ColorRole::Error))
+        );
+        assert_eq!(
+            widget("volume", None).view(&snapshot).icon.as_deref(),
+            Some("volume-medium")
+        );
+        assert_eq!(
+            widget(
+                "volume",
+                Some(&config(&[(
+                    "device",
+                    WidgetSettingValue::String("input".into())
+                )]))
+            )
+            .view(&snapshot)
+            .icon
+            .as_deref(),
+            Some("mic")
+        );
+        assert!(widget("brightness", None).view(&snapshot).label.is_some());
+        assert!(widget("battery", None).view(&snapshot).urgent);
+        assert!(widget("battery", None)
+            .view(&snapshot)
+            .tooltip
+            .contains("1h 20m"));
+        assert_eq!(
+            widget("network", None).view(&snapshot).badge.as_deref(),
+            Some("VPN")
+        );
+        assert_eq!(
+            widget("bluetooth", None).view(&snapshot).label.as_deref(),
+            Some("Headphones")
+        );
+        assert_eq!(
+            widget("privacy", None).view(&snapshot).label.as_deref(),
+            Some("Microphone")
+        );
+        assert_eq!(widget("weather", None).view(&snapshot).tooltip, "Cloudy");
+        assert_eq!(
+            widget("keyboard_layout", None)
+                .view(&snapshot)
+                .label
+                .as_deref(),
+            Some("US")
+        );
+        assert_eq!(
+            widget("lock_keys", None).view(&snapshot).label.as_deref(),
+            Some("CAPS")
+        );
+        assert!(widget("debug_indicator", None)
+            .view(&snapshot)
+            .label
+            .is_some());
+        assert!(widget("test", None).view(&snapshot).label.is_some());
+
+        snapshot.brightness_percent = None;
+        snapshot.battery_percent = None;
+        snapshot.weather_temp = None;
+        snapshot.keyboard_layout.clear();
+        snapshot.caps_lock = false;
+        snapshot.privacy_mic = false;
+        assert!(!widget("brightness", None).view(&snapshot).visible);
+        assert!(!widget("battery", None).view(&snapshot).visible);
+        assert!(!widget("weather", None).view(&snapshot).visible);
+        assert!(!widget("keyboard_layout", None).view(&snapshot).visible);
+        assert!(!widget("lock_keys", None).view(&snapshot).visible);
+        assert!(!widget("privacy", None).view(&snapshot).visible);
+    }
+}

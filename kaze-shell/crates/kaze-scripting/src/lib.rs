@@ -1,0 +1,34 @@
+#![deny(clippy::unwrap_used)]
+
+pub mod luau_host;
+pub mod plugin_api;
+pub mod plugin_bindings;
+pub mod plugin_catalog;
+pub mod plugin_file_cache;
+pub mod plugin_git;
+pub mod plugin_i18n;
+pub mod plugin_id;
+pub mod plugin_ipc;
+pub mod plugin_layer_config;
+pub mod plugin_lint;
+pub mod plugin_manager;
+pub mod plugin_manifest;
+pub mod plugin_manifest_table;
+pub mod plugin_panel_shell;
+pub mod plugin_recommendations;
+pub mod plugin_registry;
+pub mod plugin_runtime_context;
+pub mod plugin_script_watcher;
+pub mod plugin_service_host;
+pub mod plugin_source_locks;
+pub mod plugin_source_paths;
+pub mod plugin_state_store;
+pub mod script_api_context;
+pub mod script_arg;
+pub mod script_io_pool;
+pub mod script_runtime;
+pub mod script_runtime_types;
+pub mod script_worker_pool;
+pub mod ui;
+pub mod ui_handler_table;
+pub mod ui_prelude;

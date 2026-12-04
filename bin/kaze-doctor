@@ -521,6 +521,27 @@ else
         else
             report_fail("systemd-env: mismatch: " .. table.concat(mismatches, "; "))
         end
+
+        local uwsm_active = (os.getenv("UWSM_FINALIZE_VARNAMES") or "") ~= ""
+            or (os.getenv("UWSM_ID") or "") ~= ""
+        local failed_uwsm = {}
+        for _, unit in ipairs({ "wayland-wm-app-daemon.service", "uwsm-app-daemon.service" }) do
+            local is_failed = os.execute("systemctl --user is-failed --quiet " .. fs.shell_quote(unit) .. " >/dev/null 2>&1")
+            if is_failed == true or is_failed == 0 then
+                failed_uwsm[#failed_uwsm + 1] = unit
+            end
+        end
+        if uwsm_active then
+            if sys_env.HYPRLAND_NO_SD_VARS == "1" then
+                report_warn("uwsm: HYPRLAND_NO_SD_VARS=1 is exported inside an active UWSM session")
+            elseif #failed_uwsm > 0 then
+                report_warn("uwsm: failed app daemon unit(s): " .. table.concat(failed_uwsm, ", "))
+            else
+                report_ok("uwsm: UWSM-managed session active with healthy app daemon")
+            end
+        elseif #failed_uwsm > 0 then
+            report_warn("uwsm: failed UWSM unit(s) detected outside UWSM session: " .. table.concat(failed_uwsm, ", "))
+        end
     end
 
     local act_out = fs.capture("busctl --user --activatable 2>/dev/null")
@@ -699,6 +720,29 @@ else
         else
             report_fail("daemons: PID count mismatch: " .. table.concat(daemon_issues, ", "))
         end
+    end
+end
+
+local uwsm_session = (os.getenv("UWSM_FINALIZE_VARNAMES") or "") ~= ""
+    or (os.getenv("UWSM_ID") or "") ~= ""
+if not uwsm_session then
+    local apps_dir = fs.data_dir() .. "/applications"
+    local scan = fs.capture(
+        "for f in " .. fs.shell_quote(apps_dir) .. "/*.desktop; do "
+            .. "[ -f \"$f\" ] && printf '%s\\n' \"$f\"; "
+            .. "done; true"
+    ) or ""
+    local uwsm_entries = {}
+    for line in scan:gmatch("[^\r\n]+") do
+        if line ~= "" then
+            local content = fs.read_file(line)
+            if content and content:find("uwsm%-app") then
+                uwsm_entries[#uwsm_entries + 1] = line
+            end
+        end
+    end
+    if #uwsm_entries > 0 then
+        report_warn("uwsm: user desktop entry calls uwsm-app outside UWSM session: " .. table.concat(uwsm_entries, ", "))
     end
 end
 

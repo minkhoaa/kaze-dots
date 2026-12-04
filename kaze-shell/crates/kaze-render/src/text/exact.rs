@@ -1,0 +1,824 @@
+use cosmic_text::{
+    Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics, Shaping,
+    Style, SwashCache, Weight, Wrap,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FontKey {
+    pub size_q: u32,
+    pub scale_q: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FontMetrics {
+    pub ascent: f32,
+    pub descent: f32,
+    pub logical_height: f32,
+    pub cap_height: f32,
+    pub cap_top: f32,
+    pub cap_bottom: f32,
+}
+
+pub fn is_single_pua_scalar(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    let value = u32::from(ch);
+    (chars.next().is_none()
+        && ((0xe000..=0xf8ff).contains(&value)
+            || (0xf0000..=0xffffd).contains(&value)
+            || (0x100000..=0x10fffd).contains(&value)))
+    .then_some(ch)
+}
+
+#[derive(Clone, Debug)]
+pub struct TextSpec {
+    pub text: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub italic: bool,
+    pub scale: f32,
+    pub max_width: Option<f32>,
+    pub max_lines: u32,
+    pub wrap: bool,
+    pub word_wrap: bool,
+    pub ellipsis: bool,
+    pub single_pua_ink_center: bool,
+}
+
+impl Default for TextSpec {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            font_family: String::new(),
+            font_size: 14.0,
+            font_weight: 400,
+            italic: false,
+            scale: 1.0,
+            max_width: None,
+            max_lines: 0,
+            wrap: false,
+            word_wrap: true,
+            ellipsis: false,
+            single_pua_ink_center: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeasuredText {
+    pub width: f32,
+    pub height: f32,
+    pub logical_height: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub cap_height: f32,
+    pub ink_left: f32,
+    pub ink_top: f32,
+    pub ink_width: f32,
+    pub ink_height: f32,
+    pub line_count: usize,
+    pub is_single_pua: bool,
+}
+
+pub fn cap_centered_baseline(box_height: f32, cap_height: f32, fallback_ascent: f32) -> f32 {
+    if cap_height > 0.0 {
+        (box_height + cap_height) * 0.5
+    } else {
+        fallback_ascent
+    }
+}
+
+pub fn single_pua_layout(box_w: f32, _box_h: f32, m: &MeasuredText) -> (f32, f32, f32) {
+    let resolved_box_h = m.logical_height.max(m.ink_height).round();
+    let baseline = -m.ink_top + (resolved_box_h - m.ink_height) * 0.5;
+    let x = (box_w - m.ink_width) * 0.5 - m.ink_left;
+    (x, baseline, resolved_box_h)
+}
+
+pub fn glyph_ink_origin(
+    box_w: f32,
+    box_h: f32,
+    ink_l: f32,
+    ink_t: f32,
+    ink_r: f32,
+    ink_b: f32,
+) -> (f32, f32) {
+    (
+        box_w * 0.5 - (ink_l + ink_r) * 0.5,
+        box_h * 0.5 - (ink_t + ink_b) * 0.5,
+    )
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RasterizedRun {
+    pub width: u32,
+    pub height: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub is_rgba: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct InkBounds {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl InkBounds {
+    fn center_offset(self, width: f32, height: f32) -> (f32, f32) {
+        glyph_ink_origin(
+            width,
+            height,
+            self.left as f32,
+            self.top as f32,
+            self.right as f32,
+            self.bottom as f32,
+        )
+    }
+
+    fn include(&mut self, x: i32, y: i32) {
+        self.left = self.left.min(x);
+        self.top = self.top.min(y);
+        self.right = self.right.max(x + 1);
+        self.bottom = self.bottom.max(y + 1);
+    }
+
+    fn at(x: i32, y: i32) -> Self {
+        Self {
+            left: x,
+            top: y,
+            right: x + 1,
+            bottom: y + 1,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SystemFont {
+    family: String,
+    size_px: Option<f32>,
+}
+
+impl SystemFont {
+    fn read() -> Self {
+        let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+        config_dir.map_or_else(Self::default, |dir| Self::read_from(&dir))
+    }
+
+    fn read_from(config_dir: &Path) -> Self {
+        ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"]
+            .into_iter()
+            .filter_map(|name| std::fs::read_to_string(config_dir.join(name)).ok())
+            .find_map(|ini| Self::from_gtk_ini(&ini))
+            .unwrap_or_default()
+    }
+
+    fn from_gtk_ini(ini: &str) -> Option<Self> {
+        let mut settings = false;
+        let mut value = None;
+        for line in ini.lines().map(str::trim) {
+            if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                settings = section == "Settings";
+            } else if let Some((_, name)) = line
+                .split_once('=')
+                .filter(|(key, _)| settings && key.trim() == "gtk-font-name")
+            {
+                value = Some(name.trim());
+            }
+        }
+        let name = value?;
+        let name = name.split(['#', ';']).next().unwrap_or(name).trim();
+        let name = name
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| name.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(name)
+            .trim();
+        if name.is_empty() {
+            return None;
+        }
+        let (raw_family, size_px) = name
+            .rsplit_once(char::is_whitespace)
+            .and_then(|(family, size)| {
+                let (size, factor) = size
+                    .strip_suffix("px")
+                    .map_or((size, 96.0 / 72.0), |px| (px, 1.0));
+                let px = size.parse::<f32>().ok()? * factor;
+                (px.is_finite() && px > 0.0)
+                    .then_some((family.trim_end(), Some(px.clamp(6.0, 96.0))))
+            })
+            .unwrap_or((name, None));
+        let family = strip_pango_style_tokens(raw_family);
+        Some(Self {
+            family: family.to_owned(),
+            size_px,
+        })
+    }
+}
+
+fn strip_pango_style_tokens(raw: &str) -> &str {
+    let mut cur = raw.trim();
+    while let Some((head, tail)) = cur.rsplit_once(char::is_whitespace) {
+        let lower = tail.to_ascii_lowercase();
+        let is_style = matches!(
+            lower.as_str(),
+            "regular"
+                | "normal"
+                | "bold"
+                | "semibold"
+                | "semi-bold"
+                | "demibold"
+                | "demi-bold"
+                | "extrabold"
+                | "extra-bold"
+                | "ultrabold"
+                | "ultra-bold"
+                | "black"
+                | "heavy"
+                | "medium"
+                | "light"
+                | "extralight"
+                | "extra-light"
+                | "ultralight"
+                | "ultra-light"
+                | "thin"
+                | "italic"
+                | "oblique"
+                | "condensed"
+                | "expanded"
+                | "semi-condensed"
+                | "semi-expanded"
+        );
+        if is_style && !head.trim().is_empty() {
+            cur = head.trim_end();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+pub struct ExactTextEngine {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    swash_ops: u32,
+    font_metrics: HashMap<(String, u16, bool, FontKey), FontMetrics>,
+    system_font: SystemFont,
+}
+
+impl Default for ExactTextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExactTextEngine {
+    pub fn new() -> Self {
+        Self {
+            font_system: FontSystem::new(),
+            swash_cache: SwashCache::new(),
+            swash_ops: 0,
+            font_metrics: HashMap::new(),
+            system_font: SystemFont::read(),
+        }
+    }
+
+    pub fn system_text_scale(&self) -> f32 {
+        self.system_font.size_px.unwrap_or(14.0) / 14.0
+    }
+
+    pub fn measure_font(
+        &mut self,
+        family: &str,
+        size: f32,
+        weight: u16,
+        italic: bool,
+        scale: f32,
+    ) -> FontMetrics {
+        let key = font_key(size, scale);
+        let cache_key = (family.to_owned(), weight, italic, key);
+        if let Some(found) = self.font_metrics.get(&cache_key) {
+            return *found;
+        }
+        let spec = TextSpec {
+            text: "H".to_owned(),
+            font_family: family.to_owned(),
+            font_size: size,
+            font_weight: weight,
+            italic,
+            scale,
+            ..TextSpec::default()
+        };
+        let buffer = self.shape(&spec, None);
+        let divisor = scale.max(0.0001);
+        let (baseline, ascent, height) = buffer.layout_runs().next().map_or(
+            (0.0, size.max(1.0) * 0.8 * divisor, size.max(1.0) * divisor),
+            |run| (run.line_y, run.line_y - run.line_top, run.line_height),
+        );
+        let bounds = self.ink_bounds(&buffer, 1);
+        let cap_top = bounds.map_or(0.0, |ink| (ink.top as f32 - baseline) / divisor);
+        let cap_bottom = bounds.map_or(0.0, |ink| (ink.bottom as f32 - baseline) / divisor);
+        let metrics = FontMetrics {
+            ascent: ascent / divisor,
+            descent: (height - ascent) / divisor,
+            logical_height: height / divisor,
+            cap_height: (-cap_top).max(0.0),
+            cap_top,
+            cap_bottom,
+        };
+        if self.font_metrics.len() >= 64 {
+            self.font_metrics.clear();
+        }
+        self.font_metrics.insert(cache_key, metrics);
+        metrics
+    }
+
+    pub fn measure_text(&mut self, spec: &TextSpec) -> MeasuredText {
+        let scale = spec.scale.max(0.0001);
+        let buffer = self.shape(spec, spec.max_width.map(|w| w * scale));
+        let cap = self.measure_font(
+            &spec.font_family,
+            spec.font_size,
+            spec.font_weight,
+            spec.italic,
+            spec.scale,
+        );
+        let mut width = 0.0_f32;
+        let mut height = 0.0;
+        let mut run_count = 0;
+        for run in buffer.layout_runs().take(line_limit(spec)) {
+            width = width.max(run.line_w / scale);
+            height = (run.line_top + run.line_height) / scale;
+            run_count += 1;
+        }
+        let baseline = buffer.layout_runs().next().map_or(0.0, |run| run.line_y);
+        let bounds = self.ink_bounds(&buffer, line_limit(spec));
+        MeasuredText {
+            width: width.ceil(),
+            height,
+            logical_height: height,
+            ascent: cap.ascent,
+            descent: cap.descent,
+            cap_height: cap.cap_height,
+            ink_left: bounds.map_or(0.0, |b| b.left as f32 / scale),
+            ink_top: bounds.map_or(0.0, |b| (b.top as f32 - baseline) / scale),
+            ink_width: bounds.map_or(0.0, |b| (b.right - b.left) as f32 / scale),
+            ink_height: bounds.map_or(0.0, |b| (b.bottom - b.top) as f32 / scale),
+            line_count: run_count,
+            is_single_pua: spec.single_pua_ink_center && is_single_pua_scalar(&spec.text).is_some(),
+        }
+    }
+
+    pub fn measure_cursor_x(&mut self, spec: &TextSpec, byte_index: usize) -> f32 {
+        let buffer = self.shape(spec, None);
+        let target = byte_index.min(spec.text.len());
+        let mut x = 0.0;
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                if glyph.end <= target {
+                    x = glyph.x + glyph.w;
+                }
+            }
+        }
+        x / spec.scale.max(0.0001)
+    }
+
+    pub fn rasterize_text(
+        &mut self,
+        spec: &TextSpec,
+        box_w: f32,
+        box_h: f32,
+        align: u8,
+        baseline_mode: u8,
+        color: crate::core::styles::ColorF,
+    ) -> RasterizedRun {
+        let scale = spec.scale.max(0.0001);
+        let box_w = box_w * scale;
+        let box_h = box_h * scale;
+        let buffer = self.shape(spec, spec.max_width.map(|w| w * scale));
+        let line_y = buffer.layout_runs().next().map_or(0.0, |run| run.line_y);
+        let center_ink = spec.single_pua_ink_center && is_single_pua_scalar(&spec.text).is_some();
+        let base = Color::rgba(
+            (color.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        );
+        let mut pixels = Vec::new();
+        let mut bounds = None;
+        let mut is_rgba = false;
+        self.visit_ink(
+            &buffer,
+            (box_w, if center_ink { 0 } else { align }),
+            line_limit(spec),
+            base,
+            |x, y, color| {
+                let [r, g, b, a] = color.as_rgba();
+                is_rgba |= (r, g, b) != (base.r(), base.g(), base.b());
+                include_pixel(&mut bounds, x, y);
+                pixels.push((x, y, [r, g, b, a]));
+            },
+        );
+        let Some(ink) = bounds else {
+            return RasterizedRun::default();
+        };
+        let (x_offset, y_offset) = if center_ink {
+            ink.center_offset(box_w, box_h)
+        } else {
+            let y = match baseline_mode {
+                0..=2 => {
+                    let metrics = self.measure_font(
+                        &spec.font_family,
+                        spec.font_size,
+                        spec.font_weight,
+                        spec.italic,
+                        scale,
+                    );
+                    let cap_height = metrics.cap_height * scale;
+                    if baseline_mode == 2 {
+                        if cap_height > 0.0 {
+                            (box_h - cap_height) * 0.5 - ink.top as f32
+                        } else {
+                            ink.center_offset(box_w, box_h).1
+                        }
+                    } else {
+                        cap_centered_baseline(box_h, cap_height, metrics.ascent * scale) - line_y
+                    }
+                }
+                _ => 0.0,
+            };
+            (0.0, y)
+        };
+        let width = (ink.right - ink.left) as u32;
+        let height = (ink.bottom - ink.top) as u32;
+        let channels = if is_rgba { 4 } else { 1 };
+        let mut data = vec![0_u8; width as usize * height as usize * channels];
+        for (x, y, rgba) in pixels {
+            let index =
+                ((y - ink.top) as usize * width as usize + (x - ink.left) as usize) * channels;
+            if is_rgba {
+                let alpha = (f32::from(rgba[3]) * color.a.clamp(0.0, 1.0)).round() as u16;
+                for (dst, src) in data[index..index + 4]
+                    .iter_mut()
+                    .zip([rgba[0], rgba[1], rgba[2], 255])
+                {
+                    *dst = ((u16::from(src) * alpha + u16::from(*dst) * (255 - alpha) + 127) / 255)
+                        as u8;
+                }
+            } else {
+                data[index] = data[index].max(rgba[3]);
+            }
+        }
+        let snap = f32::round;
+        RasterizedRun {
+            width,
+            height,
+            offset_x: ink.left + snap(x_offset) as i32,
+            offset_y: ink.top + snap(y_offset) as i32,
+            is_rgba,
+            data,
+        }
+    }
+
+    fn ink_bounds(&mut self, buffer: &Buffer, limit: usize) -> Option<InkBounds> {
+        let mut bounds = None;
+        self.visit_ink(
+            buffer,
+            (0.0, 0),
+            limit,
+            Color::rgb(255, 255, 255),
+            |x, y, _| {
+                include_pixel(&mut bounds, x, y);
+            },
+        );
+        bounds
+    }
+
+    fn visit_ink(
+        &mut self,
+        buffer: &Buffer,
+        (width, align): (f32, u8),
+        limit: usize,
+        color: Color,
+        mut visit: impl FnMut(i32, i32, Color),
+    ) {
+        self.swash_ops = self.swash_ops.wrapping_add(1);
+        if self.swash_ops >= 4096 {
+            self.swash_cache = SwashCache::new();
+            self.swash_ops = 0;
+        }
+        let mut prev_line_i: Option<usize> = None;
+        for run in buffer.layout_runs().take(limit) {
+            let is_soft_wrap = prev_line_i == Some(run.line_i);
+            prev_line_i = Some(run.line_i);
+            let leading_ws = if is_soft_wrap && align == 0 {
+                run.glyphs
+                    .iter()
+                    .take_while(|g| {
+                        run.text
+                            .get(g.start..g.end)
+                            .is_some_and(|s| !s.is_empty() && s.chars().all(char::is_whitespace))
+                    })
+                    .map(|g| g.w)
+                    .sum::<f32>()
+            } else {
+                0.0
+            };
+            let free = width - (run.line_w - leading_ws);
+            let x = match align {
+                1 => (free * 0.5).round(),
+                2 => free.round(),
+                _ => -leading_ws,
+            };
+            for glyph in run.glyphs {
+                let physical = glyph.physical((x, run.line_y), 1.0);
+                self.swash_cache.with_pixels(
+                    &mut self.font_system,
+                    physical.cache_key,
+                    glyph.color_opt.unwrap_or(color),
+                    |dx, dy, pixel| {
+                        if pixel.a() > 0 {
+                            visit(physical.x + dx, physical.y + dy, pixel);
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    fn shape(&mut self, spec: &TextSpec, width: Option<f32>) -> Buffer {
+        let text_scale = if spec.font_family.trim().is_empty() {
+            self.system_text_scale()
+        } else {
+            1.0
+        };
+        let font_size = if spec.font_size.is_finite() {
+            spec.font_size.clamp(1.0, 512.0)
+        } else {
+            14.0
+        };
+        let scale = if spec.scale.is_finite() {
+            spec.scale.clamp(0.01, 16.0)
+        } else {
+            1.0
+        };
+        let size = (font_size * text_scale * scale).max(1.0);
+        let line_height = (size * 1.25).max(1.0);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_height));
+        buffer.set_wrap(if spec.wrap {
+            if spec.word_wrap {
+                Wrap::WordOrGlyph
+            } else {
+                Wrap::Glyph
+            }
+        } else {
+            Wrap::None
+        });
+        let height = line_height * line_limit(spec) as f32;
+        if spec.ellipsis && width.is_some() && (!spec.wrap || spec.max_lines > 0) {
+            buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Height(height)));
+        }
+        buffer.set_size(width.filter(|w| *w > 0.0), Some(height));
+        let family = match spec.font_family.trim() {
+            "" => self.system_font.family.as_str(),
+            family => family,
+        };
+        let family = match family {
+            "" | "sans-serif" => Family::SansSerif,
+            "serif" => Family::Serif,
+            "monospace" => Family::Monospace,
+            family => Family::Name(family),
+        };
+        let attrs = Attrs::new()
+            .family(family)
+            .weight(Weight(spec.font_weight))
+            .style(if spec.italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            });
+        buffer.set_text(&spec.text, &attrs, Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        buffer
+    }
+}
+
+fn line_limit(spec: &TextSpec) -> usize {
+    if spec.max_lines == 0 {
+        500
+    } else {
+        spec.max_lines.min(500) as usize
+    }
+}
+
+fn include_pixel(bounds: &mut Option<InkBounds>, x: i32, y: i32) {
+    match bounds {
+        Some(bounds) => bounds.include(x, y),
+        None => *bounds = Some(InkBounds::at(x, y)),
+    }
+}
+
+fn font_key(size: f32, scale: f32) -> FontKey {
+    FontKey {
+        size_q: (size.max(0.0) * 64.0 + 0.5) as u32,
+        scale_q: (scale.max(0.0) * 64.0 + 0.5) as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pua_scalar_ranges() {
+        assert!(is_single_pua_scalar("\u{e000}").is_some());
+        assert!(is_single_pua_scalar("\u{f8ff}").is_some());
+        assert!(is_single_pua_scalar("\u{f0000}").is_some());
+        assert!(is_single_pua_scalar("\u{ffffd}").is_some());
+        assert!(is_single_pua_scalar("\u{100000}").is_some());
+        assert!(is_single_pua_scalar("\u{10fffd}").is_some());
+        assert!(is_single_pua_scalar("ab").is_none());
+        assert!(is_single_pua_scalar("A").is_none());
+    }
+
+    #[test]
+    fn cap_baseline_math() {
+        assert!((cap_centered_baseline(20.0, 8.0, 7.0) - 14.0).abs() < 0.001);
+        assert_eq!(cap_centered_baseline(20.0, 0.0, 7.0), 7.0);
+    }
+
+    #[test]
+    fn glyph_origin_math() {
+        let (x, y) = glyph_ink_origin(40.0, 30.0, 2.0, -8.0, 18.0, 12.0);
+        assert!((x - 10.0).abs() < 0.001);
+        assert!((y - 13.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn gtk_font_name_keeps_multiword_family_and_converts_points() {
+        let ini = "[Ignored]\ngtk-font-name=Serif 40\n[Settings]\n gtk-font-name = \"JetBrainsMono Nerd Font 10\"\n";
+        let system_font = SystemFont::from_gtk_ini(ini).expect("GTK font");
+        assert_eq!(system_font.family, "JetBrainsMono Nerd Font");
+        assert!((system_font.size_px.expect("font size") - 40.0 / 3.0).abs() < 0.001);
+        let mut engine = ExactTextEngine::new();
+        engine.system_font = system_font;
+        assert!((engine.system_text_scale() - (40.0 / 3.0) / 14.0).abs() < 0.001);
+        assert_eq!(
+            SystemFont::from_gtk_ini("[Settings]\ngtk-font-name=Sans 13px")
+                .expect("absolute font")
+                .size_px,
+            Some(13.0)
+        );
+    }
+
+    #[test]
+    fn system_text_scale_applies_only_to_default_family() {
+        let mut engine = ExactTextEngine::new();
+        engine.system_font =
+            SystemFont::from_gtk_ini("[Settings]\ngtk-font-name=monospace 10").expect("GTK font");
+        let spec = TextSpec {
+            text: "No entries in the clipboard history.".to_owned(),
+            ..TextSpec::default()
+        };
+        let explicit = TextSpec {
+            font_family: "monospace".to_owned(),
+            ..spec.clone()
+        };
+        let scaled_explicit = TextSpec {
+            font_size: 14.0 * engine.system_text_scale(),
+            ..explicit.clone()
+        };
+        assert!((scaled_explicit.font_size - 40.0 / 3.0).abs() < 0.001);
+        let scaled = engine.measure_text(&spec);
+        assert_eq!(scaled, engine.measure_text(&scaled_explicit));
+        assert!(scaled.width > 0.0 && scaled.width < engine.measure_text(&explicit).width);
+    }
+
+    #[test]
+    fn shaped_text_has_metrics_and_centered_cap_ink() {
+        let mut engine = ExactTextEngine::new();
+        let white = crate::core::styles::ColorF::white();
+        for scale in [1.0, 1.5, 2.0] {
+            let mut spec = TextSpec {
+                text: "Theme".to_owned(),
+                scale,
+                ..TextSpec::default()
+            };
+            let measured = engine.measure_text(&spec);
+            assert_eq!(measured.line_count, 1);
+            assert!(measured.width > 0.0 && measured.cap_height > 0.0);
+            assert!(engine.measure_cursor_x(&spec, 3) > 0.0);
+            spec.text = "H".to_owned();
+            for baseline_mode in 0..=2 {
+                let run = engine.rasterize_text(&spec, 50.0, 24.0, 1, baseline_mode, white);
+                assert!(run.data.iter().any(|a| *a > 0));
+                let center_y = run.offset_y as f32 + run.height as f32 * 0.5;
+                assert!((center_y - 12.0 * scale).abs() <= 1.0, "{center_y}");
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_alignment_uses_each_lines_advance() {
+        let mut engine = ExactTextEngine::new();
+        let spec = TextSpec {
+            text: "TALL\nT".to_owned(),
+            ..TextSpec::default()
+        };
+        let white = crate::core::styles::ColorF::white();
+        let run = |engine: &mut ExactTextEngine, align| {
+            let raster = engine.rasterize_text(&spec, 100.0, 70.0, align, 3, white);
+            let stride = raster.width as usize;
+            let right = |rows: std::ops::Range<usize>| {
+                raster
+                    .data
+                    .chunks_exact(stride)
+                    .enumerate()
+                    .filter(|(y, _)| rows.contains(&(*y + raster.offset_y as usize)))
+                    .filter_map(|(_, row)| row.iter().rposition(|a| *a > 0))
+                    .max()
+                    .expect("line has ink") as i32
+                    + raster.offset_x
+            };
+            (raster.offset_y, right(0..18), right(18..40))
+        };
+        let (top, first, second) = run(&mut engine, 2);
+        assert!(top < 10, "multiline text must stay top-aligned");
+        assert!((first - second).abs() <= 2);
+        let (_, first, second) = run(&mut engine, 1);
+        assert!(first - second > 5);
+    }
+
+    #[test]
+    fn material_icons_center_ink_even_in_tight_boxes() {
+        let mut masks = Vec::new();
+        for name in [
+            "x",
+            "search",
+            "power",
+            "chevron-down",
+            "home",
+            "volume",
+            "bell",
+            "kaze-shell",
+        ] {
+            assert!(crate::icons::has_icon_glyph(name), "missing icon: {name}");
+            for size in [24.0, 17.0, 16.0, 6.0] {
+                let run =
+                    crate::icons::rasterize_icon_mask(name, 16.0, 1.0, size, size).expect(name);
+                assert!(!run.is_rgba);
+                assert!(run.width > 0 && run.height > 0);
+                assert!(run.data.iter().any(|a| *a > 0));
+                assert_eq!(
+                    run.offset_x,
+                    ((size - run.width as f32) * 0.5).floor() as i32
+                );
+                assert_eq!(
+                    run.offset_y,
+                    ((size - run.height as f32) * 0.5).floor() as i32
+                );
+                if size == 24.0 {
+                    assert!(!masks.contains(&run.data), "duplicate icon: {name}");
+                    masks.push(run.data);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unconstrained_wrap_has_five_hundred_line_cap() {
+        let mut engine = ExactTextEngine::new();
+        let spec = TextSpec {
+            text: (0..700).map(|_| "x\n").collect(),
+            wrap: true,
+            ..TextSpec::default()
+        };
+        assert!(engine.measure_text(&spec).line_count <= 500);
+    }
+
+    #[test]
+    fn ellipsis_truncates_long_text() {
+        let mut engine = ExactTextEngine::new();
+        let spec = TextSpec {
+            text: "one two three four five six".to_owned(),
+            font_size: 12.0,
+            max_width: Some(24.0),
+            max_lines: 1,
+            wrap: true,
+            ellipsis: true,
+            ..TextSpec::default()
+        };
+        let measured = engine.measure_text(&spec);
+        assert!(measured.line_count <= 1);
+        assert!(measured.width.is_finite());
+    }
+}

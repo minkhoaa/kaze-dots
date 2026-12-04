@@ -1,0 +1,635 @@
+use kaze_config::config_types::{BarConfig, WidgetConfig};
+
+use crate::{
+    widget::{
+        BarEvent, BarSnapshot, BarWidget, CommonWidgetOptions, WidgetSubItem, WidgetSubItemKind,
+        WidgetView,
+    },
+    widget_action::{find_action_table, WidgetActionBindings, WidgetActionInputs},
+    widget_gesture::{widget_type_reserved_gestures, Gesture},
+};
+
+struct ShellWidget {
+    name: String,
+    widget_type: String,
+    options: CommonWidgetOptions,
+    bindings: WidgetActionBindings,
+    config: Option<WidgetConfig>,
+}
+
+impl BarWidget for ShellWidget {
+    fn config_name(&self) -> &str {
+        &self.name
+    }
+
+    fn widget_type(&self) -> &str {
+        &self.widget_type
+    }
+
+    fn options(&self) -> &CommonWidgetOptions {
+        &self.options
+    }
+
+    fn bindings(&self) -> &WidgetActionBindings {
+        &self.bindings
+    }
+
+    fn view(&self, snapshot: &BarSnapshot) -> WidgetView {
+        let config = self.config.as_ref();
+        let mut view = WidgetView {
+            visible: true,
+            ..WidgetView::default()
+        };
+        match self.widget_type.as_str() {
+            "workspaces" => {
+                let show_empty = config.is_none_or(|c| c.get_bool("show_empty", true));
+                let only_monitor = config.is_some_and(|c| c.get_bool("only_monitor", false));
+                view.wants_hover_highlight = false;
+                view.sub_items = snapshot
+                    .workspaces
+                    .iter()
+                    .filter(|workspace| {
+                        (show_empty || workspace.occupied || workspace.active || workspace.urgent)
+                            && (!only_monitor
+                                || snapshot.monitor_name.is_empty()
+                                || workspace.monitor == snapshot.monitor_name)
+                    })
+                    .map(|workspace| WidgetSubItem {
+                        id: format!("ws:{}", workspace.id),
+                        icon: None,
+                        label: workspace.name.clone(),
+                        tooltip: workspace.name.clone(),
+                        kind: WidgetSubItemKind::Workspace {
+                            id: workspace.id,
+                            active: workspace.active,
+                            occupied: workspace.occupied,
+                            urgent: workspace.urgent,
+                            alerted: workspace.alerted,
+                        },
+                    })
+                    .collect();
+            }
+            "active_window" => {
+                let max_chars = config
+                    .and_then(|c| c.find_setting("max_chars"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(48)
+                    .max(0) as usize;
+                let title = truncate(&snapshot.active_window_title, max_chars);
+                let title = if config.is_some_and(|c| c.get_bool("show_class", false))
+                    && !snapshot.active_window_class.is_empty()
+                {
+                    format!("{title} ({})", snapshot.active_window_class)
+                } else {
+                    title
+                };
+                view.visible = !title.is_empty()
+                    || !config.is_none_or(|c| c.get_bool("hide_when_empty", true));
+                view.label = Some(title);
+            }
+            "taskbar" => {
+                let only_current =
+                    config.is_some_and(|c| c.get_bool("only_current_workspace", false));
+                let max_chars = config
+                    .and_then(|c| c.find_setting("max_title_chars"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(22)
+                    .max(0) as usize;
+                let active_workspace = snapshot
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.active)
+                    .map(|workspace| workspace.id);
+                view.wants_hover_highlight = false;
+                view.sub_items = snapshot
+                    .windows
+                    .iter()
+                    .filter(|window| !only_current || Some(window.workspace_id) == active_workspace)
+                    .map(|window| WidgetSubItem {
+                        id: window.id.clone(),
+                        icon: None,
+                        label: truncate(&window.title, max_chars),
+                        tooltip: window.title.clone(),
+                        kind: WidgetSubItemKind::Task {
+                            id: window.id.clone(),
+                            active: window.active,
+                            urgent: window.urgent,
+                        },
+                    })
+                    .collect();
+            }
+            "launcher" => set_icon(&mut view, "apps", "Application Launcher"),
+            "control-center" | "control_center" => set_icon(&mut view, "sliders", "Control Center"),
+            "notifications" => {
+                view.icon = Some(if snapshot.do_not_disturb {
+                    "bell-off".into()
+                } else {
+                    "bell".into()
+                });
+                view.badge = (snapshot.notification_count > 0)
+                    .then(|| snapshot.notification_count.to_string());
+                view.urgent = snapshot.notification_count > 0 && !snapshot.do_not_disturb;
+                view.active = snapshot.do_not_disturb;
+                view.visible = !config.is_some_and(|c| c.get_bool("hide_when_zero", false))
+                    || snapshot.notification_count > 0;
+            }
+            "session" => set_icon(&mut view, "power", "Session"),
+            "settings" => set_icon(&mut view, "settings", "Settings"),
+            "clipboard" => {
+                view.icon = Some("clipboard".into());
+                view.badge = (config.is_some_and(|c| c.get_bool("show_count", false))
+                    && snapshot.clipboard_count > 0)
+                    .then(|| snapshot.clipboard_count.to_string());
+            }
+            "color_picker" => set_icon(&mut view, "eyedropper", "Color Picker"),
+            "screenshot" => {
+                set_icon(&mut view, "camera", "Screenshot");
+                view.sub_items.push(WidgetSubItem {
+                    id: "screenshot".into(),
+                    icon: Some("camera".into()),
+                    label: String::new(),
+                    tooltip: "Screenshot".into(),
+                    kind: WidgetSubItemKind::Task {
+                        id: "screenshot".into(),
+                        active: false,
+                        urgent: false,
+                    },
+                });
+            }
+            "wallpaper" => {
+                view.icon = Some("image".into());
+                if !snapshot.wallpaper_name.is_empty() {
+                    view.tooltip = snapshot.wallpaper_name.clone();
+                }
+            }
+            "theme_mode" => {
+                view.icon = Some(if snapshot.dark_mode { "moon" } else { "sun" }.into());
+                view.active = snapshot.dark_mode;
+            }
+            "nightlight" => {
+                view.icon = Some("sunset".into());
+                view.active = snapshot.nightlight_active || snapshot.nightlight_forced;
+                view.badge = snapshot.nightlight_forced.then(|| "F".into());
+                if snapshot.nightlight_forced {
+                    view.tooltip = "Night Light forced".into();
+                }
+            }
+            "idle_inhibitor" => {
+                view.active = snapshot.idle_inhibited || snapshot.caffeine_active;
+                view.icon = Some(if view.active { "eye" } else { "eye-off" }.into());
+            }
+            "caffeine" => {
+                view.icon = Some("coffee".into());
+                view.active = snapshot.caffeine_active || snapshot.idle_inhibited;
+            }
+            "spacer" => {
+                let size = config
+                    .and_then(|c| c.find_setting("size"))
+                    .and_then(|v| v.as_f64())
+                    .map(|n| n as f32);
+                view.expands_in_lane = size.is_none();
+                view.min_length = size;
+                view.click_through = true;
+                view.wants_hover_highlight = false;
+                view.no_gap_around_me = true;
+            }
+            "text" => {
+                view.label = Some(config.map_or("", |c| c.get_string("text", "")).to_owned());
+                view.click_through = self.bindings.empty();
+                view.wants_hover_highlight = !self.bindings.empty();
+            }
+            "custom_button" => {
+                view.visible = config.is_none_or(|c| c.get_bool("enabled", true));
+                view.icon = config.map(|c| {
+                    let glyph = c.get_string("glyph", "");
+                    if !glyph.is_empty() {
+                        glyph.to_owned()
+                    } else {
+                        c.get_string("icon", "heart").to_owned()
+                    }
+                });
+                let label = config
+                    .map(|c| c.get_string("label", c.get_string("text", "")).to_owned())
+                    .unwrap_or_default();
+                if !label.is_empty() {
+                    view.label = Some(label);
+                }
+                view.tooltip = config
+                    .map_or("", |c| c.get_string("tooltip", ""))
+                    .to_owned();
+            }
+            _ => view.visible = false,
+        }
+        view
+    }
+
+    fn on_sub_item_gesture(
+        &self,
+        sub_item_id: &str,
+        gesture: Gesture,
+        x: f32,
+        y: f32,
+    ) -> Option<BarEvent> {
+        match (self.widget_type.as_str(), gesture) {
+            ("workspaces", Gesture::Left) => sub_item_id
+                .strip_prefix("ws:")
+                .and_then(|id| id.parse::<i32>().ok())
+                .map(BarEvent::SwitchWorkspace),
+            ("taskbar", Gesture::Left) => Some(BarEvent::FocusWindow(sub_item_id.into())),
+            ("taskbar", Gesture::Middle) => Some(BarEvent::CloseWindow(sub_item_id.into())),
+            ("screenshot", Gesture::Right) => Some(BarEvent::ScreenshotMenu { x, y }),
+            _ => None,
+        }
+    }
+}
+
+fn set_icon(view: &mut WidgetView, icon: &str, tooltip: &str) {
+    view.icon = Some(icon.into());
+    view.tooltip = tooltip.into();
+}
+
+fn truncate(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+pub fn create_shell_widget(
+    name: &str,
+    widget_type: &str,
+    bar: &BarConfig,
+    config: Option<&WidgetConfig>,
+) -> Option<Box<dyn BarWidget>> {
+    let canonical_type = match widget_type {
+        "control-center" | "control_center" => "control-center",
+        "notification" => "notifications",
+        other => other,
+    };
+    let bindings = WidgetActionBindings::resolve(WidgetActionInputs {
+        widget_type: canonical_type,
+        widget_config: config,
+        bar_actions: Some(&bar.actions),
+        widget_actions: find_action_table(config),
+        reserved: widget_type_reserved_gestures(canonical_type),
+        ..WidgetActionInputs::default()
+    });
+    build_shell_widget(
+        name,
+        canonical_type,
+        crate::widget::resolve_common_options(bar, config),
+        bindings,
+        config,
+    )
+}
+
+pub fn build_shell_widget(
+    name: &str,
+    widget_type: &str,
+    options: CommonWidgetOptions,
+    bindings: WidgetActionBindings,
+    config: Option<&WidgetConfig>,
+) -> Option<Box<dyn BarWidget>> {
+    let canonical_type = match widget_type {
+        "control-center" | "control_center" => "control-center",
+        "notification" => "notifications",
+        other => other,
+    };
+    matches!(
+        canonical_type,
+        "workspaces"
+            | "active_window"
+            | "taskbar"
+            | "launcher"
+            | "control-center"
+            | "notifications"
+            | "session"
+            | "settings"
+            | "clipboard"
+            | "color_picker"
+            | "screenshot"
+            | "wallpaper"
+            | "theme_mode"
+            | "nightlight"
+            | "idle_inhibitor"
+            | "caffeine"
+            | "spacer"
+            | "text"
+            | "custom_button"
+    )
+    .then(|| {
+        Box::new(ShellWidget {
+            name: name.into(),
+            widget_type: canonical_type.into(),
+            options,
+            bindings,
+            config: config.cloned(),
+        }) as Box<dyn BarWidget>
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::widget::{WindowSnapshot, WorkspaceSnapshot};
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+
+    fn make(name: &str, config: Option<&WidgetConfig>) -> Box<dyn BarWidget> {
+        build_shell_widget(
+            name,
+            name,
+            CommonWidgetOptions::default(),
+            WidgetActionBindings::default(),
+            config,
+        )
+        .unwrap_or_else(|| panic!("widget missing"))
+    }
+
+    fn config(values: &[(&str, WidgetSettingValue)]) -> WidgetConfig {
+        let mut config = WidgetConfig::default();
+        for (key, value) in values {
+            config.settings.insert((*key).into(), value.clone());
+        }
+        config
+    }
+
+    #[test]
+    fn builds_all_nineteen_widget_types() {
+        for name in [
+            "workspaces",
+            "active_window",
+            "taskbar",
+            "launcher",
+            "control-center",
+            "notifications",
+            "session",
+            "settings",
+            "clipboard",
+            "color_picker",
+            "screenshot",
+            "wallpaper",
+            "theme_mode",
+            "nightlight",
+            "idle_inhibitor",
+            "caffeine",
+            "spacer",
+            "text",
+            "custom_button",
+        ] {
+            assert!(build_shell_widget(
+                name,
+                name,
+                CommonWidgetOptions::default(),
+                WidgetActionBindings::default(),
+                None,
+            )
+            .is_some());
+        }
+        assert!(build_shell_widget(
+            "control",
+            "control_center",
+            CommonWidgetOptions::default(),
+            WidgetActionBindings::default(),
+            None,
+        )
+        .is_some());
+        assert!(build_shell_widget(
+            "unknown",
+            "unknown",
+            CommonWidgetOptions::default(),
+            WidgetActionBindings::default(),
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn workspace_items_keep_state_filter_and_click() {
+        let widget = make(
+            "workspaces",
+            Some(&config(&[
+                ("show_empty", WidgetSettingValue::Bool(false)),
+                ("only_monitor", WidgetSettingValue::Bool(true)),
+            ])),
+        );
+        let snapshot = BarSnapshot {
+            monitor_name: "DP-1".into(),
+            workspaces: vec![
+                WorkspaceSnapshot {
+                    id: 2,
+                    name: "two".into(),
+                    active: false,
+                    occupied: true,
+                    urgent: true,
+                    alerted: true,
+                    monitor: "DP-1".into(),
+                    ..WorkspaceSnapshot::default()
+                },
+                WorkspaceSnapshot {
+                    id: 3,
+                    monitor: "DP-1".into(),
+                    ..WorkspaceSnapshot::default()
+                },
+                WorkspaceSnapshot {
+                    id: 4,
+                    occupied: true,
+                    monitor: "DP-2".into(),
+                    ..WorkspaceSnapshot::default()
+                },
+            ],
+            ..BarSnapshot::default()
+        };
+        let view = widget.view(&snapshot);
+        assert!(!view.wants_hover_highlight);
+        assert_eq!(view.sub_items.len(), 1);
+        assert!(matches!(
+            view.sub_items[0].kind,
+            WidgetSubItemKind::Workspace {
+                urgent: true,
+                alerted: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            widget.on_sub_item_gesture("ws:2", Gesture::Left, 0.0, 0.0),
+            Some(BarEvent::SwitchWorkspace(2))
+        );
+    }
+
+    #[test]
+    fn active_window_and_taskbar_truncate_and_dispatch() {
+        let active = make("active_window", None);
+        let active_view = active.view(&BarSnapshot {
+            active_window_title: "x".repeat(50),
+            ..BarSnapshot::default()
+        });
+        assert_eq!(active_view.label, Some(format!("{}...", "x".repeat(48))));
+        assert!(!active.view(&BarSnapshot::default()).visible);
+        let active_with_class = make(
+            "active_window",
+            Some(&config(&[("show_class", WidgetSettingValue::Bool(true))])),
+        )
+        .view(&BarSnapshot {
+            active_window_title: "Terminal".into(),
+            active_window_class: "foot".into(),
+            ..BarSnapshot::default()
+        });
+        assert_eq!(active_with_class.label.as_deref(), Some("Terminal (foot)"));
+        let taskbar = make("taskbar", None);
+        let view = taskbar.view(&BarSnapshot {
+            windows: vec![WindowSnapshot {
+                id: "w1".into(),
+                title: "y".repeat(25),
+                active: true,
+                urgent: true,
+                ..WindowSnapshot::default()
+            }],
+            ..BarSnapshot::default()
+        });
+        assert!(!view.wants_hover_highlight);
+        assert_eq!(view.sub_items[0].label, format!("{}...", "y".repeat(22)));
+        assert_eq!(
+            taskbar.on_sub_item_gesture("w1", Gesture::Left, 0.0, 0.0),
+            Some(BarEvent::FocusWindow("w1".into()))
+        );
+        assert_eq!(
+            taskbar.on_sub_item_gesture("w1", Gesture::Middle, 0.0, 0.0),
+            Some(BarEvent::CloseWindow("w1".into()))
+        );
+    }
+
+    #[test]
+    fn fixed_widgets_reflect_snapshot_and_settings() {
+        let notifications = make("notifications", None);
+        let view = notifications.view(&BarSnapshot {
+            notification_count: 3,
+            do_not_disturb: true,
+            ..BarSnapshot::default()
+        });
+        assert_eq!(view.icon.as_deref(), Some("bell-off"));
+        assert_eq!(view.badge.as_deref(), Some("3"));
+        assert!(view.active && !view.urgent);
+        let screenshot = make("screenshot", None);
+        assert_eq!(
+            screenshot.on_sub_item_gesture("screenshot", Gesture::Right, 4.0, 7.0),
+            Some(BarEvent::ScreenshotMenu { x: 4.0, y: 7.0 })
+        );
+        assert!(
+            make("spacer", None)
+                .view(&BarSnapshot::default())
+                .expands_in_lane
+        );
+        let button = make(
+            "custom_button",
+            Some(&config(&[
+                ("icon", WidgetSettingValue::String("star".into())),
+                ("label", WidgetSettingValue::String("Go".into())),
+                ("tooltip", WidgetSettingValue::String("Launch".into())),
+            ])),
+        )
+        .view(&BarSnapshot::default());
+        assert_eq!(button.icon.as_deref(), Some("star"));
+        assert_eq!(button.label.as_deref(), Some("Go"));
+        assert_eq!(button.tooltip, "Launch");
+        assert_eq!(
+            make("control_center", None)
+                .view(&BarSnapshot::default())
+                .tooltip,
+            "Control Center"
+        );
+    }
+
+    #[test]
+    fn constructor_resolves_common_options_and_action_buttons() {
+        let bar = BarConfig::default();
+        for (widget_type, expected) in [
+            ("launcher", "panel-toggle launcher"),
+            ("control-center", "panel-toggle control-center home"),
+            ("notifications", "panel-toggle control-center notifications"),
+            ("session", "panel-toggle session"),
+            ("settings", "settings-open"),
+            ("clipboard", "panel-toggle clipboard"),
+            ("color_picker", "color-pick"),
+            ("screenshot", "screenshot-region"),
+            ("wallpaper", "panel-toggle wallpaper"),
+            ("theme_mode", "theme-mode-toggle"),
+            ("nightlight", "nightlight-toggle"),
+            ("caffeine", "caffeine-toggle"),
+        ] {
+            let widget = create_shell_widget(widget_type, widget_type, &bar, None)
+                .unwrap_or_else(|| panic!("widget missing: {widget_type}"));
+            assert_eq!(
+                widget
+                    .bindings()
+                    .find(Gesture::Left)
+                    .and_then(crate::widget_action::WidgetAction::command_line)
+                    .as_deref(),
+                Some(expected),
+                "{widget_type}"
+            );
+        }
+        assert!(create_shell_widget("unknown", "unknown", &bar, None).is_none());
+    }
+
+    #[test]
+    fn remaining_widgets_have_expected_display_state() {
+        let snapshot = BarSnapshot {
+            clipboard_count: 2,
+            wallpaper_name: "wall".into(),
+            dark_mode: true,
+            nightlight_forced: true,
+            idle_inhibited: true,
+            caffeine_active: true,
+            ..BarSnapshot::default()
+        };
+        assert_eq!(
+            make("launcher", None).view(&snapshot).icon.as_deref(),
+            Some("apps")
+        );
+        assert_eq!(
+            make("session", None).view(&snapshot).icon.as_deref(),
+            Some("power")
+        );
+        assert_eq!(
+            make("settings", None).view(&snapshot).icon.as_deref(),
+            Some("settings")
+        );
+        assert_eq!(
+            make("color_picker", None).view(&snapshot).tooltip,
+            "Color Picker"
+        );
+        assert_eq!(make("wallpaper", None).view(&snapshot).tooltip, "wall");
+        assert_eq!(
+            make("theme_mode", None).view(&snapshot).icon.as_deref(),
+            Some("moon")
+        );
+        assert_eq!(
+            make("nightlight", None).view(&snapshot).badge.as_deref(),
+            Some("F")
+        );
+        assert_eq!(
+            make("idle_inhibitor", None).view(&snapshot).icon.as_deref(),
+            Some("eye")
+        );
+        assert!(make("caffeine", None).view(&snapshot).active);
+        let clipboard = make(
+            "clipboard",
+            Some(&config(&[("show_count", WidgetSettingValue::Bool(true))])),
+        )
+        .view(&snapshot);
+        assert_eq!(clipboard.badge.as_deref(), Some("2"));
+        let text = make(
+            "text",
+            Some(&config(&[(
+                "text",
+                WidgetSettingValue::String("hello".into()),
+            )])),
+        )
+        .view(&snapshot);
+        assert_eq!(text.label.as_deref(), Some("hello"));
+        assert!(text.click_through);
+    }
+}

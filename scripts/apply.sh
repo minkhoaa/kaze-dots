@@ -270,6 +270,11 @@ done
 if [ -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]; then
     backup_and_link "$REPO_DIR/kaze-shell/target/release/kaze-shell" "$BIN_HOME/kaze-shell"
 fi
+for helper_bin in kaze-dmenu kaze-pam-helper; do
+    if [ -x "$REPO_DIR/kaze-shell/target/release/$helper_bin" ]; then
+        backup_and_link "$REPO_DIR/kaze-shell/target/release/$helper_bin" "$BIN_HOME/$helper_bin"
+    fi
+done
 
 seed_editable_file "$REPO_DIR/config/kaze-shell/config.toml" "$CONFIG_HOME/kaze-shell/config.toml"
 

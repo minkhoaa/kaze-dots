@@ -64,7 +64,7 @@ local function current_preset()
     if from_state and normalize_preset(from_state) then return normalize_preset(from_state) end
     local cfg = fs.read_file(fs.config_dir() .. "/kaze-shell/config.toml")
     local from_cfg = cfg and cfg:match('%[layout%].-preset%s*=%s*"([^"]+)"')
-    return (from_cfg and normalize_preset(from_cfg)) or "zentui"
+    return (from_cfg and normalize_preset(from_cfg)) or "island"
 end
 
 local function print_usage(out)

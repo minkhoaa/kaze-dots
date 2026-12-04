@@ -1580,9 +1580,8 @@ exit "${TEST_BUSCTL_EXIT:-0}"
             TEST_HYPR_ACTIVE = active_json,
           })
           assert_eq(r2.code, 0, t.mode .. " state 2 (focus) must exit 0, stderr=" .. r2.stderr)
-          local expected_focus = string.format("hl.dsp.focus({ window = 'address:%s' })", t.addr)
           assert_true(
-            has_call(sb:calls(), "hyprctl", { "dispatch", expected_focus }) ~= nil,
+            has_call(sb:calls(), "hyprctl", { "dispatch", "focuswindow", "address:" .. t.addr }) ~= nil,
             t.mode .. " state 2 must focus " .. t.addr .. ", got:" .. format_calls(sb:calls())
           )
           assert_eq(#find_calls(sb:calls(), "footclient"), 0, t.mode .. " state 2 must NOT spawn new Foot")
@@ -1600,9 +1599,8 @@ exit "${TEST_BUSCTL_EXIT:-0}"
           TEST_HYPR_ACTIVE = active_match_json,
         })
         assert_eq(r3.code, 0, t.mode .. " state 3 (close) must exit 0, stderr=" .. r3.stderr)
-        local expected_close = string.format("hl.dsp.window.close({ window = 'address:%s' })", t.addr)
         assert_true(
-          has_call(sb:calls(), "hyprctl", { "dispatch", expected_close }) ~= nil,
+          has_call(sb:calls(), "hyprctl", { "dispatch", "closewindow", "address:" .. t.addr }) ~= nil,
           t.mode .. " state 3 must close " .. t.addr .. ", got:" .. format_calls(sb:calls())
         )
         assert_eq(#find_calls(sb:calls(), "footclient"), 0, t.mode .. " state 3 must NOT spawn new Foot")
@@ -1658,10 +1656,73 @@ exit "${TEST_BUSCTL_EXIT:-0}"
       })
       assert_eq(r3.code, 0, "activewindow failure should still focus matching window, stderr=" .. r3.stderr)
       assert_true(
-        has_call(sb:calls(), "hyprctl", { "dispatch", "hl.dsp.focus({ window = 'address:0x7777' })" }) ~= nil,
+        has_call(sb:calls(), "hyprctl", { "dispatch", "focuswindow", "address:0x7777" }) ~= nil,
         "must focus 0x7777 when activewindow fails, got:" .. format_calls(sb:calls())
       )
       assert_eq(#find_calls(sb:calls(), "footclient"), 0, "must not spawn duplicate window when match exists")
+    end)
+  end)
+
+  test("bb.tui.legacy_dispatch_fallback_and_session_uwsm_hyprcursor", function()
+    with_sandbox(function(sb)
+      sb:install_hyprctl_stub()
+      sb:install_footclient_stub()
+      sb:add_passthrough_wrapper("kaze-footclient", abs_repo .. "/bin/kaze-footclient")
+      sb:add_stub("impala", "exit 0\n")
+
+      local clients_json = '[{"address":"0x8888","class":"kaze-tui","title":"Wi-Fi (nmtui)"}]'
+      sb:clear_calls()
+      local r_close = sb:run_bin("bin/kaze-tui", { "wifi" }, {
+        HYPRLAND_INSTANCE_SIGNATURE = "sig-legacy",
+        TEST_HYPR_CLIENTS = clients_json,
+        TEST_HYPR_ACTIVE = '{"address":"0x8888","class":"kaze-tui","title":"Wi-Fi (nmtui)"}',
+        TEST_HYPR_DISPATCH_EXIT = "1",
+      })
+      assert_eq(r_close.code, 0, "kaze-tui legacy close fallback must exit 0")
+      assert_true(
+        has_call(sb:calls(), "hyprctl", { "dispatch", "closewindow", "address:0x8888" }) ~= nil,
+        "must fall back to closewindow address:0x8888, got:" .. format_calls(sb:calls())
+      )
+
+      sb:clear_calls()
+      local r_focus = sb:run_bin("bin/kaze-tui", { "wifi" }, {
+        HYPRLAND_INSTANCE_SIGNATURE = "sig-legacy",
+        TEST_HYPR_CLIENTS = clients_json,
+        TEST_HYPR_ACTIVE = '{"address":"0x1111","class":"foot","title":"shell"}',
+        TEST_HYPR_DISPATCH_EXIT = "1",
+      })
+      assert_eq(r_focus.code, 0, "kaze-tui legacy focus fallback must exit 0")
+      assert_true(
+        has_call(sb:calls(), "hyprctl", { "dispatch", "focuswindow", "address:0x8888" }) ~= nil,
+        "must fall back to focuswindow address:0x8888, got:" .. format_calls(sb:calls())
+      )
+
+      sb:install_systemctl_stub()
+      sb:install_dbus_stub()
+      sb:add_stub("uwsm", "exit 0\n")
+      sb:clear_calls()
+      local r_start = sb:run_bin("bin/kaze-session", { "start" }, {
+        WAYLAND_DISPLAY = "wayland-1",
+        XDG_CURRENT_DESKTOP = "Hyprland",
+        HYPRLAND_INSTANCE_SIGNATURE = "sig-uwsm",
+        UWSM_ID = "hyprland-uwsm",
+        TEST_TARGET_STATE = "inactive",
+      })
+      assert_eq(r_start.code, 0, "kaze-session start under UWSM must exit 0, stderr=" .. r_start.stderr)
+      assert_eq(#find_calls(sb:calls(), "dbus-update-activation-environment"), 0, "UWSM start must not clobber dbus activation env")
+      assert_true(#find_calls(sb:calls(), "uwsm") >= 1, "UWSM start should invoke uwsm finalize")
+      local env_file = read_file(sb.runtime .. "/kaze/session.env") or ""
+      assert_contains(env_file, "HYPRCURSOR_THEME=", "session.env must export HYPRCURSOR_THEME")
+      assert_contains(env_file, "HYPRCURSOR_SIZE=", "session.env must export HYPRCURSOR_SIZE")
+
+      sb:clear_calls()
+      local r_stop = sb:run_bin("bin/kaze-session", { "stop" }, {
+        HYPRLAND_INSTANCE_SIGNATURE = "sig-uwsm",
+        UWSM_ID = "hyprland-uwsm",
+        TEST_SYSTEMD_ENV = "WAYLAND_DISPLAY=wayland-1\nHYPRLAND_INSTANCE_SIGNATURE=sig-uwsm\n",
+      })
+      assert_eq(r_stop.code, 0, "kaze-session stop under UWSM must exit 0, stderr=" .. r_stop.stderr)
+      assert_eq(#find_calls(sb:calls(), "dbus-update-activation-environment"), 0, "UWSM stop must not clear activation env")
     end)
   end)
 end

@@ -147,14 +147,15 @@ end
 
 local title = entry.title
 local app_id = entry.app_id or "kaze-tui"
+local function dispatch_window(is_close, addr)
+    local target = "address:0x" .. addr
+    local dispatcher = is_close and "closewindow" or "focuswindow"
+    os.execute("hyprctl dispatch " .. dispatcher .. " " .. fs.shell_quote(target) .. " >/dev/null 2>&1")
+end
+
 local existing_addr, is_active = find_existing_tui(app_id, title)
 if existing_addr then
-    local win_arg = "'address:0x" .. existing_addr .. "'"
-    if is_active then
-        os.execute("hyprctl dispatch " .. fs.shell_quote("hl.dsp.window.close({ window = " .. win_arg .. " })") .. " >/dev/null 2>&1")
-    else
-        os.execute("hyprctl dispatch " .. fs.shell_quote("hl.dsp.focus({ window = " .. win_arg .. " })") .. " >/dev/null 2>&1")
-    end
+    dispatch_window(is_active, existing_addr)
     os.exit(0)
 end
 

@@ -7,6 +7,12 @@ local session_vars = "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGN
 local ctl = "systemctl --user "
 local dbus_env = "dbus-update-activation-environment "
 
+function M.is_uwsm()
+    local finalize = os.getenv("UWSM_FINALIZE_VARNAMES")
+    local id = os.getenv("UWSM_ID")
+    return (finalize ~= nil and finalize ~= "") or (id ~= nil and id ~= "")
+end
+
 local function owns_environment()
     local signature = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
     if not signature or signature == "" then return false end
@@ -51,6 +57,8 @@ function M.render_environment(cfg, previous)
     local tail = {
         entry("XCURSOR_THEME", cfg.cursor_theme),
         entry("XCURSOR_SIZE", tostring(cursor_size)),
+        entry("HYPRCURSOR_THEME", cfg.cursor_theme),
+        entry("HYPRCURSOR_SIZE", tostring(cursor_size)),
         entry("KAZE_PROFILE", profile),
         entry("KAZE_ENABLE_FCITX5", enable_fcitx5),
     }
@@ -95,12 +103,21 @@ function M.start()
     if not env_written then
         return nil, env_err or "could not write session environment"
     end
-    if not os.execute(dbus_env .. "--systemd " .. session_vars) then
-        clear_environment()
-        return nil, "could not export the Wayland activation environment"
+    local uwsm = M.is_uwsm()
+    if uwsm then
+        if fs.command_exists("uwsm") then
+            os.execute("uwsm finalize HYPRLAND_INSTANCE_SIGNATURE XCURSOR_THEME XCURSOR_SIZE HYPRCURSOR_THEME HYPRCURSOR_SIZE >/dev/null 2>&1 || true")
+        end
+    else
+        if not os.execute(dbus_env .. "--systemd " .. session_vars) then
+            clear_environment()
+            return nil, "could not export the Wayland activation environment"
+        end
     end
     if not os.execute(ctl .. "start " .. target) then
-        clear_environment()
+        if not uwsm then
+            clear_environment()
+        end
         return nil, "could not start " .. target
     end
     return true
@@ -111,16 +128,16 @@ function M.is_active()
 end
 
 function M.stop()
+    local uwsm = M.is_uwsm()
     local owns = owns_environment()
     if owns == nil then return nil, "cannot read systemd's activation environment" end
-    if not owns then return true end
+    if not owns and not uwsm then return true end
     local display_cli = fs.home() .. "/.local/bin/kaze-display"
     if fs.file_exists(display_cli) then
         os.execute(fs.shell_quote(display_cli) .. " cleanup >/dev/null 2>&1 || true")
     elseif fs.command_exists("kaze-display") then
         os.execute("kaze-display cleanup >/dev/null 2>&1 || true")
     end
-    -- Finish the MP4 while the compositor still exists.
     local recorder = "kaze-record.service"
     local status = fs.capture(ctl .. "show -p ActiveState --value " .. recorder)
     if status and status ~= "inactive\n" and status ~= "failed\n" then
@@ -131,8 +148,10 @@ function M.stop()
     if not os.execute(ctl .. "stop " .. target) then
         return nil, "could not stop " .. target
     end
-    local env_ok = clear_environment()
-    if not env_ok then return nil, "could not clear the Wayland activation environment" end
+    if not uwsm then
+        local env_ok = clear_environment()
+        if not env_ok then return nil, "could not clear the Wayland activation environment" end
+    end
     return true
 end
 

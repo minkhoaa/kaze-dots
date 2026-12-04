@@ -1,0 +1,47 @@
+#![deny(clippy::unwrap_used)]
+
+pub mod app_identity;
+pub mod battery_warning_monitor;
+pub mod brightness_poll_source;
+pub mod brightness_service;
+pub mod cpu_freq;
+pub mod cpu_stat;
+pub mod cpu_temp_sensor;
+pub mod day_night_schedule;
+pub mod dependency_service;
+pub mod desktop_entry;
+pub mod desktop_entry_launch;
+pub mod desktop_entry_poll_source;
+pub mod directory_scanner;
+pub mod disk_mounts;
+pub mod distro_info;
+pub mod easyeffects_service;
+pub mod font_family_catalog;
+pub mod format_units;
+pub mod freedesktop_key_file;
+pub mod gamma_service;
+pub mod hardware_info;
+pub mod icon_resolver;
+pub mod icon_theme_poll_source;
+pub mod intel_gpu;
+pub mod internal_app_metadata;
+pub mod keyboard_backlight_service;
+pub mod location_poll_source;
+pub mod location_service;
+pub mod lock_keys_poll_source;
+pub mod lock_keys_service;
+pub mod night_light_temperature_override;
+pub mod process;
+pub mod rfkill_helper;
+pub mod screen_time_service;
+pub mod sysmon_threshold_profile;
+pub mod system_monitor_service;
+pub mod telemetry_service;
+pub mod terminal_launch;
+pub mod v4l2_camera;
+pub mod weather_poll_source;
+pub mod weather_service;
+pub mod window_state;
+
+mod gpu_monitor;
+mod service_support;

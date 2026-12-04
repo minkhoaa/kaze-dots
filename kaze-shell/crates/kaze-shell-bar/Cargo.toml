@@ -1,0 +1,15 @@
+[package]
+name = "kaze-shell-bar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+image.workspace = true
+kaze-config.workspace = true
+kaze-render.workspace = true
+kaze-theme.workspace = true
+kaze-ui.workspace = true
