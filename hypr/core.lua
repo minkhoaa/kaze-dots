@@ -84,6 +84,10 @@ hl.config({
         direct_scanout = 1,
     },
 
+    cursor = {
+        no_hardware_cursors = hypr_user.no_hardware_cursors(cfg),
+    },
+
     xwayland = {
         force_zero_scaling = true,
     },
@@ -104,11 +108,15 @@ end
 
 hl.curve("snappy", { type = "bezier", points = { { 0.08, 0.9 }, { 0.15, 1.0 } } })
 hl.curve("fastOut", { type = "bezier", points = { { 0.2, 0.0 }, { 0.0, 1.0 } } })
+hl.curve("expressiveFastSpatial", { type = "bezier", points = { { 0.42, 1.67 }, { 0.21, 0.90 } } })
+hl.curve("expressiveDefaultSpatial", { type = "bezier", points = { { 0.38, 1.21 }, { 0.22, 1.00 } } })
+hl.curve("emphasizedDecel", { type = "bezier", points = { { 0.05, 0.70 }, { 0.10, 1.00 } } })
+hl.curve("emphasizedAccel", { type = "bezier", points = { { 0.30, 0.00 }, { 0.80, 0.15 } } })
 
-hl.animation({ leaf = "windowsIn", enabled = true, speed = 2.5, bezier = "snappy", style = "popin 88%" })
-hl.animation({ leaf = "windowsOut", enabled = true, speed = 2.0, bezier = "fastOut", style = "popin 90%" })
-hl.animation({ leaf = "windowsMove", enabled = true, speed = 3.0, bezier = "snappy" })
-hl.animation({ leaf = "workspaces", enabled = true, speed = 2.5, bezier = "snappy", style = "slide" })
-hl.animation({ leaf = "fade", enabled = true, speed = 2.5, bezier = "fastOut" })
-hl.animation({ leaf = "border", enabled = true, speed = 3.0, bezier = "fastOut" })
-hl.animation({ leaf = "layers", enabled = true, speed = 2.0, bezier = "snappy", style = "fade" })
+hl.animation({ leaf = "windowsIn", enabled = true, speed = 4.2, bezier = "expressiveDefaultSpatial", style = "popin 84%" })
+hl.animation({ leaf = "windowsOut", enabled = true, speed = 2.6, bezier = "emphasizedAccel", style = "popin 90%" })
+hl.animation({ leaf = "windowsMove", enabled = true, speed = 4.0, bezier = "expressiveDefaultSpatial" })
+hl.animation({ leaf = "workspaces", enabled = true, speed = 4.2, bezier = "expressiveDefaultSpatial", style = "slide" })
+hl.animation({ leaf = "fade", enabled = true, speed = 3.2, bezier = "emphasizedDecel" })
+hl.animation({ leaf = "border", enabled = true, speed = 4.0, bezier = "emphasizedDecel" })
+hl.animation({ leaf = "layers", enabled = true, speed = 3.2, bezier = "expressiveDefaultSpatial", style = "fade" })

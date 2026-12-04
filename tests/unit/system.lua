@@ -191,7 +191,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             end
             assert_eq(fs.read_file(prof_file), "full\n")
             assert_contains(assert(fs.read_file(layout_state_file)), 'preset = "island"\n')
-            assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), '[layout]\npreset = "island"\n')
+            assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), 'builtin = "Kanagawa"\n')
             assert_true(not fs.file_exists(cfg .. "/noctalia/config.toml"), "must not seed noctalia/config.toml")
 
             local backup_dir = assert(fs.read_file(cfg .. "/kaze/last-backup")):gsub("\n$", "")
@@ -1377,7 +1377,7 @@ fi
             return table.concat(list, "\n"), #list
         end
 
-        for _, prof in ipairs({ { name = "minimal", count = 27 }, { name = "full", count = 51 } }) do
+        for _, prof in ipairs({ { name = "minimal", count = 29 }, { name = "full", count = 53 } }) do
             local p_out, p_ok = read_all(pkg_script .. " --profile " .. prof.name .. " --dry-run 2>&1")
             local i_out, i_ok = read_all(inst_script .. " --profile " .. prof.name .. " --dry-run 2>&1")
             assert_true(p_ok, "install-packages.sh --dry-run failed for " .. prof.name .. ": " .. p_out)
@@ -1400,10 +1400,9 @@ fi
         local toml_diff = require("kaze.toml_diff")
         local tpl = assert(fs.read_file(repo_dir .. "/config/kaze-shell/config.toml"))
 
-        -- Modified values (user GUI edits) must produce zero drift
         local edited = tpl
             :gsub('mode = "dark"', 'mode = "light"')
-            :gsub('palette = "Kanagawa"', 'palette = "Catppuccin"')
+            :gsub('builtin = "Kanagawa"', 'builtin = "Catppuccin"')
             :gsub('directory = "~/Pictures/Wallpapers"', 'directory = "/home/tester/Pictures/Wallpapers"')
         local clean = toml_diff.diff(tpl, edited)
         assert_true(not clean.has_drift, "user value edits must not be reported as drift")
@@ -1412,23 +1411,22 @@ fi
         assert_eq(ck, 0)
         assert_eq(ci, 0)
 
-        -- Simulated older user config missing [corners], [canvas], corner_radius, and "display" end_slot
         local older = tpl
-            :gsub('\ncorner_radius = [^\n]+', '', 1)
-            :gsub('"tray", "display", "net"', '"tray", "net"')
-            :gsub('%[corners%].-%[control_center%]', '[control_center]')
+            :gsub('\nmargin_edge = [^\n]+', '', 1)
+            :gsub('"hyprland", "foot", "gtk3", "gtk4", "btop"', '"hyprland", "foot", "gtk3", "btop"')
+            :gsub('%[dock%].-%[desktop_widgets%]', '[desktop_widgets]')
         local drifted = toml_diff.diff(tpl, older)
         assert_true(drifted.has_drift, "older config must report drift")
         local ds, dk, di = toml_diff.summary_counts(drifted)
-        assert_eq(ds, 1, "missing [corners]")
-        assert_eq(dk, 1, "missing corner_radius key")
-        assert_eq(di, 1, "missing display end_slot")
+        assert_eq(ds, 1, "missing [dock]")
+        assert_eq(dk, 1, "missing margin_edge key")
+        assert_eq(di, 1, "missing gtk4 builtin_id")
 
         local report = toml_diff.format_report(drifted)
-        assert_contains(report, "[corners]")
-        assert_contains(report, "hot_enabled = false")
-        assert_contains(report, "[bar] " .. assert(tpl:match("\n(corner_radius = [^\n]+)")))
-        assert_contains(report, '[bar] end_slots: missing "display"')
+        assert_contains(report, "[dock]")
+        assert_contains(report, "enabled = false")
+        assert_contains(report, "[bar.default] " .. assert(tpl:match("\n(margin_edge = [^\n]+)")))
+        assert_contains(report, '[theme.templates] builtin_ids: missing "gtk4"')
 
         -- End-to-end CLI test for kaze-doctor --diff and normal [WARN] hint
         local tmp = make_tmp_dir()
@@ -1468,8 +1466,8 @@ fi
             local diff_out, diff_st = read_all(env .. " " .. doctor .. " --diff 2>&1")
             assert_true(diff_st, "--diff on drifted config failed: " .. diff_out)
             assert_contains(diff_out, "Status: drift detected (1 missing section(s), 1 missing key(s), 1 missing list item(s)).")
-            assert_contains(diff_out, "[corners]")
-            assert_contains(diff_out, '[bar] end_slots: missing "display"')
+            assert_contains(diff_out, "[dock]")
+            assert_contains(diff_out, '[theme.templates] builtin_ids: missing "gtk4"')
 
             local off_out, off_st = read_all(env .. " " .. doctor .. " --offline 2>&1")
             assert_true(off_st, "--offline doctor should still exit 0 on drift warning:\n" .. off_out)

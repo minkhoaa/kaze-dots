@@ -988,14 +988,72 @@ local function check_network_egress()
     if not fs.command_exists("ip") then
         return true, false
     end
-    local v4_ok = os.execute("LC_ALL=C ip -4 route get 1.1.1.1 >/dev/null 2>&1")
-    local v6_ok = os.execute("LC_ALL=C ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1")
-    local has_v4 = (v4_ok == true or v4_ok == 0)
-    local has_v6 = (v6_ok == true or v6_ok == 0)
+    local v4_def = (fs.capture("LC_ALL=C ip -4 route show default 2>/dev/null") or ""):match("%S")
+    local v4_addr = (fs.capture("LC_ALL=C ip -4 -o addr show scope global 2>/dev/null") or ""):match("%S")
+    local v6_def = (fs.capture("LC_ALL=C ip -6 route show default 2>/dev/null") or ""):match("%S")
+    local v6_addr = (fs.capture("LC_ALL=C ip -6 -o addr show scope global -tentative -dadfailed 2>/dev/null") or ""):match("%S")
+    local has_v4 = (v4_def ~= nil) or (v4_addr ~= nil)
+    local has_v6 = (v6_def ~= nil) and (v6_addr ~= nil)
     if not has_v4 and not has_v6 then
         return false, false
     end
     return true, (has_v4 and not has_v6)
+end
+
+local function probe_host_link_and_cpu()
+    local cpu_threads = tonumber((fs.capture("nproc 2>/dev/null") or ""):match("%d+")) or 4
+    local best_mbps = nil
+    local default_ifaces = {}
+    if fs.command_exists("ip") then
+        for _, fam in ipairs({ "-4", "-6" }) do
+            local out = fs.capture("LC_ALL=C ip " .. fam .. " route show default 2>/dev/null") or ""
+            for line in out:gmatch("[^\r\n]+") do
+                local dev = line:match("%sdev%s+(%S+)")
+                if dev and dev ~= "" then
+                    default_ifaces[dev] = true
+                end
+            end
+        end
+    end
+    local function read_iface_mbps(name)
+        local raw = fs.read_file("/sys/class/net/" .. name .. "/speed")
+        local n = raw and tonumber(raw:match("^%s*(%-?%d+)%s*$")) or nil
+        if n and n >= 1 and n <= 100000 then
+            return n
+        end
+        if fs.command_exists("iw") then
+            local iw_out = fs.capture("LC_ALL=C iw dev " .. q(name) .. " link 2>/dev/null") or ""
+            local num, unit = iw_out:match("tx bitrate:%s*([%d%.]+)%s*([GMk]?)Bit/s")
+            local br = tonumber(num)
+            if br and br > 0 then
+                if unit == "G" then return br * 1000 end
+                if unit == "k" then return br / 1000 end
+                return br
+            end
+        end
+        return nil
+    end
+    for dev in pairs(default_ifaces) do
+        local spd = read_iface_mbps(dev)
+        if spd and (not best_mbps or spd > best_mbps) then
+            best_mbps = spd
+        end
+    end
+    if not best_mbps then
+        local out = fs.capture("LC_ALL=C ls -1 /sys/class/net 2>/dev/null") or ""
+        for dev in out:gmatch("[^\r\n]+") do
+            if dev ~= "lo" then
+                local st = (fs.read_file("/sys/class/net/" .. dev .. "/operstate") or ""):match("^%s*(%S+)")
+                if st == "up" then
+                    local spd = read_iface_mbps(dev)
+                    if spd and (not best_mbps or spd > best_mbps) then
+                        best_mbps = spd
+                    end
+                end
+            end
+        end
+    end
+    return best_mbps, cpu_threads
 end
 
 local function avail_kib(dir)
@@ -1136,8 +1194,8 @@ local function probe_warmup_pkg(work_dir, group, tmpl, pkg, limit, ipv4_only)
     return mirror.validate_probe_sample(parsed, sz, head, actual_limit, 2.5, { allow_timeout = true })
 end
 
--- Phase 2A: Sustained single-stream pipe into Lua (256 KiB chunks, 0 disk writes) + Q1..Q4 quartile analysis
-local function probe_sustained_stream(work_dir, group, tmpl, single_pkgs, max_time, ipv4_only)
+local function probe_sustained_stream(work_dir, group, tmpl, single_pkgs, max_time, ipv4_only, single_cap_bytes)
+    local cap_bytes = tonumber(single_cap_bytes) or mirror.SINGLE_CAP_BYTES
     local targets = {}
     for _, pkg in ipairs(single_pkgs or {}) do
         targets[#targets + 1] = {
@@ -1157,8 +1215,8 @@ local function probe_sustained_stream(work_dir, group, tmpl, single_pkgs, max_ti
         local tgt = targets[attempt]
         os.remove(meta_path)
         local range_flag = ""
-        if tgt.csize and tgt.csize > mirror.SINGLE_CAP_BYTES then
-            range_flag = string.format("--range 0-%d", mirror.SINGLE_CAP_BYTES - 1)
+        if tgt.csize and tgt.csize > cap_bytes then
+            range_flag = string.format("--range 0-%d", cap_bytes - 1)
         end
         local write_out = "%output{" .. meta_path .. "}1\\t" .. mirror.EXTENDED_WRITE_OUT_TEMPLATE
         local cmd = string.format(
@@ -1213,12 +1271,14 @@ local function probe_sustained_stream(work_dir, group, tmpl, single_pkgs, max_ti
     return nil
 end
 
--- Phase 2B: 4-stream parallel aggregate saturation via single curl -Z --parallel-max 4
-local function probe_multi_stream_4x(work_dir, group, tmpl, multi_pkgs, max_time, ipv4_only)
+local function probe_multi_stream_nx(work_dir, group, tmpl, multi_pkgs, max_time, ipv4_only, profile)
     if not multi_pkgs or #multi_pkgs < 2 then return nil end
+    local want_streams = (type(profile) == "table" and tonumber(profile.multi_streams)) or 4
+    local multi_cap = (type(profile) == "table" and tonumber(profile.multi_cap_bytes)) or mirror.MULTI_CAP_BYTES
+    local stream_n = math.max(2, math.min(want_streams, #multi_pkgs))
     local items = {}
-    local max_pkg_sz = mirror.MULTI_CAP_BYTES
-    for i = 1, math.min(4, #multi_pkgs) do
+    local max_pkg_sz = multi_cap
+    for i = 1, stream_n do
         local pkg = multi_pkgs[i]
         if pkg.csize > max_pkg_sz then max_pkg_sz = pkg.csize end
         items[#items + 1] = {
@@ -1229,8 +1289,8 @@ local function probe_multi_stream_4x(work_dir, group, tmpl, multi_pkgs, max_time
     end
     local cfg_path = work_dir .. "/p2b.curlrc"
     fs.write_atomic(cfg_path, mirror.build_parallel_curl_config(items, {
-        limit = mirror.MULTI_CAP_BYTES,
-        max_filesize = max_pkg_sz + 65536, -- allow non-Range mirrors to stream 200 OK under --max-time
+        limit = multi_cap,
+        max_filesize = max_pkg_sz + 65536,
         connect_timeout = 3,
         max_time = max_time,
         speed_time = 2,
@@ -1238,7 +1298,8 @@ local function probe_multi_stream_4x(work_dir, group, tmpl, multi_pkgs, max_time
         ipv4_only = ipv4_only,
     }))
     local out = capture_any(string.format(
-        "LC_ALL=C curl -q --parallel --parallel-immediate --parallel-max 4 -K %s 2>/dev/null",
+        "LC_ALL=C curl -q --parallel --parallel-immediate --parallel-max %d -K %s 2>/dev/null",
+        stream_n,
         q(cfg_path)
     ))
     os.remove(cfg_path)
@@ -1374,8 +1435,7 @@ local function verify_secondary_repos_batch(work_dir, group, candidate_urls, ipv
     return verified
 end
 
--- Stage 3 (--bench): Real-package fakeroot pacman -Sw A/B + Pre/Post comparison
-local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_repo, staged_overrides, best_eff_mbps, fast_mode, on_progress)
+local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_repo, staged_overrides, best_eff_mbps, cpu_threads, fast_mode, on_progress)
     if db_lock_exists(opts.pacman_conf, opts.test_root) then
         return { ok = false, reason = "pacman db.lck exists" }, nil
     end
@@ -1383,7 +1443,13 @@ local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_r
         return { ok = false, reason = "requires pacman and fakeroot in PATH" }, nil
     end
 
-    local target_bytes = math.max(32 * 1024 * 1024, math.min(96 * 1024 * 1024, (best_eff_mbps or 150) * 1e6 / 8.0 * 2.5))
+    local bench_profile = mirror.adaptive_probe_profile({
+        link_mbps = best_eff_mbps,
+        cpu_threads = cpu_threads,
+        avail_kib = avail_kib(work_dir),
+        fast = fast_mode,
+    })
+    local target_bytes = bench_profile.bench_target_bytes
     local batch, expected_bytes = mirror.select_bench_batch(pkgs_by_repo, target_bytes)
     if not batch or #batch < 8 then
         return { ok = false, reason = "insufficient real packages in fresh repo DBs for --bench" }, nil
@@ -1479,14 +1545,7 @@ local function run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_r
         batch_mib = expected_bytes / (1024 * 1024),
     }
 
-    -- A/B on staged winning mirrorlists across {3, 5, 8, 12} (+ cur_pd if different)
-    local candidates = { 3, 5, 8, 12 }
-    local has_cur = false
-    for _, c in ipairs(candidates) do if c == cur_pd then has_cur = true end end
-    if not has_cur then
-        candidates[#candidates + 1] = cur_pd
-        table.sort(candidates)
-    end
+    local candidates = mirror.select_pd_candidates(best_eff_mbps, cpu_threads, cur_pd)
 
     local samples_by_pd = {}
     for _, pd in ipairs(candidates) do samples_by_pd[pd] = {} end
@@ -1661,6 +1720,14 @@ local function execute_scan(scan_opts, on_progress)
     fs.mkdir_p(staged_dir)
     local best_eff_overall = 100
     local zero_healthy_groups = 0
+    local host_link_mbps, host_cpu_threads = probe_host_link_and_cpu()
+    local work_avail_kib = avail_kib(work_dir)
+    local base_profile = mirror.adaptive_probe_profile({
+        link_mbps = host_link_mbps,
+        cpu_threads = host_cpu_threads,
+        avail_kib = work_avail_kib,
+        fast = fast_mode,
+    })
 
     local group_status = {}
     for i, grp in ipairs(parsed_conf.groups) do
@@ -1746,10 +1813,12 @@ local function execute_scan(scan_opts, on_progress)
             if repo_pkgs and #repo_pkgs > 0 then
                 pkgs_by_repo[grp.representative_repo] = repo_pkgs
             end
-            local probe_pkgs = mirror.select_probe_packages(repo_pkgs or {})
+            local probe_pkgs = mirror.select_probe_packages(repo_pkgs or {}, nil, {
+                single_target_bytes = base_profile.single_cap_bytes,
+                multi_count = base_profile.multi_streams,
+            })
             local p_single_1 = probe_pkgs.singles[1]
 
-            -- Phase 1B: warm-up slice on real large package (sequential, 8 MiB / 4 MiB)
             local warm_scores = {}
             for wi, url in ipairs(wide_list) do
                 group_status[gi].detail = string.format("1B warmup %d/%d", wi, #wide_list)
@@ -1762,6 +1831,24 @@ local function execute_scan(scan_opts, on_progress)
             end
             table.sort(warm_scores, function(a, b) return a.wire_mbps > b.wire_mbps end)
 
+            local warm_peak_mbps = warm_scores[1] and warm_scores[1].wire_mbps or nil
+            local est_link_mbps = host_link_mbps
+            if warm_peak_mbps and (not est_link_mbps or warm_peak_mbps > est_link_mbps) then
+                est_link_mbps = warm_peak_mbps
+            end
+            local group_profile = mirror.adaptive_probe_profile({
+                link_mbps = est_link_mbps,
+                cpu_threads = host_cpu_threads,
+                avail_kib = work_avail_kib,
+                fast = fast_mode,
+            })
+            if group_profile.multi_streams > #probe_pkgs.multis then
+                probe_pkgs = mirror.select_probe_packages(repo_pkgs or {}, nil, {
+                    single_target_bytes = group_profile.single_cap_bytes,
+                    multi_count = group_profile.multi_streams,
+                })
+            end
+
             local final_n = fast_mode and 3 or (grp.kind == "arch" and 5 or 4)
             local finalists, seen_f = {}, {}
             for i = 1, math.min(final_n, #warm_scores) do
@@ -1773,7 +1860,6 @@ local function execute_scan(scan_opts, on_progress)
                 seen_f[cur_active[1]] = true
             end
 
-            -- Phase 2A: Sustained single-stream pipe + Q1..Q4 burst-shaping decomposition
             local deep_by_url = {}
             for _, u in ipairs(finalists) do deep_by_url[u] = {} end
             local p2a_step, p2a_total = 0, deep_rounds * math.max(#finalists, 1)
@@ -1788,7 +1874,7 @@ local function execute_scan(scan_opts, on_progress)
                     p2a_step = p2a_step + 1
                     local h = mirror.canonical_host(url)
                     group_status[gi].detail = string.format("2A stream %d/%d (%s)", p2a_step, p2a_total, h)
-                    local s = probe_sustained_stream(work_dir, grp, url, probe_pkgs.singles, max_time_2a, ipv4_only)
+                    local s = probe_sustained_stream(work_dir, grp, url, probe_pkgs.singles, max_time_2a, ipv4_only, group_profile.single_cap_bytes)
                     if s then
                         deep_by_url[url][#deep_by_url[url] + 1] = s
                         local leaders = {}
@@ -1807,9 +1893,11 @@ local function execute_scan(scan_opts, on_progress)
                 end
             end
 
-            -- Phase 2B: 4-stream parallel aggregate saturation on all Phase 2A finalists (apples-to-apples)
             local p2a_rank = mirror.rank_deep_results(deep_by_url, cur_active, {
-                force = true, min_samples = fast_mode and 1 or 2, parallel_downloads = 1,
+                force = true,
+                min_samples = fast_mode and 1 or 2,
+                parallel_downloads = 1,
+                canonical_workload_mbit = group_profile.canonical_workload_mbit,
             })
             local multi_targets, seen_mt = {}, {}
             for _, item in ipairs(p2a_rank.ranked or {}) do
@@ -1834,17 +1922,16 @@ local function execute_scan(scan_opts, on_progress)
                 end
                 for _, url in ipairs(order) do
                     p2b_step = p2b_step + 1
-                    group_status[gi].detail = string.format("2B 4x-stream %d/%d", p2b_step, p2b_total)
-                    local b4 = probe_multi_stream_4x(work_dir, grp, url, probe_pkgs.multis, max_time_2b, ipv4_only)
+                    group_status[gi].detail = string.format("2B %dx-stream %d/%d", group_profile.multi_streams, p2b_step, p2b_total)
+                    local b4 = probe_multi_stream_nx(work_dir, grp, url, probe_pkgs.multis, max_time_2b, ipv4_only, group_profile)
                     if b4 then
                         multi_by_url[url][#multi_by_url[url] + 1] = b4
                         emit_prog(base_pct + math.floor(span_pct * (0.80 + 0.15 * (p2b_step / p2b_total))),
-                            string.format("%s: Phase 2B: 4x saturation (%d/%d)", grp.basename, p2b_step, p2b_total))
+                            string.format("%s: Phase 2B: %dx saturation (%d/%d)", grp.basename, group_profile.multi_streams, p2b_step, p2b_total))
                     end
                 end
             end
 
-            -- Verify secondary repos (freshness + median size)
             group_status[gi].detail = "Verifying repositories"
             emit_prog(base_pct + math.floor(span_pct * 0.95),
                 grp.basename .. ": Verifying secondary repositories")
@@ -1861,6 +1948,7 @@ local function execute_scan(scan_opts, on_progress)
                 min_samples = fast_mode and 1 or 2,
                 multi_by_url = multi_by_url,
                 parallel_downloads = parsed_conf.parallel_downloads or 5,
+                canonical_workload_mbit = group_profile.canonical_workload_mbit,
             })
 
             if not rank_res.ranked or #rank_res.ranked == 0 then
@@ -1886,6 +1974,7 @@ local function execute_scan(scan_opts, on_progress)
                 deep_by_url = verified_deep,
                 multi_by_url = multi_by_url,
                 min_samples = fast_mode and 1 or 2,
+                canonical_workload_mbit = group_profile.canonical_workload_mbit,
                 rank_res = rank_res,
             }
         end
@@ -1898,7 +1987,7 @@ local function execute_scan(scan_opts, on_progress)
 
     local pd_res, pre_res = nil, nil
     if do_bench then
-        pd_res, pre_res = run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_repo, staged_overrides, best_eff_overall, fast_mode, emit_prog)
+        pd_res, pre_res = run_stage3_bench(work_dir, base_conf_text, parsed_conf, pkgs_by_repo, staged_overrides, best_eff_overall, host_cpu_threads, fast_mode, emit_prog)
     end
 
     if owned_wd then os.execute("rm -rf -- " .. q(work_dir)) end
@@ -1979,6 +2068,7 @@ if opts.tui then
                     min_samples = g.min_samples or 2,
                     multi_by_url = g.multi_by_url,
                     parallel_downloads = (scan_res.parsed_conf and scan_res.parsed_conf.parallel_downloads) or 5,
+                    canonical_workload_mbit = g.canonical_workload_mbit,
                 })
             end
             if rr and #(rr.ranked or {}) > 0 then

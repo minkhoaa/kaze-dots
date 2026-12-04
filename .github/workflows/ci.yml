@@ -71,7 +71,12 @@ jobs:
             pkg-config \
             libwayland-dev \
             libxkbcommon-dev \
-            libpam0g-dev
+            libpam0g-dev \
+            libical-dev \
+            libqalculate-dev \
+            libpipewire-0.3-dev \
+            libwireplumber-0.5-dev \
+            libglib2.0-dev
 
       - name: Read Rust toolchain channel
         id: toolchain
@@ -102,4 +107,4 @@ jobs:
         run: cargo test --workspace --frozen
 
       - name: Run kaze-ui display-free tests
-        run: cargo test -p kaze-ui --no-default-features --frozen
+        run: cargo test -p kaze-ui --frozen

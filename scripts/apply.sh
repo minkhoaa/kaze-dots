@@ -270,6 +270,11 @@ done
 if [ -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]; then
     backup_and_link "$REPO_DIR/kaze-shell/target/release/kaze-shell" "$BIN_HOME/kaze-shell"
 fi
+for helper_bin in kaze-dmenu kaze-pam-helper; do
+    if [ -x "$REPO_DIR/kaze-shell/target/release/$helper_bin" ]; then
+        backup_and_link "$REPO_DIR/kaze-shell/target/release/$helper_bin" "$BIN_HOME/$helper_bin"
+    fi
+done
 
 seed_editable_file "$REPO_DIR/config/kaze-shell/config.toml" "$CONFIG_HOME/kaze-shell/config.toml"
 
@@ -420,9 +425,54 @@ if [ -f "$BACKUP_DIR/system-changes.env" ]; then
             sudo rm -f -- "$GREETER_BIN"
             echo "Removed greeter shell binary: $GREETER_BIN"
         fi
+        if [ -n "${PAM_HELPER_BIN:-}" ] && [ -f "$PAM_HELPER_BIN" ]; then
+            sudo rm -f -- "$PAM_HELPER_BIN"
+            echo "Removed greeter PAM helper binary: $PAM_HELPER_BIN"
+        fi
         if [ -n "${GREETER_CACHE:-}" ] && [ -d "$GREETER_CACHE" ]; then
             sudo rm -rf -- "$GREETER_CACHE"
             echo "Removed greeter asset cache: $GREETER_CACHE"
+        fi
+        if [ "${TUNE_APPLIED:-false}" = true ]; then
+            if [ -n "${TUNE_BIN:-}" ] && [ -x "$TUNE_BIN" ]; then
+                if [ -n "${TUNE_TEST_ROOT:-}" ]; then
+                    "$TUNE_BIN" --rollback --test-root "$TUNE_TEST_ROOT" || true
+                else
+                    "$TUNE_BIN" --rollback || true
+                fi
+                echo "Reverted Kaze dynamic system tuning"
+            elif command -v kaze-tune >/dev/null 2>&1; then
+                if [ -n "${TUNE_TEST_ROOT:-}" ]; then
+                    kaze-tune --rollback --test-root "$TUNE_TEST_ROOT" || true
+                else
+                    kaze-tune --rollback || true
+                fi
+                echo "Reverted Kaze dynamic system tuning"
+            else
+                tune_prefix="${TUNE_TEST_ROOT:-}"
+                for tf in /etc/sysctl.d/90-kaze-tune.conf /etc/modules-load.d/90-kaze-tcp.conf /etc/NetworkManager/conf.d/90-kaze-wifi.conf /etc/udev/rules.d/90-kaze-io.rules /var/lib/kaze-tune/state.json; do
+                    if [ -f "${tune_prefix}${tf}" ]; then
+                        if [ -n "$tune_prefix" ]; then
+                            rm -f -- "${tune_prefix}${tf}" || true
+                        else
+                            sudo rm -f -- "$tf" || true
+                        fi
+                    fi
+                done
+                if [ -z "$tune_prefix" ] && command -v sysctl >/dev/null 2>&1; then
+                    sudo sysctl --system >/dev/null 2>&1 || true
+                fi
+                echo "Reverted Kaze dynamic system tuning drop-ins"
+            fi
+        fi
+        if [ "${MIRROR_OPTIMIZED:-false}" = true ]; then
+            if [ -n "${MIRROR_BIN:-}" ] && [ -x "$MIRROR_BIN" ]; then
+                "$MIRROR_BIN" --rollback || true
+                echo "Reverted Kaze Pacman mirror optimization"
+            elif command -v kaze-mirror >/dev/null 2>&1; then
+                kaze-mirror --rollback || true
+                echo "Reverted Kaze Pacman mirror optimization"
+            fi
         fi
         if [ -n "${ENABLED_SYS_UNITS:-}" ] && command -v systemctl >/dev/null 2>&1; then
             for u in $ENABLED_SYS_UNITS; do

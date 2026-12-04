@@ -1,0 +1,259 @@
+use super::{polkit_poll_source::Conversation, polkit_session_support::AgentSubject};
+use crate::{call, get, proxy, Properties};
+use kaze_security::SecureBuffer;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use zbus::{
+    connection::Builder, fdo::DBusProxy, message::Header, names::OwnedUniqueName, Connection,
+};
+
+const NAME: &str = "org.freedesktop.PolicyKit1";
+const AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
+const AUTHORITY: &str = "org.freedesktop.PolicyKit1.Authority";
+const PATH: &str = "/org/kaze-shell/PolkitAuthenticationAgent";
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
+pub enum Error {
+    Failed(String),
+    Cancelled(String),
+    NotAuthorized(String),
+    #[zbus(error)]
+    Bus(zbus::Error),
+}
+
+pub enum ConversationEvent {
+    Prompt { text: String, echo: bool },
+    Message { text: String, error: bool },
+}
+
+pub enum UserResponse {
+    Authenticate {
+        uid: u32,
+        events: mpsc::Sender<ConversationEvent>,
+        answers: mpsc::Receiver<SecureBuffer>,
+    },
+    Cancel,
+}
+
+pub struct AuthenticationRequest {
+    pub action: String,
+    pub message: String,
+    pub icon: String,
+    pub users: Vec<u32>,
+    pub response: oneshot::Sender<UserResponse>,
+}
+
+type Pending = Arc<Mutex<Option<(String, watch::Sender<bool>)>>>;
+
+struct Interface {
+    owner: OwnedUniqueName,
+    requests: mpsc::Sender<AuthenticationRequest>,
+    pending: Pending,
+}
+
+impl Interface {
+    fn validate(&self, header: &Header<'_>) -> Result<(), Error> {
+        if header
+            .sender()
+            .is_some_and(|sender| sender.as_str() == self.owner.as_str())
+        {
+            Ok(())
+        } else {
+            Err(Error::NotAuthorized(
+                "Not the registered polkit authority".into(),
+            ))
+        }
+    }
+
+    async fn authenticate(
+        &self,
+        request: AuthenticationRequest,
+        response: oneshot::Receiver<UserResponse>,
+        cookie: String,
+    ) -> Result<(), Error> {
+        let users = request.users.clone();
+        self.requests
+            .try_send(request)
+            .map_err(|_| Error::Failed("Authentication UI unavailable".into()))?;
+        let UserResponse::Authenticate {
+            uid,
+            events,
+            mut answers,
+        } = response
+            .await
+            .map_err(|_| Error::Cancelled("No authentication response".into()))?
+        else {
+            return Err(Error::Cancelled("User canceled authentication".into()));
+        };
+        if !users.contains(&uid) {
+            return Err(Error::NotAuthorized(
+                "Identity was not offered by polkit".into(),
+            ));
+        }
+        let mut conversation = Conversation::start(uid, cookie)
+            .ok_or_else(|| Error::Failed("Polkit authentication library unavailable".into()))?;
+        loop {
+            tokio::select! {
+                result = &mut conversation.completed => return if result == Ok(true) { Ok(()) } else { Err(Error::Failed("Authentication failed".into())) },
+                Some(event) = conversation.events.recv() => {
+                    events.try_send(event).map_err(|_| Error::Cancelled("Authentication UI unavailable".into()))?;
+                },
+                answer = answers.recv() => {
+                    let answer = answer.ok_or_else(|| Error::Cancelled("Authentication UI closed".into()))?;
+                    if !conversation.respond(answer) { return Err(Error::Failed("Authentication session ended".into())); }
+                }
+            }
+        }
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
+impl Interface {
+    #[allow(clippy::too_many_arguments)]
+    async fn begin_authentication(
+        &self,
+        action_id: String,
+        message: String,
+        icon_name: String,
+        _details: std::collections::HashMap<String, String>,
+        cookie: String,
+        identities: Vec<(String, Properties)>,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), Error> {
+        self.validate(&header)?;
+        let mut users: Vec<_> = identities
+            .iter()
+            .filter(|(kind, _)| kind == "unix-user")
+            .filter_map(|(_, props)| get::<u32>(props, "uid"))
+            .collect();
+        users.sort_unstable();
+        users.dedup();
+        if users.is_empty() {
+            return Err(Error::Failed("No supported polkit identities".into()));
+        }
+        let mut pending = self.pending.lock().await;
+        if pending.is_some() {
+            return Err(Error::Failed(
+                "Authentication is already in progress".into(),
+            ));
+        }
+        let (cancel, mut cancelled) = watch::channel(false);
+        *pending = Some((cookie.clone(), cancel));
+        drop(pending);
+        let (response, answered) = oneshot::channel();
+        let request = AuthenticationRequest {
+            action: action_id,
+            message,
+            icon: icon_name,
+            users,
+            response,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancelled.changed() => Err(Error::Cancelled("Authentication canceled".into())),
+            result = tokio::time::timeout(Duration::from_secs(240), self.authenticate(request, answered, cookie)) => result.map_err(|_| Error::Cancelled("Authentication timed out".into())).and_then(|result| result),
+        };
+        *self.pending.lock().await = None;
+        result
+    }
+
+    async fn cancel_authentication(
+        &self,
+        cookie: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(), Error> {
+        self.validate(&header)?;
+        if let Some((current, cancel)) = self.pending.lock().await.as_ref() {
+            if current == cookie {
+                cancel.send_replace(true);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn wire_subject(subject: &AgentSubject) -> zbus::Result<(&str, Properties)> {
+    Ok(match subject {
+        AgentSubject::Session(id) => (
+            "unix-session",
+            Properties::from([(
+                "session-id".into(),
+                zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(id.as_str()))?,
+            )]),
+        ),
+        AgentSubject::User(uid) => (
+            "unix-user",
+            Properties::from([("uid".into(), (*uid).into())]),
+        ),
+    })
+}
+
+pub struct PolkitAgent {
+    connection: Connection,
+    owner: OwnedUniqueName,
+    subject: AgentSubject,
+    pending: Pending,
+}
+
+impl PolkitAgent {
+    pub async fn start(
+        builder: Builder<'_>,
+        subject: AgentSubject,
+        locale: &str,
+    ) -> zbus::Result<(Self, mpsc::Receiver<AuthenticationRequest>)> {
+        let connection = builder.build().await?;
+        let owner: OwnedUniqueName = DBusProxy::new(&connection)
+            .await?
+            .get_name_owner(NAME.try_into()?)
+            .await?;
+        let (requests, receiver) = mpsc::channel(4);
+        let pending = Pending::default();
+        connection
+            .object_server()
+            .at(
+                PATH,
+                Interface {
+                    owner: owner.clone(),
+                    requests,
+                    pending: pending.clone(),
+                },
+            )
+            .await?;
+        let authority = proxy(&connection, owner.as_str(), AUTHORITY_PATH, AUTHORITY).await?;
+        call::<_, ()>(
+            &authority,
+            "RegisterAuthenticationAgent",
+            &(wire_subject(&subject)?, locale, PATH),
+        )
+        .await?;
+        Ok((
+            Self {
+                connection,
+                owner,
+                subject,
+                pending,
+            },
+            receiver,
+        ))
+    }
+
+    pub async fn stop(self) -> zbus::Result<()> {
+        if let Some((_, cancel)) = self.pending.lock().await.as_ref() {
+            cancel.send_replace(true);
+        }
+        let authority = proxy(
+            &self.connection,
+            self.owner.as_str(),
+            AUTHORITY_PATH,
+            AUTHORITY,
+        )
+        .await?;
+        call(
+            &authority,
+            "UnregisterAuthenticationAgent",
+            &(wire_subject(&self.subject)?, PATH),
+        )
+        .await
+    }
+}

@@ -1,77 +1,130 @@
 import re
 import sys
-from collections import Counter
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+SHELL = ROOT / "kaze-shell" / "crates"
+FORBIDDEN_DIRS = [
+    ROOT / "kaze-shell" / "assets",
+    ROOT / "tests" / "noctalia-conformance",
+    SHELL / "kaze-app" / "src" / "bin" / "kaze_conformance_probe",
+]
+FORBIDDEN_TERMS = re.compile(r"noctalia|tabler_glyph|kaze-tabler|emoji\.json", re.IGNORECASE)
+SURFACE_SHADOW_BLUR = re.compile(r"SURFACE_SHADOW_BLUR\s*:\s*f32\s*=\s*([0-9.]+)")
 
-SHELL = Path(__file__).resolve().parents[1] / "kaze-shell" / "crates"
-FUNCTION = re.compile(r"\bfn\s+(\w+)\s*[<(]")
-TEST_MODULE = re.compile(r"(?m)^\s*#\[cfg\(test\)\]\s*mod\s+\w+\s*\{")
-DIRECT_CHROME = re.compile(
-    r"\b(?:Color|SkiaColor|CosmicColor)\s*::\s*(rgba|from_(?:hex(?:_or)?|rgba8))\b"
-    r"|\bPaintCmd\s*::\s*(RoundedRect(?:Ex)?|GradientRect|Shadow|Circle|Line|Arc"
-    r"|Polyline|NotchPill|Text|TabularText|RichText|UiText|Icon)\b"
-)
-ASSET_COMMANDS = {
-    ("kaze-ext-bar/src/widgets.rs", "build_widget_visuals", "from_hex"): 1,
-    ("kaze-ext-bar/src/widgets.rs", "render_visualizer", "Polyline"): 1,
-    ("kaze-ext-bar/src/widgets.rs", "render_visualizer", "Arc"): 1,
-    ("kaze-ext-canvas/src/lib.rs", "build_desktop_surface", "from_hex"): 1,
-    ("kaze-ext-canvas/src/render.rs", "render_widget_group", "from_hex"): 1,
-    ("kaze-ext-canvas/src/render.rs", "render_builtin_sticker", "Polyline"): 3,
-    ("kaze-ext-canvas/src/render.rs", "render_builtin_sticker", "Circle"): 2,
-    ("kaze-ext-canvas/src/render.rs", "parse_svg_sticker", "Circle"): 1,
-    ("kaze-ext-canvas/src/render.rs", "parse_svg_sticker", "RoundedRect"): 1,
-    ("kaze-ext-canvas/src/render.rs", "parse_svg_sticker", "Line"): 1,
-    ("kaze-ext-canvas/src/render.rs", "parse_svg_sticker", "Polyline"): 2,
-    ("kaze-ext-canvas/src/render.rs", "parse_svg_paint", "from_hex"): 1,
-    ("kaze-ext-capture/src/editor.rs", "apply_shape", "from_rgba8"): 1,
-    ("kaze-ext-capture/src/editor.rs", "draw_text", "rgba"): 1,
-    ("kaze-ext-capture/src/lib.rs", "rebuild", "rgba"): 3,
-    ("kaze-ext-cc/src/lib.rs", "append_plugin_row", "from_hex_or"): 1,
-    ("kaze-ext-settings/src/fields.rs", "parse", "from_hex"): 1,
-    ("kaze-ext-settings/src/view.rs", "draw", "rgba"): 2,
-    ("kaze-ext-theming/src/template.rs", "render_template", "from_hex"): 1,
-    ("kaze-ext-wallpaper/src/decode.rs", "solid_color", "from_hex"): 1,
-    ("kaze-ext-wallpaper/src/frame.rs", "load_wallpaper_job", "rgba"): 1,
-    ("kaze-ext-wallpaper/src/frame.rs", "cover_scale_to_bgra", "rgba"): 1,
-    ("kaze-ext-wallpaper/src/lib.rs", "extract_dynamic_palette_with_seed", "rgba"): 1,
-    ("kaze-greeter/src/sync.rs", "plain_color", "from_hex_or"): 1,
-    ("kaze-greeter/src/sync.rs", "plain_color", "rgba"): 1,
-    ("kaze-greeter/src/sync.rs", "placeholder_avatar", "from_hex_or"): 1,
-    ("kaze-greeter/src/sync.rs", "placeholder_avatar", "rgba"): 1,
-    ("kaze-lock/src/lib.rs", "run_lock_worker", "from_hex_or"): 1,
-    ("kaze-lock/src/lib.rs", "run_lock_worker", "rgba"): 1,
-}
+
+def has_rust_comment(source: str) -> list[int]:
+    lines = []
+    i = 0
+    n = len(source)
+    line = 1
+    in_string = False
+    raw_hashes = None
+    in_char = False
+    while i < n:
+        ch = source[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if raw_hashes is not None:
+            if ch == '"':
+                k = 0
+                while i + 1 + k < n and source[i + 1 + k] == "#" and k < raw_hashes:
+                    k += 1
+                if k == raw_hashes:
+                    raw_hashes = None
+                    i += 1 + k
+                    continue
+            i += 1
+            continue
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                if source[i + 1] == "\n":
+                    line += 1
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if in_char:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_char = False
+            i += 1
+            continue
+        if ch == "r" and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
+            j = i + 1
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                raw_hashes = j - (i + 1)
+                i = j + 1
+                continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == "'":
+            if i + 2 < n and source[i + 1] == "\\" and source[i + 2] != "\n":
+                in_char = True
+                i += 1
+                continue
+            if i + 2 < n and source[i + 2] == "'":
+                i += 3
+                continue
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] in ("/", "*"):
+            lines.append(line)
+            if source[i + 1] == "/":
+                while i < n and source[i] != "\n":
+                    i += 1
+            else:
+                i += 2
+                while i + 1 < n and not (source[i] == "*" and source[i + 1] == "/"):
+                    if source[i] == "\n":
+                        line += 1
+                    i += 1
+                i += 2
+            continue
+        i += 1
+    return lines
 
 
 def check() -> bool:
-    usage = Counter()
     passed = True
-    for crate in sorted(SHELL.iterdir()):
-        if not (crate.name.startswith("kaze-ext-") or crate.name in {"kaze-lock", "kaze-greeter"}):
-            continue
-        for path in sorted((crate / "src").rglob("*.rs")):
-            if path.name == "tests.rs" or "tests" in path.relative_to(crate).parts:
-                continue
-            source = TEST_MODULE.split(path.read_text(), maxsplit=1)[0]
-            function = "<module>"
-            relative = path.relative_to(SHELL).as_posix()
-            for line_number, line in enumerate(source.splitlines(), 1):
-                code = line.split("//", 1)[0]
-                match = FUNCTION.search(code)
-                if match:
-                    function = match[1]
-                for use in DIRECT_CHROME.finditer(code):
-                    key = (relative, function, use[1] or use[2])
-                    usage[key] += 1
-                    if usage[key] > ASSET_COMMANDS.get(key, 0):
-                        print(f"{relative}:{line_number}: use a KDS primitive for {use[0]}", file=sys.stderr)
-                        passed = False
-    for key, expected in ASSET_COMMANDS.items():
-        if usage[key] < expected:
-            print(f"{key[0]}: remove stale KDS exception for {key[1]} ({key[2]})", file=sys.stderr)
+    for forbidden in FORBIDDEN_DIRS:
+        if forbidden.exists():
+            print(f"forbidden Noctalia path exists: {forbidden.relative_to(ROOT)}", file=sys.stderr)
             passed = False
+
+    tokens_path = SHELL / "kaze-ui" / "src" / "kit_layout" / "tokens.rs"
+    if tokens_path.is_file():
+        m = SURFACE_SHADOW_BLUR.search(tokens_path.read_text())
+        if not m or float(m.group(1)) != 0.0:
+            print("KDS requires SURFACE_SHADOW_BLUR = 0.0 (zero CPU drop shadows)", file=sys.stderr)
+            passed = False
+
+    for path in sorted(SHELL.rglob("*.rs")):
+        rel = path.relative_to(ROOT).as_posix()
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("ascii")
+        except UnicodeDecodeError:
+            print(f"{rel}: non-ASCII byte found", file=sys.stderr)
+            passed = False
+            text = raw.decode("utf-8", errors="replace")
+        for line_no in has_rust_comment(text):
+            print(f"{rel}:{line_no}: comment forbidden by repository rules", file=sys.stderr)
+            passed = False
+        for idx, line in enumerate(text.splitlines(), 1):
+            if FORBIDDEN_TERMS.search(line):
+                print(f"{rel}:{idx}: forbidden Noctalia/Tabler reference", file=sys.stderr)
+                passed = False
     return passed
 
 

@@ -521,6 +521,27 @@ else
         else
             report_fail("systemd-env: mismatch: " .. table.concat(mismatches, "; "))
         end
+
+        local uwsm_active = (os.getenv("UWSM_FINALIZE_VARNAMES") or "") ~= ""
+            or (os.getenv("UWSM_ID") or "") ~= ""
+        local failed_uwsm = {}
+        for _, unit in ipairs({ "wayland-wm-app-daemon.service", "uwsm-app-daemon.service" }) do
+            local is_failed = os.execute("systemctl --user is-failed --quiet " .. fs.shell_quote(unit) .. " >/dev/null 2>&1")
+            if is_failed == true or is_failed == 0 then
+                failed_uwsm[#failed_uwsm + 1] = unit
+            end
+        end
+        if uwsm_active then
+            if sys_env.HYPRLAND_NO_SD_VARS == "1" then
+                report_warn("uwsm: HYPRLAND_NO_SD_VARS=1 is exported inside an active UWSM session")
+            elseif #failed_uwsm > 0 then
+                report_warn("uwsm: failed app daemon unit(s): " .. table.concat(failed_uwsm, ", "))
+            else
+                report_ok("uwsm: UWSM-managed session active with healthy app daemon")
+            end
+        elseif #failed_uwsm > 0 then
+            report_warn("uwsm: failed UWSM unit(s) detected outside UWSM session: " .. table.concat(failed_uwsm, ", "))
+        end
     end
 
     local act_out = fs.capture("busctl --user --activatable 2>/dev/null")
@@ -582,7 +603,16 @@ else
         local ok_ks_svc = os.execute("systemctl --user is-active --quiet kaze-shell.service >/dev/null 2>&1")
         kaze_shell_active = (ok_ks_svc == true or ok_ks_svc == 0)
         local rdir = os.getenv("XDG_RUNTIME_DIR") or ""
-        local sock_path = rdir ~= "" and (rdir .. "/kaze/shell.sock") or nil
+        local wl_disp = os.getenv("WAYLAND_DISPLAY") or ""
+        local wl_sock = rdir ~= "" and (rdir .. "/kaze-" .. (wl_disp ~= "" and wl_disp or "wayland-0") .. ".sock") or nil
+        local legacy_sock = rdir ~= "" and (rdir .. "/kaze/shell.sock") or nil
+        local sock_path = legacy_sock
+        if wl_sock then
+            local wl_ok = os.execute("test -S " .. fs.shell_quote(wl_sock))
+            if wl_ok == true or wl_ok == 0 then
+                sock_path = wl_sock
+            end
+        end
         if kaze_shell_active then
             report_ok("kaze-shell: kaze-shell.service is active")
             local sock_ok = sock_path and os.execute("test -S " .. fs.shell_quote(sock_path))
@@ -618,11 +648,12 @@ else
                 report_fail("kaze-shell: does not own D-Bus org.kde.StatusNotifierWatcher")
             end
 
-            local owns_polkit = inspect_out:find('"polkit_bus_owned"%s*:%s*true') ~= nil
-            if owns_polkit then
-                report_ok("kaze-shell: registered native Polkit AuthenticationAgent")
-            else
-                report_warn("kaze-shell: polkit_bus_owned=false in inspect")
+            if inspect_out:find('"polkit_bus_owned"%s*:') then
+                if inspect_out:find('"polkit_bus_owned"%s*:%s*true') then
+                    report_ok("kaze-shell: registered native Polkit AuthenticationAgent")
+                else
+                    report_warn("kaze-shell: polkit_bus_owned=false in inspect")
+                end
             end
 
             local native_caps = {
@@ -631,10 +662,12 @@ else
                 { key = "has_screencopy", label = "native screencopy (wlr-screencopy)" },
             }
             for _, cap in ipairs(native_caps) do
-                if inspect_out:find('"' .. cap.key .. '"%s*:%s*true') then
-                    report_ok("kaze-shell: " .. cap.label .. " ready")
-                else
-                    report_warn("kaze-shell: " .. cap.label .. " unavailable")
+                if inspect_out:find('"' .. cap.key .. '"%s*:') then
+                    if inspect_out:find('"' .. cap.key .. '"%s*:%s*true') then
+                        report_ok("kaze-shell: " .. cap.label .. " ready")
+                    else
+                        report_warn("kaze-shell: " .. cap.label .. " unavailable")
+                    end
                 end
             end
 
@@ -700,6 +733,36 @@ else
             report_fail("daemons: PID count mismatch: " .. table.concat(daemon_issues, ", "))
         end
     end
+end
+
+local uwsm_session = (os.getenv("UWSM_FINALIZE_VARNAMES") or "") ~= ""
+    or (os.getenv("UWSM_ID") or "") ~= ""
+if not uwsm_session then
+    local apps_dir = fs.data_dir() .. "/applications"
+    local scan = fs.capture(
+        "for f in " .. fs.shell_quote(apps_dir) .. "/*.desktop; do "
+            .. "[ -f \"$f\" ] && printf '%s\\n' \"$f\"; "
+            .. "done; true"
+    ) or ""
+    local uwsm_entries = {}
+    for line in scan:gmatch("[^\r\n]+") do
+        if line ~= "" then
+            local content = fs.read_file(line)
+            if content and content:find("uwsm%-app") then
+                uwsm_entries[#uwsm_entries + 1] = line
+            end
+        end
+    end
+    if #uwsm_entries > 0 then
+        report_warn("uwsm: user desktop entry calls uwsm-app outside UWSM session: " .. table.concat(uwsm_entries, ", "))
+    end
+end
+
+if fs.file_exists("/etc/sysctl.d/90-kaze-tune.conf") then
+    local cc = (fs.read_file("/proc/sys/net/ipv4/tcp_congestion_control") or "unknown"):gsub("^%s+", ""):gsub("%s+$", "")
+    local qd = (fs.read_file("/proc/sys/net/core/default_qdisc") or "unknown"):gsub("^%s+", ""):gsub("%s+$", "")
+    local rm = (fs.read_file("/proc/sys/net/core/rmem_max") or "unknown"):gsub("^%s+", ""):gsub("%s+$", "")
+    report_ok(string.format("kaze-tune: active (cc=%s, qdisc=%s, rmem_max=%s)", cc, qd, rm))
 end
 
 io.stdout:write("\nOpt-in user integrations (user-managed, not auto-enabled by Kaze):\n")

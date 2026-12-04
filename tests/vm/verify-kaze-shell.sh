@@ -54,7 +54,13 @@ if (( kds_gallery )) && { [[ ! -x "$gallery_binary" ]] || [[ -z "$screenshot_out
     exit 2
 fi
 
-if [[ ! -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]]; then
+shell_bin=${KAZE_SHELL_BIN-$DEFAULT_KAZE_SHELL_BIN}
+if [[ -v KAZE_SHELL_BIN ]]; then
+    if [[ ! -f "$shell_bin" || ! -x "$shell_bin" ]]; then
+        printf 'KAZE_SHELL_BIN is not an executable file: %q\n' "$shell_bin" >&2
+        exit 2
+    fi
+elif [[ ! -x "$shell_bin" ]]; then
     echo "==> Building kaze-shell release binary..."
     (cd "$REPO_DIR/kaze-shell" && cargo build --release)
 fi
@@ -86,13 +92,14 @@ set -euo pipefail
 export XDG_RUNTIME_DIR="/run/user/$(id -u)" LC_ALL=C.UTF-8
 
 # 1. Remove Noctalia + all 9 replaced external helper binaries inside disposable overlay
+sudo pacman -D --asexplicit libical libqalculate >/dev/null 2>&1 || true
 for pkg in noctalia noctalia-shell noctalia-greeter hyprlock hypridle hyprpolkitagent cliphist grim slurp hyprpicker hyprsunset brightnessctl; do
     if pacman -Qq "$pkg" >/dev/null 2>&1; then
         sudo pacman -Rns --noconfirm "$pkg" >/dev/null 2>&1 || sudo pacman -Rdd --noconfirm "$pkg" >/dev/null 2>&1 || true
     fi
 done
 missing=()
-for pkg in python-dbus python-gobject inter-font; do
+for pkg in python-dbus python-gobject inter-font libical libqalculate; do
     if ! pacman -Qq "$pkg" >/dev/null 2>&1; then
         missing+=("$pkg")
     fi

@@ -1,0 +1,242 @@
+pub mod exact;
+
+use cosmic_text::{Attrs, Buffer, FontSystem, Metrics, Shaping, SwashCache};
+use unicode_bidi::BidiInfo;
+use unicode_segmentation::UnicodeSegmentation;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EllipsizeMode {
+    None,
+    Start,
+    Middle,
+    #[default]
+    End,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextMetrics {
+    pub width: f32,
+    pub height: f32,
+    pub lines: usize,
+}
+
+pub struct TextEngine {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+}
+
+impl Default for TextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextEngine {
+    pub fn new() -> Self {
+        Self {
+            font_system: FontSystem::new(),
+            swash_cache: SwashCache::new(),
+        }
+    }
+    pub fn measure(&mut self, text: &str, size: f32, max_width: f32) -> TextMetrics {
+        let metrics = Metrics::new(size.max(1.0), (size * 1.25).max(1.0));
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_size(Some(max_width.max(1.0)), None);
+        buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        let lines: Vec<_> = buffer.layout_runs().collect();
+        let width = lines.iter().map(|line| line.line_w).fold(0.0_f32, f32::max);
+        let height = lines
+            .last()
+            .map_or(0.0, |line| line.line_top + line.line_height);
+        let _segments = text.graphemes(true).count();
+        let _bidi = BidiInfo::new(text, None);
+        let fallback_lines = text.lines().count().max(1);
+        let fallback_width = text
+            .lines()
+            .map(|line| line.graphemes(true).count() as f32 * size.max(1.0) * 0.6)
+            .fold(0.0_f32, f32::max)
+            .min(max_width.max(1.0));
+        TextMetrics {
+            width: if width > 0.0 { width } else { fallback_width },
+            height: if height > 0.0 {
+                height
+            } else {
+                fallback_lines as f32 * size.max(1.0) * 1.25
+            },
+            lines: lines.len().max(fallback_lines),
+        }
+    }
+
+    pub fn draw(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        text: &str,
+        size: f32,
+        width: f32,
+        position: (i32, i32),
+        color: crate::core::Color,
+    ) {
+        self.draw_family(
+            pixmap,
+            text,
+            size,
+            width,
+            position,
+            color,
+            Attrs::new().family(cosmic_text::Family::SansSerif),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_family(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        text: &str,
+        size: f32,
+        width: f32,
+        position: (i32, i32),
+        color: crate::core::Color,
+        attrs: Attrs<'_>,
+    ) {
+        let metrics = Metrics::new(size.max(1.0), (size * 1.25).max(1.0));
+        let mut buffer = Buffer::new(&mut self.font_system, metrics);
+        buffer.set_size(Some(width.max(1.0)), None);
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
+        let base = cosmic_text::Color::rgba(color.r, color.g, color.b, color.a);
+        let pixmap_width = pixmap.width();
+        let pixmap_height = pixmap.height();
+        let data = pixmap.data_mut();
+        let stride = usize::try_from(pixmap_width).unwrap_or(0).saturating_mul(4);
+        buffer.draw(
+            &mut self.font_system,
+            &mut self.swash_cache,
+            base,
+            |x, y, w, h, glyph_color| {
+                let source = glyph_color.as_rgba();
+                for row in 0..h {
+                    for column in 0..w {
+                        let px = position
+                            .0
+                            .saturating_add(x)
+                            .saturating_add(i32::try_from(column).unwrap_or(i32::MAX));
+                        let py = position
+                            .1
+                            .saturating_add(y)
+                            .saturating_add(i32::try_from(row).unwrap_or(i32::MAX));
+                        if px < 0
+                            || py < 0
+                            || px >= i32::try_from(pixmap_width).unwrap_or(i32::MAX)
+                            || py >= i32::try_from(pixmap_height).unwrap_or(i32::MAX)
+                        {
+                            continue;
+                        }
+                        let offset = usize::try_from(py)
+                            .unwrap_or(0)
+                            .saturating_mul(stride)
+                            .saturating_add(usize::try_from(px).unwrap_or(0).saturating_mul(4));
+                        if let Some(target) = data.get_mut(offset..offset.saturating_add(4)) {
+                            let alpha = u16::from(source[3]);
+                            for channel in 0..3 {
+                                target[channel] = ((u16::from(source[channel]) * alpha
+                                    + u16::from(target[channel]) * (255 - alpha)
+                                    + 127)
+                                    / 255) as u8;
+                            }
+                            target[3] = (alpha + (u16::from(target[3]) * (255 - alpha) + 127) / 255)
+                                .min(255) as u8;
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    pub fn draw_glyph(
+        &mut self,
+        pixmap: &mut tiny_skia::Pixmap,
+        name: &str,
+        rect: crate::core::Rect,
+        color: crate::core::Color,
+    ) {
+        if crate::icons::draw_icon_pixmap(pixmap, name, rect, color, 1.0) {
+            return;
+        }
+        let glyph = name
+            .chars()
+            .find(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_uppercase())
+            .unwrap_or('?');
+        let size = (rect.width.min(rect.height) * 0.85).max(1.0);
+        let line_height = size * 1.25;
+        let text = glyph.to_string();
+        let attrs = Attrs::new().family(cosmic_text::Family::SansSerif);
+        let y = rect.y + (rect.height - line_height) * 0.5;
+        self.draw_family(
+            pixmap,
+            &text,
+            size,
+            rect.width,
+            ((rect.x + (rect.width - size) * 0.5) as i32, y as i32),
+            color,
+            attrs,
+        );
+    }
+
+    pub fn ellipsize(&mut self, text: &str, size: f32, max_width: f32) -> String {
+        self.ellipsize_mode(text, size, max_width, EllipsizeMode::End)
+    }
+
+    pub fn ellipsize_mode(
+        &mut self,
+        text: &str,
+        size: f32,
+        max_width: f32,
+        mode: EllipsizeMode,
+    ) -> String {
+        let width = f32::MAX / 4.0;
+        if mode == EllipsizeMode::None || self.measure(text, size, width).width <= max_width {
+            return text.to_owned();
+        }
+        let graphemes: Vec<_> = text.graphemes(true).collect();
+        let mut low = 0;
+        let mut high = graphemes.len();
+        while low < high {
+            let keep = (low + high).div_ceil(2);
+            let candidate = match mode {
+                EllipsizeMode::None => text.to_owned(),
+                EllipsizeMode::Start => {
+                    format!("...{}", graphemes[graphemes.len() - keep..].concat())
+                }
+                EllipsizeMode::Middle => {
+                    let left = keep.div_ceil(2);
+                    let right = keep / 2;
+                    format!(
+                        "{}...{}",
+                        graphemes[..left].concat(),
+                        graphemes[graphemes.len() - right..].concat()
+                    )
+                }
+                EllipsizeMode::End => format!("{}...", graphemes[..keep].concat()),
+            };
+            if self.measure(&candidate, size, width).width <= max_width {
+                low = keep;
+            } else {
+                high = keep - 1;
+            }
+        }
+        match mode {
+            EllipsizeMode::None => text.to_owned(),
+            EllipsizeMode::Start => format!("...{}", graphemes[graphemes.len() - low..].concat()),
+            EllipsizeMode::Middle => {
+                let left = low.div_ceil(2);
+                let right = low / 2;
+                format!(
+                    "{}...{}",
+                    graphemes[..left].concat(),
+                    graphemes[graphemes.len() - right..].concat()
+                )
+            }
+            EllipsizeMode::End => format!("{}...", graphemes[..low].concat()),
+        }
+    }
+}

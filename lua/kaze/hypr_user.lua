@@ -29,6 +29,7 @@ local DEFAULTS = {
     files = "thunar",
     cursor_theme = "Adwaita",
     cursor_size = 24,
+    no_hardware_cursors = nil,
     kb_layout = "us",
     accel_profile = "flat",
     workspace_swipe = true,
@@ -90,6 +91,45 @@ end
 
 function M.defaults()
     return deepcopy(DEFAULTS)
+end
+
+function M.has_hybrid_nvidia_gpu(drm_root)
+    local root = drm_root or "/sys/class/drm"
+    local has_nvidia = false
+    local has_other = false
+    for i = 0, 7 do
+        local raw = fs.read_file(root .. "/card" .. tostring(i) .. "/device/vendor")
+        if raw then
+            local vendor = raw:lower():match("0x%x+")
+            if vendor == "0x10de" then
+                has_nvidia = true
+            elseif vendor and vendor ~= "" then
+                has_other = true
+            end
+        end
+    end
+    return has_nvidia and has_other
+end
+
+function M.no_hardware_cursors(cfg, drm_root)
+    local v = nil
+    if type(cfg) == "table" then
+        v = cfg.no_hardware_cursors
+    end
+    if v == true then
+        return 1
+    elseif v == false then
+        return 0
+    elseif type(v) == "number" then
+        local n = math.floor(v)
+        if n < 0 then return 0 end
+        if n > 2 then return 2 end
+        return n
+    end
+    if M.has_hybrid_nvidia_gpu(drm_root) then
+        return 1
+    end
+    return 2
 end
 
 -- Resolved visual settings shared between hypr/core.lua and Focus/Game Mode restore.

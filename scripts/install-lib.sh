@@ -30,7 +30,13 @@ KAZE_GREETD_CONFIG_PATH=""
 KAZE_GREETD_BACKUP=""
 KAZE_GREETD_HYPR_CONFIG_INSTALLED=""
 KAZE_GREETER_BIN_INSTALLED=""
+KAZE_PAM_HELPER_BIN_INSTALLED=""
 KAZE_GREETER_CACHE_INSTALLED=""
+KAZE_TUNE_APPLIED=false
+KAZE_TUNE_BIN=""
+KAZE_TUNE_TEST_ROOT=""
+KAZE_MIRROR_OPTIMIZED=false
+KAZE_MIRROR_BIN=""
 KAZE_ADDED_VIDEO_GROUP=false
 KAZE_PREV_SHELL=""
 
@@ -471,13 +477,14 @@ kaze_shell_needs_build() {
         return 0
     fi
     local bin="$repo_dir/kaze-shell/target/release/kaze-shell"
-    if [[ ! -x "$bin" ]]; then
+    local pam_bin="$repo_dir/kaze-shell/target/release/kaze-pam-helper"
+    if [[ ! -x "$bin" || ! -x "$pam_bin" ]]; then
         return 0
     fi
     local newer=""
     newer="$(find "$repo_dir/kaze-shell" -path "$repo_dir/kaze-shell/target" -prune -o \
-        -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' -o -path '*/locales/*.tsv' \) \
-        -newer "$bin" -print -quit 2>/dev/null || true)"
+        -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
+        \( -newer "$bin" -o -newer "$pam_bin" \) -print -quit 2>/dev/null || true)"
     [[ -n "$newer" ]]
 }
 
@@ -491,14 +498,15 @@ kaze_build_shell() {
         _kaze_msg_warn "cargo not found in PATH; install rust or rustup to build kaze-shell"
         return 1
     fi
-    if (cd -- "$repo_dir/kaze-shell" && cargo build --release --offline --locked >/dev/null 2>&1); then
-        _kaze_msg_ok "Built kaze-shell release binary (offline --locked)"
+    local bins=(--bin kaze-shell --bin kaze-dmenu --bin kaze-pam-helper)
+    if (cd -- "$repo_dir/kaze-shell" && cargo build --release --offline --locked "${bins[@]}" >/dev/null 2>&1); then
+        _kaze_msg_ok "Built kaze-shell, kaze-dmenu, and kaze-pam-helper release binaries (offline --locked)"
     else
-        _kaze_msg_info "Building kaze-shell release binary from source (cargo build --release --locked)..."
-        (cd -- "$repo_dir/kaze-shell" && cargo build --release --locked)
-        _kaze_msg_ok "Built kaze-shell release binary"
+        _kaze_msg_info "Building kaze-shell release binaries from source (cargo build --release --locked)..."
+        (cd -- "$repo_dir/kaze-shell" && cargo build --release --locked "${bins[@]}")
+        _kaze_msg_ok "Built kaze-shell, kaze-dmenu, and kaze-pam-helper release binaries"
     fi
-    [[ -x "$repo_dir/kaze-shell/target/release/kaze-shell" ]]
+    [[ -x "$repo_dir/kaze-shell/target/release/kaze-shell" && -x "$repo_dir/kaze-shell/target/release/kaze-pam-helper" ]]
 }
 
 kaze_setup_display_manager() {
@@ -563,6 +571,20 @@ kaze_setup_display_manager() {
                 KAZE_GREETER_BIN_INSTALLED="$greeter_bin"
             else
                 _kaze_msg_warn "kaze-shell binary not found; greeter will expect $greeter_bin"
+            fi
+
+            local pam_helper_src=""
+            if [[ -n "$shell_bin" && -x "$(dirname -- "$shell_bin")/kaze-pam-helper" ]]; then
+                pam_helper_src="$(dirname -- "$shell_bin")/kaze-pam-helper"
+            elif [[ -n "${REPO_DIR:-}" && -x "${REPO_DIR}/kaze-shell/target/release/kaze-pam-helper" ]]; then
+                pam_helper_src="${REPO_DIR}/kaze-shell/target/release/kaze-pam-helper"
+            elif [[ -x "$HOME/.local/bin/kaze-pam-helper" ]]; then
+                pam_helper_src="$HOME/.local/bin/kaze-pam-helper"
+            fi
+            if [[ -n "$pam_helper_src" && -x "$pam_helper_src" ]]; then
+                local pam_helper_bin="${KAZE_PAM_HELPER_BIN:-$(dirname -- "$greeter_bin")/kaze-pam-helper}"
+                sudo install -Dm 0755 -- "$pam_helper_src" "$pam_helper_bin"
+                KAZE_PAM_HELPER_BIN_INSTALLED="$pam_helper_bin"
             fi
 
             local cache_dir="${KAZE_GREETER_CACHE_DIR:-/var/cache/kaze-greeter}"
@@ -818,6 +840,82 @@ kaze_snapshot_post() {
     return 1
 }
 
+_kaze_derive_sandbox_root() {
+    if [[ -n "${KAZE_ARCH_RELEASE_FILE:-}" && "$KAZE_ARCH_RELEASE_FILE" != "/etc/arch-release" ]]; then
+        local derived="${KAZE_ARCH_RELEASE_FILE%/etc/arch-release}"
+        if [[ "$derived" != "$KAZE_ARCH_RELEASE_FILE" && -n "$derived" && "$derived" == /* ]]; then
+            printf '%s\n' "$derived"
+            return 0
+        fi
+    fi
+    return 0
+}
+
+kaze_run_tune() {
+    local repo_dir="$1"
+    local tune_bin="$repo_dir/bin/kaze-tune"
+    if [[ ! -x "$tune_bin" ]]; then
+        _kaze_msg_warn "kaze-tune not found at $tune_bin; skipping dynamic tuning"
+        return 0
+    fi
+    if ! command -v lua >/dev/null 2>&1; then
+        _kaze_msg_warn "lua not found in PATH; skipping kaze-tune"
+        return 0
+    fi
+
+    local tune_root="${KAZE_TUNE_ROOT:-}"
+    if [[ -z "$tune_root" ]]; then
+        tune_root="$(_kaze_derive_sandbox_root)"
+    fi
+
+    local cmd=("$tune_bin" --apply)
+    if [[ -n "$tune_root" ]]; then
+        cmd+=(--test-root "$tune_root")
+    fi
+
+    if "${cmd[@]}"; then
+        KAZE_TUNE_APPLIED=true
+        KAZE_TUNE_BIN="$tune_bin"
+        KAZE_TUNE_TEST_ROOT="$tune_root"
+        _kaze_msg_ok "Applied Kaze dynamic system and high-speed network tuning"
+    else
+        _kaze_msg_warn "kaze-tune returned non-zero (kernel or permissions restricted); continuing without tuning"
+    fi
+    return 0
+}
+
+kaze_run_fast_mirrors() {
+    local repo_dir="$1"
+    local mirror_bin="$repo_dir/bin/kaze-mirror"
+    if [[ ! -x "$mirror_bin" ]]; then
+        _kaze_msg_warn "kaze-mirror not found at $mirror_bin; skipping mirror optimization"
+        return 0
+    fi
+    if ! command -v lua >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+        _kaze_msg_warn "lua or curl unavailable; skipping mirror optimization"
+        return 0
+    fi
+
+    local mirror_root="${KAZE_MIRROR_ROOT:-}"
+    if [[ -z "$mirror_root" ]]; then
+        mirror_root="$(_kaze_derive_sandbox_root)"
+    fi
+
+    local cmd=("$mirror_bin" --fast --apply)
+    if [[ -n "$mirror_root" ]]; then
+        cmd+=(--test-root "$mirror_root")
+    fi
+
+    if "${cmd[@]}"; then
+        KAZE_MIRROR_OPTIMIZED=true
+        KAZE_MIRROR_BIN="$mirror_bin"
+        _kaze_msg_ok "Optimized Pacman mirrors via kaze-mirror --fast --apply"
+    else
+        _kaze_msg_warn "kaze-mirror --fast --apply returned non-zero; continuing with existing mirrorlist"
+    fi
+    return 0
+}
+
 kaze_write_system_changes_manifest() {
     local backup_dir="$1"
     local target_user="${2:-${USER:-$(id -un)}}"
@@ -836,7 +934,8 @@ kaze_write_system_changes_manifest() {
     if [[ "$has_added_pkgs" == true || -n "$KAZE_SNAPSHOT_PRE_NUM" || -n "$KAZE_PREV_SHELL" ||
           -n "$KAZE_ENABLED_DM_UNIT" || "$KAZE_DISABLED_GETTY" == true || -n "$KAZE_GREETD_BACKUP" ||
           -n "$KAZE_GREETD_HYPR_CONFIG_INSTALLED" || -n "$KAZE_GREETER_BIN_INSTALLED" ||
-          -n "$KAZE_GREETER_CACHE_INSTALLED" ||
+          -n "$KAZE_PAM_HELPER_BIN_INSTALLED" || -n "$KAZE_GREETER_CACHE_INSTALLED" ||
+          "$KAZE_TUNE_APPLIED" == true || "$KAZE_MIRROR_OPTIMIZED" == true ||
           "$KAZE_ADDED_VIDEO_GROUP" == true || ${#KAZE_ENABLED_SYS_UNITS[@]} -gt 0 ]]; then
         has_changes=true
     fi
@@ -860,7 +959,13 @@ kaze_write_system_changes_manifest() {
         printf 'GREETD_BACKUP=%q\n' "$KAZE_GREETD_BACKUP"
         printf 'GREETD_HYPR_CONFIG=%q\n' "$KAZE_GREETD_HYPR_CONFIG_INSTALLED"
         printf 'GREETER_BIN=%q\n' "$KAZE_GREETER_BIN_INSTALLED"
+        printf 'PAM_HELPER_BIN=%q\n' "$KAZE_PAM_HELPER_BIN_INSTALLED"
         printf 'GREETER_CACHE=%q\n' "$KAZE_GREETER_CACHE_INSTALLED"
+        printf 'TUNE_APPLIED=%q\n' "$KAZE_TUNE_APPLIED"
+        printf 'TUNE_BIN=%q\n' "$KAZE_TUNE_BIN"
+        printf 'TUNE_TEST_ROOT=%q\n' "$KAZE_TUNE_TEST_ROOT"
+        printf 'MIRROR_OPTIMIZED=%q\n' "$KAZE_MIRROR_OPTIMIZED"
+        printf 'MIRROR_BIN=%q\n' "$KAZE_MIRROR_BIN"
         printf 'ADDED_VIDEO_GROUP=%q\n' "$KAZE_ADDED_VIDEO_GROUP"
     } > "$env_file"
 }

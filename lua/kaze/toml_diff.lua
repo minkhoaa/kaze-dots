@@ -7,7 +7,9 @@ local M = {}
 
 local LIST_DIFF_KEYS = {
     theming = { templates = true },
+    ["theme.templates"] = { builtin_ids = true },
     bar = { end_slots = true },
+    ["bar.default"] = { start = true, center = true, ["end"] = true },
     launcher = { providers = true },
 }
 

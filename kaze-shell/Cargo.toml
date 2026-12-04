@@ -2,34 +2,33 @@
 resolver = "2"
 members = [
     "crates/kaze-core",
-    "crates/kaze-wm",
-    "crates/kaze-hypr",
+    "crates/kaze-system",
+    "crates/kaze-config",
     "crates/kaze-ipc",
-    "crates/kaze-sys",
-    "crates/kaze-ui",
-    "crates/kaze-ext-bar",
-    "crates/kaze-ext-dock",
-    "crates/kaze-ext-switcher",
-    "crates/kaze-ext-corners",
-    "crates/kaze-ext-osd",
-    "crates/kaze-ext-notify",
-    "crates/kaze-ext-launcher",
-    "crates/kaze-ext-island",
-    "crates/kaze-ext-cc",
-    "crates/kaze-ext-canvas",
-    "crates/kaze-ext-tray",
-    "crates/kaze-ext-wallpaper",
-    "crates/kaze-ext-theming",
-    "crates/kaze-ext-clipboard",
-    "crates/kaze-ext-idle",
-    "crates/kaze-ext-session",
-    "crates/kaze-ext-settings",
-    "crates/kaze-ext-polkit",
-    "crates/kaze-ext-capture",
-    "crates/kaze-lock",
-    "crates/kaze-plugin-rt",
-    "crates/kaze-greeter",
+    "crates/kaze-net",
+    "crates/kaze-security",
+    "crates/kaze-hooks",
+    "crates/kaze-wayland",
+    "crates/kaze-theme",
+    "crates/kaze-compositors",
+    "crates/kaze-dbus",
+    "crates/kaze-pipewire",
+    "crates/kaze-auth",
+    "crates/kaze-idle",
+    "crates/kaze-launcher",
+    "crates/kaze-notification",
+    "crates/kaze-calendar",
+    "crates/kaze-capture",
+    "crates/kaze-scripting",
     "crates/kaze-cli",
+    "crates/kaze-app",
+    "crates/kaze-integration-tests",
+    "crates/kaze-render",
+    "crates/kaze-ui",
+    "crates/kaze-shell-bar",
+    "crates/kaze-shell-panels",
+    "crates/kaze-shell-session",
+    "crates/kaze-shell-wayland",
 ]
 
 [workspace.package]
@@ -44,83 +43,63 @@ unsafe_op_in_unsafe_fn = "warn"
 unwrap_used = "deny"
 
 [workspace.dependencies]
-ab_glyph = { version = "0.2", default-features = false, features = ["std", "variable-fonts", "gvar-alloc"] }
 bitflags = "2"
-calloop = { version = "0.14", features = ["signals"] }
-calloop-wayland-source = "0.4"
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2"
 memmap2 = "0.9"
-notify = { version = "8", default-features = false }
+mlua = { version = "0.11.6", default-features = false, features = ["luau"] }
 resvg = { version = "0.50", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.10", default-features = false }
-smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
+shlex = "1"
+tempfile = "3"
+thiserror = "2"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
-tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "process"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "process", "io-util"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse", "display"] }
 toml_edit = "0.25"
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+xkbcommon = "0.8"
+xkeysym = "0.2"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 zeroize = { version = "1", features = ["derive"] }
 
 kaze-core = { path = "crates/kaze-core" }
-kaze-wm = { path = "crates/kaze-wm" }
-kaze-hypr = { path = "crates/kaze-hypr" }
+kaze-system = { path = "crates/kaze-system" }
+kaze-config = { path = "crates/kaze-config" }
 kaze-ipc = { path = "crates/kaze-ipc" }
-kaze-sys = { path = "crates/kaze-sys" }
-kaze-ui = { path = "crates/kaze-ui", default-features = false }
-kaze-ext-bar = { path = "crates/kaze-ext-bar" }
-kaze-ext-dock = { path = "crates/kaze-ext-dock" }
-kaze-ext-switcher = { path = "crates/kaze-ext-switcher" }
-kaze-ext-corners = { path = "crates/kaze-ext-corners" }
-kaze-ext-osd = { path = "crates/kaze-ext-osd" }
-kaze-ext-notify = { path = "crates/kaze-ext-notify" }
-kaze-ext-launcher = { path = "crates/kaze-ext-launcher" }
-kaze-ext-island = { path = "crates/kaze-ext-island" }
-kaze-ext-cc = { path = "crates/kaze-ext-cc" }
-kaze-ext-canvas = { path = "crates/kaze-ext-canvas" }
-kaze-ext-tray = { path = "crates/kaze-ext-tray" }
-kaze-ext-wallpaper = { path = "crates/kaze-ext-wallpaper" }
-kaze-ext-theming = { path = "crates/kaze-ext-theming" }
-kaze-ext-clipboard = { path = "crates/kaze-ext-clipboard" }
-kaze-ext-idle = { path = "crates/kaze-ext-idle" }
-kaze-ext-session = { path = "crates/kaze-ext-session" }
-kaze-ext-settings = { path = "crates/kaze-ext-settings" }
-kaze-ext-polkit = { path = "crates/kaze-ext-polkit" }
-kaze-ext-capture = { path = "crates/kaze-ext-capture" }
-kaze-lock = { path = "crates/kaze-lock" }
-kaze-plugin-rt = { path = "crates/kaze-plugin-rt" }
-kaze-greeter = { path = "crates/kaze-greeter" }
-
-# Keep variables inspectable in our crates; keep source locations in dependencies.
-[profile.dev.package."*"]
-opt-level = 2
-debug = "line-tables-only"
-
-[profile.dev.package.kaze-ui]
-opt-level = 2
-
-[profile.release]
-# Keep rarely used overlay and plugin code from inflating the post-interaction working set.
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
-strip = true
-
-# Keep the per-pixel software renderer optimized for throughput, not binary size.
-[profile.release.package.tiny-skia]
-opt-level = 3
-
-[profile.release.package.kaze-ui]
-opt-level = 3
-
-[profile.release.package.kaze-cli]
-opt-level = 3
+kaze-net = { path = "crates/kaze-net" }
+kaze-security = { path = "crates/kaze-security" }
+kaze-hooks = { path = "crates/kaze-hooks" }
+kaze-wayland = { path = "crates/kaze-wayland" }
+kaze-theme = { path = "crates/kaze-theme" }
+kaze-compositors = { path = "crates/kaze-compositors" }
+kaze-dbus = { path = "crates/kaze-dbus" }
+kaze-pipewire = { path = "crates/kaze-pipewire" }
+kaze-auth = { path = "crates/kaze-auth" }
+kaze-idle = { path = "crates/kaze-idle" }
+kaze-launcher = { path = "crates/kaze-launcher" }
+kaze-notification = { path = "crates/kaze-notification" }
+kaze-calendar = { path = "crates/kaze-calendar" }
+kaze-capture = { path = "crates/kaze-capture" }
+kaze-scripting = { path = "crates/kaze-scripting" }
+kaze-cli = { path = "crates/kaze-cli" }
+kaze-app = { path = "crates/kaze-app" }
+kaze-render = { path = "crates/kaze-render" }
+kaze-ui = { path = "crates/kaze-ui" }
+kaze-shell-bar = { path = "crates/kaze-shell-bar" }
+kaze-shell-panels = { path = "crates/kaze-shell-panels" }
+kaze-shell-session = { path = "crates/kaze-shell-session" }
+kaze-shell-wayland = { path = "crates/kaze-shell-wayland" }

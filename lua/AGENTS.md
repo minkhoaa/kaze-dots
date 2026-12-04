@@ -4,8 +4,12 @@
 
 - Use stock Lua and the standard library. Keep [CLI entry points](../bin/) usable both from the checkout
   and from an installed link or copy: resolve sibling modules, then fall back to the XDG data directory.
-- Keep the [display planner](kaze/display.lua) free of I/O. Pass it snapshots and prior state;
-  return a plan. Run compositor queries, locks, notifications and writes in [kaze-display](../bin/kaze-display).
+- Keep the [display planner](kaze/display.lua) and [system/network tuner](kaze/tune.lua) free of I/O. Pass snapshots and prior state;
+  return a plan. Run compositor queries, locks, notifications and writes in [kaze-display](../bin/kaze-display),
+  and hardware/network probing plus transactional sysctl/udev/NM commits in [kaze-tune](../bin/kaze-tune).
+- Keep [mirror ranking](kaze/mirror.lua) and [kaze-mirror](../bin/kaze-mirror) free of hardcoded probe caps,
+  fixed egress IPs or static `ParallelDownloads` grids: scale stream counts, byte caps, canonical workloads and
+  benchmark candidates from measured link throughput, CPU cores and available storage space.
 - Release the menu lock before taking the display mutation lock. Waiting for input must not block disconnect recovery.
 - Tie external-only auto-revert to the staged generation so an old timeout cannot undo a newer layout.
 - Use [kaze.fs](kaze/fs.lua): `fs.private_runtime_dir` for session state, `fs.write_atomic` for replacement,

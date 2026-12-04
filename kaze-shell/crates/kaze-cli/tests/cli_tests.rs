@@ -1,0 +1,200 @@
+use kaze_cli::completions::{generate_bash, generate_fish, generate_zsh};
+use kaze_cli::help::render_help;
+use kaze_cli::parse::parse_args;
+use kaze_cli::schema::{validate_command, Command, Flag, Positional};
+use kaze_cli::schema_root::root_command;
+
+#[test]
+fn root_schema_is_valid_and_contains_top_level_commands() {
+    let root = root_command();
+    assert!(validate_command(&root));
+    for name in [
+        "completions",
+        "config",
+        "dmenu",
+        "firefox-theme",
+        "msg",
+        "plugins",
+        "theme",
+    ] {
+        assert!(root.subcommands.iter().any(|command| command.name == name));
+    }
+}
+
+#[test]
+fn every_message_command_is_reachable() {
+    let root = root_command();
+    let msg = root
+        .subcommands
+        .iter()
+        .find(|command| command.name == "msg");
+    assert!(msg.is_some());
+    let names = msg.map(|command| {
+        command
+            .subcommands
+            .iter()
+            .map(|child| child.name)
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        names.is_some_and(|names| names.contains(&"workspace-switch")
+            && names.contains(&"wifi-toggle")
+            && names.len() >= 110)
+    );
+}
+
+#[test]
+fn message_schema_preserves_nested_commands_and_choices() {
+    let root = root_command();
+    let msg = root
+        .subcommands
+        .iter()
+        .find(|command| command.name == "msg");
+    let Some(msg) = msg else {
+        panic!("missing msg command");
+    };
+    let plugins = msg
+        .subcommands
+        .iter()
+        .find(|command| command.name == "plugins");
+    let Some(plugins) = plugins else {
+        panic!("missing msg plugins command");
+    };
+    let source = plugins
+        .subcommands
+        .iter()
+        .find(|command| command.name == "source");
+    assert!(
+        source.is_some_and(|command| command.subcommands.iter().any(|child| child.name == "add"))
+    );
+    let palettes = msg
+        .subcommands
+        .iter()
+        .find(|command| command.name == "color-scheme-set");
+    assert!(palettes.is_some_and(|command| command
+        .subcommands
+        .iter()
+        .any(|child| child.name == "builtin")));
+    let builtin = palettes.and_then(|command| {
+        command
+            .subcommands
+            .iter()
+            .find(|child| child.name == "builtin")
+    });
+    assert!(builtin.is_some_and(|command| command.positionals[0].choices.contains(&"Ayu")));
+}
+
+#[test]
+fn parser_handles_choices_repeatability_and_join_remaining() {
+    let command = Command {
+        flags: vec![
+            Flag {
+                long_name: "--mode",
+                value_name: "<mode>",
+                choices: &["dark", "light"],
+                ..Default::default()
+            },
+            Flag {
+                long_name: "--render",
+                value_name: "<path>",
+                repeatable: true,
+                ..Default::default()
+            },
+        ],
+        positionals: vec![Positional {
+            name: "text",
+            required: true,
+            join_remaining: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let args = [
+        "--mode=dark",
+        "--render",
+        "one",
+        "--render",
+        "two",
+        "hello",
+        "there",
+    ];
+    let parsed = parse_args(&command, &args);
+    assert!(parsed.is_ok());
+    if let Ok(parsed) = parsed {
+        assert_eq!(parsed.value("--mode"), "dark");
+        assert_eq!(
+            parsed.values("--render").collect::<Vec<_>>(),
+            vec!["one", "two"]
+        );
+        assert_eq!(parsed.joined_remaining, "hello there");
+    }
+}
+
+fn assert_error(result: Result<kaze_cli::parse::ParsedArgs<'_, '_>, String>, expected: &str) {
+    match result {
+        Err(error) => assert_eq!(error, expected),
+        Ok(_) => panic!("expected parser error"),
+    }
+}
+
+#[test]
+fn parser_reports_exact_errors_and_help_early() {
+    let command = Command {
+        flags: vec![Flag {
+            long_name: "--mode",
+            value_name: "<mode>",
+            choices: &["dark", "light"],
+            ..Default::default()
+        }],
+        positionals: vec![Positional {
+            name: "input",
+            required: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_error(
+        parse_args(&command, &["--bad"]),
+        "error: unknown argument: --bad",
+    );
+    assert_error(
+        parse_args(&command, &["--mode"]),
+        "error: --mode requires a value",
+    );
+    assert_error(
+        parse_args(&command, &["--mode=blue"]),
+        "error: invalid value 'blue' for <mode> (expected dark, light)",
+    );
+    assert_error(
+        parse_args(&command, &[]),
+        "error: missing required argument <input>",
+    );
+    let help = parse_args(&command, &["--help"]);
+    assert!(help.is_ok_and(|result| result.help_requested));
+}
+
+#[test]
+fn rendering_and_completion_cover_shell_commands() {
+    let root = root_command();
+    let rendered = render_help(&root, "kaze-shell");
+    assert!(rendered.starts_with("Usage: kaze-shell <command>"));
+    assert!(rendered.contains("Commands:"));
+    assert!(generate_bash(&root).contains("complete -F"));
+    assert!(generate_zsh(&root).contains("#compdef kaze-shell"));
+    assert!(generate_fish(&root).contains("complete -c kaze-shell"));
+    for completion in [
+        generate_bash(&root),
+        generate_zsh(&root),
+        generate_fish(&root),
+    ] {
+        for command in [
+            "status",
+            "panel-toggle",
+            "config-set",
+            "theme-mode-set",
+            "screenshot-fullscreen",
+        ] {
+            assert!(completion.contains(command), "missing {command}");
+        }
+    }
+}

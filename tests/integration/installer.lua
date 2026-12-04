@@ -187,7 +187,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
     -- =========================================================================
 
     local MINIMAL_PKGS = {
-        "hyprland", "xdg-desktop-portal", "xdg-desktop-portal-hyprland",
+        "hyprland", "libical", "libqalculate", "xdg-desktop-portal", "xdg-desktop-portal-hyprland",
         "xdg-desktop-portal-gtk", "dconf", "libnotify", "foot", "zsh",
         "zsh-autosuggestions", "zsh-syntax-highlighting", "zsh-completions",
         "pipewire", "pipewire-pulse", "pipewire-alsa", "wireplumber",

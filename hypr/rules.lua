@@ -158,7 +158,7 @@ hl.window_rule({
 hl.layer_rule({
     name = "kaze-shell-no-anim",
     match = {
-        namespace = "^(kaze-bar-.+|kaze-dock-.*|kaze-edge-trigger-.*|kaze-switcher|kaze-hot-corner-.*|kaze-screen-corner-.*|kaze-canvas-.*|kaze-window-menu|kaze-island|kaze-osd|kaze-notify(-group)?|kaze-launcher|kaze-cc|kaze-tray-menu|kaze-clipboard|kaze-polkit|kaze-session-menu|kaze-capture-.*|kaze-color-picker|kaze-overview-backdrop|kaze-lock)$",
+        namespace = "^(kaze-bar(-.+)?|kaze-dock(-.*)?|kaze-edge-trigger-.*|kaze-switcher|kaze-hot-corner(-.*)?|kaze-screen-corners?|kaze-screen-corner-.*|kaze-desktop-widgets|kaze-greeter|kaze-canvas-.*|kaze-window-menu|kaze-island|kaze-osd|kaze-toast|kaze-notify(-group)?|kaze-launcher|kaze-cc|kaze-tray-menu|kaze-clipboard|kaze-polkit|kaze-session-menu|kaze-capture-.*|kaze-color-picker|kaze-overview-backdrop|kaze-lock|kaze-lockscreen|kaze-panel|kaze-panel-shield|kaze-wallpaper)$",
     },
     no_anim = true,
 })

@@ -593,11 +593,103 @@ function M.parse_bsdtar_desc(text)
     return pkgs
 end
 
--- Dynamically choose stable large packages for Phase 1B/2A/2B (zero hardcoded names).
-function M.select_probe_packages(pkgs, now_ts)
+function M.adaptive_probe_profile(opts)
+    opts = type(opts) == "table" and opts or {}
+    local mib = 1024 * 1024
+    local function clamp_mib(v, lo_mib, hi_mib)
+        local n = math.floor((v + mib - 1) / mib) * mib
+        local lo = lo_mib * mib
+        local hi = hi_mib * mib
+        if n < lo then return lo end
+        if n > hi then return hi end
+        return n
+    end
+
+    local link_mbps = tonumber(opts.link_mbps)
+    if not link_mbps or link_mbps <= 0 then
+        return {
+            single_cap_bytes = M.SINGLE_CAP_BYTES,
+            multi_streams = 4,
+            multi_cap_bytes = M.MULTI_CAP_BYTES,
+            canonical_workload_mbit = M.CANONICAL_WORKLOAD_MBIT,
+            bench_target_bytes = 64 * mib,
+        }
+    end
+
+    local cpu_threads = math.max(1, math.floor(tonumber(opts.cpu_threads) or 4))
+    local fast = opts.fast == true
+
+    local single_secs = fast and 2.0 or 3.2
+    local single_cap = clamp_mib((link_mbps * 1000000 / 8.0) * single_secs, 64, 192)
+
+    local multi_streams = 4
+    if link_mbps >= 2000 then
+        multi_streams = math.min(8, math.max(4, cpu_threads))
+    elseif link_mbps >= 500 then
+        multi_streams = math.min(6, math.max(4, cpu_threads))
+    end
+
+    local multi_raw = ((link_mbps * 1000000 / 8.0) * 2.5) / multi_streams
+    local multi_cap = clamp_mib(multi_raw, 24, 64)
+
+    local canonical_mbit = math.max(M.CANONICAL_WORKLOAD_MBIT, math.min(1600.0, link_mbps * 1.2))
+
+    local max_bench_mib = 192
+    local avail_kib = tonumber(opts.avail_kib)
+    if avail_kib and avail_kib > 0 then
+        local safe_mib = math.floor(((avail_kib * 1024) - 64 * mib) / (1.5 * mib))
+        max_bench_mib = math.max(32, math.min(192, safe_mib))
+    end
+    local bench_target = clamp_mib((link_mbps * 1000000 / 8.0) * 2.5, 32, max_bench_mib)
+
+    return {
+        single_cap_bytes = single_cap,
+        multi_streams = multi_streams,
+        multi_cap_bytes = multi_cap,
+        canonical_workload_mbit = canonical_mbit,
+        bench_target_bytes = bench_target,
+    }
+end
+
+function M.select_pd_candidates(best_eff_mbps, cpu_threads, current_pd)
+    local mbps = tonumber(best_eff_mbps) or 150
+    local cpus = math.max(1, math.floor(tonumber(cpu_threads) or 4))
+    local cur = math.max(1, math.floor(tonumber(current_pd) or 5))
+    local cpu_cap = math.min(24, math.max(8, cpus * 3))
+
+    local base
+    if mbps < 50 then
+        base = { 2, 4, 6 }
+    elseif mbps <= 500 then
+        base = { 3, 5, 8, 12 }
+    else
+        base = { 5, 8, 12, 16, 20 }
+    end
+
+    local seen = {}
+    local out = {}
+    for _, v in ipairs(base) do
+        if v <= cpu_cap and not seen[v] then
+            seen[v] = true
+            out[#out + 1] = v
+        end
+    end
+    if not seen[cur] then
+        seen[cur] = true
+        out[#out + 1] = cur
+    end
+    table.sort(out)
+    return out
+end
+
+function M.select_probe_packages(pkgs, now_ts, opts)
+    opts = type(opts) == "table" and opts or {}
     now_ts = now_ts or os.time()
     local week_ago = now_ts - (7 * 86400)
     local day_ago = now_ts - 86400
+    local multi_count = math.max(4, math.min(8, math.floor(tonumber(opts.multi_count) or 4)))
+    local target_single = math.max(64 * 1024 * 1024, math.min(192 * 1024 * 1024, math.floor(tonumber(opts.single_target_bytes) or (64 * 1024 * 1024))))
+    local single_max_b = math.max(96 * 1024 * 1024, math.floor(target_single * 1.5))
 
     local function filter_pool(min_b, max_b, min_age_cutoff)
         local out = {}
@@ -612,14 +704,12 @@ function M.select_probe_packages(pkgs, now_ts)
         return out
     end
 
-    -- Single-stream target: prefer ~64 MiB inside [48, 96] MiB, age >= 7d
-    local target_single = 64 * 1024 * 1024
-    local s_pool = filter_pool(48 * 1024 * 1024, 96 * 1024 * 1024, week_ago)
+    local s_pool = filter_pool(48 * 1024 * 1024, single_max_b, week_ago)
     if #s_pool < 2 then
-        s_pool = filter_pool(32 * 1024 * 1024, 96 * 1024 * 1024, day_ago)
+        s_pool = filter_pool(32 * 1024 * 1024, single_max_b, day_ago)
     end
     if #s_pool == 0 then
-        s_pool = filter_pool(16 * 1024 * 1024, 128 * 1024 * 1024, nil)
+        s_pool = filter_pool(16 * 1024 * 1024, math.max(128 * 1024 * 1024, single_max_b), nil)
     end
     table.sort(s_pool, function(a, b)
         local da = math.abs(a.csize - target_single)
@@ -633,12 +723,11 @@ function M.select_probe_packages(pkgs, now_ts)
         singles[#singles + 1] = s_pool[i]
     end
 
-    -- Multi-stream targets: 4 distinct packages in [24, 64] MiB, age >= 7d
     local m_pool = filter_pool(24 * 1024 * 1024, 64 * 1024 * 1024, week_ago)
-    if #m_pool < 4 then
+    if #m_pool < multi_count then
         m_pool = filter_pool(16 * 1024 * 1024, 80 * 1024 * 1024, day_ago)
     end
-    if #m_pool < 4 then
+    if #m_pool < multi_count then
         m_pool = filter_pool(8 * 1024 * 1024, 96 * 1024 * 1024, nil)
     end
     table.sort(m_pool, function(a, b)
@@ -648,9 +737,9 @@ function M.select_probe_packages(pkgs, now_ts)
     local multis = {}
     local used = {}
     if #m_pool > 0 then
-        local step = math.max(1, math.floor(#m_pool / 4))
+        local step = math.max(1, math.floor(#m_pool / multi_count))
         local idx = 1
-        while #multis < 4 and idx <= #m_pool do
+        while #multis < multi_count and idx <= #m_pool do
             local p = m_pool[idx]
             if not used[p.name] then
                 used[p.name] = true
@@ -659,7 +748,7 @@ function M.select_probe_packages(pkgs, now_ts)
             idx = idx + step
         end
         for _, p in ipairs(m_pool) do
-            if #multis >= 4 then break end
+            if #multis >= multi_count then break end
             if not used[p.name] then
                 used[p.name] = true
                 multis[#multis + 1] = p
@@ -673,11 +762,10 @@ function M.select_probe_packages(pkgs, now_ts)
     }
 end
 
--- Adaptive mixed-size batch (4-6 large 10-20 MiB + 10-12 medium 2-5 MiB) for Stage 3 pacman -Sw A/B.
 function M.select_bench_batch(pkgs_by_repo, target_bytes, now_ts)
     now_ts = now_ts or os.time()
     local week_ago = now_ts - (7 * 86400)
-    target_bytes = math.max(32 * 1024 * 1024, math.min(96 * 1024 * 1024, tonumber(target_bytes) or (64 * 1024 * 1024)))
+    target_bytes = math.max(32 * 1024 * 1024, math.min(192 * 1024 * 1024, tonumber(target_bytes) or (64 * 1024 * 1024)))
 
     local large, medium = {}, {}
     local seen = {}
@@ -722,11 +810,14 @@ function M.select_bench_batch(pkgs_by_repo, target_bytes, now_ts)
         end
     end
 
-    pick_even(large, 5, target_bytes * 0.65)
-    pick_even(medium, 12, target_bytes)
-    if #batch < 14 then
+    local want_large = math.max(5, math.floor(target_bytes / (20 * 1024 * 1024)))
+    local want_medium = math.max(12, math.floor(target_bytes / (8 * 1024 * 1024)))
+    local fill_cap = math.max(16, want_large + want_medium)
+    pick_even(large, want_large, target_bytes * 0.65)
+    pick_even(medium, want_medium, target_bytes)
+    if #batch < fill_cap - 2 then
         for _, item in ipairs(medium) do
-            if #batch >= 16 or total >= target_bytes then break end
+            if #batch >= fill_cap or total >= target_bytes then break end
             local dup = false
             for _, b in ipairs(batch) do if b.name == item.name then dup = true break end end
             if not dup then
@@ -1188,6 +1279,10 @@ end
 function M.score_mirror(entry, opts)
     opts = opts or {}
     local pd = opts.parallel_downloads or 5
+    local workload_mbit = tonumber(opts.canonical_workload_mbit)
+    if not workload_mbit or workload_mbit <= 0 then
+        workload_mbit = M.CANONICAL_WORKLOAD_MBIT
+    end
     local b1 = entry.b1_mbps or entry.mbps or 0
     local b4 = entry.b4_mbps
     local b_eff
@@ -1197,7 +1292,7 @@ function M.score_mirror(entry, opts)
         b_eff = b1
     end
     local ttfb_ms = math.max(0, entry.ttfb_ms or 0)
-    local b_workload = b_eff / (1.0 + (ttfb_ms / 1000.0) * (b_eff / M.CANONICAL_WORKLOAD_MBIT))
+    local b_workload = b_eff / (1.0 + (ttfb_ms / 1000.0) * (b_eff / workload_mbit))
 
     local inter_j = entry.inter_jitter or 0
     local intra_j = entry.intra_jitter or 0
@@ -1225,6 +1320,7 @@ function M.rank_deep_results(deep_by_url, current_servers, opts)
     local anchor_size = opts.anchor_size
     local multi_by_url = opts.multi_by_url or {}
     local pd = opts.parallel_downloads or 5
+    local workload_mbit = opts.canonical_workload_mbit
 
     local aggregated = {}
     local all_totals = {}
@@ -1280,7 +1376,10 @@ function M.rank_deep_results(deep_by_url, current_servers, opts)
                 intra_jitter = intra_j,
                 burst_throttled = (burst_hits >= math.ceil(#runs / 2)),
             }
-            local sc = M.score_mirror(entry, { parallel_downloads = pd })
+            local sc = M.score_mirror(entry, {
+                parallel_downloads = pd,
+                canonical_workload_mbit = workload_mbit,
+            })
             entry.b_eff = sc.b_eff
             entry.score = sc.score
             entry.scaling_ratio = sc.scaling_ratio

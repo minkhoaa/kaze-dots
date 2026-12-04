@@ -3,7 +3,7 @@
 # Single source of truth for official Arch Linux [core]/[extra] and AUR packages.
 # Sourced by scripts/install.sh and scripts/install-packages.sh.
 
-PKG_MIN_DESKTOP=(hyprland)
+PKG_MIN_DESKTOP=(hyprland libical libqalculate)
 PKG_MIN_PORTALS=(xdg-desktop-portal xdg-desktop-portal-hyprland xdg-desktop-portal-gtk dconf libnotify)
 PKG_MIN_TERM=(foot zsh zsh-autosuggestions zsh-syntax-highlighting zsh-completions)
 PKG_MIN_AUDIO=(pipewire pipewire-pulse pipewire-alsa wireplumber)

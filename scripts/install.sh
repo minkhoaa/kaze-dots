@@ -37,6 +37,9 @@ SET_ZSH="auto"
 SET_ZSH_EXPLICIT=false
 SYSTEM_SETUP="auto"
 SYSTEM_SETUP_EXPLICIT=false
+KAZE_TUNE="auto"
+KAZE_TUNE_EXPLICIT=false
+OPTIMIZE_MIRRORS=false
 DM_CHOICE="auto"
 DM_EXPLICIT=false
 AUR_HELPER="auto"
@@ -68,6 +71,10 @@ Options:
   --rebuild-shell               Force rebuilding kaze-shell release binary from source
   --system-setup                Enable systemd/audio/group/font setup explicitly
   --skip-system-setup           Skip systemd/audio/group/font setup
+  --tune                        Apply Kaze dynamic system & high-speed network tuning (kaze-tune)
+  --no-tune                     Skip Kaze dynamic system & network tuning
+  --optimize-mirrors            Optimize Pacman mirrors via kaze-mirror --fast --apply before pacman
+  --no-optimize-mirrors         Skip pre-install mirror optimization (default)
   --no-hybrid-gpu               Do not seed drm_devices / prefer_mesa_egl in new user.lua
   --replace-conflicts           In --yes mode, replace hard conflicts (pulseaudio) atomically via pacman --ask=4
   --snapshot                    Require a Snapper pre/post Btrfs snapshot around system changes
@@ -152,6 +159,24 @@ while (( $# > 0 )); do
         --skip-system-setup)
             SYSTEM_SETUP="false"
             SYSTEM_SETUP_EXPLICIT=true
+            shift
+            ;;
+        --tune)
+            KAZE_TUNE="true"
+            KAZE_TUNE_EXPLICIT=true
+            shift
+            ;;
+        --no-tune)
+            KAZE_TUNE="false"
+            KAZE_TUNE_EXPLICIT=true
+            shift
+            ;;
+        --optimize-mirrors)
+            OPTIMIZE_MIRRORS=true
+            shift
+            ;;
+        --no-optimize-mirrors)
+            OPTIMIZE_MIRRORS=false
             shift
             ;;
         --no-hybrid-gpu)
@@ -329,6 +354,13 @@ resolve_effective_defaults() {
             SYSTEM_SETUP="true"
         fi
     fi
+    if [[ "$KAZE_TUNE" == "auto" ]]; then
+        if [[ "$SKIP_PACKAGES" == false && "$SYSTEM_SETUP" == "true" ]]; then
+            KAZE_TUNE="true"
+        else
+            KAZE_TUNE="false"
+        fi
+    fi
     if [[ "$DM_CHOICE" == "auto" ]]; then
         if [[ "$SKIP_PACKAGES" == true ]]; then
             DM_CHOICE="none"
@@ -398,6 +430,10 @@ if [[ "$DRY_RUN" == true ]]; then
         echo "Pacman command: sudo pacman -Syu ${PACMAN_FLAGS[*]} ${ALL_PACMAN_PACKAGES[*]}"
     fi
     echo "System setup: $SYSTEM_SETUP"
+    echo "Kaze tune: $KAZE_TUNE"
+    if [[ "$OPTIMIZE_MIRRORS" == true ]]; then
+        echo "Mirror optimize: kaze-mirror --fast --apply"
+    fi
     if [[ "$NEED_SHELL_BUILD" == true ]]; then
         echo "Shell build: cargo build --release --locked (in $REPO_DIR/kaze-shell)"
     else
@@ -524,14 +560,16 @@ if [[ "$AUTO_YES" == true ]] || [[ "$PACMAN_NOCONFIRM" == true ]]; then
 fi
 
 NEEDS_SUDO=false
-if [[ "$SKIP_PACKAGES" == false || "$SYSTEM_SETUP" == "true" || "$SET_ZSH" == "true" || "$DM_CHOICE" != "none" || "$AUR_HELPER" != "none" ]]; then
+if [[ "$SKIP_PACKAGES" == false || "$SYSTEM_SETUP" == "true" || "$KAZE_TUNE" == "true" || "$OPTIMIZE_MIRRORS" == true || "$SET_ZSH" == "true" || "$DM_CHOICE" != "none" || "$AUR_HELPER" != "none" ]]; then
     NEEDS_SUDO=true
 fi
 
-TOTAL_STEPS=3 # Preflight + Deploy + Doctor
+TOTAL_STEPS=3
+[[ "$OPTIMIZE_MIRRORS" == true && "$SKIP_PACKAGES" == false ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$SKIP_PACKAGES" == false ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$NEED_SHELL_BUILD" == true ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$SYSTEM_SETUP" == "true" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
+[[ "$KAZE_TUNE" == "true" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$DM_CHOICE" != "none" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$AUR_HELPER" != "none" || ( "$SKIP_PACKAGES" == false && ${#AUR_PACKAGES[@]} -gt 0 ) ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$SET_ZSH" == "true" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
@@ -617,7 +655,13 @@ if [[ "$NEEDS_SUDO" == true ]]; then
 fi
 log_ok "Targets ready (CONFIG_HOME=$CONFIG_HOME, DATA_HOME=$DATA_HOME)"
 
-# Step 2: Pacman packages (-Syu --needed; atomic conflict replacement via --ask=4 when approved)
+if [[ "$OPTIMIZE_MIRRORS" == true && "$SKIP_PACKAGES" == false ]]; then
+    echo ""
+    log_step "$STEP_NUM" "$TOTAL_STEPS" "Optimizing Pacman mirrors (kaze-mirror --fast --apply)"
+    STEP_NUM=$(( STEP_NUM + 1 ))
+    kaze_run_fast_mirrors "$REPO_DIR"
+fi
+
 if [[ "$SKIP_PACKAGES" == false ]]; then
     echo ""
     log_step "$STEP_NUM" "$TOTAL_STEPS" "Syncing & installing official Arch packages (${#ALL_PACMAN_PACKAGES[@]} pkgs)"
@@ -645,12 +689,18 @@ if [[ "$NEED_SHELL_BUILD" == true ]]; then
     kaze_build_shell "$REPO_DIR"
 fi
 
-# Step 4: System Setup (NetworkManager, Bluetooth, PipeWire, video group, fc-cache)
 if [[ "$SYSTEM_SETUP" == "true" ]]; then
     echo ""
     log_step "$STEP_NUM" "$TOTAL_STEPS" "Configuring system services, audio & font cache"
     STEP_NUM=$(( STEP_NUM + 1 ))
     kaze_run_system_setup "$TARGET_USER"
+fi
+
+if [[ "$KAZE_TUNE" == "true" ]]; then
+    echo ""
+    log_step "$STEP_NUM" "$TOTAL_STEPS" "Applying Kaze dynamic system & high-speed network tuning"
+    STEP_NUM=$(( STEP_NUM + 1 ))
+    kaze_run_tune "$REPO_DIR"
 fi
 
 # Step 5: Apply dotfiles, profile, visual style, shell layout preset, hybrid GPU seed & backup manifest
