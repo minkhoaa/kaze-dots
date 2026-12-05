@@ -177,6 +177,20 @@ impl ScrollState {
         }
     }
 
+    pub fn scroll_pixels(&mut self, delta: f32) -> bool {
+        delta.is_finite() && delta != 0.0 && self.set_offset(self.offset + delta)
+    }
+
+    pub fn scroll_axis_wheel(
+        &mut self,
+        detents: f32,
+        pixels: f32,
+        continuous: bool,
+        reduced_motion: bool,
+    ) -> bool {
+        self.wheel(detents, pixels, continuous, reduced_motion)
+    }
+
     pub fn wheel(&mut self, detents: f32, pixels: f32, finger: bool, reduced_motion: bool) -> bool {
         self.wheel_with_min_step(
             detents,
@@ -320,6 +334,18 @@ impl OverlayScrollbar {
     pub fn set_hovered(&mut self, hovered: bool, reduced_motion: bool) {
         self.hovered = hovered;
         self.update_expanded(reduced_motion);
+    }
+
+    pub fn is_hovered(&self) -> bool {
+        self.hovered
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn expansion(&self) -> f32 {
+        self.expansion
     }
 
     fn update_expanded(&mut self, reduced_motion: bool) {
@@ -475,6 +501,117 @@ impl OverlayScrollbar {
         };
         state.set_offset(state.offset() + delta);
         true
+    }
+
+    pub fn track_and_thumb_rects(
+        &self,
+        viewport: Rect,
+        content_extent: f32,
+        offset: f32,
+        axis: Axis,
+        rtl: bool,
+        scale: f32,
+    ) -> Option<ScrollbarGeometry> {
+        let mut state = ScrollState::default();
+        let view_extent = match axis {
+            Axis::Horizontal => viewport.width,
+            Axis::Vertical => viewport.height,
+        };
+        state.set_extents(view_extent, content_extent);
+        state.set_offset(offset);
+        let base = match axis {
+            Axis::Horizontal => Point {
+                x: viewport.x,
+                y: viewport.y + viewport.height - Self::reserved_thickness(scale),
+            },
+            Axis::Vertical => Point {
+                x: if rtl {
+                    viewport.x
+                } else {
+                    viewport.x + viewport.width - Self::reserved_thickness(scale)
+                },
+                y: viewport.y,
+            },
+        };
+        self.geometry(&state, axis, base, rtl, scale)
+    }
+
+    pub fn press_thumb_at(
+        &mut self,
+        position: f32,
+        current_offset: f32,
+        geometry: ScrollbarGeometry,
+        reduced_motion: bool,
+    ) {
+        let offset = if geometry.travel > 0.0 {
+            current_offset.max(0.0)
+        } else {
+            0.0
+        };
+        self.drag = Some((position, offset));
+        self.update_expanded(reduced_motion);
+    }
+
+    pub fn drag_thumb_to(
+        &self,
+        position: f32,
+        max_offset: f32,
+        geometry: ScrollbarGeometry,
+    ) -> Option<f32> {
+        let (start, offset) = self
+            .drag
+            .filter(|_| geometry.travel > 0.0 && max_offset > 0.0)?;
+        Some((offset + (position - start) * (max_offset / geometry.travel)).clamp(0.0, max_offset))
+    }
+
+    pub fn offset_for_track_press(
+        position: f32,
+        geometry: ScrollbarGeometry,
+        max_offset: f32,
+        axis: Axis,
+    ) -> Option<f32> {
+        if geometry.travel <= 0.0 || max_offset <= 0.0 || !position.is_finite() {
+            return None;
+        }
+        let (thumb_len, track_start) = match axis {
+            Axis::Horizontal => (geometry.thumb.width, geometry.track.x),
+            Axis::Vertical => (geometry.thumb.height, geometry.track.y),
+        };
+        let fraction =
+            ((position - thumb_len * 0.5 - track_start) / geometry.travel).clamp(0.0, 1.0);
+        Some(fraction * max_offset)
+    }
+}
+
+pub fn continuous_scroll_delta(detents: f32, pixels: f32, continuous: bool, step_px: f32) -> f32 {
+    if continuous {
+        if pixels.is_finite() {
+            pixels
+        } else {
+            0.0
+        }
+    } else if detents.is_finite() && detents != 0.0 {
+        detents * step_px
+    } else if pixels.is_finite() {
+        pixels
+    } else {
+        0.0
+    }
+}
+
+pub fn apply_scroll_delta(offset: f32, max_offset: f32, delta_px: f32) -> f32 {
+    let limit = max_offset.max(0.0);
+    if !delta_px.is_finite() {
+        offset.clamp(0.0, limit)
+    } else {
+        (offset + delta_px).clamp(0.0, limit)
+    }
+}
+
+pub fn apply_scroll_deltas_2d(offset: Point, max_offset: Point, delta_px: Point) -> Point {
+    Point {
+        x: apply_scroll_delta(offset.x, max_offset.x, delta_px.x),
+        y: apply_scroll_delta(offset.y, max_offset.y, delta_px.y),
     }
 }
 
@@ -791,10 +928,10 @@ mod tests {
             view.arrange(frame, &mut ctx);
             let viewport = view.viewport_rect();
             let rest = view.scrollbar_geometry().expect("scrollbar at rest");
-            assert_eq!(rest.track.width, 4.0);
-            assert_eq!(rest.thumb.height, 25.0);
-            assert_eq!(rest.track_hit.width, 10.0);
-            assert_eq!(viewport.width, 100.0);
+            assert_eq!(rest.track.width, 3.0);
+            assert_eq!(rest.thumb.height, 32.0);
+            assert_eq!(rest.track_hit.width, 9.0);
+            assert_eq!(viewport.width, 101.0);
             let old_content = view.content_rect();
             let arrange_count = frames.borrow().len();
             view.scrollbar.set_hovered(true, false);
@@ -803,7 +940,7 @@ mod tests {
             assert!(view.scrollbar.tick(100.0));
             assert!(!view.scrollbar.animating());
             let hover = view.scrollbar_geometry().expect("hovered scrollbar");
-            assert_eq!(hover.track.width, 6.0);
+            assert_eq!(hover.track.width, 8.0);
             if rtl {
                 assert_eq!(rest.track.x, hover.track.x);
             } else {
@@ -832,7 +969,7 @@ mod tests {
         );
         assert!(frames.borrow().is_empty());
         assert_eq!(view.state.max_offset(), 0.0);
-        assert_eq!(measured.height, 428.0);
+        assert_eq!(measured.height, 427.0);
         view.arrange(
             Rect {
                 width: measured.width,
@@ -892,5 +1029,65 @@ mod tests {
         state.set_extents(100.0, 500.0);
         state.set_extents(100.0, 600.0);
         assert_eq!(state.offset(), 500.0);
+    }
+
+    #[test]
+    fn track_and_thumb_rects_drag_hover_reduced_motion_and_continuous_scroll() {
+        let viewport = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let mut bar = OverlayScrollbar::default();
+        assert!(!bar.is_hovered() && !bar.is_dragging() && bar.expansion() == 0.0);
+        bar.set_hovered(true, false);
+        assert!(bar.is_hovered() && bar.animating());
+        assert!(bar.tick(Style::ANIM_NORMAL as f32));
+        assert_eq!(bar.expansion(), 1.0);
+        bar.set_hovered(false, true);
+        assert!(!bar.animating() && bar.expansion() == 0.0);
+
+        let geom = bar
+            .track_and_thumb_rects(viewport, 500.0, 100.0, Axis::Vertical, false, 1.0)
+            .expect("vertical scrollbar rects");
+        assert_eq!(geom.track.x + geom.track.width, viewport.x + viewport.width);
+        assert_eq!(geom.track.y, viewport.y);
+        assert!(geom.thumb.y > geom.track.y);
+
+        bar.press_thumb_at(geom.thumb.y + 4.0, 100.0, geom, false);
+        assert!(bar.is_dragging());
+        let dragged = bar
+            .drag_thumb_to(geom.thumb.y + 4.0 + geom.travel * 0.5, 400.0, geom)
+            .expect("dragged offset");
+        assert!((dragged - 300.0).abs() < 0.01);
+        bar.release_thumb(false);
+        assert!(!bar.is_dragging());
+
+        let jumped = OverlayScrollbar::offset_for_track_press(
+            geom.track.y + geom.track.height,
+            geom,
+            400.0,
+            Axis::Vertical,
+        )
+        .expect("track press jump");
+        assert_eq!(jumped, 400.0);
+
+        let horiz = bar
+            .track_and_thumb_rects(viewport, 600.0, 0.0, Axis::Horizontal, false, 1.0)
+            .expect("horizontal scrollbar rects");
+        assert_eq!(
+            horiz.track.y + horiz.track.height,
+            viewport.y + viewport.height
+        );
+
+        let delta = continuous_scroll_delta(1.0, 13.5, true, 56.0);
+        assert_eq!(delta, 13.5);
+        let shifted = apply_scroll_deltas_2d(
+            Point { x: 10.0, y: 20.0 },
+            Point { x: 400.0, y: 400.0 },
+            Point { x: delta, y: -5.0 },
+        );
+        assert_eq!(shifted, Point { x: 23.5, y: 15.0 });
     }
 }

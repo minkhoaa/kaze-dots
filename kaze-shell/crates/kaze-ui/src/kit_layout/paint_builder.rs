@@ -1,6 +1,6 @@
 use kaze_render::core::styles::{
-    FillStyle, Gradient4, Mat3, Radii, RectCutout, RectStyle, RingStyle, ShadowStyle, SpinnerStyle,
-    SurfaceShadowBleed,
+    ColorF, FillStyle, Gradient4, Mat3, Radii, RectCutout, RectStyle, RingStyle, ShadowStyle,
+    SpinnerStyle, SurfaceShadowBleed,
 };
 use kaze_render::scene::graph::{GlyphPayload, ImagePayload, TextBaselineMode, TextPayload};
 use kaze_render::{PaintOp, Rect as RenderRect};
@@ -100,11 +100,37 @@ impl<'a> UiPaintBuilder<'a> {
 
     pub fn surface_shadow(
         &mut self,
-        _shape: RectCutout,
-        _shadow: ShadowStyle,
-        _background_opacity: f32,
-        _exclusion: Option<RectCutout>,
+        shape: RectCutout,
+        shadow: ShadowStyle,
+        background_opacity: f32,
+        exclusion: Option<RectCutout>,
     ) {
+        let (dx, dy) = shadow.direction.offset();
+        let rect = RenderRect::new(
+            shape.rect.x + dx as f32,
+            shape.rect.y + dy as f32,
+            shape.rect.width,
+            shape.rect.height,
+        );
+        let relative_to_shadow = |mut cutout: RectCutout| {
+            cutout.rect.x -= rect.x;
+            cutout.rect.y -= rect.y;
+            cutout
+        };
+        let alpha = shadow.alpha.clamp(0.0, 1.0) * background_opacity.clamp(0.0, 1.0);
+        self.push_rect(
+            rect,
+            RectStyle {
+                fill: FillStyle::Solid(ColorF::black().with_alpha(alpha)),
+                radii: shape.radii,
+                corners: shape.corners,
+                insets: shape.insets,
+                softness: Style::SURFACE_SHADOW_BLUR,
+                cutout: Some(relative_to_shadow(shape)),
+                exclusion: exclusion.map(relative_to_shadow),
+                ..RectStyle::default()
+            },
+        );
     }
 
     pub fn text(&mut self, rect: Rect, payload: TextPayload) {
@@ -214,19 +240,21 @@ pub struct PopupChrome {
 impl PopupChrome {
     pub fn new(
         content: Size,
-        _shadow: ShadowStyle,
-        _component_shadow: bool,
-        _runtime: &RuntimeStyle,
+        shadow: ShadowStyle,
+        component_shadow: bool,
+        runtime: &RuntimeStyle,
     ) -> Self {
+        let enabled = component_shadow && runtime.popup_shadows;
+        let bleed = SurfaceShadowBleed::compute(shadow, enabled, Style::POPUP_SHADOW_SAFETY_PAD);
         Self {
             content: Rect {
-                x: 0.0,
-                y: 0.0,
+                x: bleed.left as f32,
+                y: bleed.top as f32,
                 width: content.width.max(1.0),
                 height: content.height.max(1.0),
             },
-            bleed: SurfaceShadowBleed::default(),
-            shadow: None,
+            bleed,
+            shadow: enabled.then_some(shadow),
         }
     }
 
@@ -311,8 +339,8 @@ fn centered_offset(before: i32, after: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use kaze_render::core::styles::{
-        ColorF, CornerShape, CornerShapes, GradientStop, ImageFitMode, ImageScrim, ImageStyle,
-        RectInsets, ShadowDirection,
+        CornerShape, CornerShapes, GradientStop, ImageFitMode, ImageScrim, ImageStyle, RectInsets,
+        ShadowDirection,
     };
     use kaze_render::core::Texture;
     use kaze_render::scene::graph::{TextAlign, TextWrap};
@@ -536,7 +564,32 @@ mod tests {
         );
 
         let (ops, hits) = ui.finish();
-        assert!(ops.is_empty());
+        let [PaintOp::Rect { rect, style, .. }] = ops.as_slice() else {
+            panic!("missing shadow")
+        };
+        assert_eq!(*rect, RenderRect::new(10.0, 7.0, 80.0, 40.0));
+        assert_eq!(style.softness, Style::SURFACE_SHADOW_BLUR);
+        assert_eq!(
+            style.fill,
+            FillStyle::Solid(ColorF::black().with_alpha(0.25))
+        );
+        assert_eq!(style.radii, shape.radii);
+        assert_eq!(style.corners, shape.corners);
+        assert_eq!(style.insets, shape.insets);
+        assert_eq!(
+            style.cutout,
+            Some(RectCutout {
+                rect: RenderRect::new(-2.0, 2.0, 80.0, 40.0),
+                ..shape
+            })
+        );
+        assert_eq!(
+            style.exclusion,
+            Some(RectCutout {
+                rect: RenderRect::new(-10.0, -7.0, 15.0, 15.0),
+                ..exclusion
+            })
+        );
         assert!(hits.is_empty());
     }
 
@@ -559,13 +612,21 @@ mod tests {
             true,
             &runtime,
         );
-        assert_eq!(popup.bleed(), SurfaceShadowBleed::default());
-        assert_eq!(popup.surface_size(), (81, 41));
+        assert_eq!(
+            popup.bleed(),
+            SurfaceShadowBleed {
+                left: 16,
+                top: 16,
+                right: 14,
+                bottom: 14
+            }
+        );
+        assert_eq!(popup.surface_size(), (111, 71));
         assert_eq!(
             popup.input_rect(),
             Rect {
-                x: 0.0,
-                y: 0.0,
+                x: 16.0,
+                y: 16.0,
                 width: 80.0,
                 height: 41.0
             }
@@ -577,7 +638,7 @@ mod tests {
                 HorizontalAttachment::Right
             ]
             .map(|edge| popup.adjusted_offset_x(4, edge)),
-            [4, 4, 4]
+            [-12, 3, 18]
         );
         assert_eq!(
             [
@@ -586,7 +647,7 @@ mod tests {
                 VerticalAttachment::Bottom
             ]
             .map(|edge| popup.adjusted_offset_y(8, edge)),
-            [8, 8, 8]
+            [-8, 7, 22]
         );
 
         let mut ui = UiPaintBuilder::new(&palette, &runtime);
@@ -595,15 +656,22 @@ mod tests {
         ui.push_hit("popup", popup.input_rect());
         let (ops, hits) = ui.finish();
         let [PaintOp::Rect {
+            rect: shadow_frame,
+            style: shadow,
+            ..
+        }, PaintOp::Rect {
             rect: card_frame,
             style: card,
             ..
         }] = ops.as_slice()
         else {
-            panic!("expected card without CPU drop shadow");
+            panic!("expected shadow below card");
         };
+        assert_eq!(shadow_frame.x, 14.0);
+        assert_eq!(shadow_frame.y, 14.0);
         assert_eq!(*card_frame, render_rect(popup.content_rect()));
-        assert_eq!(card.radii, Radii::uniform(36.0));
+        assert_eq!(card.radii, Radii::uniform(27.0));
+        assert_eq!(shadow.radii, card.radii);
         assert_eq!(card.border_width, Style::BORDER_WIDTH);
         assert_eq!(
             card.fill,
@@ -627,12 +695,16 @@ mod tests {
             runtime.popup_shadows = global;
             let popup =
                 PopupChrome::new(Size::default(), ShadowStyle::default(), component, &runtime);
-            assert_eq!(popup.surface_size(), (1, 1));
+            let enabled = global && component;
+            assert_eq!(
+                popup.surface_size(),
+                if enabled { (29, 31) } else { (1, 1) }
+            );
             let mut ui = UiPaintBuilder::new(&palette, &runtime);
             popup.add_shadow(&mut ui, 1.0, 0.5);
             popup.add_card_background(&mut ui, 1.0);
             let (ops, hits) = ui.finish();
-            assert_eq!(ops.len(), 1);
+            assert_eq!(ops.len(), 1 + usize::from(enabled));
             assert!(
                 matches!(ops.last(), Some(PaintOp::Rect { style, .. }) if style.border_width == 0.0)
             );

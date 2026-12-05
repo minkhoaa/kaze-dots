@@ -556,8 +556,8 @@ impl Default for TextInputStyle<'_> {
             invalid: false,
             frame_visible: true,
             embedded_on_primary: false,
-            focus_role: ColorRole::Primary,
-            surface_role: ColorRole::SurfaceContainerLow,
+            focus_role: ColorRole::Secondary,
+            surface_role: ColorRole::SurfaceContainer,
             surface_opacity: 1.0,
             align: TextAlign::Start,
         }
@@ -782,16 +782,18 @@ impl TextInput {
         };
         let layout = self.layout(canvas, bounds, style);
         let theme = canvas.theme;
-        let radius = theme.radius(RADIUS_MD) * positive_scale(bounds.height / HEIGHT).min(1.0);
-        let border = if style.invalid {
-            canvas.color(Error)
+        let radius = RADIUS_MD
+            * theme.corner_radius_scale.max(0.0)
+            * positive_scale(bounds.height / HEIGHT).min(1.0);
+        let border = canvas.color(if style.invalid {
+            Error
         } else if state.focused {
-            canvas.color(style.focus_role)
+            style.focus_role
         } else if state.hovered || style.clear_hovered {
-            crate::kds_hairline_control(canvas.palette.0)
+            Hover
         } else {
-            crate::kds_hairline_decorative(canvas.palette.0)
-        };
+            OutlineVariant
+        });
         let border_w = if state.focused {
             FOCUS_RING
         } else if theme.input_borders {
@@ -871,7 +873,12 @@ impl TextInput {
             if state.disabled { DISABLED_ALPHA } else { 1.0 },
             |canvas| {
                 if style.frame_visible {
-                    let fill = crate::kds_inset_color(canvas.palette.0)
+                    let fill = canvas
+                        .color(if state.focused {
+                            Surface
+                        } else {
+                            style.surface_role
+                        })
                         .multiply_alpha(unit(style.surface_opacity));
                     canvas.frame(
                         bounds,

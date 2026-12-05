@@ -68,6 +68,10 @@ impl SpectrumPollSource {
         self.analyzer.borrow().values(id).map(<[f32]>::to_vec)
     }
 
+    pub fn has_listeners(&self) -> bool {
+        self.analyzer.borrow().has_listeners()
+    }
+
     pub(crate) fn disconnect(&mut self) {
         self.stream = None;
         self.target = None;
@@ -166,5 +170,25 @@ impl SpectrumPollSource {
         events.sort_unstable();
         events.dedup();
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spectrum_poll_source_is_lazy_and_cleans_up_on_unlisten() {
+        let mut source = SpectrumPollSource::default();
+        let now = Instant::now();
+        assert!(!source.has_listeners());
+        assert!(source.deadline(now).is_none());
+        source.listen(1, 16);
+        assert!(source.has_listeners());
+        assert_eq!(source.levels(1).map(|v| v.len()), Some(16));
+        source.unlisten(1);
+        assert!(!source.has_listeners());
+        assert!(source.levels(1).is_none());
+        assert!(source.deadline(now).is_none());
     }
 }

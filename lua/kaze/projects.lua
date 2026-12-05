@@ -1,5 +1,6 @@
 -- Pure-Lua project discovery and launch command builder for `kaze-project`.
 local fs = require("kaze.fs")
+local json = require("kaze.json")
 
 local M = {}
 
@@ -154,10 +155,11 @@ function M.build_launch_cmds(dir, mode, opts)
     local cmd_exists = opts.cmd_exists or fs.command_exists
     local terminal_bin = opts.terminal_bin or "kaze-footclient"
 
+    local getenv = opts.getenv or os.getenv
     local editor = opts.editor
     if not editor or editor == "" then
         local candidates = {}
-        local env_ed = os.getenv("EDITOR")
+        local env_ed = getenv("EDITOR")
         if env_ed and env_ed ~= "" then
             candidates[#candidates + 1] = env_ed
         end
@@ -177,13 +179,108 @@ function M.build_launch_cmds(dir, mode, opts)
     local shell_cmd = q(terminal_bin) .. " -N -D " .. q(dir)
     if mode == "nvim" and editor then
         return { q(terminal_bin) .. " -N -D " .. q(dir) .. " -e " .. q(editor) .. " ." }
-    elseif mode == "split" and editor then
+    elseif (mode == "split" or mode == "tabbed") and editor then
         return {
             q(terminal_bin) .. " -N -D " .. q(dir) .. " -e " .. q(editor) .. " .",
             shell_cmd,
         }
     end
     return { shell_cmd }
+end
+
+function M.workspace_name(dir)
+    local norm = normalize_dir(dir) or "project"
+    local base = norm:match("([^/]+)$") or "project"
+    local clean = base:gsub("[^A-Za-z0-9_%-]", "-")
+    if clean == "" then
+        clean = "project"
+    end
+    return "name:" .. clean
+end
+
+function M.find_existing_workspace(workspaces_json, ws_name)
+    if type(workspaces_json) ~= "string" or not workspaces_json:find("%S") or type(ws_name) ~= "string" then
+        return false
+    end
+    local ok, list = pcall(json.decode, workspaces_json)
+    if not ok or type(list) ~= "table" then
+        return false
+    end
+    local short = ws_name:gsub("^name:", "")
+    for _, ws in ipairs(list) do
+        if type(ws) == "table" and type(ws.name) == "string" then
+            if ws.name == ws_name or ws.name == short then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function M.snapshot_path(opts)
+    opts = opts or {}
+    if type(opts.snapshot_path) == "string" and opts.snapshot_path ~= "" then
+        return opts.snapshot_path
+    end
+    local getenv = opts.getenv or os.getenv
+    local state_home = getenv("XDG_STATE_HOME")
+    if not state_home or state_home == "" then
+        local home = normalize_dir(opts.home or fs.home()) or ""
+        if home == "" then
+            return nil
+        end
+        state_home = home .. "/.local/state"
+    end
+    return state_home .. "/kaze/project-snapshot.json"
+end
+
+function M.save_snapshot(clients_json, opts)
+    local path = M.snapshot_path(opts)
+    if not path then
+        return false, "unable to resolve snapshot path"
+    end
+    local parsed = {}
+    if type(clients_json) == "string" and clients_json:find("%S") then
+        local ok, raw = pcall(json.decode, clients_json)
+        if ok and type(raw) == "table" then
+            for _, c in ipairs(raw) do
+                if type(c) == "table" and c.mapped ~= false and type(c.class) == "string" and c.class ~= "" then
+                    local ws = (type(c.workspace) == "table" and type(c.workspace.name) == "string")
+                        and c.workspace.name
+                        or "1"
+                    parsed[#parsed + 1] = {
+                        workspace = ws,
+                        class = c.class,
+                        title = type(c.title) == "string" and c.title or "",
+                    }
+                end
+            end
+        end
+    end
+    local ok, err = pcall(fs.write_atomic, path, json.encode({
+        saved_at = os.time(),
+        windows = parsed,
+    }) .. "\n")
+    if not ok then
+        return false, tostring(err)
+    end
+    return true, path
+end
+
+function M.load_snapshot(opts)
+    local path = M.snapshot_path(opts)
+    if not path then
+        return nil, "unable to resolve snapshot path"
+    end
+    local raw = fs.read_file(path)
+    if not raw or not raw:find("%S") then
+        return nil, "snapshot not found"
+    end
+    local ok, tbl = pcall(json.decode, raw)
+    if not ok or type(tbl) ~= "table" or type(tbl.windows) ~= "table" then
+        return nil, "invalid snapshot JSON"
+    end
+    return tbl, nil
 end
 
 return M

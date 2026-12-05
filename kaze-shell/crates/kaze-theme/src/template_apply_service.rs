@@ -8,34 +8,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use kaze_core::core::{deferred_call::DeferredCall, log::Logger};
-use kaze_core::util::file_utils::{config_dir, state_dir};
+use kaze_core::util::file_utils::config_dir;
 use toml::{Table, Value};
 
+use crate::community_templates::{
+    community_templates_cache_dir, is_safe_community_template_id, Dispatch,
+};
 use crate::gtk_extensions::{
     ensure_gtk_extension_index, gtk_config_dir, prepare_gtk_extensions, sync_gtk_extensions,
     GtkToolkit, GtkToolkits,
 };
 use crate::hook_runner::{FailureCallback, HookRunner};
 use crate::palette::GeneratedPalette;
-
-pub type DeferredTask = Box<dyn FnOnce() + Send>;
-pub type Dispatch = Arc<dyn Fn(DeferredTask) + Send + Sync>;
-
-fn community_templates_cache_dir() -> PathBuf {
-    let dir = state_dir();
-    if dir.as_os_str().is_empty() {
-        PathBuf::from("/tmp/kaze-shell/community-templates")
-    } else {
-        dir.join("community-templates")
-    }
-}
-
-fn is_safe_community_template_id(id: &str) -> bool {
-    !matches!(id, "" | "." | "..")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-}
 
 const LOG: Logger<'static> = Logger::new("theme_templates");
 const STATE_OWNER: &str = "theme_templates";

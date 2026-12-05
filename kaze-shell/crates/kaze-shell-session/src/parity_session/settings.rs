@@ -1,32 +1,43 @@
 use kaze_config::Config;
-use kaze_render::core::styles::{ColorF, Radii};
+use kaze_render::core::styles::{ColorF, Radii, ShadowStyle};
 use kaze_render::scene::graph::{TextAlign, TextWrap};
 use kaze_render::PaintOp;
 use kaze_theme::builtin_palettes::{builtin_palettes, find_builtin_palette};
 use kaze_ui::kit_controls::{
     Button, ButtonVariant, ColorSwatchPreview, ControlCanvas, ControlPalette, ControlState,
-    Separator, Slider as SliderControl, Stepper as StepperControl, TextInput, TextInputStyle,
-    Toggle as ToggleControl, ToggleSize, ValueRange,
+    Separator, Slider as SliderControl, SliderMetrics, Stepper as StepperControl, TextInput,
+    TextInputStyle, Toggle as ToggleControl, ToggleSize, ValueRange,
 };
-use kaze_ui::kit_layout::Style;
+use kaze_ui::kit_layout::{OverlayScrollbar, ScrollbarGeometry, Style};
 use kaze_ui::{Axis, ColorRole, Palette, Point, Rect};
 use serde_json::Value;
 
-use super::{frame, label, rect, surface, Surface, ORACLE_FONT};
+use super::{frame, label, rect, shadow, surface, Surface, ORACLE_FONT};
 
-pub const SETTINGS_TABS: [(&str, &str); 12] = [
-    ("Appearance", "palette"),
-    ("Wallpaper", "wallpaper"),
-    ("Bars", "layout-navbar"),
-    ("Island", "sparkles"),
-    ("Dock", "layout-bottombar"),
-    ("Canvas", "layout-board"),
+pub const SETTINGS_TABS: [(&str, &str); 23] = [
+    ("Appearance", "adjustments-horizontal"),
+    ("Wallpaper", "paint"),
+    ("Templates", "color-swatch"),
+    ("Desktop", "layout-board"),
+    ("Lock Screen", "lock"),
+    ("Dock", "layout-bottombar-inactive"),
+    ("Panels", "layout-bottombar"),
+    ("Launcher", "rocket"),
+    ("Control Center", "adjustments"),
     ("Notifications", "bell"),
-    ("Launcher", "search"),
-    ("Display", "device-desktop"),
-    ("Idle", "lock"),
+    ("OSD", "message-circle"),
+    ("Screenshot", "screenshot"),
+    ("Shell", "app-window"),
+    ("Keybinds", "keyboard"),
+    ("Privacy & Security", "shield-lock"),
+    ("System", "activity-heartbeat"),
     ("Services", "stack-2"),
-    ("System", "cpu"),
+    ("Location", "map-pin"),
+    ("Calendar", "calendar"),
+    ("Power", "bolt"),
+    ("Hooks", "link"),
+    ("Plugins", "puzzle"),
+    ("Bar: default", "crop-3-2"),
 ];
 
 const APPEARANCE: [&str; 6] = [
@@ -39,12 +50,6 @@ const APPEARANCE: [&str; 6] = [
 ];
 
 type Choices = &'static [(&'static str, &'static str)];
-const LAYOUT_PRESETS: Choices = &[
-    ("island", "Island"),
-    ("zentui", "ZenTUI"),
-    ("swiss", "Swiss"),
-    ("ghost", "Ghost"),
-];
 const MODE: Choices = &[("dark", "Dark"), ("light", "Light"), ("auto", "Auto")];
 const SHELL_MODE: Choices = &[
     ("follow", "Follow"),
@@ -67,6 +72,7 @@ const PLUGIN_AUTO_UPDATE: Choices = &[("none", "Off"), ("notify", "Notify"), ("a
 const SOURCE: Choices = &[
     ("builtin", "Built-In"),
     ("wallpaper", "Wallpaper"),
+    ("community", "Community"),
     ("custom", "Custom"),
 ];
 
@@ -75,7 +81,7 @@ enum Kind {
     Segmented(Choices),
     Palette,
     Select(Choices),
-    Action(&'static str, &'static str),
+    Action(&'static str, &'static str, &'static str),
     Toggle,
     Slider(f64, f64, f64),
     Stepper(i64, i64),
@@ -126,14 +132,6 @@ const DESCRIPTORS: &[Descriptor] = &[
     row!(
         0,
         0,
-        "kaze.layout_preset",
-        "Layout Preset",
-        "Switch shell geometry between Island, ZenTUI, Swiss, and Ghost",
-        Segmented(LAYOUT_PRESETS)
-    ),
-    row!(
-        0,
-        0,
         "theme.mode",
         "Theme Mode",
         "Choose Dark, Light, or Auto based on time of day; also applies to apps through templates",
@@ -170,7 +168,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         "",
         "Palette Inspector",
         "View template color names, swatches, and hex values for the active palette",
-        Action("Inspect Colors", "color-swatch")
+        Action("Inspect Colors", "color-swatch", "action:palette-inspector")
     ),
     row!(
         0,
@@ -186,14 +184,6 @@ const DESCRIPTORS: &[Descriptor] = &[
         "theme.sync_color_scheme",
         "Sync App Color Scheme",
         "Set the system dark/light preference read by browsers and other apps to follow Theme Mode",
-        Toggle
-    ),
-    row!(
-        0,
-        0,
-        "theme.templates.enable_builtin_templates",
-        "Built-In Templates",
-        "Apply bundled color templates to supported applications",
         Toggle
     ),
     row!(
@@ -219,6 +209,15 @@ const DESCRIPTORS: &[Descriptor] = &[
     row!(
         0,
         0,
+        "theme.community_palette",
+        "Community Palette",
+        "Choose a palette from the community catalog",
+        Text("Oxocarbon"),
+        source = Some("community")
+    ),
+    row!(
+        0,
+        0,
         "theme.custom_palette",
         "Custom Palette",
         "Choose a custom palette",
@@ -231,7 +230,16 @@ const DESCRIPTORS: &[Descriptor] = &[
         "shell.font_family",
         "Font Family",
         "Typeface used by the shell",
-        Text("Rubik")
+        Text("System default")
+    ),
+    row!(
+        0,
+        1,
+        "shell.lang",
+        "Language",
+        "Override the system language used in the shell",
+        Select(&[("", "Auto"), ("en", "English")]),
+        advanced = true
     ),
     row!(
         0,
@@ -323,19 +331,11 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         0,
-        4,
-        "shell.panel.borders",
-        "Panel Borders",
-        "Draw an outline around shell panels",
+        5,
+        "shell.popup_shadows",
+        "Popup Shadows",
+        "Draw shadows behind popups",
         Toggle
-    ),
-    row!(
-        0,
-        4,
-        "shell.panel.floating_offset",
-        "Floating Offset",
-        "Gap between floating panels and screen edge in pixels",
-        Stepper(0, 64)
     ),
     row!(
         0,
@@ -343,7 +343,8 @@ const DESCRIPTORS: &[Descriptor] = &[
         "shell.settings_window_translucent",
         "Translucent Settings Window",
         "Let the backdrop show through the window",
-        Toggle
+        Toggle,
+        advanced = true
     ),
     row!(
         1,
@@ -364,133 +365,21 @@ const DESCRIPTORS: &[Descriptor] = &[
     row!(
         2,
         0,
-        "bars.0.enabled",
-        "Enable Bar",
-        "Show the default bar",
+        "theme.templates.enable_builtin_templates",
+        "Built-In Templates",
+        "Apply bundled color templates to supported applications",
         Toggle
     ),
     row!(
         2,
         0,
-        "bars.0.thickness",
-        "Bar Thickness",
-        "Height or width of the bar in pixels",
-        Stepper(24, 96)
-    ),
-    row!(
-        2,
-        0,
-        "bars.0.margin_edge",
-        "Edge Margin",
-        "Gap between the bar and screen edge in pixels",
-        Stepper(0, 48)
-    ),
-    row!(
-        2,
-        0,
-        "bars.0.background_opacity",
-        "Bar Background Opacity",
-        "Opacity of the bar container surface",
-        Slider(0.0, 1.0, 0.05)
-    ),
-    row!(
-        2,
-        0,
-        "bars.0.auto_hide",
-        "Auto-Hide Bar",
-        "Hide the bar when not in use",
-        Toggle
-    ),
-    row!(
-        2,
-        0,
-        "bars.0.smart_auto_hide",
-        "Smart Auto-Hide",
-        "Hide the bar only when windows approach the edge",
-        Toggle
-    ),
-    row!(
-        2,
-        0,
-        "bars.0.reserve_space",
-        "Reserve Exclusive Zone",
-        "Prevent tiled windows from overlapping the bar",
-        Toggle
-    ),
-    row!(
-        2,
-        0,
-        "bars.0.font_scale",
-        "Font Scale",
-        "Scale text on the default bar",
-        Slider(0.5, 3.0, 0.05)
-    ),
-    row!(
-        3,
-        0,
-        "osd.enabled",
-        "On-Screen Display",
-        "Show feedback for volume and brightness changes",
+        "theme.templates.enable_community_templates",
+        "Community Templates",
+        "Enable community color templates",
         Toggle
     ),
     row!(
         3,
-        0,
-        "osd.background_opacity",
-        "OSD Opacity",
-        "Opacity of the OSD overlay",
-        Slider(0.0, 1.0, 0.05)
-    ),
-    row!(
-        3,
-        0,
-        "control_center.width",
-        "Control Center Width",
-        "Set the width of the control center in pixels",
-        Stepper(456, 1600)
-    ),
-    row!(
-        3,
-        0,
-        "control_center.show_shortcut_labels",
-        "Shortcut Labels",
-        "Show labels below shortcuts",
-        Toggle
-    ),
-    row!(
-        3,
-        0,
-        "control_center.show_avatar_border",
-        "Avatar Border",
-        "Draw a border around the profile avatar",
-        Toggle
-    ),
-    row!(
-        4,
-        0,
-        "dock.enabled",
-        "Dock",
-        "Show the application dock",
-        Toggle
-    ),
-    row!(
-        4,
-        0,
-        "dock.show_running",
-        "Show Running Apps",
-        "Show running applications even when they are not pinned",
-        Toggle
-    ),
-    row!(
-        4,
-        0,
-        "dock.auto_hide",
-        "Auto-Hide Dock",
-        "Hide the dock automatically when not hovered",
-        Toggle
-    ),
-    row!(
-        5,
         0,
         "desktop_widgets.enabled",
         "Desktop Widgets",
@@ -498,7 +387,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        5,
+        3,
         0,
         "shell.screen_corners.enabled",
         "Screen Corners",
@@ -506,7 +395,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        5,
+        3,
         0,
         "shell.screen_corners.size",
         "Screen Corner Radius",
@@ -514,7 +403,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Stepper(4, 128)
     ),
     row!(
-        5,
+        3,
         0,
         "hot_corners.enabled",
         "Hot Corners",
@@ -522,7 +411,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        5,
+        3,
         0,
         "hot_corners.delay_ms",
         "Activation Delay",
@@ -530,7 +419,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Stepper(0, 5000)
     ),
     row!(
-        5,
+        3,
         0,
         "hot_corners.top_left.action",
         "Top-Left Corner",
@@ -538,7 +427,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Select(HOT_CORNER_ACTIONS)
     ),
     row!(
-        5,
+        3,
         0,
         "hot_corners.top_right.action",
         "Top-Right Corner",
@@ -546,7 +435,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Select(HOT_CORNER_ACTIONS)
     ),
     row!(
-        5,
+        3,
         0,
         "hot_corners.bottom_left.action",
         "Bottom-Left Corner",
@@ -554,7 +443,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Select(HOT_CORNER_ACTIONS)
     ),
     row!(
-        5,
+        3,
         0,
         "hot_corners.bottom_right.action",
         "Bottom-Right Corner",
@@ -562,36 +451,68 @@ const DESCRIPTORS: &[Descriptor] = &[
         Select(HOT_CORNER_ACTIONS)
     ),
     row!(
-        6,
+        4,
         0,
-        "notification.enable_daemon",
-        "Notification Daemon",
-        "Accept and display desktop notifications",
+        "lockscreen.enabled",
+        "Lock Screen",
+        "Protect your desktop when the session is locked",
+        Toggle
+    ),
+    row!(
+        4,
+        0,
+        "lockscreen.lock_before_suspend",
+        "Lock Before Suspend",
+        "Lock the screen automatically before system sleep",
+        Toggle
+    ),
+    row!(
+        5,
+        0,
+        "dock.enabled",
+        "Dock",
+        "Show the application dock",
+        Toggle
+    ),
+    row!(
+        5,
+        0,
+        "dock.show_running",
+        "Show Running Apps",
+        "Show running applications even when they are not pinned",
+        Toggle
+    ),
+    row!(
+        5,
+        0,
+        "dock.auto_hide",
+        "Auto-Hide Dock",
+        "Hide the dock automatically when not hovered",
         Toggle
     ),
     row!(
         6,
         0,
-        "notification.show_app_name",
-        "Show Application Name",
-        "Display the sender in notifications",
+        "shell.panel.borders",
+        "Panel Borders",
+        "Draw an outline around shell panels",
         Toggle
     ),
     row!(
         6,
         0,
-        "notification.width",
-        "Notification Width",
-        "Set the width of notification popups in pixels",
-        Stepper(240, 1000)
+        "shell.panel.shadow",
+        "Panel Shadows",
+        "Draw shadows behind shell panels",
+        Toggle
     ),
     row!(
         6,
         0,
-        "notification.background_opacity",
-        "Background Opacity",
-        "Opacity of notification popups",
-        Slider(0.0, 1.0, 0.05)
+        "shell.panel.floating_offset",
+        "Floating Offset",
+        "Gap between floating panels and screen edge in pixels",
+        Stepper(0, 64)
     ),
     row!(
         7,
@@ -626,47 +547,79 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        7,
+        8,
         0,
-        "shell.clipboard_enabled",
-        "Clipboard History",
-        "Record copied text items in shell history",
-        Toggle
-    ),
-    row!(
-        7,
-        0,
-        "shell.clipboard_history_max_entries",
-        "Clipboard Max Entries",
-        "Maximum items kept in clipboard history",
-        Stepper(10, 1000)
+        "control_center.width",
+        "Panel Width",
+        "Set the width of the control center in pixels",
+        Stepper(600, 1600)
     ),
     row!(
         8,
         0,
-        "nightlight.enabled",
-        "Night Light",
-        "Shift display colors to a warmer tone at night",
+        "control_center.show_shortcut_labels",
+        "Shortcut Labels",
+        "Show labels below shortcuts",
         Toggle
     ),
     row!(
         8,
         0,
-        "nightlight.temperature_day",
-        "Day Temperature",
-        "Color temperature during daytime (Kelvin)",
-        Stepper(2500, 10000)
+        "control_center.show_avatar_border",
+        "Avatar Border",
+        "Draw a border around the profile avatar",
+        Toggle
     ),
     row!(
-        8,
+        9,
         0,
-        "nightlight.temperature_night",
-        "Night Temperature",
-        "Color temperature during nighttime (Kelvin)",
-        Stepper(1500, 6500)
+        "notification.enable_daemon",
+        "Notification Daemon",
+        "Accept and display desktop notifications",
+        Toggle
     ),
     row!(
-        8,
+        9,
+        0,
+        "notification.show_app_name",
+        "Show Application Name",
+        "Display the sender in notifications",
+        Toggle
+    ),
+    row!(
+        9,
+        0,
+        "notification.width",
+        "Notification Width",
+        "Set the width of notification popups in pixels",
+        Stepper(240, 1000)
+    ),
+    row!(
+        9,
+        0,
+        "notification.background_opacity",
+        "Background Opacity",
+        "Opacity of notification popups",
+        Slider(0.0, 1.0, 0.05)
+    ),
+    row!(
+        10,
+        0,
+        "osd.enabled",
+        "On-Screen Display",
+        "Show feedback for volume and brightness changes",
+        Toggle
+    ),
+    row!(
+        10,
+        0,
+        "osd.background_opacity",
+        "OSD Opacity",
+        "Opacity of the OSD overlay",
+        Slider(0.0, 1.0, 0.05)
+    ),
+    row!(
+        11,
         0,
         "shell.screenshot.directory",
         "Screenshot Directory",
@@ -674,7 +627,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Text("Pictures")
     ),
     row!(
-        8,
+        11,
         0,
         "shell.screenshot.show_cursor",
         "Show Cursor",
@@ -682,23 +635,31 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        9,
+        12,
         0,
-        "lockscreen.enabled",
-        "Lock Screen",
-        "Protect your desktop when the session is locked",
+        "shell.setup_wizard_enabled",
+        "Setup Wizard",
+        "Show the welcome setup wizard on startup",
         Toggle
     ),
     row!(
-        9,
+        12,
         0,
-        "lockscreen.lock_before_suspend",
-        "Lock Before Suspend",
-        "Lock the screen automatically before system sleep",
+        "shell.clipboard_enabled",
+        "Clipboard History",
+        "Record copied text items in shell history",
         Toggle
     ),
     row!(
-        9,
+        12,
+        0,
+        "shell.clipboard_history_max_entries",
+        "Clipboard Max Entries",
+        "Maximum items kept in clipboard history",
+        Stepper(10, 1000)
+    ),
+    row!(
+        12,
         0,
         "shell.session.grid",
         "Session Grid",
@@ -706,7 +667,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        9,
+        12,
         0,
         "shell.session.grid_columns",
         "Session Columns",
@@ -714,7 +675,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Stepper(1, 12)
     ),
     row!(
-        9,
+        12,
         0,
         "shell.session.show_shortcuts",
         "Session Shortcuts",
@@ -722,55 +683,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        10,
-        0,
-        "shell.polkit_agent",
-        "Authentication Agent",
-        "Handle system authentication requests in the shell",
-        Toggle
-    ),
-    row!(
-        10,
-        0,
-        "calendar.enabled",
-        "Calendar",
-        "Enable the calendar service",
-        Toggle
-    ),
-    row!(
-        10,
-        0,
-        "plugins.auto_update",
-        "Auto-Update Plugins",
-        "Check or update installed plugins automatically",
-        Segmented(PLUGIN_AUTO_UPDATE)
-    ),
-    row!(
-        10,
-        0,
-        "",
-        "Plugin Store",
-        "Browse available shell plugins",
-        Action("Open Store", "puzzle")
-    ),
-    row!(
-        10,
-        0,
-        "",
-        "Hooks",
-        "Manage commands that run in response to shell events",
-        Action("Manage Hooks", "link")
-    ),
-    row!(
-        11,
-        0,
-        "shell.time_format",
-        "Time Format",
-        "Format string used for the clock",
-        Text("{:%H:%M}")
-    ),
-    row!(
-        11,
+        13,
         0,
         "shell.readline_shortcuts",
         "Readline Shortcuts",
@@ -778,7 +691,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        11,
+        14,
         0,
         "shell.offline_mode",
         "Offline Mode",
@@ -786,7 +699,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        11,
+        14,
         0,
         "shell.telemetry_enabled",
         "Telemetry",
@@ -794,7 +707,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        11,
+        14,
         0,
         "shell.external_ip_enabled",
         "External IP Lookup",
@@ -802,7 +715,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        11,
+        14,
         0,
         "shell.screen_time_enabled",
         "Screen Time Tracking",
@@ -810,7 +723,23 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        11,
+        15,
+        0,
+        "shell.time_format",
+        "Time Format",
+        "Format string used for the clock",
+        Text("{:%H:%M}")
+    ),
+    row!(
+        16,
+        0,
+        "shell.polkit_agent",
+        "Authentication Agent",
+        "Handle system authentication requests in the shell",
+        Toggle
+    ),
+    row!(
+        17,
         0,
         "shell.show_location",
         "Show Location",
@@ -818,12 +747,124 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        11,
+        18,
         0,
-        "shell.setup_wizard_enabled",
-        "Setup Wizard",
-        "Show the welcome setup wizard on startup",
+        "calendar.enabled",
+        "Calendar",
+        "Enable the calendar service",
         Toggle
+    ),
+    row!(
+        19,
+        0,
+        "nightlight.enabled",
+        "Night Light",
+        "Shift display colors to a warmer tone at night",
+        Toggle
+    ),
+    row!(
+        19,
+        0,
+        "nightlight.temperature_day",
+        "Day Temperature",
+        "Color temperature during daytime (Kelvin)",
+        Stepper(2500, 10000)
+    ),
+    row!(
+        19,
+        0,
+        "nightlight.temperature_night",
+        "Night Temperature",
+        "Color temperature during nighttime (Kelvin)",
+        Stepper(1500, 6500)
+    ),
+    row!(
+        20,
+        0,
+        "",
+        "Hooks",
+        "Manage commands that run in response to shell events",
+        Action("Manage Hooks", "link", "action:hooks")
+    ),
+    row!(
+        21,
+        0,
+        "plugins.auto_update",
+        "Auto-Update Plugins",
+        "Check or update installed plugins automatically",
+        Segmented(PLUGIN_AUTO_UPDATE)
+    ),
+    row!(
+        21,
+        0,
+        "",
+        "Plugin Store",
+        "Browse available shell plugins",
+        Action("Open Store", "puzzle", "action:plugin-store")
+    ),
+    row!(
+        22,
+        0,
+        "bar.default.enabled",
+        "Enable Bar",
+        "Show the default bar",
+        Toggle
+    ),
+    row!(
+        22,
+        0,
+        "bar.default.thickness",
+        "Bar Thickness",
+        "Height or width of the bar in pixels",
+        Stepper(24, 96)
+    ),
+    row!(
+        22,
+        0,
+        "bar.default.margin_edge",
+        "Edge Margin",
+        "Gap between the bar and screen edge in pixels",
+        Stepper(0, 48)
+    ),
+    row!(
+        22,
+        0,
+        "bar.default.background_opacity",
+        "Bar Background Opacity",
+        "Opacity of the bar container surface",
+        Slider(0.0, 1.0, 0.05)
+    ),
+    row!(
+        22,
+        0,
+        "bar.default.auto_hide",
+        "Auto-Hide Bar",
+        "Hide the bar when not in use",
+        Toggle
+    ),
+    row!(
+        22,
+        0,
+        "bar.default.smart_auto_hide",
+        "Smart Auto-Hide",
+        "Hide the bar only when windows approach the edge",
+        Toggle
+    ),
+    row!(
+        22,
+        0,
+        "bar.default.reserve_space",
+        "Reserve Exclusive Zone",
+        "Prevent tiled windows from overlapping the bar",
+        Toggle
+    ),
+    row!(
+        22,
+        0,
+        "bar.default.font_scale",
+        "Font Scale",
+        "Scale text on the default bar",
+        Slider(0.5, 3.0, 0.05)
     ),
 ];
 
@@ -831,7 +872,6 @@ const DESCRIPTORS: &[Descriptor] = &[
 pub struct SettingsParity<'a> {
     pub tab: usize,
     pub active_subtab: usize,
-    pub layout_preset: kaze_ui::LayoutPreset,
     pub expanded_groups: Option<&'a [usize]>,
     pub advanced: Option<bool>,
     pub overridden_only: bool,
@@ -851,9 +891,244 @@ pub fn setting_path(index: usize) -> Option<&'static str> {
         .filter(|path| !path.is_empty())
 }
 
-pub fn setting_stepper_bounds(path: &str) -> Option<(i64, i64)> {
+pub fn settings_tab_paths(tab: usize, config: &Config) -> Vec<String> {
+    let bar_name = config
+        .bars
+        .first()
+        .map(|b| b.name.as_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("default");
+    DESCRIPTORS
+        .iter()
+        .filter(|d| d.tab == tab && !d.path.is_empty())
+        .map(|d| {
+            if let Some(rest) = d.path.strip_prefix("bar.default.") {
+                format!("bar.{bar_name}.{rest}")
+            } else {
+                d.path.to_owned()
+            }
+        })
+        .collect()
+}
+
+pub fn setting_resolved_path(index: usize, config: &Config) -> Option<String> {
+    let raw = setting_path(index)?;
+    if let Some(rest) = raw.strip_prefix("bar.default.") {
+        let bar_name = config
+            .bars
+            .first()
+            .map(|b| b.name.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("default");
+        Some(format!("bar.{bar_name}.{rest}"))
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsSubview<'a> {
+    #[default]
+    None,
+    PaletteInspector,
+    Hooks,
+    PluginStore,
+    WidgetInspector(&'a str),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SettingsParityExtras<'a> {
+    pub search_caret: Option<usize>,
+    pub focused_text_caret: Option<usize>,
+    pub now_ms: u64,
+    pub menu_open: bool,
+    pub subview: SettingsSubview<'a>,
+    pub scrollbar_hovered: bool,
+    pub sidebar_scrollbar_hovered: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SettingsScrollbarDrag {
+    pub bar: OverlayScrollbar,
+    pub active_id: Option<String>,
+    pub geometry: Option<ScrollbarGeometry>,
+    pub max_offset: f32,
+}
+
+impl SettingsScrollbarDrag {
+    pub fn set_hovered(&mut self, hovered: bool, reduced_motion: bool) {
+        self.bar.set_hovered(hovered, reduced_motion);
+        if !reduced_motion {
+            self.bar.tick(Style::ANIM_NORMAL as f32);
+        }
+    }
+
+    pub fn press(
+        &mut self,
+        hit_id: &str,
+        pointer_y: f32,
+        viewport: Rect,
+        content_extent: f32,
+        current_offset: f32,
+        reduced_motion: bool,
+    ) -> Option<f32> {
+        let geom = self.bar.track_and_thumb_rects(
+            viewport,
+            content_extent,
+            current_offset,
+            Axis::Vertical,
+            false,
+            1.0,
+        )?;
+        let max_offset = (content_extent - viewport.height).max(0.0);
+        if max_offset <= 0.0 {
+            return None;
+        }
+        if hit_id == "settings-scrollbar"
+            || hit_id == "scrollbar"
+            || hit_id == "sidebar-scrollbar"
+            || geom.thumb_hit.contains(Point {
+                x: geom.thumb_hit.x + geom.thumb_hit.width * 0.5,
+                y: pointer_y,
+            })
+        {
+            self.active_id = Some(hit_id.to_owned());
+            self.geometry = Some(geom);
+            self.max_offset = max_offset;
+            self.bar
+                .press_thumb_at(pointer_y, current_offset, geom, reduced_motion);
+            if !reduced_motion {
+                self.bar.tick(Style::ANIM_NORMAL as f32);
+            }
+            Some(current_offset)
+        } else {
+            let jumped = OverlayScrollbar::offset_for_track_press(
+                pointer_y,
+                geom,
+                max_offset,
+                Axis::Vertical,
+            )?;
+            self.active_id = Some(hit_id.to_owned());
+            self.geometry = Some(geom);
+            self.max_offset = max_offset;
+            self.bar
+                .press_thumb_at(pointer_y, jumped, geom, reduced_motion);
+            if !reduced_motion {
+                self.bar.tick(Style::ANIM_NORMAL as f32);
+            }
+            Some(jumped)
+        }
+    }
+
+    pub fn drag(&self, pointer_y: f32) -> Option<f32> {
+        let geom = self.geometry?;
+        self.bar.drag_thumb_to(pointer_y, self.max_offset, geom)
+    }
+
+    pub fn release(&mut self, reduced_motion: bool) -> bool {
+        let was = self.active_id.take().is_some();
+        self.geometry = None;
+        self.max_offset = 0.0;
+        self.bar.release_thumb(reduced_motion);
+        if !reduced_motion {
+            self.bar.tick(Style::ANIM_NORMAL as f32);
+        }
+        was
+    }
+}
+
+pub fn setting_action_title(index: usize) -> Option<&'static str> {
+    DESCRIPTORS
+        .get(index)
+        .and_then(|descriptor| match descriptor.kind {
+            Action(..) => Some(descriptor.title),
+            _ => None,
+        })
+}
+
+pub fn setting_action_id(index: usize) -> Option<&'static str> {
+    DESCRIPTORS
+        .get(index)
+        .and_then(|descriptor| match descriptor.kind {
+            Action(_, _, action_id) => Some(action_id),
+            _ => None,
+        })
+}
+
+pub fn setting_slider_value_for_x(path: &str, x: f32, bounds: Rect, rtl: bool) -> Option<f64> {
+    let fraction = f64::from(SliderMetrics::track_fraction_for_x(x, bounds, rtl)?);
+    let (min, max, step) = setting_slider_bounds(path)?;
+    Some(((fraction * (max - min) / step).round() * step + min).clamp(min, max))
+}
+
+pub fn widget_inspector_fields(config: &Config, widget_name: &str) -> Vec<(String, Value)> {
+    let mut fields = Vec::new();
+    if let Some(widget) = config.widgets.get(widget_name) {
+        for (key, val) in &widget.settings {
+            if let Ok(json_val) = serde_json::to_value(val) {
+                fields.push((key.clone(), json_val));
+            }
+        }
+    }
+    if fields.is_empty() {
+        match widget_name {
+            "clock" => {
+                fields.push(("format".to_owned(), Value::String("{:%H:%M}".to_owned())));
+                fields.push(("tooltip".to_owned(), Value::Bool(true)));
+            }
+            _ => {
+                fields.push(("compact".to_owned(), Value::Bool(false)));
+                fields.push(("capsule".to_owned(), Value::Bool(false)));
+            }
+        }
+    }
+    fields
+}
+
+pub fn setting_is_text(path: &str) -> bool {
+    let normalized = normalize_bar_descriptor_path(path);
+    DESCRIPTORS
+        .iter()
+        .any(|descriptor| descriptor.path == normalized && matches!(descriptor.kind, Text(_)))
+}
+
+pub fn setting_slider_bounds(path: &str) -> Option<(f64, f64, f64)> {
+    let normalized = normalize_bar_descriptor_path(path);
     DESCRIPTORS.iter().find_map(|descriptor| {
-        if descriptor.path == path {
+        if descriptor.path == normalized {
+            match descriptor.kind {
+                Slider(min, max, step) => Some((min, max, step)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+pub fn setting_choice_keys(path: &str) -> Vec<String> {
+    let normalized = normalize_bar_descriptor_path(path);
+    for descriptor in DESCRIPTORS {
+        if descriptor.path == normalized {
+            return match descriptor.kind {
+                Segmented(options) | Select(options) => {
+                    options.iter().map(|(key, _)| (*key).to_owned()).collect()
+                }
+                Palette => builtin_palettes()
+                    .iter()
+                    .map(|palette| palette.name.to_owned())
+                    .collect(),
+                _ => Vec::new(),
+            };
+        }
+    }
+    Vec::new()
+}
+
+pub fn setting_stepper_bounds(path: &str) -> Option<(i64, i64)> {
+    let normalized = normalize_bar_descriptor_path(path);
+    DESCRIPTORS.iter().find_map(|descriptor| {
+        if descriptor.path == normalized {
             match descriptor.kind {
                 Stepper(min, max) => Some((min, max)),
                 _ => None,
@@ -862,6 +1137,18 @@ pub fn setting_stepper_bounds(path: &str) -> Option<(i64, i64)> {
             None
         }
     })
+}
+
+fn normalize_bar_descriptor_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("bar.") {
+        if let Some((_, suffix)) = rest.split_once('.') {
+            return format!("bar.default.{suffix}");
+        }
+    }
+    if let Some(suffix) = path.strip_prefix("bars.0.") {
+        return format!("bar.default.{suffix}");
+    }
+    path.to_owned()
 }
 
 fn get_value<'a>(config: &'a Value, path: &str) -> &'a Value {
@@ -873,6 +1160,7 @@ fn get_value<'a>(config: &'a Value, path: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn input(
     canvas: &mut ControlCanvas<'_>,
     id: &str,
@@ -881,9 +1169,15 @@ fn input(
     placeholder: &str,
     state: ControlState,
     clear: bool,
+    caret: Option<usize>,
+    now_ms: u64,
 ) {
     let mut input = TextInput::new(value);
     input.placeholder = placeholder.to_owned();
+    if let Some(pos) = caret {
+        let clamped = pos.min(value.len());
+        input.set_selection(clamped, clamped);
+    }
     input.draw(
         canvas,
         id,
@@ -894,7 +1188,7 @@ fn input(
             ..TextInputStyle::default()
         },
         state,
-        0,
+        now_ms,
     );
 }
 
@@ -1102,7 +1396,7 @@ fn row_width(kind: Kind) -> f32 {
         Segmented(options) => options.iter().map(|(_, title)| segment_width(title)).sum(),
         Palette => 240.0,
         Select(_) | Text(_) => 220.0,
-        Action(text, _) => 56.0 + text.len() as f32 * 8.0,
+        Action(text, _, _) => 56.0 + text.len() as f32 * 8.0,
         Toggle => 40.0,
         Slider(..) => 180.0,
         Stepper(..) => 120.0,
@@ -1117,10 +1411,13 @@ fn row_height(row: &Descriptor, width: f32) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_row(
     canvas: &mut ControlCanvas<'_>,
     state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
     config: &Value,
+    bar_name: &str,
     i: usize,
     desc: &Descriptor,
     area: Rect,
@@ -1128,20 +1425,40 @@ fn draw_row(
     use ColorRole::*;
     let id = format!("setting:{i}");
     let control_state = state.control_state(&id);
-    let value = get_value(config, desc.path);
-    let text = if desc.path == "kaze.layout_preset" {
-        state.layout_preset.as_str()
+    let resolved_path: String = if let Some(rest) = desc.path.strip_prefix("bar.default.") {
+        format!("bar.{bar_name}.{rest}")
     } else {
-        value.as_str().unwrap_or_default()
+        desc.path.to_owned()
     };
+    let value = get_value(config, &resolved_path);
+    let text = value.as_str().unwrap_or_default();
+    let is_overridden = !resolved_path.is_empty()
+        && state
+            .overridden_paths
+            .iter()
+            .any(|p| *p == resolved_path || *p == desc.path);
+    let reset_w = if is_overridden { 34.0 } else { 0.0 };
     let width = row_width(desc.kind);
-    let right = area.x + area.width - width;
+    let right = area.x + area.width - width - reset_w;
     let control = rect(
         right,
         area.y + ((area.height - 38.0) / 2.0).floor(),
         width,
         38.0,
     );
+    if is_overridden {
+        let reset_id = format!("reset:{i}");
+        button(
+            canvas,
+            rect(area.x + area.width - 28.0, control.y + 5.0, 28.0, 28.0),
+            Button {
+                leading: Some("refresh"),
+                glyph_size: Some(13.0),
+                state: state.control_state(&reset_id),
+                ..Button::new(&reset_id, "", ButtonVariant::Ghost)
+            },
+        );
+    }
     let left = right - area.x - 12.0;
     label(
         desc.title,
@@ -1177,14 +1494,14 @@ fn draw_row(
                 .map_or(text, |(_, label)| label);
             select(canvas, &id, control, title, None, control_state);
         }
-        Action(text, glyph) => button(
+        Action(text, glyph, action_id) => button(
             canvas,
             control,
             Button {
                 leading: Some(glyph),
                 glyph_size: Some(14.0),
-                state: control_state,
-                ..Button::new(&id, text, ButtonVariant::Tonal)
+                state: state.control_state(action_id),
+                ..Button::new(action_id, text, ButtonVariant::Tonal)
             },
         ),
         Toggle => toggle(
@@ -1228,41 +1545,66 @@ fn draw_row(
             placeholder,
             control_state,
             false,
+            if control_state.focused {
+                extras.focused_text_caret
+            } else {
+                None
+            },
+            extras.now_ms,
         ),
     }
 }
 
-fn scrollbar(canvas: &mut ControlCanvas<'_>, id: &str, area: Rect, extent: f32, offset: f32) {
-    if extent <= area.height {
-        return;
+#[allow(clippy::too_many_arguments)]
+fn scrollbar(
+    canvas: &mut ControlCanvas<'_>,
+    track_id: &str,
+    thumb_id: &str,
+    viewport: Rect,
+    extent: f32,
+    offset: f32,
+    hovered: bool,
+    reduced_motion: bool,
+) {
+    let mut bar = OverlayScrollbar::default();
+    bar.set_hovered(hovered, reduced_motion);
+    if !reduced_motion {
+        bar.tick(Style::ANIM_NORMAL as f32);
     }
-    let height = (area.height * area.height / extent).max(24.0);
-    let y = area.y + (area.height - height) * offset / (extent - area.height);
-    let radius = area.width * 0.5;
+    let Some(geom) =
+        bar.track_and_thumb_rects(viewport, extent, offset, Axis::Vertical, canvas.rtl, 1.0)
+    else {
+        return;
+    };
     canvas.rect(
-        area,
-        radius,
+        geom.track,
+        geom.radius,
         canvas
             .color(ColorRole::OutlineVariant)
             .multiply_alpha(Style::DISABLED_OUTLINE_ALPHA),
     );
     canvas.rect(
-        rect(area.x, y, area.width, height),
-        radius,
+        geom.thumb,
+        geom.radius,
         canvas
             .color(ColorRole::OnSurfaceVariant)
-            .multiply_alpha(0.5),
+            .multiply_alpha(if hovered { 0.85 } else { 0.55 }),
     );
-    canvas.hit(
-        id,
-        rect(area.x - 4.0, area.y, area.width + 8.0, area.height),
-        ControlState::default(),
-    );
+    canvas.hit(track_id, geom.track_hit, ControlState::default());
+    canvas.hit(thumb_id, geom.thumb_hit, ControlState::default());
 }
 
-fn sidebar(canvas: &mut ControlCanvas<'_>, state: &SettingsParity<'_>, tab: usize, height: f32) {
+fn sidebar(
+    canvas: &mut ControlCanvas<'_>,
+    state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
+    tab: usize,
+    bar: &str,
+    height: f32,
+    reduced_motion: bool,
+) {
     let bounds = rect(16.0, 110.0, 200.0, (height - 126.0).max(200.0));
-    let extent = SETTINGS_TABS.len() as f32 * 34.0 + 12.0;
+    let extent = 826.0;
     let offset = state
         .sidebar_scroll
         .clamp(0.0, (extent - bounds.height).max(0.0));
@@ -1271,39 +1613,30 @@ fn sidebar(canvas: &mut ControlCanvas<'_>, state: &SettingsParity<'_>, tab: usiz
             let area = rect(22.0, 116.0 + index as f32 * 34.0 - offset, 177.0, 32.0);
             let id = format!("tab:{index}");
             let selected = index == tab && state.query.trim().is_empty();
+            let variant = if selected {
+                ButtonVariant::TabActive
+            } else {
+                ButtonVariant::Tab
+            };
             let ctrl = state.control_state(&id);
-            canvas.kds_list_row(
-                area,
-                6.0,
-                selected,
-                !selected && (ctrl.hovered || ctrl.pressed),
-            );
-            let icon_color = canvas.color(if selected {
-                ColorRole::Primary
-            } else {
-                ColorRole::OnSurfaceVariant
-            });
-            let text_color = canvas.color(if selected {
-                ColorRole::Primary
-            } else {
-                ColorRole::OnSurface
-            });
+            let colors = variant.colors(canvas.palette, canvas.theme, ctrl, None);
+            canvas.rect(area, 6.0, colors.fill);
             canvas.glyph(
-                rect(area.x + 12.0, area.y, 18.0, area.height),
+                rect(area.x + 10.0, area.y, 18.0, area.height),
                 icon,
                 18.0,
-                icon_color,
+                colors.content,
             );
             label(
-                title,
+                if index == 22 { bar } else { title },
                 13.0,
-                text_color,
-                if selected { 700 } else { 600 },
+                colors.content,
+                if index == 22 { 400 } else { 700 },
                 TextAlign::Start,
             )
             .draw(
                 canvas,
-                rect(area.x + 36.0, area.y, area.width - 44.0, area.height),
+                rect(area.x + 34.0, area.y, area.width - 42.0, area.height),
             );
             canvas.hit(&id, area, ctrl);
         }
@@ -1311,21 +1644,34 @@ fn sidebar(canvas: &mut ControlCanvas<'_>, state: &SettingsParity<'_>, tab: usiz
     scrollbar(
         canvas,
         "sidebar-scroll",
-        rect(213.0, bounds.y, 3.0, bounds.height),
+        "sidebar-scrollbar",
+        rect(200.0, bounds.y, 16.0, bounds.height),
         extent,
         offset,
+        extras.sidebar_scrollbar_hovered
+            || matches!(
+                state.hovered_hit,
+                Some("sidebar-scrollbar" | "sidebar-scroll" | "settings-sidebar-scrollbar")
+            ),
+        reduced_motion,
     );
 }
 
 fn header(
     canvas: &mut ControlCanvas<'_>,
     state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
     config: &Config,
     advanced: bool,
     width: f32,
 ) {
     let on = canvas.color(ColorRole::OnSurface);
     let muted = canvas.color(ColorRole::OnSurfaceVariant);
+    canvas.hit(
+        "header-drag",
+        rect(0.0, 0.0, (width - 96.0).max(160.0), 54.0),
+        ControlState::default(),
+    );
     label("Settings", 16.0, on, 700, TextAlign::Start).draw(canvas, rect(16.0, 16.0, 160.0, 32.0));
     button(
         canvas,
@@ -1333,7 +1679,10 @@ fn header(
         Button {
             leading: Some("dots-vertical"),
             glyph_size: Some(14.0),
-            state: state.control_state("menu"),
+            state: ControlState {
+                pressed: extras.menu_open,
+                ..state.control_state("menu")
+            },
             ..Button::new("menu", "", ButtonVariant::Ghost)
         },
     );
@@ -1361,6 +1710,12 @@ fn header(
             ..state.control_state("search")
         },
         true,
+        if state.search_focused {
+            extras.search_caret
+        } else {
+            None
+        },
+        extras.now_ms,
     );
     label("Advanced", 14.0, muted, 400, TextAlign::Start)
         .draw(canvas, rect(width - 276.0, 60.0, 75.0, 38.0));
@@ -1392,7 +1747,7 @@ fn banner(canvas: &mut ControlCanvas<'_>, area: Rect) {
     let line = |top, height| rect(area.x + 8.0, area.y + top, area.width - 16.0, height);
     label("Offline Mode", 14.0, tint, 700, TextAlign::Start).draw(canvas, line(4.0, 26.0));
     label(
-        "External network requests are disabled. Turn off Offline Mode in the System section.",
+        "Community palette downloads will not work. Disable Offline Mode in the Security section.",
         12.0,
         tint,
         400,
@@ -1425,10 +1780,29 @@ pub fn render_settings_parity_sized(
     surface_w: u32,
     surface_h: u32,
 ) -> Surface {
+    render_settings_parity_with_extras(
+        config,
+        state,
+        &SettingsParityExtras::default(),
+        palette,
+        surface_w,
+        surface_h,
+    )
+}
+
+pub fn render_settings_parity_with_extras(
+    config: &Config,
+    state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
+    palette: &Palette,
+    surface_w: u32,
+    surface_h: u32,
+) -> Surface {
     let width = surface_w.max(640);
     let height = surface_h.max(480);
     let w = width as f32;
     let h = height as f32;
+    let reduced_motion = !config.shell.animation.enabled;
     let tab = state.tab.min(SETTINGS_TABS.len() - 1);
     let active_subtab = state
         .active_subtab
@@ -1446,10 +1820,25 @@ pub fn render_settings_parity_sized(
             1
         }
     ];
+    let bar_name = config
+        .bars
+        .first()
+        .map(|b| b.name.as_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("default");
     let source = get_value(&value, "theme.source").as_str();
     for (index, desc) in DESCRIPTORS.iter().enumerate() {
+        let resolved_path: String = if let Some(rest) = desc.path.strip_prefix("bar.default.") {
+            format!("bar.{bar_name}.{rest}")
+        } else {
+            desc.path.to_owned()
+        };
+        let is_overridden = state
+            .overridden_paths
+            .iter()
+            .any(|p| *p == resolved_path || *p == desc.path);
         if (!advanced && desc.advanced)
-            || (state.overridden_only && !state.overridden_paths.contains(&desc.path))
+            || (state.overridden_only && !is_overridden)
             || (desc.source.is_some() && desc.source != source)
         {
             continue;
@@ -1470,8 +1859,9 @@ pub fn render_settings_parity_sized(
             groups[0].push((index, desc));
         }
     }
-    let offline = config.shell.offline_mode && tab == 0 && query.is_empty();
-    let subtabs = tab == 0 && query.is_empty();
+    let has_subview = !matches!(extras.subview, SettingsSubview::None);
+    let offline = config.shell.offline_mode && tab == 0 && query.is_empty() && !has_subview;
+    let subtabs = tab == 0 && query.is_empty() && !has_subview;
     let viewport = rect(
         257.0,
         if subtabs { 218.0 } else { 161.0 },
@@ -1507,8 +1897,35 @@ pub fn render_settings_parity_sized(
         }
     };
     let banner_space = if offline { 63.0 } else { 0.0 };
-    let extent =
-        24.0 + banner_space + (0..heads.len()).map(|i| block_height(i) + 8.0).sum::<f32>() - 8.0;
+    let extent = match extras.subview {
+        SettingsSubview::None => {
+            24.0 + banner_space + (0..heads.len()).map(|i| block_height(i) + 8.0).sum::<f32>() - 8.0
+        }
+        SettingsSubview::PaletteInspector => 24.0 + 20.0 * 52.0,
+        SettingsSubview::Hooks => {
+            let count = config
+                .hooks
+                .commands
+                .values()
+                .map(Vec::len)
+                .sum::<usize>()
+                .max(1);
+            24.0 + count as f32 * 56.0 + 64.0
+        }
+        SettingsSubview::PluginStore => {
+            let count = config
+                .plugins
+                .enabled
+                .len()
+                .max(config.plugins.sources.len())
+                .max(1);
+            24.0 + count as f32 * 64.0 + 64.0
+        }
+        SettingsSubview::WidgetInspector(widget_name) => {
+            let fields = widget_inspector_fields(config, widget_name);
+            24.0 + (fields.len() + 2) as f32 * 58.0
+        }
+    };
     let offset = state
         .content_scroll
         .clamp(0.0, (extent - viewport.height).max(0.0));
@@ -1523,135 +1940,807 @@ pub fn render_settings_parity_sized(
                 1.0
             },
         );
-        canvas.kds_surface_frame(rect(0.0, 0.0, w, h), 12.0, base, true);
-        header(canvas, state, config, advanced, w);
-        sidebar(canvas, state, tab, h);
+        canvas.rect(rect(0.0, 0.0, w, h), 12.0, base);
+        header(canvas, state, extras, config, advanced, w);
+        let bar = config.bars.first().map_or_else(
+            || "Bar: default".to_owned(),
+            |bar| format!("Bar: {}", bar.name),
+        );
+        sidebar(canvas, state, extras, tab, &bar, h, reduced_motion);
         Separator::new(Axis::Vertical)
             .draw(canvas, rect(228.0, 110.0, 1.0, (h - 126.0).max(200.0)));
         let primary = canvas.color(ColorRole::Primary);
-        let (title, icon) = if query.is_empty() {
-            SETTINGS_TABS[tab]
-        } else {
-            ("Search Results", "search")
-        };
-        canvas.glyph(rect(257.0, 117.0, 20.0, 36.0), icon, 20.0, primary);
-        label(title, 20.0, primary, 700, TextAlign::Start)
-            .draw(canvas, rect(285.0, 117.0, (w - 430.0).max(200.0), 36.0));
-        if subtabs {
-            let mut x = viewport.x;
-            for (i, (title, width)) in APPEARANCE
-                .iter()
-                .zip([59.0, 87.0, 115.0, 66.0, 73.0, 73.0])
-                .enumerate()
-            {
-                let id = format!("subtab:{i}");
-                let ctrl = state.control_state(&id);
-                let variant = if i == active_subtab {
-                    ButtonVariant::TabActive
+        match extras.subview {
+            SettingsSubview::None => {
+                let (title, icon) = if query.is_empty() {
+                    SETTINGS_TABS[tab]
                 } else {
-                    ButtonVariant::Tonal
+                    ("Search Results", "search")
                 };
-                let paint = variant.colors(canvas.palette, canvas.theme, ctrl, None);
-                let area = rect(x, 164.0, width, 38.0);
-                canvas.frame(
-                    area,
-                    Radii::uniform(6.0),
-                    paint.fill,
-                    Some((paint.border, paint.border_width)),
+                let has_tab_overrides = if query.is_empty() {
+                    DESCRIPTORS.iter().any(|desc| {
+                        desc.tab == tab && !desc.path.is_empty() && {
+                            let resolved: String =
+                                if let Some(rest) = desc.path.strip_prefix("bar.default.") {
+                                    format!("bar.{bar_name}.{rest}")
+                                } else {
+                                    desc.path.to_owned()
+                                };
+                            state
+                                .overridden_paths
+                                .iter()
+                                .any(|p| *p == resolved || *p == desc.path)
+                        }
+                    })
+                } else {
+                    groups[0].iter().any(|(_, desc)| {
+                        !desc.path.is_empty() && {
+                            let resolved: String =
+                                if let Some(rest) = desc.path.strip_prefix("bar.default.") {
+                                    format!("bar.{bar_name}.{rest}")
+                                } else {
+                                    desc.path.to_owned()
+                                };
+                            state
+                                .overridden_paths
+                                .iter()
+                                .any(|p| *p == resolved || *p == desc.path)
+                        }
+                    })
+                };
+                canvas.glyph(rect(257.0, 117.0, 20.0, 36.0), icon, 20.0, primary);
+                let title_w = if has_tab_overrides {
+                    (w - 445.0).max(200.0)
+                } else {
+                    (w - 430.0).max(200.0)
+                };
+                label(title, 20.0, primary, 700, TextAlign::Start)
+                    .draw(canvas, rect(285.0, 117.0, title_w, 36.0));
+                if has_tab_overrides {
+                    button(
+                        canvas,
+                        rect(w - 150.0, 117.0, 120.0, 34.0),
+                        Button {
+                            leading: Some("refresh"),
+                            glyph_size: Some(14.0),
+                            state: state.control_state("reset-page"),
+                            ..Button::new("reset-page", "Reset Page", ButtonVariant::Tonal)
+                        },
+                    );
+                }
+                if subtabs {
+                    let mut x = viewport.x;
+                    for (i, (title, width)) in APPEARANCE
+                        .iter()
+                        .zip([59.0, 87.0, 115.0, 66.0, 73.0, 73.0])
+                        .enumerate()
+                    {
+                        let id = format!("subtab:{i}");
+                        let ctrl = state.control_state(&id);
+                        let variant = if i == active_subtab {
+                            ButtonVariant::TabActive
+                        } else {
+                            ButtonVariant::Tonal
+                        };
+                        let paint = variant.colors(canvas.palette, canvas.theme, ctrl, None);
+                        let area = rect(x, 164.0, width, 38.0);
+                        canvas.frame(
+                            area,
+                            Radii::uniform(6.0),
+                            paint.fill,
+                            Some((paint.border, paint.border_width)),
+                        );
+                        label(title, 12.0, paint.content, 400, TextAlign::Center)
+                            .draw(canvas, area);
+                        canvas.hit(&id, area, ctrl);
+                        x += width + 4.0;
+                    }
+                }
+                canvas.clipped(viewport, 0.0, |canvas| {
+                    let mut y = viewport.y + 16.0 - offset;
+                    if offline {
+                        banner(canvas, rect(viewport.x, y, viewport.width, 55.0));
+                        y += banner_space;
+                    }
+                    for (group, heading) in heads.iter().enumerate() {
+                        let height = block_height(group);
+                        let area = rect(viewport.x, y, viewport.width, height);
+                        if area.y + area.height > viewport.y
+                            && area.y < viewport.y + viewport.height
+                        {
+                            if canvas.theme.card_borders {
+                                frame(canvas, area, 12.0, ColorRole::SurfaceContainerLow);
+                            } else {
+                                canvas.rect(
+                                    area,
+                                    12.0,
+                                    canvas.color(ColorRole::SurfaceContainerLow),
+                                );
+                            }
+                            let id = format!("group:{group}");
+                            let title = rect(area.x + 14.0, y + 10.0, area.width - 28.0, 37.0);
+                            label(
+                                heading,
+                                16.0,
+                                canvas.color(ColorRole::OnSurface),
+                                700,
+                                TextAlign::Start,
+                            )
+                            .draw(canvas, title);
+                            if subtabs {
+                                let glyph = if expanded(group) {
+                                    "chevron-up"
+                                } else {
+                                    "chevron-down"
+                                };
+                                canvas.glyph(
+                                    rect(area.x + area.width - 28.0, title.y, 14.0, title.height),
+                                    glyph,
+                                    14.0,
+                                    canvas.color(ColorRole::OnSurfaceVariant),
+                                );
+                                canvas.hit(
+                                    &id,
+                                    rect(
+                                        area.x,
+                                        y,
+                                        area.width,
+                                        if expanded(group) { 47.0 } else { 57.0 },
+                                    ),
+                                    state.control_state(&id),
+                                );
+                            }
+                            if expanded(group) {
+                                let mut row_y = y + 47.0;
+                                if groups[group].is_empty() {
+                                    label(
+                                        "No matching settings",
+                                        13.0,
+                                        canvas.color(ColorRole::OnSurfaceVariant),
+                                        400,
+                                        TextAlign::End,
+                                    )
+                                    .draw(
+                                        canvas,
+                                        rect(title.x, title.y, title.width - 20.0, title.height),
+                                    );
+                                }
+                                for &(i, desc) in &groups[group] {
+                                    let h = row_height(desc, area.width);
+                                    if row_y + h > viewport.y
+                                        && row_y < viewport.y + viewport.height
+                                    {
+                                        draw_row(
+                                            canvas,
+                                            state,
+                                            extras,
+                                            &value,
+                                            bar_name,
+                                            i,
+                                            desc,
+                                            rect(area.x + 14.0, row_y, area.width - 28.0, h),
+                                        );
+                                    }
+                                    row_y += h;
+                                }
+                            }
+                        }
+                        y += height + 8.0;
+                    }
+                });
+            }
+            SettingsSubview::PaletteInspector => {
+                draw_palette_inspector_subview(canvas, state, viewport, offset, w);
+            }
+            SettingsSubview::Hooks => {
+                draw_hooks_subview(canvas, state, config, viewport, offset, w);
+            }
+            SettingsSubview::PluginStore => {
+                draw_plugin_store_subview(canvas, state, config, viewport, offset, w);
+            }
+            SettingsSubview::WidgetInspector(widget_name) => {
+                draw_widget_inspector_subview(
+                    canvas,
+                    state,
+                    extras,
+                    config,
+                    widget_name,
+                    viewport,
+                    offset,
+                    w,
                 );
-                label(title, 12.0, paint.content, 400, TextAlign::Center).draw(canvas, area);
-                canvas.hit(&id, area, ctrl);
-                x += width + 4.0;
             }
         }
-        canvas.clipped(viewport, 0.0, |canvas| {
-            let mut y = viewport.y + 16.0 - offset;
-            if offline {
-                banner(canvas, rect(viewport.x, y, viewport.width, 55.0));
-                y += banner_space;
+        scrollbar(
+            canvas,
+            "content-scroll",
+            "settings-scrollbar",
+            rect(w - 28.0, viewport.y, 16.0, viewport.height - 8.0),
+            extent - 8.0,
+            offset,
+            extras.scrollbar_hovered
+                || matches!(
+                    state.hovered_hit,
+                    Some("settings-scrollbar" | "content-scroll" | "scrollbar")
+                ),
+            reduced_motion,
+        );
+        if extras.menu_open {
+            draw_header_menu_popup(canvas, state, config, palette, w);
+        }
+    })
+}
+
+fn draw_header_menu_popup(
+    canvas: &mut ControlCanvas<'_>,
+    state: &SettingsParity<'_>,
+    config: &Config,
+    palette: &Palette,
+    width: f32,
+) {
+    let menu = rect(width - 248.0, 52.0, 232.0, 168.0);
+    for op in shadow(palette, menu, 10.0, ShadowStyle::default(), 0.9) {
+        canvas.ops.push(op);
+    }
+    frame(canvas, menu, 10.0, ColorRole::SurfaceContainerHigh);
+    let expand_label = if config.shell.settings_expand_all_groups {
+        "Collapse All"
+    } else {
+        "Expand All"
+    };
+    let expand_icon = if config.shell.settings_expand_all_groups {
+        "chevron-up"
+    } else {
+        "chevron-down"
+    };
+    for (idx, (id, title, icon)) in [
+        ("menu:export-config", "Export Config", "download"),
+        ("menu:support-report", "Support Report", "file"),
+        ("menu:reset-defaults", "Reset Defaults", "refresh"),
+        ("menu:expand-collapse-all", expand_label, expand_icon),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = rect(
+            menu.x + 8.0,
+            menu.y + 8.0 + idx as f32 * 38.0,
+            menu.width - 16.0,
+            34.0,
+        );
+        button(
+            canvas,
+            row,
+            Button {
+                leading: Some(icon),
+                glyph_size: Some(15.0),
+                align: TextAlign::Start,
+                state: state.control_state(id),
+                ..Button::new(id, title, ButtonVariant::Ghost)
+            },
+        );
+    }
+}
+
+fn draw_subview_header(
+    canvas: &mut ControlCanvas<'_>,
+    state: &SettingsParity<'_>,
+    back_id: &str,
+    title: &str,
+    icon: &str,
+    width: f32,
+) {
+    let primary = canvas.color(ColorRole::Primary);
+    button(
+        canvas,
+        rect(257.0, 117.0, 86.0, 34.0),
+        Button {
+            leading: Some("chevron-left"),
+            glyph_size: Some(16.0),
+            state: state.control_state(back_id),
+            ..Button::new(back_id, "Back", ButtonVariant::Tonal)
+        },
+    );
+    canvas.glyph(rect(353.0, 117.0, 20.0, 34.0), icon, 20.0, primary);
+    label(title, 20.0, primary, 700, TextAlign::Start)
+        .draw(canvas, rect(381.0, 117.0, (width - 410.0).max(160.0), 34.0));
+}
+
+fn format_color_hex(c: ColorF) -> String {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02X}{:02X}{:02X}", b(c.r), b(c.g), b(c.b))
+}
+
+fn draw_palette_inspector_subview(
+    canvas: &mut ControlCanvas<'_>,
+    state: &SettingsParity<'_>,
+    viewport: Rect,
+    offset: f32,
+    width: f32,
+) {
+    draw_subview_header(
+        canvas,
+        state,
+        "subview:back",
+        "Palette Inspector",
+        "color-swatch",
+        width,
+    );
+    let tokens = [
+        ("m3Primary", ColorRole::Primary),
+        ("m3OnPrimary", ColorRole::OnPrimary),
+        ("m3PrimaryContainer", ColorRole::PrimaryContainer),
+        ("m3OnPrimaryContainer", ColorRole::OnPrimaryContainer),
+        ("m3Secondary", ColorRole::Secondary),
+        ("m3OnSecondary", ColorRole::OnSecondary),
+        ("m3SecondaryContainer", ColorRole::SecondaryContainer),
+        ("m3OnSecondaryContainer", ColorRole::OnSecondaryContainer),
+        ("m3Tertiary", ColorRole::Tertiary),
+        ("m3OnTertiary", ColorRole::OnTertiary),
+        ("m3Error", ColorRole::Error),
+        ("m3OnError", ColorRole::OnError),
+        ("m3Surface", ColorRole::Surface),
+        ("m3OnSurface", ColorRole::OnSurface),
+        ("m3SurfaceContainer", ColorRole::SurfaceContainer),
+        ("m3SurfaceContainerLow", ColorRole::SurfaceContainerLow),
+        ("m3SurfaceContainerHigh", ColorRole::SurfaceContainerHigh),
+        ("m3OnSurfaceVariant", ColorRole::OnSurfaceVariant),
+        ("m3OutlineVariant", ColorRole::OutlineVariant),
+        ("m3Hover", ColorRole::Hover),
+        ("m3Shadow", ColorRole::Shadow),
+    ];
+    canvas.clipped(viewport, 0.0, |canvas| {
+        let mut y = viewport.y + 12.0 - offset;
+        for (name, role) in tokens {
+            let row = rect(viewport.x, y, viewport.width, 46.0);
+            if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
+                let c = canvas.color(role);
+                frame(canvas, row, 10.0, ColorRole::SurfaceContainerLow);
+                canvas.frame(
+                    rect(row.x + 12.0, row.y + 9.0, 28.0, 28.0),
+                    Radii::uniform(6.0),
+                    c,
+                    Some((canvas.color(ColorRole::OutlineVariant), 1.0)),
+                );
+                label(
+                    name,
+                    14.0,
+                    canvas.color(ColorRole::OnSurface),
+                    600,
+                    TextAlign::Start,
+                )
+                .draw(
+                    canvas,
+                    rect(row.x + 52.0, row.y, (row.width - 170.0).max(80.0), 46.0),
+                );
+                let hex = format_color_hex(c);
+                label(
+                    &hex,
+                    13.0,
+                    canvas.color(ColorRole::OnSurfaceVariant),
+                    500,
+                    TextAlign::End,
+                )
+                .draw(canvas, rect(row.x + row.width - 110.0, row.y, 96.0, 46.0));
+                let hit_id = format!("palette-token:{name}");
+                canvas.hit(&hit_id, row, state.control_state(&hit_id));
             }
-            for (group, heading) in heads.iter().enumerate() {
-                let height = block_height(group);
-                let area = rect(viewport.x, y, viewport.width, height);
-                if area.y + area.height > viewport.y && area.y < viewport.y + viewport.height {
-                    if canvas.theme.card_borders {
-                        frame(canvas, area, 12.0, ColorRole::SurfaceContainerLow);
-                    } else {
-                        canvas.rect(area, 12.0, canvas.color(ColorRole::SurfaceContainerLow));
-                    }
-                    let id = format!("group:{group}");
-                    let title = rect(area.x + 14.0, y + 10.0, area.width - 28.0, 37.0);
+            y += 52.0;
+        }
+    });
+}
+
+fn draw_hooks_subview(
+    canvas: &mut ControlCanvas<'_>,
+    state: &SettingsParity<'_>,
+    config: &Config,
+    viewport: Rect,
+    offset: f32,
+    width: f32,
+) {
+    draw_subview_header(canvas, state, "subview:back", "Hooks", "link", width);
+    button(
+        canvas,
+        rect(width - 150.0, 117.0, 120.0, 34.0),
+        Button {
+            leading: Some("plus"),
+            glyph_size: Some(14.0),
+            state: state.control_state("hook:add"),
+            ..Button::new("hook:add", "Add Hook", ButtonVariant::Primary)
+        },
+    );
+    canvas.clipped(viewport, 0.0, |canvas| {
+        let mut y = viewport.y + 12.0 - offset;
+        let mut idx = 0usize;
+        for (kind, cmds) in &config.hooks.commands {
+            for cmd in cmds {
+                let row = rect(viewport.x, y, viewport.width, 50.0);
+                if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
+                    frame(canvas, row, 10.0, ColorRole::SurfaceContainerLow);
                     label(
-                        heading,
-                        16.0,
+                        kind.as_str(),
+                        13.0,
                         canvas.color(ColorRole::OnSurface),
                         700,
                         TextAlign::Start,
                     )
-                    .draw(canvas, title);
-                    if subtabs {
-                        let glyph = if expanded(group) {
-                            "chevron-up"
-                        } else {
-                            "chevron-down"
-                        };
-                        canvas.glyph(
-                            rect(area.x + area.width - 28.0, title.y, 14.0, title.height),
-                            glyph,
-                            14.0,
-                            canvas.color(ColorRole::OnSurfaceVariant),
-                        );
-                        canvas.hit(
-                            &id,
-                            rect(
-                                area.x,
-                                y,
-                                area.width,
-                                if expanded(group) { 47.0 } else { 57.0 },
-                            ),
-                            state.control_state(&id),
+                    .draw(canvas, rect(row.x + 12.0, row.y + 4.0, 180.0, 22.0));
+                    let mut cmd_lbl = label(
+                        cmd,
+                        12.0,
+                        canvas.color(ColorRole::OnSurfaceVariant),
+                        400,
+                        TextAlign::Start,
+                    );
+                    cmd_lbl.ellipsis = true;
+                    cmd_lbl.draw(
+                        canvas,
+                        rect(
+                            row.x + 12.0,
+                            row.y + 24.0,
+                            (row.width - 110.0).max(80.0),
+                            20.0,
+                        ),
+                    );
+                    let rm_id = format!("hook:{idx}:remove");
+                    button(
+                        canvas,
+                        rect(row.x + row.width - 42.0, row.y + 9.0, 32.0, 32.0),
+                        Button {
+                            leading: Some("trash"),
+                            glyph_size: Some(14.0),
+                            state: state.control_state(&rm_id),
+                            ..Button::new(&rm_id, "", ButtonVariant::Ghost)
+                        },
+                    );
+                }
+                y += 56.0;
+                idx += 1;
+            }
+        }
+        if idx == 0 {
+            let empty = rect(viewport.x, y, viewport.width, 64.0);
+            frame(canvas, empty, 10.0, ColorRole::SurfaceContainerLow);
+            label(
+                "No hooks configured. Add a hook command for shell events.",
+                13.0,
+                canvas.color(ColorRole::OnSurfaceVariant),
+                400,
+                TextAlign::Center,
+            )
+            .draw(canvas, empty);
+        }
+    });
+}
+
+fn draw_plugin_store_subview(
+    canvas: &mut ControlCanvas<'_>,
+    state: &SettingsParity<'_>,
+    config: &Config,
+    viewport: Rect,
+    offset: f32,
+    width: f32,
+) {
+    draw_subview_header(
+        canvas,
+        state,
+        "subview:back",
+        "Plugin Store",
+        "puzzle",
+        width,
+    );
+    button(
+        canvas,
+        rect(width - 150.0, 117.0, 120.0, 34.0),
+        Button {
+            leading: Some("refresh"),
+            glyph_size: Some(14.0),
+            state: state.control_state("plugin-store:refresh"),
+            ..Button::new("plugin-store:refresh", "Refresh", ButtonVariant::Tonal)
+        },
+    );
+    canvas.clipped(viewport, 0.0, |canvas| {
+        let mut y = viewport.y + 12.0 - offset;
+        for source in &config.plugins.sources {
+            let row = rect(viewport.x, y, viewport.width, 56.0);
+            if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
+                frame(canvas, row, 10.0, ColorRole::SurfaceContainerLow);
+                label(
+                    &source.name,
+                    14.0,
+                    canvas.color(ColorRole::OnSurface),
+                    700,
+                    TextAlign::Start,
+                )
+                .draw(canvas, rect(row.x + 12.0, row.y + 6.0, 260.0, 22.0));
+                let mut url_lbl = label(
+                    &source.location,
+                    12.0,
+                    canvas.color(ColorRole::OnSurfaceVariant),
+                    400,
+                    TextAlign::Start,
+                );
+                url_lbl.ellipsis = true;
+                url_lbl.draw(
+                    canvas,
+                    rect(
+                        row.x + 12.0,
+                        row.y + 28.0,
+                        (row.width - 140.0).max(80.0),
+                        20.0,
+                    ),
+                );
+                let id = format!("plugin-source:{}", source.name);
+                button(
+                    canvas,
+                    rect(row.x + row.width - 104.0, row.y + 12.0, 92.0, 32.0),
+                    Button {
+                        state: state.control_state(&id),
+                        ..Button::new(&id, "Browse", ButtonVariant::Tonal)
+                    },
+                );
+            }
+            y += 64.0;
+        }
+        for plugin_id in &config.plugins.enabled {
+            let row = rect(viewport.x, y, viewport.width, 56.0);
+            if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
+                frame(canvas, row, 10.0, ColorRole::SurfaceContainerLow);
+                label(
+                    plugin_id,
+                    14.0,
+                    canvas.color(ColorRole::OnSurface),
+                    700,
+                    TextAlign::Start,
+                )
+                .draw(canvas, rect(row.x + 12.0, row.y + 14.0, 260.0, 24.0));
+                let toggle_id = format!("plugin:{plugin_id}:toggle");
+                toggle(
+                    canvas,
+                    &toggle_id,
+                    rect(row.x + row.width - 52.0, row.y + 16.0, 40.0, 24.0),
+                    true,
+                    state.control_state(&toggle_id),
+                );
+            }
+            y += 64.0;
+        }
+    });
+}
+
+fn format_widget_float(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".to_owned();
+    }
+    let rounded = format!("{value:.2}");
+    let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_widget_inspector_subview(
+    canvas: &mut ControlCanvas<'_>,
+    state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
+    config: &Config,
+    widget_name: &str,
+    viewport: Rect,
+    offset: f32,
+    width: f32,
+) {
+    let title = format!("Widget: {widget_name}");
+    draw_subview_header(
+        canvas,
+        state,
+        "widget-inspector:back",
+        &title,
+        "widgets",
+        width,
+    );
+    button(
+        canvas,
+        rect(width - 150.0, 117.0, 120.0, 34.0),
+        Button {
+            leading: Some("refresh"),
+            glyph_size: Some(14.0),
+            state: state.control_state("widget-inspector:reset"),
+            ..Button::new("widget-inspector:reset", "Reset", ButtonVariant::Tonal)
+        },
+    );
+    let enabled = config
+        .widgets
+        .get(widget_name)
+        .is_none_or(|widget| widget.get_bool("enabled", true));
+    let fields = widget_inspector_fields(config, widget_name);
+    canvas.clipped(viewport, 0.0, |canvas| {
+        let mut y = viewport.y + 12.0 - offset;
+        let enable_row = rect(viewport.x, y, viewport.width, 52.0);
+        if enable_row.y + enable_row.height > viewport.y
+            && enable_row.y < viewport.y + viewport.height
+        {
+            frame(canvas, enable_row, 10.0, ColorRole::SurfaceContainerLow);
+            label(
+                "Enabled",
+                14.0,
+                canvas.color(ColorRole::OnSurface),
+                700,
+                TextAlign::Start,
+            )
+            .draw(
+                canvas,
+                rect(enable_row.x + 12.0, enable_row.y + 14.0, 200.0, 24.0),
+            );
+            toggle(
+                canvas,
+                "widget-inspector:enabled",
+                rect(
+                    enable_row.x + enable_row.width - 52.0,
+                    enable_row.y + 14.0,
+                    40.0,
+                    24.0,
+                ),
+                enabled,
+                state.control_state("widget-inspector:enabled"),
+            );
+        }
+        y += 58.0;
+        for (key, val) in fields {
+            if key == "enabled" {
+                continue;
+            }
+            let row = rect(viewport.x, y, viewport.width, 52.0);
+            if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
+                frame(canvas, row, 10.0, ColorRole::SurfaceContainerLow);
+                label(
+                    &key,
+                    14.0,
+                    canvas.color(ColorRole::OnSurface),
+                    600,
+                    TextAlign::Start,
+                )
+                .draw(canvas, rect(row.x + 12.0, row.y + 14.0, 200.0, 24.0));
+                let hit_id = format!("widget-setting:{key}");
+                let ctrl = state.control_state(&hit_id);
+                match val {
+                    Value::Bool(flag) => {
+                        toggle(
+                            canvas,
+                            &hit_id,
+                            rect(row.x + row.width - 52.0, row.y + 14.0, 40.0, 24.0),
+                            flag,
+                            ctrl,
                         );
                     }
-                    if expanded(group) {
-                        let mut row_y = y + 47.0;
-                        if groups[group].is_empty() {
-                            label(
-                                "No matching settings",
-                                13.0,
-                                canvas.color(ColorRole::OnSurfaceVariant),
-                                400,
-                                TextAlign::End,
-                            )
-                            .draw(
+                    Value::Number(num) => {
+                        let bounds = rect(row.x + row.width - 132.0, row.y + 7.0, 120.0, 38.0);
+                        let dec_id = format!("{hit_id}-dec");
+                        let inc_id = format!("{hit_id}-inc");
+                        if let Some(current) = num.as_i64() {
+                            let old = canvas.hits.len();
+                            StepperControl::new(-10_000, 10_000, 1, current).draw(
                                 canvas,
-                                rect(title.x, title.y, title.width - 20.0, title.height),
+                                &hit_id,
+                                bounds,
+                                state.control_state(&dec_id),
+                                ctrl,
+                                state.control_state(&inc_id),
                             );
-                        }
-                        for &(i, desc) in &groups[group] {
-                            let h = row_height(desc, area.width);
-                            if row_y + h > viewport.y && row_y < viewport.y + viewport.height {
-                                draw_row(
-                                    canvas,
-                                    state,
-                                    &value,
-                                    i,
-                                    desc,
-                                    rect(area.x + 14.0, row_y, area.width - 28.0, h),
-                                );
+                            for hit in &mut canvas.hits[old..] {
+                                let suffix = if hit.id.ends_with("down") {
+                                    "-dec"
+                                } else if hit.id.ends_with("up") {
+                                    "-inc"
+                                } else {
+                                    ""
+                                };
+                                hit.id = format!("{hit_id}{suffix}");
                             }
-                            row_y += h;
+                        } else if let Some(float_val) = num.as_f64() {
+                            let formatted = format_widget_float(float_val);
+                            let side = 34.0;
+                            let rule = 1.0;
+                            canvas.rect(bounds, 6.0, canvas.color(ColorRole::SurfaceContainer));
+                            canvas.clipped(bounds, 6.0, |canvas| {
+                                button(
+                                    canvas,
+                                    rect(bounds.x, bounds.y, side, bounds.height),
+                                    Button {
+                                        leading: Some("minus"),
+                                        glyph_size: Some(14.0),
+                                        padding_x: Some(0.0),
+                                        radii: Some(Radii::default()),
+                                        state: state.control_state(&dec_id),
+                                        ..Button::new(&dec_id, "", ButtonVariant::Tab)
+                                    },
+                                );
+                                button(
+                                    canvas,
+                                    rect(
+                                        bounds.x + bounds.width - side,
+                                        bounds.y,
+                                        side,
+                                        bounds.height,
+                                    ),
+                                    Button {
+                                        leading: Some("plus"),
+                                        glyph_size: Some(14.0),
+                                        padding_x: Some(0.0),
+                                        radii: Some(Radii::default()),
+                                        state: state.control_state(&inc_id),
+                                        ..Button::new(&inc_id, "", ButtonVariant::Tab)
+                                    },
+                                );
+                                Separator::new(Axis::Vertical).draw(
+                                    canvas,
+                                    rect(bounds.x + side, bounds.y, rule, bounds.height),
+                                );
+                                Separator::new(Axis::Vertical).draw(
+                                    canvas,
+                                    rect(
+                                        bounds.x + bounds.width - side - rule,
+                                        bounds.y,
+                                        rule,
+                                        bounds.height,
+                                    ),
+                                );
+                                let middle = rect(
+                                    bounds.x + side + rule,
+                                    bounds.y,
+                                    (bounds.width - 2.0 * (side + rule)).max(1.0),
+                                    bounds.height,
+                                );
+                                let mut val_lbl = label(
+                                    &formatted,
+                                    14.0,
+                                    canvas.color(ColorRole::OnSurface),
+                                    400,
+                                    TextAlign::Center,
+                                );
+                                val_lbl.ellipsis = true;
+                                val_lbl.draw(canvas, middle);
+                                canvas.hit(&hit_id, middle, ctrl);
+                            });
                         }
+                    }
+                    Value::String(text_val) => {
+                        input(
+                            canvas,
+                            &hit_id,
+                            rect(row.x + row.width - 232.0, row.y + 7.0, 220.0, 38.0),
+                            &text_val,
+                            "",
+                            ctrl,
+                            false,
+                            if ctrl.focused {
+                                extras.focused_text_caret
+                            } else {
+                                None
+                            },
+                            extras.now_ms,
+                        );
+                    }
+                    other => {
+                        let text_val = other.to_string();
+                        label(
+                            &text_val,
+                            12.0,
+                            canvas.color(ColorRole::OnSurfaceVariant),
+                            400,
+                            TextAlign::End,
+                        )
+                        .draw(
+                            canvas,
+                            rect(row.x + row.width - 232.0, row.y + 14.0, 220.0, 24.0),
+                        );
+                        canvas.hit(&hit_id, row, ctrl);
                     }
                 }
-                y += height + 8.0;
             }
-        });
-        scrollbar(
-            canvas,
-            "content-scroll",
-            rect(w - 19.0, viewport.y, 3.0, viewport.height - 8.0),
-            extent - 8.0,
-            offset,
-        );
-    })
+            y += 58.0;
+        }
+    });
 }

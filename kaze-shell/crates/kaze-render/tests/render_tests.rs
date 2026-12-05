@@ -234,3 +234,109 @@ fn spring_converges_and_shm_reuses_converted_buffers() {
     let reused = pool.acquire(1, 1);
     assert!(reused.is_ok());
 }
+
+#[test]
+fn exact_text_engine_cache_distinguishes_keys_and_bounds_eviction() {
+    use kaze_render::core::styles::ColorF;
+    use kaze_render::text::exact::{ExactTextEngine, TextSpec};
+
+    let mut engine = ExactTextEngine::new();
+    let base = TextSpec {
+        text: "One Two Three Four".to_owned(),
+        font_family: "sans-serif".to_owned(),
+        font_size: 14.0,
+        ..TextSpec::default()
+    };
+
+    let m_base = engine.measure_text(&base);
+    let m_bold = engine.measure_text(&TextSpec {
+        font_weight: 700,
+        ..base.clone()
+    });
+    let m_italic = engine.measure_text(&TextSpec {
+        italic: true,
+        ..base.clone()
+    });
+    let m_scaled = engine.measure_text(&TextSpec {
+        scale: 1.5,
+        ..base.clone()
+    });
+    let m_wrapped = engine.measure_text(&TextSpec {
+        max_width: Some(40.0),
+        wrap: true,
+        ..base.clone()
+    });
+    let m_ellipsized = engine.measure_text(&TextSpec {
+        max_width: Some(40.0),
+        max_lines: 1,
+        wrap: true,
+        ellipsis: true,
+        ..base.clone()
+    });
+    assert!(m_wrapped.line_count > 1);
+    assert_eq!(m_ellipsized.line_count, 1);
+    assert_ne!(m_wrapped, m_ellipsized);
+    assert!(m_scaled.width > 0.0);
+    assert!(m_bold.width > 0.0);
+    assert!(m_italic.width > 0.0);
+    assert_eq!(engine.measure_text(&base), m_base);
+
+    let white = ColorF::white();
+    let red = ColorF::rgba(1.0, 0.0, 0.0, 1.0);
+    let r_left = engine.rasterize_text(&base, 240.0, 32.0, 0, 0, white);
+    let r_center = engine.rasterize_text(&base, 240.0, 32.0, 1, 0, white);
+    let r_right = engine.rasterize_text(&base, 240.0, 32.0, 2, 0, white);
+    let r_red = engine.rasterize_text(&base, 240.0, 32.0, 0, 0, red);
+    let r_bold = engine.rasterize_text(
+        &TextSpec {
+            font_weight: 700,
+            ..base.clone()
+        },
+        240.0,
+        32.0,
+        0,
+        0,
+        white,
+    );
+    let r_italic = engine.rasterize_text(
+        &TextSpec {
+            italic: true,
+            ..base.clone()
+        },
+        240.0,
+        32.0,
+        0,
+        0,
+        white,
+    );
+    let r_scaled = engine.rasterize_text(
+        &TextSpec {
+            scale: 2.0,
+            ..base.clone()
+        },
+        240.0,
+        32.0,
+        0,
+        0,
+        white,
+    );
+    assert!(r_center.offset_x > r_left.offset_x);
+    assert!(r_right.offset_x > r_center.offset_x);
+    assert!(r_scaled.width > r_left.width);
+    assert_ne!(r_red.data, Vec::<u8>::new());
+    assert_ne!(r_bold.data, r_left.data);
+    assert_ne!(r_italic.data, r_left.data);
+
+    for i in 0..560 {
+        let spec = TextSpec {
+            text: format!("k-{i}"),
+            ..base.clone()
+        };
+        let _ = engine.measure_text(&spec);
+        let _ = engine.rasterize_text(&spec, 100.0, 24.0, 0, 0, white);
+    }
+    for i in 0..80 {
+        let _ = engine.measure_font("sans-serif", 8.0 + i as f32 * 0.25, 400, false, 1.0);
+    }
+    assert_eq!(engine.cache_lengths(), (512, 256, 64));
+}

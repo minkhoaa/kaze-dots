@@ -17,6 +17,7 @@ pub(super) const CONTROL_CENTER: Field = Field::table(
         Field::bool("show_session_button"),
         Field::bool("show_avatar_border"),
         Field::strings("hidden_tabs"),
+        Field::strings("sidebar_order"),
         Field::table(
             "calendar",
             &[

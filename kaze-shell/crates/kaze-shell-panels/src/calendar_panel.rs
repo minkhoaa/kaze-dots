@@ -30,18 +30,24 @@ impl CalendarPanel {
         }
     }
     pub fn navigate(&mut self, key: &str) -> Option<CalendarAction> {
+        let shift_days = |this: &mut Self, delta: i64| -> CalendarAction {
+            let max_cur = Self::days_in_month(this.year, this.month);
+            let cur_day = this.selected_day.clamp(1, max_cur);
+            let next_days = Self::days_from_civil(this.year, this.month.clamp(1, 12), cur_day)
+                .saturating_add(delta);
+            let (year, month, day) = Self::civil_from_days(next_days);
+            this.year = year;
+            this.month = month;
+            this.selected_day = day;
+            CalendarAction::SelectDay(day)
+        };
         match key {
-            "ArrowLeft" | "Left" => {
-                self.selected_day = self.selected_day.saturating_sub(1).max(1);
-                Some(CalendarAction::SelectDay(self.selected_day))
-            }
-            "ArrowRight" | "Right" => {
-                let max_day = Self::days_in_month(self.year, self.month);
-                self.selected_day = self.selected_day.saturating_add(1).min(max_day);
-                Some(CalendarAction::SelectDay(self.selected_day))
-            }
-            "PageUp" => Some(CalendarAction::PreviousMonth),
-            "PageDown" => Some(CalendarAction::NextMonth),
+            "ArrowLeft" | "Left" => Some(shift_days(self, -1)),
+            "ArrowRight" | "Right" => Some(shift_days(self, 1)),
+            "ArrowUp" | "Up" => Some(shift_days(self, -7)),
+            "ArrowDown" | "Down" => Some(shift_days(self, 7)),
+            "PageUp" | "Page_Up" => Some(CalendarAction::PreviousMonth),
+            "PageDown" | "Page_Down" => Some(CalendarAction::NextMonth),
             _ => None,
         }
     }
@@ -79,10 +85,27 @@ impl CalendarPanel {
             day as u8,
         )
     }
+    pub fn jump_to_today(&mut self, year: i32, month: u8, day: u8) {
+        self.year = year;
+        self.month = month.clamp(1, 12);
+        self.selected_day = day.clamp(1, Self::days_in_month(self.year, self.month));
+    }
+    pub fn shift_month(&mut self, delta: i32) {
+        let total = self.year.saturating_mul(12) + i32::from(self.month.clamp(1, 12)) - 1 + delta;
+        self.year = total.div_euclid(12);
+        self.month = (total.rem_euclid(12) + 1) as u8;
+        self.selected_day = self
+            .selected_day
+            .clamp(1, Self::days_in_month(self.year, self.month));
+    }
     pub fn handle_pointer(&mut self, event: InputEvent, bounds: Rect) -> bool {
         let (x, y, pressed) = match event {
             InputEvent::Press { position, button } if button == 1 || button == 0x110 => {
                 (position.x, position.y, true)
+            }
+            InputEvent::Scroll { dy, .. } if dy != 0.0 => {
+                self.shift_month(if dy > 0.0 { 1 } else { -1 });
+                return true;
             }
             _ => return false,
         };
@@ -234,13 +257,10 @@ impl CalendarPanel {
             };
             draw.push_hit(format!("day:{day}"), rect);
             let today = year == today_year && month == today_month && day == today_day;
-            if day == self.selected_day || today {
-                draw.push_pill(
-                    rect,
-                    14.0,
-                    Palette::with_alpha(p.primary, 0.20),
-                    Some(p.primary),
-                );
+            if day == self.selected_day {
+                draw.push_pill(rect, 14.0, p.primary, None);
+            } else if today {
+                draw.push_pill(rect, 14.0, p.surface_container, Some(p.primary));
             }
             draw.push(DrawCommand::Text {
                 origin: Point {
@@ -249,6 +269,8 @@ impl CalendarPanel {
                 },
                 text: day.to_string(),
                 color: if day == self.selected_day {
+                    p.on_primary
+                } else if today {
                     p.primary
                 } else {
                     p.on_surface

@@ -398,6 +398,69 @@ impl<'a> Layout<'a> {
             && prev_slot.is_some()
             && active_slot.is_some()
             && prev_slot.map(|s| s.workspace_id) != active_slot.map(|s| s.workspace_id);
+        if self.mode != Mode::Minimal {
+            for slot in &self.slots {
+                let is_hovered = self.hover_color && hovered == Some(slot.item.id.as_str());
+                let rect = axes.rect(
+                    main + slot.start.round(),
+                    middle - self.indicator * 0.5,
+                    slot.len,
+                    self.indicator,
+                );
+                let fill_rect = if slot.dot {
+                    axes.rect(
+                        main + slot.start.round(),
+                        middle - slot.len * 0.5,
+                        slot.len,
+                        slot.len,
+                    )
+                } else if liquid_glide {
+                    axes.rect(
+                        main + slot.start,
+                        middle - slot.cross_len * 0.5,
+                        slot.len,
+                        slot.cross_len,
+                    )
+                } else {
+                    rect
+                };
+                let radius = if slot.dot {
+                    slot.len * 0.5
+                } else {
+                    self.radius.unwrap_or(f32::INFINITY)
+                };
+                let fill = if is_hovered {
+                    color(palette, ColorSpec::Role(ColorRole::Hover))
+                } else if liquid_glide && slot.morph > 0.001 {
+                    color(palette, slot.inactive_fill).multiply_alpha(slot.inactive_alpha)
+                } else {
+                    color(palette, slot.fill).multiply_alpha(slot.alpha)
+                };
+                pill(ops, fill_rect, radius, fill, None);
+            }
+        }
+        if liquid_glide {
+            if let (Some(prev), Some(curr)) = (prev_slot, active_slot) {
+                let p = self.motion.workspace_progress;
+                let p_unit = p.clamp(0.0, 1.0);
+                let c0 = main + prev.start + prev.len * 0.5;
+                let c1 = main + curr.start + curr.len * 0.5;
+                let cx = c0 + (c1 - c0) * p;
+                let flight = (p_unit * std::f32::consts::PI).sin();
+                let dist = (c1 - c0).abs();
+                let target_len = curr.len.max(prev.len).max(self.indicator);
+                let stretch = (dist * 0.36).min(target_len * 0.85) * flight;
+                let pill_len = target_len + stretch;
+                let pill_cross = self.indicator * (1.0 - 0.14 * flight);
+                let min_edge = main;
+                let max_edge = main + axes.main(self.size);
+                let left = (cx - pill_len * 0.5).clamp(min_edge - 4.0, max_edge - pill_len + 4.0);
+                let liquid_rect = axes.rect(left, middle - pill_cross * 0.5, pill_len, pill_cross);
+                let radius = self.radius.unwrap_or(f32::INFINITY);
+                let primary = color(palette, self.active_color);
+                pill(ops, liquid_rect, radius, primary, None);
+            }
+        }
         let mut hits = Vec::with_capacity(self.slots.len());
         for (index, slot) in self.slots.iter().enumerate() {
             let is_hovered = self.hover_color && hovered == Some(slot.item.id.as_str());
@@ -407,41 +470,11 @@ impl<'a> Layout<'a> {
                 slot.len,
                 self.indicator,
             );
-            let fill_rect = if slot.dot {
-                axes.rect(
-                    main + slot.start.round(),
-                    middle - slot.len * 0.5,
-                    slot.len,
-                    slot.len,
-                )
-            } else if liquid_glide {
-                axes.rect(
-                    main + slot.start,
-                    middle - slot.cross_len * 0.5,
-                    slot.len,
-                    slot.cross_len,
-                )
-            } else {
-                rect
-            };
             let radius = if slot.dot {
                 slot.len * 0.5
             } else {
                 self.radius.unwrap_or(f32::INFINITY)
             };
-            if self.mode != Mode::Minimal {
-                let fill = if is_hovered {
-                    color(palette, ColorSpec::Role(ColorRole::Hover))
-                } else if liquid_glide {
-                    let base_c =
-                        color(palette, slot.inactive_fill).multiply_alpha(slot.inactive_alpha);
-                    let active_c = color(palette, slot.fill).multiply_alpha(slot.alpha);
-                    base_c.lerp_srgb(active_c, (slot.morph * 0.35).clamp(0.0, 1.0))
-                } else {
-                    color(palette, slot.fill).multiply_alpha(slot.alpha)
-                };
-                pill(ops, fill_rect, radius, fill, None);
-            }
             if index > 0 {
                 if let Some(separator) = &self.separator {
                     let bound =
@@ -496,28 +529,6 @@ impl<'a> Layout<'a> {
                 );
             }
             hits.push((rect, slot.item, slot.tooltip.clone()));
-        }
-        if liquid_glide {
-            if let (Some(prev), Some(curr)) = (prev_slot, active_slot) {
-                let p = self.motion.workspace_progress;
-                let p_unit = p.clamp(0.0, 1.0);
-                let c0 = main + prev.start + prev.len * 0.5;
-                let c1 = main + curr.start + curr.len * 0.5;
-                let cx = c0 + (c1 - c0) * p;
-                let flight = (p_unit * std::f32::consts::PI).sin();
-                let dist = (c1 - c0).abs();
-                let target_len = curr.len.max(prev.len).max(self.indicator);
-                let stretch = (dist * 0.36).min(target_len * 0.85) * flight;
-                let pill_len = target_len + stretch;
-                let pill_cross = self.indicator * (1.0 - 0.14 * flight);
-                let min_edge = main;
-                let max_edge = main + axes.main(self.size);
-                let left = (cx - pill_len * 0.5).clamp(min_edge - 4.0, max_edge - pill_len + 4.0);
-                let liquid_rect = axes.rect(left, middle - pill_cross * 0.5, pill_len, pill_cross);
-                let radius = self.radius.unwrap_or(f32::INFINITY);
-                let primary = color(palette, self.active_color);
-                pill(ops, liquid_rect, radius, primary, None);
-            }
         }
         hits
     }

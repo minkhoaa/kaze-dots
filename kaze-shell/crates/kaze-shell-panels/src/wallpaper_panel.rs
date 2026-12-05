@@ -5,6 +5,78 @@ use kaze_ui::{
     style::ThemeStyle,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WallpaperSortMode {
+    #[default]
+    NameAsc,
+    NameDesc,
+    DateAsc,
+    DateDesc,
+    Random,
+}
+
+impl WallpaperSortMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::NameAsc => Self::NameDesc,
+            Self::NameDesc => Self::DateAsc,
+            Self::DateAsc => Self::DateDesc,
+            Self::DateDesc => Self::Random,
+            Self::Random => Self::NameAsc,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::NameAsc => 0,
+            Self::NameDesc => 1,
+            Self::DateAsc => 2,
+            Self::DateDesc => 3,
+            Self::Random => 4,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index % 5 {
+            1 => Self::NameDesc,
+            2 => Self::DateAsc,
+            3 => Self::DateDesc,
+            4 => Self::Random,
+            _ => Self::NameAsc,
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::NameAsc => "sort-a-z",
+            Self::NameDesc => "sort-z-a",
+            Self::DateAsc => "sort-ascending-2",
+            Self::DateDesc => "sort-descending-2",
+            Self::Random => "arrows-shuffle",
+        }
+    }
+}
+
+pub fn parse_solid_color_hex(spec: &str) -> Option<(u8, u8, u8)> {
+    let raw = spec.trim().strip_prefix("color:")?.trim();
+    let hex = raw.strip_prefix('#').unwrap_or(raw);
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b))
+        }
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            Some((r * 17, g * 17, b * 17))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WallpaperEntry {
     pub path: String,
@@ -24,6 +96,7 @@ pub enum WallpaperPanelAction {
 pub struct WallpaperPanel {
     pub items: Vec<WallpaperEntry>,
     pub query: String,
+    pub preedit: String,
     pub selected: usize,
     pub scroll_offset: usize,
     pub fill_mode: String,
@@ -31,7 +104,7 @@ pub struct WallpaperPanel {
     last_width: f32,
 }
 
-const FILL_MODES: [&str; 5] = ["crop", "fit", "stretch", "center", "tile"];
+const FILL_MODES: [&str; 6] = ["crop", "fit", "stretch", "center", "tile", "span"];
 
 pub(crate) fn fill_mode_label(mode: &str) -> &str {
     match mode {
@@ -40,6 +113,7 @@ pub(crate) fn fill_mode_label(mode: &str) -> &str {
         "stretch" => "Stretch",
         "center" => "Center",
         "tile" => "Tile",
+        "span" => "Span",
         other => other,
     }
 }
@@ -55,6 +129,7 @@ impl WallpaperPanel {
         Self {
             items: Vec::new(),
             query: String::new(),
+            preedit: String::new(),
             selected: 0,
             scroll_offset: 0,
             fill_mode: FILL_MODES[0].into(),
@@ -74,6 +149,17 @@ impl WallpaperPanel {
     pub fn set_active(&mut self, path: &str) {
         for item in &mut self.items {
             item.active = item.path == path;
+        }
+    }
+
+    pub fn sync_scroll_to_selection(&mut self) {
+        const COLS: usize = 5;
+        const VISIBLE_ROWS: usize = 4;
+        let sel_row = self.selected / COLS;
+        if sel_row < self.scroll_offset {
+            self.scroll_offset = sel_row;
+        } else if sel_row >= self.scroll_offset + VISIBLE_ROWS {
+            self.scroll_offset = sel_row + 1 - VISIBLE_ROWS;
         }
     }
 
@@ -195,40 +281,74 @@ impl WallpaperPanel {
         draw
     }
 
+    pub fn display_query(&self) -> String {
+        if self.preedit.is_empty() {
+            self.query.clone()
+        } else {
+            format!("{}{}", self.query, self.preedit)
+        }
+    }
+
     pub fn handle_input(&mut self, event: InputEvent) -> Option<WallpaperPanelAction> {
         match event {
+            InputEvent::TextInput(TextEvent::Preedit(text)) => {
+                self.preedit = text;
+                None
+            }
+            InputEvent::TextInput(TextEvent::DeleteSurrounding { before_bytes, .. }) => {
+                let mut start = self.query.len().saturating_sub(before_bytes);
+                while start > 0 && !self.query.is_char_boundary(start) {
+                    start -= 1;
+                }
+                self.query.truncate(start);
+                self.selected = 0;
+                self.scroll_offset = 0;
+                None
+            }
             InputEvent::TextInput(TextEvent::Commit(text) | TextEvent::Paste(text)) => {
+                self.preedit.clear();
                 self.query.push_str(&text);
                 self.selected = 0;
                 self.scroll_offset = 0;
                 None
             }
-            InputEvent::KeyPress { key, .. } => match key.as_str() {
+            InputEvent::KeyPress { key, modifiers } => match key.as_str() {
+                "u" | "U" if modifiers.control => {
+                    self.query.clear();
+                    self.selected = 0;
+                    self.scroll_offset = 0;
+                    None
+                }
                 "BackSpace" | "Backspace" => {
                     self.query.pop();
                     self.selected = 0;
+                    self.scroll_offset = 0;
                     None
                 }
                 "Escape" => Some(WallpaperPanelAction::Close),
                 "ArrowUp" | "Up" => {
                     self.selected = self.selected.saturating_sub(5);
+                    self.sync_scroll_to_selection();
                     None
                 }
                 "ArrowDown" | "Down" => {
                     let count = self.filtered_indices().len();
                     if count > 0 {
                         self.selected = (self.selected + 5).min(count - 1);
+                        self.sync_scroll_to_selection();
                     }
                     None
                 }
                 "ArrowLeft" | "Left" => {
                     self.selected = self.selected.saturating_sub(1);
+                    self.sync_scroll_to_selection();
                     None
                 }
                 "ArrowRight" | "Right" => {
                     let count = self.filtered_indices().len();
                     if count > 0 {
                         self.selected = (self.selected + 1).min(count - 1);
+                        self.sync_scroll_to_selection();
                     }
                     None
                 }
@@ -367,6 +487,12 @@ mod tests {
                 Some(WallpaperPanelAction::CycleFillMode("fit".into()))
             );
         }
+        panel.fill_mode = "span".into();
+        assert!(panel
+            .paint_styled(&style(), 400.0)
+            .commands
+            .iter()
+            .any(|command| matches!(command, DrawCommand::Text { text, .. } if text == "Span")));
     }
 
     #[test]

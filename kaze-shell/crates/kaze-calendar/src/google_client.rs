@@ -11,7 +11,23 @@ use kaze_net::{http_client::HttpRequest, uri::encode_component};
 use serde_json::Value;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const GOOGLE: &str = "https://www.googleapis.com/calendar/v3";
+pub const DEFAULT_GOOGLE_API: &str = "https://www.googleapis.com/calendar/v3";
+pub const DEFAULT_OAUTH_BROKER: &str = "https://api.kaze-shell.dev/v1/calendar/oauth/google";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoogleEndpoints {
+    pub oauth_broker: String,
+    pub calendar_api: String,
+}
+
+impl Default for GoogleEndpoints {
+    fn default() -> Self {
+        Self {
+            oauth_broker: DEFAULT_OAUTH_BROKER.into(),
+            calendar_api: DEFAULT_GOOGLE_API.into(),
+        }
+    }
+}
 
 pub(crate) fn timestamp(time: i64) -> SystemTime {
     let duration = Duration::from_secs(time.unsigned_abs());
@@ -43,14 +59,24 @@ fn with_page(mut url: String, page: Option<&str>) -> String {
     url
 }
 
-pub fn calendar_list_request(token: &str, page: Option<&str>) -> Result<HttpRequest, SyncFailure> {
+pub fn calendar_list_request_with_endpoints(
+    endpoints: &GoogleEndpoints,
+    token: &str,
+    page: Option<&str>,
+) -> Result<HttpRequest, SyncFailure> {
+    let base = endpoints.calendar_api.trim_end_matches('/');
     Ok(HttpRequest {
         headers: vec![bearer(token)?],
-        ..HttpRequest::get(with_page(format!("{GOOGLE}/users/me/calendarList"), page))
+        ..HttpRequest::get(with_page(format!("{base}/users/me/calendarList"), page))
     })
 }
 
-pub fn events_request(
+pub fn calendar_list_request(token: &str, page: Option<&str>) -> Result<HttpRequest, SyncFailure> {
+    calendar_list_request_with_endpoints(&GoogleEndpoints::default(), token, page)
+}
+
+pub fn events_request_with_endpoints(
+    endpoints: &GoogleEndpoints,
     token: &str,
     calendar: &str,
     window: TimeWindow,
@@ -62,11 +88,21 @@ pub fn events_request(
     ));
     let end = encode_component(format_utc_time(timestamp(window.end), "%Y-%m-%dT%H:%M:%SZ"));
     let calendar = encode_component(calendar);
-    let url = format!("{GOOGLE}/calendars/{calendar}/events?singleEvents=true&orderBy=startTime&maxResults=2500&timeMin={start}&timeMax={end}");
+    let base = endpoints.calendar_api.trim_end_matches('/');
+    let url = format!("{base}/calendars/{calendar}/events?singleEvents=true&orderBy=startTime&maxResults=2500&timeMin={start}&timeMax={end}");
     Ok(HttpRequest {
         headers: vec![bearer(token)?],
         ..HttpRequest::get(with_page(url, page))
     })
+}
+
+pub fn events_request(
+    token: &str,
+    calendar: &str,
+    window: TimeWindow,
+    page: Option<&str>,
+) -> Result<HttpRequest, SyncFailure> {
+    events_request_with_endpoints(&GoogleEndpoints::default(), token, calendar, window, page)
 }
 
 pub fn parse_events(

@@ -24,7 +24,14 @@ pub enum InputEvent {
 pub enum TextEvent {
     Preedit(String),
     Commit(String),
-    Selection { start: usize, end: usize },
+    DeleteSurrounding {
+        before_bytes: usize,
+        after_bytes: usize,
+    },
+    Selection {
+        start: usize,
+        end: usize,
+    },
     Caret(usize),
     Copy,
     Cut,

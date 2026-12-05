@@ -8,7 +8,7 @@ local vis = hypr_user.visual_config(cfg)
 -- Once ~/.config/hypr/kaze-theme.lua exists, kaze_theme.apply_theme() overrides these live.
 hl.config({
     general = {
-        layout = "dwindle",
+        layout = vis.general.layout or "dwindle",
         allow_tearing = vis.general.allow_tearing,
         gaps_in = vis.general.gaps_in,
         gaps_out = vis.general.gaps_out,
@@ -81,7 +81,7 @@ hl.config({
     },
 
     render = {
-        direct_scanout = 1,
+        direct_scanout = 2,
     },
 
     cursor = {
@@ -102,6 +102,11 @@ if cfg.workspace_swipe ~= false then
     hl.gesture({
         fingers = 3,
         direction = "horizontal",
+        action = "workspace",
+    })
+    hl.gesture({
+        fingers = 3,
+        direction = "vertical",
         action = "workspace",
     })
 end

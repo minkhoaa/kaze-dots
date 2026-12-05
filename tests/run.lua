@@ -106,6 +106,7 @@ end)
 test("hypr_user: loads defaults, merges hypr/user.lua + profile, and recovers from syntax error", function()
     local tmp = make_tmp_dir()
     local cfg_default = hypr_user.load({
+        style_path = tmp .. "/hypr/kaze-style.lua",
         user_path = tmp .. "/hypr/user.lua",
         profile_path = tmp .. "/kaze/profile",
     })
@@ -113,20 +114,24 @@ test("hypr_user: loads defaults, merges hypr/user.lua + profile, and recovers fr
     assert_eq(cfg_default.rounding, 0)
     assert_eq(cfg_default.border_size, 2)
 
+    fs.write_atomic(tmp .. "/hypr/kaze-style.lua", "return { rounding = 12, gaps_out = 10 }\n")
     fs.write_atomic(tmp .. "/kaze/profile", "full\n")
     fs.write_atomic(tmp .. "/hypr/user.lua", 'return { kb_layout = "de", smart_gaps = true, blur = { passes = 2 } }\n')
     local cfg = hypr_user.load({
+        style_path = tmp .. "/hypr/kaze-style.lua",
         user_path = tmp .. "/hypr/user.lua",
         profile_path = tmp .. "/kaze/profile",
     })
     assert_eq(cfg.profile, "full")
     assert_eq(cfg.kb_layout, "de")
     assert_eq(cfg.smart_gaps, true)
+    assert_eq(cfg.rounding, 12)
     assert_eq(cfg.blur.passes, 2)
     assert_eq(cfg.blur.size, 6, "deep merge keeps unset nested defaults")
 
     fs.write_atomic(tmp .. "/hypr/user.lua", "return { broken = ")
     local cfg_fb = hypr_user.load({
+        style_path = tmp .. "/hypr/kaze-style.lua",
         user_path = tmp .. "/hypr/user.lua",
         profile_path = tmp .. "/kaze/profile",
     })
@@ -143,7 +148,7 @@ test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini val
     assert_contains(kshell_src, 'builtin_ids = [ "hyprland", "foot", "gtk3", "gtk4", "btop" ]\n', "kaze-shell templates enabled")
     assert_contains(kshell_src, "[weather]\nenabled = false\n", "weather disabled")
     assert_contains(kshell_src, "[dock]\nenabled = false\n", "dock disabled")
-    assert_contains(kshell_src, "[bar.default]\nenabled = true\nposition = \"top\"\nthickness = 36\n", "floating top bar default")
+    assert_contains(kshell_src, "[bar.default]\nenabled = true\nposition = \"top\"\nthickness = 38\n", "floating top bar default")
     assert_contains(kshell_src, 'left = "exec kaze-display --menu"\n', "display widget left click wired")
 
     local foot_src = assert(fs.read_file(repo_dir .. "/config/foot/foot.ini"))
@@ -379,7 +384,8 @@ test("apply: reapply preserves user kaze-shell config edits, uninstall baseline,
         local gtk_css = assert(fs.read_file(cfg .. "/gtk-3.0/gtk.css"))
         assert_contains(gtk_css, '@import url("kaze-shell.css");\n', "gtk.css imports kaze-shell.css")
         assert_contains(gtk_css, '@import url("kaze-thunar.css");\n', "gtk.css imports kaze-thunar.css")
-        assert_true(not gtk_css:find("kaze-style.css", 1, true), "gtk.css does not import kaze-style.css")
+        assert_contains(gtk_css, '@import url("kaze-style.css");\n', "gtk.css imports kaze-style.css")
+        assert_contains(manifest, cfg .. "/gtk-3.0/kaze-style.css\n")
         assert_contains(manifest, cfg .. "/kaze-shell/config.toml\n")
         assert_contains(manifest, tmp .. "/.zshrc\n")
         assert_contains(manifest, tmp .. "/.zprofile\n")
@@ -650,7 +656,7 @@ test("kaze.projects & kaze-project: discovers zoxide/fd projects, compacts paths
         local cmds_shell = projects.build_launch_cmds(p_alpha, "shell", { cmd_exists = function() return true end })
         assert_eq(#cmds_shell, 1)
         assert_contains(cmds_shell[1], "-N -D")
-        local cmds_split = projects.build_launch_cmds(p_alpha, "split", { cmd_exists = function() return true end })
+        local cmds_split = projects.build_launch_cmds(p_alpha, "split", { cmd_exists = function() return true end, getenv = function() return nil end })
         assert_eq(#cmds_split, 2)
         assert_contains(cmds_split[1], "-e 'nvim' .")
         assert_contains(cmds_split[2], "-N -D")
@@ -866,11 +872,19 @@ test("palettes & kaze-style: validates 8 custom v2 palettes and wraps kaze-shell
 
     with_stubs(function(tmp, stub, run)
         local q = fs.shell_quote
-        fs.mkdir_p(tmp .. "/cfg/kaze-shell")
-        fs.write_atomic(tmp .. "/cfg/kaze-shell/config.toml", '[layout]\npreset = "zentui"\n')
+        fs.mkdir_p(tmp .. "/cfg/kaze-shell/palettes")
+        local tpl = assert(fs.read_file(repo_dir .. "/config/kaze-shell/config.toml"))
+        fs.write_atomic(tmp .. "/cfg/kaze-shell/config.toml", tpl)
+        for _, pn in ipairs({ "Kaze-Swiss", "Kaze-Phosphor", "Kaze-Amber", "Kaze-Retro90s" }) do
+            fs.write_atomic(tmp .. "/cfg/kaze-shell/palettes/" .. pn .. ".json",
+                assert(fs.read_file(repo_dir .. "/config/kaze-shell/palettes/" .. pn .. ".json")))
+        end
 
         stub("kaze-shell", [[
 case "${1:-}" in
+  config)
+    exit 0
+    ;;
   msg)
     if [ "${2:-}" = "ping" ]; then
       printf 'pong\n'
@@ -881,55 +895,64 @@ case "${1:-}" in
     ;;
   dmenu)
     cat > "$HOME/style-menu"
-    printf '%s\n' "${TEST_STYLE_CHOICE:-  island    | Centered pill expanding on media, record & share}"
+    printf '%s\n' "${TEST_STYLE_CHOICE:-  dynamic-island   | [Dynamic & Modern] | Top-left workspaces}"
     ;;
 esac
 ]])
 
         local help_out = assert(fs.capture(run("kaze-style", "--help")))
         assert_contains(help_out, "Usage: kaze-style")
-        assert_contains(help_out, "island")
-        assert_contains(help_out, "zentui")
-        assert_contains(help_out, "swiss")
-        assert_contains(help_out, "ghost")
+        assert_contains(help_out, "omarchy-rail")
+        assert_contains(help_out, "dynamic-island")
+        assert_contains(help_out, "swiss-grid")
+        assert_contains(help_out, "cinema-frame")
         local ok_bad, _, code_bad = os.execute(run("kaze-style", "--bogus") .. " 2>/dev/null")
         assert_true(not ok_bad and code_bad == 2)
         local ok_bad_p, _, code_bad_p = os.execute(run("kaze-style", "not-a-style") .. " 2>/dev/null")
         assert_true(not ok_bad_p and code_bad_p == 2)
 
         local env_base = "XDG_CONFIG_HOME=" .. q(tmp .. "/cfg") .. " XDG_STATE_HOME=" .. q(tmp .. "/state")
-        assert_eq(assert(fs.capture(run("kaze-style", "--current", env_base))), "zentui\n")
+        assert_eq(assert(fs.capture(run("kaze-style", "--current", env_base))), "dynamic-island\n")
         local list_out = assert(fs.capture(run("kaze-style", "--list", env_base)))
-        assert_contains(list_out, "* zentui")
-        assert_contains(list_out, "  island")
-        assert_contains(list_out, "  swiss")
-        assert_contains(list_out, "  ghost")
+        assert_contains(list_out, "* dynamic-island")
+        assert_contains(list_out, "  omarchy-rail")
+        assert_contains(list_out, "  swiss-grid")
+        assert_contains(list_out, "  ghost-zero")
+        assert_contains(list_out, "  cinema-frame")
 
         local ap_out = assert(fs.capture(run("kaze-style", "floating-islands", env_base)))
-        assert_contains(ap_out, "Applied layout 'swiss'")
-        assert_contains(assert(fs.read_file(tmp .. "/state/kaze/layout-state.toml")), 'preset = "swiss"\n')
-        assert_contains(assert(fs.read_file(tmp .. "/kshell-calls")), "msg\nlayout-set\nswiss\n")
+        assert_contains(ap_out, "Applied style 'corner-hud'")
+        assert_eq(fs.read_file(tmp .. "/cfg/kaze/style"), "corner-hud\n")
+        assert_contains(assert(fs.read_file(tmp .. "/cfg/hypr/kaze-style.lua")), "rounding = 8")
+        assert_contains(assert(fs.read_file(tmp .. "/cfg/gtk-3.0/kaze-style.css")), "border-radius: 8px;")
+        assert_contains(assert(fs.read_file(tmp .. "/kshell-calls")), "msg\nconfig-reload\n")
 
-        -- --no-reload updates layout-state.toml without calling kaze-shell msg
         local before_calls = assert(fs.read_file(tmp .. "/kshell-calls"))
         assert(os.execute(run("kaze-style", "--no-reload ghost-zero", env_base) .. " >/dev/null"))
-        assert_contains(assert(fs.read_file(tmp .. "/state/kaze/layout-state.toml")), 'preset = "ghost"\n')
+        assert_eq(fs.read_file(tmp .. "/cfg/kaze/style"), "ghost-zero\n")
+        assert_contains(assert(fs.read_file(tmp .. "/cfg/hypr/kaze-style.lua")), "ghost_super_peek = true")
         assert_eq(assert(fs.read_file(tmp .. "/kshell-calls")), before_calls)
 
-        -- --menu switches via kaze-shell dmenu
+        assert(os.execute(run("kaze-style", "--no-reload swiss-grid", env_base) .. " >/dev/null"))
+        assert_contains(assert(fs.read_file(tmp .. "/cfg/kaze-shell/config.toml")), 'custom_palette = "Kaze-Swiss"')
+        assert(os.execute(run("kaze-style", "--no-reload omarchy-rail", env_base) .. " >/dev/null"))
+        assert_contains(assert(fs.read_file(tmp .. "/cfg/kaze-shell/config.toml")), 'builtin = "Kanagawa"')
+
         assert(os.execute(run("kaze-style", "--menu", env_base) .. " >/dev/null"))
-        assert_contains(assert(fs.read_file(tmp .. "/style-menu")), "* ghost")
-        assert_contains(assert(fs.read_file(tmp .. "/state/kaze/layout-state.toml")), 'preset = "island"\n')
+        assert_contains(assert(fs.read_file(tmp .. "/style-menu")), "* omarchy-rail")
+        assert_eq(fs.read_file(tmp .. "/cfg/kaze/style"), "dynamic-island\n")
 
-        -- Cancel (empty dmenu selection) keeps active layout intact
         assert(os.execute(run("kaze-style", "--menu", env_base .. " TEST_STYLE_CHOICE=''")))
-        assert_contains(assert(fs.read_file(tmp .. "/state/kaze/layout-state.toml")), 'preset = "island"\n')
+        assert_eq(fs.read_file(tmp .. "/cfg/kaze/style"), "dynamic-island\n")
 
-        -- --hub & --theme route to kaze-shell msg
-        assert(os.execute(run("kaze-style", "--hub", env_base)))
-        assert_contains(assert(fs.read_file(tmp .. "/kshell-calls")), "msg\nsettings-open\nappearance\n")
-        assert(os.execute(run("kaze-style", "--theme Kanagawa", env_base)))
-        assert_contains(assert(fs.read_file(tmp .. "/kshell-calls")), "msg\ntheme-set\nKanagawa\n")
+        assert(os.execute(run("kaze-style", "--theme Kaze-Amber", env_base) .. " >/dev/null"))
+        assert_contains(assert(fs.read_file(tmp .. "/cfg/kaze-shell/config.toml")), 'custom_palette = "Kaze-Amber"')
+        assert_contains(assert(fs.read_file(tmp .. "/kshell-calls")), "msg\ntemplates-apply\n")
+
+        local hub = require("kaze.theme_hub_tui")
+        local hst = hub.initial_state({ config_path = tmp .. "/cfg/kaze-shell/config.toml", palettes_dir = tmp .. "/cfg/kaze-shell/palettes" })
+        local hframe = hub.render_frame(hst, 116, 38, { palettes_dir = tmp .. "/cfg/kaze-shell/palettes" })
+        assert_contains(hub.strip_ansi(hframe), "KAZE THEME HUB")
     end)
 end)
 

@@ -1,16 +1,26 @@
 #![deny(clippy::unwrap_used)]
 
+use kaze_auth::fingerprint_authenticator::{
+    authenticate as authenticate_fingerprint, Outcome as FingerprintOutcome,
+    Status as FingerprintStatus,
+};
 use kaze_auth::pam_authenticator::{authenticate_current_user_bytes, current_username};
 use kaze_auth::pam_helper_protocol::Status;
 use kaze_shell_session::session_menu::SessionAction;
 use std::io::{self, Read};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use tokio::sync::watch;
 
 pub fn verify_user_password(password: &str) -> Result<bool, String> {
+    verify_user_password_with_message(password).map(|(ok, _)| ok)
+}
+
+pub fn verify_user_password_with_message(password: &str) -> Result<(bool, String), String> {
     if password.is_empty() {
-        return Ok(false);
+        return Ok((false, "Password is empty".to_owned()));
     }
     let password = password.as_bytes().to_vec();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -19,8 +29,219 @@ pub fn verify_user_password(password: &str) -> Result<bool, String> {
         .map_err(|error| error.to_string())?;
     runtime
         .block_on(authenticate_current_user_bytes(password))
-        .map(|reply| reply.status == Status::Success)
+        .map(|reply| {
+            let ok = reply.status == Status::Success;
+            let message = if ok {
+                String::new()
+            } else {
+                format!("Authentication failed ({:?})", reply.status)
+            };
+            (ok, message)
+        })
         .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockAuthEvent {
+    PamResult {
+        generation: u64,
+        ok: bool,
+        message: String,
+    },
+    FingerprintStatus {
+        generation: u64,
+        message: String,
+        is_error: bool,
+    },
+    FingerprintAuthenticated {
+        generation: u64,
+    },
+}
+
+pub struct AsyncLockAuth {
+    sender: Sender<LockAuthEvent>,
+    receiver: Receiver<LockAuthEvent>,
+    wake_read: Option<OwnedFd>,
+    wake_write: Option<OwnedFd>,
+    generation: u64,
+    fingerprint_cancel: Option<watch::Sender<bool>>,
+}
+
+impl Default for AsyncLockAuth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncLockAuth {
+    pub fn new() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let (wake_read, wake_write) = create_nonblock_pipe();
+        Self {
+            sender,
+            receiver,
+            wake_read,
+            wake_write,
+            generation: 0,
+            fingerprint_cancel: None,
+        }
+    }
+
+    pub fn wakeup_fd(&self) -> Option<RawFd> {
+        self.wake_read.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn bump_generation(&mut self) -> u64 {
+        self.stop_fingerprint();
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    pub fn start_pam(&mut self, mut password: String) -> u64 {
+        self.stop_fingerprint();
+        let gen = self.generation;
+        let tx = self.sender.clone();
+        let wake_fd = self.wake_write.as_ref().map(AsRawFd::as_raw_fd);
+        std::thread::spawn(move || {
+            let outcome = verify_user_password_with_message(&password);
+            unsafe {
+                let bytes = password.as_bytes_mut();
+                for byte in bytes {
+                    std::ptr::write_volatile(byte, 0);
+                }
+            }
+            drop(password);
+            let event = match outcome {
+                Ok((ok, message)) => LockAuthEvent::PamResult {
+                    generation: gen,
+                    ok,
+                    message: if ok {
+                        String::new()
+                    } else if message.trim().is_empty() {
+                        "Invalid password".to_owned()
+                    } else {
+                        message
+                    },
+                },
+                Err(error) => LockAuthEvent::PamResult {
+                    generation: gen,
+                    ok: false,
+                    message: error,
+                },
+            };
+            let _ = tx.send(event);
+            signal_pipe(wake_fd);
+        });
+        gen
+    }
+
+    pub fn start_fingerprint(&mut self, initially_sleeping: bool) {
+        self.stop_fingerprint();
+        let gen = self.generation;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.fingerprint_cancel = Some(cancel_tx);
+        let tx = self.sender.clone();
+        let wake_fd = self.wake_write.as_ref().map(AsRawFd::as_raw_fd);
+        std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let outcome = runtime.block_on(authenticate_fingerprint(
+                cancel_rx,
+                initially_sleeping,
+                |status| {
+                    let message = fingerprint_status_text(status);
+                    let is_error = status.is_error();
+                    let _ = tx.send(LockAuthEvent::FingerprintStatus {
+                        generation: gen,
+                        message,
+                        is_error,
+                    });
+                    signal_pipe(wake_fd);
+                },
+            ));
+            if matches!(outcome, Ok(FingerprintOutcome::Authenticated)) {
+                let _ = tx.send(LockAuthEvent::FingerprintAuthenticated { generation: gen });
+                signal_pipe(wake_fd);
+            }
+        });
+    }
+
+    pub fn stop_fingerprint(&mut self) {
+        if let Some(cancel) = self.fingerprint_cancel.take() {
+            let _ = cancel.send(true);
+        }
+    }
+
+    pub fn drain_events(&mut self) -> Vec<LockAuthEvent> {
+        if let Some(fd) = self.wakeup_fd() {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+        self.receiver.try_iter().collect()
+    }
+}
+
+fn fingerprint_status_text(status: FingerprintStatus) -> String {
+    status.localized().to_owned()
+}
+
+fn create_nonblock_pipe() -> (Option<OwnedFd>, Option<OwnedFd>) {
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return (None, None);
+    }
+    unsafe {
+        (
+            Some(OwnedFd::from_raw_fd(fds[0])),
+            Some(OwnedFd::from_raw_fd(fds[1])),
+        )
+    }
+}
+
+fn signal_pipe(fd: Option<RawFd>) {
+    if let Some(fd) = fd {
+        let byte = [1u8];
+        let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+    }
+}
+
+pub fn run_reboot_uefi() -> Result<(), String> {
+    let mut child = Command::new("systemctl")
+        .args(["reboot", "--firmware-setup"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+pub fn clock_boottime_secs() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 && ts.tv_sec >= 0 {
+        ts.tv_sec as u64
+    } else {
+        0
+    }
 }
 
 pub fn session_command_for(
@@ -73,12 +294,26 @@ pub enum HyprlandEvent {
     ActiveWindowChanged(String, String),
     MonitorChanged(String, String),
     Urgent(String),
+    WindowEvent,
+    FullscreenChanged(bool),
+    SubmapChanged(String),
+    ActiveLayoutChanged(String),
+    MonitorsChanged,
+    ConfigReloaded,
 }
 
 pub fn parse_hyprland_event_line(line: &str) -> Option<HyprlandEvent> {
     let (kind, value) = line.trim_end_matches(['\r', '\n']).split_once(">>")?;
     match kind {
         "workspace" => Some(HyprlandEvent::WorkspaceChanged(value.to_owned())),
+        "workspacev2" => {
+            let name = value.split_once(',').map_or(value, |(_, name)| name);
+            Some(HyprlandEvent::WorkspaceChanged(name.to_owned()))
+        }
+        "createworkspace" | "createworkspacev2" | "destroyworkspace" | "destroyworkspacev2"
+        | "moveworkspace" | "moveworkspacev2" | "renameworkspace" => {
+            Some(HyprlandEvent::WorkspaceChanged(value.to_owned()))
+        }
         "activewindow" => {
             let (class, title) = value.split_once(',')?;
             Some(HyprlandEvent::ActiveWindowChanged(
@@ -86,13 +321,25 @@ pub fn parse_hyprland_event_line(line: &str) -> Option<HyprlandEvent> {
                 title.to_owned(),
             ))
         }
-        "focusedmon" => {
+        "activewindowv2" | "openwindow" | "closewindow" | "movewindow" | "movewindowv2"
+        | "windowtitle" | "windowtitlev2" => Some(HyprlandEvent::WindowEvent),
+        "focusedmon" | "focusedmonv2" => {
             let (monitor, workspace) = value.split_once(',')?;
             Some(HyprlandEvent::MonitorChanged(
                 monitor.to_owned(),
                 workspace.to_owned(),
             ))
         }
+        "fullscreen" => Some(HyprlandEvent::FullscreenChanged(value.trim() == "1")),
+        "submap" => Some(HyprlandEvent::SubmapChanged(value.to_owned())),
+        "activelayout" => {
+            let layout = value.split_once(',').map_or(value, |(_, l)| l);
+            Some(HyprlandEvent::ActiveLayoutChanged(layout.to_owned()))
+        }
+        "monitoradded" | "monitoraddedv2" | "monitorremoved" | "monitorremovedv2" => {
+            Some(HyprlandEvent::MonitorsChanged)
+        }
+        "configreloaded" => Some(HyprlandEvent::ConfigReloaded),
         "urgent" => Some(HyprlandEvent::Urgent(value.to_owned())),
         _ => None,
     }

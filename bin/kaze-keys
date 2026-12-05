@@ -1,12 +1,15 @@
 #!/usr/bin/env lua
 
+local mode = "interactive"
 if #arg > 0 then
     if #arg == 1 and (arg[1] == "-h" or arg[1] == "--help") then
-        io.stdout:write("Usage: kaze-keys [--list]\n")
+        io.stdout:write("Usage: kaze-keys [--list] [--exec] [--print] [--copy]\n")
         os.exit(0)
     end
-    if #arg > 1 or arg[1] ~= "--list" then
-        io.stderr:write(string.format("kaze-keys: unknown option '%s'\nUsage: kaze-keys [--list]\n", tostring(arg[1])))
+    if #arg == 1 and (arg[1] == "--list" or arg[1] == "--exec" or arg[1] == "--print" or arg[1] == "--copy") then
+        mode = arg[1]:sub(3)
+    else
+        io.stderr:write(string.format("kaze-keys: unknown option '%s'\nUsage: kaze-keys [--list] [--exec] [--print] [--copy]\n", tostring(arg[1])))
         os.exit(2)
     end
 end
@@ -27,7 +30,9 @@ package.path = table.concat({
     package.path,
 }, ";")
 
+local fs = require("kaze.fs")
 local hypr_user = require("kaze.hypr_user")
+local json = require("kaze.json")
 local keybinds_data = require("kaze.keybinds_data")
 local popups = require("kaze.popups")
 
@@ -35,18 +40,88 @@ local env_home = os.getenv("HOME")
 local cfg = hypr_user.load({
     home = (not env_home or env_home == "") and "/" or nil,
 })
+local entries = keybinds_data.build(cfg)
 local rows = keybinds_data.format_rows(cfg)
+local row_actions = {}
+do
+    local row_idx = 0
+    for _, entry in ipairs(entries) do
+        if entry.display ~= false then
+            row_idx = row_idx + 1
+            local row = rows[row_idx]
+            if row then
+                row_actions[row] = entry
+            end
+        end
+    end
+end
 
-if arg[1] == "--list" then
+local hypr_live = (os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or "") ~= "" and fs.command_exists("hyprctl")
+if hypr_live and mode ~= "list" then
+    local raw = fs.capture("hyprctl -j binds 2>/dev/null")
+    if raw and raw:find("%S") then
+        local ok, live_binds = pcall(json.decode, raw)
+        if ok and type(live_binds) == "table" then
+            local seen = {}
+            for _, r in ipairs(rows) do
+                seen[r] = true
+            end
+            for _, b in ipairs(live_binds) do
+                if type(b) == "table" and type(b.key) == "string" and b.key ~= "" and type(b.description) == "string" and b.description ~= "" then
+                    local row = string.format("[Live]  %-36s  %s", b.key, b.description)
+                    if not seen[row] then
+                        seen[row] = true
+                        rows[#rows + 1] = row
+                        row_actions[row] = {
+                            kind = "dispatch",
+                            dispatcher = b.dispatcher,
+                            arg = b.arg,
+                        }
+                    end
+                end
+            end
+        end
+    end
+end
+
+if mode == "list" then
     io.stdout:write(table.concat(rows, "\n") .. "\n")
     os.exit(0)
 end
 
-local _, dmenu_err = popups.run_dmenu(rows, {
+local choice, dmenu_err = popups.run_dmenu(rows, {
     prompt = "Keys > ",
 })
 if dmenu_err then
     io.stderr:write("kaze-keys: " .. tostring(dmenu_err) .. "\n")
     os.exit(1)
+end
+if not choice or choice == "" then
+    os.exit(0)
+end
+if mode == "print" then
+    io.stdout:write(choice .. "\n")
+    os.exit(0)
+end
+if mode == "copy" then
+    if fs.command_exists("wl-copy") then
+        local proc = io.popen("wl-copy", "w")
+        if proc then
+            proc:write(choice)
+            proc:close()
+        end
+    end
+    os.exit(0)
+end
+if mode == "exec" or hypr_live then
+    local act = row_actions[choice]
+    if type(act) == "table" then
+        if act.kind == "exec" and type(act.cmd) == "string" and act.cmd ~= "" then
+            popups.exec_detached(act.cmd)
+        elseif act.kind == "dispatch" and type(act.dispatcher) == "string" and act.dispatcher ~= "" and fs.command_exists("hyprctl") then
+            local arg_str = type(act.arg) == "string" and act.arg or ""
+            os.execute("hyprctl dispatch " .. fs.shell_quote(act.dispatcher) .. " " .. fs.shell_quote(arg_str) .. " >/dev/null 2>&1 || true")
+        end
+    end
 end
 os.exit(0)

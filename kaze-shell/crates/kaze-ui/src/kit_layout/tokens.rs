@@ -6,48 +6,48 @@ pub use crate::palette::{ColorRole, Palette};
 pub struct Style;
 
 impl Style {
-    pub const BAR_THICKNESS_DEFAULT: i32 = 36;
-    pub const ANIM_FAST: u32 = 80;
-    pub const ANIM_NORMAL: u32 = 160;
-    pub const ANIM_SLOW: u32 = 240;
-    pub const RADIUS_SM: f32 = 4.0;
-    pub const RADIUS_MD: f32 = 8.0;
-    pub const RADIUS_LG: f32 = 12.0;
-    pub const RADIUS_XL: f32 = 24.0;
+    pub const BAR_THICKNESS_DEFAULT: i32 = 34;
+    pub const ANIM_FAST: u32 = 100;
+    pub const ANIM_NORMAL: u32 = 200;
+    pub const ANIM_SLOW: u32 = 400;
+    pub const RADIUS_SM: f32 = 3.0;
+    pub const RADIUS_MD: f32 = 6.0;
+    pub const RADIUS_LG: f32 = 9.0;
+    pub const RADIUS_XL: f32 = 12.0;
     pub const BORDER_WIDTH: f32 = 1.0;
-    pub const EMPHASIZED_BORDER_WIDTH: f32 = 2.0;
+    pub const EMPHASIZED_BORDER_WIDTH: f32 = 3.0;
     pub const FOCUS_RING_WIDTH: f32 = 2.0;
     pub const PROGRESS_MARKER_WIDTH: f32 = 2.0;
-    pub const DISABLED_OUTLINE_ALPHA: f32 = 0.45;
+    pub const DISABLED_OUTLINE_ALPHA: f32 = 0.5;
     pub const DISABLED_ALPHA: f32 = 0.55;
     pub const SPACE_XS: f32 = 4.0;
     pub const SPACE_SM: f32 = 8.0;
     pub const SPACE_MD: f32 = 12.0;
     pub const SPACE_LG: f32 = 16.0;
-    pub const CARD_PADDING: f32 = 12.0;
-    pub const PANEL_PADDING: f32 = 16.0;
+    pub const CARD_PADDING: f32 = 14.0;
+    pub const PANEL_PADDING: f32 = 14.0;
     pub const BAR_CAPSULE_PADDING: f32 = 6.0;
     pub const BASE_GLYPH_SIZE: f32 = 16.0;
     pub const FONT_SIZE_MINI: f32 = 11.0;
-    pub const FONT_SIZE_CAPTION: f32 = 12.0;
+    pub const FONT_SIZE_CAPTION: f32 = 13.0;
     pub const FONT_SIZE_BODY: f32 = 14.0;
     pub const FONT_SIZE_TITLE: f32 = 16.0;
     pub const FONT_SIZE_HEADER: f32 = 20.0;
     pub const CONTROL_HEIGHT_SM: f32 = 32.0;
-    pub const CONTROL_HEIGHT: f32 = 36.0;
-    pub const CONTROL_HEIGHT_LG: f32 = 40.0;
+    pub const CONTROL_HEIGHT: f32 = 38.0;
+    pub const CONTROL_HEIGHT_LG: f32 = 44.0;
     pub const SCROLL_WHEEL_STEP: f32 = 56.0;
     pub const DRAG_START_THRESHOLD: f32 = 6.0;
     pub const TOUCH_TAKEOVER_THRESHOLD: f32 = 8.0;
-    pub const SCROLLBAR_WIDTH: f32 = 4.0;
-    pub const SCROLLBAR_HOVER_WIDTH: f32 = 6.0;
+    pub const SCROLLBAR_WIDTH: f32 = 3.0;
+    pub const SCROLLBAR_HOVER_WIDTH: f32 = 8.0;
     pub const SCROLLBAR_GAP: f32 = Self::SPACE_SM;
-    pub const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 24.0;
+    pub const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 32.0;
     pub const SCROLLBAR_HIT_SLOP: f32 = 6.0;
     pub const SCROLL_VIEW_DEFAULT_WIDTH: f32 = 260.0;
     pub const MENU_AUTO_MAX_WIDTH: f32 = 420.0;
-    pub const SURFACE_SHADOW_BLUR: f32 = 0.0;
-    pub const POPUP_SHADOW_SAFETY_PAD: i32 = 0;
+    pub const SURFACE_SHADOW_BLUR: f32 = 12.0;
+    pub const POPUP_SHADOW_SAFETY_PAD: i32 = 2;
     pub const WINDOW_SWITCHER_DIM_OPACITY: f32 = 0.3;
     pub const WINDOW_SWITCHER_SELECTED_CARD_WIDTH: f32 = 500.0;
     pub const WINDOW_SWITCHER_NEAR_CARD_WIDTH: f32 = 380.0;
@@ -67,8 +67,8 @@ impl Style {
     pub const WINDOW_SWITCHER_OUTGOING_CARD_SLIDE: f32 = 0.3;
     pub const WINDOW_SWITCHER_REVEAL_SCALE: f32 = 0.95;
     pub const SLIDER_DEFAULT_WIDTH: f32 = 180.0;
-    pub const SLIDER_TRACK_HEIGHT: f32 = 4.0;
-    pub const SLIDER_THUMB_SIZE: f32 = 12.0;
+    pub const SLIDER_TRACK_HEIGHT: f32 = 8.0;
+    pub const SLIDER_THUMB_SIZE: f32 = 18.0;
     pub const SLIDER_HORIZONTAL_PADDING: f32 = 2.0;
 }
 
@@ -90,9 +90,9 @@ pub struct ToggleMetrics {
 impl ToggleSize {
     pub const fn metrics(self) -> ToggleMetrics {
         let (thumb, inset, travel) = match self {
-            Self::Sm => (12.0, 2.0, 12.0),
-            Self::Md => (16.0, 2.0, 16.0),
-            Self::Lg => (20.0, 2.0, 20.0),
+            Self::Sm => (14.0, 2.0, 12.0),
+            Self::Md => (18.0, 3.0, 16.0),
+            Self::Lg => (22.0, 4.0, 20.0),
         };
         ToggleMetrics {
             thumb,
@@ -115,7 +115,6 @@ impl ToggleMetrics {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RuntimeStyle {
     corner_radius_scale: f32,
-    pub preset: crate::LayoutPreset,
     pub button_borders: bool,
     pub card_borders: bool,
     pub input_borders: bool,
@@ -129,12 +128,11 @@ impl Default for RuntimeStyle {
     fn default() -> Self {
         Self {
             corner_radius_scale: 1.0,
-            preset: crate::LayoutPreset::Island,
             button_borders: true,
             card_borders: true,
             input_borders: true,
             popup_borders: true,
-            popup_shadows: false,
+            popup_shadows: true,
             close_buttons: true,
             rtl: false,
         }
@@ -156,11 +154,7 @@ impl RuntimeStyle {
     }
 
     pub fn scaled_radius(&self, radius: f32, local_scale: f32) -> f32 {
-        let geom = self.preset.geometry();
-        if geom.panel_radius <= 0.0 {
-            return 0.0;
-        }
-        (radius * local_scale * self.corner_radius_scale).min(geom.panel_radius * local_scale)
+        radius * local_scale * self.corner_radius_scale
     }
 
     pub fn scaled_radii(&self, radii: Radii, local_scale: f32) -> Radii {
@@ -292,12 +286,12 @@ mod tests {
     fn runtime_defaults_and_effective_radius_changes() {
         let mut runtime = RuntimeStyle::default();
         assert!(runtime.button_borders && runtime.card_borders && runtime.input_borders);
-        assert!(runtime.popup_borders && !runtime.popup_shadows && runtime.close_buttons);
+        assert!(runtime.popup_borders && runtime.popup_shadows && runtime.close_buttons);
         assert!(!runtime.rtl);
         assert_eq!(runtime.corner_radius_scale(), 1.0);
         assert!(runtime.set_corner_radius_scale(4.0));
         assert!(!runtime.set_corner_radius_scale(3.0));
-        assert_eq!(runtime.scaled_radius(Style::RADIUS_MD, 0.5), 8.0);
+        assert_eq!(runtime.scaled_radius(Style::RADIUS_MD, 0.5), 6.0);
         assert!(!runtime.set_corner_radius_scale(f32::NAN));
         assert!(runtime.set_corner_radius_scale(-1.0));
         assert_eq!(
@@ -351,9 +345,9 @@ mod tests {
                 let m = size.metrics();
                 (m.track_width(), m.track_height())
             }),
-            [(28.0, 16.0), (36.0, 20.0), (44.0, 24.0)]
+            [(30.0, 18.0), (40.0, 24.0), (50.0, 30.0)]
         );
-        assert_eq!(Style::WINDOW_SWITCHER_CARD_OVERLAP, 56.0);
+        assert_eq!(Style::WINDOW_SWITCHER_CARD_OVERLAP, 60.0);
         assert_eq!(Style::WINDOW_SWITCHER_CAPTION_LINE_GAP, -4.0);
     }
 }

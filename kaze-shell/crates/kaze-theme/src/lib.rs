@@ -5,6 +5,8 @@ pub mod builtin_templates;
 pub mod checksum;
 pub mod cli;
 pub mod color;
+pub mod community_palettes;
+pub mod community_templates;
 pub mod contrast;
 pub mod custom_palettes;
 pub mod custom_schemes;

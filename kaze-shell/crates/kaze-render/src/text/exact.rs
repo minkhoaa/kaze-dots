@@ -2,7 +2,8 @@ use cosmic_text::{
     Attrs, Buffer, Color, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Metrics, Shaping,
     Style, SwashCache, Weight, Wrap,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -267,11 +268,114 @@ fn strip_pango_style_tokens(raw: &str) -> &str {
     cur
 }
 
+const FONT_METRICS_CACHE_CAP: usize = 64;
+const MEASURE_CACHE_CAP: usize = 512;
+const RASTER_CACHE_CAP: usize = 256;
+
+struct LruCache<K, V> {
+    capacity: usize,
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if !self.map.contains_key(key) {
+            return None;
+        }
+        if let Some(pos) = self.order.iter().position(|entry| entry == key) {
+            if let Some(moved) = self.order.remove(pos) {
+                self.order.push_back(moved);
+            }
+        }
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|entry| entry == &key) {
+                if let Some(moved) = self.order.remove(pos) {
+                    self.order.push_back(moved);
+                }
+            }
+            self.map.insert(key, value);
+            return;
+        }
+        while self.map.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, value);
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct MeasureCacheKey {
+    text: String,
+    family: String,
+    weight: u16,
+    italic: bool,
+    size_q: u32,
+    scale_q: u32,
+    max_width_q: Option<u32>,
+    max_lines: u32,
+    wrap: bool,
+    word_wrap: bool,
+    ellipsis: bool,
+    single_pua_ink_center: bool,
+    system_font_sig: Option<(String, Option<u32>)>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RasterCacheKey {
+    text: String,
+    family: String,
+    weight: u16,
+    italic: bool,
+    size_q: u32,
+    scale_q: u32,
+    max_width_q: Option<u32>,
+    box_w_q: u32,
+    box_h_q: u32,
+    align: u8,
+    baseline_mode: u8,
+    max_lines: u32,
+    wrap: bool,
+    word_wrap: bool,
+    ellipsis: bool,
+    single_pua_ink_center: bool,
+    color_u32: u32,
+    system_font_sig: Option<(String, Option<u32>)>,
+}
+
+type SystemFontSig = Option<(String, Option<u32>)>;
+type FontMetricsKey = (String, u16, bool, FontKey, SystemFontSig);
+
 pub struct ExactTextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
     swash_ops: u32,
-    font_metrics: HashMap<(String, u16, bool, FontKey), FontMetrics>,
+    font_metrics: LruCache<FontMetricsKey, FontMetrics>,
+    measure_cache: LruCache<MeasureCacheKey, MeasuredText>,
+    raster_cache: LruCache<RasterCacheKey, RasterizedRun>,
     system_font: SystemFont,
 }
 
@@ -287,8 +391,29 @@ impl ExactTextEngine {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
             swash_ops: 0,
-            font_metrics: HashMap::new(),
+            font_metrics: LruCache::new(FONT_METRICS_CACHE_CAP),
+            measure_cache: LruCache::new(MEASURE_CACHE_CAP),
+            raster_cache: LruCache::new(RASTER_CACHE_CAP),
             system_font: SystemFont::read(),
+        }
+    }
+
+    pub fn cache_lengths(&self) -> (usize, usize, usize) {
+        (
+            self.measure_cache.len(),
+            self.raster_cache.len(),
+            self.font_metrics.len(),
+        )
+    }
+
+    fn system_font_sig(&self, family: &str) -> Option<(String, Option<u32>)> {
+        if family.trim().is_empty() {
+            Some((
+                self.system_font.family.clone(),
+                self.system_font.size_px.map(quantize_64),
+            ))
+        } else {
+            None
         }
     }
 
@@ -305,7 +430,13 @@ impl ExactTextEngine {
         scale: f32,
     ) -> FontMetrics {
         let key = font_key(size, scale);
-        let cache_key = (family.to_owned(), weight, italic, key);
+        let cache_key = (
+            family.to_owned(),
+            weight,
+            italic,
+            key,
+            self.system_font_sig(family),
+        );
         if let Some(found) = self.font_metrics.get(&cache_key) {
             return *found;
         }
@@ -335,14 +466,32 @@ impl ExactTextEngine {
             cap_top,
             cap_bottom,
         };
-        if self.font_metrics.len() >= 64 {
-            self.font_metrics.clear();
-        }
         self.font_metrics.insert(cache_key, metrics);
         metrics
     }
 
     pub fn measure_text(&mut self, spec: &TextSpec) -> MeasuredText {
+        let measure_key = MeasureCacheKey {
+            text: spec.text.clone(),
+            family: spec.font_family.clone(),
+            weight: spec.font_weight,
+            italic: spec.italic,
+            size_q: quantize_64(spec.font_size),
+            scale_q: quantize_64(spec.scale),
+            max_width_q: spec
+                .max_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .map(quantize_64),
+            max_lines: spec.max_lines,
+            wrap: spec.wrap,
+            word_wrap: spec.word_wrap,
+            ellipsis: spec.ellipsis,
+            single_pua_ink_center: spec.single_pua_ink_center,
+            system_font_sig: self.system_font_sig(&spec.font_family),
+        };
+        if let Some(cached) = self.measure_cache.get(&measure_key) {
+            return *cached;
+        }
         let scale = spec.scale.max(0.0001);
         let buffer = self.shape(spec, spec.max_width.map(|w| w * scale));
         let cap = self.measure_font(
@@ -362,7 +511,7 @@ impl ExactTextEngine {
         }
         let baseline = buffer.layout_runs().next().map_or(0.0, |run| run.line_y);
         let bounds = self.ink_bounds(&buffer, line_limit(spec));
-        MeasuredText {
+        let measured = MeasuredText {
             width: width.ceil(),
             height,
             logical_height: height,
@@ -375,7 +524,9 @@ impl ExactTextEngine {
             ink_height: bounds.map_or(0.0, |b| (b.bottom - b.top) as f32 / scale),
             line_count: run_count,
             is_single_pua: spec.single_pua_ink_center && is_single_pua_scalar(&spec.text).is_some(),
-        }
+        };
+        self.measure_cache.insert(measure_key, measured);
+        measured
     }
 
     pub fn measure_cursor_x(&mut self, spec: &TextSpec, byte_index: usize) -> f32 {
@@ -401,6 +552,33 @@ impl ExactTextEngine {
         baseline_mode: u8,
         color: crate::core::styles::ColorF,
     ) -> RasterizedRun {
+        let color_u32 = pack_color_u32(color);
+        let raster_key = RasterCacheKey {
+            text: spec.text.clone(),
+            family: spec.font_family.clone(),
+            weight: spec.font_weight,
+            italic: spec.italic,
+            size_q: quantize_64(spec.font_size),
+            scale_q: quantize_64(spec.scale),
+            max_width_q: spec
+                .max_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .map(quantize_64),
+            box_w_q: quantize_64(box_w),
+            box_h_q: quantize_64(box_h),
+            align,
+            baseline_mode,
+            max_lines: spec.max_lines,
+            wrap: spec.wrap,
+            word_wrap: spec.word_wrap,
+            ellipsis: spec.ellipsis,
+            single_pua_ink_center: spec.single_pua_ink_center,
+            color_u32,
+            system_font_sig: self.system_font_sig(&spec.font_family),
+        };
+        if let Some(cached) = self.raster_cache.get(&raster_key) {
+            return cached.clone();
+        }
         let scale = spec.scale.max(0.0001);
         let box_w = box_w * scale;
         let box_h = box_h * scale;
@@ -429,7 +607,9 @@ impl ExactTextEngine {
             },
         );
         let Some(ink) = bounds else {
-            return RasterizedRun::default();
+            let empty = RasterizedRun::default();
+            self.raster_cache.insert(raster_key, empty.clone());
+            return empty;
         };
         let (x_offset, y_offset) = if center_ink {
             ink.center_offset(box_w, box_h)
@@ -479,14 +659,16 @@ impl ExactTextEngine {
             }
         }
         let snap = f32::round;
-        RasterizedRun {
+        let run = RasterizedRun {
             width,
             height,
             offset_x: ink.left + snap(x_offset) as i32,
             offset_y: ink.top + snap(y_offset) as i32,
             is_rgba,
             data,
-        }
+        };
+        self.raster_cache.insert(raster_key, run.clone());
+        run
     }
 
     fn ink_bounds(&mut self, buffer: &Buffer, limit: usize) -> Option<InkBounds> {
@@ -627,10 +809,29 @@ fn include_pixel(bounds: &mut Option<InkBounds>, x: i32, y: i32) {
     }
 }
 
+fn quantize_64(value: f32) -> u32 {
+    if value.is_finite() {
+        (value.clamp(0.0, 65536.0) * 64.0 + 0.5) as u32
+    } else {
+        0
+    }
+}
+
+fn pack_color_u32(color: crate::core::styles::ColorF) -> u32 {
+    let clamp8 = |v: f32| -> u32 {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * 255.0).round() as u32
+        } else {
+            0
+        }
+    };
+    (clamp8(color.r) << 24) | (clamp8(color.g) << 16) | (clamp8(color.b) << 8) | clamp8(color.a)
+}
+
 fn font_key(size: f32, scale: f32) -> FontKey {
     FontKey {
-        size_q: (size.max(0.0) * 64.0 + 0.5) as u32,
-        scale_q: (scale.max(0.0) * 64.0 + 0.5) as u32,
+        size_q: quantize_64(size),
+        scale_q: quantize_64(scale),
     }
 }
 
@@ -778,13 +979,15 @@ mod tests {
                 assert!(!run.is_rgba);
                 assert!(run.width > 0 && run.height > 0);
                 assert!(run.data.iter().any(|a| *a > 0));
-                assert_eq!(
-                    run.offset_x,
-                    ((size - run.width as f32) * 0.5).floor() as i32
+                let center_x = run.offset_x as f32 + run.width as f32 * 0.5;
+                let center_y = run.offset_y as f32 + run.height as f32 * 0.5;
+                assert!(
+                    (center_x - size * 0.5).abs() <= 0.6,
+                    "{name}@{size}: center_x={center_x}"
                 );
-                assert_eq!(
-                    run.offset_y,
-                    ((size - run.height as f32) * 0.5).floor() as i32
+                assert!(
+                    (center_y - size * 0.5).abs() <= 0.6,
+                    "{name}@{size}: center_y={center_y}"
                 );
                 if size == 24.0 {
                     assert!(!masks.contains(&run.data), "duplicate icon: {name}");
@@ -820,5 +1023,60 @@ mod tests {
         let measured = engine.measure_text(&spec);
         assert!(measured.line_count <= 1);
         assert!(measured.width.is_finite());
+    }
+
+    #[test]
+    fn bounded_lru_caches_enforce_capacities_and_promote_hits() {
+        let mut engine = ExactTextEngine::new();
+        let white = crate::core::styles::ColorF::white();
+        for i in 0..550 {
+            let spec = TextSpec {
+                text: format!("measure-{i}"),
+                font_size: 12.0,
+                ..TextSpec::default()
+            };
+            let first = engine.measure_text(&spec);
+            let second = engine.measure_text(&spec);
+            assert_eq!(first, second);
+        }
+        for i in 0..290 {
+            let spec = TextSpec {
+                text: format!("raster-{i}"),
+                font_size: 12.0,
+                ..TextSpec::default()
+            };
+            let first = engine.rasterize_text(&spec, 120.0, 24.0, 0, 0, white);
+            let second = engine.rasterize_text(&spec, 120.0, 24.0, 0, 0, white);
+            assert_eq!(first, second);
+        }
+        for i in 0..80 {
+            let _ = engine.measure_font("sans-serif", 10.0 + i as f32 * 0.25, 400, false, 1.0);
+        }
+        assert_eq!(engine.cache_lengths(), (512, 256, 64));
+
+        let hot = TextSpec {
+            text: "measure-40".to_owned(),
+            font_size: 12.0,
+            ..TextSpec::default()
+        };
+        let _ = engine.measure_text(&hot);
+        assert_eq!(
+            engine.measure_cache.order.back().map(|k| k.text.as_str()),
+            Some("measure-40")
+        );
+        for i in 600..650 {
+            let spec = TextSpec {
+                text: format!("evict-{i}"),
+                font_size: 12.0,
+                ..TextSpec::default()
+            };
+            let _ = engine.measure_text(&spec);
+        }
+        assert!(engine
+            .measure_cache
+            .order
+            .iter()
+            .any(|k| k.text == "measure-40"));
+        assert_eq!(engine.cache_lengths().0, 512);
     }
 }

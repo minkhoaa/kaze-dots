@@ -553,3 +553,65 @@ impl NotificationManager {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notification_history_store::HistoryStore;
+    use kaze_security::{initialize_security_primitives, SecureKey};
+
+    #[test]
+    fn inline_reply_dnd_bypass_pause_resume_and_history_store() -> std::io::Result<()> {
+        assert!(initialize_security_primitives());
+        let mut manager = NotificationManager::default();
+        manager.set_dnd(true);
+        manager.set_filters(vec![FilterRule {
+            name: "chat".into(),
+            match_token: "chatapp".into(),
+            bypass_dnd: true,
+            ..Default::default()
+        }]);
+        let now = Instant::now();
+        let id = manager.adopt_external(
+            0,
+            NotificationRequest {
+                app_name: "ChatApp".into(),
+                summary: "Bob".into(),
+                body: "Hi".into(),
+                sender: ":1.5".into(),
+                timeout: 5000,
+                actions: vec!["inline-reply".into(), "Reply".into()],
+                ..Default::default()
+            },
+            now,
+            1000,
+        );
+        let events = manager.take_events();
+        assert!(events.contains(&NotificationEvent::Added(id)));
+        let remaining = manager
+            .pause_expiry(id, now + Duration::from_secs(2))
+            .expect("remaining");
+        assert_eq!(remaining, Duration::from_secs(3));
+        manager.expire(now + Duration::from_secs(10));
+        assert_eq!(manager.all().len(), 1);
+        manager.resume_expiry(id, now + Duration::from_secs(10), remaining);
+        assert!(!manager.invoke_reply(id, "   ", "", true));
+        assert!(manager.invoke_reply(id, "Hello", "tok", true));
+        let events = manager.take_events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NotificationEvent::Reply { id: eid, text, token, .. }
+                if *eid == id && text == "Hello" && token == "tok"
+        )));
+        assert!(manager.all().is_empty());
+
+        let dir = tempfile::tempdir()?;
+        let store = HistoryStore::new(dir.path().join("history.enc"))?;
+        let key = SecureKey::from_bytes(&[7; 32]).expect("key");
+        store.save(manager.history(), &key)?;
+        let loaded = store.load(&key)?;
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].notification.data.summary, "Bob");
+        Ok(())
+    }
+}

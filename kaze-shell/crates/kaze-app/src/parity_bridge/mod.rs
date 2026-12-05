@@ -1,8 +1,8 @@
 #![deny(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
 
+use kaze_config::color_spec::{ColorRole as CfgColorRole, ColorSpec};
 use kaze_config::config_types::{
     detached_panel_background_opacity_for_transparency_mode,
     panel_card_opacity_for_transparency_mode, ControlCenterSidebarMode,
@@ -11,52 +11,34 @@ use kaze_config::config_types::{
 };
 use kaze_config::schema::ranges::CONTROL_CENTER_WIDTH;
 use kaze_config::Config;
-use kaze_render::core::styles::{ShadowDirection, ShadowStyle};
-use kaze_render::Scene;
+use kaze_render::core::styles::{ColorF, Mat3, ShadowDirection, ShadowStyle, SurfaceShadowBleed};
+use kaze_render::{PaintOp, Scene};
+use kaze_shell_bar::screen_position::screen_position_anchor;
 use kaze_shell_panels::control_center::ControlCenterTab;
 use kaze_shell_panels::parity_extras::{
-    self, CalendarState, ClipboardState, ExtraStyle, OsdState, ParitySurface, SwitcherState,
-    ToastState, WallpaperState,
+    self, CalendarState, ClipboardState, ExtraStyle, OsdConfig as ParityOsdConfig, OsdState,
+    ParitySurface, SwitcherState, ToastState, WallpaperState,
 };
 use kaze_shell_panels::parity_panels::{
-    render_control_center as render_control_center_parity,
+    launcher_layout_metrics, render_control_center as render_control_center_parity,
     render_launcher as render_launcher_parity, ControlCenterRenderConfig, ControlCenterRenderState,
-    LauncherLayout, LauncherRenderConfig, LauncherRenderState, PanelRenderStyle, SearchPosition,
-    SidebarMode,
+    LauncherLayout, LauncherLayoutMetrics, LauncherRenderConfig, LauncherRenderState,
+    PanelRenderStyle, SearchPosition, SidebarMode,
 };
 use kaze_shell_session::parity_session::{
     self, Countdown, DialogParity, LockscreenParity, PolkitParity, SessionParity, SettingsParity,
 };
 use kaze_shell_wayland::Anchor;
-use kaze_ui::kit_layout::RuntimeStyle;
-use kaze_ui::{HitRegion, LayoutPreset, Palette, ThemeStyle, DEFAULT_UI_FONT_FAMILY};
-
-static ACTIVE_PRESET: AtomicU8 = AtomicU8::new(0);
-
-pub fn set_active_preset(preset: LayoutPreset) {
-    let code = match preset {
-        LayoutPreset::Island => 0,
-        LayoutPreset::Zentui => 1,
-        LayoutPreset::Swiss => 2,
-        LayoutPreset::Ghost => 3,
-    };
-    ACTIVE_PRESET.store(code, Ordering::Relaxed);
-}
-
-pub fn active_preset() -> LayoutPreset {
-    match ACTIVE_PRESET.load(Ordering::Relaxed) {
-        1 => LayoutPreset::Zentui,
-        2 => LayoutPreset::Swiss,
-        3 => LayoutPreset::Ghost,
-        _ => LayoutPreset::Island,
-    }
-}
+use kaze_ui::kit_controls::ControlPalette;
+use kaze_ui::kit_layout::{ColorRole as UiColorRole, RuntimeStyle, Style};
+use kaze_ui::{HitRegion, Palette, ThemeStyle};
 
 pub struct RenderedPanel {
     pub width: u32,
     pub height: u32,
     pub anchor: Anchor,
     pub margins: (i32, i32, i32, i32),
+    pub input_rect: Option<(i32, i32, i32, i32)>,
     pub scene: Scene,
     pub hits: Vec<HitRegion>,
 }
@@ -68,6 +50,7 @@ impl RenderedPanel {
             height: scene.height,
             anchor,
             margins,
+            input_rect: None,
             scene,
             hits,
         }
@@ -108,15 +91,13 @@ pub struct SessionPanelState {
 
 fn panel_style(config: &Config) -> PanelRenderStyle {
     let shell = &config.shell;
-    let preset = active_preset();
     let mut runtime = RuntimeStyle::default();
-    runtime.preset = preset;
     runtime.set_corner_radius_scale(shell.corner_radius_scale);
     runtime.button_borders = shell.button_borders;
     runtime.input_borders = shell.input_borders;
     runtime.card_borders = shell.card_borders;
     runtime.popup_borders = shell.popup_borders && shell.panel.borders;
-    runtime.popup_shadows = false;
+    runtime.popup_shadows = shell.popup_shadows && shell.panel.shadow;
     runtime.close_buttons = shell.show_close_buttons;
     let direction = match shell.shadow.direction {
         ConfigShadowDirection::Center => ShadowDirection::Center,
@@ -131,37 +112,81 @@ fn panel_style(config: &Config) -> PanelRenderStyle {
     };
     let mode = shell.panel.transparency_mode;
     let background_opacity = detached_panel_background_opacity_for_transparency_mode(mode);
-    let font_family = if shell.font_family.trim().is_empty() {
-        DEFAULT_UI_FONT_FAMILY.to_owned()
-    } else {
-        shell.font_family.clone()
-    };
     PanelRenderStyle {
         runtime,
-        font_family,
+        font_family: shell.font_family.clone(),
         content_scale: config.accessibility.ui_scale,
         background_opacity,
         card_opacity: panel_card_opacity_for_transparency_mode(mode, background_opacity),
         shadow: ShadowStyle {
             direction,
-            alpha: 0.0,
+            alpha: shell.shadow.alpha,
         },
         ..PanelRenderStyle::default()
     }
 }
 
 fn detached_panel_style(config: &Config) -> PanelRenderStyle {
-    panel_style(config)
+    let mut style = panel_style(config);
+    style.runtime.popup_shadows = config.shell.panel.shadow;
+    style
+}
+
+fn reserve_transparent_bleed(
+    (mut scene, mut hits): ParitySurface,
+    bleed: SurfaceShadowBleed,
+) -> ParitySurface {
+    let x = bleed.left as f32;
+    let y = bleed.top as f32;
+    let offset = Mat3::translate(x, y);
+    scene.width += (bleed.left + bleed.right) as u32;
+    scene.height += (bleed.top + bleed.bottom) as u32;
+    if let Some(paint) = &mut scene.paint_scene {
+        paint.width = scene.width;
+        paint.height = scene.height;
+        for op in &mut paint.ops {
+            match op {
+                PaintOp::PushClip { rect, .. } | PaintOp::BlurRegion { rect, .. } => {
+                    rect.x += x;
+                    rect.y += y;
+                }
+                PaintOp::Rect { transform, .. }
+                | PaintOp::Text { transform, .. }
+                | PaintOp::Glyph { transform, .. }
+                | PaintOp::Image { transform, .. }
+                | PaintOp::Ring { transform, .. }
+                | PaintOp::Spinner { transform, .. } => *transform = offset.mul(*transform),
+                PaintOp::PopClip
+                | PaintOp::PushOpacity(_)
+                | PaintOp::PopOpacity
+                | PaintOp::SetBlend(_) => {}
+            }
+        }
+    }
+    for hit in &mut hits {
+        hit.rect.x += x;
+        hit.rect.y += y;
+    }
+    (scene, hits)
 }
 
 fn detached_panel(
     surface: ParitySurface,
-    _config: &Config,
-    _shadow: ShadowStyle,
+    config: &Config,
+    shadow: ShadowStyle,
     body_top: impl FnOnce(u32) -> i32,
 ) -> RenderedPanel {
-    let body_height = surface.0.height;
-    RenderedPanel::top(surface, body_top(body_height))
+    let bleed = SurfaceShadowBleed::compute(shadow, true, Style::POPUP_SHADOW_SAFETY_PAD);
+    let surface = if config.shell.panel.shadow {
+        surface
+    } else {
+        reserve_transparent_bleed(surface, bleed)
+    };
+    let body_width = surface.0.width - (bleed.left + bleed.right) as u32;
+    let body_height = surface.0.height - (bleed.top + bleed.bottom) as u32;
+    let mut panel = RenderedPanel::top(surface, body_top(body_height) - bleed.top);
+    panel.input_rect = Some((bleed.left, bleed.top, body_width as i32, body_height as i32));
+    panel
 }
 
 fn extra_style(style: PanelRenderStyle) -> ExtraStyle {
@@ -219,6 +244,16 @@ fn launcher_render_config(config: &Config, categories: &[String]) -> LauncherRen
     }
 }
 
+pub fn launcher_metrics_for(
+    config: &Config,
+    categories: &[String],
+    section: usize,
+    result_count: usize,
+) -> LauncherLayoutMetrics {
+    let render_config = launcher_render_config(config, categories);
+    launcher_layout_metrics(&render_config, section, result_count)
+}
+
 pub fn render_launcher_panel_parity(
     config: &Config,
     style: &ThemeStyle,
@@ -241,30 +276,25 @@ pub fn render_control_center_panel_parity(
     metadata: ControlCenterMetadata<'_>,
 ) -> RenderedPanel {
     let control_center = &config.control_center;
-    let (sidebar, default_w) = match control_center.sidebar_mode {
-        ControlCenterSidebarMode::Compact => (SidebarMode::Compact, 504.0f32),
-        ControlCenterSidebarMode::Full => (SidebarMode::Full, 600.0f32),
-        ControlCenterSidebarMode::None => (SidebarMode::None, 456.0f32),
+    let (sidebar, width_factor) = match control_center.sidebar_mode {
+        ControlCenterSidebarMode::Compact => (SidebarMode::Compact, 0.85),
+        ControlCenterSidebarMode::Full => (SidebarMode::Full, 1.0),
+        ControlCenterSidebarMode::None => (SidebarMode::None, 0.75),
     };
-    let width = if control_center.width == 480 || control_center.width == 600 {
-        default_w
-    } else {
-        f64::from(control_center.width).clamp(
-            CONTROL_CENTER_WIDTH.min.unwrap_or(f64::MIN),
-            CONTROL_CENTER_WIDTH.max.unwrap_or(f64::MAX),
-        ) as f32
-    };
+    let width = f64::from(control_center.width).clamp(
+        CONTROL_CENTER_WIDTH.min.unwrap_or(f64::MIN),
+        CONTROL_CENTER_WIDTH.max.unwrap_or(f64::MAX),
+    ) as f32;
     let render_config = ControlCenterRenderConfig {
-        width,
-        height: 560.0,
+        width: width * width_factor,
         sidebar,
         hidden_tabs: control_center
             .hidden_tabs
             .iter()
             .filter_map(|tab| ControlCenterTab::parse(tab.trim()))
             .collect(),
-        shadow_enabled: false,
-        border_width: 1.0,
+        shadow_enabled: config.shell.panel.shadow,
+        border_width: config.shell.panel.border_width,
         wallpaper_path: metadata.wallpaper_path.map(Path::to_path_buf),
         avatar_path: avatar_path(config),
         username: std::env::var("USER").unwrap_or_default(),
@@ -421,8 +451,222 @@ pub fn render_dialog_panel_parity(style: &ThemeStyle, state: &DialogParity<'_>) 
     RenderedPanel::new(surface, Anchor::empty(), (0, 0, 0, 0))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn render_color_picker_panel_parity(
+    style: &ThemeStyle,
+    color: kaze_render::core::styles::ColorF,
+    hue: f32,
+    saturation: f32,
+    value: f32,
+    hex_text: Option<&str>,
+    hex_focused: bool,
+) -> RenderedPanel {
+    let surface = parity_session::render_color_picker_parity(
+        color,
+        hue,
+        saturation,
+        value,
+        hex_text,
+        hex_focused,
+        &Palette::from_theme_style(style),
+    );
+    RenderedPanel::new(surface, Anchor::empty(), (0, 0, 0, 0))
+}
+
 pub fn render_lockscreen_scene_parity(style: &ThemeStyle, state: &LockscreenParity<'_>) -> Scene {
     parity_session::render_lockscreen_parity(state, &Palette::from_theme_style(style)).0
+}
+
+pub fn resolve_color_spec_f(spec: &ColorSpec, style: &ThemeStyle) -> ColorF {
+    let palette = Palette::from_theme_style(style);
+    match *spec {
+        ColorSpec::Fixed([r, g, b, a]) => ColorF::rgba(
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            f32::from(a) / 255.0,
+        ),
+        ColorSpec::Role(role) => {
+            let ui_role = match role {
+                CfgColorRole::Primary => UiColorRole::Primary,
+                CfgColorRole::OnPrimary => UiColorRole::OnPrimary,
+                CfgColorRole::PrimaryContainer => UiColorRole::PrimaryContainer,
+                CfgColorRole::OnPrimaryContainer => UiColorRole::OnPrimaryContainer,
+                CfgColorRole::Secondary => UiColorRole::Secondary,
+                CfgColorRole::OnSecondary => UiColorRole::OnSecondary,
+                CfgColorRole::SecondaryContainer => UiColorRole::SecondaryContainer,
+                CfgColorRole::OnSecondaryContainer => UiColorRole::OnSecondaryContainer,
+                CfgColorRole::Tertiary => UiColorRole::Tertiary,
+                CfgColorRole::OnTertiary => UiColorRole::OnTertiary,
+                CfgColorRole::TertiaryContainer => UiColorRole::TertiaryContainer,
+                CfgColorRole::OnTertiaryContainer => UiColorRole::OnTertiaryContainer,
+                CfgColorRole::Error => UiColorRole::Error,
+                CfgColorRole::OnError => UiColorRole::OnError,
+                CfgColorRole::ErrorContainer => UiColorRole::ErrorContainer,
+                CfgColorRole::OnErrorContainer => UiColorRole::OnErrorContainer,
+                CfgColorRole::Surface => UiColorRole::Surface,
+                CfgColorRole::OnSurface => UiColorRole::OnSurface,
+                CfgColorRole::OnSurfaceVariant => UiColorRole::OnSurfaceVariant,
+                CfgColorRole::SurfaceContainerLow => UiColorRole::SurfaceContainerLow,
+                CfgColorRole::SurfaceContainer => UiColorRole::SurfaceContainer,
+                CfgColorRole::SurfaceContainerHigh => UiColorRole::SurfaceContainerHigh,
+                CfgColorRole::SurfaceContainerHighest => UiColorRole::SurfaceContainerHighest,
+                CfgColorRole::OutlineVariant => UiColorRole::OutlineVariant,
+                CfgColorRole::Shadow => UiColorRole::Shadow,
+                CfgColorRole::Scrim => UiColorRole::Scrim,
+                CfgColorRole::Hover => UiColorRole::Hover,
+                CfgColorRole::OnHover => UiColorRole::OnHover,
+            };
+            ControlPalette(&palette).color(ui_role)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_panel_anchor_and_margins(
+    panel_size: (u32, u32),
+    input_rect: Option<(i32, i32, i32, i32)>,
+    default_anchor: Anchor,
+    default_margins: (i32, i32, i32, i32),
+    monitor_size: (u32, u32),
+    bar_pos: &str,
+    bar_strip: i32,
+    anchor_xy: (Option<f32>, Option<f32>),
+    screen_position: &str,
+    open_near_click: bool,
+    is_dropdown: bool,
+) -> (Anchor, (i32, i32, i32, i32)) {
+    let (pw, ph) = (panel_size.0 as i32, panel_size.1 as i32);
+    let (mw, mh) = (monitor_size.0 as i32, monitor_size.1 as i32);
+    let (bleed_l, bleed_t, body_w, body_h) = input_rect.unwrap_or((0, 0, pw, ph));
+    let bleed_r = (pw - bleed_l - body_w).max(0);
+    let bleed_b = (ph - bleed_t - body_h).max(0);
+    let (anchor_x, anchor_y) = anchor_xy;
+
+    if !is_dropdown && !open_near_click {
+        let pos = screen_position.trim();
+        if !pos.is_empty() && pos != "auto" && pos != "center" {
+            let sp = screen_position_anchor(pos, 12);
+            let mut anchor = Anchor::from_bits_truncate(sp.anchor);
+            if anchor.is_empty() {
+                anchor = default_anchor;
+            }
+            let top = if sp.margin_top > 0 {
+                (sp.margin_top.max(bar_strip_for(bar_pos, "top", bar_strip)) - bleed_t).max(0)
+            } else {
+                0
+            };
+            let right = if sp.margin_right > 0 {
+                (sp.margin_right
+                    .max(bar_strip_for(bar_pos, "right", bar_strip))
+                    - bleed_r)
+                    .max(0)
+            } else {
+                0
+            };
+            let bottom = if sp.margin_bottom > 0 {
+                (sp.margin_bottom
+                    .max(bar_strip_for(bar_pos, "bottom", bar_strip))
+                    - bleed_b)
+                    .max(0)
+            } else {
+                0
+            };
+            let left = if sp.margin_left > 0 {
+                (sp.margin_left
+                    .max(bar_strip_for(bar_pos, "left", bar_strip))
+                    - bleed_l)
+                    .max(0)
+            } else {
+                0
+            };
+            return (anchor, (top, right, bottom, left));
+        }
+        return (default_anchor, default_margins);
+    }
+
+    if !is_dropdown && open_near_click {
+        if let (Some(ax), Some(ay)) = (anchor_x, anchor_y) {
+            let min_left = (8 - bleed_l).min((mw - pw - 8 + bleed_r).max(0));
+            let max_left = (mw - pw - 8 + bleed_r).max(min_left);
+            let left = (ax.round() as i32 - pw / 2).clamp(min_left, max_left);
+            let min_top = (bar_strip_for(bar_pos, "top", bar_strip) - bleed_t).max(8 - bleed_t);
+            let max_top = (mh - ph - 8 + bleed_b).max(min_top);
+            let top = (ay.round() as i32 - ph / 2).clamp(min_top, max_top);
+            return (Anchor::TOP | Anchor::LEFT, (top, 0, 0, left));
+        }
+    }
+
+    let pos = screen_position.trim();
+    if is_dropdown && !pos.is_empty() && pos != "auto" && anchor_x.is_none() && anchor_y.is_none() {
+        if pos == "center" {
+            return (Anchor::empty(), (0, 0, 0, 0));
+        }
+        let sp = screen_position_anchor(pos, 12);
+        let anchor = Anchor::from_bits_truncate(sp.anchor);
+        if !anchor.is_empty() {
+            return (
+                anchor,
+                (
+                    (sp.margin_top - bleed_t).max(0),
+                    (sp.margin_right - bleed_r).max(0),
+                    (sp.margin_bottom - bleed_b).max(0),
+                    (sp.margin_left - bleed_l).max(0),
+                ),
+            );
+        }
+    }
+
+    match bar_pos {
+        "bottom" => {
+            let bottom_margin = (bar_strip - bleed_b).max(0);
+            if let Some(ax) = anchor_x {
+                let min_left = 8 - bleed_l;
+                let max_left = (mw - pw - 8 + bleed_r).max(min_left);
+                let left = (ax.round() as i32 - pw / 2).clamp(min_left, max_left);
+                (Anchor::BOTTOM | Anchor::LEFT, (0, 0, bottom_margin, left))
+            } else {
+                (Anchor::BOTTOM, (0, 0, bottom_margin, 0))
+            }
+        }
+        "left" => {
+            let left_margin = (bar_strip - bleed_l).max(0);
+            let min_top = 8 - bleed_t;
+            let max_top = (mh - ph - 8 + bleed_b).max(min_top);
+            let top = anchor_y
+                .map(|ay| (ay.round() as i32 - ph / 2).clamp(min_top, max_top))
+                .unwrap_or_else(|| (24 - bleed_t).max(0));
+            (Anchor::TOP | Anchor::LEFT, (top, 0, 0, left_margin))
+        }
+        "right" => {
+            let right_margin = (bar_strip - bleed_r).max(0);
+            let min_top = 8 - bleed_t;
+            let max_top = (mh - ph - 8 + bleed_b).max(min_top);
+            let top = anchor_y
+                .map(|ay| (ay.round() as i32 - ph / 2).clamp(min_top, max_top))
+                .unwrap_or_else(|| (24 - bleed_t).max(0));
+            (Anchor::TOP | Anchor::RIGHT, (top, right_margin, 0, 0))
+        }
+        _ => {
+            let top_margin = (bar_strip - bleed_t).max(default_margins.0);
+            if let Some(ax) = anchor_x {
+                let min_left = 8 - bleed_l;
+                let max_left = (mw - pw - 8 + bleed_r).max(min_left);
+                let left = (ax.round() as i32 - pw / 2).clamp(min_left, max_left);
+                (Anchor::TOP | Anchor::LEFT, (top_margin, 0, 0, left))
+            } else {
+                (Anchor::TOP, (top_margin, 0, 0, 0))
+            }
+        }
+    }
+}
+
+fn bar_strip_for(bar_pos: &str, edge: &str, strip: i32) -> i32 {
+    if bar_pos == edge {
+        strip
+    } else {
+        0
+    }
 }
 
 pub fn render_osd_scene_parity(
@@ -430,10 +674,17 @@ pub fn render_osd_scene_parity(
     style: &ThemeStyle,
     state: &OsdState<'_>,
 ) -> (u32, u32, Scene) {
-    let (scene, _) = parity_extras::render_osd_parity(
+    let osd_cfg = ParityOsdConfig {
+        scale: config.osd.scale,
+        border: config.osd.border,
+        border_color: Some(resolve_color_spec_f(&config.osd.border_color, style)),
+        border_width: Some(config.osd.border_width),
+    };
+    let (scene, _) = parity_extras::render_osd_parity_configured(
         &Palette::from_theme_style(style),
         &extra_style(panel_style(config)),
         state,
+        &osd_cfg,
     );
     (scene.width, scene.height, scene)
 }
@@ -443,12 +694,21 @@ pub fn render_toast_scene_parity(
     style: &ThemeStyle,
     state: &ToastState<'_>,
 ) -> (u32, u32, Scene) {
-    let (scene, _) = parity_extras::render_toast_parity(
+    let (w, h, scene, _) = render_toast_scene_parity_with_hits(config, style, state);
+    (w, h, scene)
+}
+
+pub fn render_toast_scene_parity_with_hits(
+    config: &Config,
+    style: &ThemeStyle,
+    state: &ToastState<'_>,
+) -> (u32, u32, Scene, Vec<HitRegion>) {
+    let (scene, hits) = parity_extras::render_toast_parity(
         &Palette::from_theme_style(style),
         &extra_style(panel_style(config)),
         state,
     );
-    (scene.width, scene.height, scene)
+    (scene.width, scene.height, scene, hits)
 }
 
 #[cfg(test)]

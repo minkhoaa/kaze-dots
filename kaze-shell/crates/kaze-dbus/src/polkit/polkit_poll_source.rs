@@ -244,18 +244,39 @@ fn run(
         }
         (api.polkit_agent_session_initiate)(session.0);
     }
+    let mut pending_answer: Option<SecureBuffer> = None;
     while state.completed.is_none() && !state.failed {
+        if state.awaiting_answer {
+            if let Some(secret) = pending_answer.take() {
+                if !secret.bytes().contains(&0) {
+                    state.awaiting_answer = false;
+                    let mut terminated = SecureBuffer::new(secret.len().saturating_add(1));
+                    terminated.bytes_mut()[..secret.len()].copy_from_slice(secret.bytes());
+                    unsafe {
+                        (api.polkit_agent_session_response)(
+                            session.0,
+                            terminated.bytes().as_ptr().cast(),
+                        )
+                    };
+                    continue;
+                }
+            }
+        }
         match answers.try_recv() {
-            Ok(Some(secret)) if state.awaiting_answer && !secret.bytes().contains(&0) => {
-                state.awaiting_answer = false;
-                let mut terminated = SecureBuffer::new(secret.len().saturating_add(1));
-                terminated.bytes_mut()[..secret.len()].copy_from_slice(secret.bytes());
-                unsafe {
-                    (api.polkit_agent_session_response)(
-                        session.0,
-                        terminated.bytes().as_ptr().cast(),
-                    )
-                };
+            Ok(Some(secret)) if !secret.bytes().contains(&0) => {
+                if state.awaiting_answer {
+                    state.awaiting_answer = false;
+                    let mut terminated = SecureBuffer::new(secret.len().saturating_add(1));
+                    terminated.bytes_mut()[..secret.len()].copy_from_slice(secret.bytes());
+                    unsafe {
+                        (api.polkit_agent_session_response)(
+                            session.0,
+                            terminated.bytes().as_ptr().cast(),
+                        )
+                    };
+                } else {
+                    pending_answer = Some(secret);
+                }
             }
             Ok(Some(_)) => (),
             Ok(None) | Err(std_mpsc::TryRecvError::Disconnected) => break,

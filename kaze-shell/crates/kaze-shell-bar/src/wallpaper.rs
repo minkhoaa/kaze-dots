@@ -1,10 +1,14 @@
-use std::sync::Mutex;
-use std::time::SystemTime;
-
-use image::{ImageDecoder, ImageReader, RgbaImage};
+use image::RgbaImage;
+use kaze_config::color_spec::{ColorRole as CfgColorRole, ColorSpec};
+use kaze_config::config_types::{WallpaperConfig, WallpaperFillMode as CfgFillMode};
 use kaze_render::core::styles::{ColorF, FillStyle, ImageFitMode, ImageStyle, Mat3, RectStyle};
 use kaze_render::core::Texture;
-use kaze_render::{Color, PaintOp, PaintScene, Rect, Scene};
+use kaze_render::{
+    load_processed_image_async, load_scaled_image_texture, Color, PaintOp, PaintScene, Rect, Scene,
+};
+use kaze_ui::kit_controls::ControlPalette;
+use kaze_ui::kit_layout::{ColorRole as UiRole, Palette};
+use kaze_ui::ThemeStyle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WallpaperFillMode {
@@ -13,19 +17,163 @@ pub enum WallpaperFillMode {
     Center,
     Stretch,
     Tile,
+    Span,
 }
 
-#[derive(PartialEq)]
-struct TextureKey {
-    path: String,
-    size: (u32, u32),
-    mode: WallpaperFillMode,
-    letterbox: Option<Color>,
-    modified: SystemTime,
-    bytes: u64,
+impl WallpaperFillMode {
+    pub fn from_str_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fit" => Self::Fit,
+            "stretch" => Self::Stretch,
+            "center" => Self::Center,
+            "tile" | "repeat" => Self::Tile,
+            "span" => Self::Span,
+            _ => Self::Fill,
+        }
+    }
 }
 
-static WALLPAPER_TEXTURE: Mutex<Vec<(TextureKey, Texture)>> = Mutex::new(Vec::new());
+impl From<CfgFillMode> for WallpaperFillMode {
+    fn from(mode: CfgFillMode) -> Self {
+        match mode {
+            CfgFillMode::Center => Self::Center,
+            CfgFillMode::Crop => Self::Fill,
+            CfgFillMode::Fit => Self::Fit,
+            CfgFillMode::Stretch => Self::Stretch,
+            CfgFillMode::Repeat => Self::Tile,
+            CfgFillMode::Span => Self::Span,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WallpaperSpanParams {
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub monitor_width: f64,
+    pub monitor_height: f64,
+    pub total_width: f64,
+    pub total_height: f64,
+}
+
+pub fn compute_wallpaper_span_params(
+    outputs: &[OutputRect],
+    target_index: usize,
+) -> Option<WallpaperSpanParams> {
+    let target = outputs.get(target_index)?;
+    if target.width == 0 || target.height == 0 {
+        return None;
+    }
+    let mut have_bounds = false;
+    let mut min_x = 0_i32;
+    let mut min_y = 0_i32;
+    let mut max_x = 0_i32;
+    let mut max_y = 0_i32;
+    for output in outputs {
+        if output.width == 0 || output.height == 0 {
+            continue;
+        }
+        let left = output.x;
+        let top = output.y;
+        let right = output.x.saturating_add(output.width as i32);
+        let bottom = output.y.saturating_add(output.height as i32);
+        if !have_bounds {
+            min_x = left;
+            min_y = top;
+            max_x = right;
+            max_y = bottom;
+            have_bounds = true;
+        } else {
+            min_x = min_x.min(left);
+            min_y = min_y.min(top);
+            max_x = max_x.max(right);
+            max_y = max_y.max(bottom);
+        }
+    }
+    if !have_bounds {
+        return None;
+    }
+    let total_width = f64::from((max_x - min_x).max(1));
+    let total_height = f64::from((max_y - min_y).max(1));
+    Some(WallpaperSpanParams {
+        offset_x: f64::from(target.x - min_x),
+        offset_y: f64::from(target.y - min_y),
+        monitor_width: f64::from(target.width),
+        monitor_height: f64::from(target.height),
+        total_width,
+        total_height,
+    })
+}
+
+pub fn wallpaper_transition_duration_ms(config: &WallpaperConfig, animation_speed: f32) -> f32 {
+    if config.transitions.is_empty() {
+        return 0.0;
+    }
+    config.transition_duration_ms.max(0.0) / animation_speed.max(0.1)
+}
+
+pub fn resolve_fill_color(spec: Option<&ColorSpec>, style: &ThemeStyle) -> Color {
+    let fallback = Color::rgba(
+        (style.surface.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (style.surface.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (style.surface.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        255,
+    );
+    let Some(spec) = spec else {
+        return fallback;
+    };
+    let palette = Palette::from_theme_style(style);
+    let cf = match *spec {
+        ColorSpec::Fixed([r, g, b, a]) => return Color::rgba(r, g, b, a),
+        ColorSpec::Role(role) => {
+            let ui_role = match role {
+                CfgColorRole::Primary => UiRole::Primary,
+                CfgColorRole::OnPrimary => UiRole::OnPrimary,
+                CfgColorRole::PrimaryContainer => UiRole::PrimaryContainer,
+                CfgColorRole::OnPrimaryContainer => UiRole::OnPrimaryContainer,
+                CfgColorRole::Secondary => UiRole::Secondary,
+                CfgColorRole::OnSecondary => UiRole::OnSecondary,
+                CfgColorRole::SecondaryContainer => UiRole::SecondaryContainer,
+                CfgColorRole::OnSecondaryContainer => UiRole::OnSecondaryContainer,
+                CfgColorRole::Tertiary => UiRole::Tertiary,
+                CfgColorRole::OnTertiary => UiRole::OnTertiary,
+                CfgColorRole::TertiaryContainer => UiRole::TertiaryContainer,
+                CfgColorRole::OnTertiaryContainer => UiRole::OnTertiaryContainer,
+                CfgColorRole::Error => UiRole::Error,
+                CfgColorRole::OnError => UiRole::OnError,
+                CfgColorRole::ErrorContainer => UiRole::ErrorContainer,
+                CfgColorRole::OnErrorContainer => UiRole::OnErrorContainer,
+                CfgColorRole::Surface => UiRole::Surface,
+                CfgColorRole::OnSurface => UiRole::OnSurface,
+                CfgColorRole::OnSurfaceVariant => UiRole::OnSurfaceVariant,
+                CfgColorRole::SurfaceContainerLow => UiRole::SurfaceContainerLow,
+                CfgColorRole::SurfaceContainer => UiRole::SurfaceContainer,
+                CfgColorRole::SurfaceContainerHigh => UiRole::SurfaceContainerHigh,
+                CfgColorRole::SurfaceContainerHighest => UiRole::SurfaceContainerHighest,
+                CfgColorRole::OutlineVariant => UiRole::OutlineVariant,
+                CfgColorRole::Shadow => UiRole::Shadow,
+                CfgColorRole::Scrim => UiRole::Scrim,
+                CfgColorRole::Hover => UiRole::Hover,
+                CfgColorRole::OnHover => UiRole::OnHover,
+            };
+            ControlPalette(&palette).color(ui_role)
+        }
+    };
+    Color::rgba(
+        (cf.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (cf.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (cf.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (cf.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
 
 pub fn wallpaper_scene(
     width: u32,
@@ -34,9 +182,125 @@ pub fn wallpaper_scene(
     mode: WallpaperFillMode,
     fallback: Color,
 ) -> Scene {
+    wallpaper_scene_with_span(width, height, path, mode, fallback, None)
+}
+
+pub fn wallpaper_scene_with_span(
+    width: u32,
+    height: u32,
+    path: Option<&str>,
+    mode: WallpaperFillMode,
+    fallback: Color,
+    span: Option<WallpaperSpanParams>,
+) -> Scene {
+    wallpaper_scene_status(width, height, path, mode, fallback, span).0
+}
+
+pub fn wallpaper_scene_status(
+    width: u32,
+    height: u32,
+    path: Option<&str>,
+    mode: WallpaperFillMode,
+    fallback: Color,
+    span: Option<WallpaperSpanParams>,
+) -> (Scene, bool) {
     let size = (width.max(1), height.max(1));
-    let texture = path.and_then(|path| wallpaper_texture(path, size, mode, fallback));
-    Scene::from_paint_scene(wallpaper_paint(size, texture, fallback))
+    if let Some(solid) = path.and_then(parse_solid_color) {
+        return (
+            Scene::from_paint_scene(wallpaper_paint(size, None, solid)),
+            false,
+        );
+    }
+    let texture = path.and_then(|p| wallpaper_texture(p, size, mode, fallback, span));
+    let pending = path.is_some_and(|p| {
+        let trimmed = p.trim();
+        !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() && texture.is_none()
+    });
+    (
+        Scene::from_paint_scene(wallpaper_paint(size, texture, fallback)),
+        pending,
+    )
+}
+
+pub fn is_solid_color_spec(spec: &str) -> bool {
+    parse_solid_color(spec).is_some()
+}
+
+pub fn parse_solid_color(spec: &str) -> Option<Color> {
+    let hex = spec
+        .trim()
+        .strip_prefix("color:")?
+        .trim()
+        .trim_start_matches('#');
+    match hex.len() {
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(Color::rgba(r, g, b, a))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(Color::rgba(r, g, b, 255))
+        }
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some(Color::rgba(r, g, b, 255))
+        }
+        _ => None,
+    }
+}
+
+fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+fn wallpaper_process_tag(
+    mode: WallpaperFillMode,
+    fallback: Color,
+    span: Option<WallpaperSpanParams>,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mode_byte = match mode {
+        WallpaperFillMode::Fill => 1,
+        WallpaperFillMode::Fit => 2,
+        WallpaperFillMode::Center => 3,
+        WallpaperFillMode::Stretch => 4,
+        WallpaperFillMode::Tile => 5,
+        WallpaperFillMode::Span => 6,
+    };
+    hash = fnv1a_extend(hash, &[mode_byte]);
+    if matches!(mode, WallpaperFillMode::Center | WallpaperFillMode::Fit) {
+        hash = fnv1a_extend(hash, &[fallback.r, fallback.g, fallback.b, fallback.a]);
+    }
+    if let Some(span) = span.filter(|_| mode == WallpaperFillMode::Span) {
+        for val in [
+            span.offset_x,
+            span.offset_y,
+            span.monitor_width,
+            span.monitor_height,
+            span.total_width,
+            span.total_height,
+        ] {
+            hash = fnv1a_extend(hash, &val.to_bits().to_le_bytes());
+        }
+    }
+    hash
+}
+
+fn is_svg_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
 }
 
 fn wallpaper_texture(
@@ -44,50 +308,23 @@ fn wallpaper_texture(
     size: (u32, u32),
     mode: WallpaperFillMode,
     fallback: Color,
+    span: Option<WallpaperSpanParams>,
 ) -> Option<Texture> {
-    let meta = std::fs::metadata(path).ok()?;
-    let key = meta.modified().ok().map(|modified| TextureKey {
-        path: path.to_owned(),
-        size,
-        mode,
-        letterbox: matches!(mode, WallpaperFillMode::Center | WallpaperFillMode::Fit)
-            .then_some(fallback),
-        modified,
-        bytes: meta.len(),
-    });
-    if let Some(texture) = key.as_ref().and_then(|lookup| {
-        let mut cache = WALLPAPER_TEXTURE.lock().ok()?;
-        let pos = cache
-            .iter()
-            .position(|(cached_key, _)| cached_key == lookup)?;
-        let entry = cache.remove(pos);
-        let tex = entry.1.clone();
-        cache.push(entry);
-        Some(tex)
-    }) {
-        return Some(texture);
+    if is_svg_path(path) {
+        return load_scaled_image_texture(path, size.0, size.1);
     }
-
-    let mut decoder = ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .into_decoder()
-        .ok()?;
-    let orientation = decoder.orientation().ok();
-    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
-    if let Some(orientation) = orientation {
-        image.apply_orientation(orientation);
-    }
-    let texture = sample_wallpaper(&image.into_rgba8(), size, mode, fallback)?;
-    if let (Some(key), Ok(mut cache)) = (key, WALLPAPER_TEXTURE.lock()) {
-        cache.retain(|(cached_key, _)| cached_key != &key);
-        if cache.len() >= 8 {
-            cache.remove(0);
-        }
-        cache.push((key, texture.clone()));
-    }
-    Some(texture)
+    let tag = wallpaper_process_tag(mode, fallback, span);
+    load_processed_image_async(path, tag, size.0, size.1, move |source| {
+        sample_wallpaper_raw(
+            &source.pixels,
+            source.width,
+            source.height,
+            size,
+            mode,
+            fallback,
+            span,
+        )
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -106,7 +343,7 @@ fn axis_taps(
     let extent = f64::from(source);
     let screen_size = f64::from(screen);
     let (step, offset) = match mode {
-        WallpaperFillMode::Fill => {
+        WallpaperFillMode::Fill | WallpaperFillMode::Span => {
             let step = 1.0 / scale;
             let crop = (extent - screen_size * step) * 0.5;
             let offset = if step >= 1.0 && step.fract() == 0.0 {
@@ -145,32 +382,133 @@ fn axis_taps(
         .collect()
 }
 
-fn sample_wallpaper(
+fn span_axis_taps(
+    screen: u32,
+    source: u32,
+    scale: f64,
+    total_extent: f64,
+    offset: f64,
+    monitor_extent: f64,
+) -> Vec<Option<LinearTap>> {
+    let extent = f64::from(source);
+    let step = 1.0 / scale;
+    let crop = (extent - total_extent * step) * 0.5;
+    let logical_per_px = monitor_extent / f64::from(screen.max(1));
+    (0..screen)
+        .map(|i| {
+            let virtual_pos = offset + (f64::from(i) + 0.5) * logical_per_px;
+            let center = virtual_pos * step + crop;
+            let position = (center - 0.5).clamp(0.0, extent - 1.0);
+            let first = position.floor() as usize;
+            Some(LinearTap {
+                first,
+                second: (first + 1).min(source as usize - 1),
+                fraction: position - first as f64,
+            })
+        })
+        .collect()
+}
+
+pub fn sample_wallpaper(
     image: &RgbaImage,
-    (width, height): (u32, u32),
+    size: (u32, u32),
     mode: WallpaperFillMode,
     fallback: Color,
 ) -> Option<Texture> {
     let (sw, sh) = image.dimensions();
+    sample_wallpaper_raw(image.as_raw(), sw, sh, size, mode, fallback, None)
+}
+
+pub fn sample_wallpaper_span(
+    image: &RgbaImage,
+    size: (u32, u32),
+    span: WallpaperSpanParams,
+    fallback: Color,
+) -> Option<Texture> {
+    let (sw, sh) = image.dimensions();
+    sample_wallpaper_raw(
+        image.as_raw(),
+        sw,
+        sh,
+        size,
+        WallpaperFillMode::Span,
+        fallback,
+        Some(span),
+    )
+}
+
+fn sample_wallpaper_raw(
+    source: &[u8],
+    sw: u32,
+    sh: u32,
+    (width, height): (u32, u32),
+    mode: WallpaperFillMode,
+    fallback: Color,
+    span: Option<WallpaperSpanParams>,
+) -> Option<Texture> {
     if sw == 0 || sh == 0 || width == 0 || height == 0 {
         return None;
     }
-    let x_scale = f64::from(width) / f64::from(sw);
-    let y_scale = f64::from(height) / f64::from(sh);
-    let scale = match mode {
-        WallpaperFillMode::Fill => x_scale.max(y_scale),
-        WallpaperFillMode::Fit => x_scale.min(y_scale),
-        _ => 1.0,
+    let expected_len = (sw as usize).checked_mul(sh as usize)?.checked_mul(4)?;
+    if source.len() < expected_len {
+        return None;
+    }
+    let (xs, ys) = if mode == WallpaperFillMode::Span {
+        if let Some(span) = span.filter(|s| {
+            s.total_width > 0.0
+                && s.total_height > 0.0
+                && s.monitor_width > 0.0
+                && s.monitor_height > 0.0
+        }) {
+            let x_scale = span.total_width / f64::from(sw);
+            let y_scale = span.total_height / f64::from(sh);
+            let scale = x_scale.max(y_scale);
+            (
+                span_axis_taps(
+                    width,
+                    sw,
+                    scale,
+                    span.total_width,
+                    span.offset_x,
+                    span.monitor_width,
+                ),
+                span_axis_taps(
+                    height,
+                    sh,
+                    scale,
+                    span.total_height,
+                    span.offset_y,
+                    span.monitor_height,
+                ),
+            )
+        } else {
+            let x_scale = f64::from(width) / f64::from(sw);
+            let y_scale = f64::from(height) / f64::from(sh);
+            let scale = x_scale.max(y_scale);
+            (
+                axis_taps(width, sw, scale, WallpaperFillMode::Fill),
+                axis_taps(height, sh, scale, WallpaperFillMode::Fill),
+            )
+        }
+    } else {
+        let x_scale = f64::from(width) / f64::from(sw);
+        let y_scale = f64::from(height) / f64::from(sh);
+        let scale = match mode {
+            WallpaperFillMode::Fill => x_scale.max(y_scale),
+            WallpaperFillMode::Fit => x_scale.min(y_scale),
+            _ => 1.0,
+        };
+        (
+            axis_taps(width, sw, scale, mode),
+            axis_taps(height, sh, scale, mode),
+        )
     };
-    let xs = axis_taps(width, sw, scale, mode);
-    let ys = axis_taps(height, sh, scale, mode);
     let len = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(len).ok()?;
     let stride = sw as usize * 4;
-    let source = image.as_raw();
     let fallback = [fallback.r, fallback.g, fallback.b, fallback.a];
     for y in ys {
         for &x in &xs {

@@ -478,3 +478,62 @@ fn draw_list_hit_test_prefers_topmost_region() {
     assert_eq!(list.hit_test(30.0, 6.0), Some("lower"));
     assert_eq!(list.hit_test(40.0, 6.0), None);
 }
+
+#[test]
+fn overlay_scrollbar_zero_overflow_clamped_drag_and_reduced_motion() {
+    use kaze_ui::kit_layout::{Axis, OverlayScrollbar, ScrollState, Style};
+
+    let viewport = Rect {
+        x: 10.0,
+        y: 20.0,
+        width: 200.0,
+        height: 120.0,
+    };
+    let mut no_overflow = ScrollState::default();
+    no_overflow.set_extents(120.0, 120.0);
+    assert!(!no_overflow.begin_drag(50.0));
+    let mut bar = OverlayScrollbar::default();
+    assert!(bar
+        .track_and_thumb_rects(viewport, 120.0, 0.0, Axis::Vertical, false, 1.0)
+        .is_none());
+    assert!(bar
+        .track_and_thumb_rects(viewport, 120.0 + 0.05, 0.0, Axis::Vertical, false, 1.0)
+        .is_none());
+
+    let geom = bar
+        .track_and_thumb_rects(viewport, 600.0, 100.0, Axis::Vertical, false, 1.0)
+        .expect("overflowing scrollbar");
+    let max_offset = 480.0;
+    bar.press_thumb_at(geom.thumb.y + 4.0, 100.0, geom, true);
+    assert_eq!(bar.drag_thumb_to(-10_000.0, max_offset, geom), Some(0.0));
+    assert_eq!(
+        bar.drag_thumb_to(10_000.0, max_offset, geom),
+        Some(max_offset)
+    );
+    bar.release_thumb(true);
+
+    let mut animated = OverlayScrollbar::default();
+    animated.set_hovered(true, false);
+    assert!(animated.animating());
+    assert_eq!(animated.expansion(), 0.0);
+    let rest_geom = animated
+        .track_and_thumb_rects(viewport, 600.0, 0.0, Axis::Vertical, false, 1.0)
+        .expect("rest geom");
+    assert_eq!(rest_geom.track.width, Style::SCROLLBAR_WIDTH);
+    assert!(animated.tick(Style::ANIM_NORMAL as f32));
+    assert!(!animated.animating());
+    assert_eq!(animated.expansion(), 1.0);
+    let hover_geom = animated
+        .track_and_thumb_rects(viewport, 600.0, 0.0, Axis::Vertical, false, 1.0)
+        .expect("hover geom");
+    assert_eq!(hover_geom.track.width, Style::SCROLLBAR_HOVER_WIDTH);
+
+    let mut reduced = OverlayScrollbar::default();
+    reduced.set_hovered(true, true);
+    assert!(!reduced.animating());
+    assert_eq!(reduced.expansion(), 1.0);
+    let reduced_geom = reduced
+        .track_and_thumb_rects(viewport, 600.0, 0.0, Axis::Vertical, false, 1.0)
+        .expect("reduced geom");
+    assert_eq!(reduced_geom.track.width, Style::SCROLLBAR_HOVER_WIDTH);
+}

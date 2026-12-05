@@ -48,6 +48,34 @@ fn choice_error(value: &str, name: &str, choices: &[&str]) -> String {
     )
 }
 
+fn count_remaining_positionals(command: &Command, args: &[&str]) -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index];
+        if token == "-h" || token == "--help" {
+            break;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            let spelling = token.split_once('=').map_or(token, |(a, _)| a);
+            if let Some(flag) = command
+                .flags
+                .iter()
+                .find(|flag| flag.long_name == spelling || flag.short_name == spelling)
+            {
+                if !flag.value_name.is_empty() && !token.contains('=') {
+                    index += 1;
+                }
+            }
+            index += 1;
+            continue;
+        }
+        count += 1;
+        index += 1;
+    }
+    count
+}
+
 pub fn parse_args<'a, 'c>(
     command: &'c Command,
     args: &'a [&'a str],
@@ -96,6 +124,20 @@ pub fn parse_args<'a, 'c>(
             parsed.flag_values.push((flag, value));
             index += 1;
             continue;
+        }
+        let remaining = count_remaining_positionals(command, &args[index..]);
+        while positional_index < command.positionals.len()
+            && !command.positionals[positional_index].required
+        {
+            let required_after = command.positionals[positional_index + 1..]
+                .iter()
+                .filter(|positional| positional.required)
+                .count();
+            if remaining <= required_after {
+                positional_index += 1;
+            } else {
+                break;
+            }
         }
         if positional_index < command.positionals.len()
             && command.positionals[positional_index].join_remaining

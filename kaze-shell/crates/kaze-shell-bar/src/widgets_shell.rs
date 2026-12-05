@@ -1,13 +1,176 @@
 use kaze_config::config_types::{BarConfig, WidgetConfig};
 
 use crate::{
+    tray_menu::{MenuToggleKind, MenuToggleState, TrayMenuItem},
     widget::{
         BarEvent, BarSnapshot, BarWidget, CommonWidgetOptions, WidgetSubItem, WidgetSubItemKind,
-        WidgetView,
+        WidgetView, WindowSnapshot, WorkspaceSnapshot,
     },
-    widget_action::{find_action_table, WidgetActionBindings, WidgetActionInputs},
+    widget_action::{find_action_table, WidgetAction, WidgetActionBindings, WidgetActionInputs},
     widget_gesture::{widget_type_reserved_gestures, Gesture},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskbarClickAction {
+    Focus(String),
+    Minimize(String),
+    Restore(String),
+    LaunchPinned(String),
+}
+
+pub fn window_matches_workspace(
+    window: &WindowSnapshot,
+    window_workspace_name: Option<&str>,
+    workspace: &WorkspaceSnapshot,
+) -> bool {
+    if let Some(ws_name) = window_workspace_name.filter(|name| !name.is_empty()) {
+        if ws_name == workspace.name || ws_name == workspace.id.to_string() {
+            return true;
+        }
+        let digits = ws_name.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && (digits == ws_name.len()
+                || ws_name.as_bytes()[digits] == b':'
+                || ws_name.as_bytes()[digits] == b' ')
+            && ws_name[..digits] == workspace.id.to_string()
+        {
+            return true;
+        }
+        return false;
+    }
+    window.workspace_id == workspace.id
+}
+
+pub fn resolve_app_icon_name(snapshot: &BarSnapshot, app_id: &str) -> Option<String> {
+    if app_id.is_empty() {
+        return None;
+    }
+    if let Some(path) = snapshot.app_icon_paths.get(app_id) {
+        if !path.is_empty() {
+            return Some(path.clone());
+        }
+    }
+    let lower = app_id.to_ascii_lowercase();
+    if let Some((_, path)) = snapshot
+        .app_icon_paths
+        .iter()
+        .find(|(key, path)| !path.is_empty() && key.eq_ignore_ascii_case(&lower))
+    {
+        return Some(path.clone());
+    }
+    Some(app_id.to_owned())
+}
+
+pub fn resolve_taskbar_click(
+    snapshot: &BarSnapshot,
+    sub_item_id: &str,
+) -> Option<TaskbarClickAction> {
+    if let Some(app_id) = sub_item_id.strip_prefix("pinned:") {
+        return Some(TaskbarClickAction::LaunchPinned(app_id.to_owned()));
+    }
+    let window = snapshot.windows.iter().find(|w| w.id == sub_item_id)?;
+    if window.minimized {
+        Some(TaskbarClickAction::Restore(window.id.clone()))
+    } else if window.active {
+        Some(TaskbarClickAction::Minimize(window.id.clone()))
+    } else {
+        Some(TaskbarClickAction::Focus(window.id.clone()))
+    }
+}
+
+pub fn taskbar_context_menu_entries(
+    snapshot: &BarSnapshot,
+    sub_item_id: &str,
+    pinned: bool,
+) -> Vec<TrayMenuItem> {
+    if let Some(app_id) = sub_item_id.strip_prefix("pinned:") {
+        return vec![
+            TrayMenuItem::toggle_entry(
+                1,
+                format!("Open {app_id}"),
+                true,
+                MenuToggleKind::None,
+                MenuToggleState::Off,
+                Some("app-window".to_owned()),
+                Vec::new(),
+            ),
+            TrayMenuItem::Separator,
+            TrayMenuItem::toggle_entry(
+                2,
+                "Unpin from Taskbar",
+                true,
+                MenuToggleKind::None,
+                MenuToggleState::Off,
+                Some("pin".to_owned()),
+                Vec::new(),
+            ),
+        ];
+    }
+    let Some(window) = snapshot.windows.iter().find(|w| w.id == sub_item_id) else {
+        return Vec::new();
+    };
+    let mut items = vec![
+        TrayMenuItem::toggle_entry(
+            1,
+            if window.minimized {
+                "Restore"
+            } else if window.active {
+                "Minimize"
+            } else {
+                "Focus"
+            },
+            true,
+            MenuToggleKind::None,
+            MenuToggleState::Off,
+            Some("app-window".to_owned()),
+            Vec::new(),
+        ),
+        TrayMenuItem::toggle_entry(
+            2,
+            if window.minimized {
+                "Unminimize"
+            } else {
+                "Minimize"
+            },
+            true,
+            MenuToggleKind::Checkmark,
+            if window.minimized {
+                MenuToggleState::On
+            } else {
+                MenuToggleState::Off
+            },
+            None,
+            Vec::new(),
+        ),
+    ];
+    if !window.app_id.is_empty() {
+        items.push(TrayMenuItem::Separator);
+        items.push(TrayMenuItem::toggle_entry(
+            3,
+            if pinned {
+                "Unpin from Taskbar"
+            } else {
+                "Pin to Taskbar"
+            },
+            true,
+            MenuToggleKind::None,
+            MenuToggleState::Off,
+            Some("pin".to_owned()),
+            Vec::new(),
+        ));
+    }
+    items.push(TrayMenuItem::Separator);
+    items.push(TrayMenuItem::toggle_entry(
+        4,
+        "Close",
+        true,
+        MenuToggleKind::None,
+        MenuToggleState::Off,
+        Some("x".to_owned()),
+        Vec::new(),
+    ));
+    items
+}
 
 struct ShellWidget {
     name: String,
@@ -71,11 +234,38 @@ impl BarWidget for ShellWidget {
             }
             "active_window" => {
                 let max_chars = config
-                    .and_then(|c| c.find_setting("max_chars"))
+                    .and_then(|c| {
+                        c.find_setting("window_title_max_width")
+                            .or_else(|| c.find_setting("max_chars"))
+                    })
                     .and_then(|v| v.as_i64())
                     .unwrap_or(48)
                     .max(0) as usize;
-                let title = truncate(&snapshot.active_window_title, max_chars);
+                let display_mode = config.map_or("icon_and_text", |c| {
+                    let display = c.get_string("display", "");
+                    if display.is_empty() {
+                        c.get_string("display_mode", "icon_and_text")
+                    } else {
+                        display
+                    }
+                });
+                let title_scroll = config.map_or("none", |c| c.get_string("title_scroll", "none"));
+                let hide_when_empty = config.is_none_or(|c| c.get_bool("hide_when_empty", true));
+                let show_empty_label =
+                    config.is_some_and(|c| c.get_bool("show_empty_label", false));
+                let empty_label = config.map_or("No active window", |c| {
+                    let s = c.get_string("empty_label", "");
+                    if s.is_empty() {
+                        "No active window"
+                    } else {
+                        s
+                    }
+                });
+                let title = if title_scroll == "none" {
+                    truncate(&snapshot.active_window_title, max_chars)
+                } else {
+                    snapshot.active_window_title.clone()
+                };
                 let title = if config.is_some_and(|c| c.get_bool("show_class", false))
                     && !snapshot.active_window_class.is_empty()
                 {
@@ -83,31 +273,54 @@ impl BarWidget for ShellWidget {
                 } else {
                     title
                 };
-                view.visible = !title.is_empty()
-                    || !config.is_none_or(|c| c.get_bool("hide_when_empty", true));
-                view.label = Some(title);
+                let is_empty = title.is_empty() && snapshot.active_window_class.is_empty();
+                if is_empty {
+                    view.visible = !hide_when_empty || show_empty_label;
+                    view.label = show_empty_label.then(|| empty_label.to_owned());
+                    view.icon = None;
+                } else {
+                    view.visible = true;
+                    if display_mode != "text_only" {
+                        view.icon = resolve_app_icon_name(snapshot, &snapshot.active_window_class)
+                            .or_else(|| Some("app-window".to_owned()));
+                    }
+                    if display_mode != "icon_only" {
+                        view.label = Some(title);
+                    }
+                    view.tooltip = snapshot.active_window_title.clone();
+                }
             }
             "taskbar" => {
-                let only_current =
-                    config.is_some_and(|c| c.get_bool("only_current_workspace", false));
+                let only_current = config.is_some_and(|c| {
+                    c.get_bool("only_current_workspace", false)
+                        || c.get_bool("only_active_workspace", false)
+                });
+                let group_by_workspace =
+                    config.is_some_and(|c| c.get_bool("group_by_workspace", false));
+                let hide_empty_workspaces =
+                    config.is_some_and(|c| c.get_bool("hide_empty_workspaces", false));
+                let show_icons = config.is_none_or(|c| c.get_bool("show_icons", true));
                 let max_chars = config
-                    .and_then(|c| c.find_setting("max_title_chars"))
+                    .and_then(|c| {
+                        c.find_setting("window_title_max_width")
+                            .or_else(|| c.find_setting("max_title_chars"))
+                    })
                     .and_then(|v| v.as_i64())
                     .unwrap_or(22)
                     .max(0) as usize;
                 let active_workspace = snapshot
                     .workspaces
                     .iter()
-                    .find(|workspace| workspace.active)
-                    .map(|workspace| workspace.id);
+                    .find(|workspace| workspace.active);
                 view.wants_hover_highlight = false;
-                view.sub_items = snapshot
-                    .windows
-                    .iter()
-                    .filter(|window| !only_current || Some(window.workspace_id) == active_workspace)
-                    .map(|window| WidgetSubItem {
+                let make_task_item = |window: &WindowSnapshot| {
+                    let icon = show_icons.then(|| {
+                        resolve_app_icon_name(snapshot, &window.app_id)
+                            .unwrap_or_else(|| "app-window".to_owned())
+                    });
+                    WidgetSubItem {
                         id: window.id.clone(),
-                        icon: None,
+                        icon,
                         label: truncate(&window.title, max_chars),
                         tooltip: window.title.clone(),
                         kind: WidgetSubItemKind::Task {
@@ -115,8 +328,93 @@ impl BarWidget for ShellWidget {
                             active: window.active,
                             urgent: window.urgent,
                         },
-                    })
-                    .collect();
+                    }
+                };
+                if group_by_workspace && !snapshot.workspaces.is_empty() {
+                    let mut grouped = Vec::new();
+                    for ws in &snapshot.workspaces {
+                        if only_current && !ws.active {
+                            continue;
+                        }
+                        let ws_windows: Vec<&WindowSnapshot> = snapshot
+                            .windows
+                            .iter()
+                            .filter(|w| {
+                                window_matches_workspace(
+                                    w,
+                                    snapshot.window_workspaces.get(&w.id).map(String::as_str),
+                                    ws,
+                                )
+                            })
+                            .collect();
+                        if hide_empty_workspaces && ws_windows.is_empty() {
+                            continue;
+                        }
+                        for window in ws_windows {
+                            grouped.push(make_task_item(window));
+                        }
+                    }
+                    for window in &snapshot.windows {
+                        let matched_any = snapshot.workspaces.iter().any(|ws| {
+                            window_matches_workspace(
+                                window,
+                                snapshot
+                                    .window_workspaces
+                                    .get(&window.id)
+                                    .map(String::as_str),
+                                ws,
+                            )
+                        });
+                        if !matched_any && !only_current {
+                            grouped.push(make_task_item(window));
+                        }
+                    }
+                    view.sub_items = grouped;
+                } else {
+                    view.sub_items = snapshot
+                        .windows
+                        .iter()
+                        .filter(|window| {
+                            !only_current
+                                || active_workspace.is_some_and(|ws| {
+                                    window_matches_workspace(
+                                        window,
+                                        snapshot
+                                            .window_workspaces
+                                            .get(&window.id)
+                                            .map(String::as_str),
+                                        ws,
+                                    )
+                                })
+                        })
+                        .map(make_task_item)
+                        .collect();
+                }
+                if !only_current {
+                    for pinned_id in &snapshot.taskbar_pinned_apps {
+                        let already_running = snapshot
+                            .windows
+                            .iter()
+                            .any(|w| w.app_id.eq_ignore_ascii_case(pinned_id));
+                        if !already_running {
+                            let icon = show_icons.then(|| {
+                                resolve_app_icon_name(snapshot, pinned_id)
+                                    .unwrap_or_else(|| "app-window".to_owned())
+                            });
+                            view.sub_items.push(WidgetSubItem {
+                                id: format!("pinned:{pinned_id}"),
+                                icon,
+                                label: truncate(pinned_id, max_chars),
+                                tooltip: pinned_id.clone(),
+                                kind: WidgetSubItemKind::Task {
+                                    id: format!("pinned:{pinned_id}"),
+                                    active: false,
+                                    urgent: false,
+                                },
+                            });
+                        }
+                    }
+                }
             }
             "launcher" => set_icon(&mut view, "apps", "Application Launcher"),
             "control-center" | "control_center" => set_icon(&mut view, "sliders", "Control Center"),
@@ -237,6 +535,15 @@ impl BarWidget for ShellWidget {
                 .map(BarEvent::SwitchWorkspace),
             ("taskbar", Gesture::Left) => Some(BarEvent::FocusWindow(sub_item_id.into())),
             ("taskbar", Gesture::Middle) => Some(BarEvent::CloseWindow(sub_item_id.into())),
+            ("taskbar", Gesture::Right) => Some(BarEvent::WidgetAction {
+                widget_name: self.name.clone(),
+                action: WidgetAction::Ipc {
+                    verb: "taskbar-context-menu".to_owned(),
+                    args: sub_item_id.to_owned(),
+                },
+                anchor_x: x,
+                anchor_y: y,
+            }),
             ("screenshot", Gesture::Right) => Some(BarEvent::ScreenshotMenu { x, y }),
             _ => None,
         }
@@ -631,5 +938,82 @@ mod tests {
         .view(&snapshot);
         assert_eq!(text.label.as_deref(), Some("hello"));
         assert!(text.click_through);
+    }
+
+    #[test]
+    fn canonical_display_and_title_width_settings_take_precedence_with_fallbacks() {
+        let snap = BarSnapshot {
+            active_window_title: "Very Long Window Title Here".into(),
+            active_window_class: "foot".into(),
+            windows: vec![WindowSnapshot {
+                id: "w1".into(),
+                title: "Long Taskbar Title".into(),
+                ..WindowSnapshot::default()
+            }],
+            ..BarSnapshot::default()
+        };
+
+        let text_only = make(
+            "active_window",
+            Some(&config(&[
+                ("display", WidgetSettingValue::String("text_only".into())),
+                (
+                    "display_mode",
+                    WidgetSettingValue::String("icon_only".into()),
+                ),
+                ("window_title_max_width", WidgetSettingValue::Integer(8)),
+                ("max_chars", WidgetSettingValue::Integer(20)),
+            ])),
+        );
+        let view = text_only.view(&snap);
+        assert_eq!(view.icon, None);
+        assert_eq!(view.label.as_deref(), Some("Very Lon..."));
+
+        let fallback_aw = make(
+            "active_window",
+            Some(&config(&[(
+                "display_mode",
+                WidgetSettingValue::String("icon_only".into()),
+            )])),
+        );
+        let fallback_view = fallback_aw.view(&snap);
+        assert!(fallback_view.icon.is_some());
+        assert_eq!(fallback_view.label, None);
+
+        let scrolling_aw = make(
+            "active_window",
+            Some(&config(&[
+                ("title_scroll", WidgetSettingValue::String("always".into())),
+                ("max_chars", WidgetSettingValue::Integer(5)),
+            ])),
+        );
+        assert_eq!(
+            scrolling_aw.view(&snap).label.as_deref(),
+            Some("Very Long Window Title Here")
+        );
+
+        let canonical_taskbar = make(
+            "taskbar",
+            Some(&config(&[
+                ("window_title_max_width", WidgetSettingValue::Integer(6)),
+                ("max_title_chars", WidgetSettingValue::Integer(14)),
+            ])),
+        );
+        assert_eq!(
+            canonical_taskbar.view(&snap).sub_items[0].label,
+            "Long T..."
+        );
+
+        let fallback_taskbar = make(
+            "taskbar",
+            Some(&config(&[(
+                "max_title_chars",
+                WidgetSettingValue::Integer(9),
+            )])),
+        );
+        assert_eq!(
+            fallback_taskbar.view(&snap).sub_items[0].label,
+            "Long Task..."
+        );
     }
 }

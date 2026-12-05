@@ -498,12 +498,15 @@ impl Dispatch<WlOutput, OutputId> for WaylandConnection {
     ) {
         match event {
             wl_output::Event::Geometry {
+                physical_width,
+                physical_height,
                 make,
                 model,
                 transform,
                 ..
             } => {
                 state.handle_output_geometry(*id, u32::from(transform) as i32);
+                state.handle_output_physical_size(*id, physical_width, physical_height);
                 if let Some(out) = state.find_output_mut(*id) {
                     out.make = make;
                     out.model = model;

@@ -504,8 +504,24 @@ impl Platform {
         self.request(&command)
     }
 
+    pub fn kind(&self) -> CompositorKind {
+        self.kind
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.backend.is_some()
+    }
+
     pub fn workspaces(&self, output: Option<u64>) -> Vec<Workspace> {
         let name = output.and_then(|id| self.wayland.output_name(id));
+        self.workspaces_with_ids(output, name)
+    }
+
+    pub fn workspaces_for_output(&self, name: Option<&str>) -> Vec<Workspace> {
+        self.workspaces_with_ids(None, name)
+    }
+
+    fn workspaces_with_ids(&self, output: Option<u64>, name: Option<&str>) -> Vec<Workspace> {
         let mut workspaces = match &self.backend {
             Some(Backend::Hyprland(runtime)) => runtime
                 .state
@@ -541,6 +557,14 @@ impl Platform {
 
     pub fn windows(&self, output: Option<u64>) -> Vec<WorkspaceWindow> {
         let name = output.and_then(|id| self.wayland.output_name(id));
+        self.windows_with_ids(output, name)
+    }
+
+    pub fn windows_for_output(&self, name: Option<&str>) -> Vec<WorkspaceWindow> {
+        self.windows_with_ids(None, name)
+    }
+
+    fn windows_with_ids(&self, output: Option<u64>, name: Option<&str>) -> Vec<WorkspaceWindow> {
         match &self.backend {
             Some(Backend::Hyprland(runtime)) => runtime
                 .state

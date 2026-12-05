@@ -188,6 +188,11 @@ pub struct BarSnapshot {
     pub wallpaper_name: String,
     pub plugin_outputs: BTreeMap<String, PluginWidgetSnapshot>,
     pub monitor_name: String,
+    pub window_workspaces: BTreeMap<String, String>,
+    pub taskbar_pinned_apps: Vec<String>,
+    pub app_icon_paths: BTreeMap<String, String>,
+    pub marquee_time_ms: u64,
+    pub passive_tray_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -208,6 +213,7 @@ pub enum WidgetSubItemKind {
         id: String,
         has_menu: bool,
         attention: bool,
+        prefer_native_icon: bool,
     },
     SpectrumBar {
         level: f32,

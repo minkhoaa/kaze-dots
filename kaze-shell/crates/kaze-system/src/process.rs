@@ -300,6 +300,16 @@ impl Cancellation {
             }
         }
     }
+
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+        unsafe { libc::poll(&mut pfd, 1, ms) > 0 && (pfd.revents & libc::POLLIN) != 0 }
+    }
 }
 
 #[derive(Debug)]

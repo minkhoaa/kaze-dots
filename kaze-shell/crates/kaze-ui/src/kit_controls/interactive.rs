@@ -44,40 +44,32 @@ impl ButtonVariant {
         use ColorRole::*;
         let c = |role| palette.color(role);
         let clear = ColorF::transparent();
-        let dark = crate::is_dark_surface(c(Surface));
-        let decorative = crate::kds_hairline_decorative(palette.0);
         let (base_fill, base_outline, base_content) = match self {
             Self::Primary | Self::TabActive => (c(Primary), clear, c(OnPrimary)),
-            Self::Secondary => (c(SurfaceContainer), decorative, c(OnSurface)),
-            Self::Tonal => (c(SurfaceContainer), decorative, c(OnSurface)),
-            Self::Outline => (c(Surface), decorative, c(OnSurface)),
-            Self::Danger => (clear, c(Error).with_alpha(0.35), c(Error)),
+            Self::Secondary => (c(Secondary), c(OutlineVariant), c(OnSecondary)),
+            Self::Tonal => (c(SurfaceContainer), c(OutlineVariant), c(OnSurface)),
+            Self::Outline => (c(Surface), c(OutlineVariant), c(OnSurface)),
+            Self::Danger => (c(Error), c(OutlineVariant), c(OnError)),
             Self::Ghost | Self::IconOnly | Self::Tab => (clear, clear, c(OnSurface)),
         };
         let draw_border = border.unwrap_or(matches!(
             self,
             Self::Tonal | Self::Secondary | Self::Danger | Self::Outline
         ));
-        let border_width = if state.focused && !state.disabled {
-            FOCUS_RING
-        } else if draw_border && theme.button_borders {
+        let border_width = if draw_border && theme.button_borders {
             BORDER
         } else {
             0.0
         };
         let outlined = if draw_border {
-            if self == Self::Danger {
-                c(Error).with_alpha(0.35)
-            } else {
-                decorative
-            }
+            c(OutlineVariant)
         } else {
             base_outline
         };
         let (fill, border, content) = if state.disabled {
             let dim_content = matches!(
                 self,
-                Self::Ghost | Self::IconOnly | Self::Tonal | Self::Outline | Self::Secondary
+                Self::Ghost | Self::IconOnly | Self::Tonal | Self::Outline
             );
             (
                 base_fill.multiply_alpha(DISABLED_ALPHA),
@@ -86,70 +78,24 @@ impl ButtonVariant {
             )
         } else if state.pressed {
             match self {
-                Self::Primary | Self::TabActive => (
-                    c(Primary).lerp_srgb(c(OnPrimary), 0.12),
-                    if state.focused { c(Primary) } else { clear },
-                    c(OnPrimary),
-                ),
+                Self::Ghost | Self::IconOnly | Self::Tab => {
+                    (c(SurfaceContainer), clear, c(OnSurface))
+                }
                 Self::Danger => (c(Error), c(Error), c(OnError)),
-                Self::Ghost | Self::IconOnly | Self::Tab => (
-                    c(Hover).with_alpha(0.14),
-                    if state.focused { c(Primary) } else { clear },
-                    c(OnSurface),
-                ),
-                _ => (
-                    crate::kds_tonal_shift(base_fill, 0.035, dark),
-                    if state.focused { c(Primary) } else { outlined },
-                    c(OnSurface),
-                ),
+                _ => (c(Primary), c(Primary), c(OnPrimary)),
             }
+        } else if state.focused && matches!(self, Self::Ghost | Self::Tab | Self::TabActive) {
+            (c(Secondary), clear, c(OnSecondary))
         } else if self == Self::TabActive {
-            (
-                base_fill,
-                if state.focused { c(Primary) } else { outlined },
-                base_content,
-            )
+            (base_fill, outlined, base_content)
         } else if state.selected || state.active {
-            if self == Self::Danger {
-                (c(Error), c(Error), c(OnError))
-            } else if matches!(self, Self::Tab | Self::Ghost | Self::IconOnly) {
-                (
-                    c(Primary).with_alpha(if dark { 0.14 } else { 0.12 }),
-                    if state.focused { c(Primary) } else { clear },
-                    c(Primary),
-                )
+            if self == Self::Tab {
+                (c(Hover), clear, c(OnHover))
             } else {
                 (c(Primary), c(Primary), c(OnPrimary))
             }
-        } else if state.hovered {
-            match self {
-                Self::Primary => (
-                    c(Primary).lerp_srgb(c(OnPrimary), 0.08),
-                    if state.focused { c(Primary) } else { clear },
-                    c(OnPrimary),
-                ),
-                Self::Danger => (
-                    c(Error).with_alpha(0.14),
-                    if state.focused { c(Primary) } else { outlined },
-                    c(Error),
-                ),
-                Self::Ghost | Self::IconOnly | Self::Tab => (
-                    c(Hover),
-                    if state.focused { c(Primary) } else { clear },
-                    c(OnSurface),
-                ),
-                _ => (
-                    crate::kds_tonal_shift(base_fill, 0.020, dark),
-                    if state.focused {
-                        c(Primary)
-                    } else {
-                        decorative
-                    },
-                    c(OnSurface),
-                ),
-            }
-        } else if state.focused {
-            (base_fill, c(Primary), base_content)
+        } else if state.hovered || state.focused {
+            (c(Hover), clear, c(OnHover))
         } else {
             (base_fill, outlined, base_content)
         };
@@ -375,9 +321,9 @@ pub struct ToggleGeometry {
 impl ToggleSize {
     fn dimensions(self, theme: ControlTheme) -> (f32, f32, f32) {
         let (thumb, inset, travel) = match self {
-            Self::Sm => (12.0, 2.0, 12.0),
-            Self::Md => (16.0, 2.0, 16.0),
-            Self::Lg => (20.0, 2.0, 20.0),
+            Self::Sm => (14.0, 2.0, 12.0),
+            Self::Md => (18.0, 3.0, 16.0),
+            Self::Lg => (22.0, 4.0, 20.0),
         };
         (theme.px(thumb), theme.px(inset), theme.px(travel))
     }
@@ -485,15 +431,15 @@ impl Toggle {
                 .geometry(origin, canvas.theme, self.transition.progress, canvas.rtl);
         let c = canvas.palette;
         let focused = state.focused && !state.disabled;
-        let track_off = crate::kds_inset_color(c.0);
-        let border_color = if focused || (self.checked() && !state.disabled) {
-            c.color(Primary)
+        let role = if focused {
+            Secondary
+        } else if state.hovered && !state.disabled {
+            Hover
+        } else if self.checked() && !state.disabled {
+            Primary
         } else {
-            crate::kds_hairline_control(c.0)
+            OutlineVariant
         };
-        let thumb_color = c
-            .color(OnSurfaceVariant)
-            .lerp_srgb(c.color(OnPrimary), self.transition.progress);
         canvas.hit(id, geometry.track, state);
         canvas.opacity(
             if state.disabled { DISABLED_ALPHA } else { 1.0 },
@@ -501,10 +447,15 @@ impl Toggle {
                 canvas.frame(
                     geometry.track,
                     Radii::uniform(geometry.track.height * 0.5),
-                    track_off.lerp_srgb(c.color(Primary), self.transition.progress),
-                    Some((border_color, if focused { FOCUS_RING } else { BORDER })),
+                    c.color(OutlineVariant)
+                        .lerp_srgb(c.color(Primary), self.transition.progress),
+                    Some((c.color(role), if focused { FOCUS_RING } else { BORDER })),
                 );
-                canvas.rect(geometry.thumb, geometry.thumb.width * 0.5, thumb_color);
+                canvas.rect(
+                    geometry.thumb,
+                    geometry.thumb.width * 0.5,
+                    c.color(OnPrimary),
+                );
             },
         );
     }
@@ -723,9 +674,9 @@ pub struct SliderMetrics {
 impl Default for SliderMetrics {
     fn default() -> Self {
         Self {
-            track_height: 4.0,
-            thumb_size: 12.0,
-            control_height: 28.0,
+            track_height: 8.0,
+            thumb_size: 18.0,
+            control_height: HEIGHT,
         }
     }
 }
@@ -755,13 +706,17 @@ impl SliderMetrics {
         )
     }
 
-    fn logical_fraction(self, bounds: Rect, x: f32, rtl: bool) -> Option<f32> {
+    pub fn track_fraction_for_x(x: f32, bounds: Rect, rtl: bool) -> Option<f32> {
         let width = bounds.width - Self::HORIZONTAL_PADDING * 2.0;
         if width <= 0.0 || !width.is_finite() || !x.is_finite() {
             return None;
         }
         let t = unit((x - bounds.x - Self::HORIZONTAL_PADDING) / width);
         Some(if rtl { 1.0 - t } else { t })
+    }
+
+    fn logical_fraction(self, bounds: Rect, x: f32, rtl: bool) -> Option<f32> {
+        Self::track_fraction_for_x(x, bounds, rtl)
     }
 
     fn thumb(self, track: Rect, cx: f32, theme: ControlTheme) -> Rect {
@@ -792,7 +747,7 @@ impl SliderMetrics {
         canvas.rect(
             track,
             track.height * 0.5,
-            crate::kds_inset_color(canvas.palette.0).multiply_alpha(opacity),
+            canvas.color(OutlineVariant).multiply_alpha(opacity),
         );
         canvas.rect(
             rect(start.min(end), track.y, (end - start).abs(), track.height),
@@ -807,15 +762,17 @@ impl SliderMetrics {
             return;
         }
         let thumb = self.thumb(track, x, canvas.theme);
-        let outline = if state.focused && !state.pressed {
-            canvas.color(Primary)
+        let outline = canvas.color(if state.focused && !state.pressed {
+            Secondary
+        } else if state.hovered && !state.pressed {
+            Hover
         } else {
-            canvas.color(Surface)
-        };
+            OutlineVariant
+        });
         canvas.frame(
             thumb,
             Radii::uniform(thumb.width * 0.5),
-            canvas.color(OnSurface),
+            canvas.color(OnPrimary),
             Some((outline, if state.focused { FOCUS_RING } else { BORDER })),
         );
     }
@@ -829,6 +786,7 @@ fn visual_x(track: Rect, t: f32, rtl: bool) -> f32 {
 pub struct Slider {
     pub metrics: SliderMetrics,
     pub wheel_enabled: bool,
+    pub overdrive_threshold: Option<f64>,
     range: ValueRange,
     value: f64,
     dragging: bool,
@@ -841,8 +799,38 @@ impl Slider {
             value: range.snap(value),
             metrics: SliderMetrics::default(),
             wheel_enabled: false,
+            overdrive_threshold: None,
             dragging: false,
         }
+    }
+
+    pub fn with_overdrive(mut self, threshold: f64) -> Self {
+        if threshold.is_finite() {
+            self.overdrive_threshold = Some(threshold);
+        }
+        self
+    }
+
+    pub fn range(self) -> ValueRange {
+        self.range
+    }
+
+    pub fn fraction(self) -> f32 {
+        self.range.normalized(self.value)
+    }
+
+    pub fn is_overdrive(self) -> bool {
+        let threshold = self.overdrive_threshold.unwrap_or(1.0);
+        self.range.max() > threshold && self.value > threshold + 0.0001
+    }
+
+    pub fn format_percent(self) -> String {
+        let scaled = if self.range.max() <= 2.5 {
+            self.value * 100.0
+        } else {
+            self.value
+        };
+        format!("{:.0}%", scaled.max(0.0).round())
     }
 
     pub fn value(self) -> f64 {
@@ -904,6 +892,33 @@ impl Slider {
         let x = visual_x(track, self.range.normalized(self.value), canvas.rtl);
         let start = visual_x(track, 0.0, canvas.rtl);
         SliderMetrics::paint_track(canvas, track, start, x, state);
+        if let Some(threshold) = self
+            .overdrive_threshold
+            .filter(|t| *t > self.range.min() && *t < self.range.max())
+        {
+            let thresh_x = visual_x(track, self.range.normalized(threshold), canvas.rtl);
+            if self.value > threshold {
+                let opacity = if state.disabled {
+                    DISABLED_OUTLINE_ALPHA
+                } else {
+                    1.0
+                };
+                canvas.rect(
+                    rect(thresh_x.min(x), track.y, (x - thresh_x).abs(), track.height),
+                    track.height * 0.5,
+                    canvas.color(ColorRole::Error).multiply_alpha(opacity),
+                );
+            }
+            let marker_w = canvas
+                .theme
+                .px(crate::kit_layout::tokens::Style::PROGRESS_MARKER_WIDTH)
+                .max(1.0);
+            canvas.rect(
+                rect(thresh_x - marker_w * 0.5, track.y, marker_w, track.height),
+                0.0,
+                canvas.color(ColorRole::OnPrimary).multiply_alpha(0.75),
+            );
+        }
         self.metrics.paint_thumb(
             canvas,
             track,
@@ -1625,9 +1640,9 @@ mod tests {
     fn toggle_sizes_travel_and_rtl() {
         let theme = ControlTheme::default();
         for (size, w, h, inset, travel, thumb) in [
-            (ToggleSize::Sm, 28.0, 16.0, 2.0, 12.0, 12.0),
-            (ToggleSize::Md, 36.0, 20.0, 2.0, 16.0, 16.0),
-            (ToggleSize::Lg, 44.0, 24.0, 2.0, 20.0, 20.0),
+            (ToggleSize::Sm, 30.0, 18.0, 2.0, 12.0, 14.0),
+            (ToggleSize::Md, 40.0, 24.0, 3.0, 16.0, 18.0),
+            (ToggleSize::Lg, 50.0, 30.0, 4.0, 20.0, 22.0),
         ] {
             let origin = Point { x: 10.0, y: 20.0 };
             let g = size.geometry(origin, theme, 0.0, false);
@@ -1645,7 +1660,7 @@ mod tests {
         let mut toggle = Toggle::new(ToggleSize::Md, false);
         assert!(toggle.set_checked(true));
         toggle.advance(50.0);
-        assert!((toggle.transition.progress - 0.9472656).abs() < 1e-6);
+        assert_eq!(toggle.transition.progress, 0.875);
         toggle.advance(50.0);
         assert_eq!(toggle.transition.progress, 1.0);
     }
@@ -1678,10 +1693,10 @@ mod tests {
         assert_eq!(canvas.hits.len(), 1);
         assert_eq!(canvas.hits[0].rect, b);
         assert!(
-            matches!(&canvas.ops[0], PaintOp::Rect { rect, .. } if rect.x == 12.0 && rect.height == 4.0)
+            matches!(&canvas.ops[0], PaintOp::Rect { rect, .. } if rect.x == 12.0 && rect.height == 8.0)
         );
         assert!(
-            matches!(&canvas.ops[2], PaintOp::Rect { rect, .. } if rect.x == 176.0 && rect.width == 12.0)
+            matches!(&canvas.ops[2], PaintOp::Rect { rect, .. } if rect.x == 170.0 && rect.width == 18.0)
         );
         slider.draw(
             &mut canvas,
@@ -1693,6 +1708,57 @@ mod tests {
             },
         );
         assert_eq!(canvas.hits.len(), 1);
+    }
+
+    #[test]
+    fn track_fraction_for_x_and_overdrive_slider() {
+        let bounds = rect(10.0, 0.0, 104.0, 38.0);
+        assert_eq!(
+            SliderMetrics::track_fraction_for_x(12.0, bounds, false),
+            Some(0.0)
+        );
+        assert_eq!(
+            SliderMetrics::track_fraction_for_x(62.0, bounds, false),
+            Some(0.5)
+        );
+        assert_eq!(
+            SliderMetrics::track_fraction_for_x(112.0, bounds, false),
+            Some(1.0)
+        );
+        assert_eq!(
+            SliderMetrics::track_fraction_for_x(12.0, bounds, true),
+            Some(1.0)
+        );
+        assert_eq!(
+            SliderMetrics::track_fraction_for_x(112.0, bounds, true),
+            Some(0.0)
+        );
+        assert_eq!(
+            SliderMetrics::track_fraction_for_x(10.0, rect(0.0, 0.0, 4.0, 10.0), false),
+            None
+        );
+
+        let mut slider = Slider::new(ValueRange::new(0.0, 1.5, 0.01), 1.25).with_overdrive(1.0);
+        assert!(slider.is_overdrive());
+        assert_eq!(slider.format_percent(), "125%");
+        assert!((slider.fraction() - (1.25_f32 / 1.5_f32)).abs() < 0.001);
+        assert!(slider.set_value(1.5));
+        assert_eq!(slider.value(), 1.5);
+        assert_eq!(slider.format_percent(), "150%");
+
+        let mut ops = Vec::new();
+        let mut hits = Vec::new();
+        let mut engine = ExactTextEngine::new();
+        let palette = Palette::dark_default();
+        let mut canvas = ControlCanvas::new(
+            &mut ops,
+            &mut hits,
+            &palette,
+            ControlTheme::default(),
+            &mut engine,
+        );
+        slider.draw(&mut canvas, "vol", bounds, ControlState::default());
+        assert!(canvas.ops.len() >= 5);
     }
 
     #[test]
@@ -1754,38 +1820,18 @@ mod tests {
         let t = ControlTheme::default();
         let normal = ControlState::default();
         let cases = [
-            (
-                ButtonVariant::Primary,
-                normal,
-                p.color(Primary),
-                p.color(OnPrimary),
-            ),
-            (
-                ButtonVariant::Secondary,
-                normal,
-                p.color(SurfaceContainer),
-                p.color(OnSurface),
-            ),
-            (
-                ButtonVariant::Tonal,
-                normal,
-                p.color(SurfaceContainer),
-                p.color(OnSurface),
-            ),
-            (
-                ButtonVariant::Danger,
-                normal,
-                ColorF::transparent(),
-                p.color(Error),
-            ),
+            (ButtonVariant::Primary, normal, Primary, OnPrimary),
+            (ButtonVariant::Secondary, normal, Secondary, OnSecondary),
+            (ButtonVariant::Tonal, normal, SurfaceContainer, OnSurface),
+            (ButtonVariant::Danger, normal, Error, OnError),
             (
                 ButtonVariant::Primary,
                 ControlState {
                     hovered: true,
                     ..normal
                 },
-                p.color(Primary).lerp_srgb(p.color(OnPrimary), 0.08),
-                p.color(OnPrimary),
+                Hover,
+                OnHover,
             ),
             (
                 ButtonVariant::Secondary,
@@ -1794,8 +1840,8 @@ mod tests {
                     hovered: true,
                     ..normal
                 },
-                crate::kds_tonal_shift(p.color(SurfaceContainer), 0.035, true),
-                p.color(OnSurface),
+                Primary,
+                OnPrimary,
             ),
             (
                 ButtonVariant::Ghost,
@@ -1803,8 +1849,8 @@ mod tests {
                     focused: true,
                     ..normal
                 },
-                ColorF::transparent(),
-                p.color(OnSurface),
+                Secondary,
+                OnSecondary,
             ),
             (
                 ButtonVariant::IconOnly,
@@ -1812,8 +1858,8 @@ mod tests {
                     hovered: true,
                     ..normal
                 },
-                p.color(Hover),
-                p.color(OnSurface),
+                Hover,
+                OnHover,
             ),
             (
                 ButtonVariant::Danger,
@@ -1821,14 +1867,14 @@ mod tests {
                     selected: true,
                     ..normal
                 },
-                p.color(Error),
-                p.color(OnError),
+                Primary,
+                OnPrimary,
             ),
         ];
         for (variant, state, fill, content) in cases {
             let colors = variant.colors(p, t, state, None);
-            assert_eq!(colors.fill, fill);
-            assert_eq!(colors.content, content);
+            assert_eq!(colors.fill, p.color(fill));
+            assert_eq!(colors.content, p.color(content));
         }
         let disabled = ButtonVariant::Tonal.colors(
             p,
@@ -1847,7 +1893,8 @@ mod tests {
         );
         assert_eq!(
             disabled.border,
-            crate::kds_hairline_decorative(&palette).multiply_alpha(DISABLED_OUTLINE_ALPHA)
+            p.color(OutlineVariant)
+                .multiply_alpha(DISABLED_OUTLINE_ALPHA)
         );
         assert_eq!(
             ButtonVariant::Tonal

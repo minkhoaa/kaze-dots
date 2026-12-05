@@ -8,6 +8,13 @@ pub enum PolkitAction {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolkitHit {
+    Identity,
+    Cancel,
+    Authenticate,
+}
+
 #[derive(Default)]
 pub struct PolkitDialog {
     pub action_message: String,
@@ -15,6 +22,7 @@ pub struct PolkitDialog {
     selected: usize,
     password: String,
     pub error_message: String,
+    pressed_hit: Option<PolkitHit>,
 }
 
 impl PolkitDialog {
@@ -68,6 +76,14 @@ impl PolkitDialog {
     }
     pub fn handle_input(&mut self, event: &InputEvent, bounds: Rect) -> Option<PolkitAction> {
         match event {
+            InputEvent::TextInput(TextEvent::DeleteSurrounding { before_bytes, .. }) => {
+                let mut start = self.password.len().saturating_sub(*before_bytes);
+                while start > 0 && !self.password.is_char_boundary(start) {
+                    start -= 1;
+                }
+                self.password.truncate(start);
+                None
+            }
             InputEvent::TextInput(TextEvent::Commit(text))
             | InputEvent::TextInput(TextEvent::Paste(text)) => {
                 self.push_text(text);
@@ -75,25 +91,44 @@ impl PolkitDialog {
             }
             InputEvent::KeyPress { key, .. } => self.key(key),
             InputEvent::Press { position, button } if *button == 1 || *button == 0x110 => {
-                let (panel, identity, cancel, authenticate) = button_rects(bounds);
-                if identity.contains(*position) {
-                    if !self.identities.is_empty() {
-                        self.selected = (self.selected + 1) % self.identities.len();
-                    }
-                    None
+                let (_, identity, cancel, authenticate) = button_rects(bounds);
+                self.pressed_hit = if identity.contains(*position) {
+                    Some(PolkitHit::Identity)
                 } else if cancel.contains(*position) {
-                    Some(self.cancel())
+                    Some(PolkitHit::Cancel)
                 } else if authenticate.contains(*position) {
-                    let _ = panel;
-                    self.authenticate()
+                    Some(PolkitHit::Authenticate)
                 } else {
                     None
+                };
+                None
+            }
+            InputEvent::Release { position, button } if *button == 1 || *button == 0x110 => {
+                let pressed = self.pressed_hit.take();
+                let (_, identity, cancel, authenticate) = button_rects(bounds);
+                match pressed {
+                    Some(PolkitHit::Identity) if identity.contains(*position) => {
+                        if !self.identities.is_empty() {
+                            self.selected = (self.selected + 1) % self.identities.len();
+                        }
+                        None
+                    }
+                    Some(PolkitHit::Cancel) if cancel.contains(*position) => Some(self.cancel()),
+                    Some(PolkitHit::Authenticate) if authenticate.contains(*position) => {
+                        self.authenticate()
+                    }
+                    _ => None,
                 }
+            }
+            InputEvent::Leave => {
+                self.pressed_hit = None;
+                None
             }
             _ => None,
         }
     }
     pub fn authenticate(&mut self) -> Option<PolkitAction> {
+        self.pressed_hit = None;
         if self.password.is_empty() {
             return None;
         }
@@ -102,6 +137,7 @@ impl PolkitDialog {
         Some(PolkitAction::Authenticate { identity, password })
     }
     pub fn cancel(&mut self) -> PolkitAction {
+        self.pressed_hit = None;
         self.password.zeroize();
         self.password.clear();
         PolkitAction::Cancel
@@ -300,10 +336,62 @@ mod tests {
             ),
             None
         );
+        assert_eq!(
+            dialog.handle_input(
+                &InputEvent::Release {
+                    position: Point {
+                        x: identity.x + 1.0,
+                        y: identity.y + 1.0
+                    },
+                    button: 0x110
+                },
+                bounds
+            ),
+            None
+        );
         assert_eq!(dialog.selected_identity(), Some("alice"));
         assert_eq!(
             dialog.handle_input(
                 &InputEvent::Press {
+                    position: Point {
+                        x: authenticate.x + 1.0,
+                        y: authenticate.y + 1.0
+                    },
+                    button: 0x110
+                },
+                bounds
+            ),
+            None
+        );
+        assert_eq!(
+            dialog.handle_input(
+                &InputEvent::Release {
+                    position: Point {
+                        x: bounds.x + 1.0,
+                        y: bounds.y + 1.0
+                    },
+                    button: 0x110
+                },
+                bounds
+            ),
+            None
+        );
+        assert_eq!(
+            dialog.handle_input(
+                &InputEvent::Press {
+                    position: Point {
+                        x: authenticate.x + 1.0,
+                        y: authenticate.y + 1.0
+                    },
+                    button: 0x110
+                },
+                bounds
+            ),
+            None
+        );
+        assert_eq!(
+            dialog.handle_input(
+                &InputEvent::Release {
                     position: Point {
                         x: authenticate.x + 1.0,
                         y: authenticate.y + 1.0
@@ -321,6 +409,19 @@ mod tests {
         assert_eq!(
             dialog.handle_input(
                 &InputEvent::Press {
+                    position: Point {
+                        x: cancel.x + 1.0,
+                        y: cancel.y + 1.0
+                    },
+                    button: 0x110
+                },
+                bounds
+            ),
+            None
+        );
+        assert_eq!(
+            dialog.handle_input(
+                &InputEvent::Release {
                     position: Point {
                         x: cancel.x + 1.0,
                         y: cancel.y + 1.0

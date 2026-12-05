@@ -1,5 +1,7 @@
 use std::{
-    os::fd::AsRawFd,
+    collections::HashMap,
+    ffi::CString,
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     sync::{atomic::AtomicBool, Arc},
     time::Instant,
 };
@@ -8,7 +10,7 @@ use wayland_client::{
     protocol::{
         wl_buffer::WlBuffer, wl_region::WlRegion, wl_shm_pool::WlShmPool, wl_surface::WlSurface,
     },
-    DispatchError, EventQueue, Proxy, QueueHandle,
+    Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle,
 };
 use wayland_protocols::{
     ext::{
@@ -20,7 +22,10 @@ use wayland_protocols::{
             ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
             ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1,
         },
-        idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1,
+        idle_notify::v1::client::{
+            ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+            ext_idle_notifier_v1::ExtIdleNotifierV1,
+        },
         image_capture_source::v1::client::{
             ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
             ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
@@ -36,7 +41,10 @@ use wayland_protocols_wlr::{
         zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
         zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
     },
-    gamma_control::v1::client::zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
+    gamma_control::v1::client::{
+        zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1,
+        zwlr_gamma_control_v1::{self, ZwlrGammaControlV1},
+    },
     layer_shell::v1::client::{
         zwlr_layer_shell_v1::ZwlrLayerShellV1, zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
     },
@@ -102,6 +110,10 @@ pub struct ShellState {
     pub screencopy: ScreencopyGlobals,
     pub image_capture: ImageCaptureGlobals,
     pub globals: ShellGlobals,
+    pub gamma_controls: HashMap<u32, (ZwlrGammaControlV1, u32)>,
+    pub gamma_target_kelvin: Option<i32>,
+    pub idle_watches: HashMap<u64, ExtIdleNotificationV1>,
+    pub idle_events: Vec<(u64, bool)>,
 }
 
 pub struct ShellWayland {
@@ -205,6 +217,228 @@ impl ShellWayland {
             .clipboard
             .adopt_orphan(&self.state.clipboard_globals, &self.queue_handle());
         self.state.clipboard_thumbnailer.dispatch_ready()
+    }
+
+    pub fn has_gamma_control(&self) -> bool {
+        self.state
+            .globals
+            .gamma_control_manager
+            .as_ref()
+            .is_some_and(Proxy::is_alive)
+    }
+
+    pub fn set_gamma_kelvin(&mut self, core: &WaylandConnection, kelvin: Option<i32>) -> bool {
+        self.state.gamma_target_kelvin = kelvin;
+        let Some(kelvin) = kelvin else {
+            for (_, (ctrl, _)) in self.state.gamma_controls.drain() {
+                ctrl.destroy();
+            }
+            if let Some(conn) = core.live_connection() {
+                let _ = conn.flush();
+            }
+            return true;
+        };
+        let Some(manager) = self
+            .state
+            .globals
+            .gamma_control_manager
+            .as_ref()
+            .filter(|m| m.is_alive())
+            .cloned()
+        else {
+            return false;
+        };
+        let qh = self.queue.handle();
+        let mut live_ids = Vec::new();
+        for out in core.outputs() {
+            let Some(wl_out) = core.live_output(out.id).filter(|o| o.is_alive()) else {
+                continue;
+            };
+            live_ids.push(out.name);
+            let entry = self
+                .state
+                .gamma_controls
+                .entry(out.name)
+                .or_insert_with(|| (manager.get_gamma_control(wl_out, &qh, out.name), 0));
+            if entry.1 > 0 {
+                let _ = upload_gamma_ramp(&entry.0, entry.1, kelvin);
+            }
+        }
+        self.state.gamma_controls.retain(|id, (ctrl, _)| {
+            let keep = live_ids.contains(id);
+            if !keep {
+                ctrl.destroy();
+            }
+            keep
+        });
+        if let Some(conn) = core.live_connection() {
+            let _ = conn.flush();
+        }
+        true
+    }
+
+    pub fn set_output_power(&mut self, core: &WaylandConnection, on: bool) -> bool {
+        let outputs: Vec<_> = core
+            .outputs()
+            .iter()
+            .filter_map(|o| core.live_output(o.id))
+            .collect();
+        let ok = self
+            .state
+            .output_power
+            .set_mode(outputs, on, &self.queue.handle());
+        if let Some(conn) = core.live_connection() {
+            let _ = conn.flush();
+        }
+        ok
+    }
+
+    pub fn arm_idle_watch(
+        &mut self,
+        core: &WaylandConnection,
+        tag: u64,
+        timeout_ms: u32,
+        input_only: bool,
+    ) -> bool {
+        self.disarm_idle_watch(tag);
+        let Some(seat) = core.live_globals().seat.as_ref() else {
+            return false;
+        };
+        let qh = self.queue.handle();
+        let Some(watch) = self
+            .state
+            .globals
+            .create_idle_notification(timeout_ms, seat, input_only, &qh, tag)
+        else {
+            return false;
+        };
+        self.state.idle_watches.insert(tag, watch);
+        if let Some(conn) = core.live_connection() {
+            let _ = conn.flush();
+        }
+        true
+    }
+
+    pub fn disarm_idle_watch(&mut self, tag: u64) {
+        if let Some(watch) = self.state.idle_watches.remove(&tag) {
+            watch.destroy();
+        }
+    }
+
+    pub fn drain_idle_events(&mut self) -> Vec<(u64, bool)> {
+        std::mem::take(&mut self.state.idle_events)
+    }
+}
+
+fn upload_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, kelvin: i32) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let temp = f64::from(kelvin.clamp(1000, 10000)) / 100.0;
+    let (r, g, b) = if temp <= 66.0 {
+        let g = ((99.470_802_586_1 * temp.ln() - 161.119_568_166_1) / 255.0).clamp(0.0, 1.0);
+        let b = if temp <= 19.0 {
+            0.0
+        } else {
+            ((138.517_731_223_1 * (temp - 10.0).ln() - 305.044_792_730_7) / 255.0).clamp(0.0, 1.0)
+        };
+        (1.0, g, b)
+    } else {
+        let r = (329.698_727_446 * (temp - 60.0).powf(-0.133_204_759_2) / 255.0).clamp(0.0, 1.0);
+        let g = (288.122_169_528_3 * (temp - 60.0).powf(-0.075_514_849_2) / 255.0).clamp(0.0, 1.0);
+        (r, g, 1.0)
+    };
+    let count = size as usize;
+    let mut ramp = vec![0u16; count * 3];
+    let scale = if size > 1 {
+        65535.0 / f64::from(size - 1)
+    } else {
+        65535.0
+    };
+    for i in 0..count {
+        let base = i as f64 * scale;
+        ramp[i] = (r * base).clamp(0.0, 65535.0) as u16;
+        ramp[count + i] = (g * base).clamp(0.0, 65535.0) as u16;
+        ramp[2 * count + i] = (b * base).clamp(0.0, 65535.0) as u16;
+    }
+    let bytes: Vec<u8> = ramp.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let Ok(name) = CString::new("kaze-gamma") else {
+        return false;
+    };
+    let raw_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    if raw_fd < 0 {
+        return false;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    if unsafe { libc::ftruncate(fd.as_raw_fd(), bytes.len() as libc::off_t) } < 0 {
+        return false;
+    }
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                bytes[written..].as_ptr().cast(),
+                bytes.len() - written,
+            )
+        };
+        if n <= 0 {
+            return false;
+        }
+        written += n as usize;
+    }
+    unsafe {
+        libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
+    }
+    control.set_gamma(fd.as_fd());
+    true
+}
+
+impl Dispatch<ZwlrGammaControlV1, u32> for ShellState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrGammaControlV1,
+        event: zwlr_gamma_control_v1::Event,
+        output_name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_gamma_control_v1::Event::GammaSize { size } => {
+                if let Some((ctrl, stored_size)) = state.gamma_controls.get_mut(output_name) {
+                    *stored_size = size;
+                    if let Some(kelvin) = state.gamma_target_kelvin {
+                        let _ = upload_gamma_ramp(ctrl, size, kelvin);
+                    }
+                }
+            }
+            zwlr_gamma_control_v1::Event::Failed => {
+                state.gamma_controls.remove(output_name);
+                proxy.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, u64> for ShellState {
+    fn event(
+        state: &mut Self,
+        _: &ExtIdleNotificationV1,
+        event: ext_idle_notification_v1::Event,
+        tag: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_idle_notification_v1::Event::Idled => {
+                state.idle_events.push((*tag, true));
+            }
+            ext_idle_notification_v1::Event::Resumed => {
+                state.idle_events.push((*tag, false));
+            }
+            _ => {}
+        }
     }
 }
 

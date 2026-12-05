@@ -39,6 +39,7 @@ hl.env("TERMINAL", cfg.terminal)
 
 if cfg.fcitx5 == true or (cfg.fcitx5 ~= false and cfg.profile == "full") then
     hl.env("XMODIFIERS", "@im=fcitx")
+    hl.env("QT_IM_MODULES", "wayland;fcitx")
 end
 
 if type(cfg.drm_devices) == "string" and cfg.drm_devices ~= "" then

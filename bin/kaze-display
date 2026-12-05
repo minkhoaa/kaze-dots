@@ -47,7 +47,10 @@ Commands:
   --menu                     Open interactive display / presentation menu (default)
   --hotplug <monitor>        Handle external monitor plug event safely
   --on-disconnect <monitor>  Recover internal display & clean state on unplug
+  --lid-closed               Evacuate workspaces and disable internal panel if external active
+  --lid-opened               Re-enable internal panel and restore display topology
   --list                     Print connected monitors
+  scale <factor>             Set active monitor scale (1.0, 1.25, 1.5, 1.6667, 2.0) and sync Xft.dpi
   extend-right               Extend primary monitor to the right
   extend-left                Extend primary monitor to the left
   extend-up                  Extend external monitor above primary
@@ -127,6 +130,69 @@ local function revert_file_path()
         return nil
     end
     return rdir .. "/external-revert.json"
+end
+
+local function profiles_file_path()
+    local state_home = os.getenv("XDG_STATE_HOME")
+    if not state_home or state_home == "" then
+        local home = fs.home()
+        if not home or home == "" then
+            return nil
+        end
+        state_home = home .. "/.local/state"
+    end
+    return state_home .. "/kaze/display-profiles.json"
+end
+
+local function load_edid_profiles()
+    local path = profiles_file_path()
+    if not path then
+        return {}
+    end
+    local raw = fs.read_file(path)
+    if not raw or not raw:find("%S") then
+        return {}
+    end
+    local ok, tbl = pcall(json.decode, raw)
+    if ok and type(tbl) == "table" then
+        return tbl
+    end
+    return {}
+end
+
+local function save_edid_profile(monitors, mode_name, extra)
+    local path = profiles_file_path()
+    if not path or not mode_name or mode_name == "" then
+        return
+    end
+    local sig = display.edid_signature(monitors)
+    if sig == "" then
+        return
+    end
+    local profiles = load_edid_profiles()
+    local entry = {
+        mode = mode_name,
+        updated_at = os.time(),
+    }
+    if type(extra) == "table" then
+        for k, v in pairs(extra) do
+            entry[k] = v
+        end
+    end
+    profiles[sig] = entry
+    pcall(fs.write_atomic, path, json.encode(profiles) .. "\n")
+end
+
+local function sync_xft_dpi(scale)
+    local factor = tonumber(scale)
+    if not factor or factor <= 0 then
+        return
+    end
+    if not cmd_exists("xrdb") then
+        return
+    end
+    local dpi = math.floor(96 * factor + 0.5)
+    os.execute(string.format("printf 'Xft.dpi: %d\\n' | xrdb -merge >/dev/null 2>&1 || true", dpi))
 end
 
 local function run_locked_subcmd(lock_path, wait_secs, env_var, argv, capture_stdout)
@@ -938,7 +1004,7 @@ do
             end
         elseif not cmd then
             cmd = a
-        elseif not sub_arg and (cmd == "present" or cmd == "switch-present" or cmd == "virtual-share" or cmd == "switch-share") then
+        elseif not sub_arg and (cmd == "present" or cmd == "switch-present" or cmd == "virtual-share" or cmd == "switch-share" or cmd == "scale") then
             sub_arg = a
         else
             io.stderr:write("kaze-display: too many arguments\n")
@@ -951,6 +1017,7 @@ do
         cmd = cmd or "--menu"
         local VALID_CMDS = {
             ["--menu"] = true, ["--hotplug"] = true, ["--on-disconnect"] = true, ["--list"] = true,
+            ["--lid-closed"] = true, ["--lid-opened"] = true, scale = true,
             ["extend-right"] = true, ["extend-left"] = true, ["extend-up"] = true,
             mirror = true, ["mirror-scaled"] = true, ["stop-mirror"] = true,
             external = true, internal = true, auto = true,
@@ -1418,6 +1485,41 @@ if cmd == "--list" then
     os.exit(0)
 end
 
+if cmd == "--lid-closed" then
+    local ws_list = get_workspaces_and_clients()
+    local plan = display.plan_lid_closed(monitors, ws_list)
+    if plan.action == "lock_only" then
+        if cmd_exists("kaze-shell") then
+            os.execute("kaze-shell msg lock >/dev/null 2>&1 || true")
+        end
+        os.exit(0)
+    elseif plan.action == "clamshell" then
+        for _, mv in ipairs(plan.move_workspaces or {}) do
+            hypr_dispatch(string.format("moveworkspacetomonitor %s %s", tostring(mv.workspace), tostring(mv.target_monitor)))
+        end
+        for _, expr in ipairs(plan.eval_cmds or {}) do
+            hypr_eval(expr)
+        end
+        notify("Clamshell mode", string.format("Disabled %s; active on %s", tostring(plan.internal_name), tostring(plan.target_ext)), "low")
+    end
+    os.exit(0)
+end
+
+if cmd == "--lid-opened" then
+    local profiles = load_edid_profiles()
+    local sig = display.edid_signature(monitors)
+    local saved = sig ~= "" and profiles[sig] or nil
+    local plan = display.plan_lid_opened(monitors, saved)
+    for _, expr in ipairs(plan.eval_cmds or {}) do
+        hypr_eval(expr)
+    end
+    if plan.action == "restore_profile" and type(plan.mode) == "string" and plan.mode ~= "" then
+        cmd = plan.mode
+    else
+        os.exit(0)
+    end
+end
+
 if cmd == "--hotplug" then
     local cfg = hypr_user.load()
     local plugged = find_monitor_by_name(monitors, sub_arg)
@@ -1429,9 +1531,18 @@ if cmd == "--hotplug" then
     if ignore then
         os.exit(0)
     end
-    target_override = sub_arg
-    cmd = "--menu"
-    sub_arg = nil
+    local profiles = load_edid_profiles()
+    local sig = display.edid_signature(monitors)
+    local saved = (sig ~= "" and not pick_only) and profiles[sig] or nil
+    if type(saved) == "table" and type(saved.mode) == "string" and saved.mode ~= "" and saved.mode ~= "external" then
+        target_override = sub_arg
+        cmd = saved.mode
+        sub_arg = nil
+    else
+        target_override = sub_arg
+        cmd = "--menu"
+        sub_arg = nil
+    end
 end
 
 local state = load_state()
@@ -2143,6 +2254,9 @@ local function run_standard_mode(mode_name)
     end
 
     save_state(state)
+    if mode_name ~= "external" or no_confirm then
+        save_edid_profile(monitors, mode_name)
+    end
     refresh_present_indicator(state)
 
     if mode_name == "external" and external_needs_confirm and revert_plan then
@@ -2282,6 +2396,7 @@ if cmd == "--menu" then
         if not share_active then
             entries[#entries + 1] = { label = "Virtual Share (Meet / Discord 1080p)...", action = "virtual-share-pick" }
         end
+        entries[#entries + 1] = { label = "Display Scale (DPI)...", action = "submenu-scale" }
         entries[#entries + 1] = { label = "Auto Reset Monitors", action = "auto" }
     end
 
@@ -2293,9 +2408,20 @@ if cmd == "--menu" then
             { label = string.format("Extend Above (%s above %s)", ext.name, internal.name), action = "extend-up" },
             { label = string.format("External Only (%s)", ext.name), action = "external" },
             { label = string.format("Laptop Only (%s)", internal.name), action = "internal" },
+            { label = "Display Scale (DPI)...", action = "submenu-scale" },
             { label = "Auto Reset All Monitors", action = "auto" },
         }
         picked = run_dmenu_entries(extend_entries, "Layout > ")
+    end
+    if picked.action == "submenu-scale" then
+        local scale_entries = {
+            { label = "1.0x (100% / 96 DPI)", action = "scale", arg = "1" },
+            { label = "1.25x (125% / 120 DPI)", action = "scale", arg = "1.25" },
+            { label = "1.5x (150% / 144 DPI)", action = "scale", arg = "1.5" },
+            { label = "1.6667x (167% / 160 DPI)", action = "scale", arg = "1.6667" },
+            { label = "2.0x (200% / 192 DPI)", action = "scale", arg = "2" },
+        }
+        picked = run_dmenu_entries(scale_entries, "Scale > ")
     end
     cmd = picked.action
     sub_arg = picked.arg
@@ -2393,6 +2519,36 @@ elseif cmd == "toggle-preview" then
     run_toggle_preview()
 elseif cmd == "toggle-window-share" then
     run_toggle_window_share()
+elseif cmd == "scale" then
+    local factor = tonumber(sub_arg)
+    if not factor or factor < 0.5 or factor > 4.0 then
+        io.stderr:write("kaze-display: scale requires a factor between 0.5 and 4.0\n")
+        os.exit(2)
+    end
+    local target = target_ext or primary_phys or internal
+    if not target then
+        io.stderr:write("kaze-display: no active monitor to scale\n")
+        os.exit(1)
+    end
+    local mode = "preferred"
+    if (tonumber(target.width) or 0) > 0 and (tonumber(target.height) or 0) > 0 then
+        if (tonumber(target.refresh) or 0) > 0 then
+            mode = string.format("%dx%d@%.2f", math.floor(target.width), math.floor(target.height), target.refresh)
+        else
+            mode = string.format("%dx%d", math.floor(target.width), math.floor(target.height))
+        end
+    end
+    local pos = string.format("%dx%d", math.floor(target.x or 0), math.floor(target.y or 0))
+    local expr = string.format(
+        'hl.monitor({ output = %q, mode = %q, position = %q, scale = %s, disabled = false, mirror = "" })',
+        target.name,
+        mode,
+        pos,
+        tostring(factor)
+    )
+    hypr_eval(expr)
+    sync_xft_dpi(factor)
+    notify("Display scale updated", string.format("%s set to %sx", target.name, tostring(factor)), "low")
 elseif cmd == "stop-virtual" then
     run_stop_virtual()
 else

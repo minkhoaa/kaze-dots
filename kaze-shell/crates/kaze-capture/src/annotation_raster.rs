@@ -115,6 +115,9 @@ fn glyph(c: char) -> [u8; 7] {
         '-' => [0, 0, 0, 31, 0, 0, 0],
         ':' => [0, 4, 4, 0, 4, 4, 0],
         '!' => [4, 4, 4, 4, 4, 0, 4],
+        '#' => [10, 31, 10, 10, 31, 10, 0],
+        '|' => [4, 4, 4, 4, 4, 4, 4],
+        '%' => [25, 25, 2, 4, 8, 19, 19],
         '/' => [1, 1, 2, 4, 8, 16, 16],
         '(' => [2, 4, 8, 8, 8, 4, 2],
         ')' => [8, 4, 2, 2, 2, 4, 8],
@@ -127,6 +130,176 @@ pub fn measure_text(annotation: &Annotation) -> Rect {
 }
 pub fn measure_text_caret(annotation: &Annotation, width: f64) -> Rect {
     BitmapText.caret(annotation, width)
+}
+
+pub(crate) fn measure_bitmap_text(text: &str, px_height: f64) -> (f64, f64) {
+    let unit = px_height.max(1.0) / 7.0;
+    let cols = text
+        .split('\n')
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let rows = text.split('\n').count().max(1);
+    let w = if cols == 0 {
+        0.0
+    } else {
+        (cols as f64 * 6.0 - 1.0) * unit
+    };
+    let h = (rows as f64 * 9.0 - 2.0) * unit;
+    (w, h)
+}
+
+pub(crate) fn draw_bitmap_text(
+    image: &mut ScreencopyImage,
+    text: &str,
+    x: f64,
+    y: f64,
+    px_height: f64,
+    color: Rgba<u8>,
+) {
+    let unit = px_height.max(1.0) / 7.0;
+    let (w, h) = image.dimensions();
+    if w == 0 || h == 0 || color[3] == 0 {
+        return;
+    }
+    let (text_w, text_h) = measure_bitmap_text(text, px_height);
+    let x0 = (x.floor() as i64).max(0) as u32;
+    let y0 = (y.floor() as i64).max(0) as u32;
+    let x1 = ((x + text_w).ceil() as i64).clamp(0, i64::from(w)) as u32;
+    let y1 = ((y + text_h).ceil() as i64).clamp(0, i64::from(h)) as u32;
+    for py in y0..y1 {
+        let row_f = (f64::from(py) + 0.5 - y) / unit;
+        if row_f < 0.0 {
+            continue;
+        }
+        let row = row_f as usize;
+        if row % 9 >= 7 {
+            continue;
+        }
+        let line_idx = row / 9;
+        let Some(line) = text.split('\n').nth(line_idx) else {
+            continue;
+        };
+        for px in x0..x1 {
+            let col_f = (f64::from(px) + 0.5 - x) / unit;
+            if col_f < 0.0 {
+                continue;
+            }
+            let col = col_f as usize;
+            if col % 6 >= 5 {
+                continue;
+            }
+            if line
+                .chars()
+                .nth(col / 6)
+                .is_some_and(|ch| glyph(ch)[row % 9] & (16 >> (col % 6)) != 0)
+            {
+                blend(image.get_pixel_mut(px, py), color);
+            }
+        }
+    }
+}
+
+pub(crate) fn fill_rect_alpha(image: &mut ScreencopyImage, rect: Rect, color: Rgba<u8>) {
+    let (w, h) = image.dimensions();
+    if w == 0 || h == 0 || color[3] == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let x0 = (rect.x.floor() as i64).clamp(0, i64::from(w)) as u32;
+    let y0 = (rect.y.floor() as i64).clamp(0, i64::from(h)) as u32;
+    let x1 = (rect.right().ceil() as i64).clamp(0, i64::from(w)) as u32;
+    let y1 = (rect.bottom().ceil() as i64).clamp(0, i64::from(h)) as u32;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            blend(image.get_pixel_mut(px, py), color);
+        }
+    }
+}
+
+pub(crate) fn fill_rounded_rect(
+    image: &mut ScreencopyImage,
+    rect: Rect,
+    radius: f64,
+    color: Rgba<u8>,
+) {
+    let (w, h) = image.dimensions();
+    if w == 0 || h == 0 || color[3] == 0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let r = radius.clamp(0.0, rect.width.min(rect.height) * 0.5);
+    let x0 = (rect.x.floor() as i64).clamp(0, i64::from(w)) as u32;
+    let y0 = (rect.y.floor() as i64).clamp(0, i64::from(h)) as u32;
+    let x1 = (rect.right().ceil() as i64).clamp(0, i64::from(w)) as u32;
+    let y1 = (rect.bottom().ceil() as i64).clamp(0, i64::from(h)) as u32;
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+    let half_w = rect.width * 0.5 - r;
+    let half_h = rect.height * 0.5 - r;
+    for py in y0..y1 {
+        let dy = (f64::from(py) + 0.5 - cy).abs() - half_h;
+        for px in x0..x1 {
+            let dx = (f64::from(px) + 0.5 - cx).abs() - half_w;
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let mut c = color;
+                c[3] = (f64::from(c[3]) * cov).round() as u8;
+                blend(image.get_pixel_mut(px, py), c);
+            }
+        }
+    }
+}
+
+pub(crate) fn stroke_rect(
+    image: &mut ScreencopyImage,
+    rect: Rect,
+    thickness: f64,
+    color: Rgba<u8>,
+) {
+    if thickness <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let t = thickness.min(rect.width * 0.5).min(rect.height * 0.5);
+    fill_rect_alpha(
+        image,
+        Rect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: t,
+        },
+        color,
+    );
+    fill_rect_alpha(
+        image,
+        Rect {
+            x: rect.x,
+            y: rect.bottom() - t,
+            width: rect.width,
+            height: t,
+        },
+        color,
+    );
+    fill_rect_alpha(
+        image,
+        Rect {
+            x: rect.x,
+            y: rect.y + t,
+            width: t,
+            height: (rect.height - 2.0 * t).max(0.0),
+        },
+        color,
+    );
+    fill_rect_alpha(
+        image,
+        Rect {
+            x: rect.right() - t,
+            y: rect.y + t,
+            width: t,
+            height: (rect.height - 2.0 * t).max(0.0),
+        },
+        color,
+    );
 }
 
 #[derive(Clone, Copy)]

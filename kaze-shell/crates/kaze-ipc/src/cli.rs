@@ -332,6 +332,38 @@ mod tests {
             build_cli_action(&["kaze-shell", "msg"]),
             CliAction::Error(_)
         ));
+        assert_eq!(
+            render_args_spec(find_msg_command("brightness-osd").expect("brightness-osd")),
+            "[value]"
+        );
+        assert_eq!(
+            render_args_spec(
+                find_msg_command("keyboard-backlight-osd").expect("keyboard-backlight-osd")
+            ),
+            "[value]"
+        );
+        assert!(!find_msg_command("panel-open")
+            .expect("panel-open")
+            .summary
+            .contains("/emo"));
+        assert!(!find_msg_command("panel-toggle")
+            .expect("panel-toggle")
+            .summary
+            .contains("/emo"));
+        for name in [
+            "apply-templates",
+            "bluetooth-set",
+            "caffeine-status",
+            "color-scheme-wallpaper-tonal",
+            "color-scheme-wallpaper-vibrant",
+            "get-color-scheme",
+            "nightlight-set",
+            "notification-dismiss",
+            "plugins-list",
+            "set-color-scheme",
+        ] {
+            assert!(find_msg_command(name).is_some(), "missing {name}");
+        }
     }
 
     #[test]

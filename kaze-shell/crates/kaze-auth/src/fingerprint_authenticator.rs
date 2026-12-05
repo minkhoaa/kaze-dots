@@ -151,14 +151,23 @@ impl<'a> Device<'a> {
 }
 
 pub async fn authenticate(
-    mut cancelled: watch::Receiver<bool>,
+    cancelled: watch::Receiver<bool>,
     initially_sleeping: bool,
-    mut status: impl FnMut(Status),
+    status: impl FnMut(Status),
 ) -> zbus::Result<Outcome> {
     let conn = zbus::connection::Builder::system()?
         .method_timeout(Duration::from_secs(3))
         .build()
         .await?;
+    authenticate_on(conn, cancelled, initially_sleeping, status).await
+}
+
+pub async fn authenticate_on(
+    conn: Connection,
+    mut cancelled: watch::Receiver<bool>,
+    initially_sleeping: bool,
+    mut status: impl FnMut(Status),
+) -> zbus::Result<Outcome> {
     let login = Proxy::new(&conn, LOGIN, LOGIN_PATH, LOGIN_MANAGER).await?;
     let mut sleep = login.receive_signal("PrepareForSleep").await?;
     let mut sleeping = initially_sleeping;
@@ -166,7 +175,7 @@ pub async fn authenticate(
     let mut retries: u8 = 0;
     let mut retry = false;
     let mut reclaimed = false;
-    let mut due = Some(Instant::now());
+    let mut due = (!initially_sleeping).then(Instant::now);
     let mut verifying = false;
     let result = loop {
         if *cancelled.borrow() {
@@ -187,6 +196,9 @@ pub async fn authenticate(
                     verifying = false;
                     due = (!value).then(Instant::now);
                     retry = false;
+                    if !value {
+                        reclaimed = false;
+                    }
                 }
             }
             _ = async { if let Some(due) = due { sleep_until(due).await; } }, if due.is_some() && !sleeping => {

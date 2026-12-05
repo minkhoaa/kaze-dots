@@ -532,34 +532,69 @@ draw_style_card() {
 }
 
 STYLE_IDS=(
-    "island"
-    "zentui"
-    "swiss"
-    "ghost"
+    "omarchy-rail"
+    "swiss-grid"
+    "corner-hud"
+    "ghost-zero"
+    "dynamic-island"
+    "hardware-notch"
+    "glass-studio"
+    "floating-rail"
+    "tui-hacker"
+    "retro-90s"
+    "cinema-frame"
 )
 STYLE_TITLES=(
-    "Dynamic Island"
-    "Zentui / Left Rail"
+    "Omarchy / Brutalist"
     "Swiss Grid"
+    "Corner HUD"
     "Ghost / Zero-Bar"
+    "Dynamic Island"
+    "Hardware Notch"
+    "Glass Studio"
+    "Floating Rail"
+    "TUI / Hacker Frame"
+    "Retro 90s / Pixel OS"
+    "Cinema Frame"
 )
 STYLE_GROUPS=(
-    "Layout"
-    "Layout"
-    "Layout"
-    "Layout"
+    "Angular"
+    "Angular"
+    "Angular"
+    "Angular"
+    "Dynamic"
+    "Dynamic"
+    "Dynamic"
+    "Dynamic"
+    "Retro"
+    "Retro"
+    "Retro"
 )
 STYLE_TAGS=(
+    ""
+    ""
+    ""
+    ""
     "[Default]"
+    ""
+    ""
+    ""
     ""
     ""
     ""
 )
 STYLE_DESCS=(
-    "Centered pill expanding on media, record & share (12px rounding)"
-    "Left 42px Material 3 rail, rounded shell chrome, sharp windows"
-    "Warm paper-light 30px text strip, 1px borders"
-    "0px edge-to-edge workspace; hold Super or edge to peek bar"
+    "Flush left 42px industrial rail, 0px corners, 2px borders"
+    "Warm paper light grid, 1px lines, text-only top bar"
+    "Two corner clusters with empty center horizon"
+    "0px edge-to-edge windows; hold Super or edge to peek bar"
+    "Centered black pill expanding on media, record & share"
+    "Flush top center hardware notch with concave corners"
+    "28px frosted top bar + auto-hiding bottom dock"
+    "Top window/clock pill + left workspace/app rail"
+    "Monospace [ bracketed ] clusters & phosphor CRT palette"
+    "Win95/BeOS bottom taskbar, Start button & 2-tone bevels"
+    "Wide 28px gallery margins + slim 22px bottom subtitle"
 )
 STYLE_SCROLL=0
 
@@ -571,7 +606,7 @@ style_index_of() {
             return 0
         fi
     done
-    echo "0"
+    echo "4"
 }
 
 draw_screen_style() {
@@ -619,7 +654,7 @@ draw_screen_style() {
     fi
 
     tui_box_bottom
-    tui_render_footer "Up/Down Move   1-4 Jump   Enter Next   Esc Back   p Packages"
+    tui_render_footer "Up/Down Move   1-9,0 Jump   Enter Next   Esc Back   p Packages"
     frame_flush "$FRAME_LINES"
 }
 
@@ -867,7 +902,7 @@ draw_screen_review() {
     local prof_extra=""
     (( ${#ADDON_PACKAGES[@]} > 0 )) && prof_extra=" + ${#ADDON_PACKAGES[@]} add-on"
     tui_box_kv 14 "Profile" "${PROFILE} (${#PACKAGES[@]} official${prof_extra} + ${#AUR_PACKAGES[@]} AUR)" "$prof_col"
-    tui_box_kv 14 "Layout preset" "${STYLE} (switch anytime via kaze-style / Super+Shift+I)" "$C_CYAN"
+    tui_box_kv 14 "Visual style" "${STYLE} (switch anytime via kaze-style / Super+Shift+I)" "$C_CYAN"
 
     local pkg_desc="sudo pacman -Syu --needed"
     [[ "$PACMAN_NOCONFIRM" == true ]] && pkg_desc+=" --noconfirm"
@@ -1210,8 +1245,12 @@ run_tui_wizard() {
                         STYLE="${STYLE_IDS[$s_idx]}"
                         STYLE_EXPLICIT=true
                         ;;
-                    1|2|3|4)
+                    1|2|3|4|5|6|7|8|9)
                         STYLE="${STYLE_IDS[$(( key - 1 ))]}"
+                        STYLE_EXPLICIT=true
+                        ;;
+                    0)
+                        STYLE="${STYLE_IDS[9]}"
                         STYLE_EXPLICIT=true
                         ;;
                     ENTER|RIGHT|TAB)

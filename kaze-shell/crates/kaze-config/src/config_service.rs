@@ -753,6 +753,27 @@ impl ConfigService {
         )
     }
 
+    pub fn overridden_paths(&self) -> Vec<String> {
+        fn collect(prefix: &str, table: &Table, out: &mut Vec<String>) {
+            for (key, value) in table {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                if let Some(sub) = value.as_table() {
+                    collect(&path, sub, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect("", &self.overrides, &mut out);
+        out.sort();
+        out
+    }
+
     pub fn set_override(&mut self, path: &[&str], value: Value) -> Result<bool, ConfigProblem> {
         let candidate = self.override_context().set_override(path, value);
         self.commit_override_candidate(candidate)

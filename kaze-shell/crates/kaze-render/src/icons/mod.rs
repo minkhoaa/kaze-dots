@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use resvg::usvg;
 use tiny_skia::{Color as SkiaColor, FillRule, Paint, Path, Pixmap, Transform};
@@ -10,7 +10,7 @@ pub const KAZE_MARK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" widt
 
 macro_rules! material_paths {
     ($($id:ident => $outline:literal $(, $filled:literal)?;)+) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
         enum Symbol { $($id,)+ }
         const PATHS: &[(&str, Option<&str>)] = &[$(($outline, material_paths!(@filled $($filled)?))),+];
     };
@@ -66,10 +66,12 @@ fn resolve_symbol(name: &str) -> Option<(Symbol, bool)> {
         "device-desktop" | "device-desktop-cog" | "device-tv" | "gpu-usage" | "display" => {
             (Symbol::Display, false)
         }
-        "screen-share" | "cast" => (Symbol::Cast, false),
+        "screen-share" | "cast" | "presentation" => (Symbol::Cast, false),
         "screen-share-off" => (Symbol::Cast, false),
         "screenshot" | "crop" => (Symbol::Crop, false),
         "camera" | "camera-off" => (Symbol::Camera, false),
+        "video" | "record" => (Symbol::Video, false),
+        "server" | "mirror" => (Symbol::Server, false),
         "photo" | "image" | "wallpaper" | "wallpaper-selector" | "library-photo" | "wall"
         | "background" | "texture" | "png" | "jpg" | "gif" | "bmp" => (Symbol::Photo, false),
         "palette" | "paint" | "color-swatch" | "alpha" => (Symbol::PaintBucket, false),
@@ -84,11 +86,11 @@ fn resolve_symbol(name: &str) -> Option<(Symbol, bool)> {
         "wifi-off" => (Symbol::WifiOff, false),
         "ethernet" => (Symbol::Ethernet, false),
         "vpn" => (Symbol::Vpn, false),
-        "bluetooth"
-        | "bluetooth-connected"
-        | "bluetooth-off"
-        | "bluetooth-device-generic"
-        | "bluetooth-device-keyboard" => (Symbol::Bluetooth, false),
+        "bluetooth" | "bluetooth-device-generic" | "bluetooth-device-keyboard" => {
+            (Symbol::Bluetooth, false)
+        }
+        "bluetooth-connected" => (Symbol::BluetoothConnected, false),
+        "bluetooth-off" => (Symbol::BluetoothOff, false),
         "headphones"
         | "headset"
         | "device-airpods"
@@ -101,8 +103,8 @@ fn resolve_symbol(name: &str) -> Option<(Symbol, bool)> {
         "volume-2" | "volume-medium" | "volume-low" => (Symbol::VolumeLow, false),
         "volume-3" | "volume-x" | "volume-zero" => (Symbol::VolumeZero, false),
         "volume-off" | "volume-mute" | "volume-muted" => (Symbol::VolumeMuted, false),
-        "microphone" | "bluetooth-device-microphone" => (Symbol::Mic, false),
-        "microphone-off" | "microphone-mute" => (Symbol::MicMuted, false),
+        "mic" | "microphone" | "bluetooth-device-microphone" => (Symbol::Mic, false),
+        "mic-off" | "microphone-off" | "microphone-mute" => (Symbol::MicMuted, false),
         "battery" | "battery-critical" | "battery-0" => (Symbol::Battery0, false),
         "battery-1" | "battery-low" => (Symbol::Battery1, false),
         "battery-2" => (Symbol::Battery2, false),
@@ -118,10 +120,9 @@ fn resolve_symbol(name: &str) -> Option<(Symbol, bool)> {
         "battery-charging-4" => (Symbol::Charging4, false),
         "battery-charging-5" => (Symbol::Charging5, false),
         "battery-charging" | "battery-plugged" => (Symbol::BatteryCharging, false),
-        "brightness" | "brightness-up" | "brightness-high" | "sun" | "weather-clear"
-        | "weather-sun" | "sunrise" | "sunset" | "weather-sunrise" | "weather-sunset" => {
-            (Symbol::Brightness, false)
-        }
+        "brightness" | "brightness-up" | "brightness-high" | "brightness-medium" | "sun"
+        | "weather-clear" | "weather-sun" | "sunrise" | "sunset" | "weather-sunrise"
+        | "weather-sunset" => (Symbol::Brightness, false),
         "brightness-down" | "brightness-low" => (Symbol::Brightness, false),
         "moon" | "moon-off" | "moon-stars" | "nightlight-on" | "nightlight-off"
         | "nightlight-forced" | "weather-moon" | "weather-moon-stars" => {
@@ -134,9 +135,11 @@ fn resolve_symbol(name: &str) -> Option<(Symbol, bool)> {
         "player-skip-back" | "skip-back" | "media-prev" => (Symbol::Prev, true),
         "player-skip-forward" | "skip-forward" | "media-next" => (Symbol::Next, true),
         "player-stop" | "stop" => (Symbol::Record, false),
-        "disc" | "music" => (Symbol::Music, false),
+        "disc" => (Symbol::Disc, false),
+        "music" => (Symbol::Music, false),
         "arrows-shuffle" | "shuffle" => (Symbol::Refresh, false),
-        "lock" | "lock-open" | "password" => (Symbol::Lock, false),
+        "lock" | "password" => (Symbol::Lock, false),
+        "lock-open" => (Symbol::LockOpen, false),
         "shield" | "shield-lock" | "shield-exclamation" | "shield-alert" | "official-plugin" => {
             (Symbol::Shield, false)
         }
@@ -147,9 +150,11 @@ fn resolve_symbol(name: &str) -> Option<(Symbol, bool)> {
         "suspend" => (Symbol::Suspend, false),
         "hibernate" | "zzz" => (Symbol::Hibernate, false),
         "logout" => (Symbol::Logout, false),
-        "bolt" | "gauge" | "performance" | "scale" | "balanced" | "leaf" | "powersaver"
-        | "brand-speedtest" | "cpu-usage" | "activity-heartbeat" => (Symbol::PowerProfile, false),
+        "bolt" | "gauge" | "performance" | "power-performance" | "scale" | "balanced"
+        | "power-balanced" | "leaf" | "powersaver" | "power-saver" | "brand-speedtest"
+        | "cpu-usage" | "activity-heartbeat" => (Symbol::PowerProfile, false),
         "cpu" | "memory" | "database" | "storage" | "stack-2" => (Symbol::Cpu, false),
+        "hard-drive" => (Symbol::HardDrive, false),
         "thermometer" | "flame" | "cpu-temperature" => (Symbol::Thermometer, false),
         "clock" | "history" | "hourglass" | "hourglass-empty" | "busy" => (Symbol::Clock, false),
         "calendar" | "calendar-event" => (Symbol::Calendar, false),
@@ -248,6 +253,20 @@ fn cached_path(symbol: Symbol, filled: bool) -> Option<&'static Path> {
         .as_ref()
 }
 
+type IconMaskKey = (Symbol, bool, u16, u16, u16);
+
+fn icon_mask_cache() -> &'static Mutex<Vec<(IconMaskKey, RasterizedRun)>> {
+    static MASK_CACHE: OnceLock<Mutex<Vec<(IconMaskKey, RasterizedRun)>>> = OnceLock::new();
+    MASK_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn clear_icon_mask_cache() {
+    if let Ok(mut guard) = icon_mask_cache().lock() {
+        guard.clear();
+        guard.shrink_to_fit();
+    }
+}
+
 pub fn rasterize_icon_mask(
     name: &str,
     size: f32,
@@ -256,27 +275,47 @@ pub fn rasterize_icon_mask(
     box_h: f32,
 ) -> Option<RasterizedRun> {
     let (symbol, filled) = resolve_symbol(name)?;
-    let path = cached_path(symbol, filled)?;
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
     } else {
         1.0
     };
     let px_size = (size.max(1.0) * scale).round().clamp(1.0, 512.0);
+    let box_px_w = (box_w.max(0.0) * scale).round();
+    let box_px_h = (box_h.max(0.0) * scale).round();
+    let key: IconMaskKey = (
+        symbol,
+        filled,
+        px_size as u16,
+        box_px_w.clamp(0.0, u16::MAX as f32) as u16,
+        box_px_h.clamp(0.0, u16::MAX as f32) as u16,
+    );
+    if let Ok(guard) = icon_mask_cache().lock() {
+        if let Some((_, cached)) = guard.iter().find(|(k, _)| *k == key) {
+            return Some(cached.clone());
+        }
+    }
+    let path = cached_path(symbol, filled)?;
     let bounds = path.bounds();
     let max_dim = bounds.width().max(bounds.height());
     if max_dim <= 0.0 {
         return None;
     }
-    let target_ink = (px_size * 0.84).max(1.0);
-    let s = target_ink / max_dim;
-    let draw_w = (bounds.width() * s).ceil().max(1.0) as u32;
-    let draw_h = (bounds.height() * s).ceil().max(1.0) as u32;
-    let canvas_w = draw_w + 2;
-    let canvas_h = draw_h + 2;
+    let box_px_w = if box_px_w > 0.0 { box_px_w } else { px_size };
+    let box_px_h = if box_px_h > 0.0 { box_px_h } else { px_size };
+    let s = (px_size / 24.0).min(px_size / max_dim);
+    let scaled_w = bounds.width() * s;
+    let scaled_h = bounds.height() * s;
+    let origin_x = (box_px_w - scaled_w) * 0.5;
+    let origin_y = (box_px_h - scaled_h) * 0.5;
+    let pad = 2.0_f32;
+    let base_x = (origin_x - pad).floor();
+    let base_y = (origin_y - pad).floor();
+    let canvas_w = ((origin_x + scaled_w + pad).ceil() - base_x).clamp(1.0, 1024.0) as u32;
+    let canvas_h = ((origin_y + scaled_h + pad).ceil() - base_y).clamp(1.0, 1024.0) as u32;
     let mut pixmap = Pixmap::new(canvas_w, canvas_h)?;
-    let tx = (canvas_w as f32 - bounds.width() * s) * 0.5 - bounds.left() * s;
-    let ty = (canvas_h as f32 - bounds.height() * s) * 0.5 - bounds.top() * s;
+    let tx = origin_x - base_x - bounds.left() * s;
+    let ty = origin_y - base_y - bounds.top() * s;
     let mut paint = Paint::default();
     paint.set_color(SkiaColor::WHITE);
     paint.anti_alias = true;
@@ -314,18 +353,23 @@ pub fn rasterize_icon_mask(
             data.push(raw[((y * canvas_w + x) * 4 + 3) as usize]);
         }
     }
-    let box_px_w = (box_w.max(0.0) * scale).round();
-    let box_px_h = (box_h.max(0.0) * scale).round();
-    let offset_x = ((box_px_w - out_w as f32) * 0.5).floor() as i32;
-    let offset_y = ((box_px_h - out_h as f32) * 0.5).floor() as i32;
-    Some(RasterizedRun {
+    let offset_x = base_x as i32 + min_x as i32;
+    let offset_y = base_y as i32 + min_y as i32;
+    let run = RasterizedRun {
         width: out_w,
         height: out_h,
         offset_x,
         offset_y,
         is_rgba: false,
         data,
-    })
+    };
+    if let Ok(mut guard) = icon_mask_cache().lock() {
+        if guard.len() >= 64 {
+            guard.remove(0);
+        }
+        guard.push((key, run.clone()));
+    }
+    Some(run)
 }
 
 pub fn draw_icon_pixmap(
@@ -446,6 +490,9 @@ mod tests {
         "crop",
         "camera",
         "camera-off",
+        "video",
+        "server",
+        "presentation",
         "photo",
         "image",
         "wallpaper",
@@ -495,6 +542,8 @@ mod tests {
         "volume-off",
         "volume-mute",
         "volume-muted",
+        "mic",
+        "mic-off",
         "microphone",
         "microphone-off",
         "microphone-mute",
@@ -521,6 +570,7 @@ mod tests {
         "brightness",
         "brightness-up",
         "brightness-high",
+        "brightness-medium",
         "brightness-down",
         "brightness-low",
         "sun",
@@ -559,12 +609,16 @@ mod tests {
         "bolt",
         "gauge",
         "performance",
+        "power-performance",
         "balanced",
+        "power-balanced",
         "powersaver",
+        "power-saver",
         "cpu",
         "memory",
         "database",
         "storage",
+        "hard-drive",
         "stack-2",
         "thermometer",
         "flame",

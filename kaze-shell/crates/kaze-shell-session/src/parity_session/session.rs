@@ -6,11 +6,12 @@ use kaze_ui::kit_controls::{ButtonVariant, ControlCanvas, ControlState, Ring};
 use kaze_ui::kit_layout::{PopupChrome, RuntimeStyle, Style};
 use kaze_ui::{ColorRole, Palette, Rect, Size};
 
-use super::{centered, frame, label, rect, surface, Surface};
+use super::{centered, frame, label, rect, shadow, surface, Surface};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionEntry {
     pub action: String,
+    pub command: Option<String>,
     pub label: String,
     pub glyph: String,
     pub shortcut: Option<String>,
@@ -82,6 +83,7 @@ impl SessionParity {
                 };
                 Some(SessionEntry {
                     action: row.action.clone(),
+                    command: row.command.clone(),
                     label: row
                         .label
                         .as_deref()
@@ -121,7 +123,7 @@ impl SessionParity {
             hovered: None,
             selected: None,
             confirming: None,
-            shadow: None,
+            shadow: Some(ShadowStyle::default()),
         }
     }
 }
@@ -186,9 +188,16 @@ fn draw_entry(
         );
         let pending = panel.confirming.filter(|countdown| countdown.entry == i);
         if let Some(countdown) = pending {
-            let error = canvas.color(ColorRole::Error);
-            canvas.rect(card, 9.0, error.with_alpha(0.18));
-            canvas.border(card, 9.0, error, Style::EMPHASIZED_BORDER_WIDTH);
+            let pressed = entry.variant.colors(
+                canvas.palette,
+                canvas.theme,
+                ControlState {
+                    pressed: true,
+                    ..state
+                },
+                None,
+            );
+            canvas.rect(card, 9.0, pressed.fill.multiply_alpha(0.58));
             let ring = centered(card, 64.0, 64.0);
             let seconds = if countdown.remaining_seconds.is_finite() {
                 countdown.remaining_seconds.max(0.0)
@@ -203,16 +212,20 @@ fn draw_entry(
             Ring {
                 progress,
                 thickness: 5.5,
-                track: Some(error.multiply_alpha(0.24)),
-                fill: Some(error),
+                track: Some(pressed.content.multiply_alpha(0.22)),
+                fill: Some(pressed.content),
             }
             .draw(canvas, ring);
-            let digits_text = format!("{:.0}", seconds.ceil());
-            let mut digits = label(&digits_text, 22.0, error, 700, TextAlign::Center);
-            digits.family = kaze_ui::TABULAR_FONT_FAMILY;
-            digits.draw(canvas, ring);
+            label(
+                &format!("{:.0}", seconds.ceil()),
+                22.0,
+                pressed.content,
+                700,
+                TextAlign::Center,
+            )
+            .draw(canvas, ring);
             let cancel = rect(card.x + card.width - 24.0, card.y + 4.0, 20.0, 20.0);
-            canvas.glyph(cancel, "x", 12.0, error);
+            canvas.glyph(cancel, "x", 12.0, pressed.content);
             canvas.hit("confirm-cancel", cancel, state);
         } else if let Some(shortcut) = entry
             .shortcut
@@ -260,12 +273,15 @@ pub fn render_session_parity(panel: &SessionParity, palette: &Palette) -> Surfac
     };
     let chrome = PopupChrome::new(
         size,
-        ShadowStyle::default(),
-        false,
+        panel.shadow.unwrap_or_default(),
+        panel.shadow.is_some(),
         &RuntimeStyle::default(),
     );
     let content = chrome.content_rect();
-    surface(chrome.surface_size(), palette, Vec::new(), |canvas| {
+    let ops = panel
+        .shadow
+        .map_or_else(Vec::new, |s| shadow(palette, content, 12.0, s, 1.0));
+    surface(chrome.surface_size(), palette, ops, |canvas| {
         frame(canvas, content, 12.0, ColorRole::Surface);
         for (i, entry) in panel.entries.iter().enumerate() {
             let x = content.x + 14.0 + (i % columns) as f32 * 164.0;

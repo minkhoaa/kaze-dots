@@ -391,6 +391,14 @@ pub fn render_switcher_parity(
     };
     let host = center(bounds, layout.width, layout.height);
     let boxed = state.mode != SwitcherMode::Carousel;
+    let outline = |canvas: &ControlCanvas<'_>| {
+        (
+            canvas
+                .color(OutlineVariant)
+                .multiply_alpha(Style::DISABLED_OUTLINE_ALPHA),
+            Style::BORDER_WIDTH,
+        )
+    };
     render_surface(palette, &local_style, output, |canvas| {
         canvas.rect(
             bounds,
@@ -402,11 +410,13 @@ pub fn render_switcher_parity(
         canvas.hit("cancel", bounds, ControlState::default());
         canvas.clipped(bounds, 0.0, |canvas| {
             if boxed {
-                canvas.kds_surface_frame(
+                color_frame(
+                    canvas,
                     host,
-                    canvas.theme.radius(Style::RADIUS_XL),
-                    canvas.color(Surface).multiply_alpha(style.panel_opacity),
-                    true,
+                    Style::RADIUS_XL,
+                    Surface,
+                    style.panel_opacity,
+                    Some(outline(canvas)),
                 );
                 canvas.hit("switcher", host, ControlState::default());
             }
@@ -417,22 +427,23 @@ pub fn render_switcher_parity(
             }
             if state.show_count {
                 let badge = translate(layout.count, host);
-                canvas.kds_surface_frame(
+                color_frame(
+                    canvas,
                     badge,
-                    canvas.theme.radius(Style::RADIUS_MD),
-                    canvas.color(Surface).multiply_alpha(style.card_opacity),
-                    true,
+                    Style::RADIUS_MD,
+                    Surface,
+                    style.card_opacity,
+                    Some(outline(canvas)),
                 );
                 let label = format!("{} / {}", selected + 1, state.items.len());
-                let mut count_label = centered(draw.label(
+                centered(draw.label(
                     canvas,
                     &label,
                     Style::FONT_SIZE_CAPTION,
                     500,
                     OnSurfaceVariant,
-                ));
-                count_label.family = kaze_ui::TABULAR_FONT_FAMILY;
-                count_label.draw(canvas, badge);
+                ))
+                .draw(canvas, badge);
             }
             layout
                 .cards
@@ -512,29 +523,29 @@ fn paint_switcher_card(
         },
     );
     let radius = canvas.theme.radius(Style::RADIUS_XL);
-    canvas.kds_surface_frame(
-        frame,
-        radius,
-        canvas
-            .color(Surface)
-            .multiply_alpha(draw.style.card_opacity),
-        !selected && !control.hovered,
-    );
-    if selected {
-        canvas.border(
-            frame,
-            radius,
-            canvas.color(Primary),
-            Style::EMPHASIZED_BORDER_WIDTH,
-        );
-    } else if control.hovered {
-        canvas.border(
-            frame,
-            radius,
-            canvas.color(Hover),
-            Style::EMPHASIZED_BORDER_WIDTH,
-        );
+    if selected && draw.style.runtime.popup_shadows {
+        shadow(canvas, draw.style, frame, radius, draw.style.card_opacity);
     }
+    let (border, bw) = if selected {
+        (canvas.color(Primary), Style::EMPHASIZED_BORDER_WIDTH)
+    } else if control.hovered {
+        (canvas.color(Hover), Style::EMPHASIZED_BORDER_WIDTH)
+    } else {
+        (
+            canvas
+                .color(OutlineVariant)
+                .multiply_alpha(Style::DISABLED_OUTLINE_ALPHA),
+            Style::BORDER_WIDTH,
+        )
+    };
+    color_frame(
+        canvas,
+        frame,
+        Style::RADIUS_XL,
+        Surface,
+        draw.style.card_opacity,
+        Some((border, bw)),
+    );
     let pad = px(Style::SPACE_XS);
     let preview = inset(rect(frame.x, frame.y, frame.width, preview_h), pad, pad);
     let preview_r = (radius - pad).max(0.0);
@@ -588,6 +599,33 @@ fn paint_switcher_card(
         canvas.glyph(icon_box, "app-window", side, canvas.color(OnSurfaceVariant));
     }
     if item.minimized {
+        let badge_w = px(34.0);
+        let badge_h = px(18.0);
+        let badge_rect = rect(
+            preview.x + px(Style::SPACE_XS),
+            preview.y + px(Style::SPACE_XS),
+            badge_w,
+            badge_h,
+        );
+        color_frame(
+            canvas,
+            badge_rect,
+            Style::RADIUS_LG,
+            Surface,
+            0.9,
+            Some((
+                canvas.color(OutlineVariant).multiply_alpha(0.6),
+                Style::BORDER_WIDTH,
+            )),
+        );
+        centered(draw.label(
+            canvas,
+            "MIN",
+            Style::FONT_SIZE_CAPTION - 2.0,
+            700,
+            Secondary,
+        ))
+        .draw(canvas, badge_rect);
         let mark_w = px(Style::SPACE_MD);
         let mark_h = px(Style::BORDER_WIDTH * 3.0);
         let mark = rect(

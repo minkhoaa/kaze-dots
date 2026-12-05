@@ -22,6 +22,7 @@ local DEFAULT_SCRATCHPADS = {
 
 local DEFAULTS = {
     profile = "minimal",
+    layout = "dwindle",
     font = "CaskaydiaCove Nerd Font",
     terminal = "kaze-footclient",
     browser = "xdg-open https://",
@@ -152,8 +153,16 @@ function M.visual_config(cfg)
             enabled = cfg.shadow == true,
         }
     end
+    local valid_layouts = {
+        dwindle = true,
+        master = true,
+        scrolling = true,
+        monocle = true,
+    }
+    local layout = type(cfg.layout) == "string" and valid_layouts[cfg.layout] and cfg.layout or "dwindle"
     return {
         general = {
+            layout = layout,
             allow_tearing = false,
             gaps_in = tonumber(cfg.gaps_in) or 4,
             gaps_out = tonumber(cfg.gaps_out) or 8,
@@ -175,6 +184,10 @@ function M.visual_config(cfg)
             enabled = true,
         },
     }
+end
+
+function M.style_path(home)
+    return fs.config_dir(home) .. "/hypr/kaze-style.lua"
 end
 
 function M.user_path(home)
@@ -205,6 +218,9 @@ end
 function M.load(opts)
     opts = opts or {}
     local cfg = deepcopy(DEFAULTS)
+
+    local spath = opts.style_path or M.style_path(opts.home)
+    load_overlay(cfg, spath)
 
     local prof_path = opts.profile_path or M.profile_path(opts.home)
     local raw_prof = fs.read_file(prof_path)

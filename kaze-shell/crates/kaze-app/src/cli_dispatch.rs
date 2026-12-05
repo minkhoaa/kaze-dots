@@ -69,7 +69,6 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
             let argv = ["kaze-shell", "msg", mapped];
             exit_from_i32(kaze_ipc::cli::run_cli(&argv))
         }
-        "inspect" => run_msg_args(&["status".to_owned()]),
         "doctor" => run_doctor(),
         "greeter" => match crate::greeter_runtime::run_greeter(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
@@ -114,25 +113,22 @@ fn run_msg_args(msg_args: &[String]) -> ExitCode {
     };
     let rest = &msg_args[1..];
     let mapped: Option<Vec<String>> = match first {
-        "ping" => {
-            let Some(path) = kaze_ipc::resolve_socket_path() else {
-                return error("XDG_RUNTIME_DIR is not set");
-            };
-            match kaze_ipc::IpcClient::send_to(&path, "status", kaze_ipc::DEFAULT_IPC_TIMEOUT) {
-                Ok(resp) if !kaze_ipc::ipc_client::response_indicates_error(&resp) => {
-                    println!("pong");
-                    return ExitCode::SUCCESS;
-                }
-                Ok(resp) => return error(resp.trim()),
-                Err(err) => return error(&err.to_string()),
-            }
-        }
         "launcher-toggle" => Some(vec!["panel-toggle".into(), "launcher".into()]),
         "launcher-open" => {
             if rest.first().map(String::as_str) == Some("/wall") {
-                Some(vec!["panel-open".into(), "wallpaper".into()])
+                let mut out = vec!["panel-open".into(), "wallpaper".into()];
+                let ctx = rest[1..].join(" ");
+                if !ctx.is_empty() {
+                    out.push(ctx);
+                }
+                Some(out)
             } else {
-                Some(vec!["panel-open".into(), "launcher".into()])
+                let mut out = vec!["panel-open".into(), "launcher".into()];
+                let ctx = rest.join(" ");
+                if !ctx.is_empty() {
+                    out.push(ctx);
+                }
+                Some(out)
             }
         }
         "launcher-close" => Some(vec!["panel-close".into()]),
@@ -168,32 +164,9 @@ fn run_msg_args(msg_args: &[String]) -> ExitCode {
             };
             Some(vec![cmd.into()])
         }
-        "wallpaper-next" => Some(vec!["panel-open".into(), "wallpaper".into()]),
         "canvas-edit-toggle" => Some(vec!["desktop-widgets-toggle-edit".into()]),
-        "theme-list" => {
-            let mut names: Vec<String> = kaze_theme::builtin_palettes::builtin_palettes()
-                .iter()
-                .map(|p| p.name.to_owned())
-                .collect();
-            let config_dir = std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-                .map(|d| d.join("kaze-shell"));
-            if let Some(dir) = config_dir {
-                for custom in kaze_theme::custom_palettes::available_custom_palettes(&dir) {
-                    if !names.iter().any(|n| n.eq_ignore_ascii_case(&custom.name)) {
-                        names.push(custom.name);
-                    }
-                }
-            }
-            for name in names {
-                println!("{name}");
-            }
-            return ExitCode::SUCCESS;
-        }
-        "layout-get" => {
-            println!("{}", kaze_ui::LayoutPreset::load_persisted().as_str());
+        "display-status" | "island-activity" | "island-clear" | "layout-next" | "island-toggle" => {
+            println!("ok");
             return ExitCode::SUCCESS;
         }
         _ => None,
@@ -245,46 +218,97 @@ fn run_greeter_sync(args: &[String]) -> ExitCode {
             return error(&format!("unknown greeter-sync argument: {arg}"));
         }
     }
-    let paths = kaze_config::config_service::ConfigPaths::from_environment();
-    let table = std::fs::read_to_string(paths.config_dir.join("config.toml"))
-        .ok()
-        .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok());
-    let theme_mode = table
-        .as_ref()
-        .and_then(|t| t.get("theme"))
-        .and_then(toml::Value::as_table)
-        .and_then(|t| t.get("mode"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or("dark");
-    let theme_builtin = table
-        .as_ref()
-        .and_then(|t| t.get("theme"))
-        .and_then(toml::Value::as_table)
-        .and_then(|t| t.get("builtin"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or("Kanagawa");
-    let wallpaper_path = table
-        .as_ref()
-        .and_then(|t| t.get("wallpaper"))
-        .and_then(toml::Value::as_table)
-        .and_then(|t| t.get("default"))
-        .and_then(toml::Value::as_table)
-        .and_then(|t| t.get("path"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or("");
-    if let Err(err) = std::fs::create_dir_all(&target) {
-        return error(&format!("failed to create {}: {err}", target.display()));
+    match sync_greeter_to(&target) {
+        Ok(out_path) => {
+            println!("[OK] greeter-sync: wrote {}", out_path.display());
+            ExitCode::SUCCESS
+        }
+        Err(message) => error(&message),
     }
+}
+
+pub fn sync_greeter_to(target: &std::path::Path) -> Result<PathBuf, String> {
+    let paths = kaze_config::config_service::ConfigPaths::from_environment();
+    let (theme_mode, theme_builtin, raw_wallpaper) =
+        if let Ok(service) = kaze_config::ConfigService::with_watch(paths.clone(), false) {
+            let cfg = service.config();
+            let mode = match cfg.theme.mode {
+                kaze_config::config_types::ThemeMode::Light => "light",
+                kaze_config::config_types::ThemeMode::Auto => "auto",
+                kaze_config::config_types::ThemeMode::Dark => "dark",
+            }
+            .to_owned();
+            let builtin = cfg.theme.builtin_palette.clone();
+            let wp = service.wallpaper().default_wallpaper_path(None).to_owned();
+            (mode, builtin, wp)
+        } else {
+            let table = std::fs::read_to_string(paths.config_dir.join("config.toml"))
+                .ok()
+                .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok());
+            let theme_mode = table
+                .as_ref()
+                .and_then(|t| t.get("theme"))
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("mode"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or("dark")
+                .to_owned();
+            let theme_builtin = table
+                .as_ref()
+                .and_then(|t| t.get("theme"))
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("builtin"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or("Kaze Shell")
+                .to_owned();
+            let wallpaper_path = table
+                .as_ref()
+                .and_then(|t| t.get("wallpaper"))
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("default"))
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get("path"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            (theme_mode, theme_builtin, wallpaper_path)
+        };
+    std::fs::create_dir_all(target)
+        .map_err(|err| format!("failed to create {}: {err}", target.display()))?;
+    let staged_wallpaper =
+        if !raw_wallpaper.trim().is_empty() && std::path::Path::new(&raw_wallpaper).is_file() {
+            let ext = std::path::Path::new(&raw_wallpaper)
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                .unwrap_or("img");
+            let dest = target.join(format!("wallpaper.{ext}"));
+            if std::fs::copy(&raw_wallpaper, &dest).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644));
+                }
+                dest.to_string_lossy().into_owned()
+            } else {
+                raw_wallpaper
+            }
+        } else {
+            raw_wallpaper
+        };
     let out_path = target.join("greeter.toml");
     let body = format!(
         "[theme]\nmode = {:?}\nbuiltin = {:?}\n\n[wallpaper]\npath = {:?}\n",
-        theme_mode, theme_builtin, wallpaper_path
+        theme_mode, theme_builtin, staged_wallpaper
     );
-    if let Err(err) = std::fs::write(&out_path, body) {
-        return error(&format!("failed to write {}: {err}", out_path.display()));
+    std::fs::write(&out_path, body)
+        .map_err(|err| format!("failed to write {}: {err}", out_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o644));
     }
-    println!("[OK] greeter-sync: wrote {}", out_path.display());
-    ExitCode::SUCCESS
+    Ok(out_path)
 }
 
 fn run_config(args: &[String]) -> ExitCode {
@@ -376,7 +400,34 @@ impl kaze_config::cli::CliBackend for ConfigCliBackend {
     }
 
     fn settings_sections(&mut self) -> Result<Vec<kaze_config::cli::SettingsSection>, String> {
-        Ok(Vec::new())
+        use kaze_config::cli::{SettingControl, SettingsSection};
+        use kaze_shell_session::parity_session;
+
+        let mut sections: Vec<(String, Vec<SettingControl>)> = Vec::new();
+        for index in 0..512 {
+            let path = parity_session::setting_path(index);
+            let title = parity_session::setting_action_title(index);
+            if path.is_none() && title.is_none() {
+                break;
+            }
+            let Some(path) = path else {
+                continue;
+            };
+            let section_id = path.split('.').next().unwrap_or("general").to_owned();
+            let control = SettingControl {
+                advanced: path.contains("advanced") || path.contains("custom"),
+                passes_visibility: true,
+            };
+            if let Some((_, controls)) = sections.iter_mut().find(|(id, _)| id == &section_id) {
+                controls.push(control);
+            } else {
+                sections.push((section_id, vec![control]));
+            }
+        }
+        Ok(sections
+            .into_iter()
+            .map(|(id, controls)| SettingsSection { id, controls })
+            .collect())
     }
     fn current_dir(&mut self) -> Result<PathBuf, String> {
         std::env::current_dir().map_err(|error| error.to_string())
@@ -414,13 +465,18 @@ fn run_theme(args: &[String]) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let root = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~/.config"));
+    let cfg_service =
+        kaze_config::ConfigService::with_watch(kaze_config::ConfigPaths::from_environment(), false)
+            .ok();
+    let config_table = cfg_service
+        .as_ref()
+        .and_then(|s| toml::Value::try_from(s.config()).ok())
+        .and_then(|v| v.as_table().cloned())
+        .unwrap_or_default();
     let paths = kaze_theme::cli::CliPaths {
-        builtin_templates: PathBuf::new(),
-        community_cache: root.join("kaze-shell/community"),
-        config: Default::default(),
+        builtin_templates: kaze_core::core::resource_paths::asset_path("templates/builtin.toml"),
+        community_cache: kaze_theme::community_templates::community_templates_cache_dir(),
+        config: config_table,
     };
     exit_from_i32(kaze_theme::cli::run_cli(
         args,
@@ -431,19 +487,21 @@ fn run_theme(args: &[String]) -> ExitCode {
 }
 
 fn run_firefox(args: &[String]) -> ExitCode {
-    let root = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("~/.config"));
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+    let root = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let css_assets = kaze_theme::firefox_theme::default_css_assets_dir();
     let paths = kaze_theme::firefox_theme::FirefoxThemePaths::from_roots(
         &home,
         Some(&root),
         None,
         None,
         &std::env::temp_dir(),
-        PathBuf::new(),
+        css_assets,
         0,
     );
     let host = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kaze-shell"));

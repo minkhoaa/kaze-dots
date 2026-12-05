@@ -15,7 +15,10 @@ pub use self::layout::{
 pub use self::paint_builder::{
     HorizontalAttachment, PopupChrome, UiPaintBuilder, VerticalAttachment,
 };
-pub use self::scroll::{OverlayScrollbar, ScrollState, ScrollView, ScrollbarGeometry};
+pub use self::scroll::{
+    apply_scroll_delta, apply_scroll_deltas_2d, continuous_scroll_delta, OverlayScrollbar,
+    ScrollState, ScrollView, ScrollbarGeometry,
+};
 pub use self::tokens::{
     lerp_palette_srgb, ColorRole, ColorSpec, Palette, RuntimeStyle, Style, ToggleMetrics,
     ToggleSize,

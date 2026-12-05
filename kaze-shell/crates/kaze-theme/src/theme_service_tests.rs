@@ -250,3 +250,15 @@ fn failed_wallpaper_and_stale_community_cache_use_distinct_fallbacks() {
     service.on_community_downloaded("Other", true, now);
     assert_eq!(service.host().downloads, ["Old"]);
 }
+
+#[test]
+fn solar_schedule_distinguishes_noon_and_midnight_at_equator() {
+    let noon = SystemTime::UNIX_EPOCH + Duration::from_secs(12 * 3600);
+    let midnight = SystemTime::UNIX_EPOCH;
+    let day = Schedule::solar(Some(0.0), Some(0.0), noon);
+    let night = Schedule::solar(Some(0.0), Some(0.0), midnight);
+    assert!(!day.night);
+    assert!(night.night);
+    assert!(day.until_boundary > Duration::from_secs(3600));
+    assert!(night.until_boundary > Duration::from_secs(3600));
+}

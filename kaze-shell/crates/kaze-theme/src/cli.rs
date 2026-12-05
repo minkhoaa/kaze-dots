@@ -238,6 +238,10 @@ fn list_templates(
             .into_iter()
             .map(|e| ListEntry::new(&e.id, &e.category, &e.name))
             .collect();
+    let community = crate::community_templates::available_templates_from(&paths.community_cache)
+        .into_iter()
+        .map(|e| ListEntry::new(&e.id, &e.category, &e.display_name))
+        .collect();
     let (title, user) = if let Some(path) = config {
         let path = expand_user_path(path);
         let root = read_config(&path)
@@ -289,7 +293,8 @@ fn list_templates(
         print_group(out, "Built-in templates", builtins, &mut printed)
             .map_err(|e| e.to_string())?;
     }
-    print_group(out, &title, user, &mut printed)
+    print_group(out, "Community templates (cached)", community, &mut printed)
+        .and_then(|()| print_group(out, &title, user, &mut printed))
         .and_then(|()| {
             if printed {
                 Ok(())
@@ -385,6 +390,10 @@ fn execute(args: Args<'_>, paths: &CliPaths, out: &mut impl Write) -> Result<(),
     Ok(())
 }
 
+pub fn default_builtin_templates_path() -> PathBuf {
+    kaze_core::core::resource_paths::asset_path("templates/builtin.toml")
+}
+
 pub fn run_cli(
     args: &[impl AsRef<str>],
     paths: &CliPaths,
@@ -403,7 +412,7 @@ pub fn run_cli(
     };
     let builtin_templates = if !parsed.help && (parsed.builtin_config || parsed.list_templates) {
         if paths.builtin_templates.as_os_str().is_empty() {
-            kaze_core::core::resource_paths::asset_path("templates/builtin.toml")
+            default_builtin_templates_path()
         } else {
             paths.builtin_templates.clone()
         }

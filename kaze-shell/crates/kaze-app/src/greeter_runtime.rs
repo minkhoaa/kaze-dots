@@ -1,6 +1,8 @@
 use crate::live_features::LiveFeatures;
 use kaze_config::config_types::{Config, ThemeMode};
-use kaze_render::codecs::image_codec::load_scaled_image_texture;
+use kaze_render::codecs::image_codec::{
+    load_scaled_image_texture, load_scaled_image_texture_sync, set_async_image_wakeup,
+};
 use kaze_render::core::Texture;
 use kaze_shell_session::greeter::{GreeterAction, GreeterView};
 use kaze_shell_session::parity_session::{render_greeter_parity, GreeterParity};
@@ -10,10 +12,13 @@ use kaze_ui::geometry::Point;
 use kaze_ui::input::{InputEvent, TextEvent};
 use kaze_ui::{HitRegion, Palette};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,22 +406,79 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
     view.sessions = sessions.iter().map(|s| s.name.clone()).collect();
 
     let mut presenter = WaylandPresenter::connect()?;
-    let (mut width, mut height) = presenter
+    let mut outputs: Vec<(String, u32, u32, f32)> = presenter
         .outputs()
         .into_iter()
-        .find(|o| o.width > 0 && o.height > 0)
-        .map_or((1920, 1080), |o| (o.width, o.height));
+        .filter(|o| o.width > 0 && o.height > 0)
+        .map(|o| (o.name, o.width, o.height, (o.scale.max(1) as f32)))
+        .collect();
+    if outputs.is_empty() {
+        outputs.push((String::new(), 1920, 1080, 1.0));
+    }
+    let mut primary_scale = presenter.primary_scale().max(1.0);
 
-    let wallpaper: Option<Texture> = cache
-        .wallpaper_path
-        .as_deref()
-        .and_then(|path| load_scaled_image_texture(path, width, height));
+    let (img_wake_r, img_wake_w) = {
+        let mut fds = [-1; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
+            unsafe {
+                (
+                    Some(OwnedFd::from_raw_fd(fds[0])),
+                    Some(OwnedFd::from_raw_fd(fds[1])),
+                )
+            }
+        } else {
+            (None, None)
+        }
+    };
+    if let Some(fd) = img_wake_w.as_ref() {
+        let raw = fd.as_raw_fd();
+        set_async_image_wakeup(Some(Arc::new(move || {
+            let byte = [1_u8];
+            let _ = unsafe { libc::write(raw, byte.as_ptr().cast(), 1) };
+        })));
+    }
+    let has_img_wakeup = img_wake_r.is_some();
+
+    let mut wallpapers: HashMap<(u32, u32), Option<Texture>> = HashMap::new();
+    let load_wp = |w: u32, h: u32, scale: f32, map: &mut HashMap<(u32, u32), Option<Texture>>| {
+        if let Some(path) = cache.wallpaper_path.as_deref() {
+            let pw = ((w as f32) * scale.clamp(1.0, 4.0)).round().max(1.0) as u32;
+            let ph = ((h as f32) * scale.clamp(1.0, 4.0)).round().max(1.0) as u32;
+            let tex = if has_img_wakeup {
+                load_scaled_image_texture(path, pw, ph)
+            } else {
+                load_scaled_image_texture_sync(path, pw, ph)
+            };
+            if tex.is_some() {
+                map.insert((pw, ph), tex);
+            }
+        }
+    };
+    for &(_, w, h, s) in &outputs {
+        load_wp(w, h, s.max(primary_scale), &mut wallpapers);
+    }
+
+    let (auth_tx, auth_rx) = mpsc::channel::<Result<(), String>>();
+    let (auth_wake_r, auth_wake_w) = {
+        let mut fds = [-1; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
+            unsafe {
+                (
+                    Some(OwnedFd::from_raw_fd(fds[0])),
+                    Some(OwnedFd::from_raw_fd(fds[1])),
+                )
+            }
+        } else {
+            (None, None)
+        }
+    };
 
     let mut status_error: Option<String> = None;
     let mut authenticating = false;
     let mut last_clock = String::new();
     let mut dirty = true;
-    let mut hits: Vec<HitRegion> = Vec::new();
+    let mut hits_by_surface: HashMap<String, Vec<HitRegion>> = HashMap::new();
+    let mut active_surfaces: HashSet<String> = HashSet::new();
     let mut logged_in = false;
 
     while !logged_in {
@@ -426,73 +488,183 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             dirty = true;
         }
         if dirty {
-            let (scene, next_hits) = render_greeter_parity(
-                &GreeterParity {
-                    width,
-                    height,
-                    wallpaper: wallpaper.as_ref(),
-                    username: view.current_user(),
-                    session_name: view.current_session(),
-                    clock: &clock,
-                    date: &date,
-                    password_chars: view.password_len(),
-                    authenticating,
-                    status_error: status_error.as_deref(),
-                    now_ms,
-                },
-                &palette,
-            );
-            hits = next_hits;
-            presenter.upsert_surface(
-                SurfaceSpec {
-                    id: "kaze-greeter".to_owned(),
-                    namespace: "kaze-greeter".to_owned(),
-                    role: LayerRole::Overlay,
-                    anchor: Anchor::TOP | Anchor::LEFT,
-                    width,
-                    height,
-                    exclusive_zone: -1,
-                    margins: (0, 0, 0, 0),
-                    keyboard_mode: KeyboardMode::Exclusive,
-                },
-                &scene,
-            )?;
+            let mut desired_surfaces = HashSet::new();
+            hits_by_surface.clear();
+            for (idx, (out_name, w, h, out_scale)) in outputs.iter().enumerate() {
+                let eff_scale = (*out_scale).max(primary_scale);
+                let pw = ((*w as f32) * eff_scale).round().max(1.0) as u32;
+                let ph = ((*h as f32) * eff_scale).round().max(1.0) as u32;
+                if !wallpapers.contains_key(&(pw, ph)) {
+                    load_wp(*w, *h, eff_scale, &mut wallpapers);
+                }
+                let wp_tex = wallpapers.get(&(pw, ph)).and_then(Option::as_ref);
+                let (scene, next_hits) = render_greeter_parity(
+                    &GreeterParity {
+                        width: *w,
+                        height: *h,
+                        wallpaper: wp_tex,
+                        username: view.current_user(),
+                        session_name: view.current_session(),
+                        clock: &clock,
+                        date: &date,
+                        password_chars: view.password_len(),
+                        authenticating,
+                        status_error: status_error.as_deref(),
+                        now_ms,
+                    },
+                    &palette,
+                );
+                let sid = if out_name.is_empty() {
+                    "kaze-greeter".to_owned()
+                } else {
+                    format!("kaze-greeter:{out_name}")
+                };
+                hits_by_surface.insert(sid.clone(), next_hits);
+                desired_surfaces.insert(sid.clone());
+                presenter.upsert_surface_on_output(
+                    SurfaceSpec {
+                        id: sid,
+                        namespace: "kaze-greeter".to_owned(),
+                        role: LayerRole::Overlay,
+                        anchor: Anchor::TOP | Anchor::LEFT,
+                        width: *w,
+                        height: *h,
+                        exclusive_zone: -1,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: if idx == 0 {
+                            KeyboardMode::Exclusive
+                        } else {
+                            KeyboardMode::OnDemand
+                        },
+                        input_rect: None,
+                    },
+                    (!out_name.is_empty()).then_some(out_name.as_str()),
+                    &scene,
+                )?;
+            }
+            for stale in active_surfaces.difference(&desired_surfaces) {
+                presenter.remove_surface(stale);
+            }
+            active_surfaces = desired_surfaces;
             presenter.flush()?;
             dirty = false;
         }
 
-        let mut pfd = libc::pollfd {
+        let mut pfds = vec![libc::pollfd {
             fd: presenter.wayland_fd(),
             events: libc::POLLIN,
             revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut pfd, 1, 15_000) };
+        }];
+        let auth_idx = auth_wake_r.as_ref().map(|fd| {
+            let idx = pfds.len();
+            pfds.push(libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            idx
+        });
+        let img_idx = img_wake_r.as_ref().map(|fd| {
+            let idx = pfds.len();
+            pfds.push(libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            idx
+        });
+        let timeout_ms = presenter
+            .next_repeat_timeout()
+            .map_or(15_000, |d| d.as_millis().clamp(1, 15_000) as i32);
+        let ready =
+            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
+            set_async_image_wakeup(None);
             return Err(err.to_string());
         }
-        if pfd.revents == 0 {
-            continue;
+        if img_idx.is_some_and(|i| pfds[i].revents != 0) {
+            if let Some(fd) = img_wake_r.as_ref() {
+                let mut buf = [0u8; 64];
+                loop {
+                    let n =
+                        unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                    if n <= 0 {
+                        break;
+                    }
+                }
+            }
+            dirty = true;
         }
-        presenter.read_and_dispatch()?;
-        if presenter.outputs_changed() {
-            if let Some((w, h)) = presenter
-                .outputs()
-                .into_iter()
-                .find(|o| o.width > 0 && o.height > 0)
-                .map(|o| (o.width, o.height))
-            {
-                width = w;
-                height = h;
-                dirty = true;
+        if auth_idx.is_some_and(|i| pfds[i].revents != 0) {
+            if let Some(fd) = auth_wake_r.as_ref() {
+                let mut buf = [0u8; 64];
+                loop {
+                    let n =
+                        unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                    if n <= 0 {
+                        break;
+                    }
+                }
+            }
+            for result in auth_rx.try_iter() {
+                match result {
+                    Ok(()) => logged_in = true,
+                    Err(err) => {
+                        status_error = Some(err);
+                        authenticating = false;
+                        dirty = true;
+                    }
+                }
+            }
+            if logged_in {
+                break;
             }
         }
-
         let mut submit_now = false;
-        for (_, event) in presenter.drain_input_events() {
+        if pfds[0].revents != 0 {
+            presenter.read_and_dispatch()?;
+            let next_primary_scale = presenter.primary_scale().max(1.0);
+            if (next_primary_scale - primary_scale).abs() > 0.01 {
+                primary_scale = next_primary_scale;
+                dirty = true;
+            }
+            if presenter.outputs_changed() {
+                let mut next_outputs: Vec<(String, u32, u32, f32)> = presenter
+                    .outputs()
+                    .into_iter()
+                    .filter(|o| o.width > 0 && o.height > 0)
+                    .map(|o| (o.name, o.width, o.height, (o.scale.max(1) as f32)))
+                    .collect();
+                if next_outputs.is_empty() {
+                    next_outputs.push((String::new(), 1920, 1080, 1.0));
+                }
+                if next_outputs != outputs {
+                    outputs = next_outputs;
+                    wallpapers.clear();
+                    dirty = true;
+                }
+            }
+            for (out_name, w, h, _) in &mut outputs {
+                let sid = if out_name.is_empty() {
+                    "kaze-greeter".to_owned()
+                } else {
+                    format!("kaze-greeter:{out_name}")
+                };
+                if let Some((cw, ch)) = presenter.surface_configured_size(&sid) {
+                    if cw != *w || ch != *h {
+                        *w = cw;
+                        *h = ch;
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        let _ = presenter.poll_key_repeat();
+        for (surface_id, event) in presenter.drain_input_events() {
             match event {
                 InputEvent::TextInput(TextEvent::Commit(text) | TextEvent::Paste(text)) => {
                     if !authenticating {
@@ -542,7 +714,12 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                     if authenticating {
                         continue;
                     }
-                    match hit_at(&hits, position.x, position.y) {
+                    let hits = hits_by_surface
+                        .get(&surface_id)
+                        .or_else(|| hits_by_surface.values().next())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    match hit_at(hits, position.x, position.y) {
                         Some("user:prev") => {
                             view.cycle_user(-1);
                             dirty = true;
@@ -570,23 +747,28 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             }
         }
 
-        if submit_now {
+        if submit_now && !authenticating {
             if let Some(GreeterAction::Login { user, password, .. }) = view.submit() {
                 let cmd = sessions
                     .get(view.selected_session_index())
                     .map(|s| s.command.clone())
                     .unwrap_or_else(|| vec!["start-hyprland".to_owned()]);
-                authenticating = true;
                 match std::env::var_os("GREETD_SOCK") {
                     Some(sock) if !sock.is_empty() => {
-                        match authenticate_greetd(Path::new(&sock), &user, &password, &cmd) {
-                            Ok(()) => logged_in = true,
-                            Err(err) => {
-                                status_error = Some(err);
-                                authenticating = false;
-                                dirty = true;
+                        authenticating = true;
+                        status_error = None;
+                        dirty = true;
+                        let sock_path = PathBuf::from(sock);
+                        let tx = auth_tx.clone();
+                        let wake_fd = auth_wake_w.as_ref().map(AsRawFd::as_raw_fd);
+                        std::thread::spawn(move || {
+                            let res = authenticate_greetd(&sock_path, &user, &password, &cmd);
+                            let _ = tx.send(res);
+                            if let Some(fd) = wake_fd {
+                                let byte = [1u8];
+                                let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
                             }
-                        }
+                        });
                     }
                     _ => {
                         status_error = Some("GREETD_SOCK is not set".to_owned());
@@ -598,7 +780,10 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         }
     }
 
-    presenter.remove_surface("kaze-greeter");
+    set_async_image_wakeup(None);
+    for sid in active_surfaces {
+        presenter.remove_surface(&sid);
+    }
     let _ = presenter.flush();
     Ok(())
 }

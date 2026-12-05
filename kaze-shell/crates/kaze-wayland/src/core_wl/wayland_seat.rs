@@ -58,6 +58,7 @@ pub struct PointerEvent {
     pub axis_value120: i32,
     pub axis_lines: f32,
     pub axis_gesture_serial: u32,
+    pub axis_stop: bool,
     pub touch: bool,
 }
 
@@ -79,6 +80,7 @@ impl PointerEvent {
             axis_value120: 0,
             axis_lines: 0.0,
             axis_gesture_serial: 0,
+            axis_stop: false,
             touch: false,
         }
     }
@@ -163,6 +165,7 @@ pub struct WaylandSeat {
     pending_pointer_events: Vec<PointerEvent>,
     pending_axis_source: u32,
     pending_axis_detents: [AxisDetent; 2],
+    pending_axis_stop: [bool; 2],
     axis_gesture_serial: [u32; 2],
     last_pointer_surface: Option<SurfaceId>,
     pointer_enter_serial: u32,
@@ -227,6 +230,7 @@ impl WaylandSeat {
             pending_pointer_events: Vec::new(),
             pending_axis_source: 0,
             pending_axis_detents: [AxisDetent::default(); 2],
+            pending_axis_stop: [false; 2],
             axis_gesture_serial: [0; 2],
             last_pointer_surface: None,
             pointer_enter_serial: 0,
@@ -612,6 +616,9 @@ impl WaylandSeat {
         if let Some(slot) = self.axis_gesture_serial.get_mut(axis as usize) {
             *slot = slot.wrapping_add(1);
         }
+        if let Some(stop) = self.pending_axis_stop.get_mut(axis as usize) {
+            *stop = true;
+        }
     }
 
     pub fn handle_pointer_axis_discrete(&mut self, axis: u32, discrete: i32) {
@@ -634,8 +641,44 @@ impl WaylandSeat {
 
     pub fn handle_pointer_frame(&mut self) {
         let mut events = std::mem::take(&mut self.pending_pointer_events);
+        let axis_source = self.pending_axis_source;
+        let axis_stop = self.pending_axis_stop;
         self.pending_axis_source = 0;
         self.pending_axis_detents = [AxisDetent::default(); 2];
+        self.pending_axis_stop = [false; 2];
+
+        for (axis_idx, stopped) in axis_stop.into_iter().enumerate() {
+            if !stopped {
+                continue;
+            }
+            let axis = axis_idx as u32;
+            if let Some(last_ev) = events
+                .iter_mut()
+                .rev()
+                .find(|ev| ev.event_type == PointerEventType::Axis && ev.axis == axis)
+            {
+                last_ev.axis_stop = true;
+            } else {
+                let mut ev = PointerEvent::new(PointerEventType::Axis);
+                ev.surface = self.last_pointer_surface;
+                ev.sx = if self.has_pointer_position {
+                    self.last_pointer_x
+                } else {
+                    0.0
+                };
+                ev.sy = if self.has_pointer_position {
+                    self.last_pointer_y
+                } else {
+                    0.0
+                };
+                ev.axis = axis;
+                ev.axis_source = axis_source;
+                ev.axis_gesture_serial =
+                    self.axis_gesture_serial.get(axis_idx).copied().unwrap_or(0);
+                ev.axis_stop = true;
+                events.push(ev);
+            }
+        }
 
         let mut callback = self.pointer_event_callback.take();
         if let Some(cb) = &mut callback {
@@ -975,8 +1018,14 @@ impl WaylandSeat {
         let mods = self.keyboard_modifiers();
         let pressed = state == WL_KEYBOARD_KEY_PRESSED;
 
+        let has_shortcut_mod = (mods & (CTRL | ALT | SUPER)) != 0;
+
         if pressed {
-            if let Some(compose) = &mut self.compose_state {
+            if has_shortcut_mod {
+                if let Some(compose) = &mut self.compose_state {
+                    compose.reset();
+                }
+            } else if let Some(compose) = &mut self.compose_state {
                 compose.feed(Keysym::new(sym));
                 match compose.status() {
                     xkb::compose::Status::Composed => {
@@ -1021,7 +1070,7 @@ impl WaylandSeat {
             }
         }
 
-        if (mods & (CTRL | ALT | SUPER)) != 0 {
+        if has_shortcut_mod {
             if let Some(keymap) = &self.xkb_keymap {
                 let adapter = XkbShortcutKeymap(keymap);
                 if let Some(latin) = latin_shortcut_keysym(Some(&adapter), xkb_keycode) {
@@ -1410,5 +1459,40 @@ mod tests {
         assert!(list[0].preedit);
         assert!(!list[1].preedit);
         assert_eq!(list[1].sym, key::aacute);
+    }
+
+    #[test]
+    fn modifier_shortcut_during_dead_key_skips_and_resets_compose() {
+        let mut seat = WaylandSeat::new();
+        seat.bind(SeatId(1));
+        seat.handle_seat_capabilities(SeatCapabilities::KEYBOARD);
+        assert!(seat.load_keymap_from_names("evdev", "pc105", "us", "intl", Some(String::new())));
+        let rules =
+            b"<dead_acute> <c> : \"\\xc4\\x87\" cacute\n<dead_acute> <a> : \"\\xc3\\xa1\" aacute\n";
+        assert!(seat.load_compose_table_from_buffer(rules, "en_US.UTF-8"));
+
+        let events = Rc::new(RefCell::new(Vec::<KeyboardEvent>::new()));
+        let sink = Rc::clone(&events);
+        seat.set_keyboard_event_callback(Some(Box::new(move |ev| sink.borrow_mut().push(*ev))));
+
+        let ctrl_idx = seat
+            .xkb_keymap
+            .as_ref()
+            .expect("keymap")
+            .mod_get_index(xkb::MOD_NAME_CTRL);
+        let t0 = Instant::now();
+        seat.handle_keyboard_key_at(1, 40, WL_KEYBOARD_KEY_PRESSED, t0);
+        seat.handle_keyboard_modifiers(2, 1 << ctrl_idx, 0, 0, 0);
+        seat.handle_keyboard_key_at(3, 46, WL_KEYBOARD_KEY_PRESSED, t0);
+        seat.handle_keyboard_modifiers(4, 0, 0, 0, 0);
+        seat.handle_keyboard_key_at(5, 30, WL_KEYBOARD_KEY_PRESSED, t0);
+
+        let list = events.borrow();
+        assert_eq!(list.len(), 3);
+        assert!(list[0].preedit);
+        assert_eq!(list[1].sym, key::c);
+        assert_eq!(list[1].modifiers & CTRL, CTRL);
+        assert_eq!(list[2].sym, key::a);
+        assert!(!list[2].preedit);
     }
 }

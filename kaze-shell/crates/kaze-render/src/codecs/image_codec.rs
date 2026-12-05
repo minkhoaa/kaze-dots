@@ -1,10 +1,12 @@
+use crate::codecs::thumbnail::ThumbnailService;
 use crate::core::Texture;
-use image::GenericImageView;
-use std::collections::{HashMap, VecDeque};
+use image::{GenericImageView, ImageDecoder, ImageReader};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -522,6 +524,323 @@ fn rasterize_svg_size(
     Texture::new(width, height, pixmap.data().to_vec()).ok_or(CodecError::InvalidDimensions)
 }
 
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u32,
+    bit_count: u8,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn ensure(&mut self, bits: u8) -> Option<()> {
+        while self.bit_count < bits {
+            let byte = *self.data.get(self.pos)?;
+            self.pos += 1;
+            self.bit_buf |= u32::from(byte) << self.bit_count;
+            self.bit_count += 8;
+        }
+        Some(())
+    }
+
+    fn read_bits(&mut self, bits: u8) -> Option<u32> {
+        if bits == 0 {
+            return Some(0);
+        }
+        self.ensure(bits)?;
+        let mask = (1_u32 << bits) - 1;
+        let val = self.bit_buf & mask;
+        self.bit_buf >>= bits;
+        self.bit_count -= bits;
+        Some(val)
+    }
+
+    fn align_byte(&mut self) {
+        let drop_bits = self.bit_count % 8;
+        self.bit_buf >>= drop_bits;
+        self.bit_count -= drop_bits;
+    }
+
+    fn read_u16_aligned(&mut self) -> Option<u16> {
+        self.align_byte();
+        if self.bit_count >= 16 {
+            let v = (self.bit_buf & 0xffff) as u16;
+            self.bit_buf >>= 16;
+            self.bit_count -= 16;
+            return Some(v);
+        }
+        let mut bytes = [0_u8; 2];
+        for slot in &mut bytes {
+            *slot = if self.bit_count >= 8 {
+                let b = (self.bit_buf & 0xff) as u8;
+                self.bit_buf >>= 8;
+                self.bit_count -= 8;
+                b
+            } else {
+                let b = *self.data.get(self.pos)?;
+                self.pos += 1;
+                b
+            };
+        }
+        Some(u16::from_le_bytes(bytes))
+    }
+}
+
+struct HuffmanTable {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffmanTable {
+    fn from_lengths(lengths: &[u8]) -> Option<Self> {
+        let mut counts = [0_u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return None;
+            }
+            if len > 0 {
+                counts[usize::from(len)] = counts[usize::from(len)].checked_add(1)?;
+            }
+        }
+        let mut offsets = [0_u16; 16];
+        let mut total = 0_u16;
+        for bits in 1..16 {
+            offsets[bits] = total;
+            total = total.checked_add(counts[bits])?;
+        }
+        let mut symbols = vec![0_u16; usize::from(total)];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let idx = usize::from(offsets[usize::from(len)]);
+                offsets[usize::from(len)] += 1;
+                *symbols.get_mut(idx)? = u16::try_from(sym).ok()?;
+            }
+        }
+        Some(Self { counts, symbols })
+    }
+
+    fn decode(&self, reader: &mut BitReader<'_>) -> Option<u16> {
+        let mut code = 0_i32;
+        let mut first = 0_i32;
+        let mut index = 0_i32;
+        for len in 1..16 {
+            code |= i32::try_from(reader.read_bits(1)?).ok()?;
+            let count = i32::from(self.counts[len]);
+            if code - count < first {
+                return self
+                    .symbols
+                    .get(usize::try_from(index + (code - first)).ok()?)
+                    .copied();
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+
+fn fixed_huffman_tables() -> Option<(HuffmanTable, HuffmanTable)> {
+    let mut lit_lengths = [0_u8; 288];
+    lit_lengths[..144].fill(8);
+    lit_lengths[144..256].fill(9);
+    lit_lengths[256..280].fill(7);
+    lit_lengths[280..288].fill(8);
+    let dist_lengths = [5_u8; 32];
+    Some((
+        HuffmanTable::from_lengths(&lit_lengths)?,
+        HuffmanTable::from_lengths(&dist_lengths)?,
+    ))
+}
+
+fn dynamic_huffman_tables(reader: &mut BitReader<'_>) -> Option<(HuffmanTable, HuffmanTable)> {
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let hlit = usize::try_from(reader.read_bits(5)?).ok()? + 257;
+    let hdist = usize::try_from(reader.read_bits(5)?).ok()? + 1;
+    let hclen = usize::try_from(reader.read_bits(4)?).ok()? + 4;
+    if hlit > 286 || hdist > 30 {
+        return None;
+    }
+    let mut cl_lengths = [0_u8; 19];
+    for &idx in ORDER.iter().take(hclen) {
+        cl_lengths[idx] = u8::try_from(reader.read_bits(3)?).ok()?;
+    }
+    let cl_table = HuffmanTable::from_lengths(&cl_lengths)?;
+    let total = hlit + hdist;
+    let mut lengths = Vec::with_capacity(total);
+    while lengths.len() < total {
+        let sym = cl_table.decode(reader)?;
+        match sym {
+            0..=15 => lengths.push(sym as u8),
+            16 => {
+                let prev = *lengths.last()?;
+                let repeat = usize::try_from(reader.read_bits(2)?).ok()? + 3;
+                lengths.resize(lengths.len().saturating_add(repeat).min(total), prev);
+            }
+            17 => {
+                let repeat = usize::try_from(reader.read_bits(3)?).ok()? + 3;
+                lengths.resize(lengths.len().saturating_add(repeat).min(total), 0);
+            }
+            18 => {
+                let repeat = usize::try_from(reader.read_bits(7)?).ok()? + 11;
+                lengths.resize(lengths.len().saturating_add(repeat).min(total), 0);
+            }
+            _ => return None,
+        }
+    }
+    if lengths.len() != total {
+        return None;
+    }
+    Some((
+        HuffmanTable::from_lengths(&lengths[..hlit])?,
+        HuffmanTable::from_lengths(&lengths[hlit..])?,
+    ))
+}
+
+fn inflate_deflate(data: &[u8]) -> Option<Vec<u8>> {
+    const MAX_UNCOMPRESSED_SVGZ: usize = 16 * 1024 * 1024;
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    let mut reader = BitReader::new(data);
+    let mut out = Vec::new();
+    loop {
+        let bfinal = reader.read_bits(1)?;
+        let btype = reader.read_bits(2)?;
+        match btype {
+            0 => {
+                let len = reader.read_u16_aligned()?;
+                let nlen = reader.read_u16_aligned()?;
+                if len ^ nlen != 0xffff {
+                    return None;
+                }
+                let len = usize::from(len);
+                if out.len().saturating_add(len) > MAX_UNCOMPRESSED_SVGZ {
+                    return None;
+                }
+                for _ in 0..len {
+                    let byte = u8::try_from(reader.read_bits(8)?).ok()?;
+                    out.push(byte);
+                }
+            }
+            1 | 2 => {
+                let (lit_table, dist_table) = if btype == 1 {
+                    fixed_huffman_tables()?
+                } else {
+                    dynamic_huffman_tables(&mut reader)?
+                };
+                loop {
+                    let sym = lit_table.decode(&mut reader)?;
+                    if sym < 256 {
+                        if out.len() >= MAX_UNCOMPRESSED_SVGZ {
+                            return None;
+                        }
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let len_idx = usize::from(sym.checked_sub(257)?);
+                        let base_len = usize::from(*LEN_BASE.get(len_idx)?);
+                        let extra_len =
+                            usize::try_from(reader.read_bits(*LEN_EXTRA.get(len_idx)?)?).ok()?;
+                        let length = base_len + extra_len;
+                        let dist_sym = usize::from(dist_table.decode(&mut reader)?);
+                        let base_dist = usize::from(*DIST_BASE.get(dist_sym)?);
+                        let extra_dist =
+                            usize::try_from(reader.read_bits(*DIST_EXTRA.get(dist_sym)?)?).ok()?;
+                        let distance = base_dist + extra_dist;
+                        if distance == 0
+                            || distance > out.len()
+                            || out.len().saturating_add(length) > MAX_UNCOMPRESSED_SVGZ
+                        {
+                            return None;
+                        }
+                        for _ in 0..length {
+                            let b = out[out.len() - distance];
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Some(out)
+}
+
+fn decompress_gzip(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 18 || bytes[0] != 0x1f || bytes[1] != 0x8b || bytes[2] != 0x08 {
+        return None;
+    }
+    let flags = bytes[3];
+    let mut pos = 10_usize;
+    if flags & 0x04 != 0 {
+        let xlen = usize::from(u16::from_le_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]));
+        pos = pos.checked_add(2)?.checked_add(xlen)?;
+    }
+    if flags & 0x08 != 0 {
+        while *bytes.get(pos)? != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if flags & 0x10 != 0 {
+        while *bytes.get(pos)? != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if flags & 0x02 != 0 {
+        pos = pos.checked_add(2)?;
+    }
+    if pos >= bytes.len().saturating_sub(8) {
+        return None;
+    }
+    inflate_deflate(&bytes[pos..bytes.len() - 8])
+}
+
+fn read_svg_string(path: &str) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let decompressed = decompress_gzip(&bytes)?;
+        String::from_utf8(decompressed).ok()
+    } else {
+        String::from_utf8(bytes).ok()
+    }
+}
+
+fn is_svg_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
+}
+
 pub fn load_icon_texture(path: &str, width: u32, height: u32) -> Option<Texture> {
     if width == 0 || height == 0 {
         return None;
@@ -544,11 +863,8 @@ pub fn load_icon_texture(path: &str, width: u32, height: u32) -> Option<Texture>
         )
         .ok()?;
         rasterize_svg_size(&tree, width, height).ok()?
-    } else if Path::new(path)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
-    {
-        let svg = std::fs::read_to_string(path).ok()?;
+    } else if is_svg_path(path) {
+        let svg = read_svg_string(path)?;
         let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
         rasterize_svg_size(&tree, width, height).ok()?
     } else {
@@ -571,50 +887,494 @@ pub fn load_icon_texture(path: &str, width: u32, height: u32) -> Option<Texture>
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct ScaledCacheKey(String, u128, u64, u32, u32);
+struct ScaledCacheKey(String, u128, u64, u32, u32, bool);
 
-type ScaledImageCache = Mutex<(HashMap<ScaledCacheKey, Texture>, VecDeque<ScaledCacheKey>)>;
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ProcessedCacheKey(String, u128, u64, u32, u32, u64);
+
+type ScaledImageCache = Mutex<(
+    HashMap<ScaledCacheKey, Option<Texture>>,
+    VecDeque<ScaledCacheKey>,
+)>;
+
+type ProcessedImageCache = Mutex<(
+    HashMap<ProcessedCacheKey, Option<Texture>>,
+    VecDeque<ProcessedCacheKey>,
+)>;
 
 static SCALED_IMAGE_CACHE: OnceLock<ScaledImageCache> = OnceLock::new();
+static PROCESSED_IMAGE_CACHE: OnceLock<ProcessedImageCache> = OnceLock::new();
 
-pub fn load_scaled_image_texture(path: &str, max_w: u32, max_h: u32) -> Option<Texture> {
-    if max_w == 0 || max_h == 0 {
-        return None;
+type AsyncWakeup = Arc<dyn Fn() + Send + Sync>;
+type ProcessImageFn = Box<dyn FnOnce(&Texture) -> Option<Texture> + Send + 'static>;
+
+enum AsyncJob {
+    Scaled(ScaledCacheKey),
+    Processed {
+        key: ProcessedCacheKey,
+        process: ProcessImageFn,
+    },
+}
+
+struct AsyncDecodeState {
+    queue: VecDeque<AsyncJob>,
+    in_flight_scaled: HashSet<ScaledCacheKey>,
+    in_flight_processed: HashSet<ProcessedCacheKey>,
+    worker_running: bool,
+    wakeup: Option<AsyncWakeup>,
+}
+
+struct AsyncDecoder {
+    state: Mutex<AsyncDecodeState>,
+    cv: Condvar,
+}
+
+static ASYNC_DECODER: OnceLock<AsyncDecoder> = OnceLock::new();
+
+fn async_decoder() -> &'static AsyncDecoder {
+    ASYNC_DECODER.get_or_init(|| AsyncDecoder {
+        state: Mutex::new(AsyncDecodeState {
+            queue: VecDeque::new(),
+            in_flight_scaled: HashSet::new(),
+            in_flight_processed: HashSet::new(),
+            worker_running: false,
+            wakeup: None,
+        }),
+        cv: Condvar::new(),
+    })
+}
+
+pub fn set_async_image_wakeup(wakeup: Option<AsyncWakeup>) {
+    if let Ok(mut guard) = async_decoder().state.lock() {
+        guard.wakeup = wakeup;
     }
+}
+
+pub fn decode_image_file_oriented(path: &Path) -> Option<Texture> {
+    let mut decoder = ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        image.apply_orientation(orientation);
+    }
+    let rgba = image.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    Texture::new(w, h, rgba.into_raw())
+}
+
+fn decode_svg_scaled(path: &str, max_w: u32, max_h: u32, cover: bool) -> Option<Texture> {
+    let svg = read_svg_string(path)?;
+    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
+    let tw = tree.size().width().max(1.0);
+    let th = tree.size().height().max(1.0);
+    let max_w = max_w.clamp(1, 8192);
+    let max_h = max_h.clamp(1, 8192);
+    if cover {
+        let scale = (max_w as f32 / tw).max(max_h as f32 / th);
+        let rw = (tw * scale)
+            .round()
+            .clamp((max_w as f32).min(8192.0), 8192.0) as u32;
+        let rh = (th * scale)
+            .round()
+            .clamp((max_h as f32).min(8192.0), 8192.0) as u32;
+        let full = rasterize_svg_size(&tree, rw, rh).ok()?;
+        if full.width == max_w && full.height == max_h {
+            return Some(full);
+        }
+        let img = image::RgbaImage::from_raw(full.width, full.height, full.pixels.to_vec())?;
+        let x0 = full.width.saturating_sub(max_w) / 2;
+        let y0 = full.height.saturating_sub(max_h) / 2;
+        let cropped = image::imageops::crop_imm(&img, x0, y0, max_w, max_h).to_image();
+        Texture::new(max_w, max_h, cropped.into_raw())
+    } else {
+        let scale = (max_w as f32 / tw).min(max_h as f32 / th);
+        let w = (tw * scale).round().clamp(1.0, 8192.0) as u32;
+        let h = (th * scale).round().clamp(1.0, 8192.0) as u32;
+        rasterize_svg_size(&tree, w, h).ok()
+    }
+}
+
+fn decode_scaled_now(path: &str, max_w: u32, max_h: u32, cover: bool) -> Option<Texture> {
+    let disk_path = if cover {
+        ThumbnailService::disk_cache_path(Path::new(path), max_w, max_h, true)
+    } else {
+        None
+    };
+    if let Some(cached) = disk_path
+        .as_deref()
+        .and_then(ThumbnailService::load_cached_thumbnail)
+    {
+        return Some(cached);
+    }
+    let texture = if is_svg_path(path) {
+        decode_svg_scaled(path, max_w, max_h, cover)?
+    } else {
+        let mut decoder = ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .into_decoder()
+            .ok()?;
+        let orientation = decoder.orientation().ok();
+        let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+        if let Some(orientation) = orientation {
+            image.apply_orientation(orientation);
+        }
+        let resized = if cover {
+            image
+                .resize_to_fill(
+                    max_w.max(1),
+                    max_h.max(1),
+                    image::imageops::FilterType::Triangle,
+                )
+                .to_rgba8()
+        } else {
+            let (width, height) = image.dimensions();
+            let scale = (max_w as f64 / width as f64)
+                .min(max_h as f64 / height as f64)
+                .min(1.0);
+            let width = (width as f64 * scale).round().max(1.0) as u32;
+            let height = (height as f64 * scale).round().max(1.0) as u32;
+            image
+                .resize_exact(width, height, image::imageops::FilterType::Triangle)
+                .to_rgba8()
+        };
+        let (w, h) = resized.dimensions();
+        Texture::new(w, h, resized.into_raw())?
+    };
+    if let Some(cache_path) = disk_path.as_deref() {
+        let _ = ThumbnailService::store_cached_thumbnail(cache_path, &texture);
+    }
+    Some(texture)
+}
+
+fn store_scaled_cache(key: ScaledCacheKey, texture: Option<Texture>) {
+    let cache = SCALED_IMAGE_CACHE.get_or_init(|| Mutex::new((HashMap::new(), VecDeque::new())));
+    if let Ok(mut guard) = cache.lock() {
+        guard.0.insert(key.clone(), texture);
+        guard.1.retain(|entry| entry != &key);
+        guard.1.push_back(key);
+        while guard.0.len() > 96 {
+            if let Some(oldest) = guard.1.pop_front() {
+                guard.0.remove(&oldest);
+            }
+        }
+    }
+}
+
+fn store_processed_cache(key: ProcessedCacheKey, texture: Option<Texture>) {
+    let cache = PROCESSED_IMAGE_CACHE.get_or_init(|| Mutex::new((HashMap::new(), VecDeque::new())));
+    if let Ok(mut guard) = cache.lock() {
+        guard.0.insert(key.clone(), texture);
+        guard.1.retain(|entry| entry != &key);
+        guard.1.push_back(key);
+        while guard.0.len() > 16 {
+            if let Some(oldest) = guard.1.pop_front() {
+                guard.0.remove(&oldest);
+            }
+        }
+    }
+}
+
+fn enqueue_async_decode(key: ScaledCacheKey) -> bool {
+    let dec = async_decoder();
+    let Ok(mut guard) = dec.state.lock() else {
+        return false;
+    };
+    if guard.wakeup.is_none() {
+        return false;
+    }
+    if guard.in_flight_scaled.insert(key.clone()) {
+        guard.queue.push_back(AsyncJob::Scaled(key));
+        if !guard.worker_running {
+            guard.worker_running = true;
+            let _ = std::thread::Builder::new()
+                .name("kaze-img-dec".to_owned())
+                .spawn(run_async_decode_worker);
+        } else {
+            dec.cv.notify_one();
+        }
+    }
+    true
+}
+
+fn enqueue_async_processed<F>(key: ProcessedCacheKey, process: F) -> Result<(), F>
+where
+    F: FnOnce(&Texture) -> Option<Texture> + Send + 'static,
+{
+    let dec = async_decoder();
+    let Ok(mut guard) = dec.state.lock() else {
+        return Err(process);
+    };
+    if guard.wakeup.is_none() {
+        return Err(process);
+    }
+    if guard.in_flight_processed.insert(key.clone()) {
+        guard.queue.push_back(AsyncJob::Processed {
+            key,
+            process: Box::new(process),
+        });
+        if !guard.worker_running {
+            guard.worker_running = true;
+            let _ = std::thread::Builder::new()
+                .name("kaze-img-dec".to_owned())
+                .spawn(run_async_decode_worker);
+        } else {
+            dec.cv.notify_one();
+        }
+    }
+    Ok(())
+}
+
+fn run_async_decode_worker() {
+    let dec = async_decoder();
+    loop {
+        let next = {
+            let Ok(mut guard) = dec.state.lock() else {
+                return;
+            };
+            if guard.queue.is_empty() {
+                let waited = dec.cv.wait_timeout(guard, Duration::from_millis(1500));
+                let Ok((g, _)) = waited else {
+                    return;
+                };
+                guard = g;
+            }
+            match guard.queue.pop_front() {
+                Some(job) => job,
+                None => {
+                    guard.worker_running = false;
+                    return;
+                }
+            }
+        };
+        let wakeup = match next {
+            AsyncJob::Scaled(key) => {
+                let texture = decode_scaled_now(&key.0, key.3, key.4, key.5);
+                store_scaled_cache(key.clone(), texture);
+                let Ok(mut guard) = dec.state.lock() else {
+                    return;
+                };
+                guard.in_flight_scaled.remove(&key);
+                guard.wakeup.clone()
+            }
+            AsyncJob::Processed { key, process } => {
+                let texture = decode_image_file_oriented(Path::new(&key.0))
+                    .and_then(|source| process(&source));
+                store_processed_cache(key.clone(), texture);
+                let Ok(mut guard) = dec.state.lock() else {
+                    return;
+                };
+                guard.in_flight_processed.remove(&key);
+                guard.wakeup.clone()
+            }
+        };
+        if let Some(cb) = wakeup {
+            cb();
+        }
+    }
+}
+
+fn file_stat_key(path: &str) -> Option<(u128, u64)> {
     let meta = fs::metadata(path).ok()?;
     let modified = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    let key = ScaledCacheKey(path.to_owned(), modified, meta.len(), max_w, max_h);
+    Some((modified, meta.len()))
+}
+
+fn load_scaled_internal(
+    path: &str,
+    max_w: u32,
+    max_h: u32,
+    cover: bool,
+    sync_only: bool,
+) -> Option<Texture> {
+    if max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let (modified, len) = file_stat_key(path)?;
+    let key = ScaledCacheKey(path.to_owned(), modified, len, max_w, max_h, cover);
     let cache = SCALED_IMAGE_CACHE.get_or_init(|| Mutex::new((HashMap::new(), VecDeque::new())));
     if let Ok(mut guard) = cache.lock() {
-        if let Some(texture) = guard.0.get(&key).cloned() {
-            guard.1.retain(|entry| entry != &key);
+        if let Some(entry) = guard.0.get(&key).cloned() {
+            guard.1.retain(|item| item != &key);
             guard.1.push_back(key);
-            return Some(texture);
+            return entry;
         }
     }
-    let image = image::open(path).ok()?;
-    let (width, height) = image.dimensions();
-    let scale = (max_w as f64 / width as f64)
-        .min(max_h as f64 / height as f64)
-        .min(1.0);
-    let width = (width as f64 * scale).round().max(1.0) as u32;
-    let height = (height as f64 * scale).round().max(1.0) as u32;
-    let resized = image
-        .resize_exact(width, height, image::imageops::FilterType::Triangle)
-        .to_rgba8();
-    let texture = Texture::new(width, height, resized.into_raw())?;
+    if !sync_only && enqueue_async_decode(key.clone()) {
+        return None;
+    }
+    let texture = decode_scaled_now(path, max_w, max_h, cover);
+    store_scaled_cache(key, texture.clone());
+    texture
+}
+
+pub fn load_icon_texture_async(path: &str, width: u32, height: u32) -> Option<Texture> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if (path == "kaze-shell" || path.ends_with("kaze-shell.svg")) && !Path::new(path).is_file() {
+        return load_icon_texture(path, width, height);
+    }
+    load_scaled_internal(path, width, height, false, false)
+}
+
+pub fn load_scaled_image_texture(path: &str, max_w: u32, max_h: u32) -> Option<Texture> {
+    load_scaled_internal(path, max_w, max_h, false, false)
+}
+
+pub fn load_scaled_image_texture_sync(path: &str, max_w: u32, max_h: u32) -> Option<Texture> {
+    load_scaled_internal(path, max_w, max_h, false, true)
+}
+
+pub fn load_cover_thumbnail(path: &str, out_w: u32, out_h: u32) -> Option<Texture> {
+    load_scaled_internal(path, out_w, out_h, true, false)
+}
+
+pub fn load_processed_image_async<F>(
+    path: &str,
+    tag: u64,
+    width: u32,
+    height: u32,
+    process: F,
+) -> Option<Texture>
+where
+    F: FnOnce(&Texture) -> Option<Texture> + Send + 'static,
+{
+    let (modified, len) = file_stat_key(path)?;
+    let key = ProcessedCacheKey(path.to_owned(), modified, len, width, height, tag);
+    let cache = PROCESSED_IMAGE_CACHE.get_or_init(|| Mutex::new((HashMap::new(), VecDeque::new())));
     if let Ok(mut guard) = cache.lock() {
-        guard.0.insert(key.clone(), texture.clone());
-        guard.1.push_back(key);
-        while guard.0.len() > 64 {
-            if let Some(oldest) = guard.1.pop_front() {
-                guard.0.remove(&oldest);
+        if let Some(entry) = guard.0.get(&key).cloned() {
+            guard.1.retain(|item| item != &key);
+            guard.1.push_back(key);
+            return entry;
+        }
+    }
+    let process = match enqueue_async_processed(key.clone(), process) {
+        Ok(()) => return None,
+        Err(process) => process,
+    };
+    let texture = decode_image_file_oriented(Path::new(path)).and_then(|source| process(&source));
+    store_processed_cache(key, texture.clone());
+    texture
+}
+
+pub fn load_image_async(path: &str) -> Option<Texture> {
+    load_processed_image_async(path, 0, 0, 0, |texture| Some(texture.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = !0_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
             }
         }
+        !crc
     }
-    Some(texture)
+
+    fn wrap_gzip_stored(payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff];
+        let len = u16::try_from(payload.len()).expect("short payload");
+        out.push(0x01);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&crc32_ieee(payload).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn svgz_and_async_icon_decode_wake_callback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#00ff00\"/></svg>";
+        let svgz_path = dir.path().join("icon.svgz");
+        fs::write(&svgz_path, wrap_gzip_stored(svg.as_bytes())).expect("write svgz");
+        let svgz_str = svgz_path.to_str().expect("utf8 path");
+
+        let sync_tex = load_icon_texture(svgz_str, 24, 24).expect("sync svgz icon");
+        assert_eq!((sync_tex.width, sync_tex.height), (24, 24));
+        assert_eq!(sync_tex.pixels[1], 255);
+
+        let png_path = dir.path().join("wall.png");
+        image::RgbaImage::from_pixel(16, 12, image::Rgba([10, 20, 30, 255]))
+            .save(&png_path)
+            .expect("save png");
+        let png_str = png_path.to_str().expect("utf8 png path");
+
+        let woke = Arc::new(AtomicUsize::new(0));
+        let woke_ref = Arc::clone(&woke);
+        set_async_image_wakeup(Some(Arc::new(move || {
+            woke_ref.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        assert!(load_icon_texture_async(svgz_str, 32, 32).is_none());
+        let mut loaded_icon = None;
+        for _ in 0..100 {
+            if let Some(tex) = load_icon_texture_async(svgz_str, 32, 32) {
+                loaded_icon = Some(tex);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let icon = loaded_icon.expect("async svgz icon decoded");
+        assert_eq!((icon.width, icon.height), (32, 32));
+        assert!(woke.load(Ordering::SeqCst) >= 1);
+
+        assert!(load_processed_image_async(png_str, 7, 8, 6, |src| {
+            Texture::new(8, 6, vec![src.pixels[0]; 8 * 6 * 4])
+        })
+        .is_none());
+        let mut loaded_wall = None;
+        for _ in 0..100 {
+            if let Some(tex) = load_processed_image_async(png_str, 7, 8, 6, |src| {
+                Texture::new(8, 6, vec![src.pixels[0]; 8 * 6 * 4])
+            }) {
+                loaded_wall = Some(tex);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let wall = loaded_wall.expect("async processed wallpaper decoded");
+        assert_eq!((wall.width, wall.height), (8, 6));
+        assert_eq!(wall.pixels[0], 10);
+
+        set_async_image_wakeup(None);
+    }
+
+    #[test]
+    fn decode_svg_scaled_clamps_requests_over_8192_without_panicking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1000\" height=\"1\"><rect width=\"1000\" height=\"1\" fill=\"#ff0000\"/></svg>";
+        let svg_path = dir.path().join("wide.svg");
+        fs::write(&svg_path, svg).expect("write svg");
+        let svg_str = svg_path.to_str().expect("utf8 path");
+
+        let cover_tex = decode_svg_scaled(svg_str, 10000, 1, true).expect("cover over 8192");
+        assert_eq!((cover_tex.width, cover_tex.height), (8192, 1));
+
+        let fit_tex = decode_svg_scaled(svg_str, 10000, 1, false).expect("fit over 8192");
+        assert!(fit_tex.width <= 8192 && fit_tex.height <= 8192);
+    }
 }

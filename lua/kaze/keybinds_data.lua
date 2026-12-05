@@ -64,7 +64,7 @@ function M.build(cfg)
             display = "Super + N",
             desc = "Toggle Control Center notifications",
             kind = "exec",
-            cmd = "kaze-shell msg cc-toggle",
+            cmd = "kaze-shell msg panel-toggle notifications",
         },
         {
             group = "Launchers",
@@ -86,7 +86,7 @@ function M.build(cfg)
             group = "Launchers",
             chord = "SUPER + SHIFT + I",
             display = "Super + Shift + I",
-            desc = "Visual style switcher",
+            desc = "Visual style switcher (11 layouts)",
             kind = "exec",
             cmd = "kaze-style --menu",
         },
@@ -110,9 +110,9 @@ function M.build(cfg)
             group = "Launchers",
             chord = "SUPER + ALT + T",
             display = "Super + Alt + T",
-            desc = "Open Appearance & Theme Settings",
+            desc = "Open Kaze Theme Hub (11 styles + palettes)",
             kind = "exec",
-            cmd = "kaze-shell msg settings-open appearance",
+            cmd = "kaze-style --hub",
         },
         {
             group = "Launchers",
@@ -460,9 +460,9 @@ function M.build(cfg)
             group = "Windows",
             chord = "SUPER + TAB",
             display = "Super + Tab",
-            desc = "Kaze window switcher",
+            desc = "Kaze workspace overview",
             kind = "exec",
-            cmd = "sh -c 'sel=$(hyprctl -j clients | lua -e \"local j=require(\\\"kaze.json\\\").decode(io.read(\\\"*a\\\")) or {}; for _,c in ipairs(j) do if c.mapped and c.address then io.write(string.format(\\\"[%s] %s - %s\\\\t%s\\\\n\\\", c.workspace and c.workspace.name or \\\"?\\\", c.class or \\\"\\\", c.title or \\\"\\\", c.address)) end end\" | kaze-shell dmenu -p \"Window > \") && addr=${sel##*	} && [ -n \"$addr\" ] && hyprctl dispatch focuswindow \"address:$addr\"'",
+            cmd = "kaze-shell msg panel-toggle overview",
         },
         {
             group = "Windows",
@@ -923,6 +923,25 @@ function M.build(cfg)
             }
         end
     end
+
+    entries[#entries + 1] = {
+        group = "System",
+        chord = "switch:on:Lid Switch",
+        display = false,
+        desc = "Clamshell on laptop lid close",
+        kind = "exec",
+        cmd = "kaze-display --lid-closed",
+        locked = true,
+    }
+    entries[#entries + 1] = {
+        group = "System",
+        chord = "switch:off:Lid Switch",
+        display = false,
+        desc = "Restore internal display on laptop lid open",
+        kind = "exec",
+        cmd = "kaze-display --lid-opened",
+        locked = true,
+    }
 
     return entries
 end

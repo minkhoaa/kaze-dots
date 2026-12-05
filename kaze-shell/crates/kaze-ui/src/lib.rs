@@ -4,7 +4,6 @@ pub mod controls;
 pub mod focus;
 pub mod geometry;
 pub mod input;
-pub mod kds;
 pub mod kit_controls;
 pub mod kit_layout;
 pub mod layout;
@@ -17,11 +16,6 @@ pub mod virtual_grid_layout;
 pub mod widget;
 
 pub use geometry::{Alignment, Axis, Constraints, EdgeInsets, Point, Rect, Size};
-pub use kds::{
-    concentric_radius, is_dark_surface, kds_hairline_control, kds_hairline_decorative,
-    kds_inset_color, kds_specular_top, kds_tonal_shift, LayoutPreset, PresetGeometry,
-    DEFAULT_UI_FONT_FAMILY, TABULAR_FONT_FAMILY,
-};
 pub use paint::{DrawCommand, DrawList, HitRegion};
 pub use palette::{ColorRole, Palette};
 pub use style::{

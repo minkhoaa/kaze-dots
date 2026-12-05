@@ -1,7 +1,10 @@
 use kaze_config::Config;
 use kaze_ui::input::InputEvent;
-use kaze_ui::{DrawCommand, DrawList, Palette, Point, Rect, ThemeStyle, UiRoot};
+use kaze_ui::kit_layout::OverlayScrollbar;
+use kaze_ui::{Axis, DrawCommand, DrawList, Palette, Point, Rect, ThemeStyle, UiRoot};
 use serde_json::Value;
+
+use crate::dialogs::TextFieldBuffer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -110,14 +113,34 @@ pub struct SettingsPatch {
     pub value: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepTarget {
+    Decrease,
+    Increase,
+    Card,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsWindowPress {
+    Tab(usize),
+    FocusedWidgetEnabled,
+    Setting { index: usize, step: StepTarget },
+}
+
 pub struct SettingsWindow {
     pub config: Config,
     active: SettingsTab,
     patches: Vec<SettingsPatch>,
-    query: String,
+    query_buffer: TextFieldBuffer,
     hovered: Option<String>,
+    pub search_focused: bool,
+    pub menu_open: bool,
+    pub now_ms: u64,
     pub focused_widget: Option<String>,
     scroll: usize,
+    scrollbar: OverlayScrollbar,
+    scrollbar_dragging: bool,
+    pressed_target: Option<SettingsWindowPress>,
 }
 
 impl SettingsWindow {
@@ -126,10 +149,16 @@ impl SettingsWindow {
             config,
             active: SettingsTab::Appearance,
             patches: Vec::new(),
-            query: String::new(),
+            query_buffer: TextFieldBuffer::default(),
             hovered: None,
+            search_focused: false,
+            menu_open: false,
+            now_ms: 0,
             focused_widget: None,
             scroll: 0,
+            scrollbar: OverlayScrollbar::default(),
+            scrollbar_dragging: false,
+            pressed_target: None,
         }
     }
     pub fn active_tab(&self) -> SettingsTab {
@@ -138,6 +167,7 @@ impl SettingsWindow {
     pub fn select_tab(&mut self, tab: SettingsTab) {
         self.active = tab;
         self.scroll = 0;
+        self.pressed_target = None;
     }
     pub fn open_widget(&mut self, widget_name: &str) {
         self.focused_widget = Some(widget_name.to_owned());
@@ -145,10 +175,22 @@ impl SettingsWindow {
         self.scroll = 0;
     }
     pub fn set_query(&mut self, query: impl Into<String>) {
-        self.query = query.into();
+        let next = query.into();
+        self.query_buffer = TextFieldBuffer::new(next);
     }
     pub fn query(&self) -> &str {
-        &self.query
+        &self.query_buffer.text
+    }
+    pub fn query_caret(&self) -> usize {
+        self.query_buffer.caret
+    }
+    pub fn handle_query_input(&mut self, event: &InputEvent, now_ms: u64) -> bool {
+        self.now_ms = now_ms;
+        let (handled, changed) = self.query_buffer.handle_input(event, now_ms);
+        if changed {
+            self.scroll = 0;
+        }
+        handled
     }
     pub fn registry(&self) -> Vec<SettingEntry> {
         let value = serde_json::to_value(&self.config).unwrap_or(Value::Null);
@@ -197,11 +239,107 @@ impl SettingsWindow {
     }
 
     pub fn handle_pointer(&mut self, event: InputEvent, bounds: Rect) -> Option<(String, String)> {
-        let (position, pressed) = match event {
-            InputEvent::Move(point) => (point, false),
-            InputEvent::Press { position, button } => (position, button == 1 || button == 0x110),
+        if matches!(
+            &event,
+            InputEvent::TextInput(_) | InputEvent::KeyPress { .. }
+        ) && self.search_focused
+        {
+            let (handled, changed) = self.query_buffer.handle_input(&event, self.now_ms);
+            if changed {
+                self.scroll = 0;
+            }
+            if handled {
+                return None;
+            }
+        }
+        let entries_len = self.visible_entries().len();
+        let side = 180.0_f32.min(bounds.width);
+        let list_viewport = Rect {
+            x: bounds.x + side + 16.0,
+            y: bounds.y + 56.0,
+            width: (bounds.width - side - 24.0).max(16.0),
+            height: (bounds.height - 72.0).max(60.0),
+        };
+        let content_extent = (entries_len as f32 * 60.0).max(list_viewport.height);
+        let max_scroll = entries_len.saturating_sub(1);
+        let reduced_motion = !self.config.shell.animation.enabled;
+        let (position, press_event, release_event) = match event {
+            InputEvent::Move(point) => {
+                if self.scrollbar_dragging {
+                    if let Some(geom) = self.scrollbar.track_and_thumb_rects(
+                        list_viewport,
+                        content_extent,
+                        self.scroll as f32 * 60.0,
+                        Axis::Vertical,
+                        false,
+                        1.0,
+                    ) {
+                        if let Some(next_px) = self.scrollbar.drag_thumb_to(
+                            point.y,
+                            (content_extent - list_viewport.height).max(0.0),
+                            geom,
+                        ) {
+                            self.scroll = ((next_px / 60.0).round() as usize).min(max_scroll);
+                        }
+                    }
+                    return None;
+                }
+                (point, false, false)
+            }
+            InputEvent::Press { position, button } => {
+                let left = button == 1 || button == 0x110;
+                if left {
+                    if let Some(geom) = self.scrollbar.track_and_thumb_rects(
+                        list_viewport,
+                        content_extent,
+                        self.scroll as f32 * 60.0,
+                        Axis::Vertical,
+                        false,
+                        1.0,
+                    ) {
+                        if geom.thumb_hit.contains(position) {
+                            self.scrollbar.press_thumb_at(
+                                position.y,
+                                self.scroll as f32 * 60.0,
+                                geom,
+                                reduced_motion,
+                            );
+                            self.scrollbar_dragging = true;
+                            self.pressed_target = None;
+                            return None;
+                        } else if geom.track_hit.contains(position) {
+                            if let Some(jumped) = OverlayScrollbar::offset_for_track_press(
+                                position.y,
+                                geom,
+                                (content_extent - list_viewport.height).max(0.0),
+                                Axis::Vertical,
+                            ) {
+                                self.scroll = ((jumped / 60.0).round() as usize).min(max_scroll);
+                            }
+                            self.pressed_target = None;
+                            return None;
+                        }
+                    }
+                    let search_rect = Rect {
+                        x: bounds.x + 10.0,
+                        y: bounds.y + 40.0,
+                        width: side - 20.0,
+                        height: 30.0,
+                    };
+                    self.search_focused = search_rect.contains(position);
+                }
+                (position, left, false)
+            }
+            InputEvent::Release { position, button } if button == 1 || button == 0x110 => {
+                if self.scrollbar_dragging {
+                    self.scrollbar_dragging = false;
+                    self.scrollbar.release_thumb(reduced_motion);
+                    self.pressed_target = None;
+                    return None;
+                }
+                (position, false, true)
+            }
             InputEvent::Scroll { dy, .. } => {
-                let max_scroll = self.visible_entries().len().saturating_sub(1);
                 if dy < 0.0 {
                     self.scroll = self.scroll.saturating_add(1).min(max_scroll);
                 } else if dy > 0.0 {
@@ -223,18 +361,32 @@ impl SettingsWindow {
                             }
                         }
                     }
-                    "Escape" => self.focused_widget = None,
+                    "Escape" => {
+                        self.focused_widget = None;
+                        self.search_focused = false;
+                        self.menu_open = false;
+                        self.pressed_target = None;
+                    }
                     _ => {}
                 }
                 return None;
             }
             InputEvent::Leave => {
                 self.hovered = None;
+                self.pressed_target = None;
+                if self.scrollbar_dragging {
+                    self.scrollbar_dragging = false;
+                    self.scrollbar.release_thumb(reduced_motion);
+                }
                 return None;
             }
             _ => return None,
         };
-        let side = 180.0_f32.min(bounds.width);
+        let released = if release_event {
+            self.pressed_target.take()
+        } else {
+            None
+        };
         for (index, tab) in SettingsTab::ALL.iter().enumerate() {
             let rect = Rect {
                 x: bounds.x + 10.0,
@@ -244,7 +396,9 @@ impl SettingsWindow {
             };
             if rect.contains(position) {
                 self.hovered = Some(format!("tab-{index}"));
-                if pressed {
+                if press_event {
+                    self.pressed_target = Some(SettingsWindowPress::Tab(index));
+                } else if released == Some(SettingsWindowPress::Tab(index)) {
                     self.select_tab(*tab);
                 }
                 return None;
@@ -253,16 +407,23 @@ impl SettingsWindow {
         if self.active == SettingsTab::Widgets {
             if let Some(name) = self.focused_widget.as_deref() {
                 let rect = setting_rect(bounds, side, 0);
-                if rect.contains(position) && pressed {
-                    let path = format!("widget.{name}.enabled");
-                    let currently_enabled = self
-                        .config
-                        .widgets
-                        .get(name)
-                        .is_none_or(|widget| widget.get_bool("enabled", true));
-                    let next = !currently_enabled;
-                    self.set(path.clone(), Value::Bool(next));
-                    return Some((path, next.to_string()));
+                if rect.contains(position) {
+                    if press_event {
+                        self.pressed_target = Some(SettingsWindowPress::FocusedWidgetEnabled);
+                        return None;
+                    }
+                    if released == Some(SettingsWindowPress::FocusedWidgetEnabled) {
+                        let path = format!("widget.{name}.enabled");
+                        let currently_enabled = self
+                            .config
+                            .widgets
+                            .get(name)
+                            .is_none_or(|widget| widget.get_bool("enabled", true));
+                        let next = !currently_enabled;
+                        self.set(path.clone(), Value::Bool(next));
+                        return Some((path, next.to_string()));
+                    }
+                    return None;
                 }
             }
         }
@@ -273,50 +434,83 @@ impl SettingsWindow {
             let rect = setting_rect(bounds, side, index - self.scroll + offset);
             if rect.contains(position) {
                 self.hovered = Some(format!("setting-{index}"));
-                if pressed {
-                    let value = value_at(&self.config, &entry.config_key)?;
-                    let next = if let Some(unsigned) = value.as_u64() {
-                        let (decrease, _increase) = stepper_rects(rect);
-                        let stepped = if decrease.contains(position) {
-                            unsigned.saturating_sub(1)
+                let step_for_pos = |value: &Value| {
+                    if value.is_number() {
+                        let (decrease, increase) = stepper_rects(rect);
+                        if decrease.contains(position) {
+                            StepTarget::Decrease
+                        } else if increase.contains(position) {
+                            StepTarget::Increase
                         } else {
-                            unsigned.saturating_add(1)
-                        };
-                        Value::from(stepped)
-                    } else if let Some(signed) = value.as_i64() {
-                        let (decrease, _increase) = stepper_rects(rect);
-                        let delta: i64 = if decrease.contains(position) { -1 } else { 1 };
-                        Value::from(signed.saturating_add(delta))
-                    } else if let Some(number) = value.as_f64() {
-                        let (decrease, _increase) = stepper_rects(rect);
-                        let amount = if decrease.contains(position) {
-                            -1.0
-                        } else {
-                            1.0
-                        };
-                        Value::from(number + amount)
+                            StepTarget::Card
+                        }
                     } else {
-                        toggle_value_for(&entry.config_key, value)?
-                    };
-                    let text = value_text(&next);
-                    self.set(entry.config_key.clone(), next);
-                    return Some((entry.config_key.clone(), text));
+                        StepTarget::Card
+                    }
+                };
+                if press_event {
+                    let step = value_at(&self.config, &entry.config_key)
+                        .as_ref()
+                        .map_or(StepTarget::Card, step_for_pos);
+                    self.pressed_target = Some(SettingsWindowPress::Setting { index, step });
+                } else if let Some(SettingsWindowPress::Setting {
+                    index: pressed_index,
+                    step: pressed_step,
+                }) = released
+                {
+                    if pressed_index == index {
+                        let value = value_at(&self.config, &entry.config_key)?;
+                        let current_step = step_for_pos(&value);
+                        if current_step != pressed_step {
+                            return None;
+                        }
+                        let next = if let Some(unsigned) = value.as_u64() {
+                            let stepped = if current_step == StepTarget::Decrease {
+                                unsigned.saturating_sub(1)
+                            } else {
+                                unsigned.saturating_add(1)
+                            };
+                            Value::from(stepped)
+                        } else if let Some(signed) = value.as_i64() {
+                            let delta: i64 = if current_step == StepTarget::Decrease {
+                                -1
+                            } else {
+                                1
+                            };
+                            Value::from(signed.saturating_add(delta))
+                        } else if let Some(number) = value.as_f64() {
+                            let amount = if current_step == StepTarget::Decrease {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            Value::from(number + amount)
+                        } else {
+                            toggle_value_for(&entry.config_key, value)?
+                        };
+                        let text = value_text(&next);
+                        self.set(entry.config_key.clone(), next);
+                        return Some((entry.config_key.clone(), text));
+                    }
                 }
                 return None;
             }
+        }
+        if press_event {
+            self.pressed_target = None;
         }
         self.hovered = None;
         None
     }
 
     fn visible_entries(&self) -> Vec<SettingEntry> {
-        if self.query.is_empty() {
+        if self.query_buffer.text.is_empty() {
             self.registry()
                 .into_iter()
                 .filter(|entry| entry.section == self.active)
                 .collect()
         } else {
-            self.search(&self.query)
+            self.search(&self.query_buffer.text)
         }
     }
 
@@ -368,13 +562,36 @@ impl SettingsWindow {
             style,
             search.x + 30.0,
             search.y + 7.0,
-            if self.query.is_empty() {
+            if self.query_buffer.text.is_empty() {
                 "Search"
             } else {
-                &self.query
+                &self.query_buffer.text
             },
             12.0,
         );
+        if self.search_focused {
+            let elapsed = self.now_ms.saturating_sub(self.query_buffer.blink_since_ms);
+            let caret_visible = elapsed < 650 || ((elapsed - 650) / 530).is_multiple_of(2);
+            if caret_visible {
+                let prefix_chars = self.query_buffer.text
+                    [..self.query_buffer.caret.min(self.query_buffer.text.len())]
+                    .chars()
+                    .count();
+                let caret_x = (search.x + 30.0 + prefix_chars as f32 * 6.8)
+                    .min(search.x + search.width - 8.0);
+                draw.push(DrawCommand::FillRect {
+                    rect: Rect {
+                        x: caret_x,
+                        y: search.y + 6.0,
+                        width: 1.5,
+                        height: 18.0,
+                    },
+                    color: palette.primary,
+                    radius: 0.75,
+                });
+            }
+        }
+        draw.push_hit("search", search);
         for (i, tab) in SettingsTab::ALL.iter().enumerate() {
             let rect = Rect {
                 x: bounds.x + 10.0,
@@ -591,6 +808,33 @@ impl SettingsWindow {
             }
             draw.push_hit(format!("setting-{index}"), rect);
         }
+        let list_viewport = Rect {
+            x: bounds.x + side + 16.0,
+            y: bounds.y + 56.0,
+            width: (bounds.width - side - 24.0).max(16.0),
+            height: (bounds.height - 72.0).max(60.0),
+        };
+        let content_extent = (found.len() as f32 * 60.0).max(list_viewport.height);
+        if let Some(geom) = self.scrollbar.track_and_thumb_rects(
+            list_viewport,
+            content_extent,
+            self.scroll as f32 * 60.0,
+            Axis::Vertical,
+            false,
+            1.0,
+        ) {
+            draw.push(DrawCommand::FillRect {
+                rect: geom.track,
+                color: Palette::with_alpha(palette.outline_variant, 0.35),
+                radius: geom.radius,
+            });
+            draw.push(DrawCommand::FillRect {
+                rect: geom.thumb,
+                color: Palette::with_alpha(palette.on_surface_variant, 0.65),
+                radius: geom.radius,
+            });
+            draw.push_hit("settings-scrollbar", geom.thumb_hit);
+        }
         (UiRoot::new(), draw)
     }
 }
@@ -805,12 +1049,21 @@ mod tests {
     #[test]
     fn sidebar_switches_categories_with_wayland_button() {
         let mut settings = SettingsWindow::new(Config::default());
+        let tab_pt = Point {
+            x: 60.0,
+            y: 78.0 + 3.0 * 36.0 + 10.0,
+        };
         settings.handle_pointer(
             InputEvent::Press {
-                position: Point {
-                    x: 60.0,
-                    y: 78.0 + 3.0 * 36.0 + 10.0,
-                },
+                position: tab_pt,
+                button: 0x110,
+            },
+            bounds(),
+        );
+        assert_eq!(settings.active_tab(), SettingsTab::Appearance);
+        settings.handle_pointer(
+            InputEvent::Release {
+                position: tab_pt,
                 button: 0x110,
             },
             bounds(),
@@ -822,9 +1075,20 @@ mod tests {
     fn focused_widget_control_emits_patch_with_wayland_button() {
         let mut settings = SettingsWindow::new(Config::default());
         settings.open_widget("clock");
+        let pt = Point { x: 300.0, y: 70.0 };
+        assert_eq!(
+            settings.handle_pointer(
+                InputEvent::Press {
+                    position: pt,
+                    button: 0x110,
+                },
+                bounds(),
+            ),
+            None
+        );
         let result = settings.handle_pointer(
-            InputEvent::Press {
-                position: Point { x: 300.0, y: 70.0 },
+            InputEvent::Release {
+                position: pt,
                 button: 0x110,
             },
             bounds(),

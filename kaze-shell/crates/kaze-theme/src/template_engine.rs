@@ -4,8 +4,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs, io};
 
-use kaze_core::core::resource_paths::asset_path;
-
 use crate::color::{cam_from_int, solve_to_int, Color, Hct};
 use crate::palette::GeneratedPalette;
 
@@ -244,7 +242,7 @@ fn apply_post_action(action: &str, outputs: &[PathBuf], mode: &str) -> bool {
                 xdg("XDG_CACHE_HOME").as_deref(),
                 xdg("XDG_RUNTIME_DIR").as_deref(),
                 &env::temp_dir(),
-                asset_path("firefox_theme/css"),
+                crate::firefox_theme::default_css_assets_dir(),
                 unsafe { libc::getuid() },
             );
             crate::firefox_theme::apply_firefox_theme(&paths, output, &exe, mode).success

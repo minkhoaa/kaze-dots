@@ -1,6 +1,233 @@
-use kaze_ui::input::InputEvent;
+use kaze_ui::input::{InputEvent, TextEvent};
 use kaze_ui::paint::{DrawCommand, DrawList};
 use kaze_ui::{Palette, Point, Rect, ThemeStyle};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextFieldBuffer {
+    pub text: String,
+    pub caret: usize,
+    pub blink_since_ms: u64,
+}
+
+impl TextFieldBuffer {
+    pub fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        let caret = text.len();
+        Self {
+            text,
+            caret,
+            blink_since_ms: 0,
+        }
+    }
+
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+        self.caret = self.caret.min(self.text.len());
+        self.clamp_caret();
+    }
+
+    pub fn clamp_caret(&mut self) {
+        self.caret = self.caret.min(self.text.len());
+        while self.caret > 0 && !self.text.is_char_boundary(self.caret) {
+            self.caret -= 1;
+        }
+    }
+
+    pub fn insert_str(&mut self, inserted: &str, now_ms: u64) -> bool {
+        let clean: String = inserted
+            .chars()
+            .filter(|ch| !ch.is_ascii_control())
+            .collect();
+        if clean.is_empty() {
+            return false;
+        }
+        self.clamp_caret();
+        self.text.insert_str(self.caret, &clean);
+        self.caret += clean.len();
+        self.blink_since_ms = now_ms;
+        true
+    }
+
+    pub fn move_left(&mut self, now_ms: u64) {
+        self.clamp_caret();
+        if self.caret > 0 {
+            let prev = self.text[..self.caret]
+                .char_indices()
+                .last()
+                .map_or(0, |(idx, _)| idx);
+            self.caret = prev;
+        }
+        self.blink_since_ms = now_ms;
+    }
+
+    pub fn move_right(&mut self, now_ms: u64) {
+        self.clamp_caret();
+        if self.caret < self.text.len() {
+            if let Some(ch) = self.text[self.caret..].chars().next() {
+                self.caret += ch.len_utf8();
+            }
+        }
+        self.blink_since_ms = now_ms;
+    }
+
+    pub fn move_home(&mut self, now_ms: u64) {
+        self.caret = 0;
+        self.blink_since_ms = now_ms;
+    }
+
+    pub fn move_end(&mut self, now_ms: u64) {
+        self.caret = self.text.len();
+        self.blink_since_ms = now_ms;
+    }
+
+    pub fn backspace(&mut self, now_ms: u64) -> bool {
+        self.clamp_caret();
+        if self.caret == 0 {
+            return false;
+        }
+        let prev = self.text[..self.caret]
+            .char_indices()
+            .last()
+            .map_or(0, |(idx, _)| idx);
+        self.text.replace_range(prev..self.caret, "");
+        self.caret = prev;
+        self.blink_since_ms = now_ms;
+        true
+    }
+
+    pub fn delete_forward(&mut self, now_ms: u64) -> bool {
+        self.clamp_caret();
+        if self.caret >= self.text.len() {
+            return false;
+        }
+        let Some(ch) = self.text[self.caret..].chars().next() else {
+            return false;
+        };
+        let next = self.caret + ch.len_utf8();
+        self.text.replace_range(self.caret..next, "");
+        self.blink_since_ms = now_ms;
+        true
+    }
+
+    pub fn clear_to_caret(&mut self, now_ms: u64) -> bool {
+        self.clamp_caret();
+        if self.caret == 0 {
+            return false;
+        }
+        self.text.replace_range(0..self.caret, "");
+        self.caret = 0;
+        self.blink_since_ms = now_ms;
+        true
+    }
+
+    pub fn delete_prev_word(&mut self, now_ms: u64) -> bool {
+        self.clamp_caret();
+        if self.caret == 0 {
+            return false;
+        }
+        let prefix = &self.text[..self.caret];
+        let mut cut = 0;
+        let mut iter = prefix.char_indices().rev().peekable();
+        while iter.peek().is_some_and(|&(_, ch)| ch.is_whitespace()) {
+            iter.next();
+        }
+        while let Some(&(idx, ch)) = iter.peek() {
+            if ch.is_whitespace() {
+                cut = idx + ch.len_utf8();
+                break;
+            }
+            cut = idx;
+            iter.next();
+        }
+        self.text.replace_range(cut..self.caret, "");
+        self.caret = cut;
+        self.blink_since_ms = now_ms;
+        true
+    }
+
+    pub fn handle_input(&mut self, event: &InputEvent, now_ms: u64) -> (bool, bool) {
+        match event {
+            InputEvent::TextInput(TextEvent::DeleteSurrounding {
+                before_bytes,
+                after_bytes,
+            }) => {
+                self.clamp_caret();
+                let mut start = self.caret.saturating_sub(*before_bytes);
+                while start > 0 && !self.text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                let mut end = self.caret.saturating_add(*after_bytes).min(self.text.len());
+                while end < self.text.len() && !self.text.is_char_boundary(end) {
+                    end += 1;
+                }
+                if start < end {
+                    self.text.replace_range(start..end, "");
+                    self.caret = start;
+                    self.blink_since_ms = now_ms;
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+            InputEvent::TextInput(TextEvent::Commit(text) | TextEvent::Paste(text)) => {
+                let changed = self.insert_str(text, now_ms);
+                (changed, changed)
+            }
+            InputEvent::KeyPress { key, modifiers } => match key.as_str() {
+                "a" | "A" if modifiers.control => {
+                    self.move_home(now_ms);
+                    (true, false)
+                }
+                "e" | "E" if modifiers.control => {
+                    self.move_end(now_ms);
+                    (true, false)
+                }
+                "u" | "U" if modifiers.control => {
+                    let changed = self.clear_to_caret(now_ms);
+                    (true, changed)
+                }
+                "w" | "W" if modifiers.control => {
+                    let changed = self.delete_prev_word(now_ms);
+                    (true, changed)
+                }
+                "b" | "B" if modifiers.control => {
+                    self.move_left(now_ms);
+                    (true, false)
+                }
+                "f" | "F" if modifiers.control => {
+                    self.move_right(now_ms);
+                    (true, false)
+                }
+                "Left" | "ArrowLeft" => {
+                    self.move_left(now_ms);
+                    (true, false)
+                }
+                "Right" | "ArrowRight" => {
+                    self.move_right(now_ms);
+                    (true, false)
+                }
+                "Home" => {
+                    self.move_home(now_ms);
+                    (true, false)
+                }
+                "End" => {
+                    self.move_end(now_ms);
+                    (true, false)
+                }
+                "Backspace" | "BackSpace" => {
+                    let changed = self.backspace(now_ms);
+                    (true, changed)
+                }
+                "Delete" => {
+                    let changed = self.delete_forward(now_ms);
+                    (true, changed)
+                }
+                _ => (false, false),
+            },
+            _ => (false, false),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColorPicker {
@@ -98,6 +325,7 @@ pub struct ConfirmDialog {
     pub message: String,
     pub open: bool,
     pub selected: ConfirmAction,
+    pressed_hit: Option<String>,
 }
 
 impl Default for ConfirmDialog {
@@ -107,6 +335,7 @@ impl Default for ConfirmDialog {
             message: String::new(),
             open: false,
             selected: ConfirmAction::Confirm,
+            pressed_hit: None,
         }
     }
 }
@@ -118,6 +347,7 @@ impl ConfirmDialog {
             message: message.into(),
             open: true,
             selected: ConfirmAction::Confirm,
+            pressed_hit: None,
         }
     }
     pub fn paint_styled(&self, style: &ThemeStyle, width: u32, height: u32) -> DrawList {
@@ -192,16 +422,34 @@ impl ConfirmDialog {
             width: 88.0,
             height: 40.0,
         };
+        let cancel_focused = self.selected == ConfirmAction::Cancel;
+        let confirm_focused = self.selected == ConfirmAction::Confirm;
         draw.push(DrawCommand::FillRect {
             rect: cancel,
             color: style.surface_variant,
             radius: style.radius,
         });
+        if cancel_focused {
+            draw.push(DrawCommand::StrokeRect {
+                rect: cancel,
+                color: style.primary,
+                width: 2.0,
+                radius: style.radius,
+            });
+        }
         draw.push(DrawCommand::FillRect {
             rect: confirm,
             color: style.primary,
             radius: style.radius,
         });
+        if confirm_focused {
+            draw.push(DrawCommand::StrokeRect {
+                rect: confirm,
+                color: style.text,
+                width: 2.0,
+                radius: style.radius,
+            });
+        }
         draw.push(DrawCommand::Text {
             origin: Point {
                 x: cancel.x + 18.0,
@@ -252,16 +500,28 @@ impl ConfirmDialog {
             },
             InputEvent::Press { position, button } if *button == 1 || *button == 0x110 => {
                 let draw = self.paint_styled(&ThemeStyle::dark_default(), width, height);
-                match draw.hit_test(position.x, position.y) {
-                    Some("confirm") => self.finish(ConfirmAction::Confirm),
-                    Some("cancel") => self.finish(ConfirmAction::Cancel),
+                self.pressed_hit = draw.hit_test(position.x, position.y).map(str::to_owned);
+                None
+            }
+            InputEvent::Release { position, button } if *button == 1 || *button == 0x110 => {
+                let pressed = self.pressed_hit.take();
+                let draw = self.paint_styled(&ThemeStyle::dark_default(), width, height);
+                let hit = draw.hit_test(position.x, position.y);
+                match (pressed.as_deref(), hit) {
+                    (Some("confirm"), Some("confirm")) => self.finish(ConfirmAction::Confirm),
+                    (Some("cancel"), Some("cancel")) => self.finish(ConfirmAction::Cancel),
                     _ => None,
                 }
+            }
+            InputEvent::Leave => {
+                self.pressed_hit = None;
+                None
             }
             _ => None,
         }
     }
     fn finish(&mut self, action: ConfirmAction) -> Option<ConfirmAction> {
+        self.pressed_hit = None;
         self.open = false;
         Some(action)
     }
@@ -324,12 +584,57 @@ mod tests {
                 800,
                 600
             ),
+            None
+        );
+        assert_eq!(
+            dialog.handle_input(
+                &InputEvent::Release {
+                    position: Point { x: 20.0, y: 20.0 },
+                    button: 0x110
+                },
+                800,
+                600
+            ),
+            None
+        );
+        assert!(dialog.open);
+        assert_eq!(
+            dialog.handle_input(
+                &InputEvent::Press {
+                    position: Point { x: 600.0, y: 380.0 },
+                    button: 0x110
+                },
+                800,
+                600
+            ),
+            None
+        );
+        assert_eq!(
+            dialog.handle_input(
+                &InputEvent::Release {
+                    position: Point { x: 600.0, y: 380.0 },
+                    button: 0x110
+                },
+                800,
+                600
+            ),
             Some(ConfirmAction::Confirm)
         );
         let mut dialog = ConfirmDialog::new("Delete", "Remove this item?");
         assert_eq!(
             dialog.handle_input(
                 &InputEvent::Press {
+                    position: Point { x: 500.0, y: 380.0 },
+                    button: 0x110
+                },
+                800,
+                600
+            ),
+            None
+        );
+        assert_eq!(
+            dialog.handle_input(
+                &InputEvent::Release {
                     position: Point { x: 500.0, y: 380.0 },
                     button: 0x110
                 },

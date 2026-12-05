@@ -162,6 +162,106 @@ pub struct Schedule {
     pub until_boundary: Duration,
 }
 
+impl Schedule {
+    pub fn solar(latitude: Option<f64>, longitude: Option<f64>, wall: SystemTime) -> Self {
+        let secs = wall
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0i64, |d| d.as_secs() as i64);
+        if let (Some(lat), Some(lon)) = (
+            latitude.filter(|v| v.is_finite() && (-90.0..=90.0).contains(v)),
+            longitude.filter(|v| v.is_finite() && (-180.0..=180.0).contains(v)),
+        ) {
+            return solar_schedule(lat, lon, secs);
+        }
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let t = secs as libc::time_t;
+        unsafe {
+            libc::localtime_r(&t, &mut tm);
+        }
+        let sec_of_day =
+            i64::from(tm.tm_hour) * 3600 + i64::from(tm.tm_min) * 60 + i64::from(tm.tm_sec);
+        let sunrise = 6 * 3600;
+        let sunset = 18 * 3600;
+        let (night, until) = if sec_of_day < sunrise {
+            (true, sunrise - sec_of_day)
+        } else if sec_of_day < sunset {
+            (false, sunset - sec_of_day)
+        } else {
+            (true, 86400 - sec_of_day + sunrise)
+        };
+        Self {
+            night,
+            until_boundary: Duration::from_secs(until.max(1) as u64),
+        }
+    }
+}
+
+fn solar_elevation_deg(lat_deg: f64, lon_deg: f64, unix_secs: i64) -> f64 {
+    let jd = unix_secs as f64 / 86400.0 + 2440587.5;
+    let t = (jd - 2451545.0) / 36525.0;
+    let l0 = (280.46646 + t * (36000.76983 + t * 0.0003032)).rem_euclid(360.0);
+    let m = (357.52911 + t * (35999.05029 - t * 0.0001537)).rem_euclid(360.0);
+    let e = 0.016708634 - t * (0.000042037 + 0.0000001267 * t);
+    let m_rad = m.to_radians();
+    let eq_center = m_rad.sin() * (1.914602 - t * (0.004817 + 0.000014 * t))
+        + (2.0 * m_rad).sin() * (0.019993 - 0.000101 * t)
+        + (3.0 * m_rad).sin() * 0.000289;
+    let true_lon = l0 + eq_center;
+    let omega = (125.04 - 1934.136 * t).to_radians();
+    let app_lon = true_lon - 0.00569 - 0.00478 * omega.sin();
+    let obliq = (23.0
+        + (26.0 + (21.448 - t * (46.815 + t * (0.00059 - t * 0.001813))) / 60.0) / 60.0
+        + 0.00256 * omega.cos())
+    .to_radians();
+    let decl = (obliq.sin() * app_lon.to_radians().sin()).asin();
+    let y = (obliq / 2.0).tan().powi(2);
+    let l0_rad = l0.to_radians();
+    let eq_time_min = 4.0
+        * (y * (2.0 * l0_rad).sin() - 2.0 * e * m_rad.sin()
+            + 4.0 * e * y * m_rad.sin() * (2.0 * l0_rad).cos()
+            - 0.5 * y * y * (4.0 * l0_rad).sin()
+            - 1.25 * e * e * (2.0 * m_rad).sin())
+        .to_degrees();
+    let utc_min = (unix_secs.rem_euclid(86400) as f64) / 60.0;
+    let true_solar_min = (utc_min + eq_time_min + 4.0 * lon_deg).rem_euclid(1440.0);
+    let hour_angle = (true_solar_min / 4.0 - 180.0).to_radians();
+    let lat_rad = lat_deg.to_radians();
+    let cos_zenith = (lat_rad.sin() * decl.sin() + lat_rad.cos() * decl.cos() * hour_angle.cos())
+        .clamp(-1.0, 1.0);
+    90.0 - cos_zenith.acos().to_degrees()
+}
+
+fn solar_schedule(lat: f64, lon: f64, now_secs: i64) -> Schedule {
+    const TWILIGHT_DEG: f64 = -0.833;
+    let night = solar_elevation_deg(lat, lon, now_secs) < TWILIGHT_DEG;
+    let step = 300i64;
+    let horizon = 86400i64;
+    let mut probe = step;
+    let mut until = horizon;
+    while probe <= horizon {
+        let is_night = solar_elevation_deg(lat, lon, now_secs + probe) < TWILIGHT_DEG;
+        if is_night != night {
+            let mut lo = probe - step;
+            let mut hi = probe;
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                if (solar_elevation_deg(lat, lon, now_secs + mid) < TWILIGHT_DEG) == night {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            until = hi;
+            break;
+        }
+        probe += step;
+    }
+    Schedule {
+        night,
+        until_boundary: Duration::from_secs(until.max(1) as u64),
+    }
+}
+
 pub trait ThemeHost {
     fn schedule(&self, latitude: Option<f64>, longitude: Option<f64>) -> Schedule;
     fn set_mode(&mut self, mode: ThemeMode) -> Result<(), String>;

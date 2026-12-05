@@ -67,7 +67,14 @@ impl NotificationImageData {
             let at = y * stride;
             let row = &self.data[at..at + w * channels];
             if channels == 4 {
-                rgba.extend_from_slice(row);
+                if self.has_alpha {
+                    rgba.extend_from_slice(row);
+                } else {
+                    for px in row.as_chunks::<4>().0 {
+                        rgba.extend_from_slice(&px[..3]);
+                        rgba.push(255);
+                    }
+                }
             } else {
                 for px in row.as_chunks::<3>().0 {
                     rgba.extend_from_slice(px);
@@ -171,5 +178,23 @@ mod tests {
         );
         assert!(image.shrink(1));
         assert_eq!((image.width, image.height), (1, 1));
+    }
+
+    #[test]
+    fn four_channel_without_alpha_forces_opaque_alpha() {
+        let image = NotificationImageData {
+            width: 2,
+            height: 1,
+            row_stride: 8,
+            has_alpha: false,
+            bits_per_sample: 8,
+            channels: 4,
+            data: vec![10, 20, 30, 0, 40, 50, 60, 17],
+            ..Default::default()
+        };
+        assert_eq!(
+            image.pack_rgba().map(RgbaImage::into_raw),
+            Some(vec![10, 20, 30, 255, 40, 50, 60, 255])
+        );
     }
 }

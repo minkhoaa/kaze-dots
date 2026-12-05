@@ -165,6 +165,7 @@ pub struct SessionMenu {
     confirming: bool,
     pub require_confirmation: bool,
     pub pending_confirm: Option<SessionAction>,
+    pressed_index: Option<usize>,
 }
 
 impl Default for SessionMenu {
@@ -182,6 +183,7 @@ impl Default for SessionMenu {
             confirming: false,
             require_confirmation: false,
             pending_confirm: None,
+            pressed_index: None,
         }
     }
 }
@@ -202,6 +204,13 @@ impl SessionMenu {
     pub fn cancel_confirmation(&mut self) {
         self.confirming = false;
         self.pending_confirm = None;
+    }
+    pub fn arm_confirmation(&mut self, action: SessionAction) {
+        if let Some(index) = self.actions.iter().position(|item| *item == action) {
+            self.selected = index;
+        }
+        self.confirming = true;
+        self.pending_confirm = Some(action);
     }
     pub fn key(&mut self, key: &str) -> Option<SessionAction> {
         if self.actions.is_empty() {
@@ -266,29 +275,49 @@ impl SessionMenu {
         }
     }
     pub fn handle_pointer(&mut self, event: InputEvent, bounds: Rect) -> Option<SessionAction> {
-        let (point, pressed) = match event {
-            InputEvent::Move(point) => (point, false),
-            InputEvent::Press { position, button } if button == 1 || button == 0x110 => {
-                (position, true)
-            }
-            InputEvent::Press { .. } => return None,
-            InputEvent::Leave => return None,
-            _ => return None,
-        };
         let (panel, cards) = card_rects(bounds);
-        if panel.contains(point) {
-            if let Some(index) = cards.iter().position(|rect| rect.contains(point)) {
-                self.selected = index;
-                if pressed {
-                    return self
-                        .actions
-                        .get(index)
-                        .copied()
-                        .and_then(|action| self.activate(action));
+        match event {
+            InputEvent::Move(point) => {
+                if panel.contains(point) {
+                    if let Some(index) = cards.iter().position(|rect| rect.contains(point)) {
+                        self.selected = index;
+                    }
                 }
+                None
             }
+            InputEvent::Press { position, button } if button == 1 || button == 0x110 => {
+                self.pressed_index = if panel.contains(position) {
+                    cards.iter().position(|rect| rect.contains(position))
+                } else {
+                    None
+                };
+                if let Some(index) = self.pressed_index {
+                    self.selected = index;
+                }
+                None
+            }
+            InputEvent::Release { position, button } if button == 1 || button == 0x110 => {
+                let pressed = self.pressed_index.take();
+                if panel.contains(position) {
+                    if let Some(index) = cards.iter().position(|rect| rect.contains(position)) {
+                        self.selected = index;
+                        if pressed == Some(index) {
+                            return self
+                                .actions
+                                .get(index)
+                                .copied()
+                                .and_then(|action| self.activate(action));
+                        }
+                    }
+                }
+                None
+            }
+            InputEvent::Leave => {
+                self.pressed_index = None;
+                None
+            }
+            _ => None,
         }
-        None
     }
     pub fn render(&self, style: &ThemeStyle, bounds: Rect) -> (UiRoot, DrawList) {
         let mut draw = DrawList::default();
@@ -461,8 +490,47 @@ mod tests {
             height: 600.0,
         };
         let (_, cards) = card_rects(bounds);
+        assert_eq!(
+            menu.handle_pointer(
+                InputEvent::Press {
+                    position: Point {
+                        x: cards[2].x + 2.0,
+                        y: cards[2].y + 2.0,
+                    },
+                    button: 0x110,
+                },
+                bounds,
+            ),
+            None
+        );
+        assert_eq!(
+            menu.handle_pointer(
+                InputEvent::Release {
+                    position: Point {
+                        x: cards[0].x + 2.0,
+                        y: cards[0].y + 2.0,
+                    },
+                    button: 0x110,
+                },
+                bounds,
+            ),
+            None
+        );
+        assert_eq!(
+            menu.handle_pointer(
+                InputEvent::Press {
+                    position: Point {
+                        x: cards[2].x + 2.0,
+                        y: cards[2].y + 2.0,
+                    },
+                    button: 0x110,
+                },
+                bounds,
+            ),
+            None
+        );
         let action = menu.handle_pointer(
-            InputEvent::Press {
+            InputEvent::Release {
                 position: Point {
                     x: cards[2].x + 2.0,
                     y: cards[2].y + 2.0,

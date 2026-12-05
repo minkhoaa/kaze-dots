@@ -41,6 +41,16 @@ fn application_ipc_round_trip_runs_on_main_loop() -> Result<(), Box<dyn Error>> 
             "notification-dnd-status",
             "notification-dnd-set off",
             "notification-dnd-status",
+            "wallpaper-get",
+            "color-scheme-get",
+            "plugins",
+            "log-level-set invalid",
+            "log-level-set debug",
+            "log-level-status",
+            "log-level-set info",
+            "caffeine-enable",
+            "caffeine-toggle",
+            "caffeine-disable",
             "session shutdown",
         ] {
             responses.push(
@@ -57,11 +67,11 @@ fn application_ipc_round_trip_runs_on_main_loop() -> Result<(), Box<dyn Error>> 
         .map_err(std::io::Error::other)?;
     assert_eq!(responses[0], "error: UI status unavailable\n");
     assert_eq!(responses[1], "ok\n");
-    assert_eq!(responses[2], "{\"response\":\"\\\"light\\\"\"}\n");
-    assert_eq!(responses[3], "{\"mode\":\"light\"}\n");
+    assert_eq!(responses[2], "\"light\"\n");
+    assert_eq!(responses[3], "light\n");
     assert_eq!(responses[4], "ok\n");
     assert_eq!(responses[5], "ok\n");
-    assert_eq!(responses[6], "{\"mode\":\"light\"}\n");
+    assert_eq!(responses[6], "light\n");
     assert_eq!(
         responses[7],
         "error: invalid theme mode; expected dark, light, or auto\n"
@@ -71,7 +81,20 @@ fn application_ipc_round_trip_runs_on_main_loop() -> Result<(), Box<dyn Error>> 
     assert_eq!(responses[10], "on\n");
     assert_eq!(responses[11], "ok\n");
     assert_eq!(responses[12], "off\n");
-    assert_eq!(responses[13], "ok\n");
+    assert!(responses[13].ends_with('\n') && !responses[13].starts_with('{'));
+    assert!(responses[14].ends_with('\n') && !responses[14].starts_with('{'));
+    assert_eq!(responses[15], "(no plugins installed)\n");
+    assert_eq!(
+        responses[16],
+        "error: expected debug, info, warn, or error\n"
+    );
+    assert_eq!(responses[17], "ok\n");
+    assert_eq!(responses[18], "debug\n");
+    assert_eq!(responses[19], "ok\n");
+    assert_eq!(responses[20], "ok\n");
+    assert_eq!(responses[21], "ok\n");
+    assert_eq!(responses[22], "ok\n");
+    assert_eq!(responses[23], "ok\n");
     Ok(())
 }
 

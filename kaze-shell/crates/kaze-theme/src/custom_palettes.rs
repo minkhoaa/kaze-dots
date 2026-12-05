@@ -5,50 +5,16 @@ use std::path::{Path, PathBuf};
 
 use kaze_core::util::string_utils::trim_view;
 use serde::Serialize;
-use serde_json::Value;
 
+use crate::community_palettes::{
+    preview_from_mode, string_field, AvailablePalette, PalettePreview,
+};
 use crate::fixed_palette::synthesize_terminal_palette_mode_tokens;
 use crate::fixed_palette_json::{
     palette_json_version, read_json_file, upgrade_fixed_palette_mode_json, ModeJson,
     PALETTE_FORMAT_VERSION,
 };
 use crate::palette::{GeneratedPalette, TokenMap};
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PalettePreviewMode {
-    pub surface: String,
-    pub accents: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PalettePreview {
-    pub dark: PalettePreviewMode,
-    pub light: PalettePreviewMode,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AvailablePalette {
-    pub name: String,
-    pub md5: String,
-    pub base: String,
-    pub preview: PalettePreview,
-}
-
-fn string_field<'a>(object: &'a Value, key: &str) -> &'a str {
-    object.get(key).and_then(Value::as_str).unwrap_or_default()
-}
-
-fn preview_from_mode(mode: &Value) -> PalettePreviewMode {
-    PalettePreviewMode {
-        surface: string_field(mode, "surface").into(),
-        accents: ["primary", "secondary", "tertiary", "error"]
-            .into_iter()
-            .map(|key| string_field(mode, key))
-            .filter(|color| !color.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    }
-}
 
 pub fn custom_palette_dir(config_root: &Path) -> PathBuf {
     config_root.join("palettes")

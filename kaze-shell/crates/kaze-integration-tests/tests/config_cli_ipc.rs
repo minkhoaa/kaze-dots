@@ -64,7 +64,7 @@ fn config_set_get_and_idle_inhibition_round_trip_over_live_ipc() -> Result<(), B
         .map_err(|_| "IPC client thread panicked")?
         .map_err(std::io::Error::other)?;
     assert_eq!(responses[0], "ok\n");
-    assert_eq!(responses[1], "{\"response\":\"\\\"light\\\"\"}\n");
+    assert_eq!(responses[1], "\"light\"\n");
     assert_eq!(responses[2], "ok\n");
     assert_eq!(responses[3], "ok\n");
     assert_eq!(responses[4], "ok\n");

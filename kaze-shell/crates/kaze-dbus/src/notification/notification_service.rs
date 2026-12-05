@@ -3,6 +3,9 @@ use crate::{get, Properties};
 use serde::Serialize;
 use std::{
     collections::{btree_map::Entry, BTreeMap},
+    fs,
+    io::Read,
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -98,6 +101,7 @@ pub struct Notification {
     pub icon_is_app_icon: bool,
     pub actions: Vec<(String, String)>,
     pub image: Option<Arc<ImageData>>,
+    pub image_bytes: Option<Arc<Vec<u8>>>,
     pub urgency: u8,
     pub transient: bool,
     pub resident: bool,
@@ -105,6 +109,61 @@ pub struct Notification {
     pub desktop_entry: String,
     pub timeout_ms: i32,
     pub deadline: Option<Instant>,
+}
+
+const MAX_IMAGE_PATH_BYTES: u64 = 16 * 1024 * 1024;
+
+fn decode_file_uri(raw: &str) -> Option<String> {
+    if raw.starts_with('/') {
+        return Some(raw.to_owned());
+    }
+    let rest = raw
+        .strip_prefix("file://localhost/")
+        .or_else(|| raw.strip_prefix("file:///"))?;
+    let mut out = String::with_capacity(rest.len() + 1);
+    out.push('/');
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut decoded = Vec::with_capacity(bytes.len());
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                decoded.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8(decoded).ok()?;
+    if text.contains('\0') {
+        return None;
+    }
+    out.push_str(&text);
+    Some(out)
+}
+
+fn snapshot_image_path(raw: &str) -> Option<Vec<u8>> {
+    let path_str = decode_file_uri(raw)?;
+    let path = Path::new(&path_str);
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_PATH_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_IMAGE_PATH_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_PATH_BYTES {
+        return None;
+    }
+    Some(bytes)
 }
 
 fn truncate(value: &str) -> &str {
@@ -167,6 +226,11 @@ impl Notification {
             .into_iter()
             .find_map(|key| get::<&str>(hints, key));
         let image = ImageData::from_hints(hints).map(Arc::new);
+        let image_bytes = if image.is_none() {
+            url.and_then(snapshot_image_path).map(Arc::new)
+        } else {
+            None
+        };
         Self {
             id: 0,
             sender: sender.into(),
@@ -200,6 +264,7 @@ impl Notification {
                 })
                 .collect(),
             image,
+            image_bytes,
             urgency: get::<u8>(hints, "urgency").filter(|n| *n < 3).unwrap_or(1),
             transient: get(hints, "transient").unwrap_or(false),
             resident: get(hints, "resident").unwrap_or(false),
@@ -280,12 +345,19 @@ impl NotificationStore {
             .entries
             .values()
             .filter(|item| !replacing || item.id != requested)
-            .filter_map(|item| item.image.as_ref())
-            .map(|image| image.bytes.len())
+            .map(|item| {
+                item.image.as_ref().map_or(0, |img| img.bytes.len())
+                    + item.image_bytes.as_ref().map_or(0, |b| b.len())
+            })
             .sum();
         if let Some(image) = notification.image.as_ref() {
             if bytes + image.bytes.len() > 128 * 1024 * 1024 {
                 notification.image = None;
+            }
+        }
+        if let Some(file_bytes) = notification.image_bytes.as_ref() {
+            if bytes + file_bytes.len() > 128 * 1024 * 1024 {
+                notification.image_bytes = None;
             }
         }
         if replacing || (adopt && requested != 0) {
@@ -470,7 +542,13 @@ impl Interface {
     }
 
     fn get_capabilities(&self) -> Vec<&'static str> {
-        vec!["actions", "activation-token", "body", "inline-reply"]
+        vec![
+            "actions",
+            "activation-token",
+            "body",
+            "inline-reply",
+            "persistence",
+        ]
     }
 
     #[zbus(out_args("name", "vendor", "version", "spec_version"))]
@@ -665,6 +743,33 @@ mod tests {
             sanitize_body("<B>Test</B><br />&lt;ok&gt; <x>"),
             "Test\n<ok> <x>"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_image_path_file_bytes_on_ingest() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("snap.png");
+        let payload = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        fs::write(&img, &payload)?;
+        let url = format!("file://{}", img.display());
+        let hints = Properties::from([(
+            "image-path".into(),
+            own(Value::from(url.as_str())).expect("hint value"),
+        )]);
+        let note = Notification::ingest(
+            "sender",
+            "app",
+            "app-icon",
+            "sum",
+            "body",
+            &[],
+            &hints,
+            5000,
+        );
+        fs::remove_file(&img)?;
+        assert_eq!(note.image_bytes.as_deref(), Some(&payload));
+        assert!(!note.icon_is_app_icon);
         Ok(())
     }
 }

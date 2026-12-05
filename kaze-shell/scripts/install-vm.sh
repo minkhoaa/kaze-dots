@@ -170,7 +170,7 @@ fi
 ssh "${ssh_opts[@]}" bench@127.0.0.1 'bash -s' <<'GUEST'
 set -euo pipefail
 missing=()
-for spec in "libqalculate.so.23:libqalculate" "libical.so.:libical"; do
+for spec in "libqalculate.so.23:libqalculate" "libical.so.3:libical"; do
     lib="${spec%%:*}"
     pkg="${spec#*:}"
     if ! ldconfig -p | grep -q "$lib"; then

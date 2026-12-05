@@ -245,10 +245,378 @@ struct Inflight {
     cancel: Arc<JobCancellation>,
 }
 
+pub const DDC_I2C_ADDR: u16 = 0x37;
+pub const DDC_HOST_SOURCE: u8 = 0x51;
+pub const DDC_WRITE_CHECKSUM_SEED: u8 = 0x6E;
+pub const DDC_READ_CHECKSUM_SEED: u8 = 0x50;
+pub const DDC_VCP_BRIGHTNESS: u8 = 0x10;
+
+const I2C_SLAVE: libc::c_ulong = 0x0703;
+const I2C_RDWR: libc::c_ulong = 0x0707;
+const I2C_M_RD: u16 = 0x0001;
+
+#[repr(C)]
+struct I2cMsg {
+    addr: u16,
+    flags: u16,
+    len: u16,
+    buf: *mut u8,
+}
+
+#[repr(C)]
+struct I2cRdwrIoctlData {
+    msgs: *mut I2cMsg,
+    nmsgs: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DdcVcpReply {
+    pub result_code: u8,
+    pub vcp_code: u8,
+    pub vcp_type: u8,
+    pub max: u16,
+    pub current: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdcDetectedDisplay {
+    pub connector: String,
+    pub bus: u32,
+    pub mmid: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DdcLevel {
+    pub current: u32,
+    pub max: u32,
+}
+
+pub trait DdcTransport: Send + Sync {
+    fn detect(
+        &self,
+        ignored_mmids: &[String],
+        cancel: Option<&Cancellation>,
+    ) -> io::Result<Vec<DdcDetectedDisplay>>;
+    fn get_vcp(&self, bus: u32, vcp: u8, cancel: Option<&Cancellation>) -> io::Result<DdcLevel>;
+    fn set_vcp(
+        &self,
+        bus: u32,
+        vcp: u8,
+        value: u16,
+        cancel: Option<&Cancellation>,
+    ) -> io::Result<()>;
+}
+
+pub fn encode_ddc_packet(payload: &[u8]) -> io::Result<Vec<u8>> {
+    if payload.len() > 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DDC/CI payload exceeds 32 bytes",
+        ));
+    }
+    let len_byte = 0x80u8 | (payload.len() as u8);
+    let mut packet = Vec::with_capacity(payload.len() + 3);
+    packet.push(DDC_HOST_SOURCE);
+    packet.push(len_byte);
+    packet.extend_from_slice(payload);
+    let checksum = packet
+        .iter()
+        .fold(DDC_WRITE_CHECKSUM_SEED, |acc, &byte| acc ^ byte);
+    packet.push(checksum);
+    Ok(packet)
+}
+
+pub fn encode_vcp_get(vcp: u8) -> Vec<u8> {
+    encode_ddc_packet(&[0x01, vcp]).unwrap_or_default()
+}
+
+pub fn encode_vcp_set(vcp: u8, value: u16) -> Vec<u8> {
+    let [hi, lo] = value.to_be_bytes();
+    encode_ddc_packet(&[0x03, vcp, hi, lo]).unwrap_or_default()
+}
+
+pub fn decode_vcp_reply(packet: &[u8], expected_vcp: u8) -> io::Result<DdcVcpReply> {
+    if packet.len() < 11 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short DDC/CI reply",
+        ));
+    }
+    if packet[0] != DDC_WRITE_CHECKSUM_SEED {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected DDC/CI reply source",
+        ));
+    }
+    let len_byte = packet[1];
+    if len_byte & 0x80 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid DDC/CI reply length flag",
+        ));
+    }
+    let payload_len = usize::from(len_byte & 0x7f);
+    if payload_len < 8 || packet.len() < 3 + payload_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated DDC/CI reply payload",
+        ));
+    }
+    let expected_checksum = packet[..2 + payload_len]
+        .iter()
+        .fold(DDC_READ_CHECKSUM_SEED, |acc, &byte| acc ^ byte);
+    if packet[2 + payload_len] != expected_checksum {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid DDC/CI checksum",
+        ));
+    }
+    if packet[2] != 0x02 || packet[3] != 0x00 || packet[4] != expected_vcp {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected DDC/CI VCP reply",
+        ));
+    }
+    let max = u16::from_be_bytes([packet[6], packet[7]]);
+    let current = u16::from_be_bytes([packet[8], packet[9]]);
+    if max == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid DDC/CI max brightness",
+        ));
+    }
+    Ok(DdcVcpReply {
+        result_code: packet[3],
+        vcp_code: packet[4],
+        vcp_type: packet[5],
+        max,
+        current,
+    })
+}
+
+fn i2c_write(fd: RawFd, packet: &mut [u8]) -> io::Result<()> {
+    let mut msg = I2cMsg {
+        addr: DDC_I2C_ADDR,
+        flags: 0,
+        len: u16::try_from(packet.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
+        buf: packet.as_mut_ptr(),
+    };
+    let mut rdwr = I2cRdwrIoctlData {
+        msgs: &mut msg,
+        nmsgs: 1,
+    };
+    let rc = unsafe { libc::ioctl(fd, I2C_RDWR, &mut rdwr) };
+    if rc >= 0 {
+        return Ok(());
+    }
+    let slave_rc = unsafe { libc::ioctl(fd, I2C_SLAVE, libc::c_ulong::from(DDC_I2C_ADDR)) };
+    if slave_rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let written = unsafe { libc::write(fd, packet.as_ptr().cast(), packet.len()) };
+    if written == packet.len() as isize {
+        Ok(())
+    } else if written < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Err(io::Error::new(io::ErrorKind::WriteZero, "short I2C write"))
+    }
+}
+
+fn i2c_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    let mut msg = I2cMsg {
+        addr: DDC_I2C_ADDR,
+        flags: I2C_M_RD,
+        len: u16::try_from(buf.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
+        buf: buf.as_mut_ptr(),
+    };
+    let mut rdwr = I2cRdwrIoctlData {
+        msgs: &mut msg,
+        nmsgs: 1,
+    };
+    let rc = unsafe { libc::ioctl(fd, I2C_RDWR, &mut rdwr) };
+    if rc >= 0 {
+        return Ok(buf.len());
+    }
+    let slave_rc = unsafe { libc::ioctl(fd, I2C_SLAVE, libc::c_ulong::from(DDC_I2C_ADDR)) };
+    if slave_rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if read >= 0 {
+        Ok(read as usize)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn open_i2c(bus: u32) -> io::Result<OwnedFd> {
+    let path = CString::new(format!("/dev/i2c-{bus}")).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if fd < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+fn i2c_sleep(cancel: Option<&Cancellation>, duration: Duration) -> io::Result<()> {
+    if let Some(cancel) = cancel {
+        if cancel.wait_timeout(duration) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+    } else {
+        std::thread::sleep(duration);
+    }
+    Ok(())
+}
+
+fn i2c_get_vcp(bus: u32, vcp: u8, cancel: Option<&Cancellation>) -> io::Result<DdcLevel> {
+    let fd = open_i2c(bus)?;
+    let mut request = encode_vcp_get(vcp);
+    i2c_write(fd.as_raw_fd(), &mut request)?;
+    i2c_sleep(cancel, Duration::from_millis(45))?;
+    let mut reply = [0u8; 16];
+    let n = i2c_read(fd.as_raw_fd(), &mut reply)?;
+    let decoded = decode_vcp_reply(&reply[..n], vcp)?;
+    Ok(DdcLevel {
+        current: u32::from(decoded.current),
+        max: u32::from(decoded.max),
+    })
+}
+
+fn i2c_set_vcp(bus: u32, vcp: u8, value: u16, cancel: Option<&Cancellation>) -> io::Result<()> {
+    let fd = open_i2c(bus)?;
+    let mut request = encode_vcp_set(vcp, value);
+    i2c_write(fd.as_raw_fd(), &mut request)?;
+    i2c_sleep(cancel, Duration::from_millis(45))
+}
+
+fn discover_drm_i2c_buses(drm_root: &Path) -> Vec<(String, u32)> {
+    let mut found = Vec::new();
+    for path in entries(drm_root) {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((_, connector)) = name.split_once('-') else {
+            continue;
+        };
+        let ddc_link = path.join("ddc");
+        let target = fs::read_link(&ddc_link)
+            .ok()
+            .or_else(|| fs::canonicalize(&ddc_link).ok());
+        let Some(bus) = target
+            .as_deref()
+            .and_then(|p| p.file_name()?.to_str())
+            .and_then(|s| s.strip_prefix("i2c-"))
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        found.push((connector.to_owned(), bus));
+    }
+    found.sort();
+    found
+}
+
+#[derive(Default)]
+pub struct SystemDdcTransport {
+    drm_root: PathBuf,
+}
+
+impl SystemDdcTransport {
+    pub fn new(drm_root: impl Into<PathBuf>) -> Self {
+        Self {
+            drm_root: drm_root.into(),
+        }
+    }
+}
+
+impl DdcTransport for SystemDdcTransport {
+    fn detect(
+        &self,
+        ignored_mmids: &[String],
+        cancel: Option<&Cancellation>,
+    ) -> io::Result<Vec<DdcDetectedDisplay>> {
+        if process::command_exists("ddcutil") {
+            let mut args = vec!["ddcutil".to_owned(), "--noconfig".to_owned()];
+            for mmid in ignored_mmids {
+                args.push("--ignore-mmid".into());
+                args.push(mmid.clone());
+            }
+            args.push("detect".into());
+            let text = command(&args, 15, cancel)?;
+            return Ok(parse_detect_raw(&text));
+        }
+        let drm = if self.drm_root.as_os_str().is_empty() {
+            Path::new("/sys/class/drm")
+        } else {
+            &self.drm_root
+        };
+        let buses = discover_drm_i2c_buses(drm);
+        if buses.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut detected = Vec::new();
+        for (connector, bus) in buses {
+            if i2c_get_vcp(bus, DDC_VCP_BRIGHTNESS, cancel).is_ok() {
+                detected.push(DdcDetectedDisplay {
+                    connector,
+                    bus,
+                    mmid: None,
+                });
+            }
+        }
+        Ok(detected)
+    }
+
+    fn get_vcp(&self, bus: u32, vcp: u8, cancel: Option<&Cancellation>) -> io::Result<DdcLevel> {
+        if let Ok(level) = i2c_get_vcp(bus, vcp, cancel) {
+            return Ok(level);
+        }
+        if !process::command_exists("ddcutil") {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let code = format!("{vcp:02x}");
+        let level = parse_getvcp(&ddc_command(bus, &["getvcp", &code], 10, cancel)?)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid DDC brightness"))?;
+        Ok(DdcLevel {
+            current: level.current,
+            max: level.max,
+        })
+    }
+
+    fn set_vcp(
+        &self,
+        bus: u32,
+        vcp: u8,
+        value: u16,
+        cancel: Option<&Cancellation>,
+    ) -> io::Result<()> {
+        if i2c_set_vcp(bus, vcp, value, cancel).is_ok() {
+            return Ok(());
+        }
+        if !process::command_exists("ddcutil") {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let code = format!("{vcp:02x}");
+        ddc_command(
+            bus,
+            &["--noverify", "setvcp", &code, &value.to_string()],
+            8,
+            cancel,
+        )
+        .map(|_| ())
+    }
+}
+
+use std::os::fd::RawFd;
+
 pub struct BrightnessJob {
     serial: u64,
     job: Job,
     cancel: Arc<JobCancellation>,
+    transport: Arc<dyn DdcTransport>,
 }
 pub struct BrightnessCompletion {
     serial: u64,
@@ -278,6 +646,7 @@ impl BrightnessJob {
             serial,
             job,
             cancel,
+            transport,
         } = self;
         if cancel.stale() {
             return BrightnessCompletion {
@@ -303,7 +672,7 @@ impl BrightnessJob {
                 if cancel.stale() {
                     JobResult::Aborted
                 } else {
-                    run_ddc_job(other, cancel.process.as_ref())
+                    run_ddc_job(other, &*transport, cancel.process.as_ref())
                 }
             })
             .await
@@ -430,29 +799,29 @@ fn parse_getvcp(text: &str) -> Option<Level> {
     })
 }
 
-fn query(bus: u32, cancel: Option<&Cancellation>) -> io::Result<Level> {
-    parse_getvcp(&ddc_command(bus, &["getvcp", "10"], 10, cancel)?)
+fn query_transport(
+    transport: &dyn DdcTransport,
+    bus: u32,
+    cancel: Option<&Cancellation>,
+) -> io::Result<Level> {
+    let level = transport.get_vcp(bus, DDC_VCP_BRIGHTNESS, cancel)?;
+    Level::new(level.current, level.max)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid DDC brightness"))
 }
 
-fn parse_detect(text: &str, detect: &Detect) -> BTreeMap<String, u32> {
-    let mut result = BTreeMap::new();
+fn parse_detect_raw(text: &str) -> Vec<DdcDetectedDisplay> {
+    let mut result = Vec::new();
     let mut active = false;
     let mut bus = None;
     let mut connector = None;
-    let mut flush = |bus: Option<u32>, connector: Option<&str>| {
-        let (Some(bus), Some(connector)) = (bus, connector) else {
-            return;
-        };
-        let id = if let Some(id) = detect.pinned.get(&bus) {
-            id.as_str()
-        } else if detect.pinned.values().any(|id| id == connector) {
-            return;
-        } else {
-            connector
-        };
-        if detect.eligible.contains(id) {
-            result.entry(id.to_owned()).or_insert(bus);
+    let mut mmid = None;
+    let mut flush = |bus: Option<u32>, connector: Option<String>, mmid: Option<String>| {
+        if let (Some(bus), Some(connector)) = (bus, connector) {
+            result.push(DdcDetectedDisplay {
+                connector,
+                bus,
+                mmid,
+            });
         }
     };
     for line in text.lines().map(str::trim) {
@@ -460,7 +829,7 @@ fn parse_detect(text: &str, detect: &Detect) -> BTreeMap<String, u32> {
             || line.starts_with("Invalid display")
             || line.starts_with("DDC_disabled")
         {
-            flush(bus.take(), connector.take());
+            flush(bus.take(), connector.take(), mmid.take());
             active = line.starts_with("Display ") && !line.starts_with("Display not found");
         } else if let Some(value) = line.strip_prefix("I2C bus:").filter(|_| active) {
             bus = trailing_number(value);
@@ -470,37 +839,67 @@ fn parse_detect(text: &str, detect: &Detect) -> BTreeMap<String, u32> {
             .filter(|_| active)
         {
             let name = value.trim();
-            connector = Some(if name.starts_with("card") {
-                name.split_once('-').map_or(name, |(_, name)| name)
-            } else {
-                name
-            });
+            connector = Some(
+                if name.starts_with("card") {
+                    name.split_once('-').map_or(name, |(_, name)| name)
+                } else {
+                    name
+                }
+                .to_owned(),
+            );
+        } else if let Some(value) = line.strip_prefix("Monitor:").filter(|_| active) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                mmid = Some(trimmed.to_owned());
+            }
         }
     }
-    flush(bus, connector);
+    flush(bus, connector, mmid);
     result
 }
 
-fn run_ddc_job(job: Job, cancel: Option<&Cancellation>) -> JobResult {
+fn resolve_detected(displays: &[DdcDetectedDisplay], detect: &Detect) -> BTreeMap<String, u32> {
+    let mut result = BTreeMap::new();
+    for entry in displays {
+        if let Some(mmid) = entry.mmid.as_deref() {
+            if detect
+                .ignored
+                .iter()
+                .any(|ignored| ignored.eq_ignore_ascii_case(mmid))
+            {
+                continue;
+            }
+        }
+        let id = if let Some(id) = detect.pinned.get(&entry.bus) {
+            id.as_str()
+        } else if detect.pinned.values().any(|id| id == &entry.connector) {
+            continue;
+        } else {
+            entry.connector.as_str()
+        };
+        if detect.eligible.contains(id) {
+            result.entry(id.to_owned()).or_insert(entry.bus);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+fn parse_detect(text: &str, detect: &Detect) -> BTreeMap<String, u32> {
+    resolve_detected(&parse_detect_raw(text), detect)
+}
+
+fn run_ddc_job(job: Job, transport: &dyn DdcTransport, cancel: Option<&Cancellation>) -> JobResult {
     match job {
         Job::Detect(detect) => {
-            if !process::command_exists("ddcutil") {
-                return JobResult::Detect(Err(io::ErrorKind::NotFound.into()));
-            }
-            let mut args = vec!["ddcutil".to_owned(), "--noconfig".to_owned()];
-            for mmid in &detect.ignored {
-                args.push("--ignore-mmid".into());
-                args.push(mmid.clone());
-            }
-            args.push("detect".into());
-            JobResult::Detect(command(&args, 15, cancel).map(|text| {
-                parse_detect(&text, &detect)
+            JobResult::Detect(transport.detect(&detect.ignored, cancel).map(|displays| {
+                resolve_detected(&displays, &detect)
                     .into_iter()
                     .map(|(connector, bus)| {
                         let level = if detect.known.contains(&(connector.clone(), bus)) {
                             None
                         } else {
-                            query(bus, cancel).ok()
+                            query_transport(transport, bus, cancel).ok()
                         };
                         Detected {
                             connector,
@@ -515,20 +914,20 @@ fn run_ddc_job(job: Job, cancel: Option<&Cancellation>) -> JobResult {
             id,
             bus,
             epoch,
-            level: query(bus, cancel),
+            level: query_transport(transport, bus, cancel),
         },
         Job::Write {
             id,
             backend: Backend::Ddc(bus),
             write,
         } => {
-            let result = ddc_command(
-                bus,
-                &["--noverify", "setvcp", "10", &write.raw.to_string()],
-                8,
-                cancel,
-            )
-            .map(|_| ());
+            let result = match u16::try_from(write.raw) {
+                Ok(raw) => transport.set_vcp(bus, DDC_VCP_BRIGHTNESS, raw, cancel),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "DDC brightness exceeds u16",
+                )),
+            };
             JobResult::Write {
                 id,
                 backend: Backend::Ddc(bus),
@@ -674,6 +1073,7 @@ pub struct BrightnessService {
     schedule: Schedule,
     last_scheduled: bool,
     callback: Option<Box<dyn FnMut() + Send>>,
+    transport: Arc<dyn DdcTransport>,
 }
 
 impl Drop for BrightnessService {
@@ -690,6 +1090,15 @@ impl BrightnessService {
         config: BrightnessConfig,
         location: LocationConfig,
         paths: BrightnessPaths,
+    ) -> Self {
+        let transport = Arc::new(SystemDdcTransport::new(&paths.drm));
+        Self::with_transport(config, location, paths, transport)
+    }
+    pub fn with_transport(
+        config: BrightnessConfig,
+        location: LocationConfig,
+        paths: BrightnessPaths,
+        transport: Arc<dyn DdcTransport>,
     ) -> Self {
         Self {
             paths,
@@ -711,6 +1120,7 @@ impl BrightnessService {
             schedule: Schedule::default(),
             last_scheduled: false,
             callback: None,
+            transport,
         }
     }
     pub fn set_timing(&mut self, timing: BrightnessScheduleTiming, retry_delays: [Duration; 3]) {
@@ -1130,6 +1540,7 @@ impl BrightnessService {
             serial: self.serial,
             job,
             cancel,
+            transport: Arc::clone(&self.transport),
         })
     }
 
@@ -1747,6 +2158,406 @@ mod tests {
         assert_eq!(
             parse_getvcp("VCP code 0x10 (Brightness): current value = 40, max value = 100"),
             Level::new(40, 100)
+        );
+    }
+
+    #[test]
+    fn ddcci_vcp_framing_codec_round_trips_and_rejects_bad_checksum() {
+        let get_pkt = encode_vcp_get(DDC_VCP_BRIGHTNESS);
+        assert_eq!(
+            get_pkt,
+            vec![0x51, 0x82, 0x01, 0x10, 0x6E ^ 0x51 ^ 0x82 ^ 0x01 ^ 0x10]
+        );
+
+        let set_pkt = encode_vcp_set(DDC_VCP_BRIGHTNESS, 0x004B);
+        assert_eq!(
+            set_pkt,
+            vec![
+                0x51,
+                0x84,
+                0x03,
+                0x10,
+                0x00,
+                0x4B,
+                0x6E ^ 0x51 ^ 0x84 ^ 0x03 ^ 0x10 ^ 0x4B
+            ]
+        );
+
+        let mut reply = vec![0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 100, 0x00, 42];
+        let chk = reply.iter().fold(DDC_READ_CHECKSUM_SEED, |acc, &b| acc ^ b);
+        reply.push(chk);
+        let decoded = decode_vcp_reply(&reply, DDC_VCP_BRIGHTNESS).expect("valid reply");
+        assert_eq!(decoded.max, 100);
+        assert_eq!(decoded.current, 42);
+
+        let mut bad = reply;
+        if let Some(last) = bad.last_mut() {
+            *last ^= 0x01;
+        }
+        assert_eq!(
+            decode_vcp_reply(&bad, DDC_VCP_BRIGHTNESS)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+    }
+
+    struct MockDdcTransport {
+        detected: Vec<DdcDetectedDisplay>,
+        levels: std::sync::Mutex<HashMap<u32, DdcLevel>>,
+        writes: std::sync::Mutex<Vec<(u32, u16)>>,
+        fail_writes: std::sync::Mutex<bool>,
+    }
+
+    impl DdcTransport for MockDdcTransport {
+        fn detect(
+            &self,
+            ignored_mmids: &[String],
+            _cancel: Option<&Cancellation>,
+        ) -> io::Result<Vec<DdcDetectedDisplay>> {
+            Ok(self
+                .detected
+                .iter()
+                .filter(|d| {
+                    d.mmid
+                        .as_deref()
+                        .is_none_or(|m| !ignored_mmids.iter().any(|i| i.eq_ignore_ascii_case(m)))
+                })
+                .cloned()
+                .collect())
+        }
+
+        fn get_vcp(
+            &self,
+            bus: u32,
+            _vcp: u8,
+            _cancel: Option<&Cancellation>,
+        ) -> io::Result<DdcLevel> {
+            self.levels
+                .lock()
+                .map_err(|_| io::Error::other("lock"))?
+                .get(&bus)
+                .copied()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing bus"))
+        }
+
+        fn set_vcp(
+            &self,
+            bus: u32,
+            _vcp: u8,
+            value: u16,
+            _cancel: Option<&Cancellation>,
+        ) -> io::Result<()> {
+            if *self
+                .fail_writes
+                .lock()
+                .map_err(|_| io::Error::other("lock"))?
+            {
+                return Err(io::Error::other("simulated i2c nack"));
+            }
+            self.writes
+                .lock()
+                .map_err(|_| io::Error::other("lock"))?
+                .push((bus, value));
+            if let Ok(mut levels) = self.levels.lock() {
+                if let Some(level) = levels.get_mut(&bus) {
+                    level.current = u32::from(value);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mock_ddc_transport_covers_edid_matching_pinning_ignore_min_floor_and_quarantine() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = BrightnessPaths {
+            backlight: dir.path().join("backlight"),
+            drm: dir.path().join("drm"),
+        };
+        let transport = Arc::new(MockDdcTransport {
+            detected: vec![
+                DdcDetectedDisplay {
+                    connector: "HDMI-A-1".into(),
+                    bus: 7,
+                    mmid: Some("DEL:U2723QE".into()),
+                },
+                DdcDetectedDisplay {
+                    connector: "DP-1".into(),
+                    bus: 9,
+                    mmid: Some("BAD:IGNORED".into()),
+                },
+            ],
+            levels: std::sync::Mutex::new(HashMap::from([
+                (
+                    7,
+                    DdcLevel {
+                        current: 50,
+                        max: 100,
+                    },
+                ),
+                (
+                    9,
+                    DdcLevel {
+                        current: 80,
+                        max: 100,
+                    },
+                ),
+            ])),
+            writes: std::sync::Mutex::new(Vec::new()),
+            fail_writes: std::sync::Mutex::new(false),
+        });
+        let config = BrightnessConfig {
+            enable_ddcutil: true,
+            minimum_brightness: 0.25,
+            ddcutil_ignore_mmids: vec!["BAD:IGNORED".into()],
+            monitor_overrides: vec![MonitorOverride {
+                selector: "U2723QE".into(),
+                backend: BackendPreference::Ddcutil,
+                ddc_bus: Some(7),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let output = BrightnessOutput {
+            connector: "DP-2".into(),
+            description: "Dell Inc. U2723QE SER999".into(),
+            make: "Dell Inc.".into(),
+            model: "U2723QE".into(),
+            serial: "SER999".into(),
+            physical_size: (600, 340),
+            logical_size: (3840, 2160),
+            scale: 2,
+        };
+        assert!(output.matches("Dell Inc."));
+        assert!(output.matches("U2723QE"));
+        assert!(output.matches("SER999"));
+        assert!(!output.matches("U272"));
+
+        let mut now = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH;
+        let mut service = BrightnessService::with_transport(
+            config,
+            LocationConfig::default(),
+            paths,
+            transport.clone(),
+        );
+        service.on_outputs_changed(
+            vec![
+                output,
+                BrightnessOutput {
+                    connector: "DP-1".into(),
+                    ..Default::default()
+                },
+            ],
+            now,
+            wall,
+        );
+        let detect_job = service.take_job(now).expect("detect job");
+        assert!(service.complete(detect_job.run(None).await, now, wall));
+        assert!(service.find_display("DP-2").is_some_and(|d| d.controllable));
+        assert!(service
+            .find_display("DP-1")
+            .is_some_and(|d| !d.controllable));
+
+        assert!(service.set_brightness("DP-2", 0.05, now, wall));
+        let write_job = service.take_job(now).expect("min floor write");
+        assert!(service.complete(write_job.run(None).await, now, wall));
+        assert_eq!(
+            transport.writes.lock().expect("writes").as_slice(),
+            &[(7, 25)]
+        );
+
+        *transport.fail_writes.lock().expect("fail") = true;
+        for target in [0.4, 0.5, 0.6] {
+            assert!(service.set_brightness("DP-2", target, now, wall));
+            let job = service.take_job(now).expect("failing write");
+            assert!(service.complete(job.run(None).await, now, wall));
+        }
+        assert!(!service.set_brightness("DP-2", 0.7, now, wall));
+
+        now += Duration::from_secs(31);
+        *transport.fail_writes.lock().expect("recover") = false;
+        assert!(service.set_brightness("DP-2", 0.7, now, wall));
+        let recovery_job = service.take_job(now).expect("recovery write");
+        assert!(service.complete(recovery_job.run(None).await, now, wall));
+        assert_eq!(
+            transport.writes.lock().expect("writes").last().copied(),
+            Some((7, 70))
+        );
+    }
+
+    #[test]
+    fn ddcci_framing_rejects_malformed_packets_and_oversized_payload() {
+        assert_eq!(
+            encode_ddc_packet(&[0u8; 33]).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        let valid_reply = || {
+            let mut reply = vec![0x6E, 0x88, 0x02, 0x00, 0x10, 0x00, 0x00, 100, 0x00, 50];
+            let chk = reply.iter().fold(DDC_READ_CHECKSUM_SEED, |acc, &b| acc ^ b);
+            reply.push(chk);
+            reply
+        };
+        assert!(decode_vcp_reply(&valid_reply()[..10], DDC_VCP_BRIGHTNESS).is_err());
+
+        for mutate in [
+            |p: &mut Vec<u8>| p[0] = 0x51,
+            |p: &mut Vec<u8>| p[1] = 0x08,
+            |p: &mut Vec<u8>| p[3] = 0x01,
+            |p: &mut Vec<u8>| p[4] = 0x12,
+            |p: &mut Vec<u8>| p[7] = 0x00,
+        ] {
+            let mut pkt = valid_reply();
+            mutate(&mut pkt);
+            let chk = pkt[..10]
+                .iter()
+                .fold(DDC_READ_CHECKSUM_SEED, |acc, &b| acc ^ b);
+            pkt[10] = chk;
+            assert_eq!(
+                decode_vcp_reply(&pkt, DDC_VCP_BRIGHTNESS)
+                    .err()
+                    .map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidData)
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ipc_brightness_down_clamps_to_minimum_and_backlight_list_is_sorted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = BrightnessPaths {
+            backlight: dir.path().join("backlight"),
+            drm: dir.path().join("drm"),
+        };
+        for name in ["zeta_bl", "alpha_bl", "mid_bl"] {
+            let dev = paths.backlight.join(name);
+            fs::create_dir_all(&dev).expect("device");
+            fs::write(dev.join("brightness"), "30").expect("brightness");
+            fs::write(dev.join("max_brightness"), "100").expect("max");
+            fs::write(dev.join("type"), "raw").expect("type");
+        }
+        let now = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH;
+        let mut service = BrightnessService::with_paths(
+            BrightnessConfig {
+                minimum_brightness: 0.25,
+                ..Default::default()
+            },
+            LocationConfig::default(),
+            paths,
+        );
+        service.on_outputs_changed(
+            vec![BrightnessOutput {
+                connector: "eDP-1".into(),
+                ..Default::default()
+            }],
+            now,
+            wall,
+        );
+        assert_eq!(
+            service.list_backlight_devices(),
+            vec!["alpha_bl", "mid_bl", "zeta_bl"]
+        );
+        assert_eq!(
+            service.handle_ipc_command(
+                "brightness-list-backlight-devices",
+                "",
+                None,
+                (now, wall),
+                |_| {}
+            ),
+            "alpha_bl\nmid_bl\nzeta_bl\n"
+        );
+        assert_eq!(
+            service.handle_ipc_command("brightness-down", "20", Some("eDP-1"), (now, wall), |_| {}),
+            "ok\n"
+        );
+        let job = service.take_job(now).expect("clamped write");
+        assert!(service.complete(job.run(None).await, now, wall));
+        assert_eq!(
+            read_number(&dir.path().join("backlight/alpha_bl/brightness")),
+            Some(25)
+        );
+        assert_eq!(
+            service.handle_ipc_command("brightness-set", "0", Some("eDP-1"), (now, wall), |_| {}),
+            "ok\n"
+        );
+        assert!(service.take_job(now).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ddc_refresh_failures_quarantine_and_recover_after_cooldown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = BrightnessPaths {
+            backlight: dir.path().join("backlight"),
+            drm: dir.path().join("drm"),
+        };
+        let transport = Arc::new(MockDdcTransport {
+            detected: vec![DdcDetectedDisplay {
+                connector: "DP-1".into(),
+                bus: 3,
+                mmid: None,
+            }],
+            levels: std::sync::Mutex::new(HashMap::from([(
+                3,
+                DdcLevel {
+                    current: 60,
+                    max: 100,
+                },
+            )])),
+            writes: std::sync::Mutex::new(Vec::new()),
+            fail_writes: std::sync::Mutex::new(false),
+        });
+        let mut now = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH;
+        let mut service = BrightnessService::with_transport(
+            BrightnessConfig {
+                enable_ddcutil: true,
+                ..Default::default()
+            },
+            LocationConfig::default(),
+            paths,
+            transport.clone(),
+        );
+        service.on_outputs_changed(
+            vec![BrightnessOutput {
+                connector: "DP-1".into(),
+                ..Default::default()
+            }],
+            now,
+            wall,
+        );
+        let detect = service.take_job(now).expect("detect");
+        assert!(service.complete(detect.run(None).await, now, wall));
+
+        if let Ok(mut levels) = transport.levels.lock() {
+            levels.remove(&3);
+        }
+        for _ in 0..3 {
+            service.request_ddc_refresh(now);
+            let job = service.take_job(now).expect("refresh");
+            assert!(service.complete(job.run(None).await, now, wall));
+        }
+        service.request_ddc_refresh(now);
+        assert!(service.take_job(now).is_none());
+
+        now += Duration::from_secs(31);
+        if let Ok(mut levels) = transport.levels.lock() {
+            levels.insert(
+                3,
+                DdcLevel {
+                    current: 85,
+                    max: 100,
+                },
+            );
+        }
+        service.request_ddc_refresh(now);
+        let recovery = service.take_job(now).expect("recovery refresh");
+        assert!(service.complete(recovery.run(None).await, now, wall));
+        assert_eq!(
+            service.find_display("DP-1").map(|d| d.brightness),
+            Some(0.85)
         );
     }
 }

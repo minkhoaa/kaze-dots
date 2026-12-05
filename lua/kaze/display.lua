@@ -821,4 +821,90 @@ function M.plan_disconnect_recovery(removed_name, monitors, state)
     }
 end
 
+function M.edid_signature(monitors)
+    local keys = {}
+    for _, m in ipairs(monitors or {}) do
+        if type(m) == "table" and not M.is_virtual_monitor(m.name, m) then
+            local desc = type(m.description) == "string" and m.description:gsub("^%s+", ""):gsub("%s+$", "") or ""
+            if desc ~= "" then
+                keys[#keys + 1] = "desc:" .. desc
+            elseif type(m.name) == "string" and m.name ~= "" then
+                keys[#keys + 1] = "name:" .. m.name
+            end
+        end
+    end
+    table.sort(keys)
+    return table.concat(keys, "|")
+end
+
+function M.plan_lid_closed(monitors, workspaces)
+    local internal, externals = M.pick_roles(monitors, false)
+    if not internal or not is_internal_name(internal.name) then
+        return { action = "noop", eval_cmds = {}, move_workspaces = {} }
+    end
+    local active_ext = nil
+    for _, ext in ipairs(externals or {}) do
+        if not ext.disabled then
+            active_ext = ext
+            break
+        end
+    end
+    if not active_ext then
+        return {
+            action = "lock_only",
+            internal_name = internal.name,
+            eval_cmds = {},
+            move_workspaces = {},
+        }
+    end
+    local move_workspaces = {}
+    for _, ws in ipairs(workspaces or {}) do
+        if type(ws) == "table" and ws.monitor == internal.name and ws.id ~= nil then
+            move_workspaces[#move_workspaces + 1] = {
+                workspace = ws.id,
+                target_monitor = active_ext.name,
+            }
+        end
+    end
+    return {
+        action = "clamshell",
+        internal_name = internal.name,
+        target_ext = active_ext.name,
+        move_workspaces = move_workspaces,
+        eval_cmds = {
+            format_hl_monitor({
+                output = internal.name,
+                disabled = true,
+            }),
+        },
+    }
+end
+
+function M.plan_lid_opened(monitors, saved_profile)
+    local internal = M.pick_roles(monitors, false)
+    if not internal or not is_internal_name(internal.name) then
+        return { action = "noop", eval_cmds = {} }
+    end
+    if type(saved_profile) == "table" and type(saved_profile.mode) == "string" and saved_profile.mode ~= "" then
+        return {
+            action = "restore_profile",
+            internal_name = internal.name,
+            mode = saved_profile.mode,
+            eval_cmds = {},
+        }
+    end
+    return {
+        action = "enable_internal",
+        internal_name = internal.name,
+        eval_cmds = {
+            format_hl_monitor({
+                output = internal.name,
+                mode = preserve_mode(internal),
+                position = "auto",
+                scale = scale_num(internal),
+            }),
+        },
+    }
+end
+
 return M

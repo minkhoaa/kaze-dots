@@ -37,6 +37,7 @@ setup_path()
 
 local fs = require("kaze.fs")
 local hypr_user = require("kaze.hypr_user")
+local styles = require("kaze.styles")
 local toml_diff = require("kaze.toml_diff")
 
 local function usage(out)
@@ -115,34 +116,16 @@ local function resolve_kaze_shell_template()
     return nil
 end
 
-local function read_active_layout_preset(kshell_cfg)
-    local state_home = os.getenv("XDG_STATE_HOME")
-    if not state_home or state_home == "" then
-        state_home = fs.home() .. "/.local/state"
+local function resolve_active_style(usr_text)
+    local saved_style, has_saved = styles.read_style()
+    if has_saved and saved_style then
+        return saved_style
     end
-    local raw_state = fs.read_file(state_home .. "/kaze/layout-state.toml")
-    if raw_state then
-        local preset = raw_state:match('preset%s*=%s*"([^"]+)"')
-        if preset and preset ~= "" then
-            return preset
-        end
+    local detected = usr_text and styles.detect_style(usr_text) or nil
+    if detected then
+        return detected
     end
-    local raw_cfg = fs.read_file(kshell_cfg)
-    if raw_cfg then
-        local in_layout = false
-        for line in raw_cfg:gmatch("[^\r\n]+") do
-            local sec = line:match("^%s*%[([^%]]+)%]")
-            if sec then
-                in_layout = (sec == "layout")
-            elseif in_layout then
-                local preset = line:match('^%s*preset%s*=%s*"([^"]+)"')
-                if preset and preset ~= "" then
-                    return preset
-                end
-            end
-        end
-    end
-    return nil
+    return styles.DEFAULT
 end
 
 if diff_mode then
@@ -162,6 +145,8 @@ if diff_mode then
         io.stderr:write("kaze-doctor: failed to read kaze-shell config files for diff\n")
         os.exit(1)
     end
+    local active_style = resolve_active_style(usr_text)
+    tpl_text = styles.render_template_for_style(tpl_text, active_style) or tpl_text
     local result = toml_diff.diff(tpl_text, usr_text)
     io.stdout:write(toml_diff.format_report(result, {
         user_path = kshell_cfg,
@@ -398,19 +383,22 @@ do
         end
     end
 
-    local active_preset = read_active_layout_preset(kshell_cfg)
-    if active_preset then
-        report_ok("layout: active preset '" .. active_preset .. "'")
+    local usr_text = fs.file_exists(kshell_cfg) and fs.read_file(kshell_cfg) or nil
+    local saved_style, style_err = styles.read_style()
+    if not saved_style then
+        report_fail("style: " .. tostring(style_err))
     else
-        report_warn("layout: no active preset recorded")
+        local active_style = resolve_active_style(usr_text)
+        report_ok("style: active preset '" .. active_style .. "'")
     end
 
     local tpl_path = resolve_kaze_shell_template()
-    if tpl_path and fs.file_exists(kshell_cfg) then
+    if tpl_path and usr_text then
         local tpl_text = fs.read_file(tpl_path)
-        local usr_text = fs.read_file(kshell_cfg)
-        if tpl_text and usr_text then
-            local diff_res = toml_diff.diff(tpl_text, usr_text)
+        if tpl_text then
+            local active_style = resolve_active_style(usr_text)
+            local expected_tpl = styles.render_template_for_style(tpl_text, active_style) or tpl_text
+            local diff_res = toml_diff.diff(expected_tpl, usr_text)
             if diff_res.has_drift then
                 local sec_n, key_n, item_n = toml_diff.summary_counts(diff_res)
                 report_warn(string.format(

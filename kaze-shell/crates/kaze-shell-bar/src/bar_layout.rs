@@ -7,7 +7,9 @@ use kaze_ui::{DrawList, Point, Rect, ThemeStyle};
 
 #[cfg(test)]
 use crate::parity_bar::paint_configured_bar_scene;
-use crate::parity_bar::{paint_configured_bar_scene_with_motion, BarMotion, ParityBarHit};
+use crate::parity_bar::{
+    paint_configured_bar_scene_cached, BarMotion, BarPaintResources, ParityBarCache, ParityBarHit,
+};
 use crate::widget::{BarEvent, BarSnapshot, BarWidget, WidgetSubItem, WidgetSubItemKind};
 use crate::widget_action::{WidgetActionBindings, WidgetActionInputs};
 use crate::widget_gesture::{dead_zone_gesture_defaults, Gesture, GestureMask};
@@ -32,6 +34,8 @@ pub struct ConfiguredBar {
     hits: Vec<ParityBarHit>,
     hovered: Option<(usize, Option<String>)>,
     motion: BarMotion,
+    layout_cache: Option<ParityBarCache>,
+    layout_rebuilds: u64,
 }
 
 impl ConfiguredBar {
@@ -65,6 +69,8 @@ impl ConfiguredBar {
             hits: Vec::new(),
             hovered: None,
             motion: BarMotion::default(),
+            layout_cache: None,
+            layout_rebuilds: 0,
         }
     }
 
@@ -580,6 +586,18 @@ impl ConfiguredBar {
         }
     }
 
+    pub fn hits(&self) -> &[ParityBarHit] {
+        &self.hits
+    }
+
+    pub fn layout_rebuild_count(&self) -> u64 {
+        self.layout_rebuilds
+    }
+
+    pub fn invalidate_layout_cache(&mut self) {
+        self.layout_cache = None;
+    }
+
     pub fn set_motion(&mut self, motion: BarMotion) {
         self.motion = motion;
     }
@@ -592,8 +610,31 @@ impl ConfiguredBar {
             .map(|hit| hit.rect)
     }
 
+    pub fn hovered_tooltip(&self) -> Option<(String, Rect)> {
+        let (widget, sub) = self.hovered.as_ref()?;
+        let hit = self
+            .hits
+            .iter()
+            .find(|hit| hit.widget == *widget && hit.sub_item == *sub)?;
+        let text = hit
+            .tooltip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)?;
+        Some((text, hit.rect))
+    }
+
     pub fn scene(&mut self, snapshot: &BarSnapshot, style: &ThemeStyle) -> kaze_render::Scene {
-        let (scene, hits) = paint_configured_bar_scene_with_motion(
+        let mut palette = Palette::from_theme_style(style);
+        palette.outline_variant = style.outline;
+        let resources = BarPaintResources {
+            palette: &palette,
+            font_family: "",
+            icon: None,
+        };
+        let (scene, hits, cache_hit) = paint_configured_bar_scene_cached(
+            &mut self.layout_cache,
             &self.config,
             (self.width, self.height),
             &self.start,
@@ -603,8 +644,12 @@ impl ConfiguredBar {
             style,
             self.hovered.as_ref(),
             &self.widget_configs,
+            &resources,
             self.motion,
         );
+        if !cache_hit {
+            self.layout_rebuilds = self.layout_rebuilds.saturating_add(1);
+        }
         self.hits = hits;
         scene
     }

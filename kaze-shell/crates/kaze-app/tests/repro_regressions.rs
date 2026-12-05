@@ -55,6 +55,7 @@ fn session_ipc_dispatches_to_ui_and_blocks_during_pending_lock() {
                 active_panel_id: None,
                 locked: self.locked.load(Ordering::Acquire),
                 workspace_alerts: Vec::new(),
+                ..UiStatusSnapshot::default()
             })
         }
     }
@@ -419,6 +420,13 @@ fn settings_polkit_session_menu_bar_and_notification_metadata_regressions() {
         },
         bounds,
     );
+    let _ = settings2.handle_pointer(
+        InputEvent::Release {
+            position: Point { x: 660.0, y },
+            button: 0x110,
+        },
+        bounds,
+    );
     let patches = settings2.drain_patches();
     assert!(patches.first().is_some_and(|p| p.value.is_u64()));
 
@@ -500,8 +508,17 @@ fn settings_polkit_session_menu_bar_and_notification_metadata_regressions() {
             app_name: "Mail".into(),
             summary: "Urgent".into(),
             body: "Check inbox".into(),
+            icon: String::new(),
+            icon_is_app_icon: false,
+            image: None,
+            image_bytes: None,
             actions: vec![("reply".into(), "Reply".into())],
             urgency: 2,
+            transient: false,
+            resident: false,
+            category: String::new(),
+            desktop_entry: String::new(),
+            sender: String::new(),
             timeout_ms: 9000,
         }],
         Some(&mut services),

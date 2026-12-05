@@ -5,6 +5,21 @@ pub struct UiStatusSnapshot {
     pub active_panel_id: Option<String>,
     pub locked: bool,
     pub workspace_alerts: Vec<String>,
+    pub bluetooth_available: bool,
+    pub bluetooth_powered: bool,
+    pub bluetooth_connected: usize,
+    pub wifi_enabled: bool,
+    pub network_connected: bool,
+    pub network_ssid: String,
+    pub network_kind: String,
+    pub audio_volume: u8,
+    pub audio_muted: bool,
+    pub mic_volume: u8,
+    pub mic_muted: bool,
+    pub nightlight_active: bool,
+    pub nightlight_forced: bool,
+    pub nightlight_kelvin: Option<i32>,
+    pub resolved_theme_mode: String,
 }
 
 pub trait UiSurfaceHost: Send + Sync {

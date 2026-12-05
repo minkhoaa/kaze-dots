@@ -3,6 +3,18 @@ use crate::annotation_document::{AnnotationPoint as Point, AnnotationRect as Rec
 pub const REGION_HANDLE_MARGIN: f64 = 15.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlayCursorHint {
+    #[default]
+    Default,
+    Crosshair,
+    Move,
+    NsResize,
+    EwResize,
+    NwseResize,
+    NeswResize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DragMode {
     #[default]
     None,
@@ -16,6 +28,19 @@ pub enum DragMode {
     BottomLeftCorner,
     BottomRightCorner,
     Move,
+}
+
+impl DragMode {
+    pub fn cursor_hint(self) -> OverlayCursorHint {
+        match self {
+            Self::TopEdge | Self::BottomEdge => OverlayCursorHint::NsResize,
+            Self::LeftEdge | Self::RightEdge => OverlayCursorHint::EwResize,
+            Self::TopLeftCorner | Self::BottomRightCorner => OverlayCursorHint::NwseResize,
+            Self::TopRightCorner | Self::BottomLeftCorner => OverlayCursorHint::NeswResize,
+            Self::Move => OverlayCursorHint::Move,
+            Self::None | Self::NewSelection => OverlayCursorHint::Crosshair,
+        }
+    }
 }
 
 pub fn hit_test_selection(p: Point, r: Rect, margin: f64) -> DragMode {

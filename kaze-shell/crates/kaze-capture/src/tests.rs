@@ -6,7 +6,7 @@ use crate::{
     annotation_overlay::{AnnotationMode, AnnotationOverlay},
     annotation_raster::{compose_export, BitmapText},
     annotation_view::ViewTransform,
-    color_picker_overlay::ColorPickerOverlay,
+    color_picker_overlay::{ColorPickerOutcome, ColorPickerOverlay, PickedColor},
     pointer_cursor_capture::{CapturedCursor, ImageCopySession, SessionEvent, SessionTransport},
     screencopy_capture::{BufferSpec, FrameEvent, FrameTransport, ScreencopyCapture, ShmBuffer},
     screencopy_util::Transform,
@@ -17,7 +17,10 @@ use crate::{
         ScreenshotImage,
     },
     screenshot_region_badge::place_region_badge,
-    screenshot_region_overlay::{ConfirmAction, RegionOutcome, ScreenshotRegionOverlay},
+    screenshot_region_gesture::OverlayCursorHint,
+    screenshot_region_overlay::{
+        ConfirmAction, RegionOutcome, RegionOverlayAction, ScreenshotRegionOverlay,
+    },
     screenshot_service::{
         compose_global_region, deliver, parse_screenshot_ipc_request, CapturePiece, DeliveryHost,
         OutputOptions,
@@ -470,4 +473,152 @@ fn ipc_and_mixed_format_delivery_never_overwrite() -> Result<()> {
     assert_eq!(host.clipboard, host.piped);
     assert_eq!(image::guess_format(&host.piped)?, image::ImageFormat::Png);
     Ok(())
+}
+
+#[test]
+fn region_overlay_multi_output_paint_cursor_hints_and_inputs() -> Result<()> {
+    let left_out = rect(0, 0, 200, 120);
+    let right_out = rect(200, 0, 200, 120);
+    let desktop = rect(0, 0, 400, 120);
+    let mut overlay = ScreenshotRegionOverlay::new(desktop, None, true, false);
+    assert!(overlay.is_active());
+    assert_eq!(
+        overlay.cursor_hint_in_output(left_out, Point::new(10., 10.), false, false),
+        OverlayCursorHint::Crosshair
+    );
+
+    assert!(overlay
+        .press_in_output(
+            OutputId(1),
+            left_out,
+            Point::new(150., 20.),
+            false,
+            false,
+            false
+        )
+        .is_none());
+    overlay.motion_in_output(right_out, Point::new(40., 80.));
+    assert!(overlay.release().is_none());
+    assert!(overlay.confirming());
+    assert_eq!(overlay.valid_selection(), Some(rect(150, 20, 90, 60)));
+
+    assert_eq!(
+        overlay.cursor_hint_in_output(left_out, Point::new(150., 20.), false, false),
+        OverlayCursorHint::NwseResize
+    );
+    assert_eq!(
+        overlay.cursor_hint_in_output(left_out, Point::new(180., 20.), false, false),
+        OverlayCursorHint::NsResize
+    );
+    assert_eq!(
+        overlay.cursor_hint_in_output(right_out, Point::new(40., 50.), false, false),
+        OverlayCursorHint::EwResize
+    );
+    assert_eq!(
+        overlay.cursor_hint_in_output(left_out, Point::new(180., 50.), false, false),
+        OverlayCursorHint::Move
+    );
+
+    let (painted_left, layout_left) = overlay.paint_output(left_out, 1.0, None, true, None)?;
+    assert_eq!(painted_left.dimensions(), (200, 120));
+    assert_eq!(painted_left.get_pixel(5, 5)[3], 140);
+    assert_eq!(painted_left.get_pixel(180, 50)[3], 0);
+    assert!(layout_left.dimension_badge.is_some());
+    assert_eq!(layout_left.action_hits.len(), 4);
+
+    let copy_hit = layout_left
+        .action_hits
+        .iter()
+        .find(|hit| hit.action == RegionOverlayAction::Confirm(ConfirmAction::ForceClipboard))
+        .expect("copy hit");
+    let center = Point::new(
+        copy_hit.rect.x + copy_hit.rect.width * 0.5,
+        copy_hit.rect.y + copy_hit.rect.height * 0.5,
+    );
+    assert_eq!(
+        overlay.press_in_output(OutputId(1), left_out, center, false, false, false),
+        Some(RegionOutcome::Selected(
+            rect(150, 20, 90, 60),
+            ConfirmAction::ForceClipboard
+        ))
+    );
+    assert!(!overlay.is_active());
+
+    let mut key_overlay = ScreenshotRegionOverlay::new(desktop, None, true, false);
+    assert!(key_overlay.handle_key("a", true, false).is_none());
+    assert_eq!(key_overlay.valid_selection(), Some(desktop));
+    assert_eq!(
+        key_overlay.handle_key("Return", false, false),
+        Some(RegionOutcome::Selected(desktop, ConfirmAction::Default))
+    );
+    Ok(())
+}
+
+#[test]
+fn color_picker_overlay_loupe_paint_zoom_nudge_and_inputs() {
+    let out1 = OutputId(10);
+    let out2 = OutputId(20);
+    let frame1 = ScreencopyImage::from_fn(240, 180, |x, _| {
+        if x < 120 {
+            Rgba([220, 40, 60, 255])
+        } else {
+            Rgba([40, 180, 240, 255])
+        }
+    });
+    let frame2 = solid(240, 180, [30, 200, 90, 255]);
+    let mut picker = ColorPickerOverlay::new(
+        vec![
+            FrozenScreenshot {
+                output: out1,
+                image: ScreenshotImage {
+                    image: frame1,
+                    ..Default::default()
+                },
+            },
+            FrozenScreenshot {
+                output: out2,
+                image: ScreenshotImage {
+                    image: frame2,
+                    ..Default::default()
+                },
+            },
+        ],
+        Some(out1),
+    );
+    assert!(picker.is_active());
+    assert_eq!(picker.active_output(), Some(out1));
+    assert_eq!(picker.outputs(), vec![out1, out2]);
+    assert_eq!(picker.cursor_hint(), OverlayCursorHint::Crosshair);
+    assert_eq!(picker.zoom_size(), 15);
+    assert!(picker.handle_scroll(-1.0));
+    assert_eq!(picker.zoom_size(), 11);
+
+    assert!(picker.handle_pointer_motion(out1, Point::new(40.0, 90.0), (240, 180)));
+    assert_eq!(
+        picker.current_color(),
+        Some(PickedColor {
+            r: 220,
+            g: 40,
+            b: 60
+        })
+    );
+    let loupe = picker.loupe_image().expect("loupe");
+    assert_eq!(loupe.dimensions(), (11, 11));
+    let painted = picker
+        .paint_output(out1, (240, 180), 1.0)
+        .expect("painted picker");
+    assert_eq!(painted.dimensions(), (240, 180));
+    assert!(picker.loupe_layout(out1, (240, 180)).is_some());
+
+    assert!(picker.handle_key("Right", true).is_none());
+    assert_eq!(picker.sample_pixel(), Some((out1, 50, 90)));
+    assert_eq!(
+        picker.handle_pointer_press(out2, Point::new(100.0, 100.0), (240, 180), false),
+        Some(ColorPickerOutcome::Picked(PickedColor {
+            r: 30,
+            g: 200,
+            b: 90
+        }))
+    );
+    assert!(!picker.is_active());
 }

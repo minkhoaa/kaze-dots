@@ -25,7 +25,7 @@ fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="full"
-STYLE="island"
+STYLE="dynamic-island"
 STYLE_EXPLICIT=false
 DRY_RUN=false
 SKIP_PACKAGES=false
@@ -63,9 +63,10 @@ services and Display Manager, and records the active profile and visual style un
 
 Options:
   --profile <minimal|full>      Select installation profile (default: full)
-  --style <preset>              Select kaze-shell layout preset (default: island)
-                                  Presets: island, zentui, swiss, ghost
-                                  Aliases: dynamic-island, omarchy, omarchy-rail, swiss-grid, ghost-zero
+  --style <preset>              Select visual layout preset (default: dynamic-island)
+                                  Angular: omarchy-rail, swiss-grid, corner-hud, ghost-zero
+                                  Dynamic: dynamic-island, hardware-notch, glass-studio, floating-rail
+                                  Retro:   tui-hacker, retro-90s, cinema-frame
   --dm <none|kaze|ly|greetd>    Official display manager (default: kaze; none = TTY1)
   --aur <none|yay-bin|paru-bin> AUR helper built after core install (default: yay-bin)
   --rebuild-shell               Force rebuilding kaze-shell release binary from source
@@ -107,7 +108,7 @@ while (( $# > 0 )); do
             ;;
         --style)
             if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
-                echo "install.sh: --style requires a preset name (island, zentui, swiss, ghost)" >&2
+                echo "install.sh: --style requires a preset name (e.g. dynamic-island, omarchy-rail, swiss-grid, glass-studio)" >&2
                 exit 2
             fi
             STYLE="$2"
@@ -274,13 +275,19 @@ case "$AUR_HELPER" in
 esac
 
 case "$STYLE" in
-    island|zentui|swiss|ghost) ;;
-    dynamic-island|hardware-notch|glass-studio|concave-notch|glass|macos) STYLE="island" ;;
-    omarchy|omarchy-rail|rail|brutalist|tui-hacker|tui|hacker|floating-rail) STYLE="zentui" ;;
-    swiss-grid|notion|corner-hud|floating-islands|retro-90s|retro|win95|pixel|cinema-frame|cinema) STYLE="swiss" ;;
-    ghost-zero|zero-bar) STYLE="ghost" ;;
+    omarchy-rail|swiss-grid|corner-hud|ghost-zero|dynamic-island|hardware-notch|glass-studio|floating-rail|tui-hacker|retro-90s|cinema-frame) ;;
+    brutalist|omarchy|rail|zentui) STYLE="omarchy-rail" ;;
+    swiss|notion)                  STYLE="swiss-grid" ;;
+    floating-islands)              STYLE="corner-hud" ;;
+    ghost|zero-bar)                STYLE="ghost-zero" ;;
+    island)                        STYLE="dynamic-island" ;;
+    concave-notch)                 STYLE="hardware-notch" ;;
+    glass|macos)                   STYLE="glass-studio" ;;
+    tui|hacker)                    STYLE="tui-hacker" ;;
+    retro|win95|pixel)             STYLE="retro-90s" ;;
+    cinema)                        STYLE="cinema-frame" ;;
     *)
-        echo "install.sh: invalid style '$STYLE' (expected: island, zentui, swiss, ghost)" >&2
+        echo "install.sh: invalid style '$STYLE' (expected: omarchy-rail, swiss-grid, corner-hud, ghost-zero, dynamic-island, hardware-notch, glass-studio, floating-rail, tui-hacker, retro-90s, cinema-frame)" >&2
         exit 2
         ;;
 esac
@@ -382,10 +389,9 @@ resolve_effective_defaults() {
 
 DATA_HOME=$(realpath -ms -- "${XDG_DATA_HOME:-$HOME/.local/share}")
 CONFIG_HOME=$(realpath -ms -- "${XDG_CONFIG_HOME:-$HOME/.config}")
-STATE_HOME=$(realpath -ms -- "${XDG_STATE_HOME:-$HOME/.local/state}")
 BIN_HOME="$HOME/.local/bin"
 PROFILE_FILE="$CONFIG_HOME/kaze/profile"
-LAYOUT_STATE_FILE="$STATE_HOME/kaze/layout-state.toml"
+STYLE_FILE="$CONFIG_HOME/kaze/style"
 LAST_BACKUP="$CONFIG_HOME/kaze/last-backup"
 
 if [[ "$DRY_RUN" == true ]]; then
@@ -457,7 +463,7 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  CONFIG_HOME=$CONFIG_HOME"
     echo "  DATA_HOME=$DATA_HOME"
     echo "  PROFILE_FILE=$PROFILE_FILE (profile=$PROFILE, preserving hypr/user.lua)"
-    echo "  LAYOUT_STATE_FILE=$LAYOUT_STATE_FILE (preset=$STYLE)"
+    echo "  STYLE_FILE=$STYLE_FILE (style=$STYLE)"
     if [[ "$SKIP_PACKAGES" == false ]] && [[ "$SET_ZSH" != "false" ]]; then
         echo "Default shell: chsh -s /usr/bin/zsh ${USER:-$(id -un)} (if not already zsh)"
     fi
@@ -720,11 +726,35 @@ if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$PROFILE_FILE" ]] || [[ -L "$PROFILE_FI
     PREINSTALL_PROFILE_CONTENT="$(cat -- "$PROFILE_FILE")"
 fi
 
-HAD_PREINSTALL_LAYOUT_STATE=false
-PREINSTALL_LAYOUT_STATE_CONTENT=""
-if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$LAYOUT_STATE_FILE" ]] || [[ -L "$LAYOUT_STATE_FILE" ]]; }; then
-    HAD_PREINSTALL_LAYOUT_STATE=true
-    PREINSTALL_LAYOUT_STATE_CONTENT="$(cat -- "$LAYOUT_STATE_FILE")"
+HAD_PREINSTALL_STYLE=false
+PREINSTALL_STYLE_CONTENT=""
+if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$STYLE_FILE" ]] || [[ -L "$STYLE_FILE" ]]; }; then
+    HAD_PREINSTALL_STYLE=true
+    PREINSTALL_STYLE_CONTENT="$(cat -- "$STYLE_FILE")"
+fi
+
+HYPR_STYLE_FILE="$CONFIG_HOME/hypr/kaze-style.lua"
+HAD_PREINSTALL_HYPR_STYLE=false
+PREINSTALL_HYPR_STYLE_CONTENT=""
+if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$HYPR_STYLE_FILE" ]] || [[ -L "$HYPR_STYLE_FILE" ]]; }; then
+    HAD_PREINSTALL_HYPR_STYLE=true
+    PREINSTALL_HYPR_STYLE_CONTENT="$(cat -- "$HYPR_STYLE_FILE")"
+fi
+
+GTK_STYLE_FILE="$CONFIG_HOME/gtk-3.0/kaze-style.css"
+HAD_PREINSTALL_GTK_STYLE=false
+PREINSTALL_GTK_STYLE_CONTENT=""
+if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$GTK_STYLE_FILE" ]] || [[ -L "$GTK_STYLE_FILE" ]]; }; then
+    HAD_PREINSTALL_GTK_STYLE=true
+    PREINSTALL_GTK_STYLE_CONTENT="$(cat -- "$GTK_STYLE_FILE")"
+fi
+
+THEME_BACKUP_FILE="$CONFIG_HOME/kaze/saved-theme.json"
+HAD_PREINSTALL_THEME_BACKUP=false
+PREINSTALL_THEME_BACKUP_CONTENT=""
+if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$THEME_BACKUP_FILE" ]] || [[ -L "$THEME_BACKUP_FILE" ]]; }; then
+    HAD_PREINSTALL_THEME_BACKUP=true
+    PREINSTALL_THEME_BACKUP_CONTENT="$(cat -- "$THEME_BACKUP_FILE")"
 fi
 
 "$REPO_DIR/scripts/apply.sh" ${APPLY_FLAGS[@]+"${APPLY_FLAGS[@]}"}
@@ -732,8 +762,7 @@ fi
 mkdir -p -- "$(dirname -- "$PROFILE_FILE")"
 printf '%s\n' "$PROFILE" > "$PROFILE_FILE"
 
-SHELL_PRESET="$(kaze_style_to_shell_preset "$STYLE")"
-KAZE_DOTS_DIR="$REPO_DIR" KAZE_STYLE_QUIET=1 "$BIN_HOME/kaze-style" --no-reload "$SHELL_PRESET" >/dev/null
+KAZE_DOTS_DIR="$REPO_DIR" KAZE_STYLE_QUIET=1 "$BIN_HOME/kaze-style" --no-reload "$STYLE" >/dev/null
 
 record_state_file() {
     local dst="$1" had_pre="$2" pre_content="$3"
@@ -762,8 +791,13 @@ record_state_file() {
 }
 
 record_state_file "$PROFILE_FILE" "$HAD_PREINSTALL_PROFILE" "$PREINSTALL_PROFILE_CONTENT"
-record_state_file "$LAYOUT_STATE_FILE" "$HAD_PREINSTALL_LAYOUT_STATE" "$PREINSTALL_LAYOUT_STATE_CONTENT"
-log_ok "Profile '${PROFILE}' and layout preset '${SHELL_PRESET}' recorded under $CONFIG_HOME/kaze & $STATE_HOME/kaze"
+record_state_file "$STYLE_FILE" "$HAD_PREINSTALL_STYLE" "$PREINSTALL_STYLE_CONTENT"
+record_state_file "$HYPR_STYLE_FILE" "$HAD_PREINSTALL_HYPR_STYLE" "$PREINSTALL_HYPR_STYLE_CONTENT"
+record_state_file "$GTK_STYLE_FILE" "$HAD_PREINSTALL_GTK_STYLE" "$PREINSTALL_GTK_STYLE_CONTENT"
+if [[ -f "$THEME_BACKUP_FILE" ]] || [[ "$HAD_PREINSTALL_THEME_BACKUP" == true ]]; then
+    record_state_file "$THEME_BACKUP_FILE" "$HAD_PREINSTALL_THEME_BACKUP" "$PREINSTALL_THEME_BACKUP_CONTENT"
+fi
+log_ok "Profile '${PROFILE}' and style '${STYLE}' recorded under $CONFIG_HOME/kaze"
 
 HYBRID_GPU_SEEDED=false
 if [[ "$HAD_PREINSTALL_USER_LUA" == false && "$GPU_MODE" == "hybrid-laptop" && "$AUTO_HYBRID_GPU" == true ]]; then

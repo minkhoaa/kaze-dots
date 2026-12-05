@@ -33,10 +33,15 @@ impl ClipboardEntry<'_> {
 pub struct ClipboardState<'a> {
     pub entries: &'a [ClipboardEntry<'a>],
     pub query: &'a str,
+    pub input: Option<&'a TextInput>,
+    pub cursor: Option<usize>,
+    pub now_ms: u64,
     pub selected: Option<usize>,
     pub list_offset: f32,
     pub preview_offset: f32,
     pub row_backgrounds: bool,
+    pub confirming_delete: Option<usize>,
+    pub confirming_clear: bool,
     pub interaction: Interaction<'a>,
 }
 
@@ -94,21 +99,111 @@ pub fn render_clipboard_parity(
                 sidebar.x,
                 sidebar.y + toolbar + gap,
                 sidebar.width,
-                px(Style::CONTROL_HEIGHT_LG),
+                px(Style::CONTROL_HEIGHT),
             );
-            draw.search(
+            draw.search_with_state(
                 canvas,
                 search,
+                state.input,
                 state.query,
+                state.cursor,
                 "Filter clipboard\u{2026}",
                 true,
                 true,
+                state.now_ms,
             );
+            let mut list_top = bottom(search) + gap;
+            if state.confirming_clear {
+                let conf_h = px(Style::CONTROL_HEIGHT_SM * 2.0 + Style::SPACE_SM);
+                let conf = rect(sidebar.x, list_top, sidebar.width, conf_h);
+                color_frame(
+                    canvas,
+                    conf,
+                    Style::RADIUS_MD,
+                    ColorRole::SurfaceContainerHigh,
+                    style.card_opacity,
+                    Some((canvas.color(ColorRole::Error), px(Style::BORDER_WIDTH))),
+                );
+                let ci = inset(conf, px(Style::SPACE_XS), px(Style::SPACE_XS));
+                let row_h = px(Style::CONTROL_HEIGHT_SM - 2.0);
+                draw.label(
+                    canvas,
+                    "Clear clipboard history?",
+                    Style::FONT_SIZE_CAPTION,
+                    700,
+                    ColorRole::OnSurface,
+                )
+                .draw(canvas, rect(ci.x, ci.y, ci.width, row_h));
+                let bw = ((ci.width - 2.0 * px(Style::SPACE_XS)) / 3.0).max(1.0);
+                let by = bottom(ci) - row_h;
+                for (i, (id, label, variant)) in [
+                    ("clear-cancel", "Cancel", ButtonVariant::Tonal),
+                    ("clear-keep-pinned", "Keep Pinned", ButtonVariant::Tonal),
+                    ("clear-confirm", "Clear All", ButtonVariant::Danger),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    draw.button(
+                        canvas,
+                        Button {
+                            font_size: Some(px(Style::FONT_SIZE_MINI)),
+                            ..Button::new(id, label, variant)
+                        },
+                        rect(ci.x + i as f32 * (bw + px(Style::SPACE_XS)), by, bw, row_h),
+                    );
+                }
+                list_top = bottom(conf) + gap;
+            } else if let Some(del_idx) = state.confirming_delete {
+                let conf_h = px(Style::CONTROL_HEIGHT_SM * 2.0 + Style::SPACE_SM);
+                let conf = rect(sidebar.x, list_top, sidebar.width, conf_h);
+                color_frame(
+                    canvas,
+                    conf,
+                    Style::RADIUS_MD,
+                    ColorRole::SurfaceContainerHigh,
+                    style.card_opacity,
+                    Some((canvas.color(ColorRole::Error), px(Style::BORDER_WIDTH))),
+                );
+                let ci = inset(conf, px(Style::SPACE_XS), px(Style::SPACE_XS));
+                let row_h = px(Style::CONTROL_HEIGHT_SM - 2.0);
+                draw.label(
+                    canvas,
+                    "Delete this entry?",
+                    Style::FONT_SIZE_CAPTION,
+                    700,
+                    ColorRole::OnSurface,
+                )
+                .draw(canvas, rect(ci.x, ci.y, ci.width, row_h));
+                let bw = ((ci.width - px(Style::SPACE_XS)) * 0.5).max(1.0);
+                let by = bottom(ci) - row_h;
+                draw.button(
+                    canvas,
+                    Button {
+                        font_size: Some(px(Style::FONT_SIZE_MINI)),
+                        ..Button::new("delete-cancel", "Cancel", ButtonVariant::Tonal)
+                    },
+                    rect(ci.x, by, bw, row_h),
+                );
+                draw.button(
+                    canvas,
+                    Button {
+                        font_size: Some(px(Style::FONT_SIZE_MINI)),
+                        ..Button::new(
+                            &format!("delete-confirm:{del_idx}"),
+                            "Delete",
+                            ButtonVariant::Danger,
+                        )
+                    },
+                    rect(ci.x + bw + px(Style::SPACE_XS), by, bw, row_h),
+                );
+                list_top = bottom(conf) + gap;
+            }
             let list = rect(
                 sidebar.x,
-                bottom(search) + gap,
+                list_top,
                 sidebar.width,
-                bottom(sidebar) - bottom(search) - gap,
+                (bottom(sidebar) - list_top).max(0.0),
             );
             let filter = state.query.to_lowercase();
             let filtered: Vec<usize> = state
@@ -147,7 +242,7 @@ pub fn render_clipboard_parity(
                 let stride = h + row_gap;
                 draw.scroll(
                     canvas,
-                    "history-scroll",
+                    "history-scrollbar",
                     list,
                     stride * filtered.len() as f32 - row_gap,
                     state.list_offset,
@@ -261,10 +356,15 @@ fn history_row(
     use ColorRole::*;
     let id = format!("entry:{index}");
     let control = draw.input.control(&id);
-    let hovered = control.hovered || control.pressed;
-    let radius = canvas.theme.radius(Style::RADIUS_MD);
-    if selected || hovered {
-        canvas.kds_list_row(row, radius, selected, !selected && hovered);
+    let base = if selected {
+        Some((Primary, OnPrimary))
+    } else if control.hovered || control.pressed {
+        Some((Hover, OnHover))
+    } else {
+        None
+    };
+    if let Some((fill, _)) = base {
+        color_frame(canvas, row, Style::RADIUS_MD, fill, 1.0, None);
     } else if row_backgrounds {
         color_frame(
             canvas,
@@ -298,25 +398,27 @@ fn history_row(
             },
         );
     } else {
-        let role = if selected {
-            Primary
-        } else if entry.image_mime() {
-            Secondary
-        } else {
-            Primary
-        };
+        let role = base.map_or(
+            if entry.image_mime() {
+                Secondary
+            } else {
+                Primary
+            },
+            |(_, color)| color,
+        );
         canvas.glyph(thumb, lead, draw.px(24.0), canvas.color(role));
     }
     let pad = draw.px(Style::SPACE_SM);
     let pin = draw.px(16.0);
     let x = right(thumb) + draw.px(Style::SPACE_MD);
     let width = right(row) - x - pad - if entry.pinned { pin + pad } else { 0.0 };
+    let role = base.map_or(OnSurface, |(_, color)| color);
+    let meta_role = base.map_or(OnSurfaceVariant, |(_, color)| color);
     let title = Label {
         baseline: TextBaselineMode::FixedHeight,
-        ..draw.label(canvas, entry.name(), Style::FONT_SIZE_BODY, 600, OnSurface)
+        ..draw.label(canvas, entry.name(), Style::FONT_SIZE_BODY, 600, role)
     };
     let meta = Label {
-        family: kaze_ui::TABULAR_FONT_FAMILY,
         baseline: TextBaselineMode::FixedHeight,
         ..draw.label(
             canvas,
@@ -327,7 +429,7 @@ fn history_row(
             },
             Style::FONT_SIZE_CAPTION,
             400,
-            OnSurfaceVariant,
+            meta_role,
         )
     };
     let top = row.y + draw.px(Style::SPACE_XS);
@@ -339,7 +441,7 @@ fn history_row(
             rect(right(row) - pad - pin, row.y, pin, row.height),
             "pin",
             pin,
-            canvas.color(OnSurfaceVariant),
+            canvas.color(meta_role),
         );
     }
     canvas.hit(&id, row, control);
@@ -424,7 +526,7 @@ fn paint_preview(
         .label(canvas, content, Style::FONT_SIZE_BODY, 400, OnSurface)
         .multiline(TextWrap::Word, 500, true);
     let h = label.measure(canvas, Some(view.width)).height;
-    draw.scroll(canvas, "preview-scroll", view, h, offset, |canvas, y| {
+    draw.scroll(canvas, "preview-scrollbar", view, h, offset, |canvas, y| {
         canvas.hit("preview", view, ControlState::default());
         label.draw(canvas, rect(view.x, view.y - y, view.width, h));
     });

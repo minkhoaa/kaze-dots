@@ -47,6 +47,29 @@ pub enum OsdKind<'a> {
         device: PrivacyDevice,
         active: bool,
     },
+    PowerProfile {
+        label: &'a str,
+        glyph: &'a str,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OsdConfig {
+    pub scale: f32,
+    pub border: bool,
+    pub border_color: Option<ColorF>,
+    pub border_width: Option<f32>,
+}
+
+impl Default for OsdConfig {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            border: true,
+            border_color: None,
+            border_width: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,6 +182,14 @@ fn osd_content(kind: OsdKind<'_>) -> (&'static str, String, Option<f32>, bool, b
                 false,
             )
         }
+        OsdKind::PowerProfile { label, glyph } => {
+            let g = match glyph {
+                "leaf" => "leaf",
+                "flame" => "flame",
+                _ => "scale",
+            };
+            (g, label.to_owned(), None, false, false)
+        }
     }
 }
 
@@ -167,126 +198,211 @@ pub fn render_osd_parity(
     style: &ExtraStyle,
     state: &OsdState<'_>,
 ) -> ParitySurface {
+    render_osd_parity_configured(palette, style, state, &OsdConfig::default())
+}
+
+pub fn render_osd_parity_configured(
+    palette: &Palette,
+    style: &ExtraStyle,
+    state: &OsdState<'_>,
+    osd_config: &OsdConfig,
+) -> ParitySurface {
     use ColorRole::*;
+    let scaled_style = ExtraStyle {
+        ui_scale: positive(style.ui_scale) * positive(osd_config.scale),
+        ..style.clone()
+    };
     let draw = Draw {
-        style,
+        style: &scaled_style,
         input: Interaction::default(),
     };
     let px = |n| draw.px(n);
     let (glyph, label, level, inactive, over) = osd_content(state.kind);
     let vertical = state.vertical && level.is_some();
-    let width = if vertical { 48.0 } else { 224.0 };
-    let height = if vertical { 224.0 } else { 48.0 };
+    let width = if vertical {
+        Style::CONTROL_HEIGHT + Style::SPACE_LG + Style::SPACE_MD
+    } else {
+        6.0 * Style::CONTROL_HEIGHT + Style::SPACE_MD + Style::SPACE_SM + Style::SPACE_XS
+    };
+    let height = if vertical {
+        6.0 * Style::CONTROL_HEIGHT + Style::SPACE_LG + Style::SPACE_SM
+    } else {
+        Style::CONTROL_HEIGHT + Style::SPACE_SM
+    };
+    let base_frame = panel_frame(&scaled_style);
+    let border = if !osd_config.border {
+        None
+    } else if let Some(col) = osd_config.border_color {
+        let bw = osd_config
+            .border_width
+            .unwrap_or_else(|| px(Style::BORDER_WIDTH));
+        let radius = px(Style::RADIUS_XL);
+        let popup = PopupChrome::new(
+            Size {
+                width: px(width).round(),
+                height: px(height).round(),
+            },
+            scaled_style.shadow,
+            true,
+            &scaled_style.runtime,
+        );
+        let (w, h) = popup.surface_size();
+        let bounds = popup.content_rect();
+        return render_surface(
+            palette,
+            &scaled_style,
+            Size {
+                width: w as f32,
+                height: h as f32,
+            },
+            |canvas| {
+                let r = canvas
+                    .theme
+                    .radius(radius)
+                    .min(bounds.height.min(bounds.width) * 0.5);
+                if popup.bleed().left > 0 {
+                    shadow(canvas, &scaled_style, bounds, r, state.opacity);
+                }
+                canvas.frame(
+                    bounds,
+                    Radii::uniform(r),
+                    canvas.color(Surface).multiply_alpha(state.opacity),
+                    Some((col, bw)),
+                );
+                canvas.clipped(bounds, r, |canvas| {
+                    paint_osd_inner(
+                        canvas, draw, px, bounds, glyph, &label, level, inactive, over, vertical,
+                    );
+                });
+            },
+        );
+    } else {
+        base_frame
+            .border
+            .map(|(role, default_w)| (role, osd_config.border_width.unwrap_or(default_w)))
+    };
     let frame = PopupFrame {
-        radius: Style::RADIUS_LG,
         opacity: state.opacity,
-        ..panel_frame(style)
+        border,
+        ..base_frame
     };
     render_popup(
         palette,
-        style,
+        &scaled_style,
         px(width).round(),
         px(height).round(),
         frame,
         |canvas, bounds| {
-            let accent = if inactive {
-                OnSurfaceVariant
-            } else if over {
-                Error
-            } else {
-                Primary
-            };
-            let value_role = if inactive {
-                OnSurfaceVariant
-            } else if over {
-                Error
-            } else {
-                OnSurface
-            };
-            let pad = px(Style::SPACE_MD);
-            let icon = px(20.0);
-            let gap = px(Style::SPACE_SM);
-            let bar_h = px(4.0);
-            let value = Label {
-                family: kaze_ui::TABULAR_FONT_FAMILY,
-                size: px(Style::FONT_SIZE_CAPTION),
-                weight: 500,
-                color: Some(canvas.color(value_role)),
-                ellipsis: true,
-                ..Label::new(&label)
-            };
-            let inner = inset(bounds, pad, if vertical { pad } else { 0.0 });
-            let fill = Some(canvas.color(accent));
-            let radius = Some(canvas.theme.radius(Style::RADIUS_SM).min(bar_h * 0.5));
-            let bar = |level, orientation| ProgressBar {
-                progress: Progress::Determinate(unit(level)),
-                orientation,
-                fill,
-                radius,
-                ..ProgressBar::default()
-            };
-            if vertical {
-                let value_h = value.measure(canvas, Some(inner.width)).height;
-                let value_box = rect(inner.x, bottom(inner) - value_h, inner.width, value_h);
-                let bar_area = rect(
-                    inner.x,
-                    inner.y + icon + gap,
-                    inner.width,
-                    value_box.y - inner.y - icon - gap * 2.0,
-                );
-                let progress = bar(level.unwrap_or_default(), ProgressOrientation::Vertical);
-                canvas.glyph(
-                    rect(inner.x, inner.y, inner.width, icon),
-                    glyph,
-                    icon,
-                    canvas.color(accent),
-                );
-                progress.draw(canvas, center(bar_area, bar_h * 1.75, bar_area.height));
-                centered(value).draw(canvas, value_box);
-            } else if let Some(level) = level {
-                let progress = bar(level, ProgressOrientation::Horizontal);
-                let reserve = draw
-                    .label(canvas, "100%", Style::FONT_SIZE_BODY, 700, value_role)
-                    .measure(canvas, None)
-                    .width;
-                let value_w = reserve.max(value.measure(canvas, None).width);
-                let bar_area = rect(
-                    inner.x + icon + gap,
-                    inner.y,
-                    inner.width - icon - 2.0 * gap - value_w,
-                    inner.height,
-                );
-                canvas.glyph(
-                    rect(inner.x, inner.y, icon, inner.height),
-                    glyph,
-                    icon,
-                    canvas.color(accent),
-                );
-                progress.draw(canvas, center(bar_area, bar_area.width, bar_h));
-                Label {
-                    align: TextAlign::End,
-                    ..value
-                }
-                .draw(
-                    canvas,
-                    rect(right(inner) - value_w, inner.y, value_w, inner.height),
-                );
-            } else {
-                let w = value
-                    .measure(canvas, None)
-                    .width
-                    .min((inner.width - icon - gap).max(0.0));
-                let row = center(inner, icon + gap + w, inner.height);
-                canvas.glyph(
-                    rect(row.x, row.y, icon, row.height),
-                    glyph,
-                    icon,
-                    canvas.color(accent),
-                );
-                value.draw(canvas, rect(row.x + icon + gap, row.y, w, row.height));
-            }
+            paint_osd_inner(
+                canvas, draw, px, bounds, glyph, &label, level, inactive, over, vertical,
+            );
         },
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_osd_inner(
+    canvas: &mut ControlCanvas<'_>,
+    draw: Draw<'_>,
+    px: impl Fn(f32) -> f32,
+    bounds: Rect,
+    glyph: &str,
+    label: &str,
+    level: Option<f32>,
+    inactive: bool,
+    over: bool,
+    vertical: bool,
+) {
+    use ColorRole::*;
+    let accent = if inactive {
+        OnSurfaceVariant
+    } else if over {
+        Error
+    } else {
+        Primary
+    };
+    let value_role = if inactive {
+        OnSurfaceVariant
+    } else if over {
+        Error
+    } else {
+        OnSurface
+    };
+    let pad = px(Style::SPACE_MD);
+    let icon = px(Style::FONT_SIZE_TITLE + Style::BORDER_WIDTH * 4.0);
+    let gap = px(Style::SPACE_SM + Style::SPACE_XS * 0.5);
+    let bar_h = px(Style::SPACE_XS + 2.0 * Style::BORDER_WIDTH);
+    let value = draw.label(canvas, label, Style::FONT_SIZE_BODY, 700, value_role);
+    let inner = inset(bounds, pad, if vertical { pad } else { 0.0 });
+    let fill = Some(canvas.color(accent));
+    let radius = Some(canvas.theme.radius(Style::RADIUS_SM).min(bar_h * 0.5));
+    let bar = |level, orientation| ProgressBar {
+        progress: Progress::Determinate(unit(level)),
+        orientation,
+        fill,
+        radius,
+        ..ProgressBar::default()
+    };
+    if vertical {
+        let value_h = value.measure(canvas, Some(inner.width)).height;
+        let value_box = rect(inner.x, bottom(inner) - value_h, inner.width, value_h);
+        let bar_area = rect(
+            inner.x,
+            inner.y + icon + gap,
+            inner.width,
+            value_box.y - inner.y - icon - gap * 2.0,
+        );
+        let progress = bar(level.unwrap_or_default(), ProgressOrientation::Vertical);
+        canvas.glyph(
+            rect(inner.x, inner.y, inner.width, icon),
+            glyph,
+            icon,
+            canvas.color(accent),
+        );
+        progress.draw(canvas, center(bar_area, bar_h * 1.75, bar_area.height));
+        centered(value).draw(canvas, value_box);
+    } else if let Some(level) = level {
+        let progress = bar(level, ProgressOrientation::Horizontal);
+        let reserve = draw
+            .label(canvas, "100%", Style::FONT_SIZE_BODY, 700, value_role)
+            .measure(canvas, None)
+            .width;
+        let value_w = reserve.max(value.measure(canvas, None).width);
+        let bar_area = rect(
+            inner.x + icon + gap,
+            inner.y,
+            inner.width - icon - 2.0 * gap - value_w,
+            inner.height,
+        );
+        canvas.glyph(
+            rect(inner.x, inner.y, icon, inner.height),
+            glyph,
+            icon,
+            canvas.color(accent),
+        );
+        progress.draw(canvas, center(bar_area, bar_area.width, bar_h));
+        Label {
+            align: TextAlign::End,
+            ..value
+        }
+        .draw(
+            canvas,
+            rect(right(inner) - value_w, inner.y, value_w, inner.height),
+        );
+    } else {
+        let w = value
+            .measure(canvas, None)
+            .width
+            .min((inner.width - icon - gap).max(0.0));
+        let row = center(inner, icon + gap + w, inner.height);
+        canvas.glyph(
+            rect(row.x, row.y, icon, row.height),
+            glyph,
+            icon,
+            canvas.color(accent),
+        );
+        value.draw(canvas, rect(row.x + icon + gap, row.y, w, row.height));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -313,6 +429,17 @@ pub struct ToastState<'a> {
     pub urgency: ToastUrgency,
     pub timeout_fraction: Option<f32>,
     pub opacity: f32,
+    pub width: f32,
+    pub scale: f32,
+    pub border: bool,
+    pub border_color: Option<ColorF>,
+    pub border_width: Option<f32>,
+    pub reply_active: bool,
+    pub reply_input: Option<&'a TextInput>,
+    pub reply_text: &'a str,
+    pub reply_placeholder: &'a str,
+    pub now_ms: u64,
+    pub group_count: Option<u32>,
     pub interaction: Interaction<'a>,
 }
 
@@ -327,6 +454,17 @@ impl Default for ToastState<'_> {
             urgency: ToastUrgency::Normal,
             timeout_fraction: None,
             opacity: 0.97,
+            width: 340.0,
+            scale: 1.0,
+            border: true,
+            border_color: None,
+            border_width: None,
+            reply_active: false,
+            reply_input: None,
+            reply_text: "",
+            reply_placeholder: "Reply\u{2026}",
+            now_ms: 0,
+            group_count: None,
             interaction: Interaction::default(),
         }
     }
@@ -338,12 +476,20 @@ pub fn render_toast_parity(
     state: &ToastState<'_>,
 ) -> ParitySurface {
     use ColorRole::*;
+    let scaled_style = ExtraStyle {
+        ui_scale: positive(style.ui_scale) * positive(state.scale),
+        ..style.clone()
+    };
     let draw = Draw {
-        style,
+        style: &scaled_style,
         input: state.interaction,
     };
     let px = |n| draw.px(n);
-    let w = px(340.0);
+    let w = px(if state.width.is_finite() && state.width > 0.0 {
+        state.width.max(160.0)
+    } else {
+        340.0
+    });
     let pad = px(Style::SPACE_MD);
     let gap = px(Style::SPACE_SM);
     let xs = px(Style::SPACE_XS);
@@ -357,9 +503,25 @@ pub fn render_toast_parity(
     let icon = px(if has_actions { 45.0 } else { 38.0 });
     let text_w = inner_w - icon - gap;
     let title_w = text_w - close - gap;
+    let base_frame = panel_frame(&scaled_style);
+    let border_spec = if !state.border {
+        None
+    } else if state.urgency == ToastUrgency::Critical {
+        Some((Error, px(Style::EMPHASIZED_BORDER_WIDTH)))
+    } else {
+        base_frame
+            .border
+            .map(|(role, default_w)| (role, state.border_width.unwrap_or(default_w)))
+    };
     let frame = PopupFrame {
         opacity: state.opacity,
-        ..panel_frame(style)
+        border: border_spec,
+        ..base_frame
+    };
+    let reply_h = if state.reply_active {
+        px(Style::CONTROL_HEIGHT)
+    } else {
+        0.0
     };
     let ((title_h, body_h, app_h), actions, height) = with_exact_text(|engine| {
         let mut ops = Vec::new();
@@ -371,7 +533,7 @@ pub fn render_toast_parity(
             ControlTheme::default(),
             engine,
         );
-        canvas.text_scale = positive(style.buffer_scale);
+        canvas.text_scale = positive(scaled_style.buffer_scale);
         let measure = |canvas: &mut ControlCanvas<'_>, text: &str, font, weight, lines, width| {
             if text.is_empty() {
                 0.0
@@ -442,37 +604,35 @@ pub fn render_toast_parity(
         let action_block = actions
             .last()
             .map_or(0.0, |(_, _, bounds)| gap + bottom(*bounds));
+        let reply_block = if state.reply_active {
+            gap + reply_h
+        } else {
+            0.0
+        };
         let height = (2.0 * pad
             + icon.max(block)
             + action_block
+            + reply_block
             + if app_h > 0.0 { gap + app_h } else { 0.0 })
-        .min(px(320.0))
+        .min(px(360.0))
         .ceil();
         ((title_h, body_h, app_h), actions, height)
     });
-    render_popup(palette, style, w, height, frame, |canvas, bounds| {
+    let paint_toast = |canvas: &mut ControlCanvas<'_>, bounds: Rect| {
         canvas.hit("toast", bounds, draw.input.control("toast"));
         let row = inset(bounds, pad, pad);
-        if state.urgency == ToastUrgency::Critical {
-            let accent_h = (bounds.height - 2.0 * pad).max(16.0);
-            canvas.rect(
-                rect(bounds.x + px(3.0), bounds.y + pad, px(3.0), accent_h),
-                px(1.5),
-                canvas.color(Error),
-            );
-        }
-        if let Some(progress) = state
+        let progress = state
             .timeout_fraction
-            .filter(|_| state.urgency != ToastUrgency::Critical)
-        {
+            .or((state.urgency == ToastUrgency::Critical).then_some(1.0));
+        if let Some(progress) = progress {
             let color = match state.urgency {
-                ToastUrgency::Low => canvas.color(OnSurfaceVariant),
+                ToastUrgency::Low => canvas.color(OnSurface).multiply_alpha(0.9),
                 ToastUrgency::Normal => canvas.color(Primary),
                 ToastUrgency::Critical => canvas.color(Error),
             };
-            let h = px(2.0);
+            let h = px(3.0);
             canvas.rect(
-                rect(row.x, bottom(bounds) - h, row.width * unit(progress), h),
+                rect(row.x, bounds.y, row.width * unit(progress), h),
                 h * 0.5,
                 color,
             );
@@ -515,7 +675,7 @@ pub fn render_toast_parity(
         .draw(canvas, rect(x, row.y, title_w, title_h));
         draw.icon(
             canvas,
-            "dismiss",
+            "close",
             "close",
             rect(right(row) - close, row.y, close, close),
             ButtonVariant::Ghost,
@@ -545,7 +705,66 @@ pub fn render_toast_parity(
             );
             action_end = bottom(button);
         }
-        y = action_end + gap;
+        y = action_end;
+        if state.reply_active {
+            y += gap;
+            let btn_w = reply_h;
+            let input_w = (row.width - 2.0 * btn_w - 2.0 * xs).max(1.0);
+            let mut input = state.reply_input.cloned().unwrap_or_else(|| {
+                let mut ti = TextInput::new(state.reply_text);
+                ti.focus(true, state.now_ms);
+                ti
+            });
+            if input.placeholder.is_empty() {
+                input.placeholder = state.reply_placeholder.to_owned();
+            }
+            let mut rstate = draw.input.control("reply-input");
+            rstate.focused = true;
+            input.draw(
+                canvas,
+                "reply-input",
+                rect(row.x, y, input_w, reply_h),
+                TextInputStyle {
+                    font_family: &scaled_style.font_family,
+                    surface_opacity: scaled_style.card_opacity,
+                    ..TextInputStyle::default()
+                },
+                rstate,
+                state.now_ms,
+            );
+            draw.icon(
+                canvas,
+                "reply-send",
+                "send",
+                rect(row.x + input_w + xs, y, btn_w, reply_h),
+                ButtonVariant::Primary,
+                Style::FONT_SIZE_BODY,
+            );
+            draw.icon(
+                canvas,
+                "reply-cancel",
+                "x",
+                rect(right(row) - btn_w, y, btn_w, reply_h),
+                ButtonVariant::Tonal,
+                Style::FONT_SIZE_BODY,
+            );
+            y += reply_h;
+        }
+        y += gap;
+        if let Some(count) = state.group_count.filter(|&c| c > 1) {
+            let badge_text = format!("+{count}");
+            let bw = px(28.0);
+            let badge = rect(row.x, y, bw, app_h.max(px(16.0)));
+            canvas.rect(badge, badge.height * 0.5, canvas.color(PrimaryContainer));
+            centered(draw.label(
+                canvas,
+                &badge_text,
+                Style::FONT_SIZE_MINI,
+                700,
+                OnPrimaryContainer,
+            ))
+            .draw(canvas, badge);
+        }
         Label {
             align: TextAlign::End,
             ..draw.label(
@@ -557,7 +776,50 @@ pub fn render_toast_parity(
             )
         }
         .draw(canvas, rect(row.x, y, row.width, app_h));
-    })
+    };
+    if state.border {
+        if let Some(custom_col) = state
+            .border_color
+            .filter(|_| state.urgency != ToastUrgency::Critical)
+        {
+            let bw = state
+                .border_width
+                .unwrap_or_else(|| px(Style::BORDER_WIDTH));
+            let popup = PopupChrome::new(
+                Size { width: w, height },
+                scaled_style.shadow,
+                true,
+                &scaled_style.runtime,
+            );
+            let (sw, sh) = popup.surface_size();
+            let bounds = popup.content_rect();
+            return render_surface(
+                palette,
+                &scaled_style,
+                Size {
+                    width: sw as f32,
+                    height: sh as f32,
+                },
+                |canvas| {
+                    let r = canvas
+                        .theme
+                        .radius(Style::RADIUS_XL)
+                        .min(bounds.height.min(bounds.width) * 0.5);
+                    if popup.bleed().left > 0 {
+                        shadow(canvas, &scaled_style, bounds, r, state.opacity);
+                    }
+                    canvas.frame(
+                        bounds,
+                        Radii::uniform(r),
+                        canvas.color(Surface).multiply_alpha(state.opacity),
+                        Some((custom_col, bw)),
+                    );
+                    canvas.clipped(bounds, r, |canvas| paint_toast(canvas, bounds));
+                },
+            );
+        }
+    }
+    render_popup(palette, &scaled_style, w, height, frame, paint_toast)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -581,6 +843,8 @@ pub struct CalendarState<'a> {
     pub selected: Option<u8>,
     pub events: &'a [CalendarEvent<'a>],
     pub hide_passed: bool,
+    pub show_week_numbers: bool,
+    pub show_today_button: bool,
     pub agenda_offset: f32,
     pub interaction: Interaction<'a>,
 }
@@ -597,9 +861,46 @@ impl Default for CalendarState<'_> {
             selected: None,
             events: &[],
             hide_passed: false,
+            show_week_numbers: false,
+            show_today_button: true,
             agenda_offset: 0.0,
             interaction: Interaction::default(),
         }
+    }
+}
+
+fn cal_days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let year = year - i32::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month = i32::from(month);
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i32::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    i64::from(era * 146097 + day_of_era - 719468)
+}
+
+fn cal_iso_week(year: i32, month: u8, day: u8) -> u8 {
+    let ordinal_days = cal_days_from_civil(year, month, day);
+    let jan1 = cal_days_from_civil(year, 1, 1);
+    let doy = (ordinal_days - jan1) as i32 + 1;
+    let dow = ((ordinal_days + 3).rem_euclid(7) + 1) as i32;
+    let week = (doy - dow + 10) / 7;
+    if week < 1 {
+        let prev_dec31 = cal_days_from_civil(year - 1, 12, 31);
+        let prev_jan1 = cal_days_from_civil(year - 1, 1, 1);
+        let prev_doy = (prev_dec31 - prev_jan1) as i32 + 1;
+        let prev_dow = ((prev_dec31 + 3).rem_euclid(7) + 1) as i32;
+        ((prev_doy - prev_dow + 10) / 7).clamp(1, 53) as u8
+    } else if week > 52 {
+        let dec31 = cal_days_from_civil(year, 12, 31);
+        let dec31_dow = ((dec31 + 3).rem_euclid(7) + 1) as i32;
+        if dec31_dow < 4 {
+            1
+        } else {
+            53
+        }
+    } else {
+        week as u8
     }
 }
 
@@ -686,14 +987,24 @@ pub fn render_calendar_parity(
                 ButtonVariant::Tonal,
                 Style::FONT_SIZE_BODY,
             );
+            let title_box = inset(bar, day_size + gap, 0.0);
             centered(draw.label(canvas, &heading, Style::FONT_SIZE_TITLE, 700, Primary))
-                .draw(canvas, inset(bar, day_size + gap, 0.0));
-            let col_width = inner.width / 7.0;
+                .draw(canvas, title_box);
+            if state.show_today_button {
+                canvas.hit("today", title_box, draw.input.control("today"));
+            }
+            let wk_w = if state.show_week_numbers {
+                px(24.0)
+            } else {
+                0.0
+            };
+            let grid_x = inner.x + wk_w;
+            let col_width = (inner.width - wk_w) / 7.0;
             let weekdays_y = bottom(bar) + gap;
             let date_y = weekdays_y + px(24.0) + xs;
             for col in 0..7 {
                 let weekday = (start + col) % 7;
-                let x = inner.x + col as f32 * col_width;
+                let x = grid_x + col as f32 * col_width;
                 centered(draw.label(
                     canvas,
                     state.weekday_names[weekday],
@@ -715,8 +1026,43 @@ pub fn render_calendar_parity(
                 } else {
                     (0, slot + 1 - offset)
                 };
+                if slot % 7 == 0 && state.show_week_numbers {
+                    let (wy, wm, wd) = if shift < 0 {
+                        if month == 1 {
+                            (state.year.saturating_sub(1), 12, day as u8)
+                        } else {
+                            (state.year, month - 1, day as u8)
+                        }
+                    } else if shift > 0 {
+                        if month == 12 {
+                            (state.year.saturating_add(1), 1, day as u8)
+                        } else {
+                            (state.year, month + 1, day as u8)
+                        }
+                    } else {
+                        (state.year, month, day as u8)
+                    };
+                    let wk = cal_iso_week(wy, wm, wd);
+                    let wk_str = wk.to_string();
+                    centered(draw.label(
+                        canvas,
+                        &wk_str,
+                        Style::FONT_SIZE_MINI,
+                        400,
+                        OnSurfaceVariant,
+                    ))
+                    .draw(
+                        canvas,
+                        rect(
+                            inner.x,
+                            date_y + (slot / 7) as f32 * day_stride,
+                            wk_w,
+                            day_stride,
+                        ),
+                    );
+                }
                 let cell = rect(
-                    inner.x + (slot % 7) as f32 * col_width,
+                    grid_x + (slot % 7) as f32 * col_width,
                     date_y + (slot / 7) as f32 * day_stride,
                     col_width,
                     day_stride,
@@ -730,7 +1076,7 @@ pub fn render_calendar_parity(
                 let control = draw.input.control(&id);
                 let today = shift == 0 && state.today == Some(day as u8);
                 let selected = shift == 0 && state.selected == Some(day as u8);
-                let role = if today || selected {
+                let role = if selected {
                     canvas.rect(button, button.height * 0.5, canvas.color(Primary));
                     OnPrimary
                 } else if control.hovered || control.focused {
@@ -740,6 +1086,8 @@ pub fn render_calendar_parity(
                         canvas.color(Hover),
                     );
                     OnHover
+                } else if today {
+                    Primary
                 } else if shift == 0 {
                     OnSurface
                 } else {
@@ -750,7 +1098,7 @@ pub fn render_calendar_parity(
                     canvas,
                     &label,
                     Style::FONT_SIZE_BODY,
-                    if today { 700 } else { 400 },
+                    if today || selected { 700 } else { 400 },
                     role,
                 ));
                 if shift != 0 {
@@ -772,11 +1120,7 @@ pub fn render_calendar_parity(
                         let color = ev
                             .color
                             .unwrap_or_else(|| {
-                                canvas.color(if today || selected {
-                                    OnPrimary
-                                } else {
-                                    Primary
-                                })
+                                canvas.color(if selected { OnPrimary } else { Primary })
                             })
                             .multiply_alpha(if ev.passed { 0.55 } else { 1.0 });
                         canvas.rect(rect(x, bottom(button) - xs - d, d, d), d * 0.5, color);
@@ -852,7 +1196,7 @@ fn paint_agenda(
     }
     draw.scroll(
         canvas,
-        "agenda-scroll",
+        "agenda-scrollbar",
         view,
         extent - gap,
         state.agenda_offset,

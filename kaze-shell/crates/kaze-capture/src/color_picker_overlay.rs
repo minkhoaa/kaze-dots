@@ -1,6 +1,11 @@
 use crate::{
-    annotation_document::AnnotationPoint, screenshot_image::FrozenScreenshot, ScreencopyImage,
+    annotation_document::{AnnotationPoint, AnnotationRect},
+    annotation_raster::{draw_bitmap_text, fill_rounded_rect, measure_bitmap_text, stroke_rect},
+    screenshot_image::{blend, FrozenScreenshot},
+    screenshot_region_gesture::OverlayCursorHint,
+    ScreencopyImage,
 };
+use image::{imageops, Rgba};
 use kaze_wayland::core_wl::wayland_connection::OutputId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,9 +50,36 @@ impl PickedColor {
             l * 100.0
         )
     }
+    fn contrasting_fg(self) -> Rgba<u8> {
+        let lum =
+            0.2126 * f64::from(self.r) + 0.7152 * f64::from(self.g) + 0.0722 * f64::from(self.b);
+        if lum > 140.0 {
+            Rgba([16, 18, 22, 255])
+        } else {
+            Rgba([248, 250, 252, 255])
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorPickerOutcome {
+    Picked(PickedColor),
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoupeLayout {
+    pub center: AnnotationPoint,
+    pub radius: f64,
+    pub rim_width: f64,
+    pub pill: AnnotationRect,
+    pub hint_at_top: bool,
 }
 
 const ZOOM_SIZES: [u32; 6] = [9, 11, 15, 21, 27, 35];
+const LOUPE_GRID_SIZE: f64 = 150.0;
+const LOUPE_RIM_WIDTH: f64 = 5.0;
+const GRID_MIN_CELL_SIZE: f64 = 9.5;
 
 pub trait ColorPickerPresentation {
     fn update(
@@ -80,12 +112,38 @@ impl ColorPickerOverlay {
             zoom: 2,
         }
     }
+
+    pub fn is_active(&self) -> bool {
+        !self.frames.is_empty() && self.sample.is_some()
+    }
+
+    pub fn active_output(&self) -> Option<OutputId> {
+        self.sample.map(|(id, _, _)| id)
+    }
+
+    pub fn sample_pixel(&self) -> Option<(OutputId, u32, u32)> {
+        self.sample
+    }
+
+    pub fn zoom_size(&self) -> u32 {
+        ZOOM_SIZES[self.zoom]
+    }
+
+    pub fn outputs(&self) -> Vec<OutputId> {
+        self.frames.iter().map(|f| f.output).collect()
+    }
+
+    pub fn cursor_hint(&self) -> OverlayCursorHint {
+        OverlayCursorHint::Crosshair
+    }
+
     fn image(&self, id: OutputId) -> Option<&ScreencopyImage> {
         self.frames
             .iter()
             .find(|f| f.output == id)
             .map(|f| f.image.with_cursor(false))
     }
+
     pub fn aim(&mut self, output: OutputId, p: AnnotationPoint, logical: (i32, i32)) {
         if !p.finite() || logical.0 <= 0 || logical.1 <= 0 {
             return;
@@ -94,11 +152,14 @@ impl ColorPickerOverlay {
             .image(output)
             .filter(|im| im.width() > 0 && im.height() > 0)
         {
-            let x = (p.x * f64::from(im.width()) / f64::from(logical.0)) as u32;
-            let y = (p.y * f64::from(im.height()) / f64::from(logical.1)) as u32;
+            let x = (p.x.clamp(0.0, f64::from(logical.0)) * f64::from(im.width())
+                / f64::from(logical.0)) as u32;
+            let y = (p.y.clamp(0.0, f64::from(logical.1)) * f64::from(im.height())
+                / f64::from(logical.1)) as u32;
             self.sample = Some((output, x.min(im.width() - 1), y.min(im.height() - 1)));
         }
     }
+
     pub fn nudge(&mut self, dx: i32, dy: i32, fast: bool) {
         if let Some((id, x, y, im)) = self
             .sample
@@ -114,36 +175,338 @@ impl ColorPickerOverlay {
             ));
         }
     }
+
     pub fn zoom(&mut self, steps: isize) {
         self.zoom = self
             .zoom
             .saturating_add_signed(steps)
             .min(ZOOM_SIZES.len() - 1);
     }
+
     pub fn current_color(&self) -> Option<PickedColor> {
         let (id, x, y) = self.sample?;
         let [r, g, b, _] = self.image(id)?.get_pixel_checked(x, y)?.0;
         Some(PickedColor { r, g, b })
     }
-    pub fn present(&self, presentation: &mut impl ColorPickerPresentation) -> Option<()> {
+
+    pub fn loupe_image(&self) -> Option<ScreencopyImage> {
         let (id, x, y) = self.sample?;
         let im = self.image(id)?;
+        if im.width() == 0 || im.height() == 0 {
+            return None;
+        }
         let size = ZOOM_SIZES[self.zoom];
-        let loupe = ScreencopyImage::from_fn(size, size, |i, j| {
+        Some(ScreencopyImage::from_fn(size, size, |i, j| {
             let sx = (i64::from(x) + i64::from(i) - i64::from(size / 2))
                 .clamp(0, i64::from(im.width() - 1)) as u32;
             let sy = (i64::from(y) + i64::from(j) - i64::from(size / 2))
                 .clamp(0, i64::from(im.height() - 1)) as u32;
             *im.get_pixel(sx, sy)
-        });
+        }))
+    }
+
+    pub fn logical_position_for_output(
+        &self,
+        output: OutputId,
+        logical: (i32, i32),
+    ) -> Option<AnnotationPoint> {
+        let (id, x, y) = self.sample?;
+        if id != output || logical.0 <= 0 || logical.1 <= 0 {
+            return None;
+        }
+        let im = self.image(output)?;
+        if im.width() == 0 || im.height() == 0 {
+            return None;
+        }
+        Some(AnnotationPoint::new(
+            (f64::from(x) + 0.5) * f64::from(logical.0) / f64::from(im.width()),
+            (f64::from(y) + 0.5) * f64::from(logical.1) / f64::from(im.height()),
+        ))
+    }
+
+    pub fn loupe_layout(&self, output: OutputId, logical: (i32, i32)) -> Option<LoupeLayout> {
+        let center = self.logical_position_for_output(output, logical)?;
+        let radius = LOUPE_GRID_SIZE * 0.5;
+        let outer = radius + LOUPE_RIM_WIDTH;
+        let out_w = f64::from(logical.0);
+        let out_h = f64::from(logical.1);
+        let pill_w = 172.0_f64.min((out_w - 16.0).max(80.0));
+        let pill_h = 36.0;
+        let gap = 10.0;
+        let below_y = center.y + outer + gap;
+        let pill_y = if below_y + pill_h <= out_h - 8.0 {
+            below_y
+        } else {
+            (center.y - outer - gap - pill_h).max(8.0)
+        };
+        let pill_x = (center.x - pill_w * 0.5).clamp(8.0, (out_w - pill_w - 8.0).max(8.0));
+        let hint_zone_y = out_h - 52.0;
+        let hint_at_top = center.y + outer >= hint_zone_y || pill_y + pill_h >= hint_zone_y;
+        Some(LoupeLayout {
+            center,
+            radius,
+            rim_width: LOUPE_RIM_WIDTH,
+            pill: AnnotationRect {
+                x: pill_x,
+                y: pill_y,
+                width: pill_w,
+                height: pill_h,
+            },
+            hint_at_top,
+        })
+    }
+
+    pub fn handle_pointer_motion(
+        &mut self,
+        output: OutputId,
+        p: AnnotationPoint,
+        logical: (i32, i32),
+    ) -> bool {
+        let prev = self.sample;
+        self.aim(output, p, logical);
+        self.sample != prev
+    }
+
+    pub fn handle_pointer_press(
+        &mut self,
+        output: OutputId,
+        p: AnnotationPoint,
+        logical: (i32, i32),
+        right_button: bool,
+    ) -> Option<ColorPickerOutcome> {
+        if !self.is_active() {
+            return None;
+        }
+        if right_button {
+            self.cancel();
+            return Some(ColorPickerOutcome::Cancelled);
+        }
+        self.aim(output, p, logical);
+        self.confirm().map(ColorPickerOutcome::Picked)
+    }
+
+    pub fn handle_scroll(&mut self, dy: f32) -> bool {
+        if !dy.is_finite() || dy == 0.0 {
+            return false;
+        }
+        let prev = self.zoom;
+        let step = if dy < 0.0 { -1 } else { 1 };
+        self.zoom(step);
+        self.zoom != prev
+    }
+
+    pub fn handle_key(&mut self, key_name: &str, shift: bool) -> Option<ColorPickerOutcome> {
+        if !self.is_active() {
+            return None;
+        }
+        match key_name {
+            "Escape" => {
+                self.cancel();
+                Some(ColorPickerOutcome::Cancelled)
+            }
+            "Return" | "KP_Enter" | "Enter" | "space" | " " => {
+                self.confirm().map(ColorPickerOutcome::Picked)
+            }
+            "Left" | "ArrowLeft" | "h" | "H" => {
+                self.nudge(-1, 0, shift);
+                None
+            }
+            "Right" | "ArrowRight" | "l" | "L" => {
+                self.nudge(1, 0, shift);
+                None
+            }
+            "Up" | "ArrowUp" | "k" | "K" => {
+                self.nudge(0, -1, shift);
+                None
+            }
+            "Down" | "ArrowDown" | "j" | "J" => {
+                self.nudge(0, 1, shift);
+                None
+            }
+            "plus" | "equal" | "KP_Add" | "+" | "=" => {
+                self.zoom(-1);
+                None
+            }
+            "minus" | "KP_Subtract" | "-" => {
+                self.zoom(1);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn present(&self, presentation: &mut impl ColorPickerPresentation) -> Option<()> {
+        let (id, x, y) = self.sample?;
+        let loupe = self.loupe_image()?;
         presentation.update(id, (x, y), self.current_color()?, &loupe);
         Some(())
     }
+
+    pub fn paint_output(
+        &self,
+        output: OutputId,
+        logical: (i32, i32),
+        scale: f64,
+    ) -> Option<ScreencopyImage> {
+        if logical.0 <= 0 || logical.1 <= 0 || !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let scale = scale.clamp(0.1, 16.0);
+        let bg = self.image(output)?;
+        let buf_w = (f64::from(logical.0) * scale).round().max(1.0) as u32;
+        let buf_h = (f64::from(logical.1) * scale).round().max(1.0) as u32;
+        let mut image = if bg.width() == buf_w && bg.height() == buf_h {
+            bg.clone()
+        } else if bg.width() > 0 && bg.height() > 0 {
+            imageops::resize(bg, buf_w, buf_h, imageops::FilterType::Triangle)
+        } else {
+            return None;
+        };
+
+        if let (Some(layout), Some(color), Some(loupe)) = (
+            self.loupe_layout(output, logical),
+            self.current_color(),
+            self.loupe_image(),
+        ) {
+            let cx = layout.center.x * scale;
+            let cy = layout.center.y * scale;
+            let inner_r = layout.radius * scale;
+            let mid_r = (layout.radius + 1.5) * scale;
+            let outer_r = (layout.radius + layout.rim_width) * scale;
+            let border_r = outer_r + (1.5 * scale).max(1.0);
+            let cells = loupe.width();
+            let cell_logical = LOUPE_GRID_SIZE / f64::from(cells);
+            let cell_px = (LOUPE_GRID_SIZE * scale) / f64::from(cells);
+            let draw_grid = cell_logical >= GRID_MIN_CELL_SIZE;
+            let grid_half = (f64::from(cells) * cell_px) * 0.5;
+            let gx0 = cx - grid_half;
+            let gy0 = cy - grid_half;
+
+            let min_x = ((cx - border_r - 1.0).floor() as i64).clamp(0, i64::from(buf_w)) as u32;
+            let max_x = ((cx + border_r + 1.0).ceil() as i64).clamp(0, i64::from(buf_w)) as u32;
+            let min_y = ((cy - border_r - 1.0).floor() as i64).clamp(0, i64::from(buf_h)) as u32;
+            let max_y = ((cy + border_r + 1.0).ceil() as i64).clamp(0, i64::from(buf_h)) as u32;
+
+            let rim_rgba = Rgba([color.r, color.g, color.b, 255]);
+            let inner_ring_rgba = Rgba([28, 30, 36, 235]);
+            let outer_border_rgba = Rgba([20, 22, 26, 220]);
+
+            for py in min_y..max_y {
+                let dy = f64::from(py) + 0.5 - cy;
+                for px in min_x..max_x {
+                    let dx = f64::from(px) + 0.5 - cx;
+                    let dist = dx.hypot(dy);
+                    if dist > border_r + 0.5 {
+                        continue;
+                    }
+                    if dist <= inner_r {
+                        let ix = (((f64::from(px) + 0.5 - gx0) / cell_px).floor() as i64)
+                            .clamp(0, i64::from(cells - 1)) as u32;
+                        let iy = (((f64::from(py) + 0.5 - gy0) / cell_px).floor() as i64)
+                            .clamp(0, i64::from(cells - 1)) as u32;
+                        let mut sample_px = *loupe.get_pixel(ix, iy);
+                        sample_px[3] = 255;
+                        if draw_grid {
+                            let local_x = (f64::from(px) + 0.5 - gx0) - f64::from(ix) * cell_px;
+                            let local_y = (f64::from(py) + 0.5 - gy0) - f64::from(iy) * cell_px;
+                            if local_x < 1.0 || local_y < 1.0 {
+                                blend(&mut sample_px, Rgba([255, 255, 255, 48]));
+                            }
+                        }
+                        *image.get_pixel_mut(px, py) = sample_px;
+                    } else if dist <= mid_r {
+                        blend(image.get_pixel_mut(px, py), inner_ring_rgba);
+                    } else if dist <= outer_r {
+                        *image.get_pixel_mut(px, py) = rim_rgba;
+                    } else {
+                        let cov = (border_r + 0.5 - dist).clamp(0.0, 1.0);
+                        let mut c = outer_border_rgba;
+                        c[3] = (f64::from(c[3]) * cov).round() as u8;
+                        blend(image.get_pixel_mut(px, py), c);
+                    }
+                }
+            }
+
+            let center_idx = f64::from(cells / 2);
+            let center_box = AnnotationRect {
+                x: gx0 + center_idx * cell_px,
+                y: gy0 + center_idx * cell_px,
+                width: cell_px,
+                height: cell_px,
+            };
+            stroke_rect(
+                &mut image,
+                center_box,
+                (2.0 * scale).max(1.0),
+                color.contrasting_fg(),
+            );
+
+            let pill = AnnotationRect {
+                x: layout.pill.x * scale,
+                y: layout.pill.y * scale,
+                width: layout.pill.width * scale,
+                height: layout.pill.height * scale,
+            };
+            fill_rounded_rect(&mut image, pill, 10.0 * scale, rim_rgba);
+            let fg = color.contrasting_fg();
+            let hex = color.hex();
+            let rgb = color.rgb().to_ascii_uppercase();
+            let (hw, _) = measure_bitmap_text(&hex, 12.0 * scale);
+            draw_bitmap_text(
+                &mut image,
+                &hex,
+                pill.x + (pill.width - hw) * 0.5,
+                pill.y + 5.0 * scale,
+                12.0 * scale,
+                fg,
+            );
+            let (rw, _) = measure_bitmap_text(&rgb, 9.0 * scale);
+            draw_bitmap_text(
+                &mut image,
+                &rgb,
+                pill.x + (pill.width - rw) * 0.5,
+                pill.y + 20.0 * scale,
+                9.0 * scale,
+                fg,
+            );
+
+            let hint = "CLICK PICK | SCROLL ZOOM | ARROWS NUDGE | ESC CANCEL";
+            let (htw, hth) = measure_bitmap_text(hint, 10.0 * scale);
+            let hpad_x = 12.0 * scale;
+            let hpad_y = 7.0 * scale;
+            let hint_w = (htw + 2.0 * hpad_x).min(f64::from(buf_w) - 16.0 * scale);
+            let hint_h = hth + 2.0 * hpad_y;
+            let hint_y = if layout.hint_at_top {
+                12.0 * scale
+            } else {
+                (f64::from(buf_h) - hint_h - 12.0 * scale).max(12.0 * scale)
+            };
+            let hint_rect = AnnotationRect {
+                x: ((f64::from(buf_w) - hint_w) * 0.5).max(8.0 * scale),
+                y: hint_y,
+                width: hint_w.max(40.0),
+                height: hint_h,
+            };
+            fill_rounded_rect(&mut image, hint_rect, 8.0 * scale, Rgba([20, 22, 28, 220]));
+            draw_bitmap_text(
+                &mut image,
+                hint,
+                hint_rect.x + hpad_x,
+                hint_rect.y + hpad_y,
+                10.0 * scale,
+                Rgba([235, 238, 244, 255]),
+            );
+        }
+
+        Some(image)
+    }
+
     pub fn confirm(&mut self) -> Option<PickedColor> {
         let result = self.current_color();
         self.cancel();
         result
     }
+
     pub fn cancel(&mut self) {
         self.sample = None;
         self.frames.clear();

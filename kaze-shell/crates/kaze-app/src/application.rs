@@ -3,10 +3,11 @@ use std::io;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
-use kaze_ipc::IpcPollSource;
-
+use kaze_core::core::poll_source::{PollFd, PollSource};
 use kaze_core::core::timer_manager::TimerManager;
+use kaze_ipc::IpcPollSource;
 
 use crate::application_events::trigger_shell_action;
 use crate::application_ipc::ApplicationIpc;
@@ -83,7 +84,10 @@ impl Application {
 
     pub fn run(&mut self) -> io::Result<()> {
         if let Some(ipc) = self.ipc.as_ref() {
-            let mut source = IpcPollSource::new(ipc.service());
+            let mut source = HeadlessIpcPollSource {
+                inner: IpcPollSource::new(ipc.service()),
+                backends: self.backends.as_ref().map(Rc::clone),
+            };
             self.event_loop.run_with_poll_source(&mut source)
         } else {
             self.event_loop.run()
@@ -94,6 +98,47 @@ impl Application {
         self.event_loop
             .shutdown_handle()
             .store(true, Ordering::Release);
+    }
+}
+
+struct HeadlessIpcPollSource<'a> {
+    inner: IpcPollSource<'a>,
+    backends: Option<Rc<RefCell<crate::application_services::BackendServices>>>,
+}
+
+impl PollSource for HeadlessIpcPollSource<'_> {
+    fn poll_timeout_ms(&self) -> i32 {
+        let ipc_timeout = self.inner.poll_timeout_ms();
+        let notif_timeout = self
+            .backends
+            .as_ref()
+            .and_then(|backends| backends.try_borrow().ok())
+            .and_then(|services| services.notifications.next_expiry())
+            .map(|deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .max(1)
+                    .min(i32::MAX as u128) as i32
+            });
+        match (ipc_timeout, notif_timeout) {
+            (timeout, None) => timeout,
+            (timeout, Some(expiry)) if timeout < 0 => expiry,
+            (timeout, Some(expiry)) => timeout.min(expiry),
+        }
+    }
+
+    fn append_poll_fds(&mut self, fds: &mut Vec<PollFd>) {
+        self.inner.append_poll_fds(fds);
+    }
+
+    fn dispatch(&mut self, fds: &[PollFd], start: usize) {
+        if let Some(backends) = self.backends.as_ref() {
+            if let Ok(mut services) = backends.try_borrow_mut() {
+                services.notifications.expire(Instant::now());
+            }
+        }
+        self.inner.dispatch(fds, start);
     }
 }
 

@@ -2,17 +2,22 @@
 
 mod clipboard;
 mod osd_toast_cal_switcher;
+mod overview;
 mod wallpaper;
 
 pub use clipboard::{render_clipboard_parity, ClipboardEntry, ClipboardState};
 pub use osd_toast_cal_switcher::{
-    render_calendar_parity, render_osd_parity, render_switcher_parity, render_toast_parity,
-    CalendarEvent, CalendarState, LockKey, OsdKind, OsdState, PrivacyDevice, SwitcherItem,
-    SwitcherMode, SwitcherState, ToastAction, ToastState, ToastUrgency,
+    render_calendar_parity, render_osd_parity, render_osd_parity_configured,
+    render_switcher_parity, render_toast_parity, CalendarEvent, CalendarState, LockKey, OsdConfig,
+    OsdKind, OsdState, PrivacyDevice, SwitcherItem, SwitcherMode, SwitcherState, ToastAction,
+    ToastState, ToastUrgency,
+};
+pub use overview::{
+    render_overview_parity, OverviewState, OverviewWindowCard, OverviewWorkspaceCard,
 };
 pub use wallpaper::{render_wallpaper_parity, WallpaperState, WallpaperTile};
 
-use kaze_render::core::styles::{ColorF, Radii, ShadowStyle};
+use kaze_render::core::styles::{ColorF, Radii, RectCutout, ShadowStyle};
 use kaze_render::scene::graph::TextAlign;
 use kaze_render::{with_exact_text, PaintScene, Scene};
 use kaze_ui::kit_controls::{
@@ -20,7 +25,8 @@ use kaze_ui::kit_controls::{
     TextInputStyle,
 };
 use kaze_ui::kit_layout::{
-    ColorSpec, OverlayScrollbar, PopupChrome, RuntimeStyle, ScrollState, Style,
+    ColorSpec, OverlayScrollbar, PopupChrome, RuntimeStyle, ScrollState, ScrollbarGeometry, Style,
+    UiPaintBuilder,
 };
 use kaze_ui::{Axis, ColorRole, HitRegion, Palette, Point, Rect, Size};
 
@@ -49,6 +55,23 @@ impl Default for ExtraStyle {
             shadow: ShadowStyle::default(),
         }
     }
+}
+
+pub fn vertical_scrollbar_geometry(
+    viewport: Rect,
+    content_extent: f32,
+    offset: f32,
+    rtl: bool,
+    scale: f32,
+    expanded: bool,
+    reduced_motion: bool,
+) -> Option<ScrollbarGeometry> {
+    let mut bar = OverlayScrollbar::default();
+    bar.set_hovered(expanded, reduced_motion);
+    if !reduced_motion {
+        let _ = bar.tick(Style::ANIM_NORMAL as f32);
+    }
+    bar.track_and_thumb_rects(viewport, content_extent, offset, Axis::Vertical, rtl, scale)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -133,19 +156,36 @@ impl Draw<'_> {
         );
     }
 
-    fn search(
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_state(
         self,
         canvas: &mut ControlCanvas<'_>,
         bounds: Rect,
+        text_input: Option<&TextInput>,
         query: &str,
+        cursor: Option<usize>,
         placeholder: &str,
         autofocus: bool,
         clear_button: bool,
+        now_ms: u64,
     ) {
-        let mut input = TextInput::new(query);
+        let mut input = text_input.cloned().unwrap_or_else(|| {
+            let mut ti = TextInput::new(query);
+            if let Some(pos) = cursor {
+                let mut at = pos.min(query.len());
+                while at > 0 && !query.is_char_boundary(at) {
+                    at -= 1;
+                }
+                ti.set_selection(at, at);
+            }
+            ti
+        });
         input.placeholder = placeholder.to_owned();
         let mut state = self.input.control("filter");
         state.focused |= autofocus && self.input.focused.is_none();
+        if state.focused && !input.focused() {
+            input.focus(true, now_ms);
+        }
         input.draw(
             canvas,
             "filter",
@@ -158,7 +198,7 @@ impl Draw<'_> {
                 ..TextInputStyle::default()
             },
             state,
-            1200,
+            now_ms,
         );
     }
 
@@ -176,17 +216,17 @@ impl Draw<'_> {
         scroll.set_offset(offset);
         canvas.clipped(bounds, 0.0, |canvas| {
             draw(canvas, scroll.offset());
+            let track_id = format!("{id}:track");
+            let active = self.input.hovered == Some(id)
+                || self.input.pressed == Some(id)
+                || self.input.hovered == Some(track_id.as_str());
             let mut bar = OverlayScrollbar::default();
-            bar.set_hovered(self.input.hovered == Some(id), true);
-            let x = if canvas.rtl {
-                bounds.x
-            } else {
-                right(bounds) - self.px(Style::SCROLLBAR_WIDTH)
-            };
-            if let Some(bar) = bar.geometry(
-                &scroll,
+            bar.set_hovered(active, true);
+            if let Some(bar) = bar.track_and_thumb_rects(
+                bounds,
+                extent,
+                scroll.offset(),
                 Axis::Vertical,
-                Point { x, y: bounds.y },
                 canvas.rtl,
                 self.px(1.0),
             ) {
@@ -200,6 +240,7 @@ impl Draw<'_> {
                     bar.radius,
                     ColorSpec::SCROLLBAR_THUMB.resolve(canvas.palette.0),
                 );
+                canvas.hit(&track_id, bar.track_hit, self.input.control(&track_id));
                 canvas.hit(id, bar.thumb_hit, self.input.control(id));
             }
         });
@@ -216,7 +257,6 @@ fn render_surface(
     let mut hits = Vec::new();
     let scale = positive(style.buffer_scale);
     let theme = ControlTheme {
-        preset: style.runtime.preset,
         button_borders: style.runtime.button_borders,
         card_borders: style.runtime.card_borders,
         input_borders: style.runtime.input_borders,
@@ -270,10 +310,19 @@ fn render_popup(
                 .theme
                 .radius(frame.radius)
                 .min(bounds.height.min(bounds.width) * 0.5);
-            let fill = canvas
-                .color(ColorRole::Surface)
-                .multiply_alpha(frame.opacity);
-            canvas.kds_surface_frame(bounds, radius, fill, frame.border.is_some());
+            if popup.bleed().left > 0 {
+                shadow(canvas, style, bounds, radius, frame.opacity);
+            }
+            canvas.frame(
+                bounds,
+                Radii::uniform(radius),
+                canvas
+                    .color(ColorRole::Surface)
+                    .multiply_alpha(frame.opacity),
+                frame
+                    .border
+                    .map(|(role, width)| (canvas.color(role), width)),
+            );
             canvas.clipped(bounds, radius, |canvas| draw(canvas, bounds));
         },
     )
@@ -288,6 +337,27 @@ fn panel_frame(style: &ExtraStyle) -> PopupFrame {
             Style::BORDER_WIDTH * positive(style.ui_scale),
         )),
     }
+}
+
+fn shadow(
+    canvas: &mut ControlCanvas<'_>,
+    style: &ExtraStyle,
+    bounds: Rect,
+    radius: f32,
+    opacity: f32,
+) {
+    let mut builder = UiPaintBuilder::new(canvas.palette.0, &style.runtime);
+    builder.surface_shadow(
+        RectCutout {
+            rect: kaze_render::Rect::new(bounds.x, bounds.y, bounds.width, bounds.height),
+            radii: Radii::uniform(radius),
+            ..RectCutout::default()
+        },
+        style.shadow,
+        opacity,
+        None,
+    );
+    canvas.ops.extend(builder.finish().0);
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {

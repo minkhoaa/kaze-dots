@@ -25,6 +25,7 @@ pub enum Error {
 pub enum ConversationEvent {
     Prompt { text: String, echo: bool },
     Message { text: String, error: bool },
+    Completed { authorized: bool },
 }
 
 pub enum UserResponse {
@@ -41,7 +42,8 @@ pub struct AuthenticationRequest {
     pub message: String,
     pub icon: String,
     pub users: Vec<u32>,
-    pub response: oneshot::Sender<UserResponse>,
+    pub response: mpsc::Sender<UserResponse>,
+    pub closed: oneshot::Receiver<bool>,
 }
 
 type Pending = Arc<Mutex<Option<(String, watch::Sender<bool>)>>>;
@@ -69,40 +71,66 @@ impl Interface {
     async fn authenticate(
         &self,
         request: AuthenticationRequest,
-        response: oneshot::Receiver<UserResponse>,
+        mut response: mpsc::Receiver<UserResponse>,
         cookie: String,
     ) -> Result<(), Error> {
         let users = request.users.clone();
         self.requests
             .try_send(request)
             .map_err(|_| Error::Failed("Authentication UI unavailable".into()))?;
-        let UserResponse::Authenticate {
-            uid,
-            events,
-            mut answers,
-        } = response
-            .await
-            .map_err(|_| Error::Cancelled("No authentication response".into()))?
-        else {
-            return Err(Error::Cancelled("User canceled authentication".into()));
-        };
-        if !users.contains(&uid) {
-            return Err(Error::NotAuthorized(
-                "Identity was not offered by polkit".into(),
-            ));
-        }
-        let mut conversation = Conversation::start(uid, cookie)
-            .ok_or_else(|| Error::Failed("Polkit authentication library unavailable".into()))?;
         loop {
-            tokio::select! {
-                result = &mut conversation.completed => return if result == Ok(true) { Ok(()) } else { Err(Error::Failed("Authentication failed".into())) },
-                Some(event) = conversation.events.recv() => {
-                    events.try_send(event).map_err(|_| Error::Cancelled("Authentication UI unavailable".into()))?;
-                },
-                answer = answers.recv() => {
-                    let answer = answer.ok_or_else(|| Error::Cancelled("Authentication UI closed".into()))?;
-                    if !conversation.respond(answer) { return Err(Error::Failed("Authentication session ended".into())); }
+            let Some(user_response) = response.recv().await else {
+                return Err(Error::Cancelled("No authentication response".into()));
+            };
+            let UserResponse::Authenticate {
+                uid,
+                events,
+                mut answers,
+            } = user_response
+            else {
+                return Err(Error::Cancelled("User canceled authentication".into()));
+            };
+            if !users.contains(&uid) {
+                let _ = events.try_send(ConversationEvent::Message {
+                    text: "Identity was not offered by polkit".into(),
+                    error: true,
+                });
+                let _ = events.try_send(ConversationEvent::Completed { authorized: false });
+                continue;
+            }
+            let Some(mut conversation) = Conversation::start(uid, cookie.clone()) else {
+                let _ = events.try_send(ConversationEvent::Message {
+                    text: "Polkit authentication library unavailable".into(),
+                    error: true,
+                });
+                let _ = events.try_send(ConversationEvent::Completed { authorized: false });
+                return Err(Error::Failed(
+                    "Polkit authentication library unavailable".into(),
+                ));
+            };
+            let attempt = loop {
+                tokio::select! {
+                    result = &mut conversation.completed => break result == Ok(true),
+                    Some(event) = conversation.events.recv() => {
+                        if events.try_send(event).is_err() {
+                            return Err(Error::Cancelled("Authentication UI unavailable".into()));
+                        }
+                    },
+                    answer = answers.recv() => {
+                        let Some(answer) = answer else {
+                            return Err(Error::Cancelled("Authentication UI closed".into()));
+                        };
+                        if !conversation.respond(answer) {
+                            break false;
+                        }
+                    }
                 }
+            };
+            let _ = events.try_send(ConversationEvent::Completed {
+                authorized: attempt,
+            });
+            if attempt {
+                return Ok(());
             }
         }
     }
@@ -129,6 +157,11 @@ impl Interface {
             .collect();
         users.sort_unstable();
         users.dedup();
+        let euid = unsafe { libc::geteuid() };
+        if let Some(pos) = users.iter().position(|&u| u == euid) {
+            let current = users.remove(pos);
+            users.insert(0, current);
+        }
         if users.is_empty() {
             return Err(Error::Failed("No supported polkit identities".into()));
         }
@@ -141,19 +174,22 @@ impl Interface {
         let (cancel, mut cancelled) = watch::channel(false);
         *pending = Some((cookie.clone(), cancel));
         drop(pending);
-        let (response, answered) = oneshot::channel();
+        let (response, answered) = mpsc::channel(4);
+        let (closed_tx, closed) = oneshot::channel();
         let request = AuthenticationRequest {
             action: action_id,
             message,
             icon: icon_name,
             users,
             response,
+            closed,
         };
         let result = tokio::select! {
             biased;
             _ = cancelled.changed() => Err(Error::Cancelled("Authentication canceled".into())),
             result = tokio::time::timeout(Duration::from_secs(240), self.authenticate(request, answered, cookie)) => result.map_err(|_| Error::Cancelled("Authentication timed out".into())).and_then(|result| result),
         };
+        let _ = closed_tx.send(result.is_ok());
         *self.pending.lock().await = None;
         result
     }

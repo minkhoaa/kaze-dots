@@ -123,8 +123,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             local sh_out, sh_ok = read_all(env .. " sh " .. installer .. " --profile minimal --style floating-islands --dry-run 2>&1")
             assert_true(sh_ok, "sh scripts/install.sh --dry-run should succeed: " .. sh_out)
             assert_contains(sh_out, "Kaze profile: minimal")
-            assert_contains(sh_out, "Kaze style: swiss")
-            assert_contains(sh_out, "preset=swiss")
+            assert_contains(sh_out, "Kaze style: corner-hud")
+            assert_contains(sh_out, "style=corner-hud")
             local _, bad_style_ok = read_all(env .. " " .. installer .. " --style bogus --dry-run 2>&1")
             assert_true(not bad_style_ok)
         end)
@@ -144,7 +144,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             local user_zsh = cfg .. "/zsh/user.zsh"
             local zprof_local = cfg .. "/zsh/zprofile.local"
             local prof_file = cfg .. "/kaze/profile"
-            local layout_state_file = tmp .. "/state/kaze/layout-state.toml"
+            local style_file = cfg .. "/kaze/style"
+            local hypr_style_file = cfg .. "/hypr/kaze-style.lua"
+            local gtk_style_file = cfg .. "/gtk-3.0/kaze-style.css"
             fs.write_atomic(user_lua, "return { browser = 'firefox' } -- user marker\n")
             fs.write_atomic(user_zsh, "# user zsh marker\n")
             fs.write_atomic(zprof_local, "# user zprofile marker\n")
@@ -190,7 +192,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 assert_true(os.execute("[ -L " .. q(link_path) .. " ] && [ -e " .. q(link_path) .. " ]"), "expected symlink: " .. link_path)
             end
             assert_eq(fs.read_file(prof_file), "full\n")
-            assert_contains(assert(fs.read_file(layout_state_file)), 'preset = "island"\n')
+            assert_eq(fs.read_file(style_file), "dynamic-island\n")
+            assert_contains(assert(fs.read_file(hypr_style_file)), "rounding = 12")
+            assert_contains(assert(fs.read_file(gtk_style_file)), "border-radius: 8px;")
             assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), 'builtin = "Kanagawa"\n')
             assert_true(not fs.file_exists(cfg .. "/noctalia/config.toml"), "must not seed noctalia/config.toml")
 
@@ -223,26 +227,32 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 home .. "/.local/bin/kaze-project",
                 home .. "/.local/bin/kaze-style",
                 prof_file,
-                layout_state_file,
+                style_file,
+                hypr_style_file,
+                gtk_style_file,
                 cfg .. "/kaze/last-backup",
             }) do
                 assert_true(os.execute("[ ! -e " .. q(gone) .. " ] && [ ! -L " .. q(gone) .. " ]"), "rollback must remove " .. gone)
             end
 
-            -- Non-default --style installs active preset + rollback restores pre-existing layout-state.toml
-            fs.write_atomic(layout_state_file, 'preset = "zentui"\n')
-            local st_out, st_ok = read_all(env .. " " .. installer .. " --profile full --style dynamic-island --skip-packages --yes 2>&1")
-            assert_true(st_ok, "install.sh --style dynamic-island failed: " .. st_out)
-            assert_contains(assert(fs.read_file(layout_state_file)), 'preset = "island"\n')
+            fs.write_atomic(style_file, "omarchy-rail\n")
+            local st_out, st_ok = read_all(env .. " " .. installer .. " --profile full --style glass-studio --skip-packages --yes 2>&1")
+            assert_true(st_ok, "install.sh --style glass-studio failed: " .. st_out)
+            assert_eq(fs.read_file(style_file), "glass-studio\n")
+            assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), "enabled = true\n")
 
             local doc = q(repo_dir .. "/bin/kaze-doctor")
             local diff_dyn, diff_dyn_ok = read_all(env .. " " .. doc .. " --diff --template " .. q(repo_dir .. "/config/kaze-shell/config.toml") .. " 2>&1")
-            assert_true(diff_dyn_ok, "kaze-doctor --diff failed on island: " .. diff_dyn)
+            assert_true(diff_dyn_ok, "kaze-doctor --diff failed on glass-studio: " .. diff_dyn)
             assert_contains(diff_dyn, "Status: up to date")
 
-            for _, preset_id in ipairs({ "island", "zentui", "swiss", "ghost" }) do
+            for _, preset_id in ipairs({
+                "omarchy-rail", "swiss-grid", "corner-hud", "ghost-zero",
+                "dynamic-island", "hardware-notch", "glass-studio", "floating-rail",
+                "tui-hacker", "retro-90s", "cinema-frame",
+            }) do
                 local st_res = read_all(env .. " KAZE_DOTS_DIR=" .. q(repo_dir) .. " " .. q(home .. "/.local/bin/kaze-style") .. " --no-reload " .. preset_id .. " 2>&1")
-                assert_contains(st_res, "Applied layout '" .. preset_id .. "'")
+                assert_contains(st_res, "Applied style '" .. preset_id .. "'")
                 local d_out, d_ok = read_all(env .. " " .. doc .. " --diff --template " .. q(repo_dir .. "/config/kaze-shell/config.toml") .. " 2>&1")
                 assert_true(d_ok, "kaze-doctor --diff failed on " .. preset_id .. ": " .. d_out)
                 assert_contains(d_out, "Status: up to date", "0 drift for preset " .. preset_id)
@@ -250,7 +260,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
             local rb2_dir = assert(fs.read_file(cfg .. "/kaze/last-backup")):gsub("\n$", "")
             assert(read_all(env .. " " .. q(rb2_dir .. "/rollback.sh") .. " --yes 2>&1"))
-            assert_eq(fs.read_file(layout_state_file), 'preset = "zentui"\n')
+            assert_eq(fs.read_file(style_file), "omarchy-rail\n")
         end)
         rm_rf(tmp)
         if not ok_test then error(err_test, 0) end
@@ -2245,6 +2255,68 @@ exit 0
         end)
         rm_rf(tmp)
         if not ok_test then error(err_test, 0) end
+    end)
+
+    test("phase3: clamshell lid planner, EDID signature, layout validation, and project snapshots", function()
+        local display = require("kaze.display")
+        local hypr_user = require("kaze.hypr_user")
+        local projects = require("kaze.projects")
+
+        local dual = {
+            { name = "eDP-1", description = "BOE Panel 14", width = 1920, height = 1080, scale = 1, disabled = false },
+            { name = "DP-1", description = "Dell U2723QE", width = 3840, height = 2160, scale = 1.5, disabled = false },
+        }
+        local sig = display.edid_signature(dual)
+        assert_eq(sig, "desc:BOE Panel 14|desc:Dell U2723QE")
+
+        local ws = {
+            { id = 1, monitor = "eDP-1" },
+            { id = 2, monitor = "DP-1" },
+        }
+        local lid_dual = display.plan_lid_closed(dual, ws)
+        assert_eq(lid_dual.action, "clamshell")
+        assert_eq(#lid_dual.move_workspaces, 1)
+        assert_eq(lid_dual.move_workspaces[1].workspace, 1)
+        assert_eq(lid_dual.move_workspaces[1].target_monitor, "DP-1")
+        assert_contains(lid_dual.eval_cmds[1], 'output = "eDP-1"')
+        assert_contains(lid_dual.eval_cmds[1], "disabled = true")
+
+        local solo = {
+            { name = "eDP-1", description = "BOE Panel 14", width = 1920, height = 1080, scale = 1, disabled = false },
+        }
+        local lid_solo = display.plan_lid_closed(solo, ws)
+        assert_eq(lid_solo.action, "lock_only")
+        assert_eq(#lid_solo.eval_cmds, 0)
+
+        local open_plan = display.plan_lid_opened(dual, { mode = "extend-right" })
+        assert_eq(open_plan.action, "restore_profile")
+        assert_eq(open_plan.mode, "extend-right")
+
+        assert_eq(hypr_user.visual_config({ layout = "scrolling" }).general.layout, "scrolling")
+        assert_eq(hypr_user.visual_config({ layout = "monocle" }).general.layout, "monocle")
+        assert_eq(hypr_user.visual_config({ layout = "invalid" }).general.layout, "dwindle")
+
+        assert_eq(projects.workspace_name("/home/user/Projects/kaze-dots"), "name:kaze-dots")
+        assert_true(projects.find_existing_workspace('[{"name":"kaze-dots"}]', "name:kaze-dots"))
+        assert_true(not projects.find_existing_workspace('[{"name":"other"}]', "name:kaze-dots"))
+
+        local tmp = make_tmp_dir()
+        local ok_snap, err_snap = pcall(function()
+            local snap_path = tmp .. "/snap.json"
+            local ok, saved = projects.save_snapshot(
+                '[{"mapped":true,"class":"foot","title":"nvim","workspace":{"name":"kaze-dots"}}]',
+                { snapshot_path = snap_path }
+            )
+            assert_true(ok)
+            assert_eq(saved, snap_path)
+            local loaded, lerr = projects.load_snapshot({ snapshot_path = snap_path })
+            assert_eq(lerr, nil)
+            assert_eq(#loaded.windows, 1)
+            assert_eq(loaded.windows[1].workspace, "kaze-dots")
+            assert_eq(loaded.windows[1].class, "foot")
+        end)
+        rm_rf(tmp)
+        if not ok_snap then error(err_snap, 0) end
     end)
 end
 

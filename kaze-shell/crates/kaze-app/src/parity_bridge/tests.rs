@@ -1,5 +1,4 @@
 use kaze_render::core::styles::FillStyle;
-use kaze_render::PaintOp;
 use kaze_ui::kit_controls::ControlPalette;
 use kaze_ui::Rect;
 
@@ -62,7 +61,7 @@ fn oracle_surface_geometry() {
     let style = ThemeStyle::dark_default();
     assert_oracle_position(
         render_launcher_panel_parity(&config, &style, BAR, &LauncherRenderState::default(), &[]),
-        (680, 54, 560, 500),
+        (666, 40, 588, 530),
     );
     assert_oracle_position(
         render_control_center_panel_parity(
@@ -72,19 +71,19 @@ fn oracle_surface_geometry() {
             &ControlCenterRenderState::default(),
             ControlCenterMetadata::default(),
         ),
-        (660, 54, 600, 560),
+        (691, 40, 538, 550),
     );
     assert_oracle_position(
         render_clipboard_panel_parity(&config, &style, 1080, &ClipboardState::default()),
-        (600, 260, 720, 560),
+        (586, 246, 748, 590),
     );
     assert_oracle_position(
         render_wallpaper_panel_parity(&config, &style, BAR, &WallpaperState::default()),
-        (470, 54, 980, 700),
+        (456, 40, 1008, 730),
     );
     assert_oracle_position(
         render_session_panel_parity(&config, &style, BAR, &SessionPanelState::default()),
-        (542, 54, 836, 140),
+        (528, 40, 864, 170),
     );
     assert_oracle_position(
         render_settings_panel_parity(&config, &style, 1080, &SettingsParity::default()),
@@ -101,7 +100,7 @@ fn detached_shadow_visibility_does_not_change_layout() {
     assert!(!has_shadow(&without_shadow));
     config.shell.panel.shadow = true;
     let with_shadow = render_launcher_panel_parity(&config, &style, BAR, &state, &[]);
-    assert!(!has_shadow(&with_shadow));
+    assert!(has_shadow(&with_shadow));
     assert_eq!(
         (
             without_shadow.width,
@@ -161,10 +160,10 @@ fn control_center_preserves_live_tab_and_hidden_tabs() {
     assert_eq!(
         volume.rect,
         Rect {
-            x: 100.0,
-            y: 114.0,
-            width: 142.0,
-            height: 36.0,
+            x: 110.0,
+            y: 128.0,
+            width: 100.0,
+            height: 38.0,
         },
     );
 }
@@ -193,7 +192,7 @@ fn remaining_adapters_preserve_scene_extents() {
     let config = oracle_config();
     let style = ThemeStyle::dark_default();
     let calendar = render_calendar_panel_parity(&config, &style, BAR, &CalendarState::default());
-    assert_eq!(calendar.margins, (54, 0, 0, 0));
+    assert_eq!(calendar.margins, (40, 0, 0, 0));
     assert!(!calendar.hits.is_empty());
     let switcher = render_switcher_panel_parity(&config, &style, &SwitcherState::default());
     assert_eq!((switcher.width, switcher.height), (1920, 1080));

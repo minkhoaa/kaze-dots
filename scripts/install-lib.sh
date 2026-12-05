@@ -455,15 +455,6 @@ kaze_detect_existing_dm() {
     fi
 }
 
-kaze_style_to_shell_preset() {
-    case "${1:-island}" in
-        zentui|omarchy|omarchy-rail|rail|brutalist|tui-hacker|tui|hacker|floating-rail) printf 'zentui\n' ;;
-        swiss|swiss-grid|notion|retro-90s|retro|win95|pixel|cinema-frame|cinema|corner-hud|floating-islands) printf 'swiss\n' ;;
-        ghost|ghost-zero|zero-bar) printf 'ghost\n' ;;
-        island|dynamic-island|hardware-notch|glass-studio|concave-notch|glass|macos|*) printf 'island\n' ;;
-    esac
-}
-
 kaze_shell_needs_build() {
     local repo_dir="$1"
     local force_rebuild="${2:-false}"

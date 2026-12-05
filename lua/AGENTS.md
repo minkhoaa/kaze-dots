@@ -5,8 +5,12 @@
 - Use stock Lua and the standard library. Keep [CLI entry points](../bin/) usable both from the checkout
   and from an installed link or copy: resolve sibling modules, then fall back to the XDG data directory.
 - Keep the [display planner](kaze/display.lua) and [system/network tuner](kaze/tune.lua) free of I/O. Pass snapshots and prior state;
-  return a plan. Run compositor queries, locks, notifications and writes in [kaze-display](../bin/kaze-display),
+  return a plan (including clamshell `--lid-closed`/`--lid-opened` evacuation + sole-display lock guard and per-EDID topology signatures).
+  Run compositor queries, locks, notifications, scale/DPI (`xrdb -merge`) sync and profile writes in [kaze-display](../bin/kaze-display),
   and hardware/network probing plus transactional sysctl/udev/NM commits in [kaze-tune](../bin/kaze-tune).
+- Keep [projects.lua](kaze/projects.lua) pure and idempotent: focus existing `name:<repo>` workspaces unless `--new` is passed,
+  support `shell|nvim|split|tabbed` modes and `--snapshot-save`/`--snapshot-restore`, and keep [kaze-keys](../bin/kaze-keys)
+  executable inside live Hyprland sessions (`--exec`, `--print`, `--copy`).
 - Keep [mirror ranking](kaze/mirror.lua) and [kaze-mirror](../bin/kaze-mirror) free of hardcoded probe caps,
   fixed egress IPs or static `ParallelDownloads` grids: scale stream counts, byte caps, canonical workloads and
   benchmark candidates from measured link throughput, CPU cores and available storage space.

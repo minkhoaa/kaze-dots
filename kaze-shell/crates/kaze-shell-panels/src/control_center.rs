@@ -139,10 +139,49 @@ pub struct ControlCenter {
     pub weather_desc: String,
     pub date_text: String,
     pub dragging_slider: Option<&'static str>,
+    pub focused_hit: Option<String>,
 }
 impl ControlCenter {
     pub fn select_tab(&mut self, tab: ControlCenterTab) {
         self.active_tab = tab;
+        self.focused_hit = None;
+    }
+
+    pub fn is_roving_target(id: &str) -> bool {
+        !id.ends_with("-scrollbar") && !id.ends_with(":track") && id != "wallpaper"
+    }
+
+    pub fn roving_focus_step(
+        hits: &[kaze_ui::HitRegion],
+        current: Option<&str>,
+        forward: bool,
+    ) -> Option<String> {
+        let mut targets: Vec<&str> = Vec::new();
+        for hit in hits {
+            if Self::is_roving_target(&hit.id) && !targets.contains(&hit.id.as_str()) {
+                targets.push(hit.id.as_str());
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        let next_idx = match current.and_then(|id| targets.iter().position(|c| *c == id)) {
+            Some(idx) if forward => (idx + 1) % targets.len(),
+            Some(idx) => idx.checked_sub(1).unwrap_or(targets.len() - 1),
+            None if forward => 0,
+            None => targets.len() - 1,
+        };
+        Some(targets[next_idx].to_owned())
+    }
+
+    pub fn set_volume_with_overdrive(
+        &mut self,
+        value: f32,
+        overdrive: bool,
+    ) -> ControlCenterAction {
+        let max = if overdrive { 1.5 } else { 1.0 };
+        self.volume = value.clamp(0.0, max);
+        ControlCenterAction::Volume(self.volume)
     }
 
     pub fn toggle(&mut self, toggle: QuickToggle) -> ControlCenterAction {
@@ -1056,5 +1095,42 @@ mod tests {
             center.click(30.0, 90.0, bounds()),
             Some(ControlCenterAction::SwitchTab(ControlCenterTab::Home))
         );
+    }
+
+    #[test]
+    fn roving_focus_and_overdrive_clamp_work() {
+        let mut center = ControlCenter::default();
+        assert_eq!(
+            center.set_volume_with_overdrive(1.35, true),
+            ControlCenterAction::Volume(1.35)
+        );
+        assert_eq!(
+            center.set_volume_with_overdrive(1.35, false),
+            ControlCenterAction::Volume(1.0)
+        );
+        let hits = vec![
+            kaze_ui::HitRegion {
+                id: "wallpaper".into(),
+                rect: Rect::default(),
+            },
+            kaze_ui::HitRegion {
+                id: "toggle:0".into(),
+                rect: Rect::default(),
+            },
+            kaze_ui::HitRegion {
+                id: "cc-scrollbar".into(),
+                rect: Rect::default(),
+            },
+            kaze_ui::HitRegion {
+                id: "toggle:1".into(),
+                rect: Rect::default(),
+            },
+        ];
+        let first = ControlCenter::roving_focus_step(&hits, None, true);
+        assert_eq!(first.as_deref(), Some("toggle:0"));
+        let second = ControlCenter::roving_focus_step(&hits, first.as_deref(), true);
+        assert_eq!(second.as_deref(), Some("toggle:1"));
+        let wrapped = ControlCenter::roving_focus_step(&hits, first.as_deref(), false);
+        assert_eq!(wrapped.as_deref(), Some("toggle:1"));
     }
 }

@@ -1,9 +1,11 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use kaze_compositors::compositor_platform::{Activation, Platform};
 use kaze_compositors::workspace_alert_service::WorkspaceAlerts;
 use kaze_shell_bar::bar::Workspace;
 use serde_json::{json, Value};
@@ -37,10 +39,19 @@ enum EventStream {
 pub struct LiveCompositor {
     kind: CompositorKind,
     event_stream: Option<EventStream>,
+    platform: Option<Platform>,
     alerts: WorkspaceAlertService,
     workspaces: Vec<Workspace>,
+    workspace_outputs: HashMap<i32, String>,
+    focused_output: String,
+    fullscreen_active: bool,
+    active_submap: String,
+    active_layout: String,
     active_window_title: String,
     windows: Vec<LiveWindow>,
+    minimized_ids: HashSet<String>,
+    last_reconnect_attempt: Option<Instant>,
+    reconnect_backoff_secs: u64,
 }
 
 impl Default for LiveCompositor {
@@ -61,13 +72,27 @@ impl LiveCompositor {
             CompositorKind::Unknown
         };
         let event_stream = connect_event_stream(&kind);
+        let platform = if kind == CompositorKind::Unknown {
+            Platform::from_env().ok()
+        } else {
+            None
+        };
         let mut compositor = Self {
             kind,
             event_stream,
+            platform,
             alerts: WorkspaceAlertService::default(),
             workspaces: Vec::new(),
+            workspace_outputs: HashMap::new(),
+            focused_output: String::new(),
+            fullscreen_active: false,
+            active_submap: String::new(),
+            active_layout: String::new(),
             active_window_title: String::new(),
             windows: Vec::new(),
+            minimized_ids: HashSet::new(),
+            last_reconnect_attempt: None,
+            reconnect_backoff_secs: 1,
         };
         compositor.refresh();
         compositor
@@ -78,73 +103,359 @@ impl LiveCompositor {
     }
 
     pub fn event_fd(&self) -> Option<RawFd> {
-        match self.event_stream.as_ref()? {
-            EventStream::Hyprland(stream) if !stream.is_closed() => Some(stream.raw_fd()),
-            EventStream::Unix(stream, _, false) => Some(stream.as_raw_fd()),
-            _ => None,
+        if let Some(stream) = self.event_stream.as_ref() {
+            return match stream {
+                EventStream::Hyprland(stream) if !stream.is_closed() => Some(stream.raw_fd()),
+                EventStream::Unix(stream, _, false) => Some(stream.as_raw_fd()),
+                _ => None,
+            };
+        }
+        self.platform
+            .as_ref()
+            .and_then(|p| p.poll_sources().next().map(|(fd, _)| fd.as_raw_fd()))
+    }
+
+    pub fn maybe_reconnect(&mut self, now: Instant) -> bool {
+        if self.kind == CompositorKind::Unknown || self.event_fd().is_some() {
+            return false;
+        }
+        if let Some(last) = self.last_reconnect_attempt {
+            if now.saturating_duration_since(last)
+                < Duration::from_secs(self.reconnect_backoff_secs)
+            {
+                return false;
+            }
+        }
+        self.last_reconnect_attempt = Some(now);
+        if let Some(stream) = connect_event_stream(&self.kind) {
+            self.event_stream = Some(stream);
+            self.reconnect_backoff_secs = 1;
+            self.refresh();
+            true
+        } else {
+            self.reconnect_backoff_secs = (self.reconnect_backoff_secs * 2).min(15);
+            false
+        }
+    }
+
+    pub fn focused_output(&self) -> Option<&str> {
+        (!self.focused_output.is_empty()).then_some(self.focused_output.as_str())
+    }
+
+    pub fn active_layout(&self) -> Option<&str> {
+        (!self.active_layout.is_empty()).then_some(self.active_layout.as_str())
+    }
+
+    pub fn fullscreen_active(&self) -> bool {
+        self.fullscreen_active
+    }
+
+    pub fn active_submap(&self) -> &str {
+        &self.active_submap
+    }
+
+    pub fn cycle_keyboard_layout(&self) -> Result<(), String> {
+        match self.kind {
+            CompositorKind::Hyprland => {
+                let _ = std::process::Command::new("hyprctl")
+                    .args(["switchxkblayout", "all", "next"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                Ok(())
+            }
+            CompositorKind::Niri => {
+                niri_command(&json!({"Action": {"SwitchLayout": {"layout": "Next"}}}))
+            }
+            CompositorKind::Sway => sway_command("input type:keyboard xkb_switch_layout next"),
+            CompositorKind::Unknown => {
+                let Some(platform) = self.platform.as_ref() else {
+                    return Err("compositor unavailable".to_owned());
+                };
+                let mut req = platform.cycle_layout().map_err(|e| e.to_string())?;
+                finish_platform_request(&mut req)
+            }
         }
     }
 
     pub fn dispatch_events(&mut self) -> bool {
-        let relevant = match self.event_stream.as_mut() {
-            Some(EventStream::Hyprland(stream)) => stream.drain_events().into_iter().any(|event| {
-                matches!(
-                    event,
-                    HyprlandEvent::WorkspaceChanged(_)
+        let mut need_refresh = false;
+        let mut state_changed = false;
+        let mut disconnected = false;
+        if let Some(platform) = self.platform.as_mut() {
+            let fds: Vec<libc::pollfd> = platform
+                .poll_sources()
+                .map(|(fd, events)| libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events,
+                    revents: events,
+                })
+                .collect();
+            let changes = platform.dispatch(&fds, Instant::now());
+            if !changes.is_empty() {
+                let _ = self.refresh();
+                return true;
+            }
+        }
+        match self.event_stream.as_mut() {
+            Some(EventStream::Hyprland(stream)) => {
+                for event in stream.drain_events() {
+                    match event {
+                        HyprlandEvent::WorkspaceChanged(_)
                         | HyprlandEvent::ActiveWindowChanged(_, _)
-                        | HyprlandEvent::MonitorChanged(_, _)
-                        | HyprlandEvent::Urgent(_)
-                )
-            }),
+                        | HyprlandEvent::WindowEvent
+                        | HyprlandEvent::MonitorsChanged
+                        | HyprlandEvent::ConfigReloaded => {
+                            need_refresh = true;
+                        }
+                        HyprlandEvent::Urgent(addr) => {
+                            if !addr.is_empty() {
+                                if let Some(win) = self.windows.iter().find(|w| w.id == addr) {
+                                    if self.alerts.add(&win.workspace) {
+                                        state_changed = true;
+                                    }
+                                }
+                            }
+                            need_refresh = true;
+                        }
+                        HyprlandEvent::MonitorChanged(monitor, _) => {
+                            if !monitor.is_empty() && self.focused_output != monitor {
+                                self.focused_output = monitor;
+                                state_changed = true;
+                            }
+                            need_refresh = true;
+                        }
+                        HyprlandEvent::FullscreenChanged(fs) => {
+                            if self.fullscreen_active != fs {
+                                self.fullscreen_active = fs;
+                                state_changed = true;
+                            }
+                        }
+                        HyprlandEvent::SubmapChanged(sub) => {
+                            if self.active_submap != sub {
+                                self.active_submap = sub;
+                                state_changed = true;
+                            }
+                        }
+                        HyprlandEvent::ActiveLayoutChanged(layout) => {
+                            if self.active_layout != layout {
+                                self.active_layout = layout;
+                                state_changed = true;
+                            }
+                        }
+                    }
+                }
+                if stream.is_closed() {
+                    disconnected = true;
+                }
+            }
             Some(EventStream::Unix(stream, pending, closed)) => {
                 let mut buffer = [0; 8192];
-                let mut received = false;
                 loop {
                     match stream.read(&mut buffer) {
                         Ok(0) => {
                             *closed = true;
+                            disconnected = true;
                             break;
                         }
                         Ok(count) => {
-                            received = true;
                             pending.extend_from_slice(&buffer[..count]);
                             if pending.len() > 1024 * 1024 {
                                 pending.clear();
+                                need_refresh = true;
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => {
                             *closed = true;
+                            disconnected = true;
                             break;
                         }
                     }
                 }
-                received
+                match self.kind {
+                    CompositorKind::Niri => {
+                        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                            let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                            if let Ok(line) = std::str::from_utf8(&line_bytes) {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    if apply_niri_stream_line(
+                                        trimmed,
+                                        &mut self.workspaces,
+                                        &mut self.workspace_outputs,
+                                        &mut self.focused_output,
+                                        &mut self.windows,
+                                        &mut self.active_window_title,
+                                        &mut self.active_layout,
+                                        &mut self.alerts,
+                                    ) {
+                                        state_changed = true;
+                                    } else {
+                                        need_refresh = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    CompositorKind::Sway => {
+                        while pending.len() >= 14 && &pending[..6] == b"i3-ipc" {
+                            let Ok(len_bytes) = pending[6..10].try_into() else {
+                                break;
+                            };
+                            let Ok(kind_bytes) = pending[10..14].try_into() else {
+                                break;
+                            };
+                            let length = u32::from_ne_bytes(len_bytes) as usize;
+                            let frame_kind = u32::from_ne_bytes(kind_bytes);
+                            if length > 1024 * 1024 {
+                                pending.clear();
+                                need_refresh = true;
+                                break;
+                            }
+                            if pending.len() < 14 + length {
+                                break;
+                            }
+                            let payload: Vec<u8> = pending.drain(..14 + length).skip(14).collect();
+                            if let Ok(text) = std::str::from_utf8(&payload) {
+                                if apply_sway_stream_frame(
+                                    frame_kind,
+                                    text,
+                                    &mut self.workspaces,
+                                    &mut self.focused_output,
+                                    &mut self.windows,
+                                    &mut self.active_window_title,
+                                    &mut self.alerts,
+                                ) {
+                                    state_changed = true;
+                                } else {
+                                    need_refresh = true;
+                                }
+                            } else {
+                                need_refresh = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-            None => false,
-        };
-        relevant && self.refresh()
+            None => {}
+        }
+        if disconnected {
+            self.event_stream = None;
+        }
+        let refreshed = need_refresh && self.refresh();
+        if !refreshed && state_changed {
+            self.sync_minimized_ids();
+        }
+        refreshed || state_changed
     }
 
     pub fn refresh(&mut self) -> bool {
-        let (workspaces, title, windows) = match self.kind {
+        let (workspaces, workspace_outputs, focused_output, title, windows) = match self.kind {
             CompositorKind::Hyprland => hyprland_snapshot(),
             CompositorKind::Niri => niri_snapshot(),
             CompositorKind::Sway => sway_snapshot(),
-            CompositorKind::Unknown => (Vec::new(), String::new(), Vec::new()),
+            CompositorKind::Unknown => platform_snapshot(self.platform.as_ref()),
         };
         let changed = self.workspaces != workspaces
+            || self.workspace_outputs != workspace_outputs
             || self.active_window_title != title
-            || self.windows != windows;
+            || self.windows != windows
+            || (!focused_output.is_empty() && self.focused_output != focused_output);
         self.workspaces = workspaces;
+        self.workspace_outputs = workspace_outputs;
+        if !focused_output.is_empty() {
+            self.focused_output = focused_output;
+        }
         self.active_window_title = title;
         self.windows = windows;
+        self.sync_minimized_ids();
+        if let Some(name) = self
+            .platform
+            .as_ref()
+            .and_then(|p| p.keyboard())
+            .and_then(|kb| kb.current_name())
+        {
+            self.active_layout = name.to_owned();
+        }
         changed
+    }
+
+    fn sync_minimized_ids(&mut self) {
+        self.minimized_ids
+            .retain(|id| self.windows.iter().any(|w| &w.id == id && !w.focused));
+    }
+
+    pub fn is_window_minimized(&self, id: &str) -> bool {
+        self.minimized_ids.contains(id)
+    }
+
+    pub fn minimize_window(&mut self, id: &str) -> Result<(), String> {
+        if id.is_empty() {
+            return Err("window id is empty".to_owned());
+        }
+        let toggled_to_minimized = !self.minimized_ids.contains(id);
+        match self.kind {
+            CompositorKind::Hyprland => {
+                if toggled_to_minimized {
+                    let ok = hyprland_command(&format!(
+                        "dispatch movetoworkspacesilent special:minimized,address:{id}"
+                    ))?;
+                    if ok {
+                        self.minimized_ids.insert(id.to_owned());
+                        return Ok(());
+                    }
+                    Err("compositor rejected command".to_owned())
+                } else {
+                    let target_ws = self
+                        .workspaces
+                        .iter()
+                        .find(|ws| ws.active)
+                        .map(|ws| ws.id.to_string())
+                        .unwrap_or_else(|| "1".to_owned());
+                    let ok = hyprland_command(&format!(
+                        "dispatch movetoworkspace {target_ws},address:{id}"
+                    ))?;
+                    if ok {
+                        self.minimized_ids.remove(id);
+                        return self.focus_window(id);
+                    }
+                    Err("compositor rejected command".to_owned())
+                }
+            }
+            CompositorKind::Sway => {
+                let window = id.parse::<u64>().map_err(|error| error.to_string())?;
+                if toggled_to_minimized {
+                    sway_command(&format!("[con_id={window}] move scratchpad"))?;
+                    self.minimized_ids.insert(id.to_owned());
+                    Ok(())
+                } else {
+                    sway_command(&format!("[con_id={window}] scratchpad show"))?;
+                    self.minimized_ids.remove(id);
+                    self.focus_window(id)
+                }
+            }
+            CompositorKind::Niri | CompositorKind::Unknown => {
+                if toggled_to_minimized {
+                    self.minimized_ids.insert(id.to_owned());
+                    Ok(())
+                } else {
+                    self.minimized_ids.remove(id);
+                    self.focus_window(id)
+                }
+            }
+        }
     }
 
     pub fn workspaces(&self) -> &[Workspace] {
         &self.workspaces
+    }
+
+    pub fn workspace_outputs(&self) -> &HashMap<i32, String> {
+        &self.workspace_outputs
     }
 
     pub fn active_window_title(&self) -> &str {
@@ -156,25 +467,50 @@ impl LiveCompositor {
     }
 
     pub fn switch_workspace_relative(&mut self, delta: i32) -> Result<(), String> {
-        if self.workspaces.is_empty() {
+        let scoped: Vec<Workspace> =
+            if !self.focused_output.is_empty() && !self.workspace_outputs.is_empty() {
+                let matched: Vec<_> = self
+                    .workspaces
+                    .iter()
+                    .filter(|ws| {
+                        self.workspace_outputs
+                            .get(&ws.id)
+                            .is_some_and(|out| out == &self.focused_output)
+                    })
+                    .cloned()
+                    .collect();
+                if matched.is_empty() {
+                    self.workspaces.clone()
+                } else {
+                    matched
+                }
+            } else {
+                self.workspaces.clone()
+            };
+        if scoped.is_empty() {
             return self.switch_workspace(if delta < 0 { "prev" } else { "next" });
         }
-        let active = self
-            .workspaces
+        let active = scoped
             .iter()
             .position(|workspace| workspace.active)
             .unwrap_or(0);
-        let next = (active as i64 + i64::from(delta)).rem_euclid(self.workspaces.len() as i64);
-        let selector = relative_workspace_selector(&self.kind, &self.workspaces[next as usize]);
+        let next = (active as i64 + i64::from(delta)).clamp(0, (scoped.len() - 1) as i64) as usize;
+        if next == active {
+            return Ok(());
+        }
+        let selector = relative_workspace_selector(&self.kind, &scoped[next]);
         self.switch_workspace(&selector)
     }
 
     pub fn switch_workspace(&mut self, target: &str) -> Result<(), String> {
+        if matches!(target, "next" | "prev") && !self.workspaces.is_empty() {
+            return self.switch_workspace_relative(if target == "prev" { -1 } else { 1 });
+        }
         match self.kind {
             CompositorKind::Hyprland => {
                 let selector = match target {
-                    "next" => "+1",
-                    "prev" => "-1",
+                    "next" => "m+1",
+                    "prev" => "m-1",
                     other => other,
                 };
                 if hyprland_command(&format!("dispatch workspace {selector}"))? {
@@ -196,8 +532,41 @@ impl LiveCompositor {
                 };
                 niri_command(&json!({"Action": action}))
             }
-            CompositorKind::Sway => sway_command(&format!("workspace {}", sway_quote(target)?)),
-            CompositorKind::Unknown => Err("compositor unavailable".to_owned()),
+            CompositorKind::Sway => match target {
+                "next" => sway_command("workspace next_on_output"),
+                "prev" => sway_command("workspace prev_on_output"),
+                other => sway_command(&format!("workspace {}", sway_quote(other)?)),
+            },
+            CompositorKind::Unknown => {
+                let Some(platform) = self.platform.as_ref() else {
+                    return Err("compositor unavailable".to_owned());
+                };
+                let target_ws = self
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.name == target || ws.id.to_string() == target)
+                    .map(|ws| kaze_compositors::workspace_backend::Workspace {
+                        id: ws.id.to_string(),
+                        name: ws.name.clone(),
+                        index: ws.id.max(0) as u32,
+                        active: ws.active,
+                        ..Default::default()
+                    })
+                    .unwrap_or_else(|| kaze_compositors::workspace_backend::Workspace {
+                        id: target.to_owned(),
+                        name: target.to_owned(),
+                        index: target.parse::<u32>().unwrap_or(0),
+                        active: false,
+                        ..Default::default()
+                    });
+                match platform
+                    .activate_workspace(None, &target_ws)
+                    .map_err(|e| e.to_string())?
+                {
+                    Activation::Ipc(mut req) => finish_platform_request(&mut req),
+                    Activation::Wayland(_) => Ok(()),
+                }
+            }
         }
     }
 
@@ -205,6 +574,7 @@ impl LiveCompositor {
         if id.is_empty() {
             return Err("window id is empty".to_owned());
         }
+        self.minimized_ids.remove(id);
         match self.kind {
             CompositorKind::Hyprland => {
                 if hyprland_command(&format!("dispatch focuswindow address:{id}"))? {
@@ -224,7 +594,13 @@ impl LiveCompositor {
                 let window = id.parse::<u64>().map_err(|error| error.to_string())?;
                 sway_command(&format!("[con_id={window}] focus"))
             }
-            CompositorKind::Unknown => Err("compositor unavailable".to_owned()),
+            CompositorKind::Unknown => {
+                let Some(platform) = self.platform.as_ref() else {
+                    return Err("compositor unavailable".to_owned());
+                };
+                let mut req = platform.focus_window(id, true).map_err(|e| e.to_string())?;
+                finish_platform_request(&mut req)
+            }
         }
     }
 
@@ -232,6 +608,7 @@ impl LiveCompositor {
         if id.is_empty() {
             return Err("window id is empty".to_owned());
         }
+        self.minimized_ids.remove(id);
         match self.kind {
             CompositorKind::Hyprland => {
                 if hyprland_command(&format!("dispatch closewindow address:{id}"))? {
@@ -251,7 +628,13 @@ impl LiveCompositor {
                 let window = id.parse::<u64>().map_err(|error| error.to_string())?;
                 sway_command(&format!("[con_id={window}] kill"))
             }
-            CompositorKind::Unknown => Err("compositor unavailable".to_owned()),
+            CompositorKind::Unknown => {
+                let Some(platform) = self.platform.as_ref() else {
+                    return Err("compositor unavailable".to_owned());
+                };
+                let mut req = platform.close_window(id).map_err(|e| e.to_string())?;
+                finish_platform_request(&mut req)
+            }
         }
     }
 
@@ -349,8 +732,14 @@ pub fn parse_niri_windows(json_text: &str) -> Vec<LiveWindow> {
 }
 
 pub fn parse_niri_workspaces(json_text: &str) -> Vec<Workspace> {
+    parse_niri_workspace_snapshot(json_text).0
+}
+
+pub fn parse_niri_workspace_snapshot(
+    json_text: &str,
+) -> (Vec<Workspace>, HashMap<i32, String>, String) {
     let Ok(value) = serde_json::from_str::<Value>(json_text) else {
-        return Vec::new();
+        return (Vec::new(), HashMap::new(), String::new());
     };
     let Some(items) = value
         .as_array()
@@ -362,58 +751,92 @@ pub fn parse_niri_workspaces(json_text: &str) -> Vec<Workspace> {
                 .and_then(Value::as_array)
         })
     else {
-        return Vec::new();
+        return (Vec::new(), HashMap::new(), String::new());
     };
-    items
-        .iter()
-        .filter_map(|item| {
-            let id = item.get("id")?.as_u64()?;
-            let index = item
-                .get("idx")?
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())?;
-            let name = item
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| index.to_string());
-            Some(Workspace {
-                id: i32::try_from(id).unwrap_or(i32::MAX),
-                name,
-                active: item
-                    .get("is_active")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            })
-        })
-        .collect()
+    let mut workspace_outputs = HashMap::new();
+    let mut focused_output = String::new();
+    let mut workspaces = Vec::new();
+    for item in items {
+        let Some(id_u64) = item.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(index) = item
+            .get("idx")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            continue;
+        };
+        let id = i32::try_from(id_u64).unwrap_or(i32::MAX);
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| index.to_string());
+        let active = item
+            .get("is_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let focused = item
+            .get("is_focused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(output) = item.get("output").and_then(Value::as_str) {
+            if !output.is_empty() {
+                workspace_outputs.insert(id, output.to_owned());
+                if focused || (focused_output.is_empty() && active) {
+                    focused_output = output.to_owned();
+                }
+            }
+        }
+        workspaces.push(Workspace { id, name, active });
+    }
+    (workspaces, workspace_outputs, focused_output)
 }
 
 pub fn parse_sway_workspaces(json_text: &str) -> Vec<Workspace> {
+    parse_sway_workspace_snapshot(json_text).0
+}
+
+pub fn parse_sway_workspace_snapshot(
+    json_text: &str,
+) -> (Vec<Workspace>, HashMap<i32, String>, String) {
     let Ok(Value::Array(items)) = serde_json::from_str(json_text) else {
-        return Vec::new();
+        return (Vec::new(), HashMap::new(), String::new());
     };
-    items
-        .iter()
-        .filter_map(|item| {
-            let name = item.get("name")?.as_str()?.to_owned();
-            let id = item
-                .get("num")
-                .and_then(Value::as_i64)
-                .and_then(|value| i32::try_from(value).ok())
-                .unwrap_or_else(|| name.parse::<i32>().unwrap_or_default());
-            Some(Workspace {
-                id,
-                name,
-                active: item
-                    .get("focused")
-                    .or_else(|| item.get("visible"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            })
-        })
-        .collect()
+    let mut workspace_outputs = HashMap::new();
+    let mut focused_output = String::new();
+    let mut workspaces = Vec::new();
+    for item in items {
+        let Some(name) = item.get("name").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let id = item
+            .get("num")
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok())
+            .unwrap_or_else(|| name.parse::<i32>().unwrap_or_default());
+        let focused = item
+            .get("focused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let active = focused
+            || item
+                .get("visible")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if let Some(output) = item.get("output").and_then(Value::as_str) {
+            if !output.is_empty() {
+                workspace_outputs.insert(id, output.to_owned());
+                if focused || (focused_output.is_empty() && active) {
+                    focused_output = output.to_owned();
+                }
+            }
+        }
+        workspaces.push(Workspace { id, name, active });
+    }
+    (workspaces, workspace_outputs, focused_output)
 }
 
 fn connect_event_stream(kind: &CompositorKind) -> Option<EventStream> {
@@ -442,15 +865,52 @@ fn connect_event_stream(kind: &CompositorKind) -> Option<EventStream> {
     }
 }
 
-fn hyprland_snapshot() -> (Vec<Workspace>, String, Vec<LiveWindow>) {
+fn hyprland_snapshot() -> (
+    Vec<Workspace>,
+    HashMap<i32, String>,
+    String,
+    String,
+    Vec<LiveWindow>,
+) {
     let Some(workspaces) = hyprland_request("j/workspaces") else {
-        return (Vec::new(), String::new(), Vec::new());
+        return (
+            Vec::new(),
+            HashMap::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+        );
     };
     let active_workspace = hyprland_request("j/activeworkspace").unwrap_or_default();
     let active_id = serde_json::from_str::<Value>(&active_workspace)
         .ok()
         .and_then(|value| value.get("id").and_then(Value::as_i64));
-    let workspaces = serde_json::from_str::<Value>(&workspaces)
+    let mut focused_output = serde_json::from_str::<Value>(&active_workspace)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("monitor")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    if focused_output.is_empty() {
+        if let Some(monitors_json) = hyprland_request("j/monitors") {
+            if let Ok(Value::Array(monitors)) = serde_json::from_str(&monitors_json) {
+                if let Some(name) = monitors.iter().find_map(|m| {
+                    m.get("focused")
+                        .and_then(Value::as_bool)
+                        .filter(|&f| f)
+                        .and_then(|_| m.get("name").and_then(Value::as_str))
+                        .map(str::to_owned)
+                }) {
+                    focused_output = name;
+                }
+            }
+        }
+    }
+    let mut workspace_outputs = HashMap::new();
+    let mut parsed_workspaces: Vec<Workspace> = serde_json::from_str::<Value>(&workspaces)
         .ok()
         .and_then(|value| value.as_array().cloned())
         .unwrap_or_default()
@@ -460,17 +920,27 @@ fn hyprland_snapshot() -> (Vec<Workspace>, String, Vec<LiveWindow>) {
                 .get("id")?
                 .as_i64()
                 .and_then(|id| i32::try_from(id).ok())?;
+            let name = value
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if id < 0 || name.starts_with("special:") {
+                return None;
+            }
+            if let Some(mon) = value.get("monitor").and_then(Value::as_str) {
+                if !mon.is_empty() {
+                    workspace_outputs.insert(id, mon.to_owned());
+                }
+            }
             Some(Workspace {
                 id,
-                name: value
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                name,
                 active: active_id == Some(i64::from(id)),
             })
         })
         .collect();
+    parsed_workspaces.sort_by_key(|ws| ws.id);
     let active_window = hyprland_request("j/activewindow").unwrap_or_default();
     let title = serde_json::from_str::<Value>(&active_window)
         .ok()
@@ -484,12 +954,25 @@ fn hyprland_snapshot() -> (Vec<Workspace>, String, Vec<LiveWindow>) {
     let windows = hyprland_request("j/clients")
         .map(|value| parse_hyprland_clients(&value))
         .unwrap_or_default();
-    (workspaces, title, windows)
+    (
+        parsed_workspaces,
+        workspace_outputs,
+        focused_output,
+        title,
+        windows,
+    )
 }
 
-fn niri_snapshot() -> (Vec<Workspace>, String, Vec<LiveWindow>) {
+fn niri_snapshot() -> (
+    Vec<Workspace>,
+    HashMap<i32, String>,
+    String,
+    String,
+    Vec<LiveWindow>,
+) {
     let workspaces_json = niri_request_value(&json!("Workspaces")).unwrap_or_default();
-    let workspaces = parse_niri_workspaces(&workspaces_json);
+    let (workspaces, workspace_outputs, focused_output) =
+        parse_niri_workspace_snapshot(&workspaces_json);
     let windows_json = niri_request_value(&json!("Windows")).unwrap_or_default();
     let windows = parse_niri_windows(&windows_json);
     let title = windows
@@ -497,15 +980,34 @@ fn niri_snapshot() -> (Vec<Workspace>, String, Vec<LiveWindow>) {
         .find(|window| window.focused)
         .map(|window| window.title.clone())
         .unwrap_or_default();
-    (workspaces, title, windows)
+    (
+        workspaces,
+        workspace_outputs,
+        focused_output,
+        title,
+        windows,
+    )
 }
 
-fn sway_snapshot() -> (Vec<Workspace>, String, Vec<LiveWindow>) {
+fn sway_snapshot() -> (
+    Vec<Workspace>,
+    HashMap<i32, String>,
+    String,
+    String,
+    Vec<LiveWindow>,
+) {
     let Some(path) = std::env::var_os("SWAYSOCK").map(PathBuf::from) else {
-        return (Vec::new(), String::new(), Vec::new());
+        return (
+            Vec::new(),
+            HashMap::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+        );
     };
     let workspaces_json = sway_request(&path, 1, b"").unwrap_or_default();
-    let workspaces = parse_sway_workspaces(&workspaces_json);
+    let (workspaces, workspace_outputs, focused_output) =
+        parse_sway_workspace_snapshot(&workspaces_json);
     let tree_json = sway_request(&path, 4, b"").unwrap_or_default();
     let tree = serde_json::from_str::<Value>(&tree_json).ok();
     let mut windows = Vec::new();
@@ -517,7 +1019,335 @@ fn sway_snapshot() -> (Vec<Workspace>, String, Vec<LiveWindow>) {
         .find(|window| window.focused)
         .map(|window| window.title.clone())
         .unwrap_or_default();
-    (workspaces, title, windows)
+    (
+        workspaces,
+        workspace_outputs,
+        focused_output,
+        title,
+        windows,
+    )
+}
+
+fn platform_snapshot(
+    platform: Option<&Platform>,
+) -> (
+    Vec<Workspace>,
+    HashMap<i32, String>,
+    String,
+    String,
+    Vec<LiveWindow>,
+) {
+    let Some(platform) = platform else {
+        return (
+            Vec::new(),
+            HashMap::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+        );
+    };
+    let focused_output = platform.focused_output().unwrap_or_default().to_owned();
+    let title = platform.focused_window().unwrap_or_default().to_owned();
+    let mut workspace_outputs = HashMap::new();
+    let workspaces = platform
+        .workspaces_for_output(None)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, ws)| {
+            let id = ws.id.parse::<i32>().unwrap_or(ws.index as i32 + idx as i32);
+            if !ws.output.is_empty() {
+                workspace_outputs.insert(id, ws.output);
+            }
+            Workspace {
+                id,
+                name: ws.name,
+                active: ws.active,
+            }
+        })
+        .collect();
+    let focused_win = platform.focused_window();
+    let windows = platform
+        .windows_for_output(None)
+        .into_iter()
+        .map(|w| LiveWindow {
+            id: w.window_id.clone(),
+            app_id: w.app_id,
+            title: w.title,
+            workspace: w.workspace_key,
+            focused: focused_win.is_some_and(|fw| fw == w.window_id),
+        })
+        .collect();
+    (
+        workspaces,
+        workspace_outputs,
+        focused_output,
+        title,
+        windows,
+    )
+}
+
+fn finish_platform_request(
+    request: &mut kaze_compositors::compositor_runtime::Request,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("compositor request timed out".to_owned());
+        }
+        let mut pollfd = [libc::pollfd {
+            fd: request.as_fd().as_raw_fd(),
+            events: request.interests(),
+            revents: 0,
+        }];
+        let timeout_ms = remaining.as_millis().min(250) as i32;
+        let rc = unsafe { libc::poll(pollfd.as_mut_ptr(), 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.to_string());
+        }
+        if let Some(bytes) = request
+            .dispatch(pollfd[0].revents, Instant::now())
+            .map_err(|e| e.to_string())?
+        {
+            let _ = bytes;
+            return Ok(());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_niri_stream_line(
+    line: &str,
+    workspaces: &mut Vec<Workspace>,
+    workspace_outputs: &mut HashMap<i32, String>,
+    focused_output: &mut String,
+    windows: &mut Vec<LiveWindow>,
+    active_window_title: &mut String,
+    active_layout: &mut String,
+    alerts: &mut WorkspaceAlertService,
+) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if let Some(ws_changed) = value.get("WorkspacesChanged") {
+        let (next_ws, next_outputs, next_focused) =
+            parse_niri_workspace_snapshot(&ws_changed.to_string());
+        *workspaces = next_ws;
+        *workspace_outputs = next_outputs;
+        if !next_focused.is_empty() {
+            *focused_output = next_focused;
+        }
+        return true;
+    }
+    if let Some(ws_act) = value.get("WorkspaceActivated") {
+        let target_id = ws_act
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|v| i32::try_from(v).ok());
+        let focused = ws_act
+            .get("focused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(tid) = target_id {
+            for ws in workspaces.iter_mut() {
+                ws.active = ws.id == tid;
+            }
+            if focused {
+                if let Some(out) = workspace_outputs.get(&tid) {
+                    *focused_output = out.clone();
+                }
+            }
+            return true;
+        }
+    }
+    if let Some(ws_urg) = value.get("WorkspaceUrgencyChanged") {
+        if let Some(tid) = ws_urg
+            .get("id")
+            .and_then(Value::as_u64)
+            .and_then(|v| i32::try_from(v).ok())
+        {
+            let urgent = ws_urg
+                .get("urgent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(ws) = workspaces.iter().find(|w| w.id == tid) {
+                if urgent {
+                    alerts.add(&ws.name);
+                } else {
+                    alerts.clear(&ws.name);
+                }
+                return true;
+            }
+        }
+    }
+    if let Some(wins_changed) = value.get("WindowsChanged") {
+        *windows = parse_niri_windows(&wins_changed.to_string());
+        *active_window_title = windows
+            .iter()
+            .find(|w| w.focused)
+            .map(|w| w.title.clone())
+            .unwrap_or_default();
+        return true;
+    }
+    if let Some(win_opened) = value
+        .get("WindowOpenedOrChanged")
+        .and_then(|v| v.get("window"))
+    {
+        if let Some(id) = win_opened.get("id").and_then(Value::as_u64) {
+            let id_str = id.to_string();
+            let win = LiveWindow {
+                id: id_str.clone(),
+                app_id: win_opened
+                    .get("app_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                title: win_opened
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                workspace: win_opened
+                    .get("workspace_id")
+                    .and_then(Value::as_u64)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                focused: win_opened
+                    .get("is_focused")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            if win.focused {
+                for existing in windows.iter_mut() {
+                    existing.focused = false;
+                }
+                *active_window_title = win.title.clone();
+            }
+            if let Some(slot) = windows.iter_mut().find(|w| w.id == id_str) {
+                *slot = win;
+            } else {
+                windows.push(win);
+            }
+            return true;
+        }
+    }
+    if let Some(win_closed) = value.get("WindowClosed") {
+        if let Some(id) = win_closed.get("id").and_then(Value::as_u64) {
+            let id_str = id.to_string();
+            windows.retain(|w| w.id != id_str);
+            *active_window_title = windows
+                .iter()
+                .find(|w| w.focused)
+                .map(|w| w.title.clone())
+                .unwrap_or_default();
+            return true;
+        }
+    }
+    if let Some(win_focus) = value.get("WindowFocusChanged") {
+        let focused_id = win_focus
+            .get("id")
+            .and_then(Value::as_u64)
+            .map(|id| id.to_string());
+        for w in windows.iter_mut() {
+            w.focused = focused_id.as_deref() == Some(w.id.as_str());
+        }
+        *active_window_title = windows
+            .iter()
+            .find(|w| w.focused)
+            .map(|w| w.title.clone())
+            .unwrap_or_default();
+        return true;
+    }
+    if let Some(kb_switched) = value.get("KeyboardLayoutSwitched") {
+        if let Some(idx) = kb_switched.get("idx").and_then(Value::as_u64) {
+            *active_layout = format!("layout-{idx}");
+            return true;
+        }
+    }
+    false
+}
+
+fn apply_sway_stream_frame(
+    frame_kind: u32,
+    text: &str,
+    workspaces: &mut [Workspace],
+    focused_output: &mut String,
+    windows: &mut [LiveWindow],
+    active_window_title: &mut String,
+    alerts: &mut WorkspaceAlertService,
+) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let event_kind = frame_kind & 0x7fff_ffff;
+    match event_kind {
+        0 => {
+            let change = value.get("change").and_then(Value::as_str).unwrap_or("");
+            if change == "focus" {
+                if let Some(curr) = value.get("current") {
+                    let target_name = curr.get("name").and_then(Value::as_str).unwrap_or("");
+                    if !target_name.is_empty() {
+                        for ws in workspaces.iter_mut() {
+                            ws.active = ws.name == target_name;
+                        }
+                        if let Some(out) = curr.get("output").and_then(Value::as_str) {
+                            if !out.is_empty() {
+                                *focused_output = out.to_owned();
+                            }
+                        }
+                        return true;
+                    }
+                }
+            } else if change == "urgent" {
+                if let Some(curr) = value.get("current") {
+                    let target_name = curr.get("name").and_then(Value::as_str).unwrap_or("");
+                    if !target_name.is_empty() {
+                        if curr.get("urgent").and_then(Value::as_bool) == Some(true) {
+                            alerts.add(target_name);
+                        } else {
+                            alerts.clear(target_name);
+                        }
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        3 => {
+            let change = value.get("change").and_then(Value::as_str).unwrap_or("");
+            if matches!(change, "focus" | "title") {
+                if let Some(container) = value.get("container") {
+                    if let Some(id) = container.get("id").and_then(Value::as_u64) {
+                        let id_str = id.to_string();
+                        let title = container
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        if change == "focus" {
+                            for w in windows.iter_mut() {
+                                w.focused = w.id == id_str;
+                            }
+                            *active_window_title = title.clone();
+                        }
+                        if let Some(w) = windows.iter_mut().find(|w| w.id == id_str) {
+                            w.title = title;
+                            if w.focused {
+                                *active_window_title = w.title.clone();
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn sway_windows(node: &Value, workspace: &str, windows: &mut Vec<LiveWindow>) {
@@ -757,5 +1587,22 @@ mod tests {
         let _ = compositor.workspaces();
         let _ = compositor.active_window_title();
         let _ = compositor.windows();
+    }
+
+    #[test]
+    fn parses_niri_and_sway_workspace_outputs() {
+        let (niri_ws, niri_outputs, niri_focused) = parse_niri_workspace_snapshot(
+            r#"{"workspaces":[{"id":3,"idx":2,"name":"chat","output":"DP-1","is_active":true,"is_focused":true}]}"#,
+        );
+        assert_eq!(niri_ws.len(), 1);
+        assert_eq!(niri_outputs.get(&3).map(String::as_str), Some("DP-1"));
+        assert_eq!(niri_focused, "DP-1");
+
+        let (sway_ws, sway_outputs, sway_focused) = parse_sway_workspace_snapshot(
+            r#"[{"num":4,"name":"4:web","output":"HDMI-A-1","focused":true,"visible":true}]"#,
+        );
+        assert_eq!(sway_ws.len(), 1);
+        assert_eq!(sway_outputs.get(&4).map(String::as_str), Some("HDMI-A-1"));
+        assert_eq!(sway_focused, "HDMI-A-1");
     }
 }

@@ -145,12 +145,20 @@ fn settings_pointer_switches_tabs_and_toggles_boolean_settings() {
         width: 900.0,
         height: 700.0,
     };
+    let tab_pt = Point {
+        x: 60.0,
+        y: 78.0 + 2.0 * 36.0 + 10.0,
+    };
     settings.handle_pointer(
         InputEvent::Press {
-            position: Point {
-                x: 60.0,
-                y: 78.0 + 2.0 * 36.0 + 10.0,
-            },
+            position: tab_pt,
+            button: 1,
+        },
+        bounds,
+    );
+    settings.handle_pointer(
+        InputEvent::Release {
+            position: tab_pt,
             button: 1,
         },
         bounds,
@@ -168,12 +176,23 @@ fn settings_pointer_switches_tabs_and_toggles_boolean_settings() {
             entry.value_type == kaze_shell_session::settings_window::SettingValueType::Boolean
         })
         .expect("bar has a boolean setting");
-    let patch = settings.handle_pointer(
-        InputEvent::Press {
-            position: Point {
-                x: 300.0,
-                y: 56.0 + index as f32 * 60.0 + 20.0,
+    let row_pt = Point {
+        x: 300.0,
+        y: 56.0 + index as f32 * 60.0 + 20.0,
+    };
+    assert_eq!(
+        settings.handle_pointer(
+            InputEvent::Press {
+                position: row_pt,
+                button: 1,
             },
+            bounds,
+        ),
+        None
+    );
+    let patch = settings.handle_pointer(
+        InputEvent::Release {
+            position: row_pt,
             button: 1,
         },
         bounds,
@@ -205,6 +224,16 @@ fn session_pointer_hover_and_click_select_exact_action() {
     assert_eq!(
         menu.handle_pointer(
             InputEvent::Press {
+                position: point,
+                button: 1
+            },
+            bounds
+        ),
+        None
+    );
+    assert_eq!(
+        menu.handle_pointer(
+            InputEvent::Release {
                 position: point,
                 button: 1
             },
@@ -245,4 +274,139 @@ fn plugin_layer_converts_script_tree_to_draw_commands() {
         .commands
         .iter()
         .any(|command| format!("{command:?}").contains("Plugin label")));
+}
+
+#[test]
+fn settings_utf8_caret_nav_widget_inspector_and_color_picker_boundaries() {
+    use kaze_config::config_types::WidgetConfig;
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+    use kaze_render::core::styles::ColorF;
+    use kaze_shell_session::dialogs::TextFieldBuffer;
+    use kaze_shell_session::parity_session::{
+        render_color_picker_state, render_settings_parity_with_extras, widget_inspector_fields,
+        ColorPickerState, SettingsParity, SettingsParityExtras, SettingsSubview,
+    };
+    use kaze_ui::input::TextEvent;
+    use kaze_ui::Palette;
+
+    let mut buf = TextFieldBuffer::new("caf\u{00e9} bar");
+    assert_eq!(buf.caret, "caf\u{00e9} bar".len());
+    buf.handle_input(
+        &InputEvent::KeyPress {
+            key: "Home".into(),
+            modifiers: Modifiers::default(),
+        },
+        10,
+    );
+    assert_eq!(buf.caret, 0);
+    for _ in 0..4 {
+        buf.handle_input(
+            &InputEvent::KeyPress {
+                key: "Right".into(),
+                modifiers: Modifiers::default(),
+            },
+            20,
+        );
+    }
+    assert_eq!(buf.caret, "caf\u{00e9}".len());
+    buf.handle_input(
+        &InputEvent::KeyPress {
+            key: "End".into(),
+            modifiers: Modifiers::default(),
+        },
+        30,
+    );
+    assert_eq!(buf.caret, "caf\u{00e9} bar".len());
+
+    let mut config = Config::default();
+    let clock_fields = widget_inspector_fields(&config, "clock");
+    assert!(clock_fields.iter().any(|(k, _)| k == "format"));
+    let mut custom_widget = WidgetConfig::default();
+    custom_widget
+        .settings
+        .insert("label".to_owned(), WidgetSettingValue::String("hi".into()));
+    custom_widget
+        .settings
+        .insert("count".to_owned(), WidgetSettingValue::Integer(4));
+    custom_widget
+        .settings
+        .insert("scale".to_owned(), WidgetSettingValue::Float(1.25));
+    config.widgets.insert("custom".to_owned(), custom_widget);
+    let (_, inspector_hits) = render_settings_parity_with_extras(
+        &config,
+        &SettingsParity::default(),
+        &SettingsParityExtras {
+            subview: SettingsSubview::WidgetInspector("custom"),
+            ..SettingsParityExtras::default()
+        },
+        &Palette::dark_default(),
+        1080,
+        918,
+    );
+    assert!(inspector_hits
+        .iter()
+        .any(|h| h.id == "widget-setting:label"));
+    assert!(inspector_hits
+        .iter()
+        .any(|h| h.id == "widget-setting:count-dec"));
+    assert!(inspector_hits
+        .iter()
+        .any(|h| h.id == "widget-setting:count-inc"));
+    assert!(inspector_hits
+        .iter()
+        .any(|h| h.id == "widget-setting:scale-dec"));
+    assert!(inspector_hits
+        .iter()
+        .any(|h| h.id == "widget-setting:scale-inc"));
+
+    let pal = Palette::dark_default();
+    let mut picker = ColorPickerState::from_color(ColorF::rgba(1.0, 0.0, 0.0, 0.4));
+    assert_eq!(picker.rgb_r_input.text, "255");
+    assert_eq!(picker.hsl_h_input.text, "0");
+    assert_eq!(picker.hsl_s_input.text, "100");
+    assert_eq!(picker.hsl_l_input.text, "50");
+
+    picker.apply_eyedropper_sample(ColorF::rgba(0.0, 1.0, 0.0, 1.0), true);
+    assert!((picker.alpha - 0.4).abs() < 0.01);
+    assert_eq!(picker.rgb_g_input.text, "255");
+    assert_eq!(picker.hsl_h_input.text, "120");
+
+    let (_, hits) = render_color_picker_state(&picker, &pal);
+    let r_rect = hits
+        .iter()
+        .find(|h| h.id == "rgb-r")
+        .map(|h| h.rect)
+        .expect("rgb-r hit");
+    picker.handle_input(
+        &InputEvent::Press {
+            position: Point {
+                x: r_rect.x + 6.0,
+                y: r_rect.y + 6.0,
+            },
+            button: 1,
+        },
+        &pal,
+    );
+    picker.handle_input(
+        &InputEvent::KeyPress {
+            key: "u".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+        &pal,
+    );
+    picker.handle_input(
+        &InputEvent::TextInput(TextEvent::Commit("999".into())),
+        &pal,
+    );
+    picker.handle_input(
+        &InputEvent::KeyPress {
+            key: "Return".into(),
+            modifiers: Modifiers::default(),
+        },
+        &pal,
+    );
+    assert_eq!(picker.rgb_r_input.text, "255");
 }

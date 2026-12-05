@@ -91,6 +91,14 @@ hl.window_rule({
 })
 
 hl.window_rule({
+    name = "kaze-theme-hub",
+    match = { class = "^kaze-theme-hub$" },
+    float = true,
+    center = true,
+    size = "(monitor_w*0.64) (monitor_h*0.74)",
+})
+
+hl.window_rule({
     name = "kaze-top-dropdown",
     match = { class = "^kaze-dropdown$" },
     float = true,
@@ -158,7 +166,7 @@ hl.window_rule({
 hl.layer_rule({
     name = "kaze-shell-no-anim",
     match = {
-        namespace = "^(kaze-bar(-.+)?|kaze-dock(-.*)?|kaze-edge-trigger-.*|kaze-switcher|kaze-hot-corner(-.*)?|kaze-screen-corners?|kaze-screen-corner-.*|kaze-desktop-widgets|kaze-greeter|kaze-canvas-.*|kaze-window-menu|kaze-island|kaze-osd|kaze-toast|kaze-notify(-group)?|kaze-launcher|kaze-cc|kaze-tray-menu|kaze-clipboard|kaze-polkit|kaze-session-menu|kaze-capture-.*|kaze-color-picker|kaze-overview-backdrop|kaze-lock|kaze-lockscreen|kaze-panel|kaze-panel-shield|kaze-wallpaper)$",
+        namespace = "^(kaze-bar(-.+)?|kaze-dock(-.*)?|kaze-edge-trigger-.*|kaze-switcher|kaze-hot-corner(-.*)?|kaze-screen-corners?|kaze-screen-corner-.*|kaze-desktop-widgets|kaze-greeter|kaze-canvas-.*|kaze-window-menu|kaze-island|kaze-osd|kaze-toast|kaze-notify(-group)?|kaze-launcher|kaze-cc|kaze-tray-menu|kaze-clipboard|kaze-polkit|kaze-session-menu|kaze-capture-.*|kaze-pin|kaze-submap|kaze-color-picker|kaze-overview-backdrop|kaze-lock|kaze-lockscreen|kaze-panel|kaze-panel-shield|kaze-wallpaper(-.+)?)$",
     },
     no_anim = true,
 })
@@ -167,7 +175,7 @@ hl.layer_rule({
 hl.layer_rule({
     name = "kaze-shell-blur",
     match = {
-        namespace = "^(kaze-bar-.+|kaze-island|kaze-cc|kaze-launcher|kaze-clipboard|kaze-notify(-group)?|kaze-osd|kaze-tray-menu|kaze-polkit|kaze-session-menu|kaze-switcher|kaze-dock-.+)$",
+        namespace = "^(kaze-bar(-.+)?|kaze-island|kaze-cc|kaze-launcher|kaze-clipboard|kaze-notify(-group)?|kaze-toast|kaze-osd|kaze-tray-menu|kaze-polkit|kaze-session-menu|kaze-switcher|kaze-panel|kaze-dock(-.+)?)$",
     },
     blur = true,
     ignore_alpha = 0.25,
@@ -181,3 +189,43 @@ hl.layer_rule({
     },
     blur = false,
 })
+
+hl.window_rule({
+    name = "kaze-file-dialogs",
+    match = { title = "^(Open File|Open Folder|Save File|Save As|Select Folder|Choose Files).*$" },
+    float = true,
+    center = true,
+    size = "(monitor_w*0.58) (monitor_h*0.64)",
+})
+
+pcall(hl.window_rule, {
+    name = "kaze-game-fullscreen",
+    match = { class = "^(steam_app_.*|gamescope|lutris)$" },
+    idle_inhibit = "fullscreen",
+    opaque = true,
+    no_blur = true,
+})
+
+pcall(hl.window_rule, {
+    name = "kaze-no-screen-share-vaults",
+    match = { class = "^(org\\.keepassxc\\.KeePassXC|[Kk]ee[Pp]ass[Xx][Cc]|[Bb]itwarden|1[Pp]assword)$" },
+    no_screen_share = true,
+})
+
+pcall(hl.layer_rule, {
+    name = "kaze-shell-privacy-layers",
+    match = {
+        namespace = "^(kaze-polkit|kaze-notify(-group)?|kaze-toast)$",
+    },
+    no_screen_share = true,
+})
+
+if cfg.shadow == true then
+    hl.layer_rule({
+        name = "kaze-shell-shadow",
+        match = {
+            namespace = "^(kaze-island|kaze-cc|kaze-launcher|kaze-clipboard|kaze-notify(-group)?|kaze-toast|kaze-osd|kaze-tray-menu|kaze-polkit|kaze-session-menu|kaze-switcher|kaze-panel|kaze-dock(-.+)?)$",
+        },
+        shadow = true,
+    })
+end

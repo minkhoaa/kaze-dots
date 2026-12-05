@@ -6,11 +6,55 @@ use kaze_theme::color::RgbaColor;
 use kaze_ui::{
     geometry::{Point, Rect},
     input::InputEvent,
+    kit_controls::TextInput,
     paint::DrawCommand,
     palette::Palette,
     style::ThemeStyle,
     UiRoot,
 };
+
+#[derive(Clone, Debug)]
+pub struct ToastReplyState {
+    pub target_id: Option<u32>,
+    pub input: TextInput,
+    pub preedit: String,
+}
+
+impl Default for ToastReplyState {
+    fn default() -> Self {
+        Self {
+            target_id: None,
+            input: TextInput::new(""),
+            preedit: String::new(),
+        }
+    }
+}
+
+impl ToastReplyState {
+    pub fn open(&mut self, notification_id: u32, now_ms: u64) {
+        self.target_id = Some(notification_id);
+        self.input.enabled = true;
+        self.input.set_value("");
+        self.preedit.clear();
+        self.input.focus(true, now_ms);
+    }
+
+    pub fn close(&mut self) {
+        self.target_id = None;
+        self.input.set_value("");
+        self.preedit.clear();
+        self.input.focus(false, 0);
+    }
+
+    pub fn display_text(&self) -> String {
+        if self.preedit.is_empty() {
+            return self.input.value().to_owned();
+        }
+        let val = self.input.value();
+        let at = self.input.cursor().min(val.len());
+        format!("{}{}{}", &val[..at], self.preedit, &val[at..])
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotificationAction {
@@ -55,6 +99,20 @@ impl NotificationToast {
                 true
             }
         }
+    }
+    pub fn apply_reply(
+        &mut self,
+        manager: &mut NotificationManager,
+        id: u32,
+        text: &str,
+        token: &str,
+        close: bool,
+    ) -> bool {
+        let sent = manager.invoke_reply(id, text, token, close);
+        if sent && close {
+            self.items.retain(|item| item.id != id);
+        }
+        sent
     }
     pub fn push(&mut self, notification: Notification) {
         self.items.push(notification);

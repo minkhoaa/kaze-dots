@@ -1,10 +1,18 @@
 use crate::{
     annotation_document::{AnnotationPoint as Point, AnnotationRect as Rect},
-    screenshot_geometry::LogicalRect,
-    screenshot_region_gesture::{
-        region_press_gesture, DragMode, RegionDrag, RegionPress, REGION_HANDLE_MARGIN,
+    annotation_raster::{
+        draw_bitmap_text, fill_rect_alpha, fill_rounded_rect, measure_bitmap_text, stroke_rect,
     },
+    canvas,
+    screenshot_geometry::LogicalRect,
+    screenshot_region_badge::place_region_badge,
+    screenshot_region_gesture::{
+        hit_test_selection, region_press_gesture, DragMode, OverlayCursorHint, RegionDrag,
+        RegionPress, REGION_HANDLE_MARGIN,
+    },
+    Result, ScreencopyImage,
 };
+use image::{imageops, Rgba};
 use kaze_wayland::core_wl::wayland_connection::OutputId;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,6 +28,25 @@ pub enum RegionOutcome {
     Selected(LogicalRect, ConfirmAction),
     Fullscreen(OutputId),
     Cancelled(Option<LogicalRect>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionOverlayAction {
+    Confirm(ConfirmAction),
+    Cancel,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionOverlayHit {
+    pub action: RegionOverlayAction,
+    pub rect: Rect,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegionOverlayLayout {
+    pub local_selection: Option<Rect>,
+    pub dimension_badge: Option<(Rect, String)>,
+    pub action_hits: Vec<RegionOverlayHit>,
 }
 
 pub trait RegionPresentation {
@@ -53,16 +80,35 @@ impl ScreenshotRegionOverlay {
             active: desktop.width > 0 && desktop.height > 0,
         }
     }
-    pub fn present(&self, presentation: &mut impl RegionPresentation) {
-        presentation.update(
-            self.selection,
-            self.confirming(),
-            self.drag.map_or(DragMode::None, |d| d.mode),
-        );
+
+    pub fn desktop(&self) -> Rect {
+        self.desktop
     }
+
+    pub fn selection(&self) -> Option<Rect> {
+        self.selection
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    pub fn drag_mode(&self) -> DragMode {
+        self.drag.map_or(DragMode::None, |d| d.mode)
+    }
+
+    pub fn present(&self, presentation: &mut impl RegionPresentation) {
+        presentation.update(self.selection, self.confirming(), self.drag_mode());
+    }
+
     pub fn confirming(&self) -> bool {
         self.active && self.drag.is_none() && self.valid_selection().is_some() && !self.fullscreen
     }
+
     pub fn valid_selection(&self) -> Option<LogicalRect> {
         let r = self.selection?;
         let x = r.x.floor() as i32;
@@ -74,6 +120,161 @@ impl ScreenshotRegionOverlay {
             height: (r.bottom().ceil() as i32).saturating_sub(y),
         })
     }
+
+    pub fn global_point(&self, output_rect: LogicalRect, local: Point) -> Point {
+        Point::new(
+            f64::from(output_rect.x) + local.x,
+            f64::from(output_rect.y) + local.y,
+        )
+    }
+
+    pub fn local_selection_for_output(&self, output_rect: LogicalRect) -> Option<Rect> {
+        let sel = self.selection?;
+        let out = output_rect.as_rect();
+        let x0 = sel.x.max(out.x);
+        let y0 = sel.y.max(out.y);
+        let x1 = sel.right().min(out.right());
+        let y1 = sel.bottom().min(out.bottom());
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(Rect {
+            x: x0 - out.x,
+            y: y0 - out.y,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
+
+    pub fn cursor_hint_at(
+        &self,
+        p: Point,
+        modifier_mode: bool,
+        modifier_held: bool,
+    ) -> OverlayCursorHint {
+        if !self.active || !p.finite() {
+            return OverlayCursorHint::Default;
+        }
+        if self.fullscreen {
+            return OverlayCursorHint::Default;
+        }
+        if let Some(drag) = self.drag {
+            return drag.mode.cursor_hint();
+        }
+        if modifier_mode && !modifier_held {
+            return OverlayCursorHint::Crosshair;
+        }
+        if let Some(sel) = self.confirming().then_some(self.selection).flatten() {
+            if modifier_mode {
+                return if sel.inflate(REGION_HANDLE_MARGIN).contains(p) {
+                    OverlayCursorHint::Move
+                } else {
+                    OverlayCursorHint::Crosshair
+                };
+            }
+            return hit_test_selection(p, sel, REGION_HANDLE_MARGIN).cursor_hint();
+        }
+        OverlayCursorHint::Crosshair
+    }
+
+    pub fn cursor_hint_in_output(
+        &self,
+        output_rect: LogicalRect,
+        local: Point,
+        modifier_mode: bool,
+        modifier_held: bool,
+    ) -> OverlayCursorHint {
+        if self.hit_test_action(output_rect, local).is_some() {
+            return OverlayCursorHint::Default;
+        }
+        let global = self.global_point(output_rect, local);
+        self.cursor_hint_at(global, modifier_mode, modifier_held)
+    }
+
+    pub fn layout_for_output(&self, output_rect: LogicalRect) -> RegionOverlayLayout {
+        let mut layout = RegionOverlayLayout::default();
+        if output_rect.width <= 0 || output_rect.height <= 0 {
+            return layout;
+        }
+        let local_sel = self.local_selection_for_output(output_rect);
+        layout.local_selection = local_sel;
+        let out_w = f64::from(output_rect.width);
+        let out_h = f64::from(output_rect.height);
+        if let (Some(sel), Some(valid)) = (local_sel, self.valid_selection()) {
+            let label = format!("{}X{}", valid.width, valid.height);
+            let (tw, th) = measure_bitmap_text(&label, 14.0);
+            let badge_size = (tw + 14.0, th + 10.0);
+            let pos = place_region_badge((out_w, out_h), sel, badge_size);
+            layout.dimension_badge = Some((
+                Rect {
+                    x: pos.x,
+                    y: pos.y,
+                    width: badge_size.0,
+                    height: badge_size.1,
+                },
+                label,
+            ));
+        }
+        if self.confirming() && (local_sel.is_some() || output_rect.contains_origin_or_first()) {
+            let items = [
+                (
+                    RegionOverlayAction::Confirm(ConfirmAction::ForceClipboard),
+                    "COPY",
+                ),
+                (
+                    RegionOverlayAction::Confirm(ConfirmAction::ForceSave),
+                    "SAVE",
+                ),
+                (
+                    RegionOverlayAction::Confirm(ConfirmAction::Default),
+                    "CONFIRM",
+                ),
+                (RegionOverlayAction::Cancel, "CANCEL"),
+            ];
+            let btn_h = 30.0;
+            let gap = 8.0;
+            let pad = 8.0;
+            let widths: Vec<f64> = items
+                .iter()
+                .map(|(_, text)| (measure_bitmap_text(text, 12.0).0 + 20.0).max(58.0))
+                .collect();
+            let total_w: f64 = widths.iter().sum::<f64>()
+                + gap * (items.len().saturating_sub(1) as f64)
+                + 2.0 * pad;
+            let mut x = ((out_w - total_w) * 0.5).max(8.0) + pad;
+            let y = (out_h - btn_h - 24.0).max(8.0);
+            for ((action, _), width) in items.into_iter().zip(widths) {
+                layout.action_hits.push(RegionOverlayHit {
+                    action,
+                    rect: Rect {
+                        x,
+                        y,
+                        width,
+                        height: btn_h,
+                    },
+                });
+                x += width + gap;
+            }
+        }
+        layout
+    }
+
+    pub fn hit_test_action(
+        &self,
+        output_rect: LogicalRect,
+        local: Point,
+    ) -> Option<RegionOverlayAction> {
+        if !local.finite() || !self.confirming() {
+            return None;
+        }
+        let layout = self.layout_for_output(output_rect);
+        layout
+            .action_hits
+            .into_iter()
+            .find(|hit| hit.rect.contains(local))
+            .map(|hit| hit.action)
+    }
+
     pub fn press(
         &mut self,
         p: Point,
@@ -114,11 +315,44 @@ impl ScreenshotRegionOverlay {
         }
         None
     }
+
+    pub fn press_in_output(
+        &mut self,
+        output: OutputId,
+        output_rect: LogicalRect,
+        local: Point,
+        right_button: bool,
+        modifier_mode: bool,
+        modifier_held: bool,
+    ) -> Option<RegionOutcome> {
+        if !self.active || !local.finite() {
+            return None;
+        }
+        if !right_button {
+            if let Some(action) = self.hit_test_action(output_rect, local) {
+                return match action {
+                    RegionOverlayAction::Confirm(confirm) => self.confirm(confirm),
+                    RegionOverlayAction::Cancel => self.cancel(),
+                };
+            }
+        }
+        let global = self.global_point(output_rect, local);
+        self.press(global, output, right_button, modifier_mode, modifier_held)
+    }
+
     pub fn motion(&mut self, p: Point) {
         if let Some(drag) = self.drag.filter(|_| p.finite()) {
             self.selection = Some(drag.update(p, self.desktop));
         }
     }
+
+    pub fn motion_in_output(&mut self, output_rect: LogicalRect, local: Point) {
+        if local.finite() {
+            let global = self.global_point(output_rect, local);
+            self.motion(global);
+        }
+    }
+
     pub fn release(&mut self) -> Option<RegionOutcome> {
         self.drag.take()?;
         if self.require_confirmation {
@@ -127,6 +361,7 @@ impl ScreenshotRegionOverlay {
             self.confirm(ConfirmAction::Default)
         }
     }
+
     pub fn select_all(&mut self) -> Option<RegionOutcome> {
         if !self.active || self.fullscreen {
             return None;
@@ -139,6 +374,7 @@ impl ScreenshotRegionOverlay {
             self.confirm(ConfirmAction::Default)
         }
     }
+
     pub fn confirm(&mut self, action: ConfirmAction) -> Option<RegionOutcome> {
         if !self.confirming() {
             return None;
@@ -147,6 +383,7 @@ impl ScreenshotRegionOverlay {
         self.active = false;
         Some(RegionOutcome::Selected(r, action))
     }
+
     pub fn cancel(&mut self) -> Option<RegionOutcome> {
         if !self.active {
             return None;
@@ -154,5 +391,272 @@ impl ScreenshotRegionOverlay {
         self.drag = None;
         self.active = false;
         Some(RegionOutcome::Cancelled(self.valid_selection()))
+    }
+
+    pub fn handle_key(
+        &mut self,
+        key_name: &str,
+        ctrl: bool,
+        space_modifier_held: bool,
+    ) -> Option<RegionOutcome> {
+        if !self.active {
+            return None;
+        }
+        if ctrl && key_name.eq_ignore_ascii_case("a") {
+            return self.select_all();
+        }
+        match key_name {
+            "Escape" => self.cancel(),
+            "Return" | "KP_Enter" | "Enter" => self.confirm(ConfirmAction::Default),
+            "space" | " " if !space_modifier_held => self.confirm(ConfirmAction::Default),
+            "c" | "C" if self.confirming() => self.confirm(ConfirmAction::ForceClipboard),
+            "s" | "S" if self.confirming() => self.confirm(ConfirmAction::ForceSave),
+            _ => None,
+        }
+    }
+
+    pub fn paint_output(
+        &self,
+        output_rect: LogicalRect,
+        scale: f64,
+        frozen: Option<&ScreencopyImage>,
+        hovered_output: bool,
+        hovered_action: Option<RegionOverlayAction>,
+    ) -> Result<(ScreencopyImage, RegionOverlayLayout)> {
+        if output_rect.width <= 0 || output_rect.height <= 0 || !scale.is_finite() || scale <= 0.0 {
+            return Err(crate::CaptureError::Geometry);
+        }
+        let scale = scale.clamp(0.1, 16.0);
+        let buf_w = (f64::from(output_rect.width) * scale).round().max(1.0) as u32;
+        let buf_h = (f64::from(output_rect.height) * scale).round().max(1.0) as u32;
+        let mut image = match frozen {
+            Some(bg) if bg.width() == buf_w && bg.height() == buf_h => bg.clone(),
+            Some(bg) if bg.width() > 0 && bg.height() > 0 => {
+                imageops::resize(bg, buf_w, buf_h, imageops::FilterType::Triangle)
+            }
+            _ => canvas(buf_w, buf_h)?,
+        };
+        let layout = self.layout_for_output(output_rect);
+        let scrim = Rgba([0, 0, 0, 140]);
+        let fw = f64::from(buf_w);
+        let fh = f64::from(buf_h);
+
+        if self.fullscreen {
+            let dim = if hovered_output {
+                Rgba([0, 0, 0, 48])
+            } else {
+                scrim
+            };
+            fill_rect_alpha(
+                &mut image,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: fw,
+                    height: fh,
+                },
+                dim,
+            );
+            if hovered_output {
+                stroke_rect(
+                    &mut image,
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: fw,
+                        height: fh,
+                    },
+                    (3.0 * scale).max(1.0),
+                    Rgba([130, 190, 255, 255]),
+                );
+            }
+            return Ok((image, layout));
+        }
+
+        if let Some(sel) = layout.local_selection {
+            let sx = (sel.x * scale).clamp(0.0, fw);
+            let sy = (sel.y * scale).clamp(0.0, fh);
+            let sr = (sel.right() * scale).clamp(sx, fw);
+            let sb = (sel.bottom() * scale).clamp(sy, fh);
+            let s_rect = Rect {
+                x: sx,
+                y: sy,
+                width: (sr - sx).max(0.0),
+                height: (sb - sy).max(0.0),
+            };
+            fill_rect_alpha(
+                &mut image,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: fw,
+                    height: sy,
+                },
+                scrim,
+            );
+            fill_rect_alpha(
+                &mut image,
+                Rect {
+                    x: 0.0,
+                    y: sb,
+                    width: fw,
+                    height: (fh - sb).max(0.0),
+                },
+                scrim,
+            );
+            fill_rect_alpha(
+                &mut image,
+                Rect {
+                    x: 0.0,
+                    y: sy,
+                    width: sx,
+                    height: s_rect.height,
+                },
+                scrim,
+            );
+            fill_rect_alpha(
+                &mut image,
+                Rect {
+                    x: sr,
+                    y: sy,
+                    width: (fw - sr).max(0.0),
+                    height: s_rect.height,
+                },
+                scrim,
+            );
+            stroke_rect(
+                &mut image,
+                s_rect,
+                (2.0 * scale).max(1.0),
+                Rgba([255, 255, 255, 240]),
+            );
+            if self.confirming() {
+                let handle = (8.0 * scale).max(4.0);
+                let half = handle * 0.5;
+                let points = [
+                    (sx, sy),
+                    (sx + s_rect.width * 0.5, sy),
+                    (sr, sy),
+                    (sx, sy + s_rect.height * 0.5),
+                    (sr, sy + s_rect.height * 0.5),
+                    (sx, sb),
+                    (sx + s_rect.width * 0.5, sb),
+                    (sr, sb),
+                ];
+                for (hx, hy) in points {
+                    fill_rect_alpha(
+                        &mut image,
+                        Rect {
+                            x: hx - half,
+                            y: hy - half,
+                            width: handle,
+                            height: handle,
+                        },
+                        Rgba([255, 255, 255, 255]),
+                    );
+                }
+            }
+        } else {
+            fill_rect_alpha(
+                &mut image,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: fw,
+                    height: fh,
+                },
+                scrim,
+            );
+        }
+
+        if let Some((badge, label)) = &layout.dimension_badge {
+            let scaled_badge = Rect {
+                x: badge.x * scale,
+                y: badge.y * scale,
+                width: badge.width * scale,
+                height: badge.height * scale,
+            };
+            fill_rounded_rect(
+                &mut image,
+                scaled_badge,
+                6.0 * scale,
+                Rgba([20, 22, 28, 220]),
+            );
+            draw_bitmap_text(
+                &mut image,
+                label,
+                scaled_badge.x + 7.0 * scale,
+                scaled_badge.y + 5.0 * scale,
+                14.0 * scale,
+                Rgba([245, 247, 250, 255]),
+            );
+        }
+
+        if !layout.action_hits.is_empty() {
+            let first = layout.action_hits[0].rect;
+            let last = layout.action_hits[layout.action_hits.len() - 1].rect;
+            let bar = Rect {
+                x: (first.x - 8.0) * scale,
+                y: (first.y - 6.0) * scale,
+                width: (last.right() - first.x + 16.0) * scale,
+                height: (first.height + 12.0) * scale,
+            };
+            fill_rounded_rect(&mut image, bar, 10.0 * scale, Rgba([24, 26, 32, 235]));
+            for hit in &layout.action_hits {
+                let text = match hit.action {
+                    RegionOverlayAction::Confirm(ConfirmAction::ForceClipboard) => "COPY",
+                    RegionOverlayAction::Confirm(ConfirmAction::ForceSave) => "SAVE",
+                    RegionOverlayAction::Confirm(ConfirmAction::Default) => "CONFIRM",
+                    RegionOverlayAction::Cancel => "CANCEL",
+                };
+                let is_hovered = hovered_action == Some(hit.action);
+                let fill = match (hit.action, is_hovered) {
+                    (RegionOverlayAction::Confirm(ConfirmAction::Default), false) => {
+                        Rgba([95, 165, 255, 255])
+                    }
+                    (RegionOverlayAction::Confirm(ConfirmAction::Default), true) => {
+                        Rgba([130, 185, 255, 255])
+                    }
+                    (_, true) => Rgba([72, 78, 92, 255]),
+                    (_, false) => Rgba([46, 50, 60, 255]),
+                };
+                let fg = if matches!(
+                    hit.action,
+                    RegionOverlayAction::Confirm(ConfirmAction::Default)
+                ) {
+                    Rgba([16, 20, 28, 255])
+                } else {
+                    Rgba([242, 244, 248, 255])
+                };
+                let pill = Rect {
+                    x: hit.rect.x * scale,
+                    y: hit.rect.y * scale,
+                    width: hit.rect.width * scale,
+                    height: hit.rect.height * scale,
+                };
+                fill_rounded_rect(&mut image, pill, 6.0 * scale, fill);
+                let (tw, th) = measure_bitmap_text(text, 12.0 * scale);
+                draw_bitmap_text(
+                    &mut image,
+                    text,
+                    pill.x + (pill.width - tw) * 0.5,
+                    pill.y + (pill.height - th) * 0.5,
+                    12.0 * scale,
+                    fg,
+                );
+            }
+        }
+
+        Ok((image, layout))
+    }
+}
+
+trait LogicalRectExt {
+    fn contains_origin_or_first(self) -> bool;
+}
+
+impl LogicalRectExt for LogicalRect {
+    fn contains_origin_or_first(self) -> bool {
+        self.x <= 0 && self.right() > 0 && self.y <= 0 && self.bottom() > 0
     }
 }

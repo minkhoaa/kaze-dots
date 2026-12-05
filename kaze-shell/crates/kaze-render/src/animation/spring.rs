@@ -34,26 +34,6 @@ impl SpringAnimation {
         spring.set_rest_threshold(0.0005);
         spring
     }
-    pub fn kds_micro(value: f32) -> Self {
-        let mut spring = Self::new(value, 520.0, 46.0);
-        spring.set_rest_threshold(0.004);
-        spring
-    }
-    pub fn kds_snappy(value: f32) -> Self {
-        let mut spring = Self::new(value, 360.0, 34.0);
-        spring.set_rest_threshold(0.004);
-        spring
-    }
-    pub fn kds_fluid(value: f32) -> Self {
-        let mut spring = Self::new(value, 260.0, 28.0);
-        spring.set_rest_threshold(0.004);
-        spring
-    }
-    pub fn kds_gentle(value: f32) -> Self {
-        let mut spring = Self::new(value, 220.0, 30.0);
-        spring.set_rest_threshold(0.004);
-        spring
-    }
     pub fn set_target(&mut self, target: f32) {
         self.target = target;
     }

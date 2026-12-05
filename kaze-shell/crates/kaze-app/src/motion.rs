@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kaze_render::animation::{Easing, SpringAnimation};
 use kaze_render::{FramePixmap, Scene, SoftwareRenderer, SurfaceTransition};
@@ -45,6 +45,7 @@ pub struct ShellMotion {
     panel_started: Instant,
     panel_progress: f32,
     panel_cached: Option<(PanelId, u32, u32, FramePixmap)>,
+    panel_cached_spec: Option<(PanelId, SurfaceSpec)>,
     closing_panel: Option<ClosingPanelSnapshot>,
 
     ws_prev: Option<i32>,
@@ -88,11 +89,17 @@ pub struct ShellMotion {
     wp_next: Option<FramePixmap>,
     wp_started: Instant,
     wp_animating: bool,
+    wp_duration_ms: f32,
     wp_last_path: Option<String>,
+
+    toast_countdown_active: bool,
 
     lock_started: Instant,
     lock_animating: bool,
     lock_was_locked: bool,
+
+    idle_grace: Option<(u64, Instant, Duration)>,
+    idle_grace_progress: f32,
 }
 
 impl Default for ShellMotion {
@@ -115,46 +122,51 @@ impl ShellMotion {
             panel_started: now,
             panel_progress: 1.0,
             panel_cached: None,
+            panel_cached_spec: None,
             closing_panel: None,
             ws_prev: None,
             ws_active: 1,
-            ws_spring: SpringAnimation::kds_fluid(1.0),
+            ws_spring: SpringAnimation::expressive_spatial(1.0),
             hover_active: false,
-            hover_x: SpringAnimation::kds_micro(0.0),
-            hover_y: SpringAnimation::kds_micro(0.0),
-            hover_w: SpringAnimation::kds_micro(0.0),
-            hover_h: SpringAnimation::kds_micro(0.0),
-            hover_alpha: SpringAnimation::kds_micro(0.0),
-            osd_presence: SpringAnimation::kds_snappy(0.0),
-            osd_level: SpringAnimation::kds_micro(0.0),
+            hover_x: SpringAnimation::expressive_fast(0.0),
+            hover_y: SpringAnimation::expressive_fast(0.0),
+            hover_w: SpringAnimation::expressive_fast(0.0),
+            hover_h: SpringAnimation::expressive_fast(0.0),
+            hover_alpha: SpringAnimation::critically_damped(0.0),
+            osd_presence: SpringAnimation::expressive_spatial(0.0),
+            osd_level: SpringAnimation::expressive_fast(0.0),
             osd_active_last: false,
             osd_last_spec: None,
             osd_last_frame: None,
             toasts: HashMap::new(),
-            launcher_sel: SpringAnimation::kds_micro(0.0),
+            launcher_sel: SpringAnimation::expressive_fast(0.0),
             launcher_sel_init: false,
-            launcher_scroll: SpringAnimation::kds_gentle(0.0),
-            clipboard_scroll: SpringAnimation::kds_gentle(0.0),
-            settings_scroll: SpringAnimation::kds_gentle(0.0),
-            wallpaper_scroll: SpringAnimation::kds_gentle(0.0),
+            launcher_scroll: SpringAnimation::critically_damped(0.0),
+            clipboard_scroll: SpringAnimation::critically_damped(0.0),
+            settings_scroll: SpringAnimation::critically_damped(0.0),
+            wallpaper_scroll: SpringAnimation::critically_damped(0.0),
             cc_tab: None,
-            cc_tab_index: SpringAnimation::kds_fluid(0.0),
+            cc_tab_index: SpringAnimation::expressive_spatial(0.0),
             cc_tab_init: false,
             cc_tab_started: now,
             cc_tab_dir: 1.0,
             cc_tab_animating: false,
-            cc_vol: SpringAnimation::kds_micro(0.5),
-            cc_mic: SpringAnimation::kds_micro(0.5),
-            cc_bright: SpringAnimation::kds_micro(0.7),
+            cc_vol: SpringAnimation::expressive_fast(0.5),
+            cc_mic: SpringAnimation::expressive_fast(0.5),
+            cc_bright: SpringAnimation::expressive_fast(0.7),
             cc_sliders_init: false,
             wp_prev: None,
             wp_next: None,
             wp_started: now,
             wp_animating: false,
+            wp_duration_ms: 600.0,
             wp_last_path: None,
+            toast_countdown_active: false,
             lock_started: now,
             lock_animating: false,
             lock_was_locked: false,
+            idle_grace: None,
+            idle_grace_progress: 0.0,
         }
     }
 
@@ -169,6 +181,7 @@ impl ShellMotion {
         if (self.scale - clamped).abs() > 0.01 {
             self.scale = clamped;
             self.panel_cached = None;
+            self.panel_cached_spec = None;
             self.wp_prev = None;
             self.wp_next = None;
             self.wp_animating = false;
@@ -223,6 +236,7 @@ impl ShellMotion {
         };
         self.panel_progress = 1.0;
         self.panel_cached = None;
+        self.panel_cached_spec = None;
         self.closing_panel = None;
         self.ws_prev = None;
         self.ws_spring.snap(1.0);
@@ -253,10 +267,96 @@ impl ShellMotion {
         self.wp_next = None;
         self.wp_animating = false;
         self.lock_animating = false;
+        if self.idle_grace.is_some() {
+            self.idle_grace_progress = 1.0;
+        }
     }
 
     pub fn invalidate_panel_cache(&mut self) {
         self.panel_cached = None;
+        self.panel_cached_spec = None;
+    }
+
+    pub fn opening_panel_surface(&self, panel_id: &PanelId) -> Option<(SurfaceSpec, Scene)> {
+        if !self.is_active_mode()
+            || self.panel_phase != PanelPhase::Opening
+            || self.panel_progress >= 0.999
+        {
+            return None;
+        }
+        let (cached_id, w, h, frame) = self.panel_cached.as_ref()?;
+        let (spec_id, spec) = self.panel_cached_spec.as_ref()?;
+        if cached_id != panel_id || spec_id != panel_id || spec.width != *w || spec.height != *h {
+            return None;
+        }
+        let t = self.panel_progress.clamp(0.0, 1.0);
+        let spatial = Easing::ExpressiveDefaultSpatial.sample(t);
+        let alpha = Easing::ExpressiveFastEffects.sample(t);
+        let is_top = spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM);
+        let is_bottom = spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP);
+        let spatial_unit = spatial.clamp(0.0, 1.0);
+        let (pivot_x, pivot_y, sx, sy, ty) = if is_top {
+            (
+                spec.width as f32 * 0.5,
+                0.0,
+                0.93 + 0.07 * spatial_unit,
+                0.86 + 0.14 * spatial_unit,
+                -14.0 * (1.0 - spatial),
+            )
+        } else if is_bottom {
+            (
+                spec.width as f32 * 0.5,
+                spec.height as f32,
+                0.93 + 0.07 * spatial_unit,
+                0.86 + 0.14 * spatial_unit,
+                14.0 * (1.0 - spatial),
+            )
+        } else {
+            (
+                spec.width as f32 * 0.5,
+                spec.height as f32 * 0.5,
+                0.90 + 0.10 * spatial_unit,
+                0.90 + 0.10 * spatial_unit,
+                18.0 * (1.0 - spatial),
+            )
+        };
+        let scene = Scene::new(spec.width, spec.height).with_transition(SurfaceTransition {
+            translate_x: 0.0,
+            translate_y: ty,
+            scale_x: sx,
+            scale_y: sy,
+            pivot_x,
+            pivot_y,
+            opacity: alpha.clamp(0.0, 1.0),
+            cached_frame: Some(frame.clone()),
+            crossfade_from: None,
+            crossfade_alpha: 0.0,
+        });
+        Some((spec.clone(), scene))
+    }
+
+    pub fn is_panel_opening(&self) -> bool {
+        self.is_active_mode()
+            && self.panel_phase == PanelPhase::Opening
+            && self.panel_progress < 0.999
+    }
+
+    pub fn cached_panel_size(&self, panel_id: &PanelId) -> Option<(u32, u32)> {
+        self.panel_cached
+            .as_ref()
+            .and_then(|(id, w, h, _)| (id == panel_id).then_some((*w, *h)))
+    }
+
+    pub fn set_wallpaper_transition_duration_ms(&mut self, duration_ms: f32) {
+        self.wp_duration_ms = if duration_ms.is_finite() {
+            duration_ms.clamp(0.0, 5000.0)
+        } else {
+            600.0
+        };
+    }
+
+    pub fn sync_toast_countdown(&mut self, active: bool) {
+        self.toast_countdown_active = active;
     }
 
     pub fn notify_workspace(&mut self, active_id: i32) {
@@ -363,6 +463,7 @@ impl ShellMotion {
             };
             self.panel_progress = 1.0;
             self.panel_cached = None;
+            self.panel_cached_spec = None;
             self.closing_panel = None;
             return;
         }
@@ -373,6 +474,7 @@ impl ShellMotion {
                 self.panel_started = now;
                 self.panel_progress = 0.0;
                 self.panel_cached = None;
+                self.panel_cached_spec = None;
                 self.closing_panel = None;
                 self.launcher_sel_init = false;
                 self.cc_tab_init = false;
@@ -395,6 +497,7 @@ impl ShellMotion {
                         self.closing_panel = Some(ClosingPanelSnapshot {
                             spec: SurfaceSpec {
                                 keyboard_mode: KeyboardMode::None,
+                                input_rect: Some((0, 0, 0, 0)),
                                 ..spec
                             },
                             frame,
@@ -412,6 +515,7 @@ impl ShellMotion {
                 self.panel_phase = PanelPhase::Idle;
                 self.panel_progress = 1.0;
                 self.panel_cached = None;
+                self.panel_cached_spec = None;
                 self.closing_panel = None;
             }
         }
@@ -441,6 +545,7 @@ impl ShellMotion {
                 if let Some(f) = &rendered {
                     self.panel_cached =
                         Some((panel_id.clone(), spec.width, spec.height, f.clone()));
+                    self.panel_cached_spec = Some((panel_id.clone(), spec.clone()));
                 }
                 rendered
             }
@@ -449,24 +554,20 @@ impl ShellMotion {
         let is_bottom = spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP);
         let spatial_unit = spatial.clamp(0.0, 1.0);
         let (pivot_x, pivot_y, sx, sy, ty) = if is_top {
-            let offset = (-28.0 * (1.0 - spatial)).round() as i32;
-            spec.margins.0 = spec.margins.0.saturating_add(offset);
             (
                 spec.width as f32 * 0.5,
                 0.0,
                 0.93 + 0.07 * spatial_unit,
                 0.86 + 0.14 * spatial_unit,
-                0.0,
+                -14.0 * (1.0 - spatial),
             )
         } else if is_bottom {
-            let offset = (-28.0 * (1.0 - spatial)).round() as i32;
-            spec.margins.2 = spec.margins.2.saturating_add(offset);
             (
                 spec.width as f32 * 0.5,
                 spec.height as f32,
                 0.93 + 0.07 * spatial_unit,
                 0.86 + 0.14 * spatial_unit,
-                0.0,
+                14.0 * (1.0 - spatial),
             )
         } else {
             (
@@ -506,22 +607,20 @@ impl ShellMotion {
         let is_top = spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM);
         let is_bottom = spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP);
         let (pivot_x, pivot_y, sx, sy, ty) = if is_top {
-            spec.margins.0 = spec.margins.0.saturating_sub((14.0 * e).round() as i32);
             (
                 spec.width as f32 * 0.5,
                 0.0,
                 1.0 - 0.04 * e,
                 1.0 - 0.08 * e,
-                0.0,
+                -14.0 * e,
             )
         } else if is_bottom {
-            spec.margins.2 = spec.margins.2.saturating_sub((14.0 * e).round() as i32);
             (
                 spec.width as f32 * 0.5,
                 spec.height as f32,
                 1.0 - 0.04 * e,
                 1.0 - 0.08 * e,
-                0.0,
+                14.0 * e,
             )
         } else {
             (
@@ -591,11 +690,20 @@ impl ShellMotion {
         let p = self.osd_presence.value();
         let p_unit = p.clamp(0.0, 1.0);
         if (p - 1.0).abs() < 0.002 && self.osd_presence.is_idle() {
-            self.osd_last_frame = None;
+            if active {
+                if let Ok(rendered) = SoftwareRenderer::new(self.scale).render_frame(scene) {
+                    self.osd_last_frame = Some(rendered);
+                }
+            }
             return;
         }
-        let offset = (26.0 * (1.0 - p)).round() as i32;
-        spec.margins.2 = spec.margins.2.saturating_sub(offset);
+        let ty = if spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM) {
+            -26.0 * (1.0 - p_unit)
+        } else if spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP) {
+            26.0 * (1.0 - p_unit)
+        } else {
+            0.0
+        };
         let cached = if !active {
             self.osd_last_frame.clone()
         } else {
@@ -605,11 +713,11 @@ impl ShellMotion {
         };
         scene.transition = Some(SurfaceTransition {
             translate_x: 0.0,
-            translate_y: 0.0,
+            translate_y: ty,
             scale_x: 0.90 + 0.10 * p_unit,
             scale_y: 0.88 + 0.12 * p_unit,
             pivot_x: spec.width as f32 * 0.5,
-            pivot_y: spec.height as f32,
+            pivot_y: spec.height as f32 * 0.5,
             opacity: p_unit,
             cached_frame: cached,
             crossfade_from: None,
@@ -625,18 +733,23 @@ impl ShellMotion {
         if p <= 0.015 {
             return None;
         }
-        let mut spec = self.osd_last_spec.clone()?;
+        let spec = self.osd_last_spec.clone()?;
         let frame = self.osd_last_frame.clone()?;
         let p_unit = p.clamp(0.0, 1.0);
-        let offset = (26.0 * (1.0 - p)).round() as i32;
-        spec.margins.2 = spec.margins.2.saturating_sub(offset);
+        let ty = if spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM) {
+            -26.0 * (1.0 - p_unit)
+        } else if spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP) {
+            26.0 * (1.0 - p_unit)
+        } else {
+            0.0
+        };
         let scene = Scene::new(spec.width, spec.height).with_transition(SurfaceTransition {
             translate_x: 0.0,
-            translate_y: 0.0,
+            translate_y: ty,
             scale_x: 0.90 + 0.10 * p_unit,
             scale_y: 0.88 + 0.12 * p_unit,
             pivot_x: spec.width as f32 * 0.5,
-            pivot_y: spec.height as f32,
+            pivot_y: spec.height as f32 * 0.5,
             opacity: p_unit,
             cached_frame: Some(frame),
             crossfade_from: None,
@@ -670,18 +783,21 @@ impl ShellMotion {
         track.exiting = false;
         track.slide.set_target(1.0);
         track.top.set_target(target_top as f32);
-        spec.margins.0 = track.top.value().round() as i32;
         let p = track.slide.value();
         let p_unit = p.clamp(0.0, 1.0);
-        let slide_x = (36.0 * (1.0 - p)).round() as i32;
-        spec.margins.1 = spec.margins.1.saturating_sub(slide_x);
+        let slide_x = 36.0 * (1.0 - p);
+        let offset_y = (track.top.value() - target_top as f32).clamp(-64.0, 64.0);
         track.last_spec = Some(spec.clone());
-        if (p - 1.0).abs() > 0.002 || !track.slide.is_idle() {
+        if (p - 1.0).abs() > 0.002
+            || !track.slide.is_idle()
+            || offset_y.abs() > 0.5
+            || !track.top.is_idle()
+        {
             let rendered = SoftwareRenderer::new(self.scale).render_frame(scene).ok();
             track.last_frame = rendered.clone();
             scene.transition = Some(SurfaceTransition {
-                translate_x: 0.0,
-                translate_y: 0.0,
+                translate_x: slide_x,
+                translate_y: offset_y,
                 scale_x: 0.94 + 0.06 * p_unit,
                 scale_y: 0.94 + 0.06 * p_unit,
                 pivot_x: spec.width as f32,
@@ -694,6 +810,73 @@ impl ShellMotion {
         } else if track.last_frame.is_none() {
             track.last_frame = SoftwareRenderer::new(self.scale).render_frame(scene).ok();
         }
+    }
+
+    pub fn begin_toast_exit(&mut self, id: u32) {
+        if !self.is_active_mode() {
+            self.toasts.remove(&id);
+            return;
+        }
+        if let Some(track) = self.toasts.get_mut(&id) {
+            track.exiting = true;
+            track.slide.set_target(0.0);
+        }
+    }
+
+    pub fn toast_in_surface_progress(&self, id: u32) -> (f32, f32, bool) {
+        if let Some(track) = self.toasts.get(&id) {
+            let p = track.slide.value();
+            (p.clamp(0.0, 1.0), 36.0 * (1.0 - p), track.exiting)
+        } else {
+            (1.0, 0.0, false)
+        }
+    }
+
+    pub fn toast_vertical_offset(&self, id: u32, target_top: i32) -> f32 {
+        if let Some(track) = self.toasts.get(&id) {
+            (track.top.value() - target_top as f32).clamp(-64.0, 64.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn exiting_toast_ids(&self) -> Vec<u32> {
+        self.toasts
+            .iter()
+            .filter_map(|(&id, track)| track.exiting.then_some(id))
+            .collect()
+    }
+
+    pub fn exiting_toast_transition(&self, id: u32) -> Option<(SurfaceSpec, Scene)> {
+        if !self.is_active_mode() {
+            return None;
+        }
+        let track = self.toasts.get(&id)?;
+        if !track.exiting {
+            return None;
+        }
+        let p = track.slide.value();
+        if p <= 0.015 {
+            return None;
+        }
+        let mut spec = track.last_spec.clone()?;
+        let frame = track.last_frame.clone()?;
+        let p_unit = p.clamp(0.0, 1.0);
+        spec.keyboard_mode = KeyboardMode::None;
+        spec.input_rect = Some((0, 0, 0, 0));
+        let scene = Scene::new(spec.width, spec.height).with_transition(SurfaceTransition {
+            translate_x: 36.0 * (1.0 - p),
+            translate_y: 0.0,
+            scale_x: 0.94 + 0.06 * p_unit,
+            scale_y: 0.94 + 0.06 * p_unit,
+            pivot_x: spec.width as f32,
+            pivot_y: spec.height as f32 * 0.5,
+            opacity: p_unit,
+            cached_frame: Some(frame),
+            crossfade_from: None,
+            crossfade_alpha: 0.0,
+        });
+        Some((spec, scene))
     }
 
     pub fn collect_exiting_toasts(
@@ -718,24 +901,26 @@ impl ShellMotion {
                 } else if let (Some(mut spec), Some(frame)) =
                     (track.last_spec.clone(), track.last_frame.clone())
                 {
-                    let p_unit = p.clamp(0.0, 1.0);
-                    spec.id = format!("kaze-toast-exit-{id}");
-                    let slide_x = (36.0 * (1.0 - p)).round() as i32;
-                    spec.margins.1 = 12_i32.saturating_sub(slide_x);
-                    let scene =
-                        Scene::new(spec.width, spec.height).with_transition(SurfaceTransition {
-                            translate_x: 0.0,
-                            translate_y: 0.0,
-                            scale_x: 0.94 + 0.06 * p_unit,
-                            scale_y: 0.94 + 0.06 * p_unit,
-                            pivot_x: spec.width as f32,
-                            pivot_y: spec.height as f32 * 0.5,
-                            opacity: p_unit,
-                            cached_frame: Some(frame),
-                            crossfade_from: None,
-                            crossfade_alpha: 0.0,
-                        });
-                    surfaces.push((spec, scene));
+                    if !surfaces.iter().any(|(existing, _)| existing.id == spec.id) {
+                        let p_unit = p.clamp(0.0, 1.0);
+                        spec.keyboard_mode = KeyboardMode::None;
+                        spec.input_rect = Some((0, 0, 0, 0));
+                        let scene = Scene::new(spec.width, spec.height).with_transition(
+                            SurfaceTransition {
+                                translate_x: 36.0 * (1.0 - p),
+                                translate_y: 0.0,
+                                scale_x: 0.94 + 0.06 * p_unit,
+                                scale_y: 0.94 + 0.06 * p_unit,
+                                pivot_x: spec.width as f32,
+                                pivot_y: spec.height as f32 * 0.5,
+                                opacity: p_unit,
+                                cached_frame: Some(frame),
+                                crossfade_from: None,
+                                crossfade_alpha: 0.0,
+                            },
+                        );
+                        surfaces.push((spec, scene));
+                    }
                 }
             }
         }
@@ -907,7 +1092,7 @@ impl ShellMotion {
         }
         let had_previous = self.wp_last_path.is_some();
         self.wp_last_path = next_owned;
-        if !self.is_active_mode() || !had_previous {
+        if !self.is_active_mode() || !had_previous || self.wp_duration_ms <= 0.0 {
             self.wp_prev = None;
             self.wp_next = None;
             self.wp_animating = false;
@@ -931,7 +1116,7 @@ impl ShellMotion {
         }
         let prev = self.wp_prev.as_ref()?;
         let next = self.wp_next.as_ref()?;
-        let dur = 600.0 / self.speed;
+        let dur = (self.wp_duration_ms / self.speed).max(1.0);
         let raw = (Instant::now().duration_since(self.wp_started).as_secs_f32() * 1000.0 / dur)
             .clamp(0.0, 1.0);
         let fade = Easing::ExpressiveDefaultEffects.sample(raw);
@@ -998,35 +1183,104 @@ impl ShellMotion {
         });
     }
 
-    pub fn has_active_animations(&self) -> bool {
-        if !self.is_active_mode() {
-            return false;
-        }
-        matches!(self.panel_phase, PanelPhase::Opening | PanelPhase::Closing)
-            || !self.ws_spring.is_idle()
-            || !self.hover_x.is_idle()
-            || !self.hover_y.is_idle()
-            || !self.hover_w.is_idle()
-            || !self.hover_h.is_idle()
-            || !self.hover_alpha.is_idle()
-            || !self.osd_presence.is_idle()
-            || !self.osd_level.is_idle()
-            || self
+    pub fn has_bar_animations(&self) -> bool {
+        self.is_active_mode()
+            && (!self.ws_spring.is_idle()
+                || !self.hover_x.is_idle()
+                || !self.hover_y.is_idle()
+                || !self.hover_w.is_idle()
+                || !self.hover_h.is_idle()
+                || !self.hover_alpha.is_idle())
+    }
+
+    pub fn has_panel_animations(&self) -> bool {
+        self.is_active_mode()
+            && (matches!(self.panel_phase, PanelPhase::Opening | PanelPhase::Closing)
+                || !self.launcher_sel.is_idle()
+                || !self.launcher_scroll.is_idle()
+                || !self.clipboard_scroll.is_idle()
+                || !self.settings_scroll.is_idle()
+                || !self.wallpaper_scroll.is_idle()
+                || !self.cc_tab_index.is_idle()
+                || self.cc_tab_animating
+                || !self.cc_vol.is_idle()
+                || !self.cc_mic.is_idle()
+                || !self.cc_bright.is_idle())
+    }
+
+    pub fn has_osd_animations(&self) -> bool {
+        self.is_active_mode() && (!self.osd_presence.is_idle() || !self.osd_level.is_idle())
+    }
+
+    pub fn has_toast_animations(&self) -> bool {
+        (self.is_active_mode()
+            && self
                 .toasts
                 .values()
-                .any(|t| !t.slide.is_idle() || !t.top.is_idle())
-            || !self.launcher_sel.is_idle()
-            || !self.launcher_scroll.is_idle()
-            || !self.clipboard_scroll.is_idle()
-            || !self.settings_scroll.is_idle()
-            || !self.wallpaper_scroll.is_idle()
-            || !self.cc_tab_index.is_idle()
-            || self.cc_tab_animating
-            || !self.cc_vol.is_idle()
-            || !self.cc_mic.is_idle()
-            || !self.cc_bright.is_idle()
-            || self.wp_animating
-            || self.lock_animating
+                .any(|t| !t.slide.is_idle() || !t.top.is_idle()))
+            || self.toast_countdown_active
+    }
+
+    pub fn has_wallpaper_animations(&self) -> bool {
+        self.is_active_mode() && self.wp_animating
+    }
+
+    pub fn begin_idle_grace(&mut self, generation: u64, started: Instant, fade: Duration) {
+        self.idle_grace = Some((generation, started, fade));
+        self.idle_grace_progress = if self.is_active_mode() { 0.0 } else { 1.0 };
+        self.last_tick = started;
+    }
+
+    pub fn end_idle_grace(&mut self, generation: u64) -> bool {
+        if self.idle_grace.is_some_and(|(gen, _, _)| gen == generation) {
+            self.idle_grace = None;
+            self.idle_grace_progress = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_idle_grace(&mut self) {
+        self.idle_grace = None;
+        self.idle_grace_progress = 0.0;
+    }
+
+    pub fn idle_grace_progress(&self) -> Option<f32> {
+        self.idle_grace.map(|_| self.idle_grace_progress)
+    }
+
+    pub fn has_idle_grace_animations(&self) -> bool {
+        self.is_active_mode() && self.idle_grace.is_some() && self.idle_grace_progress < 1.0
+    }
+
+    pub fn tick_idle_grace(&mut self, now: Instant) -> bool {
+        let Some((_, started, fade)) = self.idle_grace else {
+            return false;
+        };
+        let next = if !self.is_active_mode() {
+            1.0
+        } else {
+            (now.saturating_duration_since(started).as_secs_f32() / fade.as_secs_f32().max(0.05))
+                .clamp(0.0, 1.0)
+        };
+        let changed = (next - self.idle_grace_progress).abs() > 0.0005 || next < 1.0;
+        self.idle_grace_progress = next;
+        changed
+    }
+
+    pub fn has_lock_animations(&self) -> bool {
+        self.is_active_mode() && self.lock_animating
+    }
+
+    pub fn has_active_animations(&self) -> bool {
+        self.has_bar_animations()
+            || self.has_panel_animations()
+            || self.has_osd_animations()
+            || self.has_toast_animations()
+            || self.has_wallpaper_animations()
+            || self.has_lock_animations()
+            || self.has_idle_grace_animations()
     }
 
     pub fn tick(&mut self, now: Instant) -> bool {
@@ -1042,7 +1296,7 @@ impl ShellMotion {
 
         match self.panel_phase {
             PanelPhase::Opening => {
-                let dur = 500.0 / self.speed;
+                let dur = 200.0 / self.speed;
                 let p = (now
                     .saturating_duration_since(self.panel_started)
                     .as_secs_f32()
@@ -1053,10 +1307,11 @@ impl ShellMotion {
                 if p >= 1.0 {
                     self.panel_phase = PanelPhase::Open;
                     self.panel_cached = None;
+                    self.panel_cached_spec = None;
                 }
             }
             PanelPhase::Closing => {
-                let dur = 250.0 / self.speed;
+                let dur = 150.0 / self.speed;
                 let p = (now
                     .saturating_duration_since(self.panel_started)
                     .as_secs_f32()
@@ -1121,7 +1376,7 @@ impl ShellMotion {
         self.cc_bright.advance(dt);
 
         if self.wp_animating {
-            let dur = 600.0 / self.speed;
+            let dur = (self.wp_duration_ms / self.speed).max(1.0);
             if now.saturating_duration_since(self.wp_started).as_secs_f32() * 1000.0 >= dur {
                 self.wp_animating = false;
                 self.wp_prev = None;
@@ -1140,6 +1395,8 @@ impl ShellMotion {
                 self.lock_animating = false;
             }
         }
+
+        let _ = self.tick_idle_grace(now);
 
         true
     }

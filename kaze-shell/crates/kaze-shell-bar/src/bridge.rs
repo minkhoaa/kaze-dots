@@ -108,7 +108,7 @@ pub fn draw_list_to_scene(list: &DrawList) -> Scene {
                 rect: bounds,
                 source,
             } => {
-                if let Some(texture) = kaze_render::load_icon_texture(
+                if let Some(texture) = kaze_render::load_icon_texture_async(
                     source,
                     bounds.width.max(1.0).round() as u32,
                     bounds.height.max(1.0).round() as u32,

@@ -217,3 +217,64 @@ impl LauncherProvider for AppProvider {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage_tracker::UsageTracker;
+    use std::path::PathBuf;
+
+    fn entry(id: &str, name: &str, keywords: &str, exec: &str) -> DesktopEntry {
+        DesktopEntry {
+            id: id.into(),
+            id_lower: id.to_ascii_lowercase(),
+            name: name.into(),
+            name_lower: name.to_ascii_lowercase(),
+            keywords_lower: keywords.to_ascii_lowercase(),
+            exec: exec.into(),
+            exec_lower: exec.to_ascii_lowercase(),
+            path: PathBuf::from(format!("/usr/share/applications/{id}")),
+            actions: vec![DesktopAction {
+                id: "new-window".into(),
+                name: "New Window".into(),
+                name_lower: "new window".into(),
+                exec: format!("{exec} --new-window"),
+                exec_lower: format!("{exec} --new-window"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn filters_keywords_hidden_actions_and_ranks_with_frecency() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut tracker = UsageTracker::load(dir.path());
+        let mut provider = AppProvider {
+            entries: vec![
+                entry("alpha.desktop", "Alpha", "browser;web", "alpha-bin"),
+                entry("beta.desktop", "Beta", "web;mail", "beta-bin"),
+                entry("hidden.desktop", "Hidden", "web", "hidden-bin"),
+            ],
+            hidden: HashSet::from(["hidden.desktop".to_owned()]),
+            show_app_actions: true,
+            ..Default::default()
+        };
+        let mut results = provider.query("web");
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.title != "Hidden"));
+
+        tracker.record("Applications", &results[1].id)?;
+        tracker.record("Applications", &results[1].id)?;
+        tracker.annotate(&mut results, true, true);
+        rank(&mut results, 50);
+        assert_eq!(results[0].title, "Beta");
+
+        provider.show_app_actions = true;
+        let action_hits = provider.query("new window");
+        assert!(action_hits
+            .iter()
+            .any(|r| r.desktop_action_id == "new-window"));
+        Ok(())
+    }
+}

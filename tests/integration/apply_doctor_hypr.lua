@@ -1017,10 +1017,10 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(not lexists(sb.config .. "/noctalia/config.toml"), "apply.sh must not seed noctalia/config.toml")
       assert_true(not lexists(sb.config .. "/noctalia/palettes/Kaze-Swiss.json"), "apply.sh must not seed noctalia palettes")
 
-      -- Seeded empty placeholder files
       local placeholders = {
         sb.config .. "/foot/themes/kaze-shell",
         sb.config .. "/gtk-3.0/kaze-shell.css",
+        sb.config .. "/gtk-3.0/kaze-style.css",
         sb.config .. "/gtk-4.0/kaze-shell.css",
       }
       for _, p in ipairs(placeholders) do
@@ -1028,11 +1028,10 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         assert_eq(read_file(p), "", "newly seeded placeholder must be empty: " .. p)
       end
 
-      -- gtk-3.0/gtk.css imports
       local gtk_css = read_file(sb.config .. "/gtk-3.0/gtk.css") or ""
       assert_eq(count_occurrences(gtk_css, "kaze-shell.css"), 1, "gtk.css must import kaze-shell.css once")
       assert_eq(count_occurrences(gtk_css, "kaze-thunar.css"), 1, "gtk.css must import kaze-thunar.css once")
-      assert_eq(count_occurrences(gtk_css, "kaze-style.css"), 0, "gtk.css must not import kaze-style.css")
+      assert_eq(count_occurrences(gtk_css, "kaze-style.css"), 1, "gtk.css must import kaze-style.css once")
 
       -- Ensure no blocked system commands were invoked
       local log_data = read_file(sb.log) or ""

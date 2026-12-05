@@ -1604,6 +1604,8 @@ config_struct! {
     ControlCenterConfig {
         shortcuts: Vec<ShortcutConfig> = default_control_center_shortcuts(),
         hidden_tabs: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        sidebar_order: Vec<String>,
         #[serde(rename = "sidebar")]
         sidebar_mode: ControlCenterSidebarMode,
         #[serde(rename = "sidebar_section")]

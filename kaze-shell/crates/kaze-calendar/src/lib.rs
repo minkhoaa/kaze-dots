@@ -22,3 +22,4 @@ pub mod sync_failure;
 pub mod vdir_reader;
 
 pub use calendar_types::{CalendarEvent, CalendarSnapshot, CalendarSource, TimeWindow};
+pub use google_client::GoogleEndpoints;

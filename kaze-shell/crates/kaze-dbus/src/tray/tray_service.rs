@@ -306,6 +306,29 @@ pub struct Pixmap {
     pub argb: Vec<u8>,
 }
 
+impl Pixmap {
+    pub fn to_rgba(&self) -> Option<Vec<u8>> {
+        let w = usize::try_from(self.width)
+            .ok()
+            .filter(|w| (1..=1024).contains(w))?;
+        let h = usize::try_from(self.height)
+            .ok()
+            .filter(|h| (1..=1024).contains(h))?;
+        let expected = w.checked_mul(h)?.checked_mul(4)?;
+        if self.argb.len() != expected {
+            return None;
+        }
+        let mut rgba = Vec::with_capacity(expected);
+        for px in self.argb.as_chunks::<4>().0 {
+            rgba.push(px[1]);
+            rgba.push(px[2]);
+            rgba.push(px[3]);
+            rgba.push(px[0]);
+        }
+        Some(rgba)
+    }
+}
+
 fn pixmap(properties: &mut Properties, name: &str) -> Option<Pixmap> {
     type Pixmaps = Vec<(i32, i32, Vec<u8>)>;
     let values = Pixmaps::try_from(properties.remove(name)?).ok()?;
@@ -419,6 +442,19 @@ fn text(properties: &Properties, key: &str) -> String {
 
 type WireLayout = (i32, Properties, Vec<OwnedValue>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuToggleKind {
+    Checkmark,
+    Radio,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuToggleState {
+    Off,
+    On,
+    Indeterminate,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct MenuEntry {
     pub id: i32,
@@ -435,6 +471,22 @@ pub struct MenuEntry {
 }
 
 impl MenuEntry {
+    pub fn toggle_kind(&self) -> Option<MenuToggleKind> {
+        match self.toggle_type.as_str() {
+            "checkmark" => Some(MenuToggleKind::Checkmark),
+            "radio" => Some(MenuToggleKind::Radio),
+            _ => None,
+        }
+    }
+
+    pub fn toggle_value(&self) -> Option<MenuToggleState> {
+        self.toggle_kind()?;
+        Some(match self.toggle_state {
+            0 => MenuToggleState::Off,
+            1 => MenuToggleState::On,
+            _ => MenuToggleState::Indeterminate,
+        })
+    }
     fn decode(layout: WireLayout, remaining_depth: u8, budget: &mut usize) -> Self {
         *budget = budget.saturating_sub(1);
         let (id, mut properties, children) = layout;
@@ -517,6 +569,38 @@ impl TrayMenu<'_> {
         .await
     }
 
+    pub async fn clicked(&self, id: i32, timestamp: u32) -> zbus::Result<()> {
+        self.event(id, "clicked", Value::from(0i32), timestamp)
+            .await
+    }
+
+    pub async fn hovered(&self, id: i32, timestamp: u32) -> zbus::Result<()> {
+        self.event(id, "hovered", Value::from(0i32), timestamp)
+            .await
+    }
+
+    pub async fn opened(&self, id: i32, timestamp: u32) -> zbus::Result<()> {
+        self.event(id, "opened", Value::from(0i32), timestamp).await
+    }
+
+    pub async fn closed(&self, id: i32, timestamp: u32) -> zbus::Result<()> {
+        self.event(id, "closed", Value::from(0i32), timestamp).await
+    }
+
+    pub async fn layout_with_retry(
+        &self,
+        parent: i32,
+        depth: u8,
+    ) -> zbus::Result<(u32, MenuEntry)> {
+        let _ = self.about_to_show(parent).await;
+        let (revision, entry) = self.layout(parent, depth).await?;
+        if entry.children.is_empty() {
+            let _ = self.about_to_show(parent).await;
+            return self.layout(parent, depth).await;
+        }
+        Ok((revision, entry))
+    }
+
     pub async fn changes(&self) -> zbus::Result<impl Stream<Item = Message> + use<>> {
         crate::system_bus_poll_source::service_signals(
             &self.item.connection,
@@ -529,7 +613,9 @@ impl TrayMenu<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_passive_status, TrayItemInfo};
+    use super::{
+        is_passive_status, MenuEntry, MenuToggleKind, MenuToggleState, Pixmap, TrayItemInfo,
+    };
 
     #[test]
     fn identifies_passive_status_case_insensitively() {
@@ -545,5 +631,49 @@ mod tests {
                 ..TrayItemInfo::default()
             }));
         }
+    }
+
+    #[test]
+    fn converts_argb_pixmap_to_rgba_and_decodes_toggle_states() {
+        let pixmap = Pixmap {
+            width: 2,
+            height: 1,
+            argb: vec![0x80, 0x10, 0x20, 0x30, 0xff, 0xaa, 0xbb, 0xcc],
+        };
+        assert_eq!(
+            pixmap.to_rgba(),
+            Some(vec![0x10, 0x20, 0x30, 0x80, 0xaa, 0xbb, 0xcc, 0xff])
+        );
+        let invalid = Pixmap {
+            width: 2,
+            height: 2,
+            argb: vec![0; 4],
+        };
+        assert_eq!(invalid.to_rgba(), None);
+
+        let entry = |toggle_type: &str, toggle_state: i32| MenuEntry {
+            id: 1,
+            label: "Item".into(),
+            icon_name: String::new(),
+            icon_data: Vec::new(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            submenu: false,
+            toggle_type: toggle_type.into(),
+            toggle_state,
+            children: Vec::new(),
+        };
+        assert_eq!(entry("radio", 1).toggle_kind(), Some(MenuToggleKind::Radio));
+        assert_eq!(entry("radio", 1).toggle_value(), Some(MenuToggleState::On));
+        assert_eq!(
+            entry("checkmark", 0).toggle_value(),
+            Some(MenuToggleState::Off)
+        );
+        assert_eq!(
+            entry("checkmark", -1).toggle_value(),
+            Some(MenuToggleState::Indeterminate)
+        );
+        assert_eq!(entry("", 1).toggle_value(), None);
     }
 }

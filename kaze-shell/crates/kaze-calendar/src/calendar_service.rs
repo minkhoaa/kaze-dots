@@ -8,7 +8,7 @@ use crate::{
     calendar_types::unix_now,
     event_merge::merge_events,
     google_calendar_list::{parse_calendar_list, GoogleCalendar},
-    google_client,
+    google_client::{self, GoogleEndpoints},
     google_oauth::{self, OAuthTokens},
     ical_parser::ParseControl,
     sync_failure::SyncFailure,
@@ -143,6 +143,7 @@ enum Step {
 
 pub struct CalendarService {
     http: HttpClient,
+    endpoints: GoogleEndpoints,
     inbox: Inbox,
     accounts: BTreeMap<String, CalendarAccount>,
     events: EventsByAccount,
@@ -166,8 +167,16 @@ pub struct CalendarService {
 
 impl CalendarService {
     pub fn new(ca_bundle: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::with_endpoints(ca_bundle, GoogleEndpoints::default())
+    }
+
+    pub fn with_endpoints(
+        ca_bundle: impl Into<PathBuf>,
+        endpoints: GoogleEndpoints,
+    ) -> io::Result<Self> {
         Ok(Self {
             http: HttpClient::new(ca_bundle),
+            endpoints,
             inbox: Inbox::new()?,
             accounts: BTreeMap::new(),
             events: BTreeMap::new(),
@@ -188,6 +197,14 @@ impl CalendarService {
             past_days: 7,
             future_days: 30,
         })
+    }
+
+    pub fn set_endpoints(&mut self, endpoints: GoogleEndpoints) {
+        self.endpoints = endpoints;
+    }
+
+    pub fn endpoints(&self) -> &GoogleEndpoints {
+        &self.endpoints
     }
 
     pub fn snapshot(&self) -> &CalendarSnapshot {
@@ -403,10 +420,11 @@ impl CalendarService {
                     .as_ref()
                     .filter(|t| t.expires_at > now.saturating_add(30))
                 {
-                    start_google_list(&mut active, &token.access_token)
+                    start_google_list(&self.endpoints, &mut active, &token.access_token)
                 } else {
                     active.job = Job::Refresh;
-                    google_oauth::refresh_request(refresh_token).map(Step::Request)
+                    google_oauth::refresh_request_with_endpoints(&self.endpoints, refresh_token)
+                        .map(Step::Request)
                 }
             }
         };
@@ -527,7 +545,7 @@ impl CalendarService {
                         SecureBuffer::from_bytes(tokens.refresh_token.bytes()),
                     );
                 }
-                let step = start_google_list(active, &tokens.access_token);
+                let step = start_google_list(&self.endpoints, active, &tokens.access_token);
                 *access = Some(tokens);
                 step
             }
@@ -544,7 +562,8 @@ impl CalendarService {
                 active.events.clear();
                 active.retried_auth = true;
                 active.job = Job::Refresh;
-                google_oauth::refresh_request(refresh_token).map(Step::Request)
+                google_oauth::refresh_request_with_endpoints(&self.endpoints, refresh_token)
+                    .map(Step::Request)
             }
             (
                 Job::GoogleList { calendars, pages },
@@ -565,7 +584,11 @@ impl CalendarService {
                 }
                 if let Some(page) = next {
                     check_page(pages, &page)?;
-                    let request = google_client::calendar_list_request(token, Some(&page))?;
+                    let request = google_client::calendar_list_request_with_endpoints(
+                        &self.endpoints,
+                        token,
+                        Some(&page),
+                    )?;
                     active.job = job;
                     Ok(Step::Request(request))
                 } else {
@@ -575,7 +598,7 @@ impl CalendarService {
                         .into_iter()
                         .filter(|c| ids.contains(&c.source.id))
                         .collect();
-                    next_google(active, token, pending)
+                    next_google(&self.endpoints, active, token, pending)
                 }
             }
             (
@@ -598,7 +621,8 @@ impl CalendarService {
                 extend(active, events)?;
                 if let Some(page) = next {
                     check_page(pages, &page)?;
-                    let request = google_client::events_request(
+                    let request = google_client::events_request_with_endpoints(
+                        &self.endpoints,
                         token,
                         &current.source.id,
                         active.window,
@@ -607,7 +631,7 @@ impl CalendarService {
                     active.job = job;
                     Ok(Step::Request(request))
                 } else {
-                    next_google(active, token, std::mem::take(pending))
+                    next_google(&self.endpoints, active, token, std::mem::take(pending))
                 }
             }
             _ => Err(SyncFailure::InvalidResponse),
@@ -702,14 +726,20 @@ fn extend(active: &mut Active, events: Vec<CalendarEvent>) -> Result<(), SyncFai
 fn token_text(secret: &SecureBuffer) -> Result<&str, SyncFailure> {
     std::str::from_utf8(secret.bytes()).map_err(|_| SyncFailure::Credentials)
 }
-fn start_google_list(active: &mut Active, token: &SecureBuffer) -> Result<Step, SyncFailure> {
+fn start_google_list(
+    endpoints: &GoogleEndpoints,
+    active: &mut Active,
+    token: &SecureBuffer,
+) -> Result<Step, SyncFailure> {
     active.job = Job::GoogleList {
         calendars: Vec::new(),
         pages: HashSet::new(),
     };
-    google_client::calendar_list_request(token_text(token)?, None).map(Step::Request)
+    google_client::calendar_list_request_with_endpoints(endpoints, token_text(token)?, None)
+        .map(Step::Request)
 }
 fn next_google(
+    endpoints: &GoogleEndpoints,
     active: &mut Active,
     token: &str,
     mut pending: VecDeque<GoogleCalendar>,
@@ -717,7 +747,13 @@ fn next_google(
     let Some(current) = pending.pop_front() else {
         return Ok(Step::Finish);
     };
-    let request = google_client::events_request(token, &current.source.id, active.window, None)?;
+    let request = google_client::events_request_with_endpoints(
+        endpoints,
+        token,
+        &current.source.id,
+        active.window,
+        None,
+    )?;
     active.job = Job::GoogleEvents {
         pending,
         current,

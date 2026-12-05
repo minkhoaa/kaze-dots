@@ -69,24 +69,37 @@ impl ShmSlot {
     pub fn bytes(&self) -> &[u8] {
         &self.map
     }
+    pub fn clear_transparent(&mut self) {
+        self.map.fill(0);
+    }
     pub fn render(&mut self, scene: &Scene, scale: f32) -> Result<(), ShmPoolError> {
         let pixels = SoftwareRenderer::new(scale).render_argb8888(scene, None)?;
-        if pixels.len() != self.map.len() {
-            return Err(ShmPoolError::InvalidDimensions);
+        if pixels.len() == self.map.len() {
+            self.map.copy_from_slice(&pixels);
+            return Ok(());
         }
-        self.map.copy_from_slice(&pixels);
+        let src_w = ((scene.width.max(1) as f32) * scale).round().max(1.0) as usize;
+        let src_h = if src_w > 0 {
+            pixels.len() / (src_w * 4)
+        } else {
+            0
+        };
+        let dst_w = self.width as usize;
+        let dst_h = self.height as usize;
+        self.map.fill(0);
+        let copy_w = src_w.min(dst_w) * 4;
+        let copy_h = src_h.min(dst_h);
+        for y in 0..copy_h {
+            let s0 = y * src_w * 4;
+            let d0 = y * dst_w * 4;
+            if s0 + copy_w <= pixels.len() && d0 + copy_w <= self.map.len() {
+                self.map[d0..d0 + copy_w].copy_from_slice(&pixels[s0..s0 + copy_w]);
+            }
+        }
         Ok(())
     }
     pub fn render_fitted(&mut self, scene: &Scene, scale: f32) -> Result<(), ShmPoolError> {
-        let scaled_w = ((scene.width.max(1) as f32) * scale).round().max(1.0) as u32;
-        let scaled_h = ((scene.height.max(1) as f32) * scale).round().max(1.0) as u32;
-        if scaled_w == self.width && scaled_h == self.height {
-            return self.render(scene, scale);
-        }
-        let mut fitted = Scene::new(self.width, self.height);
-        fitted.commands = scene.commands.clone();
-        fitted.transition = scene.transition.clone();
-        self.render(&fitted, 1.0)
+        self.render(scene, scale)
     }
 }
 

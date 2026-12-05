@@ -1,11 +1,67 @@
 use kaze_ui::{
     geometry::{Point, Rect},
     input::{InputEvent, TextEvent},
+    kit_controls::{TextEditResult, TextInput, TextKey, TextModifiers},
     paint::{DrawCommand, DrawList},
     palette::Palette,
     style::ThemeStyle,
     UiRoot,
 };
+
+#[derive(Clone, Debug)]
+pub struct ClipboardEditorState {
+    pub search_input: TextInput,
+    pub preedit: String,
+    pub confirming_delete: Option<usize>,
+    pub confirming_clear: bool,
+    pub clipboard_output: Option<String>,
+}
+
+impl Default for ClipboardEditorState {
+    fn default() -> Self {
+        Self {
+            search_input: TextInput::new(""),
+            preedit: String::new(),
+            confirming_delete: None,
+            confirming_clear: false,
+            clipboard_output: None,
+        }
+    }
+}
+
+impl ClipboardEditorState {
+    pub fn reset(&mut self) {
+        self.search_input.set_value("");
+        self.preedit.clear();
+        self.confirming_delete = None;
+        self.confirming_clear = false;
+        self.clipboard_output = None;
+    }
+
+    pub fn display_query(&self) -> String {
+        if self.preedit.is_empty() {
+            return self.search_input.value().to_owned();
+        }
+        let val = self.search_input.value();
+        let at = self.search_input.cursor().min(val.len());
+        format!("{}{}{}", &val[..at], self.preedit, &val[at..])
+    }
+
+    pub fn handle_text_key(
+        &mut self,
+        key: TextKey<'_>,
+        mods: TextModifiers,
+        now_ms: u64,
+    ) -> TextEditResult {
+        self.search_input.enabled = true;
+        self.search_input.focus(true, now_ms);
+        let res = self.search_input.handle_key(key, mods, now_ms);
+        if let Some(clip) = res.clipboard.as_ref() {
+            self.clipboard_output = Some(clip.clone());
+        }
+        res
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipboardAction {
@@ -53,12 +109,50 @@ impl ClipboardPanel {
         entry.pinned = !entry.pinned;
         Some(ClipboardAction::Pin(index))
     }
-    pub fn clear(&mut self) -> ClipboardAction {
-        self.entries.retain(|entry| entry.pinned);
+    pub fn pin_and_reorder(&mut self, index: usize) -> Option<ClipboardAction> {
+        let entry = self.entries.get_mut(index)?;
+        entry.pinned = !entry.pinned;
+        let was_pinned = entry.pinned;
+        let item = self.entries.remove(index);
+        let target_pos = if was_pinned {
+            self.entries
+                .iter()
+                .take_while(|candidate| candidate.pinned)
+                .count()
+        } else {
+            self.entries
+                .iter()
+                .take_while(|candidate| candidate.pinned)
+                .count()
+        };
+        self.entries.insert(target_pos, item);
+        self.selected = target_pos;
+        Some(ClipboardAction::Pin(target_pos))
+    }
+    pub fn activate_or_select(&mut self, index: usize) -> Option<ClipboardAction> {
+        if index >= self.entries.len() {
+            return None;
+        }
+        if self.selected == index {
+            Some(ClipboardAction::Select(index))
+        } else {
+            self.selected = index;
+            None
+        }
+    }
+    pub fn clear_with_policy(&mut self, keep_pinned: bool) -> ClipboardAction {
+        if keep_pinned {
+            self.entries.retain(|entry| entry.pinned);
+        } else {
+            self.entries.clear();
+        }
         self.selected = self
             .selected
             .min(self.filtered_indices().len().saturating_sub(1));
         ClipboardAction::Clear
+    }
+    pub fn clear(&mut self) -> ClipboardAction {
+        self.clear_with_policy(true)
     }
     pub fn filtered_indices(&self) -> Vec<usize> {
         (0..self.entries.len()).collect()
@@ -359,5 +453,24 @@ mod tests {
             Some(ClipboardAction::Clear)
         );
         assert!(panel.entries.is_empty());
+    }
+
+    #[test]
+    fn pin_reorder_second_click_and_editor_work() {
+        let mut p = panel();
+        assert_eq!(p.activate_or_select(1), None);
+        assert_eq!(p.selected, 1);
+        assert_eq!(p.activate_or_select(1), Some(ClipboardAction::Select(1)));
+        assert_eq!(p.pin_and_reorder(1), Some(ClipboardAction::Pin(0)));
+        assert!(p.entries[0].pinned);
+        assert_eq!(p.entries[0].text, "beta");
+
+        let mut ed = ClipboardEditorState::default();
+        ed.handle_text_key(
+            kaze_ui::kit_controls::TextKey::Text("hi"),
+            kaze_ui::kit_controls::TextModifiers::default(),
+            100,
+        );
+        assert_eq!(ed.display_query(), "hi");
     }
 }

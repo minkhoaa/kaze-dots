@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -110,15 +110,6 @@ impl ApplicationIpc {
             "dock-hide",
             "dock-toggle",
             "dock-reload",
-            "display-status",
-            "island-activity",
-            "island-clear",
-            "island-toggle",
-            "layout-get",
-            "layout-next",
-            "layout-set",
-            "theme-list",
-            "theme-set",
             "bar-auto-hide-set",
             "bar-layer-set",
             "bar-reserve-toggle",
@@ -181,17 +172,36 @@ impl ApplicationIpc {
             "screenshot-fullscreen",
             "screenshot-region",
             "screenshot-window",
+            "annotate",
+            "greeter-sync",
+            "mic-get",
+            "mic-unmute",
+            "network-status",
+            "osd-show",
+            "settings-open-plugin",
+            "volume-get",
+            "volume-unmute",
+            "wallpaper-next",
+            "wallpaper-previous",
+            "wallpaper-random",
+            "wifi-connect",
+            "wifi-disable",
+            "wifi-disconnect",
+            "wifi-enable",
+            "wifi-scan",
+            "wifi-status",
+            "wifi-toggle",
+            "effects-profile-set",
+            "plugin",
             "plugins",
             "session",
         ];
-        let log_level = Arc::new(AtomicU8::new(1));
         let clipboard_text = Arc::new(std::sync::Mutex::new(String::new()));
         for name in names {
             if let Some(command) = find_msg_command(name) {
                 let backends = Rc::clone(&backends);
                 let ui = ui.clone();
                 let shutdown = Arc::clone(&shutdown);
-                let log_level = Arc::clone(&log_level);
                 let clipboard_text = Arc::clone(&clipboard_text);
                 service.bind(command, move |args| {
                     let result = match name {
@@ -213,7 +223,20 @@ impl ApplicationIpc {
                             None => Err("UI status unavailable".to_owned()),
                         },
                         "session" => match args.trim() {
-                            action @ ("shutdown" | "logout" | "reboot" | "suspend" | "hibernate") => {
+                            action @ ("shutdown"
+                            | "logout"
+                            | "reboot"
+                            | "reboot-uefi"
+                            | "reboot_uefi"
+                            | "suspend"
+                            | "lock-and-suspend"
+                            | "lock_and_suspend"
+                            | "hibernate") => {
+                                let normalized = match action {
+                                    "reboot-uefi" => "reboot_uefi",
+                                    "lock-and-suspend" => "lock_and_suspend",
+                                    other => other,
+                                };
                                 if ui
                                     .as_deref()
                                     .and_then(|host| host.status_snapshot().ok())
@@ -221,11 +244,11 @@ impl ApplicationIpc {
                                 {
                                     Err("cannot perform session action while session is locked".to_owned())
                                 } else if let Some(host) = ui.as_deref() {
-                                    host.dispatch_action(&format!("session {action}"))
-                                        .map(|_| json!({"action": action, "message": "action dispatched"}))
-                                } else if matches!(action, "shutdown" | "logout") {
+                                    host.dispatch_action(&format!("session {normalized}"))
+                                        .map(|_| json!({"action": normalized, "message": "action dispatched"}))
+                                } else if matches!(normalized, "shutdown" | "logout") {
                                     shutdown.store(true, Ordering::Release);
-                                    Ok(json!({"action": action, "message": "shutting down"}))
+                                    Ok(json!({"action": normalized, "message": "shutting down"}))
                                 } else {
                                     Err("UI action requested without a UI delegate".to_owned())
                                 }
@@ -243,7 +266,9 @@ impl ApplicationIpc {
                         },
                         "config-get" | "config-set" | "config-reload" => match backends.try_borrow_mut() {
                             Ok(mut services) => match services.config.handle_ipc(name, args) {
-                                Some(response) if response.starts_with("error: ") => Err(response.trim().to_owned()),
+                                Some(response) if response.starts_with("error: ") => {
+                                    Err(response.trim().strip_prefix("error: ").unwrap_or(response.trim()).to_owned())
+                                }
                                 Some(response) => {
                                     if matches!(name, "config-set" | "config-reload") {
                                         if let Some(host) = ui.as_deref() {
@@ -333,11 +358,19 @@ impl ApplicationIpc {
                             }
                             Err(_) => Err("backend services busy".to_owned()),
                         },
-                        "notification-list" => match backends.try_borrow() {
-                            Ok(services) => Ok(json!({"notifications": services.notifications.all()})),
+                        "notification-list" => match backends.try_borrow_mut() {
+                            Ok(mut services) => {
+                                services.notifications.expire(Instant::now());
+                                Ok(json!({"notifications": services.notifications.all()}))
+                            }
                             Err(_) => Err("backend services busy".to_owned()),
                         },
-                        "notification-invoke-latest" => Ok(json!({})),
+                        "notification-invoke-latest" => match ui.as_deref() {
+                            Some(host) => host
+                                .dispatch_action("notification-invoke-latest")
+                                .map(|_| json!({})),
+                            None => Ok(json!({})),
+                        },
                         "notification-dismiss" => match (args.trim().parse::<u32>(), backends.try_borrow_mut()) {
                             (Ok(id), Ok(mut services)) => Ok(json!({"dismissed": services.notifications.close(id, kaze_notification::CloseReason::Dismissed)})),
                             (Err(_), _) => Err("notification-dismiss requires an id".to_owned()),
@@ -361,7 +394,11 @@ impl ApplicationIpc {
                                 if path.is_empty() { Err("wallpaper-set requires a path".to_owned()) } else {
                                     services.config.set_wallpaper_path(connector, path).map(|_| {
                                         if let Some(host) = ui.as_deref() {
-                                            let _ = host.dispatch_action(&format!("wallpaper-set {path}"));
+                                            let action = match connector {
+                                                Some(conn) => format!("wallpaper-set {conn} {path}"),
+                                                None => format!("wallpaper-set {path}"),
+                                            };
+                                            let _ = host.dispatch_action(&action);
                                         }
                                         json!({"path": path})
                                     }).map_err(|error| error.to_string())
@@ -373,34 +410,79 @@ impl ApplicationIpc {
                             Ok(services) => Ok(json!({"enabled": services.idle.inhibited()})),
                             Err(_) => Err("backend services busy".to_owned()),
                         },
-                        "caffeine-enable" | "caffeine-disable" | "caffeine-toggle" => match backends.try_borrow_mut() {
-                            Ok(mut services) => {
-                                let enabled = match name { "caffeine-enable" => true, "caffeine-disable" => false, _ => !services.idle.inhibited() };
-                                services.idle.set_manual_inhibited(enabled, Instant::now(), &mut NoopIdleNotifier);
-                                let enabled = services.idle.inhibited();
-                                if let Some(host) = ui.as_deref() {
-                                    let _ = host.dispatch_action(&format!("caffeine {enabled}"));
-                                }
-                                Ok(json!({"enabled" : enabled}))
-                            }
-                            Err(_) => Err("backend services busy".to_owned()),
-                        },
-                        "log-level-set" | "log-level-status" => {
-                            let levels = ["debug", "info", "warn", "error"];
-                            if name == "log-level-set" {
-                                if let Some(index) = levels.iter().position(|level| *level == args.trim()) {
-                                    log_level.store(index as u8, Ordering::Release);
+                        "caffeine-enable" | "caffeine-disable" | "caffeine-toggle" => {
+                            if !args.trim().is_empty() {
+                                Err(format!("{name} takes no arguments"))
+                            } else {
+                                let desired = match name {
+                                    "caffeine-enable" => Some(true),
+                                    "caffeine-disable" => Some(false),
+                                    _ => None,
+                                };
+                                let action = match desired {
+                                    Some(true) => "caffeine true",
+                                    Some(false) => "caffeine false",
+                                    None => "caffeine-toggle",
+                                };
+                                let ui_result = if let Some(host) = ui.as_deref() {
+                                    host.dispatch_action(action)
                                 } else {
-                                    return format!("{}\n", json!({"ok": false, "error": {"code": "invalid_argument", "message": "expected debug, info, warn, or error"}}));
+                                    Ok(())
+                                };
+                                match ui_result {
+                                    Err(err) => Err(err),
+                                    Ok(()) => match backends.try_borrow_mut() {
+                                        Ok(mut services) => {
+                                            let target = desired.unwrap_or_else(|| !services.idle.inhibited());
+                                            if !services.aux_wayland_idle || ui.is_none() {
+                                                services.idle.set_manual_inhibited(
+                                                    target,
+                                                    Instant::now(),
+                                                    &mut NoopIdleNotifier,
+                                                );
+                                                Ok(json!({"enabled": services.idle.inhibited()}))
+                                            } else {
+                                                Ok(json!({"enabled": target}))
+                                            }
+                                        }
+                                        Err(_) => Err("backend services busy".to_owned()),
+                                    },
                                 }
                             }
-                            Ok(json!({"level": levels[log_level.load(Ordering::Acquire) as usize]}))
+                        }
+                        "log-level-set" | "log-level-status" => {
+                            if name == "log-level-set" {
+                                if let Some(level) = kaze_core::core::log::parse_log_level(args.trim()) {
+                                    kaze_core::core::log::set_log_level(level);
+                                    let current = kaze_core::core::log::log_level_name(
+                                        kaze_core::core::log::current_log_level(),
+                                    );
+                                    Ok(json!({"level": current}))
+                                } else {
+                                    Err("expected debug, info, warn, or error".to_owned())
+                                }
+                            } else {
+                                let current = kaze_core::core::log::log_level_name(
+                                    kaze_core::core::log::current_log_level(),
+                                );
+                                Ok(json!({"level": current}))
+                            }
                         },
                         "theme-mode-get" | "theme-mode-set" | "theme-mode-toggle" => match backends.try_borrow_mut() {
                             Ok(mut services) => {
                                 let current = format!("{:?}", services.config.config().theme.mode).to_ascii_lowercase();
                                 let next = match name {
-                                    "theme-mode-get" => current,
+                                    "theme-mode-get" => {
+                                        if current == "auto" {
+                                            ui.as_deref()
+                                                .and_then(|host| host.status_snapshot().ok())
+                                                .map(|s| s.resolved_theme_mode)
+                                                .filter(|m| !m.is_empty())
+                                                .unwrap_or_else(|| "dark".to_owned())
+                                        } else {
+                                            current
+                                        }
+                                    }
                                     "theme-mode-set" => args.trim().to_owned(),
                                     _ if current == "light" => "dark".to_owned(),
                                     _ => "light".to_owned(),
@@ -444,7 +526,10 @@ impl ApplicationIpc {
                                 Err("bluetooth-toggle takes no arguments".to_owned())
                             } else if name == "bluetooth-status" {
                                 match ui.as_deref().and_then(|host| host.status_snapshot().ok()) {
-                                    Some(_) if std::path::Path::new("/sys/class/bluetooth").read_dir().is_ok() => Err("bluetooth state unavailable".to_owned()),
+                                    Some(snap) if snap.bluetooth_available => Ok(json!({
+                                        "powered": snap.bluetooth_powered,
+                                        "connected": snap.bluetooth_connected,
+                                    })),
                                     _ => Err("bluetooth state unavailable".to_owned()),
                                 }
                             } else if let Some(host) = ui.as_deref() {
@@ -457,9 +542,16 @@ impl ApplicationIpc {
                                 Err("bluetooth state unavailable".to_owned())
                             }
                         }
-                        "nightlight-status" => match backends.try_borrow() {
-                            Ok(services) => Ok(json!({"enabled": services.config.config().nightlight.enabled})),
-                            Err(_) => Err("backend services busy".to_owned()),
+                        "nightlight-status" => match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
+                            Some(snap) => Ok(json!({
+                                "enabled": snap.nightlight_active,
+                                "forced": snap.nightlight_forced,
+                                "kelvin": snap.nightlight_kelvin,
+                            })),
+                            None => match backends.try_borrow() {
+                                Ok(services) => Ok(json!({"enabled": services.config.config().nightlight.enabled})),
+                                Err(_) => Err("backend services busy".to_owned()),
+                            },
                         },
                         "nightlight-temperature-set" => match args.trim().parse::<u32>() {
                             Ok(value) if (1000..=10000).contains(&value) => {
@@ -483,13 +575,10 @@ impl ApplicationIpc {
                             };
                             match ui.as_deref() {
                                 Some(host) => {
-                                    let current = backends.try_borrow().map(|services| services.config.config().nightlight.enabled).unwrap_or(false);
-                                    let result = if enabled.is_some_and(|value| value != current) {
-                                        host.dispatch_action("nightlight-toggle").map(|_| ())
-                                    } else {
-                                        Ok(())
-                                    };
-                                    result.map(|_| json!({"enabled": enabled.unwrap_or(current)}))
+                                    let target_val = enabled.unwrap_or(false);
+                                    let arg = if target_val { "on" } else { "off" };
+                                    host.dispatch_action(&format!("nightlight-set {arg}"))
+                                        .map(|_| json!({"enabled": target_val}))
                                 }
                                 None => Err("UI action requested without a UI delegate".to_owned()),
                             }
@@ -568,17 +657,7 @@ impl ApplicationIpc {
                             devices.sort();
                             Ok(json!({"devices": devices}))
                         }
-                        "layout-get" => Ok(json!({
-                            "preset": kaze_ui::LayoutPreset::load_persisted().as_str()
-                        })),
-                        "theme-list" => {
-                            let names: Vec<String> = kaze_theme::builtin_palettes::builtin_palettes()
-                                .iter()
-                                .map(|p| p.name.to_owned())
-                                .collect();
-                            Ok(json!({ "palettes": names }))
-                        }
-                        "panel-open" | "panel-close" | "panel-toggle" | "bar-show" | "bar-hide" | "bar-toggle" | "dock-show" | "dock-hide" | "dock-toggle" | "dock-reload" | "display-status" | "island-activity" | "island-clear" | "island-toggle" | "layout-next" | "layout-set" | "theme-set" | "bar-auto-hide-set" | "bar-layer-set" | "bar-reserve-toggle" | "desktop-widgets-hide" | "desktop-widgets-show" | "desktop-widgets-toggle" | "desktop-widgets-edit" | "desktop-widgets-toggle-edit" | "desktop-widgets-exit" | "lockscreen-widgets-edit" | "lockscreen-widgets-toggle-edit" | "lockscreen-widgets-exit" | "dpms-off" | "osd-enable" | "osd-disable" | "osd-toggle" | "settings-open" | "settings-close" | "settings-toggle" | "settings-open-widget" | "window-switcher" | "volume-down" | "volume-mute" | "volume-set" | "volume-up" | "brightness-down" | "brightness-set" | "brightness-up" | "workspace-switch" | "power-cycle" | "network-toggle" | "media" | "taskbar-cycle" | "keyboard-layout-cycle" | "color-pick" | "nightlight-toggle" | "nightlight-force-toggle" => {
+                        "panel-open" | "panel-close" | "panel-toggle" | "bar-show" | "bar-hide" | "bar-toggle" | "dock-show" | "dock-hide" | "dock-toggle" | "dock-reload" | "bar-auto-hide-set" | "bar-layer-set" | "bar-reserve-toggle" | "desktop-widgets-hide" | "desktop-widgets-show" | "desktop-widgets-toggle" | "desktop-widgets-edit" | "desktop-widgets-toggle-edit" | "desktop-widgets-exit" | "lockscreen-widgets-edit" | "lockscreen-widgets-toggle-edit" | "lockscreen-widgets-exit" | "dpms-off" | "osd-enable" | "osd-disable" | "osd-toggle" | "settings-open" | "settings-close" | "settings-toggle" | "settings-open-widget" | "window-switcher" | "volume-down" | "volume-mute" | "volume-set" | "volume-up" | "brightness-down" | "brightness-set" | "brightness-up" | "workspace-switch" | "power-cycle" | "network-toggle" | "media" | "taskbar-cycle" | "keyboard-layout-cycle" | "color-pick" | "nightlight-toggle" | "nightlight-force-toggle" => {
                             let action_name = match name {
                                 "volume-set" => "audio-volume-set",
                                 "volume-mute" => "audio-mute-toggle",
@@ -592,7 +671,7 @@ impl ApplicationIpc {
                                 None => Err("UI action requested without a UI delegate".to_owned()),
                             }
                         }
-                        "screenshot-annotate" | "screenshot-fullscreen" | "screenshot-region" | "screenshot-window" => {
+                        "screenshot-annotate" | "annotate" => {
                             if ui
                                 .as_deref()
                                 .and_then(|host| host.status_snapshot().ok())
@@ -600,23 +679,91 @@ impl ApplicationIpc {
                             {
                                 Err("screenshot refused while session is locked".to_owned())
                             } else {
-                                if SCREENSHOT_IN_FLIGHT
-                                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                                    .is_err()
-                                {
-                                    Err("screenshot already in progress".to_owned())
-                                } else {
-                                    let mode = name.strip_prefix("screenshot-").unwrap_or("fullscreen");
-                                    let dir = std::env::var_os("HOME")
-                                        .map(|home| PathBuf::from(home).join("Pictures/Screenshots"))
-                                        .unwrap_or_else(std::env::temp_dir);
-                                    let mode = mode.to_owned();
-                                    std::thread::spawn(move || {
-                                        let _guard = ScreenshotInFlightGuard;
-                                        let mut features = crate::live_features::LiveFeatures::new_headless();
-                                        let _ = features.take_screenshot(&mode, &dir);
-                                    });
-                                    Ok(json!({"message": "screenshot dispatched"}))
+                                let defaults = backends
+                                    .try_borrow()
+                                    .map(|s| {
+                                        crate::live_features::LiveFeatures::screenshot_output_options_from_config(
+                                            s.config.config(),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                match kaze_capture::screenshot_service::parse_screenshot_ipc_request(
+                                    args,
+                                    defaults,
+                                    None,
+                                ) {
+                                    Err(err) => Err(err.to_string()),
+                                    Ok(request) => {
+                                        if name == "screenshot-annotate" && !request.target.is_empty() {
+                                            Err("screenshot-annotate does not accept positional arguments".to_owned())
+                                        } else if let Some(host) = ui.as_deref() {
+                                            let action = if args.trim().is_empty() {
+                                                name.to_owned()
+                                            } else {
+                                                format!("{name} {}", args.trim())
+                                            };
+                                            host.dispatch_action(&action)
+                                                .map(|_| json!({"message": "screenshot annotate dispatched"}))
+                                        } else {
+                                            Err("UI action requested without a UI delegate".to_owned())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "screenshot-fullscreen" | "screenshot-region" | "screenshot-window" => {
+                            if ui
+                                .as_deref()
+                                .and_then(|host| host.status_snapshot().ok())
+                                .is_some_and(|snapshot| snapshot.locked)
+                            {
+                                Err("screenshot refused while session is locked".to_owned())
+                            } else {
+                                let defaults = backends
+                                    .try_borrow()
+                                    .map(|s| {
+                                        crate::live_features::LiveFeatures::screenshot_output_options_from_config(
+                                            s.config.config(),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                match kaze_capture::screenshot_service::parse_screenshot_ipc_request(
+                                    args,
+                                    defaults,
+                                    None,
+                                ) {
+                                    Err(err) => Err(err.to_string()),
+                                    Ok(request) => {
+                                        let mode = name.strip_prefix("screenshot-").unwrap_or("fullscreen");
+                                        if matches!(mode, "region" | "window") && !request.target.is_empty() {
+                                            Err(format!("{name} does not accept positional arguments"))
+                                        } else if mode == "region" && ui.is_some() {
+                                            let action = if args.trim().is_empty() {
+                                                "screenshot-region".to_owned()
+                                            } else {
+                                                format!("screenshot-region {}", args.trim())
+                                            };
+                                            match ui.as_deref() {
+                                                Some(host) => host
+                                                    .dispatch_action(&action)
+                                                    .map(|_| json!({"message": "screenshot region dispatched"})),
+                                                None => Err("UI action requested without a UI delegate".to_owned()),
+                                            }
+                                        } else if SCREENSHOT_IN_FLIGHT
+                                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                            .is_err()
+                                        {
+                                            Err("screenshot already in progress".to_owned())
+                                        } else {
+                                            let mode = mode.to_owned();
+                                            std::thread::spawn(move || {
+                                                let _guard = ScreenshotInFlightGuard;
+                                                let mut features = crate::live_features::LiveFeatures::new_headless();
+                                                let _ = features.take_screenshot(&mode, &request);
+                                            });
+                                            Ok(json!({"message": "screenshot dispatched"}))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -648,17 +795,129 @@ impl ApplicationIpc {
                         }
                         "volume-osd" => {
                             let parts: Vec<_> = args.split_whitespace().collect();
-                            if parts.len() > 1 { Err("volume-osd accepts at most one optional [value]".to_owned()) }
-                            else if parts.first().is_some_and(|value| value.parse::<f32>().is_err()) { Err("invalid volume value".to_owned()) }
-                            else { Ok(json!({})) }
+                            if parts.len() > 1 {
+                                Err("volume-osd accepts at most one optional [value]".to_owned())
+                            } else if parts.first().is_some_and(|value| value.parse::<f32>().is_err()) {
+                                Err("invalid volume value".to_owned())
+                            } else if let Some(host) = ui.as_deref() {
+                                let act = if args.trim().is_empty() {
+                                    "audio-volume-osd".to_owned()
+                                } else {
+                                    format!("audio-volume-osd {}", args.trim())
+                                };
+                                host.dispatch_action(&act).map(|_| json!({}))
+                            } else {
+                                Ok(json!({}))
+                            }
                         }
-                        "brightness-osd" => match args.trim().parse::<f32>() {
-                            Ok(value) if (0.0..=100.0).contains(&value) => Ok(json!({})),
-                            _ => Err("invalid brightness value".to_owned()),
+                        "brightness-osd" => {
+                            let parts: Vec<_> = args.split_whitespace().collect();
+                            if parts.len() > 1 {
+                                Err("brightness-osd accepts at most one optional [value]".to_owned())
+                            } else if parts
+                                .first()
+                                .is_some_and(|v| !v.parse::<f32>().is_ok_and(|n| (0.0..=100.0).contains(&n)))
+                            {
+                                Err("invalid brightness value".to_owned())
+                            } else if let Some(host) = ui.as_deref() {
+                                let act = if args.trim().is_empty() {
+                                    "brightness-osd".to_owned()
+                                } else {
+                                    format!("brightness-osd {}", args.trim())
+                                };
+                                host.dispatch_action(&act).map(|_| json!({}))
+                            } else {
+                                Ok(json!({}))
+                            }
+                        }
+                        "dpms-on" => match ui.as_deref() {
+                            Some(host) => host.dispatch_action("dpms-on").map(|_| json!({})),
+                            None => Ok(json!({})),
                         },
-                        "dpms-on" => Ok(json!({})),
-                        "keyboard-backlight-up" | "keyboard-backlight-down" | "keyboard-backlight-toggle" | "keyboard-backlight-set" => Err("keyboard backlight unavailable".to_owned()),
-                        "power-set" => Err("power profile service unavailable".to_owned()),
+                        "keyboard-backlight-up" | "keyboard-backlight-down" | "keyboard-backlight-toggle" | "keyboard-backlight-set" => {
+                            let action = if args.trim().is_empty() {
+                                name.to_owned()
+                            } else {
+                                format!("{name} {}", args.trim())
+                            };
+                            match ui.as_deref() {
+                                Some(host) => host.dispatch_action(&action).map(|_| json!({})),
+                                None => Err("UI action requested without a UI delegate".to_owned()),
+                            }
+                        }
+                        "power-set" => {
+                            let profile = args.trim();
+                            if profile.is_empty() {
+                                Err("power-set requires a profile name".to_owned())
+                            } else if let Some(host) = ui.as_deref() {
+                                host.dispatch_action(&format!("power-set {profile}"))
+                                    .map(|_| json!({"profile": profile}))
+                            } else {
+                                Err("power profile service unavailable".to_owned())
+                            }
+                        }
+                        "volume-get" => match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
+                            Some(snap) => Ok(json!({
+                                "volume": snap.audio_volume,
+                                "muted": snap.audio_muted,
+                            })),
+                            None => Err("UI status unavailable".to_owned()),
+                        },
+                        "volume-unmute" => match ui.as_deref() {
+                            Some(host) => host.dispatch_action("audio-unmute").map(|_| json!({})),
+                            None => Err("UI action requested without a UI delegate".to_owned()),
+                        },
+                        "mic-get" => match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
+                            Some(snap) => Ok(json!({
+                                "volume": snap.mic_volume,
+                                "muted": snap.mic_muted,
+                            })),
+                            None => Err("UI status unavailable".to_owned()),
+                        },
+                        "mic-unmute" => match ui.as_deref() {
+                            Some(host) => host.dispatch_action("mic-unmute").map(|_| json!({})),
+                            None => Err("UI action requested without a UI delegate".to_owned()),
+                        },
+                        "network-status" => match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
+                            Some(snap) => Ok(json!({
+                                "connected": snap.network_connected,
+                                "kind": snap.network_kind,
+                                "ssid": snap.network_ssid,
+                                "wifiEnabled": snap.wifi_enabled,
+                            })),
+                            None => Err("UI status unavailable".to_owned()),
+                        },
+                        "wifi-status" => match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
+                            Some(snap) => Ok(json!({
+                                "enabled": snap.wifi_enabled,
+                                "connected": snap.network_connected,
+                                "ssid": snap.network_ssid,
+                            })),
+                            None => Err("UI status unavailable".to_owned()),
+                        },
+                        "wifi-enable" | "wifi-disable" | "wifi-toggle" | "wifi-scan"
+                        | "wifi-disconnect" | "wifi-connect" | "wallpaper-next"
+                        | "wallpaper-previous" | "wallpaper-random" | "osd-show"
+                        | "settings-open-plugin" | "effects-profile-set" | "plugin" => {
+                            let action = if args.is_empty() {
+                                name.to_owned()
+                            } else {
+                                format!("{name} {args}")
+                            };
+                            match ui.as_deref() {
+                                Some(host) => host.dispatch_action(&action).map(|_| json!({})),
+                                None => Err("UI action requested without a UI delegate".to_owned()),
+                            }
+                        }
+                        "greeter-sync" => {
+                            let target = if args.trim().is_empty() {
+                                PathBuf::from("/var/cache/kaze-greeter")
+                            } else {
+                                PathBuf::from(args.trim())
+                            };
+                            crate::cli_dispatch::sync_greeter_to(&target)
+                                .map(|p| json!({"path": p.to_string_lossy()}))
+                        }
                         "clipboard-copy" => {
                             match ui.as_deref() {
                                 Some(host) => host.dispatch_action(&format!("clipboard-copy {args}")).map(|_| {
@@ -670,9 +929,25 @@ impl ApplicationIpc {
                                 None => Err("UI action requested without a UI delegate".to_owned()),
                             }
                         }
-                        "keyboard-backlight-osd" => match args.trim().parse::<f32>() {
-                            Ok(value) if (0.0..=100.0).contains(&value) => Ok(json!({})),
-                            _ => Err("invalid keyboard backlight value".to_owned()),
+                        "keyboard-backlight-osd" => {
+                            let parts: Vec<_> = args.split_whitespace().collect();
+                            if parts.len() > 1 {
+                                Err("keyboard-backlight-osd accepts at most one optional [value]".to_owned())
+                            } else if parts
+                                .first()
+                                .is_some_and(|v| !v.parse::<f32>().is_ok_and(|n| (0.0..=100.0).contains(&n)))
+                            {
+                                Err("invalid keyboard backlight value".to_owned())
+                            } else if let Some(host) = ui.as_deref() {
+                                let act = if args.trim().is_empty() {
+                                    "keyboard-backlight-osd".to_owned()
+                                } else {
+                                    format!("keyboard-backlight-osd {}", args.trim())
+                                };
+                                host.dispatch_action(&act).map(|_| json!({}))
+                            } else {
+                                Ok(json!({}))
+                            }
                         },
                         "clipboard-text" => {
                             let text = crate::live_features::read_clipboard_text_bounded(1024 * 1024, 500)
@@ -698,24 +973,17 @@ impl ApplicationIpc {
                                 None => Err("UI action requested without a UI delegate".to_owned()),
                             }
                         }
-                        "plugins" => match backends.try_borrow() {
-                            Ok(services) => {
-                                let manager = kaze_scripting::plugin_manager::PluginManager::new(
-                                    kaze_scripting::plugin_source_paths::PluginPaths::default(),
-                                    services.config.config().plugins.clone(),
-                                );
-                                let (plugins, errors) = manager.list(kaze_scripting::plugin_catalog::CatalogAccess::LocalOnly);
-                                Ok(json!({"plugins": plugins.iter().map(|plugin| json!({
-                                    "id": plugin.id,
-                                    "name": plugin.name,
-                                    "source": plugin.source,
-                                    "enabled": plugin.enabled,
-                                    "materialized": plugin.materialized,
-                                    "version": plugin.version,
-                                })).collect::<Vec<_>>(), "errors": errors}))
+                        "plugins-list" => {
+                            if !args.trim().is_empty() {
+                                Err("plugins-list takes no arguments".to_owned())
+                            } else {
+                                match backends.try_borrow() {
+                                    Ok(services) => Ok(list_plugins_json(&services)),
+                                    Err(_) => Err("backend services busy".to_owned()),
+                                }
                             }
-                            Err(_) => Err("backend services busy".to_owned()),
-                        },
+                        }
+                        "plugins" => handle_plugins_ipc(args, &backends, ui.as_deref()),
                         _ => Err("unsupported command".to_owned()),
                     };
                     match result {
@@ -735,7 +1003,123 @@ impl ApplicationIpc {
                                     _ => "(no workspace alerts)\n".to_owned(),
                                 }
                             }
-                            "config-get" | "wallpaper-get" | "theme-mode-get" | "get-color-scheme" | "color-scheme-get" | "plugins" | "plugins-list" => format!("{}\n", value),
+                            "bluetooth-status" => {
+                                if value.get("powered").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                                    "on\n".to_owned()
+                                } else {
+                                    "off\n".to_owned()
+                                }
+                            }
+                            "wifi-status" => {
+                                if value.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                                    "on\n".to_owned()
+                                } else {
+                                    "off\n".to_owned()
+                                }
+                            }
+                            "volume-get" | "mic-get" => {
+                                let vol = value.get("volume").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                                let muted = value.get("muted").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                                if muted {
+                                    format!("{vol}% (muted)\n")
+                                } else {
+                                    format!("{vol}%\n")
+                                }
+                            }
+                            "network-status" => format!("{}\n", value),
+                            "config-get" => {
+                                format!(
+                                    "{}\n",
+                                    value
+                                        .get("response")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("")
+                                )
+                            }
+                            "theme-mode-get" => {
+                                format!(
+                                    "{}\n",
+                                    value
+                                        .get("mode")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("dark")
+                                )
+                            }
+                            "wallpaper-get" => {
+                                format!(
+                                    "{}\n",
+                                    value
+                                        .get("path")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("")
+                                )
+                            }
+                            "get-color-scheme" | "color-scheme-get" => {
+                                format!(
+                                    "{}\n",
+                                    value
+                                        .get("scheme")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("")
+                                )
+                            }
+                            "plugins" | "plugins-list" => {
+                                if let Some(sources) = value.get("sources").and_then(serde_json::Value::as_array) {
+                                    let lines: Vec<String> = sources
+                                        .iter()
+                                        .filter_map(|s| {
+                                            let src_name = s.get("name").and_then(serde_json::Value::as_str)?;
+                                            let kind = s.get("kind").and_then(serde_json::Value::as_str).unwrap_or("git");
+                                            let location = s.get("location").and_then(serde_json::Value::as_str).unwrap_or("");
+                                            let enabled = s.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(true);
+                                            if enabled {
+                                                Some(format!("{src_name}\t{kind}\t{location}"))
+                                            } else {
+                                                Some(format!("{src_name}\t{kind}\t{location}\tdisabled"))
+                                            }
+                                        })
+                                        .collect();
+                                    if lines.is_empty() {
+                                        "(no plugin sources configured)\n".to_owned()
+                                    } else {
+                                        format!("{}\n", lines.join("\n"))
+                                    }
+                                } else if value.get("plugins").is_some() {
+                                    let lines: Vec<String> = value
+                                        .get("plugins")
+                                        .and_then(serde_json::Value::as_array)
+                                        .map(|items| {
+                                            items
+                                                .iter()
+                                                .filter_map(|p| {
+                                                    let id = p.get("id").and_then(serde_json::Value::as_str)?;
+                                                    let enabled = p
+                                                        .get("enabled")
+                                                        .and_then(serde_json::Value::as_bool)
+                                                        .unwrap_or(false);
+                                                    let version = p
+                                                        .get("version")
+                                                        .and_then(serde_json::Value::as_str)
+                                                        .unwrap_or("");
+                                                    let state = if enabled { "enabled" } else { "disabled" };
+                                                    Some(if version.is_empty() {
+                                                        format!("{id}\t{state}")
+                                                    } else {
+                                                        format!("{id}\t{state}\t{version}")
+                                                    })
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    if lines.is_empty() {
+                                        "(no plugins installed)\n".to_owned()
+                                    } else {
+                                        format!("{}\n", lines.join("\n"))
+                                    }
+                                } else {
+                                    "ok\n".to_owned()
+                                }
+                            }
                             _ => "ok\n".to_owned(),
                         },
                         Err(message) => format!("error: {message}\n"),
@@ -850,4 +1234,326 @@ fn parse_notification_show_args(
         kaze_notification::Urgency::Normal,
         5000,
     ))
+}
+
+fn plugin_paths_for(
+    services: &BackendServices,
+) -> kaze_scripting::plugin_source_paths::PluginPaths {
+    if services.is_live() {
+        kaze_scripting::plugin_source_paths::PluginPaths::default()
+    } else {
+        kaze_scripting::plugin_source_paths::PluginPaths {
+            state: services.state_dir(),
+            local: services.config_root.join("plugins"),
+        }
+    }
+}
+
+fn list_plugins_json(services: &BackendServices) -> serde_json::Value {
+    let manager = kaze_scripting::plugin_manager::PluginManager::new(
+        plugin_paths_for(services),
+        services.config.config().plugins.clone(),
+    );
+    let (plugins, errors) = manager.list(kaze_scripting::plugin_catalog::CatalogAccess::LocalOnly);
+    json!({
+        "plugins": plugins.iter().map(|plugin| json!({
+            "id": plugin.id,
+            "name": plugin.name,
+            "source": plugin.source,
+            "enabled": plugin.enabled,
+            "materialized": plugin.materialized,
+            "version": plugin.version,
+        })).collect::<Vec<_>>(),
+        "errors": errors,
+    })
+}
+
+fn infer_plugin_source_kind(location: &str) -> kaze_config::config_types::PluginSourceKind {
+    if location.starts_with('/')
+        || location.starts_with("./")
+        || location.starts_with("../")
+        || location.starts_with("~/")
+        || Path::new(location).exists()
+    {
+        kaze_config::config_types::PluginSourceKind::Path
+    } else {
+        kaze_config::config_types::PluginSourceKind::Git
+    }
+}
+
+fn derive_plugin_source_name(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    let raw = trimmed
+        .rsplit('/')
+        .next()
+        .unwrap_or("source")
+        .strip_suffix(".git")
+        .unwrap_or_else(|| trimmed.rsplit('/').next().unwrap_or("source"));
+    let mut name = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            name.push(ch.to_ascii_lowercase());
+        } else {
+            name.push('-');
+        }
+    }
+    let clean = name.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if clean.is_empty()
+        || !kaze_config::config_types::is_valid_plugin_source_name(clean)
+        || clean == "local"
+    {
+        "custom-source".to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn handle_plugins_ipc(
+    args: &str,
+    backends: &Rc<RefCell<BackendServices>>,
+    ui: Option<&dyn UiSurfaceHost>,
+) -> Result<serde_json::Value, String> {
+    let tokens =
+        kaze_core::util::string_utils::split_shell_words(args).map_err(|e| e.to_string())?;
+    let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let mut reload_ui = false;
+    let outcome = {
+        match refs.as_slice() {
+            [] | ["list"] => {
+                let services = backends
+                    .try_borrow()
+                    .map_err(|_| "backend services busy".to_owned())?;
+                Ok(list_plugins_json(&services))
+            }
+            ["list", ..] => Err("plugins list takes no arguments".to_owned()),
+            ["enable", id] => {
+                let mut services = backends
+                    .try_borrow_mut()
+                    .map_err(|_| "backend services busy".to_owned())?;
+                let mut manager = kaze_scripting::plugin_manager::PluginManager::new(
+                    plugin_paths_for(&services),
+                    services.config.config().plugins.clone(),
+                );
+                let _ = manager.enable(id)?;
+                let candidate = services
+                    .config
+                    .override_context()
+                    .set_plugin_enabled(id, true);
+                services
+                    .config
+                    .commit_override_candidate(candidate)
+                    .map_err(|e| e.to_string())?;
+                reload_ui = true;
+                Ok(json!({"action": "enable", "id": id}))
+            }
+            ["enable", ..] => Err("plugins enable requires <author/plugin>".to_owned()),
+            ["disable", id] => {
+                let mut services = backends
+                    .try_borrow_mut()
+                    .map_err(|_| "backend services busy".to_owned())?;
+                let candidate = services
+                    .config
+                    .override_context()
+                    .set_plugin_enabled(id, false);
+                services
+                    .config
+                    .commit_override_candidate(candidate)
+                    .map_err(|e| e.to_string())?;
+                let mut manager = kaze_scripting::plugin_manager::PluginManager::new(
+                    plugin_paths_for(&services),
+                    services.config.config().plugins.clone(),
+                );
+                let _ = manager.disable(id);
+                reload_ui = true;
+                Ok(json!({"action": "disable", "id": id}))
+            }
+            ["disable", ..] => Err("plugins disable requires <author/plugin>".to_owned()),
+            ["update"] => {
+                let services = backends
+                    .try_borrow()
+                    .map_err(|_| "backend services busy".to_owned())?;
+                let mut manager = kaze_scripting::plugin_manager::PluginManager::new(
+                    plugin_paths_for(&services),
+                    services.config.config().plugins.clone(),
+                );
+                let source_names: Vec<String> = services
+                    .config
+                    .config()
+                    .plugins
+                    .sources
+                    .iter()
+                    .filter(|s| s.enabled)
+                    .map(|s| s.name.clone())
+                    .collect();
+                for name in source_names {
+                    let _ = manager.update(&name)?;
+                }
+                reload_ui = true;
+                Ok(json!({"action": "update"}))
+            }
+            ["update", source_name] => {
+                let services = backends
+                    .try_borrow()
+                    .map_err(|_| "backend services busy".to_owned())?;
+                let mut manager = kaze_scripting::plugin_manager::PluginManager::new(
+                    plugin_paths_for(&services),
+                    services.config.config().plugins.clone(),
+                );
+                let _ = manager.update(source_name)?;
+                reload_ui = true;
+                Ok(json!({"action": "update", "source": source_name}))
+            }
+            ["update", ..] => Err("plugins update accepts at most one [source-name]".to_owned()),
+            ["source"] | ["source", "list"] => {
+                let services = backends
+                    .try_borrow()
+                    .map_err(|_| "backend services busy".to_owned())?;
+                let sources: Vec<serde_json::Value> = services
+                    .config
+                    .config()
+                    .plugins
+                    .sources
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "name": s.name,
+                            "kind": match s.kind {
+                                kaze_config::config_types::PluginSourceKind::Git => "git",
+                                kaze_config::config_types::PluginSourceKind::Path => "path",
+                            },
+                            "location": s.location,
+                            "enabled": s.enabled,
+                        })
+                    })
+                    .collect();
+                Ok(json!({"sources": sources}))
+            }
+            ["source", "list", ..] => Err("plugins source list takes no arguments".to_owned()),
+            ["source", "add", url] => {
+                let location = url.trim();
+                if location.is_empty() {
+                    return Err("plugins source add requires a non-empty location".to_owned());
+                }
+                let source = kaze_config::config_types::PluginSourceConfig {
+                    name: derive_plugin_source_name(location),
+                    kind: infer_plugin_source_kind(location),
+                    location: location.to_owned(),
+                    enabled: true,
+                };
+                let mut services = backends
+                    .try_borrow_mut()
+                    .map_err(|_| "backend services busy".to_owned())?;
+                let candidate = services
+                    .config
+                    .override_context()
+                    .add_plugin_source(&source);
+                services
+                    .config
+                    .commit_override_candidate(candidate)
+                    .map_err(|e| e.to_string())?;
+                reload_ui = true;
+                Ok(json!({"action": "source-add", "name": source.name}))
+            }
+            ["source", "add", name, url] => {
+                let location = url.trim();
+                if location.is_empty() {
+                    return Err("plugins source add requires a non-empty location".to_owned());
+                }
+                let source = kaze_config::config_types::PluginSourceConfig {
+                    name: (*name).to_owned(),
+                    kind: infer_plugin_source_kind(location),
+                    location: location.to_owned(),
+                    enabled: true,
+                };
+                let mut services = backends
+                    .try_borrow_mut()
+                    .map_err(|_| "backend services busy".to_owned())?;
+                let candidate = services
+                    .config
+                    .override_context()
+                    .add_plugin_source(&source);
+                services
+                    .config
+                    .commit_override_candidate(candidate)
+                    .map_err(|e| e.to_string())?;
+                reload_ui = true;
+                Ok(json!({"action": "source-add", "name": name}))
+            }
+            ["source", "add", name, kind, location] => {
+                let parsed_kind = match *kind {
+                    "git" => kaze_config::config_types::PluginSourceKind::Git,
+                    "path" => kaze_config::config_types::PluginSourceKind::Path,
+                    _ => {
+                        return Err(format!(
+                            "invalid plugin source kind: {kind} (expected git or path)"
+                        ))
+                    }
+                };
+                if location.trim().is_empty() {
+                    return Err("plugins source add requires a non-empty location".to_owned());
+                }
+                let source = kaze_config::config_types::PluginSourceConfig {
+                    name: (*name).to_owned(),
+                    kind: parsed_kind,
+                    location: location.trim().to_owned(),
+                    enabled: true,
+                };
+                let mut services = backends
+                    .try_borrow_mut()
+                    .map_err(|_| "backend services busy".to_owned())?;
+                let candidate = services
+                    .config
+                    .override_context()
+                    .add_plugin_source(&source);
+                services
+                    .config
+                    .commit_override_candidate(candidate)
+                    .map_err(|e| e.to_string())?;
+                reload_ui = true;
+                Ok(json!({"action": "source-add", "name": name}))
+            }
+            ["source", "add", ..] => {
+                Err("plugins source add requires <url> or <name> <git|path> <location>".to_owned())
+            }
+            ["source", "remove", name] => {
+                let mut services = backends
+                    .try_borrow_mut()
+                    .map_err(|_| "backend services busy".to_owned())?;
+                let exists = services
+                    .config
+                    .config()
+                    .plugins
+                    .sources
+                    .iter()
+                    .any(|s| s.name == *name);
+                if !exists {
+                    return Err(format!("unknown plugin source: {name}"));
+                }
+                let mut manager = kaze_scripting::plugin_manager::PluginManager::new(
+                    plugin_paths_for(&services),
+                    services.config.config().plugins.clone(),
+                );
+                let _ = manager.remove_source(name);
+                let candidate = services
+                    .config
+                    .override_context()
+                    .remove_plugin_source(name);
+                services
+                    .config
+                    .commit_override_candidate(candidate)
+                    .map_err(|e| e.to_string())?;
+                reload_ui = true;
+                Ok(json!({"action": "source-remove", "name": name}))
+            }
+            ["source", "remove", ..] => Err("plugins source remove requires <name>".to_owned()),
+            ["source", other, ..] => Err(format!("unknown plugins source command: {other}")),
+            [other, ..] => Err(format!("unknown plugins command: {other}")),
+        }
+    };
+    if outcome.is_ok() && reload_ui {
+        if let Some(host) = ui {
+            let _ = host.dispatch_action("config-reload");
+        }
+    }
+    outcome
 }

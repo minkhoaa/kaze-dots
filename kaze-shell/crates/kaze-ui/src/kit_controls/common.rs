@@ -8,27 +8,27 @@ use kaze_render::text::exact::ExactTextEngine;
 use kaze_theme::color::RgbaColor;
 
 pub mod tokens {
-    pub const ANIM_FAST_MS: f32 = 80.0;
-    pub const ANIM_NORMAL_MS: f32 = 160.0;
-    pub const RADIUS_SM: f32 = 4.0;
-    pub const RADIUS_MD: f32 = 8.0;
-    pub const RADIUS_LG: f32 = 12.0;
+    pub const ANIM_FAST_MS: f32 = 100.0;
+    pub const ANIM_NORMAL_MS: f32 = 200.0;
+    pub const RADIUS_SM: f32 = 3.0;
+    pub const RADIUS_MD: f32 = 6.0;
+    pub const RADIUS_LG: f32 = 9.0;
     pub const BORDER: f32 = 1.0;
-    pub const EMPHASIZED_BORDER: f32 = 2.0;
+    pub const EMPHASIZED_BORDER: f32 = 3.0;
     pub const FOCUS_RING: f32 = 2.0;
     pub const MARKER_WIDTH: f32 = 2.0;
     pub const DISABLED_ALPHA: f32 = 0.55;
-    pub const DISABLED_OUTLINE_ALPHA: f32 = 0.45;
+    pub const DISABLED_OUTLINE_ALPHA: f32 = 0.5;
     pub const SPACE_XS: f32 = 4.0;
     pub const SPACE_SM: f32 = 8.0;
     pub const SPACE_MD: f32 = 12.0;
     pub const SPACE_LG: f32 = 16.0;
     pub const BASE_GLYPH: f32 = 16.0;
-    pub const FONT_CAPTION: f32 = 12.0;
+    pub const FONT_CAPTION: f32 = 13.0;
     pub const FONT_BODY: f32 = 14.0;
     pub const FONT_TITLE: f32 = 16.0;
     pub const HEIGHT_SM: f32 = 32.0;
-    pub const HEIGHT: f32 = 36.0;
+    pub const HEIGHT: f32 = 38.0;
     pub const DRAG_THRESHOLD: f32 = 6.0;
     pub const MENU_MAX_WIDTH: f32 = 420.0;
 }
@@ -48,7 +48,6 @@ impl ControlPalette<'_> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ControlTheme {
-    pub preset: crate::LayoutPreset,
     pub button_borders: bool,
     pub card_borders: bool,
     pub input_borders: bool,
@@ -60,7 +59,6 @@ pub struct ControlTheme {
 impl Default for ControlTheme {
     fn default() -> Self {
         Self {
-            preset: crate::LayoutPreset::Island,
             button_borders: true,
             card_borders: true,
             input_borders: true,
@@ -77,23 +75,7 @@ impl ControlTheme {
     }
 
     pub fn radius(self, value: f32) -> f32 {
-        let geom = self.preset.geometry();
-        if geom.panel_radius <= 0.0 {
-            return 0.0;
-        }
-        (self.px(value) * self.corner_radius_scale.max(0.0)).min(self.px(geom.panel_radius))
-    }
-
-    pub fn panel_radius(self) -> f32 {
-        self.radius(self.preset.geometry().panel_radius)
-    }
-
-    pub fn card_radius(self) -> f32 {
-        self.radius(self.preset.geometry().card_radius)
-    }
-
-    pub fn control_radius(self) -> f32 {
-        self.radius(self.preset.geometry().control_radius)
+        self.px(value) * self.corner_radius_scale.max(0.0)
     }
 }
 
@@ -194,65 +176,6 @@ impl<'a> ControlCanvas<'a> {
                 ..RectStyle::default()
             },
         );
-    }
-
-    pub fn kds_surface_frame(
-        &mut self,
-        bounds: Rect,
-        radius: f32,
-        fill: ColorF,
-        draw_border: bool,
-    ) {
-        let border_color = crate::kds_hairline_decorative(self.palette.0);
-        self.frame(
-            bounds,
-            Radii::uniform(radius),
-            fill,
-            draw_border.then_some((border_color, tokens::BORDER)),
-        );
-        let specular = crate::kds_specular_top(self.palette.0);
-        if specular.a > 0.0 && bounds.width > 4.0 && bounds.height > 4.0 {
-            let inset_x = radius.max(2.0).min(bounds.width * 0.4);
-            let span = (bounds.width - 2.0 * inset_x).max(0.0);
-            if span >= 2.0 {
-                self.rect(
-                    Rect {
-                        x: bounds.x + inset_x,
-                        y: bounds.y + 1.0,
-                        width: span,
-                        height: 1.0,
-                    },
-                    0.0,
-                    specular,
-                );
-            }
-        }
-    }
-
-    pub fn kds_list_row(&mut self, bounds: Rect, radius: f32, selected: bool, hovered: bool) {
-        let accent = self.color(ColorRole::Primary);
-        let dark = crate::is_dark_surface(self.color(ColorRole::Surface));
-        if selected {
-            self.rect(
-                bounds,
-                radius,
-                accent.with_alpha(if dark { 0.12 } else { 0.10 }),
-            );
-            let pill_h = (bounds.height - 12.0).max(8.0);
-            let pill_y = bounds.y + (bounds.height - pill_h) * 0.5;
-            self.rect(
-                Rect {
-                    x: bounds.x + 3.0,
-                    y: pill_y,
-                    width: 3.0,
-                    height: pill_h,
-                },
-                1.5,
-                accent,
-            );
-        } else if hovered {
-            self.rect(bounds, radius, self.color(ColorRole::Hover));
-        }
     }
 
     pub fn clipped(&mut self, rect: Rect, radius: f32, draw: impl FnOnce(&mut Self)) {

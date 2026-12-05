@@ -190,6 +190,7 @@ impl DesktopWidgetsHost {
             InputEvent::Release { button, .. } if *button == 1 || *button == 0x110 => {
                 self.dragging.take().is_some()
             }
+            InputEvent::Leave => self.dragging.take().is_some(),
             _ => false,
         }
     }
@@ -395,5 +396,39 @@ mod tests {
             .commands
             .iter()
             .any(|command| matches!(command, DrawCommand::StrokeRect { .. })));
+    }
+
+    #[test]
+    fn leave_clears_active_drag() {
+        let mut host = DesktopWidgetsHost::default();
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 320.0,
+            height: 240.0,
+        };
+        host.add_builtin(
+            DesktopWidgetKind::Clock,
+            "DP-1",
+            Rect {
+                x: 16.0,
+                y: 16.0,
+                width: 96.0,
+                height: 64.0,
+            },
+        );
+        host.set_edit_mode(true);
+        assert!(host.handle_pointer(
+            &InputEvent::Press {
+                position: Point { x: 32.0, y: 32.0 },
+                button: 1
+            },
+            bounds
+        ));
+        assert!(host.handle_pointer(&InputEvent::Leave, bounds));
+        assert!(!host.handle_pointer(&InputEvent::Leave, bounds));
+        let before = host.cards()[0].rect;
+        assert!(!host.handle_pointer(&InputEvent::Move(Point { x: 200.0, y: 180.0 }), bounds));
+        assert_eq!(host.cards()[0].rect, before);
     }
 }

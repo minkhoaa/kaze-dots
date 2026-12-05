@@ -19,7 +19,13 @@ pub mod screenshot_service;
 pub mod toplevel_thumbnail_capture;
 pub mod wayland_capture;
 
+pub use color_picker_overlay::{ColorPickerOutcome, ColorPickerOverlay, LoupeLayout, PickedColor};
 pub use image::RgbaImage as ScreencopyImage;
+pub use screenshot_region_gesture::OverlayCursorHint;
+pub use screenshot_region_overlay::{
+    ConfirmAction, RegionOutcome, RegionOverlayAction, RegionOverlayHit, RegionOverlayLayout,
+    ScreenshotRegionOverlay,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {

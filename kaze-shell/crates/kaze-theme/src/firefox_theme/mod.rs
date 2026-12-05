@@ -32,6 +32,10 @@ pub struct FirefoxThemePaths {
     pub css_assets: PathBuf,
 }
 
+pub fn default_css_assets_dir() -> PathBuf {
+    kaze_core::core::resource_paths::asset_path("firefox-theme")
+}
+
 impl FirefoxThemePaths {
     pub fn from_roots(
         home: &Path,
@@ -48,6 +52,11 @@ impl FirefoxThemePaths {
             || temp_dir.join(format!("kaze-firefox-theme-{uid}")),
             |runtime| runtime.join("kaze-shell/firefox-theme"),
         );
+        let css_assets = if css_assets.as_os_str().is_empty() {
+            default_css_assets_dir()
+        } else {
+            css_assets
+        };
         Self {
             colors_json: cache.join("wal/colors.json"),
             command: command_dir.join("command"),

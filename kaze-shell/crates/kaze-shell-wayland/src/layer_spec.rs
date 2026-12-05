@@ -38,6 +38,7 @@ pub struct SurfaceSpec {
     pub exclusive_zone: i32,
     pub margins: (i32, i32, i32, i32),
     pub keyboard_mode: KeyboardMode,
+    pub input_rect: Option<(i32, i32, i32, i32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,7 @@ impl Default for SurfaceSpec {
             exclusive_zone: 0,
             margins: (0, 0, 0, 0),
             keyboard_mode: KeyboardMode::None,
+            input_rect: None,
         }
     }
 }

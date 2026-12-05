@@ -38,10 +38,13 @@ local popups = require("kaze.popups")
 local projects = require("kaze.projects")
 
 local function usage(out)
-    out:write("Usage: kaze-project [--list] [--mode shell|nvim|split | --shell | --nvim | --split] [DIR]\n")
+    out:write("Usage: kaze-project [--list] [--new] [--snapshot-save | --snapshot-restore] [--mode shell|nvim|split|tabbed | --shell | --nvim | --split | --tabbed] [DIR]\n")
 end
 
 local list_only = false
+local force_new = false
+local snapshot_save = false
+local snapshot_restore = false
 local cli_mode = nil
 local target_arg = nil
 
@@ -54,17 +57,25 @@ do
             os.exit(0)
         elseif a == "--list" then
             list_only = true
+        elseif a == "--new" then
+            force_new = true
+        elseif a == "--snapshot-save" then
+            snapshot_save = true
+        elseif a == "--snapshot-restore" then
+            snapshot_restore = true
         elseif a == "--shell" then
             cli_mode = "shell"
         elseif a == "--nvim" then
             cli_mode = "nvim"
         elseif a == "--split" then
             cli_mode = "split"
+        elseif a == "--tabbed" then
+            cli_mode = "tabbed"
         elseif a == "--mode" then
             i = i + 1
             cli_mode = arg[i]
             if not cli_mode or cli_mode == "" then
-                io.stderr:write("kaze-project: --mode requires shell, nvim, or split\n")
+                io.stderr:write("kaze-project: --mode requires shell, nvim, split, or tabbed\n")
                 os.exit(2)
             end
         elseif a:sub(1, 7) == "--mode=" then
@@ -86,9 +97,35 @@ end
 
 local cfg = hypr_user.load()
 local mode = cli_mode or cfg.project_mode or "shell"
-if mode ~= "shell" and mode ~= "nvim" and mode ~= "split" then
-    io.stderr:write("kaze-project: invalid mode '" .. tostring(mode) .. "' (expected shell, nvim, or split)\n")
+if mode ~= "shell" and mode ~= "nvim" and mode ~= "split" and mode ~= "tabbed" then
+    io.stderr:write("kaze-project: invalid mode '" .. tostring(mode) .. "' (expected shell, nvim, split, or tabbed)\n")
     os.exit(2)
+end
+
+if snapshot_save then
+    local clients_json = fs.capture("hyprctl -j clients 2>/dev/null") or "[]"
+    local ok, res = projects.save_snapshot(clients_json)
+    if not ok then
+        io.stderr:write("kaze-project: " .. tostring(res) .. "\n")
+        os.exit(1)
+    end
+    io.stdout:write(tostring(res) .. "\n")
+    os.exit(0)
+end
+
+if snapshot_restore then
+    local snap, err = projects.load_snapshot()
+    if not snap then
+        io.stderr:write("kaze-project: " .. tostring(err) .. "\n")
+        os.exit(1)
+    end
+    local hypr_live = (os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or "") ~= "" and fs.command_exists("hyprctl")
+    for _, win in ipairs(snap.windows or {}) do
+        if hypr_live and type(win.workspace) == "string" and win.workspace ~= "" then
+            os.execute("hyprctl dispatch workspace " .. fs.shell_quote(win.workspace) .. " >/dev/null 2>&1 || true")
+        end
+    end
+    os.exit(0)
 end
 
 if list_only then
@@ -151,6 +188,17 @@ if fs.command_exists("zoxide") then
     os.execute("zoxide add -- " .. fs.shell_quote(selected_dir) .. " >/dev/null 2>&1 || true")
 end
 
+local hypr_live = (os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or "") ~= "" and fs.command_exists("hyprctl")
+if hypr_live and not force_new then
+    local ws_name = projects.workspace_name(selected_dir)
+    local ws_json = fs.capture("hyprctl -j workspaces 2>/dev/null") or ""
+    if projects.find_existing_workspace(ws_json, ws_name) then
+        os.execute("hyprctl dispatch workspace " .. fs.shell_quote(ws_name) .. " >/dev/null 2>&1 || true")
+        os.exit(0)
+    end
+    os.execute("hyprctl dispatch workspace " .. fs.shell_quote(ws_name) .. " >/dev/null 2>&1 || true")
+end
+
 local footclient_bin = (script_dir and fs.file_exists(script_dir .. "/kaze-footclient"))
     and (script_dir .. "/kaze-footclient")
     or "kaze-footclient"
@@ -164,5 +212,8 @@ for _, cmd in ipairs(cmds) do
         io.stderr:write("kaze-project: failed to launch: " .. cmd .. "\n")
         os.exit(1)
     end
+end
+if mode == "tabbed" and hypr_live then
+    os.execute("hyprctl dispatch togglegroup >/dev/null 2>&1 || true")
 end
 os.exit(0)

@@ -1,5 +1,6 @@
 #![deny(clippy::unwrap_used)]
 
+pub mod auto_hide;
 pub mod backdrop;
 pub mod bar;
 pub mod bar_layout;

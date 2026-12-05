@@ -3,23 +3,32 @@ mod session;
 mod settings;
 
 pub use self::lockscreen_polkit_dialogs::{
-    render_dialog_parity, render_greeter_parity, render_lockscreen_parity, render_polkit_parity,
-    DialogParity, FileEntry, FilePickerMode, GreeterParity, LockscreenParity, PolkitParity,
+    color_picker_opacity_for_x, format_color_for_mode, format_hex_color, hsl_to_rgb, hsv_to_rgba,
+    lockscreen_can_cycle_layout, parse_hex_color, render_color_picker_parity,
+    render_color_picker_state, render_dialog_parity, render_greeter_parity,
+    render_lockscreen_parity, render_polkit_parity, render_setup_wizard_parity, rgb_to_hsl,
+    rgba_to_hsv, ColorPickerDrag, ColorPickerField, ColorPickerFormat, ColorPickerOutcome,
+    ColorPickerState, DialogParity, FileEntry, FilePickerMode, GreeterParity, LockscreenParity,
+    PolkitParity, SetupWizardParity,
 };
 pub use self::session::{render_session_parity, Countdown, SessionEntry, SessionParity};
 pub use self::settings::{
-    render_settings_parity, render_settings_parity_sized, setting_path, setting_stepper_bounds,
-    settings_window_size, SettingsParity, SETTINGS_TABS,
+    render_settings_parity, render_settings_parity_sized, render_settings_parity_with_extras,
+    setting_action_id, setting_action_title, setting_choice_keys, setting_is_text, setting_path,
+    setting_resolved_path, setting_slider_bounds, setting_slider_value_for_x,
+    setting_stepper_bounds, settings_tab_paths, settings_window_size, widget_inspector_fields,
+    SettingsParity, SettingsParityExtras, SettingsScrollbarDrag, SettingsSubview, SETTINGS_TABS,
 };
 
-use kaze_render::core::styles::ColorF;
+use kaze_render::core::styles::{ColorF, Radii, RectCutout, ShadowStyle};
 use kaze_render::scene::graph::TextAlign;
 use kaze_render::{with_exact_text, PaintOp, PaintScene, Scene};
 use kaze_ui::kit_controls::{ControlCanvas, ControlTheme, Label};
+use kaze_ui::kit_layout::{RuntimeStyle, UiPaintBuilder};
 use kaze_ui::{ColorRole, HitRegion, Palette, Rect};
 
 type Surface = (Scene, Vec<HitRegion>);
-const ORACLE_FONT: &str = kaze_ui::DEFAULT_UI_FONT_FAMILY;
+const ORACLE_FONT: &str = "";
 
 fn surface(
     (width, height): (u32, u32),
@@ -81,7 +90,34 @@ fn label(text: &str, size: f32, color: ColorF, weight: u16, align: TextAlign) ->
 }
 
 fn frame(canvas: &mut ControlCanvas<'_>, bounds: Rect, radius: f32, role: ColorRole) {
-    canvas.kds_surface_frame(bounds, radius, canvas.color(role), true);
+    canvas.frame(
+        bounds,
+        Radii::uniform(radius),
+        canvas.color(role),
+        Some((canvas.color(ColorRole::OutlineVariant), 1.0)),
+    );
+}
+
+fn shadow(
+    palette: &Palette,
+    bounds: Rect,
+    radius: f32,
+    style: ShadowStyle,
+    opacity: f32,
+) -> Vec<PaintOp> {
+    let runtime = RuntimeStyle::default();
+    let mut builder = UiPaintBuilder::new(palette, &runtime);
+    builder.surface_shadow(
+        RectCutout {
+            rect: render_rect(bounds),
+            radii: Radii::uniform(radius),
+            ..RectCutout::default()
+        },
+        style,
+        opacity,
+        None,
+    );
+    builder.finish().0
 }
 
 #[cfg(test)]

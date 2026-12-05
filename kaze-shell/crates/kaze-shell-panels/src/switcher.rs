@@ -71,6 +71,86 @@ impl Switcher {
             _ => None,
         }
     }
+    pub fn grid_columns(&self) -> usize {
+        self.windows.len().clamp(1, 5)
+    }
+    pub fn handle_grid_input(
+        &mut self,
+        event: &InputEvent,
+        bounds: Rect,
+        grid_first_row: &mut usize,
+        visible_rows: usize,
+    ) -> Option<SwitcherAction> {
+        let count = self.windows.len();
+        if count == 0 {
+            return matches!(event, InputEvent::KeyPress { key, .. } if key == "Escape")
+                .then_some(SwitcherAction::Close);
+        }
+        self.selected = self.selected.min(count - 1);
+        let cols = self.grid_columns();
+        let vis = visible_rows.max(1);
+        let max_rows = count.div_ceil(cols);
+        let sync_row = |selected: usize, first_row: &mut usize| {
+            let sel_row = selected / cols;
+            if sel_row < *first_row {
+                *first_row = sel_row;
+            } else if sel_row >= *first_row + vis {
+                *first_row = sel_row + 1 - vis;
+            }
+            *first_row = (*first_row).min(max_rows.saturating_sub(vis));
+        };
+        match event {
+            InputEvent::KeyPress { key, modifiers } => match key.as_str() {
+                "ArrowUp" | "Up" => {
+                    if self.selected >= cols {
+                        self.selected -= cols;
+                    }
+                    sync_row(self.selected, grid_first_row);
+                    None
+                }
+                "ArrowDown" | "Down" => {
+                    if self.selected + cols < count {
+                        self.selected += cols;
+                    } else {
+                        self.selected = count - 1;
+                    }
+                    sync_row(self.selected, grid_first_row);
+                    None
+                }
+                "ArrowLeft" | "Left" | "ISO_Left_Tab" => {
+                    self.cycle(false);
+                    sync_row(self.selected, grid_first_row);
+                    None
+                }
+                "Tab" if modifiers.shift => {
+                    self.cycle(false);
+                    sync_row(self.selected, grid_first_row);
+                    None
+                }
+                "ArrowRight" | "Right" | "Tab" => {
+                    self.cycle(true);
+                    sync_row(self.selected, grid_first_row);
+                    None
+                }
+                "Enter" | "Return" | "KP_Enter" => self
+                    .windows
+                    .get(self.selected)
+                    .map(|(id, _)| SwitcherAction::Focus(id.clone())),
+                "Escape" => Some(SwitcherAction::Close),
+                _ => None,
+            },
+            InputEvent::Scroll { dy, .. } => {
+                if *dy > 0.0 {
+                    self.cycle(true);
+                } else if *dy < 0.0 {
+                    self.cycle(false);
+                }
+                sync_row(self.selected, grid_first_row);
+                None
+            }
+            _ => self.handle_input(event, bounds),
+        }
+    }
     pub fn handle_input(&mut self, event: &InputEvent, bounds: Rect) -> Option<SwitcherAction> {
         match event {
             InputEvent::KeyPress { key, modifiers } => {
@@ -80,6 +160,14 @@ impl Switcher {
                 } else {
                     self.handle_key(key)
                 }
+            }
+            InputEvent::Scroll { dy, .. } => {
+                if *dy > 0.0 {
+                    self.cycle(true);
+                } else if *dy < 0.0 {
+                    self.cycle(false);
+                }
+                None
             }
             InputEvent::Move(position) => {
                 if let Some(index) = self.hit_index(*position, bounds) {
@@ -496,5 +584,43 @@ mod tests {
             .commands
             .iter()
             .any(|command| matches!(command, DrawCommand::StrokeRect { .. })));
+    }
+
+    #[test]
+    fn grid_navigation_updates_first_row_and_scroll_cycles() {
+        let mut switcher = Switcher {
+            windows: (0..12)
+                .map(|i| (format!("w-{i}"), format!("App {i}")))
+                .collect(),
+            ..Switcher::default()
+        };
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 500.0,
+            height: 300.0,
+        };
+        let mut first_row = 0;
+        let _ = switcher.handle_grid_input(
+            &InputEvent::KeyPress {
+                key: "ArrowDown".into(),
+                modifiers: Modifiers::default(),
+            },
+            bounds,
+            &mut first_row,
+            1,
+        );
+        assert_eq!(switcher.selected, 5);
+        assert_eq!(first_row, 1);
+
+        let _ = switcher.handle_input(
+            &InputEvent::Scroll {
+                position: Point::default(),
+                dx: 0.0,
+                dy: 1.0,
+            },
+            bounds,
+        );
+        assert_eq!(switcher.selected, 6);
     }
 }

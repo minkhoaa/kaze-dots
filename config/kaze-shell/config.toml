@@ -36,7 +36,7 @@ width = 560
 [shell.panel]
 borders = true
 border_color = "outline_variant"
-border_width = 1.0
+border_width = 1.5
 shadow = false
 transparency_mode = "solid"
 floating_offset = 8
@@ -83,7 +83,7 @@ order = [ "default" ]
 [bar.default]
 enabled = true
 position = "top"
-thickness = 36
+thickness = 38
 padding = 4
 widget_spacing = 6
 margin_edge = 8
@@ -120,19 +120,19 @@ members = [ "launcher", "ws" ]
 fill = "surface_container"
 border = "outline_variant"
 border_width = 1.0
-radius = 18
-padding = 10.0
+radius = 19
+padding = 8.0
 widget_spacing = 6
 opacity = 0.94
 
 [[bar.default.capsule_group]]
 id = "island"
-members = [ "island_clock", "media", "record", "present", "notifications", "control-center" ]
+members = [ "island_clock", "media", "record", "present", "theme", "notifications", "control-center" ]
 fill = "surface_container"
 border = "outline_variant"
 border_width = 1.0
-radius = 18
-padding = 10.0
+radius = 19
+padding = 8.0
 widget_spacing = 6
 opacity = 0.94
 accordion = false
@@ -143,8 +143,8 @@ members = [ "tray", "display", "mirror", "net", "bt", "vol", "bat", "session" ]
 fill = "surface_container"
 border = "outline_variant"
 border_width = 1.0
-radius = 18
-padding = 10.0
+radius = 19
+padding = 8.0
 widget_spacing = 6
 opacity = 0.94
 
@@ -210,6 +210,17 @@ tooltip = "Mirror Optimizer (Left: Menu, Right: TUI)"
 [widget.mirror.actions]
 left = "exec kaze-mirror --menu"
 right = "exec kaze-mirror --tui-window"
+
+[widget.theme]
+type = "custom_button"
+glyph = "palette"
+icon_color = "on_surface_variant"
+tooltip = "Theme Hub (Left: Hub, Right: Visual Styles, Middle: Dark/Light)"
+
+[widget.theme.actions]
+left = "exec kaze-style --hub"
+right = "exec kaze-style --menu"
+middle = "exec kaze-shell msg theme-mode-toggle"
 
 [widget.hclock]
 type = "clock"

@@ -1,13 +1,17 @@
 use kaze_dbus::{
     idle::screensaver_service::ScreenSaverService,
     notification::{
-        notification_dbus_host::NotificationDbusHost, notification_service::NotificationService,
+        notification_dbus_host::NotificationDbusHost,
+        notification_service::{ImageData, NotificationService},
     },
-    tray::{tray_service::MenuEntry, TrayService},
-    zbus::{
-        connection::Builder,
-        zvariant::{OwnedObjectPath, Value},
+    tray::{
+        tray_service::{
+            is_passive_status, MenuEntry, MenuToggleKind as DbusMenuToggleKind,
+            MenuToggleState as DbusMenuToggleState, Pixmap, TrayItemInfo,
+        },
+        TrayService,
     },
+    zbus::{connection::Builder, zvariant::OwnedObjectPath},
 };
 use kaze_launcher::{
     launcher_provider::{LauncherProvider, LauncherResult},
@@ -15,20 +19,43 @@ use kaze_launcher::{
 };
 use kaze_pipewire::pipewire_poll_source::{PipeWirePollSource, PollFd, PollPlan};
 use kaze_pipewire::pipewire_service::PipeWireService;
-use kaze_shell_bar::tray_menu::TrayMenuItem;
+use kaze_pipewire::privacy_capture_classification::CaptureKind;
+use kaze_shell_bar::tray_menu::{MenuToggleKind, MenuToggleState, TrayMenuItem};
 use kaze_system::icon_resolver::IconResolver;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::Path,
     sync::{
         mpsc::{self, Receiver, Sender},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveImageData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveTrayItem {
+    pub id: String,
+    pub title: String,
+    pub icon_name: String,
+    pub icon_theme_path: String,
+    pub icon_rgba: Option<(u32, u32, Arc<Vec<u8>>)>,
+    pub attention_icon_rgba: Option<(u32, u32, Arc<Vec<u8>>)>,
+    pub overlay_icon_rgba: Option<(u32, u32, Arc<Vec<u8>>)>,
+    pub tooltip: String,
+    pub has_menu: bool,
+    pub item_is_menu: bool,
+    pub attention: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveBackendEvent {
@@ -37,8 +64,17 @@ pub enum LiveBackendEvent {
         app_name: String,
         summary: String,
         body: String,
+        icon: String,
+        icon_is_app_icon: bool,
+        image: Option<LiveImageData>,
+        image_bytes: Option<Arc<Vec<u8>>>,
         actions: Vec<(String, String)>,
         urgency: u8,
+        transient: bool,
+        resident: bool,
+        category: String,
+        desktop_entry: String,
+        sender: String,
         timeout_ms: i32,
     },
     NotificationClosed(u32),
@@ -48,11 +84,14 @@ pub enum LiveBackendEvent {
         muted: bool,
     },
     TrayChanged(Vec<String>),
+    TrayItemsChanged(Vec<LiveTrayItem>),
     TrayMenuLoaded {
         item_id: String,
         menu_path: String,
         anchor_x: i32,
         anchor_y: i32,
+        local_anchor_rect: Option<(i32, i32, i32, i32)>,
+        serial: Option<u32>,
         items: Vec<TrayMenuItem>,
     },
 }
@@ -64,10 +103,33 @@ pub enum LiveTrayCommand {
         x: i32,
         y: i32,
     },
+    SecondaryActivate {
+        id: String,
+        x: i32,
+        y: i32,
+    },
+    Scroll {
+        id: String,
+        delta: i32,
+        horizontal: bool,
+    },
     OpenMenu {
         id: String,
         x: i32,
         y: i32,
+        local_anchor_rect: Option<(i32, i32, i32, i32)>,
+        serial: Option<u32>,
+    },
+    CloseMenu {
+        item_id: String,
+        menu_path: String,
+    },
+    AboutToShow {
+        item_id: String,
+        menu_path: String,
+        menu_item_id: i32,
+        anchor_x: i32,
+        anchor_y: i32,
     },
     ClickMenuItem {
         item_id: String,
@@ -76,13 +138,61 @@ pub enum LiveTrayCommand {
     },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveAudioStream {
+    pub id: u32,
+    pub title: String,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveAudioDevice {
+    pub id: u32,
+    pub name: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveAudioSnapshot {
+    pub volume: u8,
+    pub muted: bool,
+    pub mic_volume: u8,
+    pub mic_muted: bool,
+    pub output_device: Option<String>,
+    pub input_device: Option<String>,
+    pub sinks: Vec<LiveAudioDevice>,
+    pub sources: Vec<LiveAudioDevice>,
+    pub streams: Vec<LiveAudioStream>,
+    pub privacy_mic: bool,
+    pub privacy_camera: bool,
+    pub privacy_screen: bool,
+}
+
+enum LiveNotifCommand {
+    Close(u32),
+    Action {
+        dbus_id: u32,
+        action_key: String,
+        reply_text: String,
+        token: String,
+    },
+    Reply {
+        dbus_id: u32,
+        text: String,
+        token: String,
+        dismiss: bool,
+    },
+}
+
 pub struct LiveBackends {
     events: Receiver<LiveBackendEvent>,
-    notif_close_tx: Option<tokio::sync::mpsc::UnboundedSender<u32>>,
+    notif_cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<LiveNotifCommand>>,
     tray_cmd_tx: Option<tokio::sync::mpsc::UnboundedSender<LiveTrayCommand>>,
     wake_read: Option<OwnedFd>,
     audio: PipeWireService,
     last_audio: (u8, bool),
+    last_audio_serial: u64,
     icons: IconResolver,
     math: MathProvider,
 }
@@ -90,25 +200,72 @@ pub struct LiveBackends {
 impl LiveBackends {
     pub fn new() -> Self {
         let (sender, events) = mpsc::channel();
-        let (close_tx, close_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (notif_cmd_tx, notif_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tray_cmd_tx, tray_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (wake_read, wake_write) = notification_pipe();
-        thread::spawn(move || run_dbus(sender, close_rx, tray_cmd_rx, wake_write));
+        thread::spawn(move || run_dbus(sender, notif_cmd_rx, tray_cmd_rx, wake_write));
         Self {
             events,
-            notif_close_tx: Some(close_tx),
+            notif_cmd_tx: Some(notif_cmd_tx),
             tray_cmd_tx: Some(tray_cmd_tx),
             wake_read,
             audio: PipeWireService::new(),
             last_audio: (0, false),
+            last_audio_serial: 0,
             icons: IconResolver::new(true),
             math: MathProvider::new(),
         }
     }
 
     pub fn close_notification(&self, dbus_id: u32) {
-        if let Some(tx) = &self.notif_close_tx {
-            let _ = tx.send(dbus_id);
+        if let Some(tx) = &self.notif_cmd_tx {
+            let _ = tx.send(LiveNotifCommand::Close(dbus_id));
+        }
+    }
+
+    pub fn dismiss_notification(&self, dbus_id: u32) {
+        self.close_notification(dbus_id);
+    }
+
+    pub fn reply(&self, dbus_id: u32, text: impl Into<String>) {
+        self.reply_with_token(dbus_id, text, String::new(), true);
+    }
+
+    pub fn reply_with_token(
+        &self,
+        dbus_id: u32,
+        text: impl Into<String>,
+        token: impl Into<String>,
+        dismiss: bool,
+    ) {
+        if let Some(tx) = &self.notif_cmd_tx {
+            let _ = tx.send(LiveNotifCommand::Reply {
+                dbus_id,
+                text: text.into(),
+                token: token.into(),
+                dismiss,
+            });
+        }
+    }
+
+    pub fn invoke_notification_action(&self, dbus_id: u32, action_key: String) {
+        self.invoke_notification_action_full(dbus_id, action_key, String::new(), String::new());
+    }
+
+    pub fn invoke_notification_action_full(
+        &self,
+        dbus_id: u32,
+        action_key: String,
+        reply_text: String,
+        token: String,
+    ) {
+        if let Some(tx) = &self.notif_cmd_tx {
+            let _ = tx.send(LiveNotifCommand::Action {
+                dbus_id,
+                action_key,
+                reply_text,
+                token,
+            });
         }
     }
 
@@ -131,6 +288,180 @@ impl LiveBackends {
         } else {
             None
         }
+    }
+
+    pub fn dispatch_pipewire_snapshot(
+        &mut self,
+        now: Instant,
+        fds: &[PollFd],
+    ) -> Option<LiveAudioSnapshot> {
+        let result = self.audio.dispatch(now, fds);
+        let serial = self.audio.change_serial();
+        if result.changed || serial != self.last_audio_serial {
+            self.last_audio_serial = serial;
+            let snap = self.audio_snapshot();
+            self.last_audio = (snap.volume, snap.muted);
+            Some(snap)
+        } else {
+            None
+        }
+    }
+
+    pub fn audio_snapshot(&self) -> LiveAudioSnapshot {
+        let audio = self.audio.state();
+        let privacy = self.audio.privacy_state();
+        let (volume, muted) = audio
+            .default_sink
+            .and_then(|id| audio.sinks.iter().find(|s| s.id == id))
+            .map_or((0, false), |s| {
+                ((s.volume.clamp(0.0, 1.5) * 100.0).round() as u8, s.muted)
+            });
+        let (mic_volume, mic_muted) = audio
+            .default_source
+            .and_then(|id| audio.sources.iter().find(|s| s.id == id))
+            .map_or((0, false), |s| {
+                ((s.volume.clamp(0.0, 1.5) * 100.0).round() as u8, s.muted)
+            });
+        let (output_device, input_device) = self.audio_devices();
+        let sinks = audio
+            .sinks
+            .iter()
+            .map(|n| LiveAudioDevice {
+                id: n.id,
+                name: n.name.clone(),
+                label: n.label().to_owned(),
+            })
+            .collect();
+        let sources = audio
+            .sources
+            .iter()
+            .map(|n| LiveAudioDevice {
+                id: n.id,
+                name: n.name.clone(),
+                label: n.label().to_owned(),
+            })
+            .collect();
+        let streams = audio
+            .program_outputs
+            .iter()
+            .map(|n| {
+                let title = if !n.application_name.is_empty() {
+                    if n.stream_title.is_empty() || n.stream_title == n.application_name {
+                        n.application_name.clone()
+                    } else {
+                        format!("{} - {}", n.application_name, n.stream_title)
+                    }
+                } else {
+                    n.label().to_owned()
+                };
+                LiveAudioStream {
+                    id: n.id,
+                    title,
+                    volume: n.volume.clamp(0.0, 1.5),
+                    muted: n.muted,
+                }
+            })
+            .collect();
+        LiveAudioSnapshot {
+            volume,
+            muted,
+            mic_volume,
+            mic_muted,
+            output_device,
+            input_device,
+            sinks,
+            sources,
+            streams,
+            privacy_mic: privacy.active(CaptureKind::Microphone),
+            privacy_camera: privacy.active(CaptureKind::Camera),
+            privacy_screen: privacy.active(CaptureKind::Screen),
+        }
+    }
+
+    pub fn cycle_output_device(&mut self) -> Result<Option<String>, String> {
+        let state = self.audio.state();
+        if state.sinks.len() <= 1 {
+            return Ok(self.audio_devices().0);
+        }
+        let idx = state
+            .default_sink
+            .and_then(|id| state.sinks.iter().position(|s| s.id == id))
+            .unwrap_or(0);
+        let next = &state.sinks[(idx + 1) % state.sinks.len()];
+        let next_id = next.id;
+        let label = next.label().to_owned();
+        self.audio
+            .set_default(false, next_id)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(label))
+    }
+
+    pub fn cycle_input_device(&mut self) -> Result<Option<String>, String> {
+        let state = self.audio.state();
+        if state.sources.len() <= 1 {
+            return Ok(self.audio_devices().1);
+        }
+        let idx = state
+            .default_source
+            .and_then(|id| state.sources.iter().position(|s| s.id == id))
+            .unwrap_or(0);
+        let next = &state.sources[(idx + 1) % state.sources.len()];
+        let next_id = next.id;
+        let label = next.label().to_owned();
+        self.audio
+            .set_default(true, next_id)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(label))
+    }
+
+    pub fn set_spectrum_listening(&mut self, active: bool) {
+        if active {
+            self.audio.spectrum().listen(1, 32);
+        } else {
+            self.audio.spectrum().unlisten(1);
+        }
+    }
+
+    pub fn spectrum_values(&mut self) -> Vec<f32> {
+        self.audio.spectrum().levels(1).unwrap_or_default()
+    }
+
+    pub fn set_output_device(&mut self, id: u32) -> Result<(), String> {
+        self.audio.set_default(false, id).map_err(|e| e.to_string())
+    }
+
+    pub fn set_input_device(&mut self, id: u32) -> Result<(), String> {
+        self.audio.set_default(true, id).map_err(|e| e.to_string())
+    }
+
+    pub fn move_program_output(
+        &mut self,
+        stream_id: u32,
+        sink_id: Option<u32>,
+    ) -> Result<(), String> {
+        self.audio
+            .move_program_output(stream_id, sink_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_stream_volume(&mut self, id: u32, volume: f32) -> Result<(), String> {
+        self.audio
+            .set_volume(id, volume.clamp(0.0, 1.5), Instant::now())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn toggle_stream_mute(&mut self, id: u32) -> Result<bool, String> {
+        let muted = self
+            .audio
+            .state()
+            .program_outputs
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| !n.muted)
+            .ok_or_else(|| "Audio stream not found".to_owned())?;
+        let preview = self.audio.set_muted(id, muted).map_err(|e| e.to_string())?;
+        Ok(preview.muted)
     }
 
     pub fn audio_devices(&self) -> (Option<String>, Option<String>) {
@@ -163,13 +494,18 @@ impl LiveBackends {
             .find(|sink| sink.id == id)
             .map_or((0, false), |sink| {
                 (
-                    (sink.volume.clamp(0.0, 1.0) * 100.0).round() as u8,
+                    (sink.volume.clamp(0.0, 1.5) * 100.0).round() as u8,
                     sink.muted,
                 )
             })
     }
 
     pub fn set_volume(&mut self, percent: u8) -> Result<u8, String> {
+        self.set_volume_with_max(percent, 100)
+    }
+
+    pub fn set_volume_with_max(&mut self, percent: u8, max_percent: u8) -> Result<u8, String> {
+        let cap = max_percent.clamp(100, 150);
         let id = self
             .audio
             .state()
@@ -179,11 +515,11 @@ impl LiveBackends {
             .audio
             .set_volume(
                 id,
-                f32::from(percent.min(100)) / 100.0,
+                f32::from(percent.min(cap)) / 100.0,
                 std::time::Instant::now(),
             )
             .map_err(|error| error.to_string())?;
-        Ok((preview.volume.clamp(0.0, 1.0) * 100.0).round() as u8)
+        Ok((preview.volume.clamp(0.0, 1.5) * 100.0).round() as u8)
     }
 
     pub fn toggle_mute(&mut self) -> Result<bool, String> {
@@ -248,11 +584,19 @@ impl LiveBackends {
     }
 
     pub fn search_launcher_extras(&mut self, query: &str) -> Vec<LauncherResult> {
-        let expression = query
-            .trim()
-            .strip_prefix('=')
-            .unwrap_or(query.trim())
-            .trim();
+        let trimmed = query.trim();
+        let expression = if trimmed == "/calc" {
+            ""
+        } else if let Some(rest) = trimmed.strip_prefix("/calc ") {
+            rest.trim()
+        } else if trimmed.starts_with('/') {
+            return Vec::new();
+        } else {
+            trimmed.strip_prefix('=').unwrap_or(trimmed).trim()
+        };
+        if expression.is_empty() {
+            return Vec::new();
+        }
         self.math.query(expression)
     }
 
@@ -312,6 +656,50 @@ fn signal(sender: &Sender<LiveBackendEvent>, fd: Option<RawFd>, event: LiveBacke
     }
 }
 
+fn pixmap_to_rgba(pixmap: &Pixmap) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+    let w = u32::try_from(pixmap.width).ok()?;
+    let h = u32::try_from(pixmap.height).ok()?;
+    let rgba = pixmap.to_rgba()?;
+    Some((w, h, Arc::new(rgba)))
+}
+
+fn image_data_to_live(img: &ImageData) -> Option<LiveImageData> {
+    let w = usize::try_from(img.width)
+        .ok()
+        .filter(|&w| (1..=4096).contains(&w))?;
+    let h = usize::try_from(img.height)
+        .ok()
+        .filter(|&h| (1..=4096).contains(&h))?;
+    let channels = usize::try_from(img.channels)
+        .ok()
+        .filter(|&c| c == 3 || c == 4)?;
+    let row_stride = usize::try_from(img.row_stride).ok()?;
+    let row_bytes = w.checked_mul(channels)?;
+    let last_row = h.checked_sub(1)?.checked_mul(row_stride)?;
+    if row_stride < row_bytes || img.bytes.len() < last_row.checked_add(row_bytes)? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let row = &img.bytes[y * row_stride..y * row_stride + row_bytes];
+        for px in row.chunks_exact(channels) {
+            out.push(px[0]);
+            out.push(px[1]);
+            out.push(px[2]);
+            out.push(if channels == 4 && img.has_alpha {
+                px[3]
+            } else {
+                255
+            });
+        }
+    }
+    Some(LiveImageData {
+        width: w as u32,
+        height: h as u32,
+        rgba: Arc::new(out),
+    })
+}
+
 fn convert_menu_entries(entries: &[MenuEntry]) -> Vec<TrayMenuItem> {
     let mut out = Vec::new();
     for entry in entries {
@@ -327,33 +715,208 @@ fn convert_menu_entries(entries: &[MenuEntry]) -> Vec<TrayMenuItem> {
             .replace("__", "\0")
             .replace('_', "")
             .replace('\0', "_");
-        let checked = if entry.toggle_type == "checkmark" || entry.toggle_type == "radio" {
-            Some(entry.toggle_state == 1)
-        } else {
-            None
-        };
         let children = convert_menu_entries(&entry.children);
         if clean_label.trim().is_empty() && children.is_empty() {
             continue;
         }
-        out.push(TrayMenuItem::Entry {
-            id: entry.id,
-            label: clean_label,
-            enabled: entry.enabled,
-            checked,
-            children,
+        let toggle_kind = match entry.toggle_kind() {
+            Some(DbusMenuToggleKind::Checkmark) => MenuToggleKind::Checkmark,
+            Some(DbusMenuToggleKind::Radio) => MenuToggleKind::Radio,
+            None => MenuToggleKind::None,
+        };
+        let toggle_state = match entry.toggle_value() {
+            Some(DbusMenuToggleState::On) => MenuToggleState::On,
+            Some(DbusMenuToggleState::Indeterminate) => MenuToggleState::Indeterminate,
+            Some(DbusMenuToggleState::Off) | None => MenuToggleState::Off,
+        };
+        let icon = (!entry.icon_name.is_empty()).then(|| entry.icon_name.clone());
+        let mut item = if toggle_kind != MenuToggleKind::None || icon.is_some() {
+            TrayMenuItem::toggle_entry(
+                entry.id,
+                clean_label,
+                entry.enabled,
+                toggle_kind,
+                toggle_state,
+                icon,
+                children,
+            )
+        } else {
+            TrayMenuItem::Entry {
+                id: entry.id,
+                label: clean_label,
+                enabled: entry.enabled,
+                checked: None,
+                children,
+            }
+        };
+        if !entry.icon_data.is_empty() {
+            item = item.with_icon_data(entry.icon_data.clone());
+        }
+        out.push(item);
+    }
+    out
+}
+
+fn tray_item_from_info(id: String, info: TrayItemInfo) -> LiveTrayItem {
+    let title = if !info.title.trim().is_empty() {
+        info.title.trim().to_owned()
+    } else if !info.item_name.trim().is_empty() {
+        info.item_name.trim().to_owned()
+    } else if !info.process_name.trim().is_empty() {
+        info.process_name.trim().to_owned()
+    } else {
+        id.clone()
+    };
+    let attention = info.status.eq_ignore_ascii_case("NeedsAttention");
+    let icon_name = if attention && !info.attention_icon_name.is_empty() {
+        info.attention_icon_name.clone()
+    } else if !info.icon_name.is_empty() {
+        info.icon_name.clone()
+    } else {
+        title.to_ascii_lowercase()
+    };
+    let tooltip = title.clone();
+    LiveTrayItem {
+        id,
+        title,
+        icon_name,
+        icon_theme_path: info.icon_theme_path,
+        icon_rgba: info.icon.as_ref().and_then(pixmap_to_rgba),
+        attention_icon_rgba: info.attention_icon.as_ref().and_then(pixmap_to_rgba),
+        overlay_icon_rgba: info.overlay_icon.as_ref().and_then(pixmap_to_rgba),
+        tooltip,
+        has_menu: info.menu.is_some() || info.item_is_menu,
+        item_is_menu: info.item_is_menu,
+        attention,
+    }
+}
+
+async fn fetch_tray_items(service: &TrayService, ids: Vec<String>) -> Vec<LiveTrayItem> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Ok(item) = service.item(&id) {
+            if let Ok(info) = item.info().await {
+                if is_passive_status(&info) {
+                    continue;
+                }
+                out.push(tray_item_from_info(id, info));
+                continue;
+            }
+        }
+        out.push(LiveTrayItem {
+            id: id.clone(),
+            title: id.clone(),
+            icon_name: id.clone(),
+            icon_theme_path: String::new(),
+            icon_rgba: None,
+            attention_icon_rgba: None,
+            overlay_icon_rgba: None,
+            tooltip: id,
+            has_menu: true,
+            item_is_menu: false,
+            attention: false,
         });
     }
     out
 }
 
+struct TrayMenuOpenRequest<'a> {
+    id: &'a str,
+    x: i32,
+    y: i32,
+    local_anchor_rect: Option<(i32, i32, i32, i32)>,
+    serial: Option<u32>,
+}
+
+async fn open_tray_dbus_menu(
+    service: &Arc<TrayService>,
+    sender: &Sender<LiveBackendEvent>,
+    fd: Option<RawFd>,
+    req: TrayMenuOpenRequest<'_>,
+) -> Option<(String, String, i32, i32, OwnedObjectPath)> {
+    let item = service.item(req.id).ok()?;
+    let info = item.info().await.ok()?;
+    let menu_path = info.menu?;
+    let path_str = menu_path.as_str().to_owned();
+    let menu = item.menu(menu_path.clone());
+    let _ = menu.opened(0, 0).await;
+    let _ = menu.about_to_show(0).await;
+    let (_, root) = menu.layout_with_retry(0, 4).await.ok()?;
+    let items = convert_menu_entries(&root.children);
+    if items.is_empty() {
+        return None;
+    }
+    signal(
+        sender,
+        fd,
+        LiveBackendEvent::TrayMenuLoaded {
+            item_id: req.id.to_owned(),
+            menu_path: path_str.clone(),
+            anchor_x: req.x,
+            anchor_y: req.y,
+            local_anchor_rect: req.local_anchor_rect,
+            serial: req.serial,
+            items,
+        },
+    );
+    Some((req.id.to_owned(), path_str, req.x, req.y, menu_path))
+}
+
+fn sync_tray_item_watchers(
+    service: &Arc<TrayService>,
+    ids: &[String],
+    watchers: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    sender: &Sender<LiveBackendEvent>,
+    fd: Option<RawFd>,
+) {
+    let active_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    watchers.retain(|id, handle| {
+        if active_set.contains(id.as_str()) {
+            true
+        } else {
+            handle.abort();
+            false
+        }
+    });
+    for id in ids {
+        if watchers.contains_key(id) {
+            continue;
+        }
+        let service_item = Arc::clone(service);
+        let id_owned = id.clone();
+        let sender_item = sender.clone();
+        let handle = tokio::spawn(async move {
+            use kaze_dbus::zbus::export::futures_core::Stream;
+            use std::future::poll_fn;
+            let Ok(item) = service_item.item(&id_owned) else {
+                return;
+            };
+            let Ok(stream) = item.changes().await else {
+                return;
+            };
+            let mut stream = std::pin::pin!(stream);
+            while poll_fn(|ctx| stream.as_mut().poll_next(ctx))
+                .await
+                .is_some()
+            {
+                let current_ids = service_item.registered_items().await.unwrap_or_default();
+                let rich = fetch_tray_items(&service_item, current_ids).await;
+                signal(&sender_item, fd, LiveBackendEvent::TrayItemsChanged(rich));
+            }
+        });
+        watchers.insert(id.clone(), handle);
+    }
+}
+
 fn run_dbus(
     sender: Sender<LiveBackendEvent>,
-    mut close_rx: tokio::sync::mpsc::UnboundedReceiver<u32>,
+    mut notif_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<LiveNotifCommand>,
     mut tray_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<LiveTrayCommand>,
     wake_write: Option<OwnedFd>,
 ) {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(2)
+        .thread_keep_alive(Duration::from_millis(200))
         .enable_all()
         .build()
     else {
@@ -363,7 +926,7 @@ fn run_dbus(
     runtime.block_on(async move {
         let _wake_write = wake_write;
         let notifications = match Builder::session() {
-            Ok(builder) => NotificationService::start(builder, Duration::from_secs(5))
+            Ok(builder) => NotificationService::start(builder, Duration::from_secs(86400 * 365))
                 .await
                 .ok(),
             Err(_) => None,
@@ -400,51 +963,229 @@ fn run_dbus(
             Ok(builder) => match TrayService::start(builder).await {
                 Ok(service) => {
                     let service = Arc::new(service);
+                    let item_watchers = Arc::new(Mutex::new(HashMap::new()));
                     if let Ok(items) = service.registered_items().await {
+                        if let Ok(mut watchers) = item_watchers.lock() {
+                            sync_tray_item_watchers(
+                                &service,
+                                &items,
+                                &mut watchers,
+                                &tray_sender,
+                                tray_fd,
+                            );
+                        }
                         if !items.is_empty() {
-                            signal(&tray_sender, tray_fd, LiveBackendEvent::TrayChanged(items));
+                            let rich = fetch_tray_items(&service, items).await;
+                            signal(
+                                &tray_sender,
+                                tray_fd,
+                                LiveBackendEvent::TrayItemsChanged(rich),
+                            );
                         }
                     }
                     let service_cmd = Arc::clone(&service);
                     let cmd_sender = tray_sender.clone();
                     tokio::spawn(async move {
+                        let mut menu_watch: Option<tokio::task::JoinHandle<()>> = None;
+                        let spawn_menu_watch =
+                            |service: &Arc<TrayService>,
+                             sender: &Sender<LiveBackendEvent>,
+                             id: String,
+                             path_str: String,
+                             x: i32,
+                             y: i32,
+                             menu_path: OwnedObjectPath| {
+                                let svc = Arc::clone(service);
+                                let snd = sender.clone();
+                                tokio::spawn(async move {
+                                    use kaze_dbus::zbus::export::futures_core::Stream;
+                                    use std::future::poll_fn;
+                                    let Ok(item) = svc.item(&id) else {
+                                        return;
+                                    };
+                                    let menu = item.menu(menu_path);
+                                    let Ok(stream) = menu.changes().await else {
+                                        return;
+                                    };
+                                    let mut stream = std::pin::pin!(stream);
+                                    while poll_fn(|ctx| stream.as_mut().poll_next(ctx))
+                                        .await
+                                        .is_some()
+                                    {
+                                        if let Ok((_, root)) = menu.layout_with_retry(0, 4).await {
+                                            let items = convert_menu_entries(&root.children);
+                                            if !items.is_empty() {
+                                                signal(
+                                                    &snd,
+                                                    tray_fd,
+                                                    LiveBackendEvent::TrayMenuLoaded {
+                                                        item_id: id.clone(),
+                                                        menu_path: path_str.clone(),
+                                                        anchor_x: x,
+                                                        anchor_y: y,
+                                                        local_anchor_rect: None,
+                                                        serial: None,
+                                                        items,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                })
+                            };
                         while let Some(command) = tray_cmd_rx.recv().await {
                             match command {
                                 LiveTrayCommand::Activate { id, x, y } => {
                                     if let Ok(item) = service_cmd.item(&id) {
-                                        if item.activate(x, y).await.is_err() {
+                                        let is_menu =
+                                            item.info().await.is_ok_and(|info| info.item_is_menu);
+                                        if is_menu {
+                                            if let Some((mid, pstr, ax, ay, mpath)) =
+                                                open_tray_dbus_menu(
+                                                    &service_cmd,
+                                                    &cmd_sender,
+                                                    tray_fd,
+                                                    TrayMenuOpenRequest {
+                                                        id: &id,
+                                                        x,
+                                                        y,
+                                                        local_anchor_rect: None,
+                                                        serial: None,
+                                                    },
+                                                )
+                                                .await
+                                            {
+                                                if let Some(prev) = menu_watch.take() {
+                                                    prev.abort();
+                                                }
+                                                menu_watch = Some(spawn_menu_watch(
+                                                    &service_cmd,
+                                                    &cmd_sender,
+                                                    mid,
+                                                    pstr,
+                                                    ax,
+                                                    ay,
+                                                    mpath,
+                                                ));
+                                            } else {
+                                                let _ = item.context_menu(x, y).await;
+                                            }
+                                        } else if item.activate(x, y).await.is_err()
+                                            && open_tray_dbus_menu(
+                                                &service_cmd,
+                                                &cmd_sender,
+                                                tray_fd,
+                                                TrayMenuOpenRequest {
+                                                    id: &id,
+                                                    x,
+                                                    y,
+                                                    local_anchor_rect: None,
+                                                    serial: None,
+                                                },
+                                            )
+                                            .await
+                                            .is_none()
+                                        {
                                             let _ = item.context_menu(x, y).await;
                                         }
                                     }
                                 }
-                                LiveTrayCommand::OpenMenu { id, x, y } => {
+                                LiveTrayCommand::SecondaryActivate { id, x, y } => {
                                     if let Ok(item) = service_cmd.item(&id) {
-                                        if let Ok(info) = item.info().await {
-                                            if let Some(menu_path) = info.menu {
-                                                let path_str = menu_path.as_str().to_owned();
-                                                let menu = item.menu(menu_path);
-                                                let _ = menu.about_to_show(0).await;
-                                                if let Ok((_, root)) = menu.layout(0, 4).await {
-                                                    let items =
-                                                        convert_menu_entries(&root.children);
-                                                    if !items.is_empty() {
-                                                        signal(
-                                                            &cmd_sender,
-                                                            tray_fd,
-                                                            LiveBackendEvent::TrayMenuLoaded {
-                                                                item_id: id,
-                                                                menu_path: path_str,
-                                                                anchor_x: x,
-                                                                anchor_y: y,
-                                                                items,
-                                                            },
-                                                        );
-                                                        continue;
-                                                    }
+                                        let _ = item.secondary_activate(x, y).await;
+                                    }
+                                }
+                                LiveTrayCommand::Scroll {
+                                    id,
+                                    delta,
+                                    horizontal,
+                                } => {
+                                    if let Ok(item) = service_cmd.item(&id) {
+                                        let _ = item.scroll(delta, horizontal).await;
+                                    }
+                                }
+                                LiveTrayCommand::OpenMenu {
+                                    id,
+                                    x,
+                                    y,
+                                    local_anchor_rect,
+                                    serial,
+                                } => {
+                                    if let Some(prev) = menu_watch.take() {
+                                        prev.abort();
+                                    }
+                                    if let Some((mid, pstr, ax, ay, mpath)) = open_tray_dbus_menu(
+                                        &service_cmd,
+                                        &cmd_sender,
+                                        tray_fd,
+                                        TrayMenuOpenRequest {
+                                            id: &id,
+                                            x,
+                                            y,
+                                            local_anchor_rect,
+                                            serial,
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        menu_watch = Some(spawn_menu_watch(
+                                            &service_cmd,
+                                            &cmd_sender,
+                                            mid,
+                                            pstr,
+                                            ax,
+                                            ay,
+                                            mpath,
+                                        ));
+                                    } else if let Ok(item) = service_cmd.item(&id) {
+                                        let _ = item.context_menu(x, y).await;
+                                    }
+                                }
+                                LiveTrayCommand::CloseMenu { item_id, menu_path } => {
+                                    if let Some(prev) = menu_watch.take() {
+                                        prev.abort();
+                                    }
+                                    if let (Ok(item), Ok(path)) = (
+                                        service_cmd.item(&item_id),
+                                        OwnedObjectPath::try_from(menu_path),
+                                    ) {
+                                        let _ = item.menu(path).closed(0, 0).await;
+                                    }
+                                }
+                                LiveTrayCommand::AboutToShow {
+                                    item_id,
+                                    menu_path,
+                                    menu_item_id,
+                                    anchor_x,
+                                    anchor_y,
+                                } => {
+                                    if let (Ok(item), Ok(path)) = (
+                                        service_cmd.item(&item_id),
+                                        OwnedObjectPath::try_from(menu_path.clone()),
+                                    ) {
+                                        let menu = item.menu(path);
+                                        if menu.about_to_show(menu_item_id).await.unwrap_or(false) {
+                                            if let Ok((_, root)) =
+                                                menu.layout_with_retry(0, 4).await
+                                            {
+                                                let items = convert_menu_entries(&root.children);
+                                                if !items.is_empty() {
+                                                    signal(
+                                                        &cmd_sender,
+                                                        tray_fd,
+                                                        LiveBackendEvent::TrayMenuLoaded {
+                                                            item_id,
+                                                            menu_path,
+                                                            anchor_x,
+                                                            anchor_y,
+                                                            local_anchor_rect: None,
+                                                            serial: None,
+                                                            items,
+                                                        },
+                                                    );
                                                 }
                                             }
                                         }
-                                        let _ = item.context_menu(x, y).await;
                                     }
                                 }
                                 LiveTrayCommand::ClickMenuItem {
@@ -456,10 +1197,7 @@ fn run_dbus(
                                         service_cmd.item(&item_id),
                                         OwnedObjectPath::try_from(menu_path),
                                     ) {
-                                        let _ = item
-                                            .menu(path)
-                                            .event(menu_item_id, "clicked", Value::I32(0), 0)
-                                            .await;
+                                        let _ = item.menu(path).clicked(menu_item_id, 0).await;
                                     }
                                 }
                             }
@@ -467,6 +1205,7 @@ fn run_dbus(
                     });
                     if let Ok(changes) = service.watcher_changes().await {
                         let service_ref = Arc::clone(&service);
+                        let watchers_ref = Arc::clone(&item_watchers);
                         tokio::spawn(async move {
                             use kaze_dbus::zbus::export::futures_core::Stream;
                             use std::future::poll_fn;
@@ -477,7 +1216,21 @@ fn run_dbus(
                             {
                                 let items =
                                     service_ref.registered_items().await.unwrap_or_default();
-                                signal(&tray_sender, tray_fd, LiveBackendEvent::TrayChanged(items));
+                                if let Ok(mut watchers) = watchers_ref.lock() {
+                                    sync_tray_item_watchers(
+                                        &service_ref,
+                                        &items,
+                                        &mut watchers,
+                                        &tray_sender,
+                                        tray_fd,
+                                    );
+                                }
+                                let rich = fetch_tray_items(&service_ref, items).await;
+                                signal(
+                                    &tray_sender,
+                                    tray_fd,
+                                    LiveBackendEvent::TrayItemsChanged(rich),
+                                );
                             }
                         });
                     }
@@ -494,53 +1247,86 @@ fn run_dbus(
             return;
         };
         let mut notification_events = notifications.subscribe();
-        type NotifRecord = (String, String, String, Vec<(String, String)>, u8, i32);
-        let mut previous: BTreeMap<u32, NotifRecord> = BTreeMap::new();
+        #[derive(Clone, PartialEq, Eq)]
+        struct NotifSnapshot {
+            app_name: String,
+            summary: String,
+            body: String,
+            icon: String,
+            icon_is_app_icon: bool,
+            image: Option<LiveImageData>,
+            image_bytes: Option<Arc<Vec<u8>>>,
+            actions: Vec<(String, String)>,
+            urgency: u8,
+            transient: bool,
+            resident: bool,
+            category: String,
+            desktop_entry: String,
+            sender: String,
+            timeout_ms: i32,
+        }
+        let mut previous: BTreeMap<u32, NotifSnapshot> = BTreeMap::new();
         loop {
             tokio::select! {
                 changed = notification_events.changed() => {
                     if changed.is_err() {
                         break;
                     }
-                    let current: BTreeMap<u32, NotifRecord> = notifications
+                    let current: BTreeMap<u32, NotifSnapshot> = notifications
                         .notifications()
                         .await
                         .into_iter()
                         .map(|item| {
+                            let icon = if !item.icon.is_empty() {
+                                item.icon
+                            } else {
+                                item.desktop_entry.clone()
+                            };
                             (
                                 item.id,
-                                (
-                                    item.app_name,
-                                    item.summary,
-                                    item.body,
-                                    item.actions,
-                                    item.urgency,
-                                    item.timeout_ms,
-                                ),
+                                NotifSnapshot {
+                                    app_name: item.app_name,
+                                    summary: item.summary,
+                                    body: item.body,
+                                    icon,
+                                    icon_is_app_icon: item.icon_is_app_icon,
+                                    image: item.image.as_deref().and_then(image_data_to_live),
+                                    image_bytes: item.image_bytes,
+                                    actions: item.actions,
+                                    urgency: item.urgency,
+                                    transient: item.transient,
+                                    resident: item.resident,
+                                    category: item.category,
+                                    desktop_entry: item.desktop_entry,
+                                    sender: item.sender,
+                                    timeout_ms: item.timeout_ms,
+                                },
                             )
                         })
                         .collect();
-                    for (id, (app_name, summary, body, actions, urgency, timeout_ms)) in &current {
-                        let changed = previous.get(id).is_none_or(|prev| {
-                            &prev.0 != app_name
-                                || &prev.1 != summary
-                                || &prev.2 != body
-                                || &prev.3 != actions
-                                || prev.4 != *urgency
-                                || prev.5 != *timeout_ms
-                        });
+                    for (id, snap) in &current {
+                        let changed = previous.get(id).is_none_or(|prev| prev != snap);
                         if changed {
                             signal(
                                 &sender,
                                 fd,
                                 LiveBackendEvent::NotificationAdded {
                                     id: *id,
-                                    app_name: app_name.clone(),
-                                    summary: summary.clone(),
-                                    body: body.clone(),
-                                    actions: actions.clone(),
-                                    urgency: *urgency,
-                                    timeout_ms: *timeout_ms,
+                                    app_name: snap.app_name.clone(),
+                                    summary: snap.summary.clone(),
+                                    body: snap.body.clone(),
+                                    icon: snap.icon.clone(),
+                                    icon_is_app_icon: snap.icon_is_app_icon,
+                                    image: snap.image.clone(),
+                                    image_bytes: snap.image_bytes.clone(),
+                                    actions: snap.actions.clone(),
+                                    urgency: snap.urgency,
+                                    transient: snap.transient,
+                                    resident: snap.resident,
+                                    category: snap.category.clone(),
+                                    desktop_entry: snap.desktop_entry.clone(),
+                                    sender: snap.sender.clone(),
+                                    timeout_ms: snap.timeout_ms,
                                 },
                             );
                         }
@@ -550,11 +1336,40 @@ fn run_dbus(
                     }
                     previous = current;
                 }
-                close_id = close_rx.recv() => {
-                    if let Some(id) = close_id {
-                        let _ = notifications
-                            .close(id, kaze_dbus::notification::CloseReason::Dismissed)
-                            .await;
+                cmd = notif_cmd_rx.recv() => {
+                    if let Some(cmd) = cmd {
+                        match cmd {
+                            LiveNotifCommand::Close(id) => {
+                                let _ = notifications
+                                    .close(id, kaze_dbus::notification::CloseReason::Dismissed)
+                                    .await;
+                            }
+                            LiveNotifCommand::Action {
+                                dbus_id,
+                                action_key,
+                                reply_text,
+                                token,
+                            } => {
+                                if !reply_text.is_empty() {
+                                    let _ = notifications.reply(dbus_id, &reply_text, &token).await;
+                                } else {
+                                    let _ = notifications.action(dbus_id, &action_key, &token).await;
+                                }
+                            }
+                            LiveNotifCommand::Reply {
+                                dbus_id,
+                                text,
+                                token,
+                                dismiss,
+                            } => {
+                                let _ = notifications.reply(dbus_id, &text, &token).await;
+                                if dismiss {
+                                    let _ = notifications
+                                        .close(dbus_id, kaze_dbus::notification::CloseReason::Dismissed)
+                                        .await;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -598,11 +1413,12 @@ mod tests {
     fn calculator_queries_return_results() {
         let mut backends = LiveBackends {
             events: mpsc::channel().1,
-            notif_close_tx: None,
+            notif_cmd_tx: None,
             tray_cmd_tx: None,
             wake_read: notification_pipe().0,
             audio: PipeWireService::new(),
             last_audio: (0, false),
+            last_audio_serial: 0,
             icons: IconResolver::new(true),
             math: MathProvider::new(),
         };

@@ -92,6 +92,8 @@ pub struct WaylandOutput {
     pub make: String,
     pub model: String,
     pub serial_number: String,
+    pub physical_width_mm: i32,
+    pub physical_height_mm: i32,
     pub version: u32,
     pub scale: i32,
     pub width: i32,
@@ -119,6 +121,8 @@ impl WaylandOutput {
             make: String::new(),
             model: String::new(),
             serial_number: String::new(),
+            physical_width_mm: 0,
+            physical_height_mm: 0,
             version,
             scale: 1,
             width: 0,
@@ -943,6 +947,18 @@ impl WaylandConnection {
     pub fn handle_output_geometry(&mut self, output_id: OutputId, transform: i32) {
         if let Some(out) = self.find_output_mut(output_id) {
             out.transform = transform;
+        }
+    }
+
+    pub fn handle_output_physical_size(
+        &mut self,
+        output_id: OutputId,
+        physical_width_mm: i32,
+        physical_height_mm: i32,
+    ) {
+        if let Some(out) = self.find_output_mut(output_id) {
+            out.physical_width_mm = physical_width_mm;
+            out.physical_height_mm = physical_height_mm;
         }
     }
 

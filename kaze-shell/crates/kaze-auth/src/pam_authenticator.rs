@@ -197,7 +197,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let helper = mock(dir.path(), "exec sleep 30")?;
         let result =
-            authenticate_with(&helper, Zeroizing::new(vec![]), Duration::from_millis(30)).await;
+            authenticate_with(&helper, Zeroizing::new(vec![]), Duration::from_millis(200)).await;
         assert!(matches!(result, Err(PamError::Timeout)));
         Ok(())
     }

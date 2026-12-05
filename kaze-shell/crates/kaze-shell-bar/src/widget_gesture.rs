@@ -364,7 +364,9 @@ pub fn widget_type_reserved_gestures(widget_type: &str) -> GestureMask {
     match widget_type {
         "workspaces" => GestureMask::from_gesture(Gesture::Left),
         "taskbar" => {
-            GestureMask::from_gesture(Gesture::Left) | GestureMask::from_gesture(Gesture::Middle)
+            GestureMask::from_gesture(Gesture::Left)
+                | GestureMask::from_gesture(Gesture::Middle)
+                | GestureMask::from_gesture(Gesture::Right)
         }
         "tray" => {
             GestureMask::from_gesture(Gesture::Left) | GestureMask::from_gesture(Gesture::Right)

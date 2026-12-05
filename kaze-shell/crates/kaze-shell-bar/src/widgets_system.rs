@@ -18,6 +18,8 @@ struct SystemWidget {
 
 struct SystemSettings {
     format: String,
+    vertical_format: String,
+    tooltip_format: String,
     show_seconds: bool,
     show_date: bool,
     stat: String,
@@ -28,6 +30,111 @@ struct SystemSettings {
     show_ssid: bool,
     hide_when_off: bool,
     always_show: bool,
+}
+
+pub fn format_unix_strftime(format: &str, unix_seconds: i64) -> String {
+    let days = unix_seconds.div_euclid(86_400);
+    let secs_of_day = unix_seconds.rem_euclid(86_400);
+    let hour24 = (secs_of_day / 3_600) as u32;
+    let minute = ((secs_of_day % 3_600) / 60) as u32;
+    let second = (secs_of_day % 60) as u32;
+    let (year, month, day) = civil_from_days(days);
+    let weekday = ((days + 4).rem_euclid(7)) as usize;
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    let ampm = if hour24 < 12 { "AM" } else { "PM" };
+    let weekdays_short = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let weekdays_long = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let months_short = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let months_long = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let mut out = String::with_capacity(format.len() + 8);
+    let mut chars = format.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            if let Some(spec) = chars.next() {
+                match spec {
+                    'H' => out.push_str(&format!("{hour24:02}")),
+                    'I' => out.push_str(&format!("{hour12:02}")),
+                    'M' => out.push_str(&format!("{minute:02}")),
+                    'S' => out.push_str(&format!("{second:02}")),
+                    'p' => out.push_str(ampm),
+                    'Y' => out.push_str(&format!("{year:04}")),
+                    'm' => out.push_str(&format!("{month:02}")),
+                    'd' => out.push_str(&format!("{day:02}")),
+                    'e' => out.push_str(&format!("{day:2}")),
+                    'a' => out.push_str(weekdays_short[weekday]),
+                    'A' => out.push_str(weekdays_long[weekday]),
+                    'b' => out.push_str(months_short[(month as usize).saturating_sub(1).min(11)]),
+                    'B' => out.push_str(months_long[(month as usize).saturating_sub(1).min(11)]),
+                    'n' => out.push('\n'),
+                    '%' => out.push('%'),
+                    other => {
+                        out.push('%');
+                        out.push(other);
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+pub fn split_vertical_clock_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if matches!(ch, ' ' | '\t' | ':' | '\n') {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
 }
 
 impl BarWidget for SystemWidget {
@@ -54,14 +161,24 @@ impl BarWidget for SystemWidget {
         };
         match self.kind.as_str() {
             "clock" => {
-                v.label = Some(if self.setting.show_date {
-                    format!("{} {}", s.clock, s.date)
+                let formatted = if s.unix_seconds > 0 && !self.setting.format.is_empty() {
+                    format_unix_strftime(&self.setting.format, s.unix_seconds)
                 } else {
                     s.clock.clone()
+                };
+                v.label = Some(if self.setting.show_date && !s.date.is_empty() {
+                    format!("{formatted} {}", s.date)
+                } else {
+                    formatted
                 });
-                v.tooltip = s.date.clone();
-                v.wants_second_ticks =
-                    self.setting.show_seconds || self.setting.format.contains("%S");
+                v.tooltip = if !self.setting.tooltip_format.is_empty() && s.unix_seconds > 0 {
+                    format_unix_strftime(&self.setting.tooltip_format, s.unix_seconds)
+                } else {
+                    s.date.clone()
+                };
+                v.wants_second_ticks = self.setting.show_seconds
+                    || self.setting.format.contains("%S")
+                    || self.setting.vertical_format.contains("%S");
             }
             "sysmon" => {
                 let (value, icon, measured) = match self.setting.stat.as_str() {
@@ -393,6 +510,8 @@ pub fn create_system_widget(
         bindings,
         setting: SystemSettings {
             format: string("format", "%H:%M").into(),
+            vertical_format: string("vertical_format", "").into(),
+            tooltip_format: string("tooltip_format", "").into(),
             show_seconds: boolean("show_seconds", false),
             show_date: boolean("show_date", false),
             stat: string("stat", "cpu").into(),

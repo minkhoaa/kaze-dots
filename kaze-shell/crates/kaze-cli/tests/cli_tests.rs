@@ -198,3 +198,63 @@ fn rendering_and_completion_cover_shell_commands() {
         }
     }
 }
+
+#[test]
+fn message_schema_supports_optional_and_multi_positional_arguments() {
+    let root = root_command();
+    let msg = root
+        .subcommands
+        .iter()
+        .find(|command| command.name == "msg")
+        .expect("msg");
+    let find = |name: &str| {
+        msg.subcommands
+            .iter()
+            .find(|command| command.name == name)
+            .expect("subcommand")
+    };
+    assert!(parse_args(find("launcher-open"), &[]).is_ok());
+    assert!(parse_args(find("launcher-open"), &["/wall"]).is_ok());
+    assert!(parse_args(find("annotate"), &[]).is_ok());
+    assert!(parse_args(find("annotate"), &["--format=png", "/tmp/shot.png"]).is_ok());
+    assert!(parse_args(find("wallpaper-set"), &[]).is_err());
+    assert!(parse_args(find("wallpaper-set"), &["/tmp/wall.png"]).is_ok());
+    assert!(parse_args(find("wallpaper-set"), &["DP-1", "/tmp/wall.png"]).is_ok());
+    assert!(parse_args(find("brightness-set"), &[]).is_err());
+    assert!(parse_args(find("brightness-set"), &["50"]).is_ok());
+    assert!(parse_args(find("brightness-set"), &["intel_backlight", "50"]).is_ok());
+    assert!(parse_args(find("volume-osd"), &[]).is_ok());
+    assert!(parse_args(find("volume-osd"), &["42"]).is_ok());
+    assert!(parse_args(find("brightness-osd"), &[]).is_ok());
+    assert!(parse_args(find("keyboard-backlight-osd"), &[]).is_ok());
+    assert!(parse_args(find("keyboard-backlight-set"), &["50"]).is_ok());
+    assert!(parse_args(find("media"), &["next-player"]).is_ok());
+    assert!(parse_args(find("media"), &["volume-set", "75"]).is_ok());
+    for name in [
+        "apply-templates",
+        "bluetooth-set",
+        "caffeine-status",
+        "color-scheme-wallpaper-tonal",
+        "color-scheme-wallpaper-vibrant",
+        "get-color-scheme",
+        "mic-get",
+        "mic-unmute",
+        "network-status",
+        "nightlight-set",
+        "nightlight-status",
+        "notification-dismiss",
+        "notification-list",
+        "plugins-list",
+        "set-color-scheme",
+        "volume-get",
+        "volume-unmute",
+        "wifi-connect",
+        "wifi-disconnect",
+        "wifi-scan",
+    ] {
+        assert!(
+            msg.subcommands.iter().any(|c| c.name == name),
+            "missing {name}"
+        );
+    }
+}

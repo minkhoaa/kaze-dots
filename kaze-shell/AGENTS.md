@@ -9,7 +9,7 @@
 - Render in software into `wl_shm` only via `tiny-skia` and `cosmic-text`; never link GTK, Qt, EGL or wgpu.
 - Keep the idle event loop in [shell_gui.rs](crates/kaze-app/src/shell_gui.rs) strictly event-driven.
   Drive animations in [motion.rs](crates/kaze-app/src/motion.rs) with Material 3 Expressive curves and `wl_surface::frame` callbacks only while active; stop requesting frames immediately at rest so idle CPU and context switches stay near zero.
-- Embed Material Symbols Rounded vector paths (`kaze-render::icons`) and a static compile-time English catalog (`kaze-core::i18n`) directly inside the binary; zero external runtime asset directories are required.
+- Use `KAZE_SHELL_ASSET_DIR` (falling back to `~/.local/share/kaze-shell` and `/usr/share/kaze-shell`) for bundled fonts (`fonts/kaze-tabler.ttf`, `fonts/tabler.json`), translations, and icons.
 - Support both native `kaze-shell msg ...` commands and `kaze-dots` CLI compatibility aliases (`kaze-shell daemon`, `kaze-shell capture`, `kaze-shell doctor`, `launcher-toggle`, `cc-toggle`, `lock`, `dnd-*`, `reload`, `switcher-open`) via [cli_dispatch.rs](crates/kaze-app/src/cli_dispatch.rs).
 
 ## Headless checks

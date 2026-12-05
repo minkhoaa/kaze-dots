@@ -12,6 +12,7 @@ use kaze_render::core::styles::{
 };
 use kaze_render::core::Texture;
 use kaze_render::scene::graph::{GlyphPayload, TextBaselineMode, TextPayload};
+use kaze_render::text::exact::TextSpec;
 use kaze_render::{has_icon_glyph, with_exact_text, PaintOp, PaintScene, Scene};
 use kaze_ui::kit_controls::{ControlPalette, Label};
 use kaze_ui::kit_layout::{ColorRole as UiRole, Palette, Rect, Style};
@@ -145,6 +146,438 @@ pub fn paint_configured_bar_scene_with_resources(
         resources,
         BarMotion::default(),
     )
+}
+
+#[derive(Clone, Debug)]
+pub struct ParityBarCache {
+    config: BarConfig,
+    widget_configs: BTreeMap<String, WidgetConfig>,
+    size: (u32, u32),
+    snapshot: BarSnapshot,
+    style: ThemeStyle,
+    font_family: String,
+    prev_workspace: Option<i32>,
+    workspace_progress: f32,
+    hovered: Option<(usize, Option<String>)>,
+    hover_pill_active: bool,
+    hover_alpha: f32,
+    has_icon_lookup: bool,
+    has_hover_title_scroll: bool,
+    bg_ops: Vec<PaintOp>,
+    fg_ops: Vec<PaintOp>,
+    hits: Vec<ParityBarHit>,
+    body: Rect,
+    vertical: bool,
+    hover_highlight: bool,
+    has_accordion: bool,
+    member_hover_info: Vec<(usize, bool, ColorF, f32)>,
+}
+
+impl ParityBarCache {
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches(
+        &self,
+        config: &BarConfig,
+        size: (u32, u32),
+        snapshot: &BarSnapshot,
+        style: &ThemeStyle,
+        widget_configs: &BTreeMap<String, WidgetConfig>,
+        font_family: &str,
+        hovered: Option<&(usize, Option<String>)>,
+        motion: BarMotion,
+        has_icon_lookup: bool,
+    ) -> bool {
+        let hovered_eq = self.hovered.as_ref() == hovered;
+        let sub_item_hover = hovered.is_some_and(|(_, sub)| sub.is_some())
+            || self.hovered.as_ref().is_some_and(|(_, sub)| sub.is_some());
+        let hover_matches = if motion.hover_pill.is_some() {
+            hovered_eq
+                || (!sub_item_hover
+                    && !self.has_accordion
+                    && !self.has_hover_title_scroll
+                    && (self.hover_pill_active || self.hovered.is_none()))
+        } else {
+            hovered_eq
+                && (!self.hover_pill_active || hovered.is_none())
+                && (self.hover_alpha - motion.hover_alpha).abs() < 0.0001
+        };
+        self.has_icon_lookup == has_icon_lookup
+            && (!self.has_accordion || hovered_eq)
+            && hover_matches
+            && self.size == size
+            && self.font_family == font_family
+            && self.prev_workspace == motion.prev_workspace
+            && (self.workspace_progress - motion.workspace_progress).abs() < 0.0001
+            && &self.config == config
+            && &self.widget_configs == widget_configs
+            && &self.snapshot == snapshot
+            && &self.style == style
+    }
+
+    pub fn render_with_motion(
+        &self,
+        hovered: Option<&(usize, Option<String>)>,
+        motion: BarMotion,
+        palette: &Palette,
+    ) -> (Scene, Vec<ParityBarHit>) {
+        let mut ops = Vec::with_capacity(self.bg_ops.len() + self.fg_ops.len() + 4);
+        ops.extend(self.bg_ops.iter().cloned());
+        if let Some((hover_rect, alpha)) = motion.hover_pill {
+            let member_info = hovered.and_then(|(idx, sub)| {
+                if sub.is_some() {
+                    return None;
+                }
+                self.member_hover_info
+                    .iter()
+                    .find(|(m_idx, _, _, _)| m_idx == idx)
+                    .copied()
+            });
+            let allow_hover = member_info.is_none_or(|(_, allowed, _, _)| allowed);
+            let tint = member_info.map_or_else(
+                || color(palette, ColorSpec::Role(ColorRole::OnSurface)),
+                |(_, _, fg, _)| fg,
+            );
+            let radius = member_info.map_or(f32::INFINITY, |(_, _, _, r)| r);
+            if allow_hover && self.hover_highlight {
+                emit_hover_pill(
+                    &mut ops,
+                    self.body,
+                    self.vertical,
+                    hover_rect,
+                    alpha,
+                    tint,
+                    radius,
+                );
+            }
+        }
+        ops.extend(self.fg_ops.iter().cloned());
+        let scene = PaintScene {
+            width: self.size.0.max(1),
+            height: self.size.1.max(1),
+            scale: 1.0,
+            ops,
+        };
+        (Scene::from_paint_scene(scene), self.hits.clone())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_configured_bar_scene_cached(
+    cache: &mut Option<ParityBarCache>,
+    config: &BarConfig,
+    size: (u32, u32),
+    start: &[Box<dyn BarWidget>],
+    center: &[Box<dyn BarWidget>],
+    end: &[Box<dyn BarWidget>],
+    snapshot: &BarSnapshot,
+    style: &ThemeStyle,
+    hovered: Option<&(usize, Option<String>)>,
+    widget_configs: &BTreeMap<String, WidgetConfig>,
+    resources: &BarPaintResources<'_>,
+    motion: BarMotion,
+) -> (Scene, Vec<ParityBarHit>, bool) {
+    if let Some(cached) = cache.as_ref() {
+        if cached.matches(
+            config,
+            size,
+            snapshot,
+            style,
+            widget_configs,
+            resources.font_family,
+            hovered,
+            motion,
+            resources.icon.is_some(),
+        ) {
+            let (scene, hits) = cached.render_with_motion(hovered, motion, resources.palette);
+            return (scene, hits, true);
+        }
+    }
+    let built = build_cached_bar_layout(
+        config,
+        size,
+        start,
+        center,
+        end,
+        snapshot,
+        style,
+        hovered,
+        widget_configs,
+        resources,
+        motion,
+    );
+    let (scene, hits) = if motion.hover_pill.is_some() {
+        built.render_with_motion(hovered, motion, resources.palette)
+    } else {
+        paint_configured_bar_scene_with_resources_and_motion(
+            config,
+            size,
+            start,
+            center,
+            end,
+            snapshot,
+            style,
+            hovered,
+            widget_configs,
+            resources,
+            motion,
+        )
+    };
+    *cache = Some(built);
+    (scene, hits, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cached_bar_layout(
+    config: &BarConfig,
+    (width, height): (u32, u32),
+    start: &[Box<dyn BarWidget>],
+    center: &[Box<dyn BarWidget>],
+    end: &[Box<dyn BarWidget>],
+    snapshot: &BarSnapshot,
+    style: &ThemeStyle,
+    hovered: Option<&(usize, Option<String>)>,
+    widget_configs: &BTreeMap<String, WidgetConfig>,
+    resources: &BarPaintResources<'_>,
+    motion: BarMotion,
+) -> ParityBarCache {
+    let mut bg_ops = Vec::new();
+    let mut fg_ops = Vec::new();
+    let mut hits = Vec::new();
+    let axes = Axes {
+        vertical: matches!(config.position.as_str(), "left" | "right"),
+    };
+    let outer = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: width as f32,
+        height: height as f32,
+    };
+    let (chrome, body) = bar_geometry(config, resources.palette, outer);
+    if config.enabled
+        && width > 0
+        && height > 0
+        && (config.background_opacity > 0.0
+            || chrome.border_width > 0.0 && chrome.border_color.a > 0.0)
+    {
+        rect_op(&mut bg_ops, outer, chrome);
+    }
+    let mut has_accordion = false;
+    let mut has_hover_title_scroll = false;
+    let mut member_hover_info = Vec::new();
+    if config.enabled && width > 0 && height > 0 {
+        let (body_main, body_cross) = axes.position(body);
+        let body_len = axes.main((body.width, body.height));
+        let cross = axes.cross((body.width, body.height));
+        let main_pad = (config.padding.max(0) as f32).min(body_len * 0.5);
+        let edge_hits = config.margin_ends.px() == 0;
+        let spacing = config.widget_spacing.max(0) as f32;
+        let capsule_cross = (cross * config.capsule_thickness)
+            .round()
+            .clamp(1.0, cross.max(1.0));
+        let state = PaintState {
+            axes,
+            config,
+            resources,
+            capsule_cross,
+            hovered,
+            motion,
+        };
+        let views: Vec<_> = start
+            .iter()
+            .chain(center)
+            .chain(end)
+            .map(|w| w.view(snapshot))
+            .collect();
+        let mut build = |widgets: &[Box<dyn BarWidget>], names: &[String], offset: usize| {
+            let members: Vec<Member<'_>> = widgets
+                .iter()
+                .zip(&views[offset..])
+                .enumerate()
+                .map(|(i, (widget, view))| {
+                    let widget_config = widget_configs.get(widget.config_name());
+                    let group = group_for(config, names, widget.as_ref());
+                    Member::measure(
+                        offset + i,
+                        widget.as_ref(),
+                        view,
+                        widget_config,
+                        group,
+                        snapshot,
+                        style,
+                        &state,
+                    )
+                })
+                .collect();
+            for m in &members {
+                if m.cap.accordion {
+                    has_accordion = true;
+                }
+                if m.hover_title_scroll {
+                    has_hover_title_scroll = true;
+                }
+                let r = m.cap.radius.map_or(f32::INFINITY, |rad| rad * m.scale);
+                member_hover_info.push((
+                    m.index,
+                    m.hover && m.cap.hover_highlight,
+                    m.foreground,
+                    r,
+                ));
+            }
+            Lane::new(members, spacing, hovered, resources.palette)
+        };
+        let mut start_lane = build(start, &config.start_widgets, 0);
+        let center_lane = build(center, &config.center_widgets, start.len());
+        let mut end_lane = build(end, &config.end_widgets, start.len() + center.len());
+        let content_start = body_main + main_pad;
+        let content_end = body_main + body_len - main_pad;
+        let span = (content_end - content_start).max(0.0);
+        let start_clip_edge = if edge_hits { body_main } else { content_start };
+        let end_clip_edge = if edge_hits {
+            body_main + body_len
+        } else {
+            content_end
+        };
+        let mid = body_main + body_len * 0.5;
+        let center_len = center_lane.len.min(span);
+        let center_origin = if let Some(anchor) = center_lane.anchor() {
+            (mid - anchor)
+                .round()
+                .clamp(content_start, (content_end - center_len).max(content_start))
+        } else {
+            mid - center_len * 0.5
+        };
+        let (start_space, end_space) = if center.is_empty() {
+            let end_space = end_lane.len.ceil().min(span);
+            let start_space = start_lane.len.min(span - end_space);
+            let spare = (span - start_space - end_space).max(0.0);
+            match (start_lane.grows(), end_lane.grows()) {
+                (true, true) => {
+                    let first = (spare * 0.5).floor();
+                    (start_space + first, end_space + spare - first)
+                }
+                (true, false) => (start_space + spare, end_space),
+                (false, true) => (start_space, end_space + spare),
+                _ => (start_space, end_space),
+            }
+        } else {
+            (
+                (center_origin - content_start).max(0.0),
+                (content_end - (center_origin + center_len).ceil()).max(0.0),
+            )
+        };
+        start_lane.stretch(start_space);
+        end_lane.stretch(end_space);
+        let lanes = [
+            (
+                &start_lane,
+                content_start,
+                start_clip_edge,
+                content_start + start_space,
+            ),
+            (
+                &center_lane,
+                center_origin + (center_len - center_lane.len) * 0.5,
+                center_origin,
+                center_origin + center_len,
+            ),
+            (
+                &end_lane,
+                content_end - end_lane.len,
+                content_end - end_space,
+                end_clip_edge,
+            ),
+        ];
+        for (i, (lane, main, clip_start, clip_end)) in lanes.into_iter().enumerate() {
+            if lane.runs.is_empty() || clip_end <= clip_start {
+                continue;
+            }
+            let clip = axes.rect(clip_start, body_cross, clip_end - clip_start, cross);
+            bg_ops.push(PaintOp::PushClip {
+                rect: render_rect(clip),
+                radius: 0.0,
+            });
+            lane.paint_backgrounds(&mut bg_ops, &state, main, body_cross, cross);
+            bg_ops.push(PaintOp::PopClip);
+
+            fg_ops.push(PaintOp::PushClip {
+                rect: render_rect(clip),
+                radius: 0.0,
+            });
+            lane.paint_foreground(
+                &mut fg_ops,
+                &mut hits,
+                &state,
+                clip,
+                main,
+                body_cross,
+                cross,
+                edge_hits && i == 0,
+                edge_hits && i == 2,
+                false,
+            );
+            fg_ops.push(PaintOp::PopClip);
+        }
+    }
+    ParityBarCache {
+        config: config.clone(),
+        widget_configs: widget_configs.clone(),
+        size: (width, height),
+        snapshot: snapshot.clone(),
+        style: style.clone(),
+        font_family: resources.font_family.to_owned(),
+        prev_workspace: motion.prev_workspace,
+        workspace_progress: motion.workspace_progress,
+        hovered: hovered.cloned(),
+        hover_pill_active: motion.hover_pill.is_some(),
+        hover_alpha: motion.hover_alpha,
+        has_icon_lookup: resources.icon.is_some(),
+        has_hover_title_scroll,
+        bg_ops,
+        fg_ops,
+        hits,
+        body,
+        vertical: axes.vertical,
+        hover_highlight: config.hover_highlight,
+        has_accordion,
+        member_hover_info,
+    }
+}
+
+fn emit_hover_pill(
+    ops: &mut Vec<PaintOp>,
+    body: Rect,
+    vertical: bool,
+    hover_rect: Rect,
+    alpha: f32,
+    tint: ColorF,
+    radius: f32,
+) {
+    let a = (HOVER_ALPHA * alpha).clamp(0.0, 1.0);
+    if a <= 0.001 || hover_rect.width <= 1.0 || hover_rect.height <= 1.0 {
+        return;
+    }
+    let inset = GROUP_HOVER_CROSS_INSET.max(3.0);
+    let h_rect = if vertical {
+        Rect {
+            x: hover_rect.x + inset,
+            y: hover_rect.y + 2.0,
+            width: (hover_rect.width - 2.0 * inset).max(2.0),
+            height: (hover_rect.height - 4.0).max(2.0),
+        }
+    } else {
+        Rect {
+            x: hover_rect.x + 2.0,
+            y: hover_rect.y + inset,
+            width: (hover_rect.width - 4.0).max(2.0),
+            height: (hover_rect.height - 2.0 * inset).max(2.0),
+        }
+    };
+    ops.push(PaintOp::PushClip {
+        rect: render_rect(body),
+        radius: 0.0,
+    });
+    pill(ops, h_rect, radius, tint.with_alpha(a), None);
+    ops.push(PaintOp::PopClip);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -291,46 +724,106 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
             end_clip_edge,
         ),
     ];
-    for (i, (lane, main, clip_start, clip_end)) in lanes.into_iter().enumerate() {
-        if lane.runs.is_empty() || clip_end <= clip_start {
-            continue;
+    if motion.hover_pill.is_some() {
+        let mut member_hover_info: Vec<(usize, bool, ColorF, f32)> = Vec::new();
+        for lane in [&start_lane, &center_lane, &end_lane] {
+            for (_, run) in &lane.runs {
+                for (_, m) in &run.members {
+                    let r = m.cap.radius.map_or(f32::INFINITY, |rad| rad * m.scale);
+                    member_hover_info.push((
+                        m.index,
+                        m.hover && m.cap.hover_highlight,
+                        m.foreground,
+                        r,
+                    ));
+                }
+            }
         }
-        let clip = axes.rect(clip_start, body_cross, clip_end - clip_start, cross);
-        scene.ops.push(PaintOp::PushClip {
-            rect: render_rect(clip),
-            radius: 0.0,
-        });
-        lane.paint(
-            &mut scene.ops,
-            &mut hits,
-            &state,
-            clip,
-            main,
-            body_cross,
-            cross,
-            edge_hits && i == 0,
-            edge_hits && i == 2,
-        );
-        scene.ops.push(PaintOp::PopClip);
-    }
-    if let Some((hover_rect, alpha)) = motion.hover_pill {
-        let a = (HOVER_ALPHA * alpha).clamp(0.0, 1.0);
-        if a > 0.001 && hover_rect.width > 1.0 && hover_rect.height > 1.0 && config.hover_highlight
-        {
-            let inset = GROUP_HOVER_CROSS_INSET.max(3.0);
-            let h_rect = Rect {
-                x: hover_rect.x + 2.0,
-                y: hover_rect.y + inset,
-                width: (hover_rect.width - 4.0).max(2.0),
-                height: (hover_rect.height - 2.0 * inset).max(2.0),
-            };
-            pill(
-                &mut scene.ops,
-                h_rect,
-                f32::INFINITY,
-                color(resources.palette, ColorSpec::Role(ColorRole::OnSurface)).with_alpha(a),
-                None,
+        for (lane, main, clip_start, clip_end) in lanes {
+            if lane.runs.is_empty() || clip_end <= clip_start {
+                continue;
+            }
+            let clip = axes.rect(clip_start, body_cross, clip_end - clip_start, cross);
+            scene.ops.push(PaintOp::PushClip {
+                rect: render_rect(clip),
+                radius: 0.0,
+            });
+            lane.paint_backgrounds(&mut scene.ops, &state, main, body_cross, cross);
+            scene.ops.push(PaintOp::PopClip);
+        }
+        if let Some((hover_rect, alpha)) = motion.hover_pill {
+            let member_info = hovered.and_then(|(idx, sub)| {
+                if sub.is_some() {
+                    return None;
+                }
+                member_hover_info
+                    .iter()
+                    .find(|(m_idx, _, _, _)| m_idx == idx)
+                    .copied()
+            });
+            let allow_hover = member_info.is_none_or(|(_, allowed, _, _)| allowed);
+            let tint = member_info.map_or_else(
+                || color(resources.palette, ColorSpec::Role(ColorRole::OnSurface)),
+                |(_, _, fg, _)| fg,
             );
+            let radius = member_info.map_or(f32::INFINITY, |(_, _, _, r)| r);
+            if allow_hover && config.hover_highlight {
+                emit_hover_pill(
+                    &mut scene.ops,
+                    body,
+                    axes.vertical,
+                    hover_rect,
+                    alpha,
+                    tint,
+                    radius,
+                );
+            }
+        }
+        for (i, (lane, main, clip_start, clip_end)) in lanes.into_iter().enumerate() {
+            if lane.runs.is_empty() || clip_end <= clip_start {
+                continue;
+            }
+            let clip = axes.rect(clip_start, body_cross, clip_end - clip_start, cross);
+            scene.ops.push(PaintOp::PushClip {
+                rect: render_rect(clip),
+                radius: 0.0,
+            });
+            lane.paint_foreground(
+                &mut scene.ops,
+                &mut hits,
+                &state,
+                clip,
+                main,
+                body_cross,
+                cross,
+                edge_hits && i == 0,
+                edge_hits && i == 2,
+                false,
+            );
+            scene.ops.push(PaintOp::PopClip);
+        }
+    } else {
+        for (i, (lane, main, clip_start, clip_end)) in lanes.into_iter().enumerate() {
+            if lane.runs.is_empty() || clip_end <= clip_start {
+                continue;
+            }
+            let clip = axes.rect(clip_start, body_cross, clip_end - clip_start, cross);
+            scene.ops.push(PaintOp::PushClip {
+                rect: render_rect(clip),
+                radius: 0.0,
+            });
+            lane.paint(
+                &mut scene.ops,
+                &mut hits,
+                &state,
+                clip,
+                main,
+                body_cross,
+                cross,
+                edge_hits && i == 0,
+                edge_hits && i == 2,
+            );
+            scene.ops.push(PaintOp::PopClip);
         }
     }
     (Scene::from_paint_scene(scene), hits)
@@ -617,6 +1110,26 @@ impl Settings<'_> {
     }
 }
 
+pub fn marquee_offset_px(time_ms: u64, overflow_px: f32) -> f32 {
+    if !overflow_px.is_finite() || overflow_px <= 0.5 || time_ms == 0 {
+        return 0.0;
+    }
+    let pause_ms = 800.0_f32;
+    let speed_px_per_s = 36.0_f32;
+    let travel_ms = (overflow_px / speed_px_per_s) * 1000.0;
+    let cycle_ms = pause_ms * 2.0 + travel_ms * 2.0;
+    let t = (time_ms as f32) % cycle_ms;
+    if t < pause_ms {
+        0.0
+    } else if t < pause_ms + travel_ms {
+        overflow_px * ((t - pause_ms) / travel_ms)
+    } else if t < pause_ms * 2.0 + travel_ms {
+        overflow_px
+    } else {
+        overflow_px * (1.0 - (t - pause_ms * 2.0 - travel_ms) / travel_ms)
+    }
+}
+
 pub(super) struct BarText {
     pub(super) size: (f32, f32),
     pub(super) extent: f32,
@@ -635,6 +1148,101 @@ impl BarText {
                 transform: Mat3::identity(),
             });
         }
+    }
+
+    pub(super) fn paint_scrolled(
+        &self,
+        ops: &mut Vec<PaintOp>,
+        rect: Rect,
+        offset_x: f32,
+        color: Option<ColorF>,
+    ) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        ops.push(PaintOp::PushClip {
+            rect: render_rect(rect),
+            radius: 0.0,
+        });
+        ops.push(PaintOp::Text {
+            rect: render_rect(Rect {
+                x: rect.x - offset_x,
+                y: rect.y,
+                width: self.size.0.max(rect.width),
+                height: rect.height,
+            }),
+            payload: TextPayload {
+                color: color.unwrap_or(self.payload.color),
+                ..self.payload.clone()
+            },
+            transform: Mat3::identity(),
+        });
+        ops.push(PaintOp::PopClip);
+    }
+
+    pub(super) fn rasterize_rotated(&self, ccw: bool) -> Option<Texture> {
+        let w = self.size.0.ceil().max(1.0) as u32;
+        let h = self.size.1.ceil().max(1.0) as u32;
+        let spec = TextSpec {
+            text: self.payload.text.clone(),
+            font_family: self.payload.font_family.clone(),
+            font_size: self.payload.font_size,
+            font_weight: self.payload.font_weight,
+            italic: self.payload.italic,
+            scale: 1.0,
+            max_width: None,
+            max_lines: self.payload.max_lines,
+            wrap: false,
+            word_wrap: false,
+            ellipsis: false,
+            single_pua_ink_center: self.payload.single_pua_ink_center,
+        };
+        let color = self.payload.color;
+        let run =
+            with_exact_text(|engine| engine.rasterize_text(&spec, w as f32, h as f32, 0, 0, color));
+        let dst_w = h;
+        let dst_h = w;
+        let mut rgba = vec![0_u8; dst_w as usize * dst_h as usize * 4];
+        let cr = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cg = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cb = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let ca = color.a.clamp(0.0, 1.0);
+        for ry in 0..run.height {
+            let sy = run.offset_y + ry as i32;
+            if sy < 0 || sy >= h as i32 {
+                continue;
+            }
+            for rx in 0..run.width {
+                let sx = run.offset_x + rx as i32;
+                if sx < 0 || sx >= w as i32 {
+                    continue;
+                }
+                let px = if run.is_rgba {
+                    let i = (ry as usize * run.width as usize + rx as usize) * 4;
+                    [
+                        run.data[i],
+                        run.data[i + 1],
+                        run.data[i + 2],
+                        run.data[i + 3],
+                    ]
+                } else {
+                    let a = run.data[ry as usize * run.width as usize + rx as usize];
+                    if a == 0 {
+                        continue;
+                    }
+                    let out_a = (f32::from(a) * ca).round().clamp(0.0, 255.0) as u8;
+                    [cr, cg, cb, out_a]
+                };
+                let (dx, dy) = if ccw {
+                    (sy as u32, (w as i32 - 1 - sx) as u32)
+                } else {
+                    ((h as i32 - 1 - sy) as u32, sx as u32)
+                };
+                let dst_idx = (dy as usize * dst_w as usize + dx as usize) * 4;
+                rgba[dst_idx..dst_idx + 4].copy_from_slice(&px);
+            }
+        }
+        Texture::new(dst_w, dst_h, rgba)
     }
 }
 
@@ -657,6 +1265,27 @@ impl Icon {
             .icon
             .and_then(|lookup| lookup(name, size.round().max(1.0) as u32))
             .map(|texture| Self::Texture(texture, size))
+    }
+
+    pub(super) fn resolve_native_first(
+        pixmap_key: &str,
+        name: Option<&str>,
+        size: f32,
+        resources: &BarPaintResources<'_>,
+    ) -> Option<Self> {
+        let px = size.round().max(1.0) as u32;
+        if let Some(lookup) = resources.icon {
+            if let Some(icon_name) = name.filter(|n| !n.is_empty() && *n != pixmap_key) {
+                if let Some(texture) = lookup(icon_name, px) {
+                    return Some(Self::Texture(texture, size));
+                }
+            }
+            if let Some(texture) = lookup(pixmap_key, px) {
+                return Some(Self::Texture(texture, size));
+            }
+        }
+        name.and_then(|n| Self::resolve(n, size, resources))
+            .or_else(|| Self::resolve("apps", size, resources))
     }
 
     pub(super) fn size(&self) -> f32 {
@@ -751,6 +1380,7 @@ struct Member<'a> {
     grow: bool,
     interactive: bool,
     hover: bool,
+    hover_title_scroll: bool,
     tooltip: bool,
     visible: bool,
     foreground: ColorF,
@@ -779,6 +1409,17 @@ struct Slot<'a> {
 enum Ink {
     Icon(Icon),
     Text(BarText),
+    ScrolledText {
+        text: BarText,
+        offset_px: f32,
+    },
+    VerticalText {
+        texture: Texture,
+        full_len: f32,
+        cross: f32,
+        ccw: bool,
+        offset_px: f32,
+    },
     Tray(Icon, bool),
     Spectrum(f32),
 }
@@ -796,6 +1437,44 @@ impl Slot<'_> {
         match &self.ink {
             Ink::Icon(icon) => glyph_op(ops, icon, rect, tint),
             Ink::Text(text) => text.paint(ops, rect, None),
+            Ink::ScrolledText { text, offset_px } => {
+                text.paint_scrolled(ops, rect, *offset_px, None);
+            }
+            Ink::VerticalText {
+                texture,
+                full_len,
+                cross,
+                ccw,
+                offset_px,
+            } => {
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    return;
+                }
+                ops.push(PaintOp::PushClip {
+                    rect: render_rect(rect),
+                    radius: 0.0,
+                });
+                let y = if *ccw {
+                    rect.y + rect.height - *full_len + *offset_px
+                } else {
+                    rect.y - *offset_px
+                };
+                ops.push(PaintOp::Image {
+                    rect: render_rect(Rect {
+                        x: rect.x,
+                        y,
+                        width: *cross,
+                        height: *full_len,
+                    }),
+                    texture: texture.clone(),
+                    style: ImageStyle {
+                        fit_mode: ImageFitMode::Stretch,
+                        ..ImageStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+                ops.push(PaintOp::PopClip);
+            }
             Ink::Tray(icon, attention) => {
                 if hovered && state.config.hover_highlight {
                     pill(ops, rect, f32::INFINITY, tint.with_alpha(HOVER_ALPHA), None);
@@ -951,10 +1630,7 @@ impl<'a> Member<'a> {
             _ => false,
         };
         let mut visible = view.visible && flag("enabled", true) && !hidden_by_state;
-        let mut len = 0.0;
-        let mut cross = 0.0;
-        let mut content = Content::Empty;
-        if visible && kind == "workspaces" {
+        let (content, len, cross, hover_title_scroll) = if visible && kind == "workspaces" {
             let layout = workspaces::Layout::measure(
                 &view.sub_items,
                 config,
@@ -966,9 +1642,9 @@ impl<'a> Member<'a> {
                 bar.hover_highlight,
                 state.motion,
             );
-            len = axes.main(layout.size());
-            cross = axes.cross(layout.size());
-            content = Content::Workspaces(layout);
+            let len = axes.main(layout.size());
+            let cross = axes.cross(layout.size());
+            (Content::Workspaces(layout), len, cross, false)
         } else if visible {
             let mut slots = Vec::new();
             let icon_size = Style::BASE_GLYPH_SIZE * scale;
@@ -1034,10 +1710,126 @@ impl<'a> Member<'a> {
                     .or_else(|| Icon::resolve("apps", icon_size, state.resources))
             });
             let icon_slot = icon.map(|i| ((i.size(), i.size()), Ink::Icon(i)));
-            let label_slot = label.map(|label| {
-                let text = settings.text(label, font_size, label_color);
-                (text.size, Ink::Text(text))
-            });
+            let vertical_clock_format = if axes.vertical && kind == "clock" {
+                let vf = cfg_text("vertical_format", "");
+                if !vf.is_empty() && snapshot.unix_seconds > 0 {
+                    Some(crate::widgets_system::format_unix_strftime(
+                        vf,
+                        snapshot.unix_seconds,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let stacked_clock = axes.vertical
+                && kind == "clock"
+                && (vertical_clock_format.is_some()
+                    || label.is_some_and(|text| {
+                        crate::widgets_system::split_vertical_clock_tokens(text).len() >= 2
+                    }));
+            let compact_vertical =
+                axes.vertical && matches!(kind, "active_window" | "media") && icon_slot.is_some();
+            let title_scroll = cfg_text("title_scroll", "none");
+            let hover_title_scroll =
+                visible && matches!(kind, "active_window" | "media") && title_scroll == "on_hover";
+            let is_widget_hovered = state.hovered.is_some_and(|(i, _)| *i == index);
+            let scrolling_active = matches!(kind, "active_window" | "media")
+                && (title_scroll == "always" || (title_scroll == "on_hover" && is_widget_hovered));
+            let configured_max_len = config
+                .and_then(|c| c.find_setting("max_length"))
+                .and_then(|v| v.as_f64())
+                .map(|v| (v as f32) * scale);
+            let effective_max_len = if matches!(kind, "active_window" | "media") {
+                configured_max_len.or_else(|| {
+                    (title_scroll != "none").then(|| {
+                        if kind == "active_window" {
+                            260.0 * scale
+                        } else {
+                            220.0 * scale
+                        }
+                    })
+                })
+            } else {
+                None
+            };
+            let icon_reserved = icon_slot.as_ref().map_or(0.0, |((w, _), _)| *w + gap);
+            let max_text_len = effective_max_len.map(|len| (len - icon_reserved).max(1.0));
+            let label_slots: Vec<((f32, f32), Ink)> = if stacked_clock {
+                let source = vertical_clock_format
+                    .as_deref()
+                    .or(label)
+                    .unwrap_or_default();
+                let lines: Vec<String> = if source.contains('\n') {
+                    source
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                } else {
+                    crate::widgets_system::split_vertical_clock_tokens(source)
+                };
+                lines
+                    .into_iter()
+                    .map(|part| {
+                        let text = settings.text(&part, font_size, label_color);
+                        (text.size, Ink::Text(text))
+                    })
+                    .collect()
+            } else if compact_vertical {
+                Vec::new()
+            } else if axes.vertical && matches!(kind, "active_window" | "media") {
+                let ccw = state.config.position != "right";
+                label
+                    .filter(|s| !s.is_empty())
+                    .and_then(|label| {
+                        let text = settings.text(label, font_size, label_color);
+                        let full_len = text.size.0.ceil().max(1.0);
+                        let cross = text.size.1.ceil().max(1.0);
+                        let visible_len = max_text_len.map_or(full_len, |m| full_len.min(m));
+                        let overflow = (full_len - visible_len).max(0.0);
+                        let offset_px = if scrolling_active && overflow > 0.5 {
+                            marquee_offset_px(snapshot.marquee_time_ms, overflow)
+                        } else {
+                            0.0
+                        };
+                        text.rasterize_rotated(ccw).map(|texture| {
+                            (
+                                (cross, visible_len),
+                                Ink::VerticalText {
+                                    texture,
+                                    full_len,
+                                    cross,
+                                    ccw,
+                                    offset_px,
+                                },
+                            )
+                        })
+                    })
+                    .into_iter()
+                    .collect()
+            } else {
+                label
+                    .filter(|s| !s.is_empty())
+                    .map(|label| {
+                        let text = settings.text(label, font_size, label_color);
+                        if let Some(max_w) = max_text_len.filter(|m| text.size.0 > *m) {
+                            let overflow = (text.size.0 - max_w).max(0.0);
+                            let offset_px = if scrolling_active && overflow > 0.5 {
+                                marquee_offset_px(snapshot.marquee_time_ms, overflow)
+                            } else {
+                                0.0
+                            };
+                            ((max_w, text.size.1), Ink::ScrolledText { text, offset_px })
+                        } else {
+                            (text.size, Ink::Text(text))
+                        }
+                    })
+                    .into_iter()
+                    .collect()
+            };
             let after = cfg_text(
                 "glyph_position",
                 if options.glyph_position == GlyphPosition::After {
@@ -1046,20 +1838,24 @@ impl<'a> Member<'a> {
                     "before"
                 },
             ) == "after";
-            for (size, ink) in if after {
-                [label_slot, icon_slot]
+            let ordered: Vec<((f32, f32), Ink)> = if after {
+                label_slots.into_iter().chain(icon_slot).collect()
             } else {
-                [icon_slot, label_slot]
-            }
-            .into_iter()
-            .flatten()
-            {
-                inline_slot(&mut slots, axes, size, ink, gap, None);
+                icon_slot.into_iter().chain(label_slots).collect()
+            };
+            for (size, ink) in ordered {
+                let slot_gap = if stacked_clock { gap * 0.25 } else { gap };
+                inline_slot(&mut slots, axes, size, ink, slot_gap, None);
             }
             for item in &view.sub_items {
                 let sub = Some((item.id.as_str(), item.tooltip.as_str()));
                 match &item.kind {
-                    WidgetSubItemKind::Tray { attention, .. } => {
+                    WidgetSubItemKind::Tray {
+                        id,
+                        attention,
+                        prefer_native_icon,
+                        ..
+                    } => {
                         let nominal = config.map_or(f64::from(Style::BASE_GLYPH_SIZE), |c| {
                             c.get_double("icon_size", f64::from(Style::BASE_GLYPH_SIZE))
                         }) as f32;
@@ -1070,13 +1866,22 @@ impl<'a> Member<'a> {
                             } else {
                                 0.0
                             };
-                        if let Some(icon) = Icon::resolve(
-                            item.icon.as_deref().unwrap_or("apps"),
-                            size,
-                            state.resources,
-                        )
-                        .or_else(|| Icon::resolve("apps", size, state.resources))
-                        {
+                        let resolved = if *prefer_native_icon {
+                            Icon::resolve_native_first(
+                                &format!("tray-pixmap:{id}"),
+                                item.icon.as_deref(),
+                                size,
+                                state.resources,
+                            )
+                        } else {
+                            Icon::resolve(
+                                item.icon.as_deref().unwrap_or("apps"),
+                                size,
+                                state.resources,
+                            )
+                            .or_else(|| Icon::resolve("apps", size, state.resources))
+                        };
+                        if let Some(icon) = resolved {
                             inline_slot(
                                 &mut slots,
                                 axes,
@@ -1105,11 +1910,16 @@ impl<'a> Member<'a> {
                         } else {
                             label_color
                         };
-                        if let Some(icon) = item
-                            .icon
-                            .as_deref()
-                            .and_then(|name| Icon::resolve(name, icon_size, state.resources))
-                        {
+                        let resolved_icon = item.icon.as_deref().and_then(|name| {
+                            Icon::resolve(name, icon_size, state.resources).or_else(|| {
+                                (kind == "taskbar" && axes.vertical)
+                                    .then(|| {
+                                        Icon::resolve("app-window", icon_size, state.resources)
+                                    })
+                                    .flatten()
+                            })
+                        });
+                        if let Some(icon) = resolved_icon {
                             if kind == "screenshot" && !slots.is_empty() {
                                 if let Some(last) = slots.last_mut() {
                                     last.sub = sub;
@@ -1123,27 +1933,64 @@ impl<'a> Member<'a> {
                                     gap,
                                     sub,
                                 );
+                                let show_title =
+                                    flag("show_window_title", !flag("group_by_workspace", false));
+                                if kind == "taskbar"
+                                    && show_title
+                                    && !axes.vertical
+                                    && !item.label.is_empty()
+                                {
+                                    let text = settings.text(&item.label, font_size, tint);
+                                    inline_slot(
+                                        &mut slots,
+                                        axes,
+                                        text.size,
+                                        Ink::Text(text),
+                                        gap * 0.5,
+                                        sub,
+                                    );
+                                }
                             }
                         } else if !item.label.is_empty() {
-                            let text = settings.text(&item.label, font_size, tint);
-                            inline_slot(&mut slots, axes, text.size, Ink::Text(text), gap, sub);
+                            if axes.vertical && kind == "taskbar" {
+                                if let Some(fallback_icon) =
+                                    Icon::resolve("app-window", icon_size, state.resources)
+                                {
+                                    inline_slot(
+                                        &mut slots,
+                                        axes,
+                                        (fallback_icon.size(), fallback_icon.size()),
+                                        Ink::Icon(fallback_icon),
+                                        gap,
+                                        sub,
+                                    );
+                                }
+                            } else {
+                                let text = settings.text(&item.label, font_size, tint);
+                                inline_slot(&mut slots, axes, text.size, Ink::Text(text), gap, sub);
+                            }
                         }
                     }
                     WidgetSubItemKind::Workspace { .. } => {}
                 }
             }
-            len = slots
+            let len = slots
                 .last()
                 .map_or(0.0, |last| last.start + axes.main(last.size));
-            cross = slots
+            let cross = slots
                 .iter()
                 .map(|slot| axes.cross(slot.size))
                 .fold(0.0, f32::max);
-            if !slots.is_empty() {
-                content = Content::Inline(slots);
-            }
-        }
-        len = len.max(view.min_length.unwrap_or(0.0));
+            let content = if slots.is_empty() {
+                Content::Empty
+            } else {
+                Content::Inline(slots)
+            };
+            (content, len, cross, hover_title_scroll)
+        } else {
+            (Content::Empty, 0.0, 0.0, false)
+        };
+        let len = len.max(view.min_length.unwrap_or(0.0));
         visible &= len > 0.0 || view.expands_in_lane;
         let hover = interactive
             && kind != "workspaces"
@@ -1165,6 +2012,7 @@ impl<'a> Member<'a> {
             view,
             interactive,
             hover,
+            hover_title_scroll,
             foreground,
             icon_color,
             tooltip: flag("show_tooltip", options.show_tooltip && bar.show_tooltip),
@@ -1414,6 +2262,36 @@ impl<'a> Lane<'a> {
         })
     }
 
+    fn paint_backgrounds(
+        &self,
+        ops: &mut Vec<PaintOp>,
+        state: &PaintState<'_>,
+        start: f32,
+        cross: f32,
+        thickness: f32,
+    ) {
+        let axes = state.axes;
+        let palette = state.resources.palette;
+        for (offset, run) in &self.runs {
+            if !run.ink {
+                continue;
+            }
+            let shell_main = start + offset.round();
+            let shell_cross = state.capsule_cross;
+            let shell_cross_start = cross + ((thickness - shell_cross) * 0.5).round();
+            let shell = axes.rect(shell_main, shell_cross_start, run.width, shell_cross);
+            let radius = run.cap.radius.map_or(f32::INFINITY, |r| r * run.scale);
+            let fill = color(palette, run.cap.fill).multiply_alpha(run.cap.opacity.clamp(0.0, 1.0));
+            let border = run.cap.border.map(|c| {
+                (
+                    color(palette, c),
+                    (run.cap.border_width * run.scale).max(0.0),
+                )
+            });
+            pill(ops, shell, radius, fill, border);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint(
         &self,
@@ -1426,6 +2304,25 @@ impl<'a> Lane<'a> {
         thickness: f32,
         edge_start: bool,
         edge_end: bool,
+    ) {
+        self.paint_foreground(
+            ops, hits, state, clip, start, cross, thickness, edge_start, edge_end, true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_foreground(
+        &self,
+        ops: &mut Vec<PaintOp>,
+        hits: &mut Vec<ParityBarHit>,
+        state: &PaintState<'_>,
+        clip: Rect,
+        start: f32,
+        cross: f32,
+        thickness: f32,
+        edge_start: bool,
+        edge_end: bool,
+        draw_capsules: bool,
     ) {
         let axes = state.axes;
         let palette = state.resources.palette;
@@ -1441,7 +2338,7 @@ impl<'a> Lane<'a> {
             let shell_cross_start = cross + ((thickness - shell_cross) * 0.5).round();
             let shell = axes.rect(shell_main, shell_cross_start, run.width, shell_cross);
             let radius = run.cap.radius.map_or(f32::INFINITY, |r| r * run.scale);
-            if run.ink {
+            if draw_capsules && run.ink {
                 let fill =
                     color(palette, run.cap.fill).multiply_alpha(run.cap.opacity.clamp(0.0, 1.0));
                 let border = run.cap.border.map(|c| {

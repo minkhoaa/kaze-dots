@@ -19,7 +19,7 @@ pub use secret_store::{
     FallbackSecretStoreBackend, SecretId, SecretStore, SecretStoreAttributes, SecretStoreBackend,
     SecretStoreBackendResult, SecretStoreCancellation, SecretStoreCollectionState,
     SecretStoreErrorCategory, SecretStoreOperation, SecretStorePollSource, SecretStoreStatus,
-    SECRET_STORE_SCHEMA_NAME,
+    SecretToolBackend, SECRET_STORE_SCHEMA_NAME,
 };
 pub use secure_buffer::{
     constant_time_eq, fill_random, initialize_security_primitives, security_primitives_ready,
