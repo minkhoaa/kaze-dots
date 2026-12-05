@@ -48,7 +48,7 @@ impl ControlCenterTab {
             "media" => Some(Self::Media),
             "notifications" | "notification" | "notif" => Some(Self::Notifications),
             "calendar" | "cal" => Some(Self::Calendar),
-            "system" | "sys" => Some(Self::System),
+            "system" | "sys" | "dashboard" | "dash" => Some(Self::System),
             "weather" | "wx" => Some(Self::Weather),
             "screentime" | "screen-time" | "screen_time" => Some(Self::ScreenTime),
             _ => None,
@@ -83,7 +83,7 @@ impl ControlCenterTab {
             Self::Media => "Media",
             Self::Notifications => "Notifications",
             Self::Calendar => "Calendar",
-            Self::System => "System",
+            Self::System => "Dashboard",
             Self::Weather => "Weather",
             Self::ScreenTime => "Screen Time",
         }
@@ -1006,6 +1006,8 @@ mod tests {
             ("notif", ControlCenterTab::Notifications),
             ("cal", ControlCenterTab::Calendar),
             ("sys", ControlCenterTab::System),
+            ("dashboard", ControlCenterTab::System),
+            ("dash", ControlCenterTab::System),
             ("wx", ControlCenterTab::Weather),
             ("screen-time", ControlCenterTab::ScreenTime),
         ] {

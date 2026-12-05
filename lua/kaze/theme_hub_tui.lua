@@ -207,32 +207,32 @@ function M.render_style_illustration(style_id, sw, pal, opts)
     local rfill = string.rep("-", math.max(0, right_w - 2))
 
     if style_id == "dynamic-island" then
-        local gap1 = math.max(1, math.floor((sw - 25) / 2))
-        local gap2 = math.max(1, sw - 25 - gap1)
+        local gap1 = math.max(1, math.floor((sw - 29) / 2))
+        local gap2 = math.max(1, sw - 29 - gap1)
         return {
             paint_screen_line(p.bg, {
                 { " ", p.bg },
-                { " *|| ", p.pri, p.bar },
+                { " 1 2 3 ", p.pri, p.bar },
                 { string.rep(" ", gap1) },
-                { " 12:34 + * ", p.fg, p.bar },
+                { " 12:34  CC ", p.fg, p.bar },
                 { string.rep(" ", gap2) },
-                { " = | P ", p.muted, p.bar },
+                { " NET VOL ", p.muted, p.bar },
                 { " ", p.bg },
             }, sw),
             paint_screen_line(p.bg, {
                 { " +" .. lfill .. "+ +" .. rfill .. "+", p.pri },
             }, sw),
             paint_screen_line(p.bg, {
-                { " |", p.pri }, { fit_plain(" =^# arch", half - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" cpu _-#_", right_w - 2), p.ter, p.card }, { "|", p.border },
+                { " |", p.pri }, { fit_plain(" $ arch", half - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" cpu 12%", right_w - 2), p.ter, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
-                { " |", p.pri }, { fit_plain(" ^ ^ hypr", half - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" mem ###.", right_w - 2), p.pri, p.card }, { "|", p.border },
+                { " |", p.pri }, { fit_plain("   hypr", half - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" mem 24%", right_w - 2), p.pri, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
                 { " +" .. lfill .. "+ +" .. rfill .. "+", p.border },
             }, sw),
             paint_screen_line(p.bg, {
-                { "  -- ", p.muted }, { "*", p.pri }, { " ", p.bg }, { "*", p.sec }, { " ", p.bg }, { "*", p.ter }, { " ", p.bg }, { "3-cluster floating pills", p.muted },
+                { "  ", p.bg }, { "  ", p.bg, p.pri }, { " ", p.bg }, { "  ", p.bg, p.sec }, { " ", p.bg }, { "  ", p.bg, p.ter }, { "  3-cluster floating pills", p.muted },
             }, sw),
         }
     elseif style_id == "omarchy-rail" then
@@ -240,22 +240,22 @@ function M.render_style_illustration(style_id, sw, pal, opts)
         local w2 = math.max(7, sw - w1 - 6)
         return {
             paint_screen_line(p.bg, {
-                { "#", p.pri, p.bar }, { "1", p.fg, p.pri }, { "|", p.border }, { " +" .. string.rep("-", w1 - 2) .. "+ +" .. string.rep("-", w2 - 2) .. "+", p.pri },
+                { " ", p.pri, p.bar }, { "1", p.bg, p.pri }, { "|", p.border }, { " +" .. string.rep("-", w1 - 2) .. "+ +" .. string.rep("-", w2 - 2) .. "+", p.pri },
             }, sw),
             paint_screen_line(p.bg, {
-                { " 2", p.muted, p.bar }, { "|", p.border }, { " |", p.pri }, { fit_plain(" =^# zsh", w1 - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" _=#-", w2 - 2), p.ter, p.card }, { "|", p.border },
+                { " 2", p.muted, p.bar }, { "|", p.border }, { " |", p.pri }, { fit_plain(" $ zsh", w1 - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" cpu 14%", w2 - 2), p.ter, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
-                { "12", p.fg, p.bar }, { "|", p.border }, { " |", p.pri }, { fit_plain(" ^ ^ 0px", w1 - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" ###.", w2 - 2), p.pri, p.card }, { "|", p.border },
+                { "12", p.fg, p.bar }, { "|", p.border }, { " |", p.pri }, { fit_plain(" 0px", w1 - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" mem 28%", w2 - 2), p.pri, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
                 { "34", p.muted, p.bar }, { "|", p.border }, { " |", p.pri }, { fit_plain(" sharp", w1 - 2), p.muted, p.card }, { "| |", p.border }, { fit_plain(" btop", w2 - 2), p.muted, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
-                { "+*", p.pri, p.bar }, { "|", p.border }, { " +" .. string.rep("-", w1 - 2) .. "+ +" .. string.rep("-", w2 - 2) .. "+", p.border },
+                { "CC", p.pri, p.bar }, { "|", p.border }, { " +" .. string.rep("-", w1 - 2) .. "+ +" .. string.rep("-", w2 - 2) .. "+", p.border },
             }, sw),
             paint_screen_line(p.bg, {
-                { "P ", p.muted, p.bar }, { "|", p.border }, { "  42px left rail | 0px flat", p.muted },
+                { "PW", p.muted, p.bar }, { "|", p.border }, { "  42px left rail | 0px flat", p.muted },
             }, sw),
         }
     elseif style_id == "swiss-grid" then
@@ -285,16 +285,16 @@ function M.render_style_illustration(style_id, sw, pal, opts)
         local mid_gap = math.max(2, sw - 20)
         return {
             paint_screen_line(p.bg, {
-                { " ", p.bg }, { " 1 2 3 ", p.pri, p.bar }, { string.rep(" ", mid_gap) }, { " + * 12:34 ", p.fg, p.bar }, { " ", p.bg },
+                { " ", p.bg }, { " 1 2 3 ", p.pri, p.bar }, { string.rep(" ", mid_gap) }, { " CC 12:34 ", p.fg, p.bar }, { " ", p.bg },
             }, sw),
             paint_screen_line(p.bg, {
                 { " +" .. lfill .. "+ +" .. rfill .. "+", p.pri },
             }, sw),
             paint_screen_line(p.bg, {
-                { " |", p.pri }, { fit_plain(" open", half - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" cpu _-#", right_w - 2), p.ter, p.card }, { "|", p.border },
+                { " |", p.pri }, { fit_plain(" open", half - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" cpu 12%", right_w - 2), p.ter, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
-                { " |", p.pri }, { fit_plain(" horizon", half - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" mem ##.", right_w - 2), p.pri, p.card }, { "|", p.border },
+                { " |", p.pri }, { fit_plain(" horizon", half - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" mem 24%", right_w - 2), p.pri, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
                 { " +" .. lfill .. "+ +" .. rfill .. "+", p.border },
@@ -315,13 +315,13 @@ function M.render_style_illustration(style_id, sw, pal, opts)
                 { string.rep("-", rdash), p.muted },
             }, sw),
             paint_screen_line(p.card, {
-                { "|", p.pri, p.card }, { fit_plain("  =^#  0px gaps | edge-to-edge", w_in), p.fg, p.card }, { "|", p.pri, p.card },
+                { "|", p.pri, p.card }, { fit_plain("  0px gaps | edge-to-edge", w_in), p.fg, p.card }, { "|", p.pri, p.card },
             }, sw),
             paint_screen_line(p.card, {
-                { "|", p.pri, p.card }, { fit_plain("  ^ ^  auto-hide bar | 100% focus", w_in), p.sec, p.card }, { "|", p.pri, p.card },
+                { "|", p.pri, p.card }, { fit_plain("  auto-hide bar | 100% focus", w_in), p.sec, p.card }, { "|", p.pri, p.card },
             }, sw),
             paint_screen_line(p.card, {
-                { "|", p.pri, p.card }, { fit_plain("  * * * * *  zero chrome canvas", w_in), p.ter, p.card }, { "|", p.pri, p.card },
+                { "|", p.pri, p.card }, { fit_plain("  zero chrome canvas", w_in), p.ter, p.card }, { "|", p.pri, p.card },
             }, sw),
             paint_screen_line(p.card, {
                 { "|", p.pri, p.card }, { string.rep(" ", w_in), p.card, p.card }, { "|", p.pri, p.card },
@@ -335,16 +335,16 @@ function M.render_style_illustration(style_id, sw, pal, opts)
         local side = math.max(1, math.floor((sw - notch_w) / 2))
         return {
             paint_screen_line(p.bg, {
-                { string.rep(" ", side) }, { "+", p.bar }, { " *||  12:34  + * ", p.fg, p.bar }, { "+", p.bar },
+                { string.rep(" ", side) }, { " ", p.bar, p.bar }, { " 1 2  12:34  CC ", p.fg, p.bar }, { " ", p.bar, p.bar },
             }, sw),
             paint_screen_line(p.bg, {
                 { " +" .. lfill .. "+ +" .. rfill .. "+", p.pri },
             }, sw),
             paint_screen_line(p.bg, {
-                { " |", p.pri }, { fit_plain(" concave", half - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" cpu _=#", right_w - 2), p.ter, p.card }, { "|", p.border },
+                { " |", p.pri }, { fit_plain(" concave", half - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" cpu 12%", right_w - 2), p.ter, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
-                { " |", p.pri }, { fit_plain(" notch", half - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" mem ##.", right_w - 2), p.pri, p.card }, { "|", p.border },
+                { " |", p.pri }, { fit_plain(" notch", half - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" mem 24%", right_w - 2), p.pri, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
                 { " +" .. lfill .. "+ +" .. rfill .. "+", p.border },
@@ -354,12 +354,11 @@ function M.render_style_illustration(style_id, sw, pal, opts)
             }, sw),
         }
     elseif style_id == "glass-studio" then
-        local dock_s = " +- * * * * -+ "
-        local dock_pad = math.max(0, math.floor((sw - 15) / 2))
+        local dock_pad = math.max(0, math.floor((sw - 17) / 2))
         local inner_win = math.max(12, sw - 6)
         return {
             paint_screen_line(p.bar, {
-                { " . foot", p.fg, p.bar }, { string.rep(" ", math.max(1, sw - 20)), p.bar, p.bar }, { "12:34  + * . ", p.pri, p.bar },
+                { "  foot", p.fg, p.bar }, { string.rep(" ", math.max(1, sw - 18)), p.bar, p.bar }, { "12:34  CC  ", p.pri, p.bar },
             }, sw),
             paint_screen_line(p.bg, {
                 { "   +" .. string.rep("-", inner_win - 2) .. "+", p.pri },
@@ -371,31 +370,32 @@ function M.render_style_illustration(style_id, sw, pal, opts)
                 { "   +" .. string.rep("-", inner_win - 2) .. "+", p.border },
             }, sw),
             paint_screen_line(p.bg, {
-                { string.rep(" ", dock_pad) }, { dock_s, p.pri, p.bar },
+                { string.rep(" ", dock_pad) },
+                { "  ", p.bar, p.bar }, { "  ", p.bg, p.pri }, { " ", p.bar, p.bar }, { "  ", p.bg, p.sec }, { " ", p.bar, p.bar }, { "  ", p.bg, p.ter }, { " ", p.bar, p.bar }, { "  ", p.bg, p.muted }, { "  ", p.bar, p.bar },
             }, sw),
             paint_screen_line(p.bg, {
                 { "  28px glass menu + auto-hide dock", p.muted },
             }, sw),
         }
     elseif style_id == "floating-rail" then
-        local top_s = " foot | 12:34 + * "
-        local tpad = math.max(1, math.floor((sw - 20) / 2))
+        local top_s = " foot | 12:34 CC "
+        local tpad = math.max(1, math.floor((sw - 19) / 2))
         local rw = math.max(7, math.floor((sw - 7) / 2))
         local rw2 = math.max(7, sw - rw - 7)
         return {
             paint_screen_line(p.bg, {
-                { string.rep(" ", tpad) }, { "+", p.border }, { top_s, p.fg, p.bar }, { "+", p.border },
+                { string.rep(" ", tpad) }, { " ", p.bar, p.bar }, { top_s, p.fg, p.bar }, { " ", p.bar, p.bar },
             }, sw),
             paint_screen_line(p.bg, {
                 { " +-+", p.border }, { " +" .. string.rep("-", rw - 2) .. "+ +" .. string.rep("-", rw2 - 2) .. "+", p.pri },
             }, sw),
             paint_screen_line(p.bg, {
                 { " |", p.border }, { "1", p.pri, p.bar }, { "|", p.border },
-                { " |", p.pri }, { fit_plain(" dual", rw - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" _-#", rw2 - 2), p.ter, p.card }, { "|", p.border },
+                { " |", p.pri }, { fit_plain(" dual", rw - 2), p.fg, p.card }, { "| |", p.border }, { fit_plain(" cpu 12%", rw2 - 2), p.ter, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
                 { " |", p.border }, { "2", p.muted, p.bar }, { "|", p.border },
-                { " |", p.pri }, { fit_plain(" pill", rw - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" ##.", rw2 - 2), p.pri, p.card }, { "|", p.border },
+                { " |", p.pri }, { fit_plain(" pill", rw - 2), p.sec, p.card }, { "| |", p.border }, { fit_plain(" mem 24%", rw2 - 2), p.pri, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
                 { " +-+", p.border }, { " +" .. string.rep("-", rw - 2) .. "+ +" .. string.rep("-", rw2 - 2) .. "+", p.border },
@@ -416,7 +416,7 @@ function M.render_style_illustration(style_id, sw, pal, opts)
                 { " |", p.border }, { fit_plain(" >_ crt", half - 2), p.pri, p.card }, { "| |", p.border }, { fit_plain(" [OK] 0%", right_w - 2), p.ter, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
-                { " |", p.border }, { fit_plain(" phosphor", half - 2), p.muted, p.card }, { "| |", p.border }, { fit_plain(" ####..", right_w - 2), p.pri, p.card }, { "|", p.border },
+                { " |", p.border }, { fit_plain(" phosphor", half - 2), p.muted, p.card }, { "| |", p.border }, { " ", p.card, p.card }, { "    ", p.bg, p.pri }, { fit_plain("  ", math.max(0, right_w - 7)), p.muted, p.card }, { "|", p.border },
             }, sw),
             paint_screen_line(p.bg, {
                 { " +" .. lfill .. "+ +" .. rfill .. "+", p.border },
@@ -444,7 +444,7 @@ function M.render_style_illustration(style_id, sw, pal, opts)
             }, sw),
             paint_screen_line(p.bar, {
                 { " [Start]", p.fg, p.bar }, { " [1]", p.card, p.pri }, { " [2]", p.fg, p.bar },
-                { string.rep(" ", math.max(1, sw - 24)), p.bar, p.bar }, { "+ 12:34 ", p.fg, p.bar },
+                { string.rep(" ", math.max(1, sw - 23)), p.bar, p.bar }, { " 12:34 ", p.fg, p.bar },
             }, sw),
         }
     else
@@ -470,7 +470,7 @@ function M.render_style_illustration(style_id, sw, pal, opts)
             }, sw),
             paint_screen_line(p.bar, {
                 { " 1 | 2", p.muted, p.bar }, { string.rep(" ", cgap1), p.bar, p.bar },
-                { "12:34", p.fg, p.bar }, { string.rep(" ", cgap2), p.bar, p.bar }, { "+ 100% ", p.pri, p.bar },
+                { "12:34", p.fg, p.bar }, { string.rep(" ", cgap2), p.bar, p.bar }, { " 100% ", p.pri, p.bar },
             }, sw),
         }
     end
@@ -491,11 +491,11 @@ function M.render_palette_illustration(item, sw, mode, opts)
         local segs = { { " ", p.bg } }
         for idx, h in ipairs(hues) do
             local bw = band_w + (idx <= rem and 1 or 0)
-            segs[#segs + 1] = { string.rep("=", bw), h, p.bar }
+            segs[#segs + 1] = { string.rep(" ", bw), p.bg, h }
         end
         return {
             paint_screen_line(p.bar, {
-                { " *||", p.pri, p.bar }, { string.rep(" ", math.max(1, sw - 15)), p.bar, p.bar }, { "12:34  + * ", p.fg, p.bar },
+                { " 1 2 3", p.pri, p.bar }, { string.rep(" ", math.max(1, sw - 16)), p.bar, p.bar }, { "12:34  CC ", p.fg, p.bar },
             }, sw),
             paint_screen_line(p.bg, segs, sw),
             paint_screen_line(p.bg, {
@@ -512,16 +512,18 @@ function M.render_palette_illustration(item, sw, mode, opts)
 
     local lines = {
         paint_screen_line(p.bar, {
-            { " *||", p.pri, p.bar }, { string.rep(" ", math.max(1, sw - 15)), p.bar, p.bar }, { "12:34  + * ", p.fg, p.bar },
+            { " 1 2 3", p.pri, p.bar }, { string.rep(" ", math.max(1, sw - 16)), p.bar, p.bar }, { "12:34  CC ", p.fg, p.bar },
         }, sw),
         paint_screen_line(p.bg, {
             { " +" .. lfill .. "+ +" .. rfill .. "+", p.pri },
         }, sw),
         paint_screen_line(p.bg, {
-            { " |", p.pri }, { fit_plain(" fn main()", half - 2), p.pri, p.card }, { "| |", p.border }, { fit_plain(" ## ", 4), p.pri, p.card }, { fit_plain("## ", 3), p.sec, p.card }, { fit_plain("##", math.max(1, right_w - 9)), p.ter, p.card }, { "|", p.border },
+            { " |", p.pri }, { fit_plain(" fn main()", half - 2), p.pri, p.card }, { "| |", p.border },
+            { " ", p.card, p.card }, { "  ", p.bg, p.pri }, { " ", p.card, p.card }, { "  ", p.bg, p.sec }, { " ", p.card, p.card }, { "  ", p.bg, p.ter }, { fit_plain("", math.max(0, right_w - 11)), p.card, p.card }, { "|", p.border },
         }, sw),
         paint_screen_line(p.bg, {
-            { " |", p.pri }, { fit_plain("  \"kaze\"", half - 2), p.ter, p.card }, { "| |", p.border }, { fit_plain(" _=## ", 6), p.sec, p.card }, { fit_plain("*", math.max(1, right_w - 8)), p.err, p.card }, { "|", p.border },
+            { " |", p.pri }, { fit_plain("  \"kaze\"", half - 2), p.ter, p.card }, { "| |", p.border },
+            { " ", p.card, p.card }, { "  ", p.bg, p.err }, { " ", p.card, p.card }, { fit_plain("accent", math.max(0, right_w - 6)), p.muted, p.card }, { "|", p.border },
         }, sw),
         paint_screen_line(p.bg, {
             { " +" .. lfill .. "+ +" .. rfill .. "+", p.border },

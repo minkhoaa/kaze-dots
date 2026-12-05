@@ -29,6 +29,7 @@ const HOME_MEDIA_RATIO: f32 = 1.4;
 const SHORTCUT_ASPECT: f32 = 0.82;
 pub(super) const TABS: [ControlCenterTab; 12] = [
     ControlCenterTab::Home,
+    ControlCenterTab::System,
     ControlCenterTab::Media,
     ControlCenterTab::Audio,
     ControlCenterTab::Power,
@@ -36,7 +37,6 @@ pub(super) const TABS: [ControlCenterTab; 12] = [
     ControlCenterTab::Bluetooth,
     ControlCenterTab::Notifications,
     ControlCenterTab::Monitor,
-    ControlCenterTab::System,
     ControlCenterTab::Weather,
     ControlCenterTab::Calendar,
     ControlCenterTab::ScreenTime,
@@ -373,6 +373,7 @@ pub struct ControlCenterRenderState<'a> {
     pub gpu_temp_c: Option<f32>,
     pub cpu_temp_c: Option<f32>,
     pub cpu_freq_ghz: Option<f32>,
+    pub ram_detail: &'a str,
     pub swap_percent: Option<f32>,
     pub load_avg: &'a str,
     pub net_rx_rate: &'a str,
@@ -514,8 +515,6 @@ fn sidebar(
         if !tabs.contains(&tab)
             && !state.unavailable_tabs.contains(&tab)
             && !config.hidden_tabs.contains(&tab)
-            && !(tab == ControlCenterTab::System
-                && config.hidden_tabs.contains(&ControlCenterTab::Monitor))
         {
             tabs.push(tab);
         }
@@ -3472,6 +3471,37 @@ fn extra_tab(
     let track_h = painter.px(Style::SLIDER_TRACK_HEIGHT);
     match tab {
         ControlCenterTab::System => {
+            let overview_primary = {
+                let who = match (config.username.is_empty(), config.host.is_empty()) {
+                    (false, false) => format!("{}@{}", config.username, config.host),
+                    (false, true) => config.username.clone(),
+                    (true, false) => config.host.clone(),
+                    (true, true) => String::new(),
+                };
+                match (who.is_empty(), config.compositor_label.is_empty()) {
+                    (false, false) => format!("{who}  |  {}", config.compositor_label),
+                    (false, true) => who,
+                    (true, false) => config.compositor_label.clone(),
+                    (true, true) => String::new(),
+                }
+            };
+            let overview_secondary = match (config.uptime.is_empty(), config.version.is_empty()) {
+                (false, false) => format!("{}  |  {}", config.uptime, config.version),
+                (false, true) => config.uptime.clone(),
+                (true, false) => config.version.clone(),
+                (true, true) => String::new(),
+            };
+            let line_h = painter.px(Style::FONT_SIZE_BODY + Style::SPACE_XS);
+            let overview_lines = usize::from(!overview_primary.is_empty())
+                + usize::from(!overview_secondary.is_empty());
+            let section_title_h = painter.px(Style::CONTROL_HEIGHT_SM - Style::SPACE_SM);
+            let overview_h = (overview_lines > 0).then_some(
+                2.0 * pad
+                    + section_title_h
+                    + gap
+                    + overview_lines as f32 * line_h
+                    + if overview_lines > 1 { gap * 0.5 } else { 0.0 },
+            );
             let spark_h = painter.px(28.0);
             let stat_card_h = 2.0 * side
                 + pad
@@ -3492,15 +3522,16 @@ fn extra_tab(
             let net_load_h = (!state.net_rx_rate.is_empty()
                 || !state.net_tx_rate.is_empty()
                 || !state.load_avg.is_empty())
-            .then_some(2.0 * side + pad);
+            .then_some(2.0 * pad + section_title_h + gap + line_h);
             let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
-            let disks_h = (!state.disks.is_empty()).then(|| {
+            let disks_h = (!state.disks.is_empty()).then_some(
                 2.0 * pad
-                    + painter.px(Style::CONTROL_HEIGHT_SM - Style::SPACE_SM)
+                    + section_title_h
                     + gap
-                    + state.disks.len() as f32 * (row_h + track_h + gap)
-            });
-            let total_h = stat_card_h
+                    + state.disks.len() as f32 * (row_h + track_h + gap),
+            );
+            let total_h = overview_h.map_or(0.0, |h| h + pad)
+                + stat_card_h
                 + gpu_h.map_or(0.0, |h| h + pad)
                 + net_load_h.map_or(0.0, |h| h + pad)
                 + disks_h.map_or(0.0, |h| h + pad);
@@ -3512,6 +3543,30 @@ fn extra_tab(
                 state.scroll_offset,
                 |canvas, offset| {
                     let mut y = body.y - offset;
+                    if let Some(h) = overview_h {
+                        let area = rect(body.x, y, body.width, h);
+                        let mut rest = section(canvas, painter, "System Status", area, h);
+                        if !overview_primary.is_empty() {
+                            line_label(
+                                canvas,
+                                painter,
+                                &overview_primary,
+                                rect(rest.x, rest.y, rest.width, line_h),
+                                ColorRole::OnSurface,
+                            );
+                            rest.y += line_h + gap * 0.5;
+                        }
+                        if !overview_secondary.is_empty() {
+                            line_label(
+                                canvas,
+                                painter,
+                                &overview_secondary,
+                                rect(rest.x, rest.y, rest.width, line_h),
+                                ColorRole::OnSurfaceVariant,
+                            );
+                        }
+                        y += h + pad;
+                    }
                     let w = ((body.width - pad) * 0.5).floor();
                     let cpu_sub = match (state.cpu_temp_c, state.cpu_freq_ghz) {
                         (Some(t), Some(f)) => {
@@ -3521,9 +3576,20 @@ fn extra_tab(
                         (None, Some(f)) => format!("{:.0}%  {f:.2}GHz", state.model.cpu_percent),
                         (None, None) => format!("{:.0}%", state.model.cpu_percent),
                     };
-                    let ram_sub = match state.swap_percent {
-                        Some(s) => format!("{:.0}%  Swap {:.0}%", state.model.ram_percent, s),
-                        None => format!("{:.0}%", state.model.ram_percent),
+                    let ram_sub = match (state.ram_detail.is_empty(), state.swap_percent) {
+                        (false, Some(s)) => {
+                            format!(
+                                "{:.0}%  {}  Swap {:.0}%",
+                                state.model.ram_percent, state.ram_detail, s
+                            )
+                        }
+                        (false, None) => {
+                            format!("{:.0}%  {}", state.model.ram_percent, state.ram_detail)
+                        }
+                        (true, Some(s)) => {
+                            format!("{:.0}%  Swap {:.0}%", state.model.ram_percent, s)
+                        }
+                        (true, None) => format!("{:.0}%", state.model.ram_percent),
                     };
                     for (index, (name, value, subtitle, history)) in [
                         ("CPU", state.model.cpu_percent, cpu_sub, state.cpu_history),

@@ -913,6 +913,7 @@ pub struct ShellGuiState {
     gpu_temp_c: Option<f32>,
     cpu_temp_c: Option<f32>,
     cpu_freq_ghz: Option<f32>,
+    ram_detail: String,
     swap_percent: Option<f32>,
     load_avg: String,
     net_rx_rate: String,
@@ -1383,6 +1384,7 @@ impl ShellGuiState {
             gpu_temp_c: None,
             cpu_temp_c: None,
             cpu_freq_ghz: None,
+            ram_detail: String::new(),
             swap_percent: None,
             load_avg: String::new(),
             net_rx_rate: String::new(),
@@ -3285,16 +3287,13 @@ impl ShellGuiState {
     }
 
     fn needs_system_monitor(&self) -> bool {
-        if !self.settings.config.system.monitor.enabled {
-            return false;
-        }
         if self.panel_manager.active() == Some(&PanelId::ControlCenter)
-            && matches!(
-                self.control_center.active_tab,
-                ControlCenterTab::System | ControlCenterTab::Home
-            )
+            && self.control_center.active_tab == ControlCenterTab::System
         {
             return true;
+        }
+        if !self.settings.config.system.monitor.enabled {
+            return false;
         }
         if self.settings.config.desktop_widgets.enabled
             && self
@@ -14123,9 +14122,24 @@ impl ShellGuiState {
         self.clipboard.search(&self.clipboard_query)
     }
 
+    fn control_center_unavailable_tabs(&self) -> Vec<ControlCenterTab> {
+        let mut unavailable_tabs = Vec::new();
+        if !self.bluetooth_available {
+            unavailable_tabs.push(ControlCenterTab::Bluetooth);
+        }
+        if !self.settings.config.weather.enabled {
+            unavailable_tabs.push(ControlCenterTab::Weather);
+        }
+        if self.battery_percent.is_none() && self.power_profiles.is_empty() {
+            unavailable_tabs.push(ControlCenterTab::Power);
+        }
+        unavailable_tabs
+    }
+
     fn control_center_visible_tabs(&self) -> Vec<ControlCenterTab> {
         const ORDER: [ControlCenterTab; 12] = [
             ControlCenterTab::Home,
+            ControlCenterTab::System,
             ControlCenterTab::Media,
             ControlCenterTab::Audio,
             ControlCenterTab::Power,
@@ -14133,7 +14147,6 @@ impl ShellGuiState {
             ControlCenterTab::Bluetooth,
             ControlCenterTab::Notifications,
             ControlCenterTab::Monitor,
-            ControlCenterTab::System,
             ControlCenterTab::Weather,
             ControlCenterTab::Calendar,
             ControlCenterTab::ScreenTime,
@@ -14144,14 +14157,12 @@ impl ShellGuiState {
             .iter()
             .filter_map(|name| ControlCenterTab::parse(name))
             .collect();
+        let unavailable = self.control_center_unavailable_tabs();
         let mut tabs = vec![ControlCenterTab::Home];
         if !cc.sidebar_order.is_empty() {
             for name in &cc.sidebar_order {
                 if let Some(tab) = ControlCenterTab::parse(name.trim()) {
-                    if !tabs.contains(&tab)
-                        && !hidden.contains(&tab)
-                        && !(tab == ControlCenterTab::System
-                            && hidden.contains(&ControlCenterTab::Monitor))
+                    if !tabs.contains(&tab) && !hidden.contains(&tab) && !unavailable.contains(&tab)
                     {
                         tabs.push(tab);
                     }
@@ -14159,10 +14170,7 @@ impl ShellGuiState {
             }
         }
         for tab in ORDER {
-            if !tabs.contains(&tab)
-                && !hidden.contains(&tab)
-                && !(tab == ControlCenterTab::System && hidden.contains(&ControlCenterTab::Monitor))
-            {
+            if !tabs.contains(&tab) && !hidden.contains(&tab) && !unavailable.contains(&tab) {
                 tabs.push(tab);
             }
         }
@@ -14519,19 +14527,7 @@ impl ShellGuiState {
             .collect();
         calendar_event_days.sort_unstable();
         calendar_event_days.dedup();
-        let mut unavailable_tabs = Vec::new();
-        if !self.bluetooth_available {
-            unavailable_tabs.push(ControlCenterTab::Bluetooth);
-        }
-        if !config.weather.enabled {
-            unavailable_tabs.push(ControlCenterTab::Weather);
-        }
-        if !config.system.monitor.enabled {
-            unavailable_tabs.push(ControlCenterTab::System);
-        }
-        if self.battery_percent.is_none() && self.power_profiles.is_empty() {
-            unavailable_tabs.push(ControlCenterTab::Power);
-        }
+        let unavailable_tabs = self.control_center_unavailable_tabs();
         let vpns: Vec<panels::VpnConnection<'_>> = self
             .vpns
             .iter()
@@ -14752,6 +14748,7 @@ impl ShellGuiState {
             gpu_temp_c: self.gpu_temp_c,
             cpu_temp_c: self.cpu_temp_c,
             cpu_freq_ghz: self.cpu_freq_ghz,
+            ram_detail: &self.ram_detail,
             swap_percent: self.swap_percent,
             load_avg: &self.load_avg,
             net_rx_rate: &self.net_rx_rate,
@@ -18582,6 +18579,18 @@ fn spawn_desktop_entry(entry: &DesktopEntry, action_id: &str) -> std::io::Result
     .map(|_| ())
 }
 
+fn distinct_disk_mounts() -> Vec<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let mut mounts = vec!["/"];
+    let root_dev = std::fs::metadata("/").ok().map(|m| m.dev());
+    if let Ok(home_meta) = std::fs::metadata("/home") {
+        if root_dev != Some(home_meta.dev()) {
+            mounts.push("/home");
+        }
+    }
+    mounts
+}
+
 fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMonitorService) {
     let stats = monitor.latest();
     let cpu = stats.cpu_usage_percent.round() as f32;
@@ -18606,6 +18615,15 @@ fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMonitorService)
     state.gpu_temp_c = stats.gpu_temp_c.map(|v| v as f32);
     state.cpu_temp_c = stats.cpu_temp_c.map(|v| v as f32);
     state.cpu_freq_ghz = (stats.cpu_freq_mhz > 0.0).then(|| (stats.cpu_freq_mhz / 1000.0) as f32);
+    state.ram_detail = if stats.ram_total_mb > 0 {
+        format!(
+            "{:.1}/{:.1} GB",
+            stats.ram_used_mb as f64 / 1024.0,
+            stats.ram_total_mb as f64 / 1024.0
+        )
+    } else {
+        String::new()
+    };
     state.swap_percent = (stats.swap_total_mb > 0)
         .then(|| (stats.swap_used_mb as f32 / stats.swap_total_mb as f32) * 100.0);
     state.load_avg = format!(
@@ -18615,7 +18633,7 @@ fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMonitorService)
     state.net_rx_rate = format_rate_bps(stats.net_rx_bytes_per_sec);
     state.net_tx_rate = format_rate_bps(stats.net_tx_bytes_per_sec);
     let mut disks = Vec::new();
-    for mount in ["/", "/home"] {
+    for mount in distinct_disk_mounts() {
         let p = Path::new(mount);
         if let Some(d) = monitor.disk_stats(p) {
             let total_gb = d.total_bytes as f64 / 1_073_741_824.0;
@@ -18881,6 +18899,12 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     let mut pending_sleep_cycle: Option<u64> = None;
     let mut lock_auth = live_session::AsyncLockAuth::new();
     let mut monitor = SystemMonitorService::new(MonitorConfig::default());
+    monitor.retain_cpu_temp();
+    monitor.retain_gpu_usage();
+    monitor.retain_gpu_temp();
+    for mount in distinct_disk_mounts() {
+        monitor.retain_disk_path(mount);
+    }
     let initial_need_mon = gui
         .lock()
         .map(|state| state.needs_system_monitor())
@@ -19144,7 +19168,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if let Ok(mut state) = gui.lock() {
             state.expire_notifications(loop_now);
             need_monitor = state.needs_system_monitor();
-            if need_monitor || compositor.event_fd().is_none() {
+            if compositor.event_fd().is_none() {
                 timeout_ms = timeout_ms.min(5000);
             }
             if state.spectrum_listening {
@@ -19244,6 +19268,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         monitor.set_active(need_monitor);
+        if need_monitor {
+            if let Some(deadline) = monitor.deadline(loop_now) {
+                let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                let clamped = rem.min(i32::MAX as u128) as i32;
+                timeout_ms = timeout_ms.min(clamped);
+            }
+        }
         if let Some(repeat_dur) = presenter.next_repeat_timeout() {
             let ms = repeat_dur.as_millis().max(1).min(i32::MAX as u128) as i32;
             timeout_ms = timeout_ms.min(ms);
@@ -21361,19 +21392,28 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
         }
+        let post_need_monitor = gui
+            .lock()
+            .map(|state| state.needs_system_monitor())
+            .unwrap_or(false);
+        monitor.set_active(post_need_monitor);
+        if post_need_monitor
+            && monitor
+                .deadline(now)
+                .is_some_and(|deadline| deadline <= now)
+        {
+            monitor.sample(now, SystemTime::now());
+            if let Ok(mut state) = gui.lock() {
+                apply_system_stats(&mut state, &monitor);
+            }
+        }
         if now.duration_since(monitor_updated) >= Duration::from_secs(5) {
             monitor_updated = now;
-            if need_monitor {
-                monitor.sample(now, SystemTime::now());
-            }
             if compositor.event_fd().is_none() {
                 let _ = compositor.maybe_reconnect(now);
                 compositor.refresh();
             }
             if let Ok(mut state) = gui.lock() {
-                if need_monitor {
-                    apply_system_stats(&mut state, &monitor);
-                }
                 state.refresh_clock();
                 if compositor.event_fd().is_none() {
                     state.sync_from_compositor(&compositor);
@@ -23055,5 +23095,44 @@ mod tests {
             .pending_hooks
             .iter()
             .any(|(kind, _)| *kind == kaze_hooks::HookKind::ColorsChanged));
+    }
+
+    #[test]
+    fn dashboard_tab_is_visible_and_event_driven_on_demand() {
+        let mut state = ShellGuiState::new();
+        state.settings.config.system.monitor.enabled = false;
+        state.settings.config.control_center.hidden_tabs = vec![
+            "weather".into(),
+            "calendar".into(),
+            "monitor".into(),
+            "screen-time".into(),
+        ];
+        assert!(!state.needs_system_monitor());
+        let visible = state.control_center_visible_tabs();
+        assert_eq!(visible.first().copied(), Some(ControlCenterTab::Home));
+        assert_eq!(visible.get(1).copied(), Some(ControlCenterTab::System));
+
+        assert!(state.handle_action("panel-open control-center").is_ok());
+        assert_eq!(state.control_center.active_tab, ControlCenterTab::Home);
+        assert!(!state.needs_system_monitor());
+
+        assert!(state
+            .handle_action("panel-open control-center dashboard")
+            .is_ok());
+        assert_eq!(state.control_center.active_tab, ControlCenterTab::System);
+        assert!(state.needs_system_monitor());
+
+        assert!(state.handle_action("panel-close").is_ok());
+        assert!(!state.needs_system_monitor());
+
+        state
+            .settings
+            .config
+            .control_center
+            .hidden_tabs
+            .push("dashboard".into());
+        assert!(!state
+            .control_center_visible_tabs()
+            .contains(&ControlCenterTab::System));
     }
 }
