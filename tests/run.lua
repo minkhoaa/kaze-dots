@@ -60,6 +60,15 @@ local function rm_rf(dir)
     os.execute("rm -rf " .. fs.shell_quote(dir))
 end
 
+local function with_tmp_dir(fn)
+    local tmp = make_tmp_dir()
+    local ok, err = pcall(fn, tmp)
+    rm_rf(tmp)
+    if not ok then
+        error(err, 0)
+    end
+end
+
 local function with_stubs(fn)
     local tmp = make_tmp_dir()
     fs.mkdir_p(tmp .. "/bin")
@@ -94,49 +103,49 @@ io.stdout:write("Running kaze-dots (kaze-shell native) unit tests...\n")
 test("fs: shell_quote and atomic write work safely", function()
     assert_eq(fs.shell_quote("simple"), "'simple'")
     assert_eq(fs.shell_quote("it's here"), "'it'\\''s here'")
-    local tmp = make_tmp_dir()
-    local target = tmp .. "/sub/file.txt"
-    fs.write_atomic(target, "hello kaze\n")
-    assert_eq(fs.read_file(target), "hello kaze\n")
-    assert_eq(fs.exit_status(nil, nil, nil), 1, "spawn failure")
-    assert_eq(fs.exit_status(nil, "signal", 15), 143, "signal status")
-    rm_rf(tmp)
+    with_tmp_dir(function(tmp)
+        local target = tmp .. "/sub/file.txt"
+        fs.write_atomic(target, "hello kaze\n")
+        assert_eq(fs.read_file(target), "hello kaze\n")
+        assert_eq(fs.exit_status(nil, nil, nil), 1, "spawn failure")
+        assert_eq(fs.exit_status(nil, "signal", 15), 143, "signal status")
+    end)
 end)
 
 test("hypr_user: loads defaults, merges hypr/user.lua + profile, and recovers from syntax error", function()
-    local tmp = make_tmp_dir()
-    local cfg_default = hypr_user.load({
-        style_path = tmp .. "/hypr/kaze-style.lua",
-        user_path = tmp .. "/hypr/user.lua",
-        profile_path = tmp .. "/kaze/profile",
-    })
-    assert_eq(cfg_default.profile, "minimal")
-    assert_eq(cfg_default.rounding, 0)
-    assert_eq(cfg_default.border_size, 2)
+    with_tmp_dir(function(tmp)
+        local cfg_default = hypr_user.load({
+            style_path = tmp .. "/hypr/kaze-style.lua",
+            user_path = tmp .. "/hypr/user.lua",
+            profile_path = tmp .. "/kaze/profile",
+        })
+        assert_eq(cfg_default.profile, "minimal")
+        assert_eq(cfg_default.rounding, 0)
+        assert_eq(cfg_default.border_size, 2)
 
-    fs.write_atomic(tmp .. "/hypr/kaze-style.lua", "return { rounding = 12, gaps_out = 10 }\n")
-    fs.write_atomic(tmp .. "/kaze/profile", "full\n")
-    fs.write_atomic(tmp .. "/hypr/user.lua", 'return { kb_layout = "de", smart_gaps = true, blur = { passes = 2 } }\n')
-    local cfg = hypr_user.load({
-        style_path = tmp .. "/hypr/kaze-style.lua",
-        user_path = tmp .. "/hypr/user.lua",
-        profile_path = tmp .. "/kaze/profile",
-    })
-    assert_eq(cfg.profile, "full")
-    assert_eq(cfg.kb_layout, "de")
-    assert_eq(cfg.smart_gaps, true)
-    assert_eq(cfg.rounding, 12)
-    assert_eq(cfg.blur.passes, 2)
-    assert_eq(cfg.blur.size, 6, "deep merge keeps unset nested defaults")
+        fs.write_atomic(tmp .. "/hypr/kaze-style.lua", "return { rounding = 12, gaps_out = 10 }\n")
+        fs.write_atomic(tmp .. "/kaze/profile", "full\n")
+        fs.write_atomic(tmp .. "/hypr/user.lua", 'return { kb_layout = "de", smart_gaps = true, blur = { passes = 2 } }\n')
+        local cfg = hypr_user.load({
+            style_path = tmp .. "/hypr/kaze-style.lua",
+            user_path = tmp .. "/hypr/user.lua",
+            profile_path = tmp .. "/kaze/profile",
+        })
+        assert_eq(cfg.profile, "full")
+        assert_eq(cfg.kb_layout, "de")
+        assert_eq(cfg.smart_gaps, true)
+        assert_eq(cfg.rounding, 12)
+        assert_eq(cfg.blur.passes, 2)
+        assert_eq(cfg.blur.size, 6, "deep merge keeps unset nested defaults")
 
-    fs.write_atomic(tmp .. "/hypr/user.lua", "return { broken = ")
-    local cfg_fb = hypr_user.load({
-        style_path = tmp .. "/hypr/kaze-style.lua",
-        user_path = tmp .. "/hypr/user.lua",
-        profile_path = tmp .. "/kaze/profile",
-    })
-    assert_eq(cfg_fb.kb_layout, "us", "falls back cleanly on broken user.lua")
-    rm_rf(tmp)
+        fs.write_atomic(tmp .. "/hypr/user.lua", "return { broken = ")
+        local cfg_fb = hypr_user.load({
+            style_path = tmp .. "/hypr/kaze-style.lua",
+            user_path = tmp .. "/hypr/user.lua",
+            profile_path = tmp .. "/kaze/profile",
+        })
+        assert_eq(cfg_fb.kb_layout, "us", "falls back cleanly on broken user.lua")
+    end)
 end)
 
 test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini validate cleanly", function()
@@ -252,27 +261,28 @@ test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini val
     assert_true(type(ff_cfg.modules) == "table" and #ff_cfg.modules >= 10, "fastfetch config defines modules")
     assert_true(not ff_src:find("#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"), "fastfetch config must use ANSI colors only, not hex")
 
-    local tmp = make_tmp_dir()
-    if cmd_exists("foot") then
-        fs.write_atomic(tmp .. "/themes/kaze-shell", "")
-        local test_foot = foot_src:gsub("~/.config/foot/themes/kaze%-shell", tmp .. "/themes/kaze-shell")
-        fs.write_atomic(tmp .. "/foot.ini", test_foot)
-        local ok_foot = os.execute("foot --check-config --config " .. fs.shell_quote(tmp .. "/foot.ini") .. " >/dev/null 2>&1")
-        assert_true(ok_foot == true or ok_foot == 0, "foot --check-config must succeed")
-    end
-    if cmd_exists("zsh") then
-        local zsh_files = {
-            repo_dir .. "/config/zsh/zshrc",
-            repo_dir .. "/config/zsh/zprofile",
-        }
-        for _, mod in ipairs({ "10-options.zsh", "20-completion.zsh", "30-keybinds.zsh", "40-tools.zsh", "50-aliases.zsh", "60-prompt.zsh" }) do
-            zsh_files[#zsh_files + 1] = repo_dir .. "/config/zsh/conf.d/" .. mod
+    with_tmp_dir(function(tmp)
+        if cmd_exists("foot") then
+            fs.write_atomic(tmp .. "/themes/kaze-shell", "")
+            local test_foot = foot_src:gsub("~/.config/foot/themes/kaze%-shell", tmp .. "/themes/kaze-shell")
+            fs.write_atomic(tmp .. "/foot.ini", test_foot)
+            local ok_foot = os.execute("foot --check-config --config " .. fs.shell_quote(tmp .. "/foot.ini") .. " >/dev/null 2>&1")
+            assert_true(ok_foot == true or ok_foot == 0, "foot --check-config must succeed")
         end
-        for _, zf in ipairs(zsh_files) do
-            local ok_zsh = os.execute("zsh -n " .. fs.shell_quote(zf) .. " >/dev/null 2>&1")
-            assert_true(ok_zsh == true or ok_zsh == 0, "zsh -n must pass on " .. zf)
+        if cmd_exists("zsh") then
+            local zsh_files = {
+                repo_dir .. "/config/zsh/zshrc",
+                repo_dir .. "/config/zsh/zprofile",
+            }
+            for _, mod in ipairs({ "10-options.zsh", "20-completion.zsh", "30-keybinds.zsh", "40-tools.zsh", "50-aliases.zsh", "60-prompt.zsh" }) do
+                zsh_files[#zsh_files + 1] = repo_dir .. "/config/zsh/conf.d/" .. mod
+            end
+            for _, zf in ipairs(zsh_files) do
+                local ok_zsh = os.execute("zsh -n " .. fs.shell_quote(zf) .. " >/dev/null 2>&1")
+                assert_true(ok_zsh == true or ok_zsh == 0, "zsh -n must pass on " .. zf)
+            end
         end
-    end
+    end)
     local xdph_src = assert(fs.read_file(repo_dir .. "/config/hypr/xdph.conf"))
     assert_contains(xdph_src, "max_fps = 60\n", "xdph.conf caps screencopy framerate at 60 FPS")
     assert_contains(xdph_src, "allow_token_by_default = true\n", "xdph.conf enables restore tokens by default")
@@ -286,7 +296,6 @@ test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini val
     assert_contains(rec_unit, "kaze-shell msg display-status idle", "kaze-record.service resets display status via kaze-shell")
     assert_contains(rec_unit, "kaze-shell msg island-clear record", "kaze-record.service clears island record pill via kaze-shell")
     assert_true(not rec_unit:find("noctalia", 1, true), "kaze-record.service must not reference noctalia")
-    rm_rf(tmp)
 end)
 
 test("apply: reapply preserves user kaze-shell config edits, uninstall baseline, and hypr/user.lua", function()
@@ -700,7 +709,12 @@ fi
 ]])
         stub("fd", "exit 0")
         stub("nvim", "exit 0")
-        stub("footclient", [[printf '%s\n' "$@" >> "$HOME/foot-calls"]])
+        stub("footclient", [[
+mkdir -p "$HOME/foot-calls"
+tmp="$HOME/foot-calls/.call-$$.tmp"
+printf '%s\n' "$@" > "$tmp"
+mv "$tmp" "$HOME/foot-calls/call-$$"
+]])
         stub("kaze-shell", [[
 if [ "$1" = "dmenu" ]; then
     cat > "$HOME/proj-dmenu"
@@ -713,17 +727,26 @@ fi
         assert(os.execute(run("kaze-project", "--split")))
         assert_contains(assert(fs.read_file(tmp2 .. "/proj-dmenu")), "~/Projects/demo\n")
         assert_contains(assert(fs.read_file(tmp2 .. "/zoxide-calls")), "add -- " .. tmp2 .. "/Projects/demo\n")
-        local fcalls
+        local demo_dir = tmp2 .. "/Projects/demo"
+        local has_nvim, has_shell = false, false
         for _ = 1, 40 do
-            local raw = fs.read_file(tmp2 .. "/foot-calls")
-            if raw and raw:find("-e\nnvim\n.\n", 1, true) and raw:find("-N\n-D\n" .. tmp2 .. "/Projects/demo\n", 1, true) then
-                fcalls = raw
+            local listing = fs.capture("find " .. q(tmp2 .. "/foot-calls") .. " -maxdepth 1 -type f -name 'call-*' 2>/dev/null | sort") or ""
+            has_nvim, has_shell = false, false
+            for path in listing:gmatch("[^\r\n]+") do
+                local raw = fs.read_file(path) or ""
+                if raw:find("-N\n-D\n" .. demo_dir .. "\n-e\nnvim\n.\n", 1, true) then
+                    has_nvim = true
+                elseif raw:find("-N\n-D\n" .. demo_dir .. "\n", 1, true) and not raw:find("-e\n", 1, true) then
+                    has_shell = true
+                end
+            end
+            if has_nvim and has_shell then
                 break
             end
             os.execute("sleep 0.02")
         end
-        assert_true(fcalls ~= nil, "kaze-project --split must spawn both nvim and shell footclient windows")
-        assert_contains(fcalls, "-D\n" .. tmp2 .. "/Projects/demo\n-e\nnvim\n.\n")
+        assert_true(has_nvim, "kaze-project --split must spawn an nvim footclient window")
+        assert_true(has_shell, "kaze-project --split must spawn a plain shell footclient window")
 
         local ok_bad, _, code_bad = os.execute(run("kaze-project", "--mode=bogus") .. " 2>/dev/null")
         assert_true(not ok_bad and code_bad == 2)

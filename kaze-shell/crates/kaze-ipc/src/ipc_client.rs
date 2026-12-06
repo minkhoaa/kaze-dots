@@ -2,6 +2,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,15 +32,47 @@ pub enum IpcClientError {
     InvalidUtf8,
 }
 
+pub fn sanitize_wayland_display(display: &str) -> String {
+    let cleaned: String = display
+        .trim_start_matches(['/', '\\'])
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "wayland-0".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+pub fn runtime_dir_or_uid_fallback() -> PathBuf {
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(runtime);
+    }
+    let uid = unsafe { libc::geteuid() };
+    let dir = PathBuf::from(format!("/tmp/kaze-runtime-{uid}"));
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_dir() && meta.uid() == uid {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    dir
+}
+
 pub fn resolve_socket_path() -> Option<PathBuf> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
+    let runtime = runtime_dir_or_uid_fallback();
     let display = std::env::var_os("WAYLAND_DISPLAY")
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "wayland-0".into());
-    let mut name = std::ffi::OsString::from("kaze-");
-    name.push(display);
-    name.push(".sock");
-    Some(PathBuf::from(runtime).join(name))
+        .map(|v| sanitize_wayland_display(&v.to_string_lossy()))
+        .unwrap_or_else(|| "wayland-0".to_owned());
+    Some(runtime.join(format!("kaze-{display}.sock")))
 }
 
 fn build_sockaddr_un(path: &Path) -> Result<libc::sockaddr_un, IpcClientError> {
@@ -114,12 +147,22 @@ pub struct IpcClient;
 
 impl IpcClient {
     pub fn send(command: &str) -> i32 {
+        Self::send_with_timeout(command, DEFAULT_IPC_TIMEOUT)
+    }
+
+    pub fn send_with_timeout(command: &str, timeout: Duration) -> i32 {
         let Some(path) = resolve_socket_path() else {
             eprintln!("error: XDG_RUNTIME_DIR is not set");
             return 1;
         };
-        match Self::send_to(&path, command, DEFAULT_IPC_TIMEOUT) {
+        match Self::send_to(&path, command, timeout) {
             Ok(response) => {
+                let allows_empty =
+                    matches!(command.split_whitespace().next(), Some("clipboard-text"));
+                if response.is_empty() && !allows_empty {
+                    eprintln!("error: empty IPC response");
+                    return 1;
+                }
                 let _ = io::stdout().write_all(response.as_bytes());
                 let _ = io::stdout().flush();
                 i32::from(response_indicates_error(&response))
@@ -264,5 +307,17 @@ mod tests {
         assert!(response_indicates_error("{\"status\":\"error\"}\n"));
         assert!(!response_indicates_error("{\"ok\":true,\"result\":{}}\n"));
         assert!(!response_indicates_error("ok\n"));
+    }
+
+    #[test]
+    fn sanitizes_wayland_display_paths() {
+        assert_eq!(sanitize_wayland_display("wayland-0"), "wayland-0");
+        assert_eq!(
+            sanitize_wayland_display("/tmp/nested/wayland-0"),
+            "tmp_nested_wayland-0"
+        );
+        assert_eq!(sanitize_wayland_display("a\\b/c"), "a_b_c");
+        assert_eq!(sanitize_wayland_display("///"), "wayland-0");
+        assert_eq!(sanitize_wayland_display(""), "wayland-0");
     }
 }

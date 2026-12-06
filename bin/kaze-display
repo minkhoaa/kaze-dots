@@ -724,7 +724,7 @@ local function hide_bar_on(state, monitor_name)
     if not cmd_exists("kaze-shell") then
         return
     end
-    os.execute("kaze-shell msg bar-hide " .. fs.shell_quote(monitor_name) .. " >/dev/null 2>&1 || true")
+    os.execute("kaze-shell msg bar-hide default " .. fs.shell_quote(monitor_name) .. " >/dev/null 2>&1 || true")
     state.bar_hidden_monitors = type(state.bar_hidden_monitors) == "table" and state.bar_hidden_monitors or {}
     for _, m in ipairs(state.bar_hidden_monitors) do
         if m == monitor_name then
@@ -738,7 +738,7 @@ local function restore_bars(state)
     if type(state.bar_hidden_monitors) == "table" and cmd_exists("kaze-shell") then
         for _, m in ipairs(state.bar_hidden_monitors) do
             if type(m) == "string" and m ~= "" then
-                os.execute("kaze-shell msg bar-show " .. fs.shell_quote(m) .. " >/dev/null 2>&1 || true")
+                os.execute("kaze-shell msg bar-show default " .. fs.shell_quote(m) .. " >/dev/null 2>&1 || true")
             end
         end
     end
@@ -749,7 +749,7 @@ local function has_lock_layer(tbl)
     if type(tbl) ~= "table" then return false end
     if type(tbl.namespace) == "string" then
         local ns = tbl.namespace:lower()
-        if ns == "lockscreen" or ns == "kaze-lock" or ns:find("hyprlock") then
+        if ns == "lockscreen" or ns == "kaze-lock" or ns == "kaze-lockscreen" or ns:find("hyprlock") then
             return true
         end
     end
@@ -1092,15 +1092,16 @@ if confirm_external then
     os.exit(0)
 end
 
--- Fast read-only hotplug filter before touching any lock or UI
-if cmd == "--hotplug" and not pick_only then
+if cmd == "--hotplug" and not pick_only and os.getenv("KAZE_DISPLAY_LOCKED") ~= "1" then
     local cfg = hypr_user.load()
     local ignore = display.should_ignore_hotplug(sub_arg, {
         locked = is_screen_locked(),
         enabled = cfg.display_hotplug_menu ~= false,
     })
+    local hotplug_monitors = nil
     if not ignore then
-        local plugged = find_monitor_by_name(get_monitors(), sub_arg)
+        hotplug_monitors = get_monitors()
+        local plugged = find_monitor_by_name(hotplug_monitors, sub_arg)
         if plugged and display.is_virtual_monitor(sub_arg, plugged) then
             ignore = true
         end
@@ -1108,9 +1109,14 @@ if cmd == "--hotplug" and not pick_only then
     if ignore then
         os.exit(0)
     end
-    target_override = sub_arg
-    cmd = "--menu"
-    sub_arg = nil
+    local profiles = load_edid_profiles()
+    local sig = display.edid_signature(hotplug_monitors)
+    local saved = sig ~= "" and profiles[sig] or nil
+    if not (type(saved) == "table" and type(saved.mode) == "string" and saved.mode ~= "" and saved.mode ~= "external") then
+        target_override = sub_arg
+        cmd = "--menu"
+        sub_arg = nil
+    end
 end
 
 -- Split lock phase 1: interactive dmenu picking runs under display-menu.lock (flock -n),
@@ -1495,7 +1501,7 @@ if cmd == "--lid-closed" then
         os.exit(0)
     elseif plan.action == "clamshell" then
         for _, mv in ipairs(plan.move_workspaces or {}) do
-            hypr_dispatch(string.format("moveworkspacetomonitor %s %s", tostring(mv.workspace), tostring(mv.target_monitor)))
+            hypr_eval(string.format("hl.dispatch(hl.dsp.workspace.move({ workspace = %q, monitor = %q }))", tostring(mv.workspace), tostring(mv.target_monitor)))
         end
         for _, expr in ipairs(plan.eval_cmds or {}) do
             hypr_eval(expr)

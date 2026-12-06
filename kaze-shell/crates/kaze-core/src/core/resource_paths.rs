@@ -159,11 +159,23 @@ fn is_library_root(root: &Path) -> bool {
     !root.as_os_str().is_empty() && root.is_dir()
 }
 
+fn user_data_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/share"))
+        })
+}
+
 fn application_candidates(
     exe_dir: Option<&Path>,
     prefix: &Path,
     datadir: &Path,
     name: &str,
+    data_home: Option<&Path>,
 ) -> (Vec<PathBuf>, PathBuf) {
     let mut candidates = Vec::new();
     let installed = prefix.join(datadir).join(name).join("assets");
@@ -183,6 +195,10 @@ fn application_candidates(
         );
     }
     append_unique(&mut candidates, installed.clone());
+    if let Some(home) = data_home.filter(|path| !path.as_os_str().is_empty()) {
+        append_unique(&mut candidates, home.join(name));
+    }
+    append_unique(&mut candidates, Path::new("/usr/share").join(name));
     (candidates, installed)
 }
 
@@ -200,6 +216,7 @@ fn resolve_assets_root() -> PathBuf {
         Path::new(PREFIX),
         Path::new(DATADIR),
         &application_identity().name,
+        user_data_home().as_deref(),
     );
     if let Some(root) = candidates
         .into_iter()
@@ -249,6 +266,7 @@ mod tests {
             Path::new("/usr"),
             Path::new("share"),
             "app",
+            Some(Path::new("/home/user/.local/share")),
         );
         assert_eq!(
             candidates,
@@ -256,13 +274,19 @@ mod tests {
                 "/build/bin/assets",
                 "/build/assets",
                 "/build/share/app/assets",
-                "/usr/share/app/assets"
+                "/usr/share/app/assets",
+                "/home/user/.local/share/app",
+                "/usr/share/app",
             ]
             .map(PathBuf::from)
         );
         assert_eq!(fallback, Path::new("/usr/share/app/assets"));
-        let (_, fallback) =
-            application_candidates(None, Path::new("/usr"), Path::new("/data"), "app");
+        let (candidates, fallback) =
+            application_candidates(None, Path::new("/usr"), Path::new("/data"), "app", None);
+        assert_eq!(
+            candidates,
+            ["/data/app/assets", "/usr/share/app"].map(PathBuf::from)
+        );
         assert_eq!(fallback, Path::new("/data/app/assets"));
     }
 }

@@ -96,7 +96,7 @@ function M.build(cfg)
             display = "Super + /",
             desc = "Search Hyprland keyboard shortcuts",
             kind = "exec",
-            cmd = "kaze-keys",
+            cmd = "kaze-shell msg panel-toggle keybinds",
         },
         {
             group = "Launchers",

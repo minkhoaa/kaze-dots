@@ -58,18 +58,19 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "msg" => run_msg_args(&args[1..]),
-        "capture" => {
-            let mode = args.get(1).map(String::as_str).unwrap_or("region");
-            let mapped = match mode {
-                "full" | "fullscreen" => "screenshot-fullscreen",
-                "window" => "screenshot-window",
-                "annotate" => "screenshot-annotate",
-                _ => "screenshot-region",
-            };
-            let argv = ["kaze-shell", "msg", mapped];
+        "inspect" => {
+            let argv = ["kaze-shell", "msg", "status"];
             exit_from_i32(kaze_ipc::cli::run_cli(&argv))
         }
-        "doctor" => run_doctor(),
+        "capture" => {
+            let mapped = map_capture_args(&args[1..]);
+            let mut argv = Vec::with_capacity(mapped.len() + 2);
+            argv.push("kaze-shell");
+            argv.push("msg");
+            argv.extend(mapped.iter().map(String::as_str));
+            exit_from_i32(kaze_ipc::cli::run_cli(&argv))
+        }
+        "doctor" => run_doctor(&args[1..]),
         "greeter" => match crate::greeter_runtime::run_greeter(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => error(&message),
@@ -92,7 +93,8 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
                 }
             },
         ),
-        "plugins" | "plugin" => run_plugins(&args[1..]),
+        "plugins" => run_plugins(&args[1..]),
+        "plugin" => run_plugin_cli(&args[1..]),
         "daemon" | "--daemon" | "--daemonize" | "-d" => ExitCode::SUCCESS,
         unknown if unknown.starts_with('-') => {
             eprintln!("error: unknown option: {unknown}");
@@ -106,13 +108,8 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_msg_args(msg_args: &[String]) -> ExitCode {
-    let Some(first) = msg_args.first().map(String::as_str) else {
-        let argv = ["kaze-shell", "msg"];
-        return exit_from_i32(kaze_ipc::cli::run_cli(&argv));
-    };
-    let rest = &msg_args[1..];
-    let mapped: Option<Vec<String>> = match first {
+fn map_msg_alias(first: &str, rest: &[String]) -> Option<Vec<String>> {
+    match first {
         "launcher-toggle" => Some(vec!["panel-toggle".into(), "launcher".into()]),
         "launcher-open" => {
             if rest.first().map(String::as_str) == Some("/wall") {
@@ -131,7 +128,13 @@ fn run_msg_args(msg_args: &[String]) -> ExitCode {
                 Some(out)
             }
         }
-        "launcher-close" => Some(vec!["panel-close".into()]),
+        "launcher-close" => Some(vec!["panel-close".into(), "launcher".into()]),
+        "cc-close" => Some(vec!["panel-close".into(), "control-center".into()]),
+        "cc-open" => {
+            let mut out = vec!["panel-open".into(), "control-center".into()];
+            out.extend(rest.iter().cloned());
+            Some(out)
+        }
         "cc-toggle" => {
             let mut out = vec!["panel-toggle".into(), "control-center".into()];
             out.extend(rest.iter().cloned());
@@ -154,24 +157,50 @@ fn run_msg_args(msg_args: &[String]) -> ExitCode {
             }
             Some(out)
         }
-        "capture" => {
-            let mode = rest.first().map(String::as_str).unwrap_or("region");
-            let cmd = match mode {
-                "full" | "fullscreen" => "screenshot-fullscreen",
-                "window" => "screenshot-window",
-                "annotate" => "screenshot-annotate",
-                _ => "screenshot-region",
-            };
-            Some(vec![cmd.into()])
-        }
+        "capture" => Some(map_capture_args(rest)),
         "canvas-edit-toggle" => Some(vec!["desktop-widgets-toggle-edit".into()]),
-        "display-status" | "island-activity" | "island-clear" | "layout-next" | "island-toggle" => {
-            println!("ok");
-            return ExitCode::SUCCESS;
-        }
         _ => None,
+    }
+}
+
+fn run_msg_args(msg_args: &[String]) -> ExitCode {
+    let Some(first) = msg_args.first().map(String::as_str) else {
+        let argv = ["kaze-shell", "msg"];
+        return exit_from_i32(kaze_ipc::cli::run_cli(&argv));
     };
+    let rest = &msg_args[1..];
+    if first == "ping" {
+        let Some(path) = kaze_ipc::resolve_socket_path() else {
+            return error("XDG_RUNTIME_DIR is not set");
+        };
+        return match kaze_ipc::IpcClient::send_to(&path, "status", kaze_ipc::DEFAULT_IPC_TIMEOUT) {
+            Ok(resp)
+                if !resp.trim().is_empty()
+                    && !kaze_ipc::ipc_client::response_indicates_error(&resp) =>
+            {
+                println!("pong");
+                ExitCode::SUCCESS
+            }
+            Ok(resp) if resp.trim().is_empty() => error("empty IPC response"),
+            Ok(resp) => {
+                let trimmed = resp.trim();
+                let cleaned = trimmed.strip_prefix("error:").map_or(trimmed, str::trim);
+                error(cleaned)
+            }
+            Err(err) => error(&err.to_string()),
+        };
+    }
+    let wants_help = rest
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"));
+    let mapped = map_msg_alias(first, rest);
     if let Some(mapped) = mapped {
+        if wants_help {
+            if let Some(cmd_name) = mapped.first() {
+                let argv = ["kaze-shell", "msg", cmd_name.as_str(), "--help"];
+                return exit_from_i32(kaze_ipc::cli::run_cli(&argv));
+            }
+        }
         let mut argv = Vec::with_capacity(mapped.len() + 2);
         argv.push("kaze-shell");
         argv.push("msg");
@@ -186,10 +215,107 @@ fn run_msg_args(msg_args: &[String]) -> ExitCode {
     }
 }
 
-fn run_doctor() -> ExitCode {
+fn map_capture_args(rest: &[String]) -> Vec<String> {
+    let Some((first, tail)) = rest.split_first() else {
+        return vec!["screenshot-region".into()];
+    };
+    match first.as_str() {
+        "full" | "fullscreen" | "output" => {
+            let mut out = Vec::with_capacity(tail.len() + 1);
+            out.push("screenshot-fullscreen".into());
+            out.extend(tail.iter().cloned());
+            out
+        }
+        "window" => {
+            let mut out = Vec::with_capacity(tail.len() + 1);
+            out.push("screenshot-window".into());
+            out.extend(tail.iter().cloned());
+            out
+        }
+        "region" => {
+            let mut out = Vec::with_capacity(tail.len() + 1);
+            out.push("screenshot-region".into());
+            out.extend(tail.iter().cloned());
+            out
+        }
+        "annotate" | "--annotate" => {
+            let mut has_file = false;
+            let mut idx = 0;
+            while idx < tail.len() {
+                let arg = tail[idx].as_str();
+                if matches!(
+                    arg,
+                    "--directory"
+                        | "--format"
+                        | "--quality"
+                        | "--filename"
+                        | "--filename-pattern"
+                        | "--save-only"
+                        | "--delay"
+                        | "--pipe-command"
+                        | "--output"
+                        | "--target"
+                        | "-d"
+                        | "-f"
+                        | "-q"
+                        | "-o"
+                ) {
+                    idx += 2;
+                    continue;
+                }
+                if !arg.starts_with('-') {
+                    has_file = true;
+                    break;
+                }
+                idx += 1;
+            }
+            let mut out = Vec::with_capacity(tail.len() + 1);
+            out.push(if has_file {
+                "annotate".into()
+            } else {
+                "screenshot-annotate".into()
+            });
+            out.extend(tail.iter().cloned());
+            out
+        }
+        other if other.starts_with("--annotate=") => {
+            let path = &other["--annotate=".len()..];
+            let mut out = Vec::with_capacity(tail.len() + 2);
+            if path.is_empty() {
+                out.push("screenshot-annotate".into());
+            } else {
+                out.push("annotate".into());
+                out.push(path.to_owned());
+            }
+            out.extend(tail.iter().cloned());
+            out
+        }
+        _ => {
+            let mut out = Vec::with_capacity(rest.len() + 1);
+            out.push("screenshot-region".into());
+            out.extend(rest.iter().cloned());
+            out
+        }
+    }
+}
+
+fn run_doctor(args: &[String]) -> ExitCode {
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("Usage: kaze-shell doctor [--offline]");
+                return ExitCode::SUCCESS;
+            }
+            "--offline" => {}
+            other => return error(&format!("unknown doctor argument: {other}")),
+        }
+    }
     let paths = kaze_config::config_service::ConfigPaths::from_environment();
-    match kaze_config::ConfigService::new(paths) {
-        Ok(_) => {
+    match kaze_config::ConfigService::with_watch(paths, false) {
+        Ok(service) => {
+            if let Some(problem) = service.problem() {
+                return error(&problem.message);
+            }
             println!("kaze-shell doctor: ok");
             ExitCode::SUCCESS
         }
@@ -203,12 +329,15 @@ fn run_greeter_sync(args: &[String]) -> ExitCode {
     while idx < args.len() {
         let arg = args[idx].as_str();
         if arg == "--target" || arg == "-t" {
-            let Some(val) = args.get(idx + 1) else {
+            let Some(val) = args.get(idx + 1).filter(|v| !v.trim().is_empty()) else {
                 return error("greeter-sync requires a path after --target");
             };
             target = PathBuf::from(val);
             idx += 2;
         } else if let Some(val) = arg.strip_prefix("--target=") {
+            if val.trim().is_empty() {
+                return error("greeter-sync requires a path after --target=");
+            }
             target = PathBuf::from(val);
             idx += 1;
         } else if arg == "-h" || arg == "--help" {
@@ -283,13 +412,12 @@ pub fn sync_greeter_to(target: &std::path::Path) -> Result<PathBuf, String> {
                 .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
                 .unwrap_or("img");
             let dest = target.join(format!("wallpaper.{ext}"));
-            if std::fs::copy(&raw_wallpaper, &dest).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644));
+            if let Ok(bytes) = std::fs::read(&raw_wallpaper) {
+                if write_public_file_atomic(&dest, &bytes).is_ok() {
+                    dest.to_string_lossy().into_owned()
+                } else {
+                    raw_wallpaper
                 }
-                dest.to_string_lossy().into_owned()
             } else {
                 raw_wallpaper
             }
@@ -297,18 +425,68 @@ pub fn sync_greeter_to(target: &std::path::Path) -> Result<PathBuf, String> {
             raw_wallpaper
         };
     let out_path = target.join("greeter.toml");
-    let body = format!(
-        "[theme]\nmode = {:?}\nbuiltin = {:?}\n\n[wallpaper]\npath = {:?}\n",
-        theme_mode, theme_builtin, staged_wallpaper
-    );
-    std::fs::write(&out_path, body)
+    let mut theme_table = toml::Table::new();
+    theme_table.insert("mode".to_owned(), toml::Value::String(theme_mode));
+    theme_table.insert("builtin".to_owned(), toml::Value::String(theme_builtin));
+    let mut wp_table = toml::Table::new();
+    wp_table.insert("path".to_owned(), toml::Value::String(staged_wallpaper));
+    let mut root = toml::Table::new();
+    root.insert("theme".to_owned(), toml::Value::Table(theme_table));
+    root.insert("wallpaper".to_owned(), toml::Value::Table(wp_table));
+    let body = toml::to_string(&root)
+        .map_err(|err| format!("failed to serialize greeter config: {err}"))?;
+    write_public_file_atomic(&out_path, body.as_bytes())
         .map_err(|err| format!("failed to write {}: {err}", out_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o644));
-    }
     Ok(out_path)
+}
+
+fn write_public_file_atomic(dest: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static GREETER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("greeter");
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..16 {
+        let seq = GREETER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{name}.kaze-tmp-{pid}-{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                drop(file);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+                }
+                if let Err(err) = std::fs::rename(&tmp, dest) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "tmp")))
 }
 
 fn run_config(args: &[String]) -> ExitCode {
@@ -516,6 +694,27 @@ fn run_firefox(args: &[String]) -> ExitCode {
     ))
 }
 
+fn run_plugin_cli(args: &[String]) -> ExitCode {
+    let Some(first) = args.first().map(String::as_str) else {
+        return run_plugins(args);
+    };
+    match first {
+        "-h" | "--help" | "lint" => run_plugins(args),
+        "list" | "enable" | "disable" | "reload" | "update" | "source" => {
+            let mut msg = Vec::with_capacity(args.len() + 1);
+            msg.push("plugins".to_owned());
+            msg.extend(args.iter().cloned());
+            run_msg_args(&msg)
+        }
+        _ => {
+            let mut msg = Vec::with_capacity(args.len() + 1);
+            msg.push("plugin".to_owned());
+            msg.extend(args.iter().cloned());
+            run_msg_args(&msg)
+        }
+    }
+}
+
 fn run_plugins(args: &[String]) -> ExitCode {
     let print_help = || -> ExitCode {
         let root = kaze_cli::schema_root::root_command();
@@ -534,6 +733,15 @@ fn run_plugins(args: &[String]) -> ExitCode {
     };
     if args.is_empty() || matches!(args, [flag] if flag == "-h" || flag == "--help") {
         return print_help();
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("list" | "enable" | "disable" | "reload" | "update" | "source")
+    ) {
+        let mut msg = Vec::with_capacity(args.len() + 1);
+        msg.push("plugins".to_owned());
+        msg.extend(args.iter().cloned());
+        return run_msg_args(&msg);
     }
     let slice = match args.first().map(String::as_str) {
         Some("lint") => {
@@ -574,6 +782,37 @@ fn run_plugins(args: &[String]) -> ExitCode {
             report.manifest_path.display(),
             if report.ok() { "ok" } else { "failed" }
         );
+        if let Some(err) = &report.error {
+            eprintln!("  error: {err}");
+        }
+        for finding in &report.findings {
+            let level = if finding.is_error() {
+                "error"
+            } else {
+                "warning"
+            };
+            let loc = if finding.file.as_os_str().is_empty() {
+                report.manifest_path.display().to_string()
+            } else if finding.line > 0 {
+                format!("{}:{}", finding.file.display(), finding.line)
+            } else {
+                finding.file.display().to_string()
+            };
+            let kind = match finding.kind {
+                kaze_scripting::plugin_lint::FindingKind::ReadUndeclared => "undeclared-read",
+                kaze_scripting::plugin_lint::FindingKind::ObsoleteConfigAccessor => {
+                    "obsolete-accessor"
+                }
+                kaze_scripting::plugin_lint::FindingKind::DeclaredUnread => "declared-unread",
+                kaze_scripting::plugin_lint::FindingKind::MissingEntryFile => "missing-entry-file",
+                kaze_scripting::plugin_lint::FindingKind::ManifestProblem => "manifest-problem",
+            };
+            if let Some(suggestion) = &finding.suggestion {
+                eprintln!("  {level} [{kind}] {loc}: {} ({suggestion})", finding.key);
+            } else {
+                eprintln!("  {level} [{kind}] {loc}: {}", finding.key);
+            }
+        }
     }
     ExitCode::from(u8::from(failed))
 }
@@ -591,4 +830,51 @@ fn exit_from_i32(code: i32) -> ExitCode {
 fn error(message: &str) -> ExitCode {
     eprintln!("error: {message}");
     ExitCode::from(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{map_capture_args, map_msg_alias, run_cli_args};
+    use std::process::ExitCode;
+
+    #[test]
+    fn maps_panel_and_session_compat_aliases() {
+        assert_eq!(
+            map_msg_alias("cc-open", &[]),
+            Some(vec!["panel-open".into(), "control-center".into()])
+        );
+        assert_eq!(
+            map_msg_alias("cc-close", &[]),
+            Some(vec!["panel-close".into(), "control-center".into()])
+        );
+        assert_eq!(
+            map_msg_alias("lock", &[]),
+            Some(vec!["session".into(), "lock".into()])
+        );
+        assert_eq!(map_msg_alias("status", &[]), None);
+        assert_eq!(
+            map_capture_args(&["region".into(), "--geom-only".into()]),
+            vec!["screenshot-region", "--geom-only"]
+        );
+        assert_eq!(
+            map_capture_args(&["--annotate".into(), "/tmp/foo.png".into()]),
+            vec!["annotate", "/tmp/foo.png"]
+        );
+        assert_eq!(
+            map_capture_args(&["full".into(), "--save-only".into(), "/tmp/out.png".into()]),
+            vec!["screenshot-fullscreen", "--save-only", "/tmp/out.png"]
+        );
+        assert_eq!(
+            run_cli_args(&["doctor".into(), "--help".into()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_cli_args(&["doctor".into(), "--bogus".into()]),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            run_cli_args(&["greeter-sync".into(), "--target=".into()]),
+            ExitCode::from(2)
+        );
+    }
 }

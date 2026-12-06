@@ -9,7 +9,7 @@
 - Test sampler classification and thresholds with [synthetic process data](vm/test_idle_sampler.py).
   A passing sampler unit test is not an idle measurement.
 - Run `python3 -B tests/check_kds_chrome.py` for the [KDS chrome guard](check_kds_chrome.py).
-  Keep exceptions scoped by function and count for source imagery, asset decoding and data colors.
+  It enforces zero forbidden Noctalia/Tabler paths or references, `SURFACE_SHADOW_BLUR = 0.0`, plain ASCII, and zero comments in `kaze-shell/crates/**/*.rs`.
 
 ## Arch KVM: guest only
 
@@ -23,15 +23,10 @@
 - Let `wait_session` establish readiness. Run the [T0 sampler](vm/idle_sampler.py) on cold idle **before** interactive probes.
   Check PSS, CPU, context switches and early portals (processes **and** boot journal); never activate a portal to test for it.
 - `--samples 0` skips the cold resource sample, not the functional checks. Don't report T0 budgets from that run.
-- The default verifier runs the Hyprland stress/lock regression. It uses QMP and a throwaway
-  PAM password on the overlay's `bench` account to unlock the surviving lock worker.
-  `--screenshot PATH` exports preset, Island and Dock shots and the overlay gallery from Gates 5–8.
-  After `cargo build -p kaze-ui --release --example kds_gallery --frozen`, add `--kds-gallery`
-  to capture the standalone control gallery in four presets, two theme modes and four output scales.
+- The default verifier runs Gates 1–7: cold T0, diagnostics/GPU active check, 20x CC + 10x Launcher animation zero-idle check, wallpaper/toast/OSD/DND/dock/`kaze-share`, panel/settings/restart smoke, GPU/SHM hot-reload + malformed config + 10x hotplug/5x reload stress, and in-process `ext_session_lock_v1` QMP unlock (using a throwaway PAM password on the overlay's `bench` account with `kaze-pam-helper` staged by `common.sh`) plus 10x overlay reclamation.
+  `--screenshot PATH` exports desktop, Control Center, Launcher and Dock shots after Gate 7.
   Gate 4 checks the standalone notification and OSD bounds on the 1920x1080 guest output.
-  Gallery fixtures use English. The dmenu probe exercises app-supplied Unicode, and the Launcher probe
-  checks that the removed emoji provider returns no results.
-  Hotplug PSS compares retained memory after wallpaper decoding and animations drain. Missed CPU or PSS
+  Hotplug PSS compares retained memory after warmup, wallpaper decoding and animations drain. Missed CPU or PSS
   limits still fail the run; the verifier reports the values and continues independent probes.
   Run the stage-specific probes separately so they start in a clean guest session.
 - Run `tests/vm/verify-kaze-shell.sh --stage 5L --screenshot PATH` for the cold
@@ -42,17 +37,18 @@
 - `--stage 5N --screenshot PATH` runs [plugin fault isolation and mock greetd](vm/stage_5n.py)
   inside the overlay, drives the real greeter via QMP, and inspects the exported public assets.
 - `--stage 5O --screenshot PATH` runs [compositor probes](vm/stage_5o.py) on Hyprland and
-  nested Niri/Sway/Labwc/Mango; it also exercises the shared Scroll path, mock Umbriel IPC
-  and [mock dwl tag activation](vm/dwl_fixture.py). The preview probe keeps the colored window off-center
-  to rule out bleed-through and checks for the source color with and without the Switcher's hover tint.
+  nested Niri/Sway/Labwc/Mango plus the shared Scroll path (verifying compositor detection
+  and Control Center panel opens without Setup Wizard hijack). The preview probe keeps the
+  colored window off-center to rule out bleed-through, checks for exported preview pixels
+  inside the Switcher card, and verifies bounded PSS and `memfd` cleanup.
 - Repeat the cold gate with `--wallpaper` for the 80 MiB shell limit. It stages a 1920×1080
-  image plus one enabled test plugin before boot; check residency only after the cold sample.
+  wallpaper fixture into `[wallpaper.default]` before boot and checks `kaze-wallpaper` surface
+  residency only after the cold sample (default `config.toml` also enables wallpaper and uses the 80 MiB limit).
 
 ## Fast UI dev loop (not for T0 budgets)
 
 | Tier | Command | Purpose |
 | --- | --- | --- |
-| CPU PNGs | `(cd kaze-shell && cargo run --release -p kaze-cli --example ui_snap --frozen)` | Render all `SurfaceSpec` fixtures to `/tmp/kaze-snap` (0 VM) |
 | Nested | `scripts/dev-nested.sh [--headless]` | Isolated nested Hyprland for live blur, springs & `grim` |
 | Warm VM | `scripts/dev-vm-warm.sh up\|push\|msg\|shot\|down` | Keep 1 disposable CoW overlay warm for ~2s binary pushes |
 

@@ -175,6 +175,7 @@ fn ipc_formats_distinguish_json_status_and_plain_text_getters() -> Result<(), Bo
             nightlight_forced: false,
             nightlight_kelvin: Some(4200),
             resolved_theme_mode: "light".to_owned(),
+            ..UiStatusSnapshot::default()
         },
     });
     let ui_dyn: Arc<dyn UiSurfaceHost> = ui;
@@ -354,10 +355,10 @@ fn solid_color_wallpaper_survives_reload_and_expired_notifications_evict(
     assert!(specs.iter().any(|(s, _)| s.id == "kaze-wallpaper"));
 
     std::fs::write(cfg_dir.join("config.toml"), "[theme\nmode = 'dark'\n")?;
-    assert_eq!(
-        services.config.handle_ipc("config-reload", ""),
-        Some("ok\n".to_owned())
-    );
+    assert!(services
+        .config
+        .handle_ipc("config-reload", "")
+        .is_some_and(|reply| reply.starts_with("error: ")));
     assert!(services.config.problem().is_some());
 
     std::fs::write(cfg_dir.join("config.toml"), "[theme]\nmode = 'dark'\n")?;

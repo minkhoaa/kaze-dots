@@ -163,6 +163,11 @@ while i <= #arg do
     i = i + 1
 end
 
+if CURRENT_UID == 0 and opts.test_root then
+    io.stderr:write("kaze-tune: --test-root is forbidden when running as root\n")
+    os.exit(2)
+end
+
 local function trim(s)
     if type(s) ~= "string" then return nil end
     return s:match("^%s*(.-)%s*$")
@@ -473,6 +478,78 @@ local function remove_dropin_file(dest)
     return true, true
 end
 
+local function validate_modules_text(text)
+    if type(text) ~= "string" or text == "" then
+        return false, "empty modules-load content"
+    end
+    if text:find("[%z\r]") then
+        return false, "control characters not allowed"
+    end
+    local count = 0
+    for line in text:gmatch("[^\n]+") do
+        if not line:match("^[A-Za-z0-9][A-Za-z0-9_%-]*$") then
+            return false, "invalid module line: " .. line
+        end
+        count = count + 1
+    end
+    if count == 0 then
+        return false, "no module entries"
+    end
+    return true
+end
+
+local function validate_nm_wifi_text(text)
+    if type(text) ~= "string" or text == "" then
+        return false, "empty NetworkManager wifi content"
+    end
+    if text:find("[%z\r]") then
+        return false, "control characters not allowed"
+    end
+    local seen_header = false
+    local seen_key = false
+    for line in text:gmatch("[^\n]+") do
+        if line == "[connection]" then
+            if seen_header then
+                return false, "duplicate [connection] section"
+            end
+            seen_header = true
+        elseif seen_header and line:match("^wifi%.powersave%s*=%s*[0-3]$") then
+            if seen_key then
+                return false, "duplicate wifi.powersave key"
+            end
+            seen_key = true
+        else
+            return false, "invalid NetworkManager wifi line: " .. line
+        end
+    end
+    if not seen_header or not seen_key then
+        return false, "incomplete NetworkManager wifi config"
+    end
+    return true
+end
+
+local function validate_udev_io_text(text)
+    if type(text) ~= "string" or text == "" then
+        return false, "empty udev rules content"
+    end
+    if text:find("[%z\r]") then
+        return false, "control characters not allowed"
+    end
+    local count = 0
+    for line in text:gmatch("[^\n]+") do
+        local ok_rot = line:match('^ACTION=="add|change", KERNEL=="[A-Za-z0-9_%[%]%-|]+", ATTR{queue/rotational}=="[01]", ATTR{queue/scheduler}="[a-z][a-z0-9%-]*"$')
+        local ok_plain = line:match('^ACTION=="add|change", KERNEL=="[A-Za-z0-9_%[%]%-|]+", ATTR{queue/scheduler}="[a-z][a-z0-9%-]*"$')
+        if not ok_rot and not ok_plain then
+            return false, "invalid udev rule line: " .. line
+        end
+        count = count + 1
+    end
+    if count == 0 then
+        return false, "no udev rule entries"
+    end
+    return true
+end
+
 local function commit_plan_local(plan, root_prefix)
     local is_real_root = (root_prefix == nil or root_prefix == "")
     local written = {}
@@ -481,6 +558,9 @@ local function commit_plan_local(plan, root_prefix)
     local udev_changed = false
 
     for _, f in ipairs(plan.files or {}) do
+        if type(f) ~= "table" or type(f.rel_path) ~= "string" or type(f.content) ~= "string" then
+            return false, "malformed file entry in plan"
+        end
         local dest = prefixed(root_prefix, f.rel_path)
         if not tune.is_allowed_tune_path(dest, root_prefix) then
             return false, "path outside allowlist: " .. tostring(dest)
@@ -490,6 +570,23 @@ local function commit_plan_local(plan, root_prefix)
             if not vok then
                 return false, "invalid sysctl payload: " .. tostring(verr)
             end
+        elseif f.rel_path == tune.MODULES_REL then
+            local vok, verr = validate_modules_text(f.content)
+            if not vok then
+                return false, "invalid modules-load payload: " .. tostring(verr)
+            end
+        elseif f.rel_path == tune.NM_WIFI_REL then
+            local vok, verr = validate_nm_wifi_text(f.content)
+            if not vok then
+                return false, "invalid NetworkManager wifi payload: " .. tostring(verr)
+            end
+        elseif f.rel_path == tune.UDEV_IO_REL then
+            local vok, verr = validate_udev_io_text(f.content)
+            if not vok then
+                return false, "invalid udev rules payload: " .. tostring(verr)
+            end
+        else
+            return false, "unsupported drop-in target: " .. tostring(f.rel_path)
         end
     end
 
@@ -626,6 +723,20 @@ if opts.commit_plan then
     if not opts.test_root and CURRENT_UID ~= 0 then
         io.stderr:write("kaze-tune: --commit-plan requires root privileges\n")
         os.exit(1)
+    end
+    local ok_pf = os.execute("test -f " .. q(opts.commit_plan) .. " && test ! -L " .. q(opts.commit_plan))
+    if not (ok_pf == true or ok_pf == 0) then
+        io.stderr:write("kaze-tune: plan file missing or symlink: " .. tostring(opts.commit_plan) .. "\n")
+        os.exit(1)
+    end
+    if CURRENT_UID == 0 then
+        local owner_s = fs.capture("LC_ALL=C stat -c '%u' -- " .. q(opts.commit_plan) .. " 2>/dev/null")
+        local owner = tonumber(owner_s and owner_s:match("%d+"))
+        local sudo_uid = tonumber(os.getenv("SUDO_UID") or "")
+        if owner ~= 0 and (not sudo_uid or owner ~= sudo_uid) then
+            io.stderr:write("kaze-tune: refused plan file not owned by invoking user or root\n")
+            os.exit(1)
+        end
     end
     local raw = fs.read_file(opts.commit_plan)
     if not raw then

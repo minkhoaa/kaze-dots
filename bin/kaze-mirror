@@ -883,11 +883,11 @@ if opts.tui_window then
     local running = check_active_pid_and_clean_stale()
     local addr, is_active = find_existing_mirror_window()
     if addr then
-        local win_arg = "'address:0x" .. addr .. "'"
+        local target = "address:0x" .. addr
         if is_active and not opts.auto_run and not running then
-            os.execute("hyprctl dispatch " .. q("hl.dsp.window.close({ window = " .. win_arg .. " })") .. " >/dev/null 2>&1")
+            os.execute("hyprctl dispatch closewindow " .. q(target) .. " >/dev/null 2>&1")
         else
-            os.execute("hyprctl dispatch " .. q("hl.dsp.focus({ window = " .. win_arg .. " })") .. " >/dev/null 2>&1")
+            os.execute("hyprctl dispatch focuswindow " .. q(target) .. " >/dev/null 2>&1")
         end
         os.exit(0)
     end
@@ -1072,8 +1072,9 @@ local function read_file_head_and_size(path, max_head)
 end
 
 local function fetch_feed(url, ipv4_only)
+    if not mirror.is_safe_https_url(url) then return nil end
     local cmd = string.format(
-        "LC_ALL=C curl -q -fsL %s --proto =https --proto-redir =https --max-redirs 3 --connect-timeout 4 --max-time 10 --max-filesize 2097152 --user-agent %s -- %s 2>/dev/null",
+        "LC_ALL=C curl -q -fs %s --proto =https --connect-timeout 4 --max-time 10 --max-filesize 2097152 --user-agent %s -- %s 2>/dev/null",
         ipv4_only and "-4" or "", q(mirror.USER_AGENT), q(url)
     )
     local out = fs.capture(cmd)
@@ -1146,16 +1147,18 @@ local function fetch_repo_db_and_packages(work_dir, group, shortlist, ipv4_only)
     local got = false
     for i = 1, math.min(3, #shortlist) do
         local url = mirror.expand_db_url(shortlist[i], group.representative_repo, group.base_arch)
-        local ok = os.execute(string.format(
-            "LC_ALL=C curl -q -fsL %s --proto =https --proto-redir =https --max-redirs 3 --connect-timeout 3 --max-time 15 --max-filesize 25165824 --user-agent %s -o %s -- %s 2>/dev/null",
-            ipv4_only and "-4" or "", q(mirror.USER_AGENT), q(db_path), q(url)
-        ))
-        local head, sz = read_file_head_and_size(db_path, 512)
-        if (ok == true or ok == 0) and sz > 1024 and mirror.is_valid_pacman_db_magic(head) then
-            got = true
-            break
+        if mirror.is_safe_https_url(url) then
+            local ok = os.execute(string.format(
+                "LC_ALL=C curl -q -fs %s --proto =https --connect-timeout 3 --max-time 15 --max-filesize 25165824 --user-agent %s -o %s -- %s 2>/dev/null",
+                ipv4_only and "-4" or "", q(mirror.USER_AGENT), q(db_path), q(url)
+            ))
+            local head, sz = read_file_head_and_size(db_path, 512)
+            if (ok == true or ok == 0) and sz > 1024 and mirror.is_valid_pacman_db_magic(head) then
+                got = true
+                break
+            end
+            os.remove(db_path)
         end
-        os.remove(db_path)
     end
     if not got then
         local local_db = resolve_db_path(opts.pacman_conf, opts.test_root) .. "/sync/" .. group.representative_repo .. ".db"
@@ -1181,10 +1184,13 @@ local function probe_warmup_pkg(work_dir, group, tmpl, pkg, limit, ipv4_only)
     local url = pkg
         and mirror.expand_pkg_url(tmpl, group.representative_repo, group.base_arch, pkg.filename)
         or mirror.expand_db_url(tmpl, group.representative_repo, group.base_arch)
+    if not mirror.is_safe_https_url(url) then
+        return nil
+    end
     local actual_limit = pkg and math.min(limit, pkg.csize) or limit
     local fmt = "1\\t" .. mirror.EXTENDED_WRITE_OUT_TEMPLATE
     local cmd = string.format(
-        "LC_ALL=C curl -q -sS -L %s --proto =https --proto-redir =https --max-redirs 3 --connect-timeout 2.5 --max-time 2.5 --speed-time 2 --speed-limit 32768 --user-agent %s --range 0-%d --max-filesize %d -o %s -w %s -- %s 2>/dev/null",
+        "LC_ALL=C curl -q -sS %s --proto =https --connect-timeout 2.5 --max-time 2.5 --speed-time 2 --speed-limit 32768 --user-agent %s --range 0-%d --max-filesize %d -o %s -w %s -- %s 2>/dev/null",
         ipv4_only and "-4" or "", q(mirror.USER_AGENT), actual_limit - 1, actual_limit, q(sample_path), q(fmt), q(url)
     )
     local line = capture_any(cmd):gsub("[\r\n]+$", "")
@@ -1219,8 +1225,11 @@ local function probe_sustained_stream(work_dir, group, tmpl, single_pkgs, max_ti
             range_flag = string.format("--range 0-%d", cap_bytes - 1)
         end
         local write_out = "%output{" .. meta_path .. "}1\\t" .. mirror.EXTENDED_WRITE_OUT_TEMPLATE
+        if not mirror.is_safe_https_url(tgt.url) then
+            return nil
+        end
         local cmd = string.format(
-            "LC_ALL=C curl -q -sS -N -L %s --proto =https --proto-redir =https --max-redirs 3 --connect-timeout 3 --max-time %.1f --speed-time 2 --speed-limit 65536 --user-agent %s %s -o - -w %s -- %s 2>/dev/null",
+            "LC_ALL=C curl -q -sS -N %s --proto =https --connect-timeout 3 --max-time %.1f --speed-time 2 --speed-limit 65536 --user-agent %s %s -o - -w %s -- %s 2>/dev/null",
             ipv4_only and "-4" or "", max_time, q(mirror.USER_AGENT), range_flag, q(write_out), q(tgt.url)
         )
 
@@ -1311,6 +1320,8 @@ local function probe_multi_stream_nx(work_dir, group, tmpl, multi_pkgs, max_time
         local parsed = mirror.parse_probe_line(line)
         if parsed and (parsed.exitcode == 0 or parsed.exitcode == 28)
             and parsed.ssl_verify == 0
+            and (parsed.remote_ip == "" or not mirror.is_private_or_loopback_host(parsed.remote_ip))
+            and (parsed.url_effective == "" or mirror.is_safe_https_url(parsed.url_effective))
             and (parsed.code == 200 or parsed.code == 206)
             and (parsed.content_encoding == "" or parsed.content_encoding == "identity")
             and parsed.size_download > 65536
@@ -1387,18 +1398,24 @@ local function verify_secondary_repos_batch(work_dir, group, candidate_urls, ipv
         -- Fallback GET --range 0-511 for S3/object-storage mirrors blocking HEAD
         for _, tmpl in ipairs(need_range_fallback) do
             local url = mirror.expand_db_url(tmpl, repo, group.base_arch)
-            local fmt = "1\\t" .. mirror.EXTENDED_WRITE_OUT_TEMPLATE
-            local line = capture_any(string.format(
-                "LC_ALL=C curl -q -sS -L %s --proto =https --proto-redir =https --max-redirs 3 --connect-timeout 3 --max-time 5 --user-agent %s --range 0-511 -o /dev/null -w %s -- %s 2>/dev/null",
-                ipv4_only and "-4" or "", q(mirror.USER_AGENT), q(fmt), q(url)
-            )):gsub("[\r\n]+$", "")
-            local parsed = mirror.parse_probe_line(line)
-            if parsed and parsed.exitcode == 0 and parsed.ssl_verify == 0 and (parsed.code == 200 or parsed.code == 206) then
-                local _, tot = mirror.parse_content_range(parsed.content_range)
-                obs[tmpl] = {
-                    total_bytes = tot or parsed.content_length,
-                    modified = mirror.parse_http_date(parsed.last_modified),
-                }
+            if mirror.is_safe_https_url(url) then
+                local fmt = "1\\t" .. mirror.EXTENDED_WRITE_OUT_TEMPLATE
+                local line = capture_any(string.format(
+                    "LC_ALL=C curl -q -sS %s --proto =https --connect-timeout 3 --max-time 5 --user-agent %s --range 0-511 -o /dev/null -w %s -- %s 2>/dev/null",
+                    ipv4_only and "-4" or "", q(mirror.USER_AGENT), q(fmt), q(url)
+                )):gsub("[\r\n]+$", "")
+                local parsed = mirror.parse_probe_line(line)
+                if parsed and parsed.exitcode == 0 and parsed.ssl_verify == 0
+                    and (parsed.remote_ip == "" or not mirror.is_private_or_loopback_host(parsed.remote_ip))
+                    and (parsed.url_effective == "" or mirror.is_safe_https_url(parsed.url_effective))
+                    and (parsed.code == 200 or parsed.code == 206)
+                then
+                    local _, tot = mirror.parse_content_range(parsed.content_range)
+                    obs[tmpl] = {
+                        total_bytes = tot or parsed.content_length,
+                        modified = mirror.parse_http_date(parsed.last_modified),
+                    }
+                end
             end
         end
 

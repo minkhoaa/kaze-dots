@@ -6,7 +6,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{MetadataExt, PermissionsExt},
+            fs::{FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
     },
@@ -49,6 +49,31 @@ pub struct DmenuIpc {
 
 impl DmenuIpc {
     pub fn bind(path: &Path) -> io::Result<Self> {
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            if !metadata.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "dmenu socket path is not a socket",
+                ));
+            }
+            match UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "dmenu socket is already in use",
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    let _ = fs::remove_file(path);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let listener = UnixListener::bind(path)?;
         let setup = (|| {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -237,5 +262,29 @@ impl Drop for DmenuIpc {
         if fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.identity) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bind_unlinks_stale_socket_and_rejects_live_listener_or_regular_file() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("dmenu.sock");
+
+        fs::write(&path, b"keep")?;
+        assert!(DmenuIpc::bind(&path).is_err());
+        assert_eq!(fs::read(&path)?, b"keep");
+        fs::remove_file(&path)?;
+
+        drop(UnixListener::bind(&path)?);
+        assert!(fs::symlink_metadata(&path).is_ok());
+        let listener = DmenuIpc::bind(&path)?;
+        assert!(DmenuIpc::bind(&path).is_err());
+        drop(listener);
+        assert!(!path.exists());
+        Ok(())
     }
 }

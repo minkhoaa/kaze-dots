@@ -74,18 +74,29 @@ impl ShmSlot {
     }
     pub fn render(&mut self, scene: &Scene, scale: f32) -> Result<(), ShmPoolError> {
         let pixels = SoftwareRenderer::new(scale).render_argb8888(scene, None)?;
-        if pixels.len() == self.map.len() {
+        let scene_w = scene
+            .paint_scene
+            .as_ref()
+            .map_or(scene.width, |ps| ps.width);
+        let effective_scale = if scene.paint_scene.is_some() {
+            scale.clamp(0.01, 16.0)
+        } else {
+            scale
+        };
+        let src_w = ((scene_w as f32) * effective_scale)
+            .ceil()
+            .clamp(1.0, 16384.0) as usize;
+        let dst_w = self.width as usize;
+        let dst_h = self.height as usize;
+        if src_w == dst_w && pixels.len() == self.map.len() {
             self.map.copy_from_slice(&pixels);
             return Ok(());
         }
-        let src_w = ((scene.width.max(1) as f32) * scale).round().max(1.0) as usize;
         let src_h = if src_w > 0 {
             pixels.len() / (src_w * 4)
         } else {
             0
         };
-        let dst_w = self.width as usize;
-        let dst_h = self.height as usize;
         self.map.fill(0);
         let copy_w = src_w.min(dst_w) * 4;
         let copy_h = src_h.min(dst_h);
@@ -112,5 +123,24 @@ mod tests {
         let mut slot = ShmSlot::new(108, 192).expect("shm slot");
         let scene = Scene::new(192, 108);
         assert!(slot.render_fitted(&scene, 108.0 / 192.0).is_ok());
+    }
+
+    #[test]
+    fn render_fractional_scale_matches_ceil_stride_without_row_skew() {
+        let mut slot = ShmSlot::new(46, 13).expect("shm slot");
+        let mut scene = Scene::new(37, 10);
+        scene.push(kaze_render::RenderCommand::Rect {
+            rect: kaze_render::Rect::new(16.0, 0.0, 8.0, 10.0),
+            color: kaze_render::Color::rgba(255, 255, 255, 255),
+        });
+        assert!(slot.render(&scene, 1.25).is_ok());
+        let bytes = slot.bytes();
+        let stride = 46 * 4;
+        for row in [0usize, 5, 10] {
+            let left = row * stride + 2 * 4;
+            let inside = row * stride + 24 * 4;
+            assert_eq!(bytes[left + 3], 0);
+            assert_eq!(bytes[inside + 3], 255);
+        }
     }
 }

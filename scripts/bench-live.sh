@@ -108,12 +108,13 @@ if [[ "$NO_BUILD" == false ]]; then
     if [[ "$BUILD_BIN" == "$HOST_BIN" || "$BUILD_BIN" -ef "$HOST_BIN" ]]; then
         die "build would overwrite the host release binary at $HOST_BIN"
     fi
-    mkdir -p -m 700 -- "$TARGET_DIR"
+    mkdir -p -- "$TARGET_DIR"
+    chmod 700 -- "$TARGET_DIR"
     linked_path="$(find "$TARGET_DIR" -type l -print -quit)"
     [[ -z "$linked_path" ]] || die "benchmark target contains a symlink: $linked_path"
     (cd "$REPO_DIR/kaze-shell" &&
         CARGO_TARGET_DIR="$TARGET_DIR" CARGO_BUILD_BUILD_DIR="$TARGET_DIR" \
-            cargo build --release --frozen -p kaze-cli)
+            cargo build --release --frozen -p kaze-app --bin kaze-shell)
 fi
 [[ -x "$BENCH_BIN" ]] || die "benchmark binary is not executable: $BENCH_BIN"
 
@@ -177,8 +178,8 @@ chmod 700 -- "$NESTED_RT"
 mkdir -m 700 -- "$NESTED_RT"/{home,config,state,cache,data,tmp}
 mkdir -p -- "$NESTED_RT/config/"{hypr,kaze-shell} "$NESTED_RT/data/kaze-dots/lua" "$NESTED_RT/home/Pictures"
 cp -- "$REPO_DIR/config/kaze-shell/config.toml" "$NESTED_RT/config/kaze-shell/config.toml"
-mkdir -m 700 -- "$NESTED_RT/state/kaze"
-printf '[dock]\nenabled = true\npinned_apps = ["foot"]\n' > "$NESTED_RT/state/kaze/settings.toml"
+mkdir -m 700 -- "$NESTED_RT/state/kaze-shell"
+printf '[dock]\nenabled = true\npinned = ["foot"]\n' > "$NESTED_RT/state/kaze-shell/settings.toml"
 ln -s -- "$REPO_DIR/config/kaze-shell/palettes" "$NESTED_RT/config/kaze-shell/palettes"
 ln -s -- "$REPO_DIR/assets/wallpapers" "$NESTED_RT/home/Pictures/Wallpapers"
 ln -s -- "$REPO_DIR/lua/kaze" "$NESTED_RT/data/kaze-dots/lua/kaze"
@@ -227,7 +228,7 @@ setsid env -i \
     __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
     HYPRLAND_NO_SD_VARS=1 HYPRLAND_NO_SD_NOTIFY=1 HYPRLAND_NO_SD_TARGET=1 \
     HYPRLAND_NO_CRASHREPORTER=1 GVFS_DISABLE_FUSE=1 GIO_USE_VFS=local \
-    KAZE_SOCK="$NESTED_RT/kaze/shell.sock" RUST_BACKTRACE=1 \
+    RUST_BACKTRACE=1 \
     dbus-run-session -- bash -euo pipefail -c "$(cat <<'INNER'
 repo_dir="$1"
 out_dir="$2"
@@ -341,6 +342,7 @@ sys.exit(sum(c["mapped"] and c["class"] == "kaze-bench-fixture" for c in clients
 done
 [[ "$fixtures_ready" == true ]] || die "Switcher fixture windows did not map"
 
+KAZE_SOCK="$XDG_RUNTIME_DIR/kaze-${WAYLAND_DISPLAY:-wayland-0}.sock"
 "$bench_bin" daemon > "$out_dir/daemon.log" 2>&1 &
 shell_pid=$!
 bar_ready=false
@@ -349,7 +351,7 @@ while ((SECONDS < deadline)); do
     kill -0 "$shell_pid" 2>/dev/null || die "kaze-shell exited during startup"
     if [[ -S "$KAZE_SOCK" ]]; then
         layers="$(timeout --foreground 1s hyprctl -j layers)" || layers=""
-        if [[ "$layers" =~ \"namespace\"[[:space:]]*:[[:space:]]*\"(kaze-bar-HEADLESS-1|kaze-island)\" ]]; then
+        if [[ "$layers" =~ \"namespace\"[[:space:]]*:[[:space:]]*\"kaze-bar\" ]]; then
             bar_ready=true
             break
         fi

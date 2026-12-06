@@ -23,7 +23,7 @@
   Keep the lock-key and Shift socket2 bindings non-consuming so applications still receive those keys.
 - Keep `kaze-shell-no-anim` in [rules.lua](rules.lua) matched to the shell's animated layer namespaces (including `kaze-pin` and `kaze-submap`).
   The shell drives its own frames. Keep `kaze-shell-blur` at `ignore_alpha = 0.25` so translucent
-  shell surfaces do not bring a rectangular blur halo; opt-in compositor shadow runs only when `cfg.shadow == true`.
+  shell surfaces do not bring a rectangular blur halo; opt-in compositor window shadows run via `decoration.shadow` in [core.lua](core.lua) when `cfg.shadow` is enabled.
   Keep password vault windows and sensitive shell layers (`kaze-polkit`, `kaze-notify`, `kaze-toast`) guarded with `no_screen_share = true`,
   and validate `cfg.layout` (`dwindle` default, `master`, `scrolling`, `monocle`) through [hypr_user.lua](../lua/kaze/hypr_user.lua).
   Overview integrations can emit custom socket2 events

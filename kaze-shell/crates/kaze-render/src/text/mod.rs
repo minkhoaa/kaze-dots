@@ -31,10 +31,91 @@ impl Default for TextEngine {
     }
 }
 
+pub(crate) fn configure_default_families(db: &mut cosmic_text::fontdb::Database) {
+    const SANS: &[&str] = &[
+        "Inter Variable",
+        "Adwaita Sans",
+        "Noto Sans",
+        "DejaVu Sans",
+        "Liberation Sans",
+        "Inter",
+        "Cantarell",
+        "Roboto",
+        "Open Sans",
+        "Ubuntu",
+    ];
+    const SERIF: &[&str] = &[
+        "Noto Serif",
+        "DejaVu Serif",
+        "Liberation Serif",
+        "Droid Serif",
+    ];
+    const MONO: &[&str] = &[
+        "JetBrainsMono Nerd Font Mono",
+        "JetBrainsMono Nerd Font",
+        "JetBrains Mono",
+        "Noto Sans Mono",
+        "DejaVu Sans Mono",
+        "Liberation Mono",
+        "Adwaita Mono",
+    ];
+    let has = |db: &cosmic_text::fontdb::Database, name: &str| {
+        db.query(&cosmic_text::fontdb::Query {
+            families: &[cosmic_text::Family::Name(name)],
+            ..Default::default()
+        })
+        .is_some()
+    };
+    if let Some(name) = SANS
+        .iter()
+        .copied()
+        .find(|name| has(db, name))
+        .map(str::to_owned)
+        .or_else(|| {
+            db.faces()
+                .find(|face| {
+                    !face.monospaced
+                        && !face.post_script_name.contains("Emoji")
+                        && !face.post_script_name.contains("Symbol")
+                        && !face.families.is_empty()
+                })
+                .map(|face| face.families[0].0.clone())
+        })
+    {
+        db.set_sans_serif_family(name);
+    }
+    if !has(db, "DejaVu Serif") {
+        if let Some(name) = SERIF.iter().copied().find(|name| has(db, name)) {
+            db.set_serif_family(name);
+        }
+    }
+    if !has(db, "Noto Sans Mono") {
+        if let Some(name) = MONO
+            .iter()
+            .copied()
+            .find(|name| has(db, name))
+            .map(str::to_owned)
+            .or_else(|| {
+                db.faces()
+                    .find(|face| {
+                        face.monospaced
+                            && !face.post_script_name.contains("Emoji")
+                            && !face.families.is_empty()
+                    })
+                    .map(|face| face.families[0].0.clone())
+            })
+        {
+            db.set_monospace_family(name);
+        }
+    }
+}
+
 impl TextEngine {
     pub fn new() -> Self {
+        let mut font_system = FontSystem::new();
+        configure_default_families(font_system.db_mut());
         Self {
-            font_system: FontSystem::new(),
+            font_system,
             swash_cache: SwashCache::new(),
         }
     }

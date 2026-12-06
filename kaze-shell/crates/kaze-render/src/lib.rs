@@ -8,7 +8,11 @@ pub mod icons;
 pub mod scene;
 pub mod text;
 
-pub use backend::paint_scene::{render_paint_scene, with_exact_text};
+#[cfg(feature = "gpu-gles")]
+pub use backend::gpu_gles::{AtlasStats, GlesApi, GlesPaintRenderer, GpuRenderError};
+pub use backend::paint_scene::{
+    render_paint_scene, scene_commands_to_paint_scene, with_exact_text,
+};
 pub use backend::{RenderError, SoftwareRenderer};
 pub use codecs::{
     decode_image_file_oriented, load_cover_thumbnail, load_icon_texture, load_icon_texture_async,

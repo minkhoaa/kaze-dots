@@ -46,7 +46,7 @@ impl Style {
     pub const SCROLLBAR_HIT_SLOP: f32 = 6.0;
     pub const SCROLL_VIEW_DEFAULT_WIDTH: f32 = 260.0;
     pub const MENU_AUTO_MAX_WIDTH: f32 = 420.0;
-    pub const SURFACE_SHADOW_BLUR: f32 = 12.0;
+    pub const SURFACE_SHADOW_BLUR: f32 = 0.0;
     pub const POPUP_SHADOW_SAFETY_PAD: i32 = 2;
     pub const WINDOW_SWITCHER_DIM_OPACITY: f32 = 0.3;
     pub const WINDOW_SWITCHER_SELECTED_CARD_WIDTH: f32 = 500.0;

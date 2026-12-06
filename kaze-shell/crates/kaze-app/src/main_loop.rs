@@ -56,16 +56,17 @@ impl MainLoop {
             hooks.before_poll();
             let now = Instant::now();
             for index in 0..deadlines.len() {
-                if deadlines[index].is_none() {
-                    let timeout = if index < self.sources.len() {
-                        self.sources[index].poll_timeout_ms()
-                    } else {
-                        extra.as_deref().map_or(-1, PollSource::poll_timeout_ms)
-                    };
-                    if timeout >= 0 {
-                        deadlines[index] = Some(now + Duration::from_millis(timeout as u64));
-                    }
-                }
+                let timeout = if index < self.sources.len() {
+                    self.sources[index].poll_timeout_ms()
+                } else {
+                    extra.as_deref().map_or(-1, PollSource::poll_timeout_ms)
+                };
+                deadlines[index] = if timeout >= 0 {
+                    let next = now + Duration::from_millis(timeout as u64);
+                    Some(deadlines[index].map_or(next, |prev| prev.min(next)))
+                } else {
+                    None
+                };
             }
             let mut fds: Vec<PollFd> = Vec::new();
             let mut ranges = Vec::with_capacity(deadlines.len());

@@ -565,10 +565,123 @@ impl SecretToolBackend {
 
         output.map_err(|_| SecretStoreBackendResult::default())
     }
+
+    fn passive_collection_guard(
+        &self,
+        cancellation: &SecretStoreCancellation,
+    ) -> Result<(), SecretStoreBackendResult> {
+        if self.binary != "secret-tool" {
+            return Ok(());
+        }
+        if cancellation.cancelled() {
+            return Err(SecretStoreBackendResult::cancelled());
+        }
+        let has_bus =
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|value| !value.is_empty());
+        if !has_bus {
+            return Err(SecretStoreBackendResult::unavailable());
+        }
+        let Ok(owner) = Command::new("busctl")
+            .args([
+                "--user",
+                "--timeout=1s",
+                "call",
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                "s",
+                "org.freedesktop.secrets",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return Ok(());
+        };
+        if !owner.status.success() {
+            return Err(SecretStoreBackendResult::unavailable());
+        }
+        let owner_text = String::from_utf8_lossy(&owner.stdout);
+        if owner_text.trim() != "b true" {
+            return Err(SecretStoreBackendResult::unavailable());
+        }
+        let Ok(alias) = Command::new("busctl")
+            .args([
+                "--user",
+                "--timeout=1s",
+                "call",
+                "org.freedesktop.secrets",
+                "/org/freedesktop/secrets",
+                "org.freedesktop.Secret.Service",
+                "ReadAlias",
+                "s",
+                "default",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return Ok(());
+        };
+        if !alias.status.success() {
+            return Err(SecretStoreBackendResult {
+                status: SecretStoreStatus::DeniedOrLocked,
+                error_category: SecretStoreErrorCategory::Locked,
+                default_collection_state: SecretStoreCollectionState::Missing,
+                value: SecureBuffer::default(),
+            });
+        }
+        let alias_stdout = String::from_utf8_lossy(&alias.stdout);
+        let collection_path = alias_stdout
+            .trim()
+            .strip_prefix("o ")
+            .map(|s| s.trim().trim_matches('"'))
+            .unwrap_or("/");
+        if collection_path.is_empty() || collection_path == "/" {
+            return Err(SecretStoreBackendResult {
+                status: SecretStoreStatus::DeniedOrLocked,
+                error_category: SecretStoreErrorCategory::Locked,
+                default_collection_state: SecretStoreCollectionState::Missing,
+                value: SecureBuffer::default(),
+            });
+        }
+        let Ok(locked) = Command::new("busctl")
+            .args([
+                "--user",
+                "--timeout=1s",
+                "get-property",
+                "org.freedesktop.secrets",
+                collection_path,
+                "org.freedesktop.Secret.Collection",
+                "Locked",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return Ok(());
+        };
+        if !locked.status.success() || String::from_utf8_lossy(&locked.stdout).trim() != "b false" {
+            return Err(SecretStoreBackendResult {
+                status: SecretStoreStatus::DeniedOrLocked,
+                error_category: SecretStoreErrorCategory::Locked,
+                default_collection_state: SecretStoreCollectionState::Locked,
+                value: SecureBuffer::default(),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl SecretStoreBackend for SecretToolBackend {
     fn probe(&self, cancellation: &SecretStoreCancellation) -> SecretStoreBackendResult {
+        if let Err(err) = self.passive_collection_guard(cancellation) {
+            return err;
+        }
         let args = vec![
             "lookup".to_owned(),
             "application".to_owned(),
@@ -597,6 +710,9 @@ impl SecretStoreBackend for SecretToolBackend {
         attributes: &SecretStoreAttributes,
         cancellation: &SecretStoreCancellation,
     ) -> SecretStoreBackendResult {
+        if let Err(err) = self.passive_collection_guard(cancellation) {
+            return err;
+        }
         let mut args = vec!["lookup".to_owned()];
         args.extend(Self::attribute_args(attributes));
         match self.run_command(&args, None, cancellation) {
@@ -644,6 +760,9 @@ impl SecretStoreBackend for SecretToolBackend {
         if value.is_empty() {
             return SecretStoreBackendResult::invalid_request();
         }
+        if let Err(err) = self.passive_collection_guard(cancellation) {
+            return err;
+        }
         let mut args = vec!["store".to_owned(), format!("--label={label}")];
         args.extend(Self::attribute_args(attributes));
         let mut encoded = format!("b64:{}", base64::encode(value)).into_bytes();
@@ -666,6 +785,9 @@ impl SecretStoreBackend for SecretToolBackend {
         attributes: &SecretStoreAttributes,
         cancellation: &SecretStoreCancellation,
     ) -> SecretStoreBackendResult {
+        if let Err(err) = self.passive_collection_guard(cancellation) {
+            return err;
+        }
         let mut args = vec!["clear".to_owned()];
         args.extend(Self::attribute_args(attributes));
         match self.run_command(&args, None, cancellation) {

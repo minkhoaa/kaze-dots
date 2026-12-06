@@ -36,8 +36,8 @@ Run Gate 1 from the repository root before a commit or VM deployment. Parse one 
 find lua hypr bin tests -type f \( -name '*.lua' -o -path 'bin/kaze-*' \) -print0 | xargs -0 -r -n1 luac -p
 lua tests/run.lua
 python3 -B -m unittest tests/vm/test_idle_sampler.py
-find scripts tests/vm -type f -name '*.sh' -print0 | xargs -0 -r -n1 bash -n
-shellcheck --severity=error scripts/*.sh tests/vm/verify-kaze-shell.sh tests/vm/common.sh
+find scripts tests/vm kaze-shell/scripts -type f -name '*.sh' -print0 | xargs -0 -r -n1 bash -n
+shellcheck --severity=error scripts/*.sh tests/vm/*.sh kaze-shell/scripts/*.sh
 ```
 
 On pull requests and pushes to `main` or `kaze-shell`, [CI](.github/workflows/ci.yml) runs `static-and-unit`
@@ -50,7 +50,7 @@ For Rust changes, run the workspace gates locally; VM tests do not run in CI:
 (cd kaze-shell && cargo fmt --all -- --check)
 (cd kaze-shell && cargo clippy --workspace --all-targets --frozen -- -D warnings)
 (cd kaze-shell && cargo test --workspace --frozen)
-(cd kaze-shell && cargo test -p kaze-ui --no-default-features --frozen)
+(cd kaze-shell && cargo test -p kaze-ui --frozen)
 ```
 
 For runtime, UI or resource changes, run `tests/vm/verify-kaze-shell.sh` from the repository root.

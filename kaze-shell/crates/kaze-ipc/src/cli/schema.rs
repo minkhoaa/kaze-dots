@@ -162,6 +162,16 @@ const SCREENSHOT_FLAGS: &[FlagSpec] = &[
         &["png", "jpeg", "webp", "jxl"]
     ),
     flag!("--quality", "Set quality for this call", "<1-100>", &[]),
+    flag!(
+        "--geom-only",
+        "Print selected region geometry and output name without capturing"
+    ),
+    flag!(
+        "--save-only",
+        "Save screenshot directly to this path without copying or annotating",
+        "<path>",
+        &[]
+    ),
 ];
 
 const MSG_SUBCOMMANDS: &[CommandSpec] = &[
@@ -209,6 +219,7 @@ cmd!("desktop-widgets-hide", "Hide desktop widgets now (runtime only; does not c
 cmd!("desktop-widgets-show", "Show desktop widgets now (runtime only; does not change the saved setting)"),
 cmd!("desktop-widgets-toggle", "Toggle desktop widgets visibility (runtime only; does not change the saved setting)"),
 cmd!("desktop-widgets-toggle-edit", "Toggle desktop widgets edit mode"),
+cmd!("display-status", "Publish display or recorder status to the shell bar", &[], &[pos!("mode", false), pos!("detail", "", &[], false, true)]),
 cmd!("dock-hide", "Hide the dock (persists override)"),
 cmd!("dock-reload", "Reload dock configuration"),
 cmd!("dock-show", "Show the dock (persists override)"),
@@ -218,12 +229,16 @@ cmd!("dpms-on", "Turn monitors on"),
 cmd!("effects-profile-set", "Set the EasyEffects output or input profile", &[], &[pos!("kind", "", &["output", "input"], true, false), pos!("profile", true)]),
 cmd!("get-color-scheme", "Print active color scheme: <source> <name> (source is builtin, wallpaper, community, or custom)"),
 cmd!("greeter-sync", "Sync wallpaper, colors, and monitor layout to Kaze Shell Greeter"),
+cmd!("island-activity", "Publish a live activity pill payload to the island", &[], &[pos!("id", true), pos!("payload", "", &[], false, true)]),
+cmd!("island-clear", "Clear an active island activity pill", &[], &[pos!("id", false)]),
+cmd!("island-toggle", "Toggle the Dynamic Island bar visibility"),
 cmd!("keyboard-backlight-down", "Decrease all keyboard backlights by 5%"),
 cmd!("keyboard-backlight-osd", "Show keyboard backlight OSD without changing brightness", &[], &[pos!("value", false)]),
 cmd!("keyboard-backlight-set", "Set all keyboard backlights (0-100 percentage)", &[], &[pos!("value", true)]),
 cmd!("keyboard-backlight-toggle", "Toggle all keyboard backlights on/off"),
 cmd!("keyboard-backlight-up", "Increase all keyboard backlights by 5%"),
 cmd!("keyboard-layout-cycle", "Switch to the next keyboard layout"),
+cmd!("layout-next", "Cycle the active bar layout preset"),
 cmd!("lockscreen-widgets-edit", "Open the lockscreen widgets editor"),
 cmd!("lockscreen-widgets-exit", "Close the lockscreen widgets editor"),
 cmd!("lockscreen-widgets-toggle-edit", "Toggle lockscreen widgets edit mode"),
@@ -268,6 +283,7 @@ cmd!("plugins", "Manage plugins and sources (list/enable/disable/update, source 
 cmd!("list", "List installed plugins"),
 cmd!("enable", "Enable a plugin", &[], &[pos!("author/plugin", "", &[], true, false, "plugins_disabled")]),
 cmd!("disable", "Disable a plugin", &[], &[pos!("author/plugin", "", &[], true, false, "plugins_enabled")]),
+cmd!("reload", "Reload installed plugins", &[], &[pos!("target", false)]),
 cmd!("update", "Update a plugin source", &[], &[pos!("source-name", true)]),
 cmd!("source", "Manage plugin sources", &[], &[], &[
 cmd!("list", "List plugin sources"),

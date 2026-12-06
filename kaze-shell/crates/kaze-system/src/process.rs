@@ -415,9 +415,13 @@ impl Capture {
 }
 
 fn pollfd(fd: RawFd) -> libc::pollfd {
+    pollfd_events(fd, libc::POLLIN)
+}
+
+fn pollfd_events(fd: RawFd, events: libc::c_short) -> libc::pollfd {
     libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     }
 }
@@ -448,12 +452,19 @@ pub fn run_streaming<S: AsRef<OsStr>>(
         .process_group(0)
         .stdout(Stdio::from(out_write))
         .stderr(Stdio::from(err_write));
-    if let Some(input) = options.stdin_data {
-        let [read, write] = pipe(libc::O_NONBLOCK)?;
-        File::from(write).write_all(input)?;
-        nonblocking(read.as_raw_fd(), false)?;
+    let (mut stdin_write, stdin_bytes) = if let Some(input) = options.stdin_data {
+        let [read, write] = pipe(0)?;
         cmd.stdin(Stdio::from(read));
-    }
+        if input.is_empty() {
+            (None, input)
+        } else {
+            nonblocking(write.as_raw_fd(), true)?;
+            (Some(File::from(write)), input)
+        }
+    } else {
+        (None, &[][..])
+    };
+    let mut stdin_offset = 0;
     for (name, value) in options.env.iter().filter(|(name, _)| valid_env_name(name)) {
         if let Some(value) = value {
             cmd.env(name, value);
@@ -484,6 +495,7 @@ pub fn run_streaming<S: AsRef<OsStr>>(
             pollfd(fd(&out_read)),
             pollfd(fd(&err_read)),
             pollfd(options.cancel.map_or(-1, |c| c.0.as_raw_fd())),
+            pollfd_events(fd(&stdin_write), libc::POLLOUT),
         ];
         let remaining = options.timeout.map(|t| t.saturating_sub(start.elapsed()));
         let wait_ms = remaining.map_or(-1, |t| {
@@ -510,6 +522,43 @@ pub fn run_streaming<S: AsRef<OsStr>>(
             std::thread::sleep(Duration::from_millis(100));
             break child.kill_and_wait()?;
         }
+        if fds[4].revents != 0 {
+            let mut close_stdin =
+                fds[4].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
+            if !close_stdin {
+                if let Some(writer) = stdin_write.as_mut() {
+                    for _ in 0..32 {
+                        if stdin_offset >= stdin_bytes.len() {
+                            close_stdin = true;
+                            break;
+                        }
+                        match writer.write(&stdin_bytes[stdin_offset..]) {
+                            Ok(0) => {
+                                close_stdin = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                stdin_offset += n;
+                                if stdin_offset >= stdin_bytes.len() {
+                                    close_stdin = true;
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
+                                close_stdin = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
+            if close_stdin {
+                stdin_write = None;
+            }
+        }
         out.drain(&mut out_read, options.max_output_bytes, |bytes| {
             on_output(OutputStream::Stdout, bytes)
         })?;
@@ -517,6 +566,7 @@ pub fn run_streaming<S: AsRef<OsStr>>(
             on_output(OutputStream::Stderr, bytes)
         })?;
     };
+    drop(stdin_write);
     out.drain(&mut out_read, options.max_output_bytes, |bytes| {
         on_output(OutputStream::Stdout, bytes)
     })?;
@@ -937,5 +987,32 @@ mod tests {
         );
         assert!(is_direct_systemd_service(42, "42"));
         assert!(!is_direct_systemd_service(42, "+42"));
+    }
+
+    #[test]
+    fn pumps_large_stdin_above_pipe_capacity() {
+        let payload = vec![b'a'; 200 * 1024];
+        let result = run(
+            &["/bin/sh", "-c", "cat"],
+            &RunOptions {
+                timeout: Some(Duration::from_secs(5)),
+                stdin_data: Some(&payload),
+                ..Default::default()
+            },
+        )
+        .expect("run cat with large stdin");
+        assert!(result.success());
+        assert_eq!(result.out, payload);
+
+        let early = run(
+            &["/bin/sh", "-c", "exit 0"],
+            &RunOptions {
+                timeout: Some(Duration::from_secs(5)),
+                stdin_data: Some(&payload),
+                ..Default::default()
+            },
+        )
+        .expect("run child that ignores large stdin");
+        assert!(early.success());
     }
 }

@@ -238,10 +238,9 @@ pub fn parse_desktop_session(content: &str) -> Option<SessionEntry> {
                 name = Some(val.trim().to_owned());
             }
         } else if let Some(val) = line.strip_prefix("Exec=") {
-            let parts: Vec<String> = val
-                .split_whitespace()
+            let parts: Vec<String> = tokenize_session_exec(val)
+                .into_iter()
                 .filter(|tok| !tok.starts_with('%'))
-                .map(ToOwned::to_owned)
                 .collect();
             if !parts.is_empty() {
                 exec = Some(parts);
@@ -265,10 +264,17 @@ fn discover_users() -> Vec<String> {
     }
 }
 
-fn discover_sessions() -> Vec<SessionEntry> {
+fn discover_sessions(custom_dir: Option<&Path>) -> Vec<SessionEntry> {
     let mut entries = Vec::new();
-    for dir in ["/usr/share/wayland-sessions", "/usr/share/xsessions"] {
-        let Ok(read) = std::fs::read_dir(dir) else {
+    let dirs: Vec<PathBuf> = match custom_dir {
+        Some(dir) => vec![dir.to_path_buf()],
+        None => vec![
+            PathBuf::from("/usr/share/wayland-sessions"),
+            PathBuf::from("/usr/share/xsessions"),
+        ],
+    };
+    for dir in dirs {
+        let Ok(read) = std::fs::read_dir(&dir) else {
             continue;
         };
         let mut paths: Vec<PathBuf> = read
@@ -355,26 +361,109 @@ fn hit_at(hits: &[HitRegion], x: f32, y: f32) -> Option<&str> {
         .find_map(|hit| hit.rect.contains(pt).then_some(hit.id.as_str()))
 }
 
+fn tokenize_session_exec(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            c => {
+                in_token = true;
+                current.push(c);
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
 fn run_power_action(action: &str) {
-    let _ = Command::new("systemctl").arg(action).spawn();
+    if let Ok(mut child) = Command::new("systemctl").arg(action).spawn() {
+        let _ = std::thread::Builder::new()
+            .name("kaze-reap".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 pub fn run_greeter(args: &[String]) -> Result<(), String> {
     let mut cache_dir = PathBuf::from("/var/cache/kaze-greeter");
+    let mut sessions_dir: Option<PathBuf> = None;
     let mut idx = 0;
     while idx < args.len() {
         let arg = args[idx].as_str();
         if arg == "-h" || arg == "--help" {
-            println!("Usage: kaze-shell greeter [--cache <dir>]");
+            println!("Usage: kaze-shell greeter [--cache <dir>] [--sessions <dir>]");
             return Ok(());
         } else if arg == "--cache" || arg == "-c" {
-            let Some(val) = args.get(idx + 1) else {
+            let Some(val) = args.get(idx + 1).filter(|v| !v.trim().is_empty()) else {
                 return Err("greeter requires a path after --cache".to_owned());
             };
             cache_dir = PathBuf::from(val);
             idx += 2;
         } else if let Some(val) = arg.strip_prefix("--cache=") {
+            if val.trim().is_empty() {
+                return Err("greeter requires a path after --cache=".to_owned());
+            }
             cache_dir = PathBuf::from(val);
+            idx += 1;
+        } else if arg == "--sessions" {
+            let Some(val) = args.get(idx + 1).filter(|v| !v.trim().is_empty()) else {
+                return Err("greeter requires a path after --sessions".to_owned());
+            };
+            sessions_dir = Some(PathBuf::from(val));
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--sessions=") {
+            if val.trim().is_empty() {
+                return Err("greeter requires a path after --sessions=".to_owned());
+            }
+            sessions_dir = Some(PathBuf::from(val));
             idx += 1;
         } else {
             return Err(format!("unknown greeter argument: {arg}"));
@@ -400,12 +489,15 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
     let style = LiveFeatures::resolve_theme_style(&config);
     let palette = Palette::from_theme_style(&style);
 
-    let sessions = discover_sessions();
+    let sessions = discover_sessions(sessions_dir.as_deref());
     let mut view = GreeterView::default();
     view.users = discover_users();
     view.sessions = sessions.iter().map(|s| s.name.clone()).collect();
 
     let mut presenter = WaylandPresenter::connect()?;
+    presenter.set_render_backend_config(kaze_shell_wayland::RenderBackendMode::parse(
+        &config.shell.render_backend,
+    ));
     let mut outputs: Vec<(String, u32, u32, f32)> = presenter
         .outputs()
         .into_iter()
@@ -573,9 +665,13 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             });
             idx
         });
-        let timeout_ms = presenter
+        let mut timeout_ms = presenter
             .next_repeat_timeout()
             .map_or(15_000, |d| d.as_millis().clamp(1, 15_000) as i32);
+        if presenter.dispatch_pending().unwrap_or(0) > 0 {
+            timeout_ms = 0;
+        }
+        let _ = presenter.flush();
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {

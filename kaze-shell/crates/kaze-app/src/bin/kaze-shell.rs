@@ -10,7 +10,14 @@ fn main() -> ExitCode {
         args.first().map(String::as_str),
         Some("daemon" | "--daemon" | "--daemonize" | "-d")
     ) {
-        return run_daemon();
+        return match args.get(1..) {
+            None | Some([]) => run_daemon(),
+            Some([flag]) if matches!(flag.as_str(), "-h" | "--help") => {
+                println!("Usage: kaze-shell [daemon]");
+                ExitCode::SUCCESS
+            }
+            Some([flag, ..]) => error(&format!("unknown daemon option: {flag}")),
+        };
     }
     if args.first().map(String::as_str) == Some("greeter") {
         return match kaze_app::greeter_runtime::run_greeter(&args[1..]) {

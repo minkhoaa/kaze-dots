@@ -97,10 +97,29 @@ for bin in "${bins[@]}"; do
 done
 
 fresh_boot=0
+overlay_ready=1
+fail_cleanup() {
+    trap - EXIT
+    trap '' INT TERM
+    if (( ! overlay_ready )); then
+        VMDIR="$WARM_DIR"
+        if [[ -s "$WARM_DIR/vm.pid" ]]; then
+            vm_pid="$(<"$WARM_DIR/vm.pid")"
+            stop_vm || true
+        fi
+        if ! warm_running; then
+            rm -rf -- "$WARM_DIR"
+        fi
+    fi
+}
 if ! warm_running; then
     VMDIR="$BASE_VMDIR"
     require_vm_off
     rm -rf -- "$WARM_DIR"
+    overlay_ready=0
+    trap fail_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     make_overlay "$BASE_VMDIR" "$WARM_DIR"
     chmod 700 -- "$WARM_DIR"
     VMDIR="$WARM_DIR"
@@ -151,7 +170,7 @@ sudo mkdir -p /etc/systemd/system/getty@tty1.service.d
 sudo tee /etc/systemd/system/getty@tty1.service.d/autologin.conf >/dev/null <<'EOF'
 [Service]
 ExecStart=
-ExecStart=-/sbin/agetty -o '-p -f -- \u' --noclear --autologin bench %I $TERM
+ExecStart=-/sbin/agetty -o '-p -f -- \\u' --noclear --autologin bench %I $TERM
 EOF
 sudo systemctl daemon-reload
 sudo systemctl enable getty@tty1.service >/dev/null 2>&1 || true
@@ -163,9 +182,6 @@ ssh "${ssh_opts[@]}" bench@127.0.0.1 'systemctl --user stop kaze-shell.service >
 scp -i "$KEY_FILE" -P 22222 -o BatchMode=yes -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 -o LogLevel=ERROR \
     "${bins[@]}" bench@127.0.0.1:.local/bin/
-if [[ -d "$KAZE_SHELL_DIR/assets" ]]; then
-    tar -C "$KAZE_SHELL_DIR/assets" -cf - . | ssh "${ssh_opts[@]}" bench@127.0.0.1 'tar -xf - -C "$HOME/.local/share/kaze-shell"'
-fi
 
 ssh "${ssh_opts[@]}" bench@127.0.0.1 'bash -s' <<'GUEST'
 set -euo pipefail
@@ -237,6 +253,9 @@ printf 'Kaze Shell Rust GUI active on %s (Hyprland %s):\n' "$wl" "$sig"
 hyprctl -i "$sig" layers | grep -E 'namespace: kaze-' || true
 GUEST
 fi
+
+overlay_ready=1
+trap - EXIT INT TERM
 
 printf 'Installed kaze-shell into disposable VM at %s (PID %s).\n' "$WARM_DIR" "$(<"$WARM_DIR/vm.pid")"
 printf 'GUI tip: Click inside QEMU window; press Ctrl+Alt+G to capture/release keyboard & mouse.\n'

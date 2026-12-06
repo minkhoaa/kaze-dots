@@ -416,7 +416,9 @@ impl TrayMenuNavigator {
                         (p + enabled.len() - 1) % enabled.len()
                     })
                 };
-                self.set_hovered(depth, Some(enabled[next_pos].0));
+                let next_idx = enabled[next_pos].0;
+                self.set_hovered(depth, Some(next_idx));
+                self.set_scroll(depth, menu.scroll_to_entry(next_idx));
                 TrayMenuNavResult::Redraw
             }
             TrayMenuKey::Enter => {
@@ -739,6 +741,23 @@ impl TrayMenu {
 
     pub fn max_scroll(&self) -> f32 {
         (self.content_height - self.size.1 as f32).max(0.0)
+    }
+
+    pub fn scroll_to_entry(&self, entry_idx: usize) -> f32 {
+        let Some((rect, _, _)) = self.entries.get(entry_idx) else {
+            return self.scroll_offset;
+        };
+        let pad = 6.0;
+        let visible_h = self.size.1 as f32;
+        let top = (rect.y - pad).max(0.0);
+        let bottom = rect.y + rect.height + pad;
+        let mut next = self.scroll_offset;
+        if top < next {
+            next = top;
+        } else if bottom > next + visible_h {
+            next = bottom - visible_h;
+        }
+        next.clamp(0.0, self.max_scroll())
     }
 
     pub fn hit_entry(&self, x: f32, y: f32) -> Option<(usize, i32, bool)> {
@@ -1103,5 +1122,61 @@ mod tests {
         assert_eq!(image_count, 2);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keyboard_navigation_scrolls_focused_entry_into_view() {
+        let items: Vec<TrayMenuItem> = (1..=25)
+            .map(|id| TrayMenuItem::Entry {
+                id,
+                label: format!("Item {id}"),
+                enabled: true,
+                checked: None,
+                children: Vec::new(),
+            })
+            .collect();
+        let style = test_style();
+        let mut nav = TrayMenuNavigator::default();
+
+        assert_eq!(
+            nav.handle_key(&items, 0, 220, &style, TrayMenuKey::Up),
+            TrayMenuNavResult::Redraw
+        );
+        assert_eq!(nav.root_hovered, Some(24));
+        assert!(nav.root_scroll > 0.0);
+        let menu_bottom = TrayMenu::level_with_interaction(
+            &items,
+            220,
+            &style,
+            nav.root_hovered,
+            nav.root_scroll,
+        );
+        let vis_last = menu_bottom.entry_visual_y(24).expect("last visual y");
+        assert!(vis_last >= 0.0 && vis_last + 30.0 <= menu_bottom.size.1 as f32);
+
+        assert_eq!(
+            nav.handle_key(&items, 0, 220, &style, TrayMenuKey::Down),
+            TrayMenuNavResult::Redraw
+        );
+        assert_eq!(nav.root_hovered, Some(0));
+        assert_eq!(nav.root_scroll, 0.0);
+
+        for _ in 0..18 {
+            assert_eq!(
+                nav.handle_key(&items, 0, 220, &style, TrayMenuKey::Down),
+                TrayMenuNavResult::Redraw
+            );
+        }
+        assert_eq!(nav.root_hovered, Some(18));
+        assert!(nav.root_scroll > 0.0);
+        let menu_mid = TrayMenu::level_with_interaction(
+            &items,
+            220,
+            &style,
+            nav.root_hovered,
+            nav.root_scroll,
+        );
+        let vis_mid = menu_mid.entry_visual_y(18).expect("mid visual y");
+        assert!(vis_mid >= 0.0 && vis_mid + 30.0 <= menu_mid.size.1 as f32);
     }
 }

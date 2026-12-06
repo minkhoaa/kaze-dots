@@ -62,16 +62,16 @@ impl Drop for SingleInstanceLock {
 }
 
 fn resolve_lock_path() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+    let runtime = kaze_ipc::ipc_client::runtime_dir_or_uid_fallback();
+    let display = std::env::var("WAYLAND_DISPLAY")
+        .ok()
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| OsString::from("/tmp"));
-    let display = std::env::var_os("WAYLAND_DISPLAY")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| OsString::from("wayland-0"));
+        .map(|value| kaze_ipc::ipc_client::sanitize_wayland_display(&value))
+        .unwrap_or_else(|| "wayland-0".to_owned());
     let mut name = OsString::from("kaze-");
     name.push(display);
     name.push(".lock");
-    PathBuf::from(runtime).join(name)
+    runtime.join(name)
 }
 
 use std::os::unix::fs::OpenOptionsExt;

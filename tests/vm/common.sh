@@ -107,7 +107,13 @@ GUEST
     return 1
 }
 
-in_session() { ssh_guest "\$HOME/kaze-dots/tests/vm/in_session.sh" "$@"; }
+in_session() {
+    local quoted=""
+    if (( $# )); then
+        printf -v quoted '%q ' "$@"
+    fi
+    ssh_guest "\$HOME/kaze-dots/tests/vm/in_session.sh ${quoted% }"
+}
 qmp() { python3 "$REPO_DIR/tests/vm/input.py" "$VMDIR/qmp.sock" "$@"; }
 
 stage_guest() {
@@ -138,6 +144,11 @@ GUEST
             done || return
         if [[ "$shell_bin" == "$DEFAULT_KAZE_SHELL_BIN" && -x "$shell_bin" ]]; then
             printf '%s\0' kaze-shell/target/release/kaze-shell
+            for helper_bin in kaze-dmenu kaze-pam-helper; do
+                if [[ -x "$REPO_DIR/kaze-shell/target/release/$helper_bin" ]]; then
+                    printf '%s\0' "kaze-shell/target/release/$helper_bin"
+                fi
+            done
         fi
     } | tar -C "$REPO_DIR" --null --no-recursion -czf - -T - |
         ssh_guest 'tar xzf - -C ~/kaze-dots' || return
@@ -148,6 +159,21 @@ GUEST
             rm -f "$dest"
             cat > "$dest"
             chmod +x "$dest"' < "$shell_bin"
+        local helper_src
+        for helper_bin in kaze-dmenu kaze-pam-helper; do
+            helper_src="$(dirname -- "$shell_bin")/$helper_bin"
+            if [[ ! -x "$helper_src" ]]; then
+                helper_src="$REPO_DIR/kaze-shell/target/release/$helper_bin"
+            fi
+            if [[ -x "$helper_src" ]]; then
+                ssh_guest "set -e
+                    dest=~/kaze-dots/kaze-shell/target/release/$helper_bin
+                    mkdir -p \"\${dest%/*}\"
+                    rm -f \"\$dest\"
+                    cat > \"\$dest\"
+                    chmod +x \"\$dest\"" < "$helper_src"
+            fi
+        done
     fi
 }
 

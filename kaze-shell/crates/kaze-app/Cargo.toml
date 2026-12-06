@@ -7,6 +7,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["gpu-gles"]
+gpu-gles = ["kaze-shell-wayland/gpu-gles"]
+
 [dependencies]
 libc.workspace = true
 kaze-auth.workspace = true

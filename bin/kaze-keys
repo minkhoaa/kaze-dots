@@ -113,15 +113,98 @@ if mode == "copy" then
     end
     os.exit(0)
 end
-if mode == "exec" or hypr_live then
-    local act = row_actions[choice]
-    if type(act) == "table" then
-        if act.kind == "exec" and type(act.cmd) == "string" and act.cmd ~= "" then
-            popups.exec_detached(act.cmd)
-        elseif act.kind == "dispatch" and type(act.dispatcher) == "string" and act.dispatcher ~= "" and fs.command_exists("hyprctl") then
-            local arg_str = type(act.arg) == "string" and act.arg or ""
-            os.execute("hyprctl dispatch " .. fs.shell_quote(act.dispatcher) .. " " .. fs.shell_quote(arg_str) .. " >/dev/null 2>&1 || true")
+local DIR_MAP = {
+    left = "l",
+    right = "r",
+    up = "u",
+    down = "d",
+}
+
+local function hypr_dispatch(dispatcher, arg_str)
+    if not fs.command_exists("hyprctl") then
+        return
+    end
+    local cmd = "hyprctl dispatch " .. fs.shell_quote(dispatcher)
+    if type(arg_str) == "string" and arg_str ~= "" then
+        cmd = cmd .. " " .. fs.shell_quote(arg_str)
+    end
+    os.execute(cmd .. " >/dev/null 2>&1 || true")
+end
+
+local function run_action(act)
+    if type(act) ~= "table" then
+        return
+    end
+    local kind = act.kind
+    local args = type(act.args) == "table" and act.args or {}
+    if kind == "exec" and type(act.cmd) == "string" and act.cmd ~= "" then
+        popups.exec_detached(act.cmd)
+    elseif kind == "dispatch" and type(act.dispatcher) == "string" and act.dispatcher ~= "" then
+        hypr_dispatch(act.dispatcher, type(act.arg) == "string" and act.arg or "")
+    elseif kind == "window_close" then
+        hypr_dispatch("killactive")
+    elseif kind == "fullscreen" then
+        hypr_dispatch("fullscreen", args.mode == "maximized" and "1" or "0")
+    elseif kind == "float" then
+        hypr_dispatch("togglefloating")
+    elseif kind == "pin" then
+        hypr_dispatch("pin")
+    elseif kind == "window_center" then
+        hypr_dispatch("centerwindow")
+    elseif kind == "window_normalize" then
+        hypr_dispatch("resizeactive", "exact 55% 70%")
+        hypr_dispatch("centerwindow")
+    elseif kind == "window_pip" then
+        hypr_dispatch("setfloating")
+        hypr_dispatch("resizeactive", "exact 28% 28%")
+        hypr_dispatch("pin")
+    elseif kind == "window_resize_step" then
+        local dx = tonumber(args.x) or 0
+        local dy = tonumber(args.y) or 0
+        hypr_dispatch("resizeactive", string.format("%d%% %d%%", dx, dy))
+    elseif kind == "focus" then
+        if type(args.direction) == "string" and DIR_MAP[args.direction] then
+            hypr_dispatch("movefocus", DIR_MAP[args.direction])
+        elseif args.workspace ~= nil and tostring(args.workspace) ~= "" then
+            hypr_dispatch("workspace", tostring(args.workspace))
+        end
+    elseif kind == "window_move" then
+        if args.out_of_group then
+            hypr_dispatch("moveoutofgroup")
+        elseif type(args.direction) == "string" and DIR_MAP[args.direction] then
+            hypr_dispatch("movewindow", DIR_MAP[args.direction])
+        elseif args.workspace ~= nil and tostring(args.workspace) ~= "" then
+            hypr_dispatch("movetoworkspace", tostring(args.workspace))
+        end
+    elseif kind == "toggle_special" and type(act.workspace) == "string" and act.workspace ~= "" then
+        hypr_dispatch("togglespecialworkspace", act.workspace)
+    elseif kind == "group_toggle" then
+        hypr_dispatch("togglegroup")
+    elseif kind == "group_lock" then
+        hypr_dispatch("lockactivegroup", "toggle")
+    elseif kind == "group_next" then
+        hypr_dispatch("changegroupactive", "f")
+    elseif kind == "group_prev" then
+        hypr_dispatch("changegroupactive", "b")
+    elseif kind == "cycle_next" then
+        hypr_dispatch("cyclenext", args.prev and "prev" or "")
+    elseif kind == "submap" and type(act.submap) == "string" and act.submap ~= "" then
+        hypr_dispatch("submap", act.submap)
+    elseif kind == "focus_mode" and fs.command_exists("hyprctl") then
+        local opt_raw = fs.capture("hyprctl -j getoption animations:enabled 2>/dev/null") or ""
+        local ok_o, opt = pcall(json.decode, opt_raw)
+        if ok_o and type(opt) == "table" and opt.int == 0 then
+            os.execute("hyprctl reload >/dev/null 2>&1 || true")
+        else
+            os.execute("hyprctl --batch 'keyword animations:enabled 0; keyword decoration:shadow:enabled 0; keyword decoration:blur:enabled 0; keyword general:gaps_in 0; keyword general:gaps_out 0; keyword decoration:rounding 0' >/dev/null 2>&1 || true")
+        end
+        if fs.command_exists("kaze-shell") then
+            os.execute("kaze-shell msg dnd-toggle >/dev/null 2>&1 || true")
         end
     end
+end
+
+if mode == "exec" or hypr_live then
+    run_action(row_actions[choice])
 end
 os.exit(0)

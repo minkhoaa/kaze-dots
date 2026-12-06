@@ -79,7 +79,9 @@ function M.write_environment(cfg)
     if not rdir then
         return nil, "cannot prepare $XDG_RUNTIME_DIR/kaze"
     end
-    local ok, err = pcall(fs.write_atomic, rdir .. "/session.env", M.render_environment(cfg or hypr_user.load()))
+    local ok, err = pcall(function()
+        fs.write_atomic(rdir .. "/session.env", M.render_environment(cfg or hypr_user.load()))
+    end)
     if not ok then
         return nil, tostring(err)
     end
@@ -174,7 +176,7 @@ end
 function M.wake_displays()
     local lid = fs.capture("busctl --system --timeout=1s get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager LidClosed 2>/dev/null")
     if lid ~= "b true\n" then
-        return os.execute("hyprctl dispatch 'hl.dsp.dpms({ action = \"on\" })'")
+        return os.execute("hyprctl dispatch dpms on")
     end
     local code = [[
 for _, monitor in ipairs(hl.get_monitors({ all = true })) do

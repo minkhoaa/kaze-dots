@@ -4,7 +4,7 @@ use kaze_render::{Color, PaintOp, PaintScene, Rect, RenderCommand, Scene};
 
 use crate::wallpaper::{wallpaper_scene_status, WallpaperFillMode, WallpaperSpanParams};
 
-pub const BACKDROP_NAMESPACE: &str = "noctalia-backdrop";
+pub const BACKDROP_NAMESPACE: &str = "kaze-backdrop";
 pub const KAZE_BACKDROP_NAMESPACE: &str = "kaze-backdrop";
 
 pub fn backdrop_scene(width: u32, height: u32, opacity: f32, color: Color) -> Scene {

@@ -27,7 +27,7 @@ const VIEWPORT_INSET: f32 = 1.0;
 const HOME_COLUMN_RATIO: f32 = 1.66;
 const HOME_MEDIA_RATIO: f32 = 1.4;
 const SHORTCUT_ASPECT: f32 = 0.82;
-pub(super) const TABS: [ControlCenterTab; 12] = [
+pub(super) const TABS: [ControlCenterTab; 13] = [
     ControlCenterTab::Home,
     ControlCenterTab::System,
     ControlCenterTab::Media,
@@ -36,6 +36,7 @@ pub(super) const TABS: [ControlCenterTab; 12] = [
     ControlCenterTab::Network,
     ControlCenterTab::Bluetooth,
     ControlCenterTab::Notifications,
+    ControlCenterTab::Capture,
     ControlCenterTab::Monitor,
     ControlCenterTab::Weather,
     ControlCenterTab::Calendar,
@@ -284,6 +285,14 @@ pub struct SystemDisk<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+pub struct DashboardProcess<'a> {
+    pub pid: u32,
+    pub name: &'a str,
+    pub cpu_percent: f32,
+    pub ram_mb: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct WeatherForecastRow<'a> {
     pub label: &'a str,
     pub glyph: &'a str,
@@ -367,10 +376,12 @@ pub struct ControlCenterRenderState<'a> {
     pub replying_notification_id: Option<u32>,
     pub reply_input: Option<&'a TextInput>,
     pub cpu_history: &'a [f32],
+    pub cpu_cores: &'a [f32],
     pub ram_history: &'a [f32],
     pub gpu_percent: Option<f32>,
     pub gpu_history: &'a [f32],
     pub gpu_temp_c: Option<f32>,
+    pub gpu_vram_detail: &'a str,
     pub cpu_temp_c: Option<f32>,
     pub cpu_freq_ghz: Option<f32>,
     pub ram_detail: &'a str,
@@ -379,6 +390,13 @@ pub struct ControlCenterRenderState<'a> {
     pub net_rx_rate: &'a str,
     pub net_tx_rate: &'a str,
     pub disks: &'a [SystemDisk<'a>],
+    pub top_processes: &'a [DashboardProcess<'a>],
+    pub process_sort_ram: bool,
+    pub service_health: &'a [(&'a str, bool)],
+    pub recording_active: bool,
+    pub recording_label: &'a str,
+    pub sharing_active: bool,
+    pub sharing_label: &'a str,
     pub weather_location: &'a str,
     pub weather_glyph: &'a str,
     pub weather_feels_like: &'a str,
@@ -490,6 +508,7 @@ fn tab_glyph(tab: ControlCenterTab) -> &'static str {
         ControlCenterTab::Weather => "weather-cloud-sun",
         ControlCenterTab::Calendar => "calendar-event",
         ControlCenterTab::Notifications => "bell",
+        ControlCenterTab::Capture => "video",
         ControlCenterTab::ScreenTime => "hourglass",
         ControlCenterTab::Power => "battery-charging-2",
     }
@@ -519,14 +538,28 @@ fn sidebar(
             tabs.push(tab);
         }
     }
-    let side = painter.px(Style::CONTROL_HEIGHT_SM);
+    let mut side = painter.px(Style::CONTROL_HEIGHT_SM);
     let pad = painter.px(Style::SPACE_MD);
-    let gap = painter.px(Style::SPACE_XS);
-    let glyph_size = painter.px(TAB_GLYPH);
+    let mut gap = if tabs.len() >= 13 {
+        painter.px(2.0)
+    } else {
+        painter.px(Style::SPACE_XS)
+    };
+    let avail = (inner.height - 2.0 * pad).max(1.0);
+    if tabs.len() > 1 && (side + gap) * tabs.len() as f32 - gap > avail {
+        gap = painter.px(2.0);
+        let fitted_side = ((avail + gap) / tabs.len() as f32 - gap).floor();
+        if fitted_side >= painter.px(26.0) {
+            side = fitted_side.min(side);
+        }
+    }
+    let glyph_size = painter
+        .px(TAB_GLYPH)
+        .min((side - painter.px(8.0)).max(14.0));
     let full = mode == SidebarMode::Full;
     let hpad = painter.px(Style::SPACE_SM);
-    let extent = (side + gap) * tabs.len() as f32 - gap;
-    let overflow = extent > inner.height - 2.0 * pad;
+    let extent = ((side + gap) * tabs.len() as f32 - gap).max(0.0);
+    let overflow = extent > avail;
     let gutter = if overflow {
         OverlayScrollbar::gutter(painter.style.scale())
     } else {
@@ -573,8 +606,13 @@ fn sidebar(
         state.sidebar_scroll_offset,
         |canvas, offset| {
             let radius = canvas.theme.radius(Style::RADIUS_LG);
-            let glide_active = state.sidebar_indicator.is_some() && !tabs.is_empty();
-            if let Some(glide_idx) = state.sidebar_indicator.filter(|_| !tabs.is_empty()) {
+            let active_visible = tabs.contains(&state.model.active_tab);
+            let glide_active =
+                active_visible && state.sidebar_indicator.is_some() && !tabs.is_empty();
+            if let Some(glide_idx) = state
+                .sidebar_indicator
+                .filter(|_| active_visible && !tabs.is_empty())
+            {
                 let button = rect(
                     view.x + if canvas.rtl { gutter } else { 0.0 },
                     view.y + (side + gap) * glide_idx - offset,
@@ -876,7 +914,7 @@ fn home(
             );
         }
         canvas.hit(id, area, input);
-        let pad = painter.px(Style::SPACE_SM);
+        let pad = painter.px(Style::SPACE_XS);
         let glyph_size = painter.px(Style::FONT_SIZE_TITLE * 1.35);
         let caption = if config.show_shortcut_labels {
             painter.px(Style::FONT_SIZE_MINI + Style::SPACE_XS)
@@ -969,19 +1007,19 @@ fn profile(
         stops: [
             GradientStop {
                 position: 0.0,
-                color: surface.multiply_alpha(0.9),
+                color: surface.multiply_alpha(0.94),
             },
             GradientStop {
-                position: 0.25,
-                color: surface.multiply_alpha(0.9),
+                position: 0.55,
+                color: surface.multiply_alpha(0.88),
             },
             GradientStop {
-                position: 0.9,
-                color: surface.with_alpha(0.0),
+                position: 0.85,
+                color: surface.multiply_alpha(0.72),
             },
             GradientStop {
                 position: 1.0,
-                color: surface.with_alpha(0.0),
+                color: surface.multiply_alpha(0.48),
             },
         ],
         count: 4,
@@ -1089,10 +1127,10 @@ fn profile(
                 (
                     value,
                     Style::FONT_SIZE_CAPTION,
-                    400,
-                    ColorRole::OnSurfaceVariant,
+                    500,
+                    ColorRole::OnSurface,
                     caption_h,
-                    0.36,
+                    0.45,
                 )
             }),
     );
@@ -1878,7 +1916,20 @@ fn network(
         } else {
             state.network_details
         };
-        let disc_w = if any_connected { painter.px(92.0) } else { 0.0 };
+        let disc_btn = Button {
+            state: painter.interaction.state("wifi-disconnect"),
+            ..Button::new("wifi-disconnect", "Disconnect", ButtonVariant::Tonal)
+        };
+        let disc_w = if any_connected {
+            disc_btn
+                .measure(canvas)
+                .width
+                .ceil()
+                .max(painter.px(92.0))
+                .min(details.width * 0.5)
+        } else {
+            0.0
+        };
         let status_w = (details.width - if any_connected { disc_w + gap } else { 0.0 }).max(0.0);
         line_label(
             canvas,
@@ -1888,11 +1939,7 @@ fn network(
             ColorRole::OnSurfaceVariant,
         );
         if any_connected {
-            Button {
-                state: painter.interaction.state("wifi-disconnect"),
-                ..Button::new("wifi-disconnect", "Disconnect", ButtonVariant::Tonal)
-            }
-            .draw(
+            disc_btn.draw(
                 canvas,
                 rect(right(details) - disc_w, details.y, disc_w, button),
             );
@@ -3492,25 +3539,41 @@ fn extra_tab(
                 (true, true) => String::new(),
             };
             let line_h = painter.px(Style::FONT_SIZE_BODY + Style::SPACE_XS);
+            let chip_h = painter.px(22.0);
+            let has_health = !state.service_health.is_empty();
             let overview_lines = usize::from(!overview_primary.is_empty())
                 + usize::from(!overview_secondary.is_empty());
             let section_title_h = painter.px(Style::CONTROL_HEIGHT_SM - Style::SPACE_SM);
-            let overview_h = (overview_lines > 0).then_some(
+            let overview_h = (overview_lines > 0 || has_health).then_some(
                 2.0 * pad
                     + section_title_h
                     + gap
                     + overview_lines as f32 * line_h
-                    + if overview_lines > 1 { gap * 0.5 } else { 0.0 },
+                    + if overview_lines > 1 { gap * 0.5 } else { 0.0 }
+                    + if has_health {
+                        chip_h + if overview_lines > 0 { gap * 0.75 } else { 0.0 }
+                    } else {
+                        0.0
+                    },
             );
             let spark_h = painter.px(28.0);
+            let core_h = if state.cpu_cores.is_empty() {
+                0.0
+            } else {
+                painter.px(20.0) + gap * 0.6
+            };
             let stat_card_h = 2.0 * side
                 + pad
                 + if state.cpu_history.is_empty() && state.ram_history.is_empty() {
                     0.0
                 } else {
                     spark_h + gap
-                };
-            let gpu_h = (state.gpu_percent.is_some() || !state.gpu_history.is_empty()).then_some(
+                }
+                + core_h;
+            let gpu_h = (state.gpu_percent.is_some()
+                || !state.gpu_history.is_empty()
+                || !state.gpu_vram_detail.is_empty())
+            .then_some(
                 2.0 * side
                     + pad
                     + if state.gpu_history.is_empty() {
@@ -3523,6 +3586,16 @@ fn extra_tab(
                 || !state.net_tx_rate.is_empty()
                 || !state.load_avg.is_empty())
             .then_some(2.0 * pad + section_title_h + gap + line_h);
+            let proc_row_h = painter.px(26.0);
+            let proc_gap = painter.px(Style::SPACE_XS);
+            let proc_count = state.top_processes.len().min(5);
+            let proc_h = (proc_count > 0).then_some(
+                2.0 * pad
+                    + section_title_h
+                    + gap
+                    + proc_count as f32 * proc_row_h
+                    + proc_count.saturating_sub(1) as f32 * proc_gap,
+            );
             let row_h = painter.px(Style::CONTROL_HEIGHT_SM);
             let disks_h = (!state.disks.is_empty()).then_some(
                 2.0 * pad
@@ -3530,11 +3603,16 @@ fn extra_tab(
                     + gap
                     + state.disks.len() as f32 * (row_h + track_h + gap),
             );
+            let tool_btn_h = painter.px(Style::CONTROL_HEIGHT_SM);
+            let tools_h = 2.0 * pad + section_title_h + gap + tool_btn_h;
             let total_h = overview_h.map_or(0.0, |h| h + pad)
                 + stat_card_h
+                + pad
                 + gpu_h.map_or(0.0, |h| h + pad)
                 + net_load_h.map_or(0.0, |h| h + pad)
-                + disks_h.map_or(0.0, |h| h + pad);
+                + proc_h.map_or(0.0, |h| h + pad)
+                + disks_h.map_or(0.0, |h| h + pad)
+                + tools_h;
             painter.scroll(
                 canvas,
                 "system-scrollbar",
@@ -3564,30 +3642,87 @@ fn extra_tab(
                                 rect(rest.x, rest.y, rest.width, line_h),
                                 ColorRole::OnSurfaceVariant,
                             );
+                            rest.y += line_h + gap * 0.75;
+                        }
+                        if has_health {
+                            let count = state.service_health.len().min(4);
+                            let chip_gap = painter.px(Style::SPACE_XS);
+                            let chip_w = ((rest.width - chip_gap * count.saturating_sub(1) as f32)
+                                / count as f32)
+                                .max(1.0);
+                            let dot_sz = painter.px(6.0);
+                            let chip_r = canvas.theme.radius(Style::RADIUS_MD);
+                            for (idx, &(svc_name, ok)) in
+                                state.service_health.iter().take(count).enumerate()
+                            {
+                                let chip = rect(
+                                    rest.x + idx as f32 * (chip_w + chip_gap),
+                                    rest.y,
+                                    chip_w,
+                                    chip_h,
+                                );
+                                canvas.rect(
+                                    chip,
+                                    chip_r,
+                                    canvas.color(ColorRole::SurfaceContainerHigh),
+                                );
+                                let dot_x = chip.x + painter.px(7.0);
+                                let dot_y = chip.y + (chip.height - dot_sz) * 0.5;
+                                canvas.rect(
+                                    rect(dot_x, dot_y, dot_sz, dot_sz),
+                                    dot_sz * 0.5,
+                                    canvas.color(if ok {
+                                        ColorRole::Primary
+                                    } else {
+                                        ColorRole::Error
+                                    }),
+                                );
+                                painter
+                                    .label(
+                                        canvas,
+                                        svc_name,
+                                        Style::FONT_SIZE_MINI,
+                                        600,
+                                        if ok {
+                                            ColorRole::OnSurface
+                                        } else {
+                                            ColorRole::OnSurfaceVariant
+                                        },
+                                    )
+                                    .draw(
+                                        canvas,
+                                        rect(
+                                            dot_x + dot_sz + painter.px(5.0),
+                                            chip.y,
+                                            (chip.width - dot_sz - painter.px(16.0)).max(1.0),
+                                            chip.height,
+                                        ),
+                                    );
+                            }
                         }
                         y += h + pad;
                     }
                     let w = ((body.width - pad) * 0.5).floor();
                     let cpu_sub = match (state.cpu_temp_c, state.cpu_freq_ghz) {
                         (Some(t), Some(f)) => {
-                            format!("{:.0}%  {t:.0}C  {f:.2}GHz", state.model.cpu_percent)
+                            format!("{:.0}% {t:.0}C {f:.2}GHz", state.model.cpu_percent)
                         }
-                        (Some(t), None) => format!("{:.0}%  {t:.0}C", state.model.cpu_percent),
-                        (None, Some(f)) => format!("{:.0}%  {f:.2}GHz", state.model.cpu_percent),
+                        (Some(t), None) => format!("{:.0}% {t:.0}C", state.model.cpu_percent),
+                        (None, Some(f)) => format!("{:.0}% {f:.2}GHz", state.model.cpu_percent),
                         (None, None) => format!("{:.0}%", state.model.cpu_percent),
                     };
                     let ram_sub = match (state.ram_detail.is_empty(), state.swap_percent) {
                         (false, Some(s)) => {
                             format!(
-                                "{:.0}%  {}  Swap {:.0}%",
+                                "{:.0}% {} Swap {:.0}%",
                                 state.model.ram_percent, state.ram_detail, s
                             )
                         }
                         (false, None) => {
-                            format!("{:.0}%  {}", state.model.ram_percent, state.ram_detail)
+                            format!("{:.0}% {}", state.model.ram_percent, state.ram_detail)
                         }
                         (true, Some(s)) => {
-                            format!("{:.0}%  Swap {:.0}%", state.model.ram_percent, s)
+                            format!("{:.0}% Swap {:.0}%", state.model.ram_percent, s)
                         }
                         (true, None) => format!("{:.0}%", state.model.ram_percent),
                     };
@@ -3611,23 +3746,24 @@ fn extra_tab(
                             ..ProgressBar::default()
                         }
                         .draw(canvas, rect(rest.x, rest.y, rest.width, track_h));
-                        let label_h = painter.px(Style::FONT_SIZE_BODY + Style::SPACE_XS);
-                        line_label(
-                            canvas,
-                            painter,
-                            &subtitle,
-                            rect(rest.x, rest.y + track_h + gap * 0.5, rest.width, label_h),
-                            ColorRole::OnSurfaceVariant,
-                        );
+                        let label_h = painter.px(Style::FONT_SIZE_CAPTION + Style::SPACE_XS);
+                        painter
+                            .label(
+                                canvas,
+                                &subtitle,
+                                Style::FONT_SIZE_MINI,
+                                400,
+                                ColorRole::OnSurfaceVariant,
+                            )
+                            .draw(
+                                canvas,
+                                rect(rest.x, rest.y + track_h + gap * 0.5, rest.width, label_h),
+                            );
+                        let mut sub_y = rest.y + track_h + gap * 0.5 + label_h + gap * 0.5;
                         if !history.is_empty() {
                             draw_sparkline(
                                 canvas,
-                                rect(
-                                    rest.x,
-                                    rest.y + track_h + gap * 0.5 + label_h + gap * 0.5,
-                                    rest.width,
-                                    spark_h,
-                                ),
+                                rect(rest.x, sub_y, rest.width, spark_h),
                                 history,
                                 if index == 0 {
                                     ColorRole::Primary
@@ -3635,6 +3771,46 @@ fn extra_tab(
                                     ColorRole::Secondary
                                 },
                             );
+                            sub_y += spark_h + gap * 0.6;
+                        }
+                        if index == 0 && !state.cpu_cores.is_empty() {
+                            let cores = state.cpu_cores.len().min(32);
+                            let bars_h = painter.px(18.0);
+                            let slot_w = (rest.width / cores as f32).max(2.0);
+                            let bar_w = (slot_w - painter.px(2.0)).max(2.0);
+                            let bg = canvas.color(ColorRole::SurfaceContainerHigh);
+                            let fg = canvas.color(ColorRole::Primary);
+                            let warn = canvas.color(ColorRole::Error);
+                            for (c_idx, &pct) in state.cpu_cores.iter().take(cores).enumerate() {
+                                let bx = rest.x + c_idx as f32 * slot_w;
+                                canvas.rect(rect(bx, sub_y, bar_w, bars_h), 1.5, bg);
+                                let bh = (bars_h * (pct / 100.0).clamp(0.06, 1.0)).max(2.0);
+                                canvas.rect(
+                                    rect(bx, sub_y + bars_h - bh, bar_w, bh),
+                                    1.5,
+                                    if pct >= 85.0 { warn } else { fg },
+                                );
+                            }
+                        } else if index == 1 && core_h > 0.0 {
+                            let cores_txt = if state.cpu_cores.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{} cores online", state.cpu_cores.len())
+                            };
+                            if !cores_txt.is_empty() {
+                                painter
+                                    .label(
+                                        canvas,
+                                        &cores_txt,
+                                        Style::FONT_SIZE_MINI,
+                                        500,
+                                        ColorRole::OnSurfaceVariant,
+                                    )
+                                    .draw(
+                                        canvas,
+                                        rect(rest.x, sub_y, rest.width, painter.px(18.0)),
+                                    );
+                            }
                         }
                     }
                     y += stat_card_h + pad;
@@ -3647,10 +3823,17 @@ fn extra_tab(
                             ..ProgressBar::default()
                         }
                         .draw(canvas, rect(rest.x, rest.y, rest.width, track_h));
-                        let sub = match state.gpu_temp_c {
-                            Some(t) => format!("{val:.0}%  {t:.0}C"),
-                            None => format!("{val:.0}%"),
-                        };
+                        let mut parts = Vec::new();
+                        if state.gpu_percent.is_some() {
+                            parts.push(format!("{val:.0}%"));
+                        }
+                        if let Some(t) = state.gpu_temp_c {
+                            parts.push(format!("{t:.0}C"));
+                        }
+                        if !state.gpu_vram_detail.is_empty() {
+                            parts.push(format!("VRAM {}", state.gpu_vram_detail));
+                        }
+                        let sub = parts.join("  ");
                         let label_h = painter.px(Style::FONT_SIZE_BODY + Style::SPACE_XS);
                         line_label(
                             canvas,
@@ -3701,6 +3884,104 @@ fn extra_tab(
                         );
                         y += h + pad;
                     }
+                    if let Some(h) = proc_h {
+                        let area = rect(body.x, y, body.width, h);
+                        painter.card(canvas, area);
+                        let inner = inset(area, pad, pad);
+                        let sort_w = painter.px(44.0);
+                        let sort_gap = painter.px(Style::SPACE_XS);
+                        painter
+                            .label(
+                                canvas,
+                                "Top Processes",
+                                Style::FONT_SIZE_CAPTION,
+                                700,
+                                ColorRole::Primary,
+                            )
+                            .draw(
+                                canvas,
+                                rect(
+                                    inner.x,
+                                    inner.y,
+                                    (inner.width - 2.0 * sort_w - sort_gap - gap).max(1.0),
+                                    section_title_h,
+                                ),
+                            );
+                        let ram_x = right(inner) - sort_w;
+                        let cpu_x = ram_x - sort_gap - sort_w;
+                        for (id, text, x, active) in [
+                            ("sys-sort:cpu", "CPU", cpu_x, !state.process_sort_ram),
+                            ("sys-sort:ram", "RAM", ram_x, state.process_sort_ram),
+                        ] {
+                            Button {
+                                state: painter.interaction.state(id),
+                                font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                                padding_x: Some(painter.px(Style::SPACE_XS)),
+                                ..Button::new(
+                                    id,
+                                    text,
+                                    if active {
+                                        ButtonVariant::TabActive
+                                    } else {
+                                        ButtonVariant::Tonal
+                                    },
+                                )
+                            }
+                            .draw(canvas, rect(x, inner.y, sort_w, section_title_h));
+                        }
+                        let mut py = inner.y + section_title_h + gap;
+                        let kill_sz = painter.px(22.0);
+                        let stats_w = painter.px(116.0);
+                        for proc_item in state.top_processes.iter().take(5) {
+                            let row = rect(inner.x, py, inner.width, proc_row_h);
+                            row_background(canvas, row);
+                            let ri = inset(row, painter.px(8.0), 0.0);
+                            let name_w = (ri.width - stats_w - kill_sz - gap).max(1.0);
+                            painter
+                                .label(
+                                    canvas,
+                                    proc_item.name,
+                                    Style::FONT_SIZE_CAPTION,
+                                    600,
+                                    ColorRole::OnSurface,
+                                )
+                                .draw(canvas, rect(ri.x, ri.y, name_w, ri.height));
+                            let metric =
+                                format!("{:4.1}%  {:4}M", proc_item.cpu_percent, proc_item.ram_mb);
+                            let mut mlbl = painter.label(
+                                canvas,
+                                &metric,
+                                Style::FONT_SIZE_MINI,
+                                500,
+                                ColorRole::OnSurfaceVariant,
+                            );
+                            mlbl.align = TextAlign::End;
+                            mlbl.draw(
+                                canvas,
+                                rect(
+                                    right(ri) - kill_sz - gap * 0.5 - stats_w,
+                                    ri.y,
+                                    stats_w,
+                                    ri.height,
+                                ),
+                            );
+                            let kill_id = format!("sys-kill:{}", proc_item.pid);
+                            painter.icon(
+                                canvas,
+                                &kill_id,
+                                "x",
+                                rect(
+                                    right(ri) - kill_sz,
+                                    ri.y + (ri.height - kill_sz) * 0.5,
+                                    kill_sz,
+                                    kill_sz,
+                                ),
+                                ButtonVariant::Ghost,
+                            );
+                            py += proc_row_h + proc_gap;
+                        }
+                        y += h + pad;
+                    }
                     if let Some(h) = disks_h {
                         let area = rect(body.x, y, body.width, h);
                         let mut rest = section(canvas, painter, "Storage", area, h);
@@ -3729,6 +4010,286 @@ fn extra_tab(
                             .draw(canvas, rect(rest.x, rest.y + row_h, rest.width, track_h));
                             rest.y += row_h + track_h + gap;
                         }
+                        y += h + pad;
+                    }
+                    let tools_area = rect(body.x, y, body.width, tools_h);
+                    let tools_rest = section(canvas, painter, "Quick Tools", tools_area, tools_h);
+                    let tool_gap = painter.px(Style::SPACE_XS);
+                    let tools = [
+                        ("sys-tool:btop", "btop", "terminal"),
+                        ("sys-tool:mirror", "Mirrors", "server"),
+                        ("sys-tool:theme-hub", "Themes", "palette"),
+                        ("sys-tool:keybinds", "Keys", "keyboard"),
+                    ];
+                    let tw = ((tools_rest.width - tool_gap * (tools.len() - 1) as f32)
+                        / tools.len() as f32)
+                        .max(1.0);
+                    for (idx, (id, label, glyph)) in tools.into_iter().enumerate() {
+                        Button {
+                            state: painter.interaction.state(id),
+                            leading: Some(glyph),
+                            glyph_size: Some(painter.px(14.0)),
+                            font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                            padding_x: Some(painter.px(Style::SPACE_XS)),
+                            ..Button::new(id, label, ButtonVariant::Tonal)
+                        }
+                        .draw(
+                            canvas,
+                            rect(
+                                tools_rest.x + idx as f32 * (tw + tool_gap),
+                                tools_rest.y,
+                                tw,
+                                tool_btn_h,
+                            ),
+                        );
+                    }
+                },
+            );
+        }
+        ControlCenterTab::Capture => {
+            let section_title_h = painter.px(Style::CONTROL_HEIGHT_SM - Style::SPACE_SM);
+            let btn_h = painter.px(Style::CONTROL_HEIGHT_SM);
+            let btn_gap = painter.px(Style::SPACE_XS);
+            let rec_h = 2.0 * pad + section_title_h + gap + 2.0 * btn_h + btn_gap;
+            let disp_h = 2.0 * pad + section_title_h + gap + 2.0 * btn_h + btn_gap;
+            let shot_h = 2.0 * pad + section_title_h + gap + btn_h;
+            let total_h = rec_h + pad + disp_h + pad + shot_h;
+            painter.scroll(
+                canvas,
+                "capture-scrollbar",
+                body,
+                total_h,
+                state.scroll_offset,
+                |canvas, offset| {
+                    let mut y = body.y - offset;
+                    let draw_header =
+                        |canvas: &mut ControlCanvas<'_>,
+                         inner: Rect,
+                         title: &str,
+                         active: bool,
+                         status: &str,
+                         active_role: ColorRole| {
+                            let badge_w = painter.px(88.0);
+                            painter
+                                .label(
+                                    canvas,
+                                    title,
+                                    Style::FONT_SIZE_CAPTION,
+                                    700,
+                                    ColorRole::Primary,
+                                )
+                                .draw(
+                                    canvas,
+                                    rect(
+                                        inner.x,
+                                        inner.y,
+                                        (inner.width - badge_w - gap).max(1.0),
+                                        section_title_h,
+                                    ),
+                                );
+                            let badge =
+                                rect(right(inner) - badge_w, inner.y, badge_w, section_title_h);
+                            canvas.rect(
+                                badge,
+                                canvas.theme.radius(Style::RADIUS_MD),
+                                canvas.color(if active {
+                                    active_role
+                                } else {
+                                    ColorRole::SurfaceContainerHigh
+                                }),
+                            );
+                            centered_label(painter.label(
+                                canvas,
+                                status,
+                                Style::FONT_SIZE_MINI,
+                                700,
+                                if active {
+                                    ColorRole::OnPrimary
+                                } else {
+                                    ColorRole::OnSurfaceVariant
+                                },
+                            ))
+                            .draw(canvas, badge);
+                        };
+
+                    let rec_card = rect(body.x, y, body.width, rec_h);
+                    painter.card(canvas, rec_card);
+                    let rec_in = inset(rec_card, pad, pad);
+                    draw_header(
+                        canvas,
+                        rec_in,
+                        "Screen Recording",
+                        state.recording_active,
+                        if state.recording_active {
+                            nonempty(state.recording_label, "Recording")
+                        } else {
+                            "Idle"
+                        },
+                        ColorRole::Error,
+                    );
+                    let ry1 = rec_in.y + section_title_h + gap;
+                    let w3 = ((rec_in.width - 2.0 * btn_gap) / 3.0).max(1.0);
+                    for (idx, (id, label, glyph)) in [
+                        ("cap-record:full", "Full Screen", "video"),
+                        ("cap-record:region", "Region", "crop"),
+                        ("cap-record:gif", "GIF", "photo"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        Button {
+                            state: painter.interaction.state(id),
+                            leading: Some(glyph),
+                            glyph_size: Some(painter.px(14.0)),
+                            font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                            padding_x: Some(painter.px(Style::SPACE_XS)),
+                            ..Button::new(id, label, ButtonVariant::Tonal)
+                        }
+                        .draw(
+                            canvas,
+                            rect(rec_in.x + idx as f32 * (w3 + btn_gap), ry1, w3, btn_h),
+                        );
+                    }
+                    let ry2 = ry1 + btn_h + btn_gap;
+                    let w2 = ((rec_in.width - btn_gap) * 0.5).max(1.0);
+                    Button {
+                        state: painter.interaction.state("cap-record:audio"),
+                        leading: Some("mic"),
+                        glyph_size: Some(painter.px(14.0)),
+                        font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                        padding_x: Some(painter.px(Style::SPACE_XS)),
+                        ..Button::new("cap-record:audio", "With Audio", ButtonVariant::Tonal)
+                    }
+                    .draw(canvas, rect(rec_in.x, ry2, w2, btn_h));
+                    Button {
+                        state: painter.interaction.state("cap-record:stop"),
+                        leading: Some("player-stop"),
+                        glyph_size: Some(painter.px(14.0)),
+                        font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                        padding_x: Some(painter.px(Style::SPACE_XS)),
+                        ..Button::new(
+                            "cap-record:stop",
+                            "Stop Recording",
+                            if state.recording_active {
+                                ButtonVariant::Danger
+                            } else {
+                                ButtonVariant::Tonal
+                            },
+                        )
+                    }
+                    .draw(canvas, rect(rec_in.x + w2 + btn_gap, ry2, w2, btn_h));
+                    y += rec_h + pad;
+
+                    let disp_card = rect(body.x, y, body.width, disp_h);
+                    painter.card(canvas, disp_card);
+                    let disp_in = inset(disp_card, pad, pad);
+                    draw_header(
+                        canvas,
+                        disp_in,
+                        "Display & Share",
+                        state.sharing_active,
+                        if state.sharing_active {
+                            nonempty(state.sharing_label, "Active")
+                        } else {
+                            "Idle"
+                        },
+                        ColorRole::Primary,
+                    );
+                    let dy1 = disp_in.y + section_title_h + gap;
+                    for (idx, (id, label, glyph)) in [
+                        ("cap-display:menu", "Display Menu", "device-desktop"),
+                        ("cap-display:present", "Present", "presentation"),
+                        ("cap-display:virtual", "Virtual Share", "screen-share"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        Button {
+                            state: painter.interaction.state(id),
+                            leading: Some(glyph),
+                            glyph_size: Some(painter.px(14.0)),
+                            font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                            padding_x: Some(painter.px(Style::SPACE_XS)),
+                            ..Button::new(id, label, ButtonVariant::Tonal)
+                        }
+                        .draw(
+                            canvas,
+                            rect(disp_in.x + idx as f32 * (w3 + btn_gap), dy1, w3, btn_h),
+                        );
+                    }
+                    let dy2 = dy1 + btn_h + btn_gap;
+                    for (idx, (id, label, glyph, variant)) in [
+                        (
+                            "cap-display:push",
+                            "Push/Pull Win",
+                            "external-link",
+                            ButtonVariant::Tonal,
+                        ),
+                        (
+                            "cap-display:preview",
+                            "Preview",
+                            "eye",
+                            ButtonVariant::Tonal,
+                        ),
+                        (
+                            "cap-display:stop",
+                            "Stop Share",
+                            "x",
+                            if state.sharing_active {
+                                ButtonVariant::Danger
+                            } else {
+                                ButtonVariant::Tonal
+                            },
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        Button {
+                            state: painter.interaction.state(id),
+                            leading: Some(glyph),
+                            glyph_size: Some(painter.px(14.0)),
+                            font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                            padding_x: Some(painter.px(Style::SPACE_XS)),
+                            ..Button::new(id, label, variant)
+                        }
+                        .draw(
+                            canvas,
+                            rect(disp_in.x + idx as f32 * (w3 + btn_gap), dy2, w3, btn_h),
+                        );
+                    }
+                    y += disp_h + pad;
+
+                    let shot_card = rect(body.x, y, body.width, shot_h);
+                    let shot_rest =
+                        section(canvas, painter, "Screenshots & Color", shot_card, shot_h);
+                    let w4 = ((shot_rest.width - 3.0 * btn_gap) / 4.0).max(1.0);
+                    for (idx, (id, label, glyph)) in [
+                        ("cap-shot:full", "Full", "device-desktop"),
+                        ("cap-shot:region", "Region", "crop"),
+                        ("cap-shot:window", "Window", "app-window"),
+                        ("cap-shot:color", "Color", "color-picker"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        Button {
+                            state: painter.interaction.state(id),
+                            leading: Some(glyph),
+                            glyph_size: Some(painter.px(14.0)),
+                            font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                            padding_x: Some(painter.px(Style::SPACE_XS)),
+                            ..Button::new(id, label, ButtonVariant::Tonal)
+                        }
+                        .draw(
+                            canvas,
+                            rect(
+                                shot_rest.x + idx as f32 * (w4 + btn_gap),
+                                shot_rest.y,
+                                w4,
+                                btn_h,
+                            ),
+                        );
                     }
                 },
             );

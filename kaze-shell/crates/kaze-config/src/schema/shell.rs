@@ -223,6 +223,7 @@ pub(super) const SHELL: Field = Field::table(
         Field::bool("screen_time_enabled"),
         Field::bool("screen_time_colorize_icons"),
         Field::bool("shared_gl_context"),
+        Field::choices("render_backend", &["auto", "shm", "gpu"]),
         Field::bool("disable_mipmaps"),
         Field::choices("clipboard_auto_paste", CLIPBOARD_AUTO_PASTE),
         Field::string("clipboard_image_action_command"),

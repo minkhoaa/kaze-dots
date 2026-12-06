@@ -10,12 +10,23 @@ pub struct SpringAnimation {
 
 impl SpringAnimation {
     pub fn new(value: f32, stiffness: f32, damping: f32) -> Self {
+        let value = if value.is_finite() { value } else { 0.0 };
+        let stiffness = if stiffness.is_finite() {
+            stiffness.max(0.0)
+        } else {
+            0.0
+        };
+        let damping = if damping.is_finite() {
+            damping.max(0.0)
+        } else {
+            0.0
+        };
         Self {
             value,
             target: value,
             velocity: 0.0,
-            stiffness: stiffness.max(0.0),
-            damping: damping.max(0.0),
+            stiffness,
+            damping,
             threshold: 0.001,
         }
     }
@@ -35,12 +46,17 @@ impl SpringAnimation {
         spring
     }
     pub fn set_target(&mut self, target: f32) {
-        self.target = target;
+        if target.is_finite() {
+            self.target = target;
+        } else if !self.target.is_finite() {
+            self.target = 0.0;
+        }
     }
     pub fn target(&self) -> f32 {
         self.target
     }
     pub fn snap(&mut self, value: f32) {
+        let value = if value.is_finite() { value } else { 0.0 };
         self.value = value;
         self.target = value;
         self.velocity = 0.0;
@@ -51,8 +67,12 @@ impl SpringAnimation {
         }
     }
     pub fn set_params(&mut self, stiffness: f32, damping: f32) {
-        self.stiffness = stiffness.max(0.0);
-        self.damping = damping.max(0.0);
+        if stiffness.is_finite() {
+            self.stiffness = stiffness.max(0.0);
+        }
+        if damping.is_finite() {
+            self.damping = damping.max(0.0);
+        }
     }
     pub fn value(&self) -> f32 {
         self.value
@@ -61,15 +81,45 @@ impl SpringAnimation {
         self.velocity
     }
     pub fn is_idle(&self) -> bool {
-        (self.target - self.value).abs() <= self.threshold && self.velocity.abs() <= self.threshold
+        if !self.value.is_finite()
+            || !self.target.is_finite()
+            || !self.velocity.is_finite()
+            || !self.stiffness.is_finite()
+            || !self.damping.is_finite()
+            || !self.threshold.is_finite()
+        {
+            return true;
+        }
+        let scale = self.target.abs().max(self.value.abs()).max(1.0);
+        let pos_tol = self.threshold.max(scale * 1.0e-4);
+        let vel_tol = self.threshold.max(pos_tol * self.stiffness.sqrt().max(1.0));
+        (self.target - self.value).abs() <= pos_tol && self.velocity.abs() <= vel_tol
     }
     pub fn set_rest_threshold(&mut self, threshold: f32) {
-        self.threshold = threshold.max(f32::EPSILON);
+        if threshold.is_finite() {
+            self.threshold = threshold.max(f32::EPSILON);
+        }
     }
     pub fn advance(&mut self, delta_seconds: f32) -> f32 {
+        if !self.value.is_finite() || !self.target.is_finite() || !self.velocity.is_finite() {
+            let safe = if self.target.is_finite() {
+                self.target
+            } else if self.value.is_finite() {
+                self.value
+            } else {
+                0.0
+            };
+            self.value = safe;
+            self.target = safe;
+            self.velocity = 0.0;
+            return self.value;
+        }
         if self.is_idle() {
             self.value = self.target;
             self.velocity = 0.0;
+            return self.value;
+        }
+        if !delta_seconds.is_finite() {
             return self.value;
         }
         let dt = delta_seconds.clamp(0.0, 0.05) * 0.25;
@@ -79,7 +129,7 @@ impl SpringAnimation {
             self.velocity += acceleration * dt;
             self.value += self.velocity * dt;
         }
-        if self.is_idle() {
+        if !self.value.is_finite() || !self.velocity.is_finite() || self.is_idle() {
             self.value = self.target;
             self.velocity = 0.0;
         }
@@ -110,10 +160,54 @@ impl AnimationClock {
         if !self.active {
             return false;
         }
-        self.time += delta_seconds.max(0.0);
+        if delta_seconds.is_finite() {
+            self.time += delta_seconds.max(0.0);
+        }
         true
     }
     pub fn settle(&mut self) {
         self.active = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SpringAnimation;
+
+    #[test]
+    fn pixel_coordinate_spring_converges_without_ulp_stall() {
+        let mut spring = SpringAnimation::expressive_fast(1400.0);
+        spring.set_target(1500.0);
+        for _ in 0..180 {
+            spring.advance(1.0 / 75.0);
+        }
+        assert!(spring.is_idle());
+        assert_eq!(spring.value(), 1500.0);
+    }
+
+    #[test]
+    fn non_finite_inputs_never_trap_spring_active() {
+        let mut spring = SpringAnimation::new(f32::NAN, f32::INFINITY, f32::NAN);
+        assert!(spring.is_idle());
+        assert_eq!(spring.value(), 0.0);
+
+        spring.snap(10.0);
+        spring.set_target(f32::NAN);
+        assert!(spring.is_idle());
+        assert_eq!(spring.target(), 10.0);
+
+        spring.set_target(20.0);
+        let v = spring.advance(f32::NAN);
+        assert!(v.is_finite());
+
+        spring.snap(f32::INFINITY);
+        assert!(spring.is_idle());
+        assert_eq!(spring.value(), 0.0);
+
+        let mut extreme = SpringAnimation::new(0.0, f32::MAX, 0.0);
+        extreme.set_target(100.0);
+        let settled = extreme.advance(0.05);
+        assert!(settled.is_finite());
+        assert!(extreme.is_idle());
     }
 }

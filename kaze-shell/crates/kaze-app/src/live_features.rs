@@ -94,6 +94,7 @@ pub fn read_clipboard_text_bounded(max_bytes: usize, timeout_ms: u64) -> Option<
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let result = (|| {
         let mut stdout = child.stdout.take()?;
         if max_bytes == 0 {
@@ -104,7 +105,6 @@ pub fn read_clipboard_text_bounded(max_bytes: usize, timeout_ms: u64) -> Option<
             events: libc::POLLIN | libc::POLLHUP,
             revents: 0,
         };
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let remaining = deadline.saturating_duration_since(Instant::now());
         let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
         let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
@@ -136,11 +136,69 @@ pub fn read_clipboard_text_bounded(max_bytes: usize, timeout_ms: u64) -> Option<
         bytes.truncate(count);
         Some(String::from_utf8_lossy(&bytes).into_owned())
     })();
+    if result.is_some() {
+        while Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     if child.try_wait().ok().flatten().is_none() {
         let _ = child.kill();
     }
     child.wait().ok().filter(|status| status.success())?;
     result
+}
+
+fn capture_wayland_output_to_file(
+    target_output: Option<&str>,
+    show_cursor: bool,
+    jpeg: bool,
+    quality: u8,
+    dest: &Path,
+) -> Result<(), String> {
+    use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
+    use kaze_capture::screenshot_image::{encode, ScreenshotFormat};
+    use kaze_capture::wayland_capture::WaylandCaptureConnection;
+    use kaze_wayland::core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection};
+    use kaze_wayland::shell_wl::state::ShellWayland;
+    use kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind;
+
+    let mut core = WaylandConnection::new(ConnectionPurpose::Primary);
+    core.connect().map_err(|err| err.to_string())?;
+    let _ = core.roundtrip();
+    let shell = ShellWayland::new(&core, CompositorKind::Hyprland)
+        .ok_or_else(|| "wayland shell globals unavailable".to_owned())?;
+    let conn = WaylandCaptureConnection::new(&core, &shell.state).map_err(|err| err.to_string())?;
+    let mut backend = ProtocolBackend { connection: conn };
+    if !backend.available() {
+        return Err("screencopy protocol unavailable".to_owned());
+    }
+    let outputs = core.outputs();
+    let chosen = if let Some(selector) = target_output {
+        outputs
+            .iter()
+            .find(|out| out.connector_name == selector || out.description == selector)
+            .ok_or_else(|| format!("unknown output: {selector}"))?
+    } else {
+        outputs
+            .first()
+            .ok_or_else(|| "no Wayland outputs available".to_owned())?
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let img = backend
+        .output_frame(chosen.id, None, show_cursor, deadline)
+        .map_err(|err| err.to_string())?;
+    let format = if jpeg {
+        ScreenshotFormat::Jpeg
+    } else {
+        ScreenshotFormat::Png
+    };
+    let mut encoded = Vec::new();
+    encode(&img, format, quality, &mut encoded).map_err(|err| err.to_string())?;
+    fs::write(dest, &encoded).map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 fn command_output_bounded(
@@ -1327,6 +1385,8 @@ impl LiveFeatures {
             },
             quality: sc.quality.clamp(1, 100) as u8,
             backdrop: None,
+            geom_only: false,
+            save_only_path: None,
         }
     }
 
@@ -1368,7 +1428,7 @@ impl LiveFeatures {
                 })
                 .unwrap_or_else(std::env::temp_dir)
         };
-        if options.save_to_file {
+        if options.save_to_file && options.save_only_path.is_none() {
             fs::create_dir_all(&dir)
                 .map_err(|e| format!("cannot create screenshot directory: {e}"))?;
         }
@@ -1424,14 +1484,104 @@ impl LiveFeatures {
                 format!("{with_mode}.{ext}")
             }
         };
-        let capture_path = if options.save_to_file {
+        struct TempCaptureGuard(Option<PathBuf>);
+        impl Drop for TempCaptureGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        let mut temp_guard = TempCaptureGuard(None);
+        let capture_path = if let Some(explicit) = &options.save_only_path {
+            if let Some(parent) = explicit.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create screenshot directory: {e}"))?;
+            }
+            explicit.clone()
+        } else if options.save_to_file {
             dir.join(&fname)
         } else {
-            std::env::temp_dir().join(format!("kaze-screenshot-{stamp}.{ext}"))
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let base = std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let uid = unsafe { libc::geteuid() };
+                    let fallback = PathBuf::from(format!("/tmp/kaze-runtime-{uid}"));
+                    let _ = fs::create_dir_all(&fallback);
+                    let _ = fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700));
+                    fallback
+                });
+            let _ = fs::create_dir_all(&base);
+            let path = base.join(format!(
+                "kaze-screenshot-{}-{stamp}.{ext}",
+                std::process::id()
+            ));
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path);
+            temp_guard.0 = Some(path.clone());
+            path
         };
         let mut grim_geometry: Option<String> = None;
         let mut grim_output: Option<String> = None;
         let target_arg = request.target.trim();
+        if mode == "fullscreen"
+            && target_arg != "pick"
+            && target_arg != "all"
+            && capture_wayland_output_to_file(
+                (!target_arg.is_empty()).then_some(target_arg),
+                options.show_cursor,
+                jpeg,
+                quality,
+                &capture_path,
+            )
+            .is_ok()
+        {
+            let need_bytes = options.copy_to_clipboard
+                || (options.pipe_to_command && !options.pipe_command.trim().is_empty());
+            if need_bytes {
+                use std::io::Write;
+                if let Ok(bytes) = fs::read(&capture_path) {
+                    if options.copy_to_clipboard {
+                        let mime = if jpeg { "image/jpeg" } else { "image/png" };
+                        if let Ok(mut child) = Command::new("wl-copy")
+                            .args(["--type", mime])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                let _ = stdin.write_all(&bytes);
+                            }
+                            let _ = child.wait();
+                        }
+                    }
+                    if options.pipe_to_command && !options.pipe_command.trim().is_empty() {
+                        if let Ok(mut child) = Command::new("sh")
+                            .args(["-c", &options.pipe_command])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                let _ = stdin.write_all(&bytes);
+                            }
+                            let _ = child.wait();
+                        }
+                    }
+                }
+            }
+            if !options.save_to_file {
+                let _ = fs::remove_file(&capture_path);
+            }
+            return Ok(capture_path);
+        }
         match mode {
             "fullscreen" => {
                 if target_arg == "pick" {
@@ -1744,12 +1894,8 @@ impl LiveFeatures {
             let _ = context.apply_custom_colors(&user_root);
         }
         let mut applied = 0usize;
-        let gtk3_dir = kaze_theme::gtk_extensions::gtk_config_dir(
-            kaze_theme::gtk_extensions::GtkToolkit::Gtk3,
-        );
-        let gtk4_dir = kaze_theme::gtk_extensions::gtk_config_dir(
-            kaze_theme::gtk_extensions::GtkToolkit::Gtk4,
-        );
+        let gtk3_dir = config_home.join("gtk-3.0");
+        let gtk4_dir = config_home.join("gtk-4.0");
         let mut gtk3_files = Vec::new();
         let mut gtk4_files = Vec::new();
         let toolkits = kaze_theme::gtk_extensions::GtkToolkits {
@@ -2063,13 +2209,50 @@ impl LiveFeatures {
 }
 
 fn write_file_atomic(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let target = fs::canonicalize(output).unwrap_or_else(|_| output.to_path_buf());
-    if let Some(parent) = target.parent() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let tmp = target.with_extension("kaze-tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, &target)
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("kaze");
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{stem}.kaze-tmp-{pid}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                drop(file);
+                if let Err(err) = fs::rename(&tmp, output) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "tmp")))
 }
 
 fn ensure_terminal_tokens(palette: &mut GeneratedPalette) {
@@ -2623,6 +2806,7 @@ mod tests {
 
     #[test]
     fn theme_templates_render_builtins_and_user_template() -> std::io::Result<()> {
+        crate::shell_identity::shell_application_identity();
         let dir = tempfile::tempdir()?;
         let cfg_home = dir.path().join("config");
         let user_in = dir.path().join("custom.tpl");
@@ -2706,6 +2890,7 @@ mod tests {
 
     #[test]
     fn apply_theme_templates_service_writes_builtin_theme_files() -> std::io::Result<()> {
+        crate::shell_identity::shell_application_identity();
         let dir = tempfile::tempdir()?;
         let cfg_home = dir.path().join("config");
         std::fs::create_dir_all(&cfg_home)?;

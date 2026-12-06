@@ -140,9 +140,18 @@ def probe(seconds, guest_sudo_pss=False, phase="T0", wallpaper=False):
     for unit, comm in CORE.items():
         if len([pid for pid, desc in last.items() if desc[:2] == (comm, unit)]) != 1:
             err.append(f"expected exactly one {comm} in {unit}")
+    shell_helpers = {
+        pid: comm
+        for pid, (comm, unit, _) in last.items()
+        if unit == SHELL_UNIT and comm != SHELL_COMM
+    }
+    if phase == "T0" and shell_helpers:
+        err.append(f"unexpected helper processes in {SHELL_UNIT}: {shell_helpers}")
     print(f"dt={stop - start:.2f}s")
     totals = defaultdict(lambda: [0.0, 0.0, 0.0])
     shell_pss = 0.0
+    shell_threads = 0
+    shell_counted = False
     for pid, (comm, unit, group) in sorted(last.items()):
         prefix = f"{group:12s} {pid:5d} {comm:<16s} {unit:<36s}"
         try:
@@ -152,7 +161,7 @@ def probe(seconds, guest_sudo_pss=False, phase="T0", wallpaper=False):
             prefix += "  PSS n/a  "
         else:
             totals[group][0] += pss
-            if (comm, unit) == (SHELL_COMM, SHELL_UNIT):
+            if unit == SHELL_UNIT or comm == SHELL_COMM:
                 shell_pss += pss
             prefix += f" {pss:6.2f} MiB"
         if pid not in before or pid not in after:
@@ -170,8 +179,11 @@ def probe(seconds, guest_sudo_pss=False, phase="T0", wallpaper=False):
         totals[group][1] += cpu
         totals[group][2] += ctx
         print(f"{prefix} {cpu:5.2f}% {ctx:5.2f} CS/s ({len(cs1)} threads)")
-        if phase == "T0" and (comm, unit) == (SHELL_COMM, SHELL_UNIT):
-            err.extend(daemon_budget(shell_pss, len(cs1), wallpaper))
+        if unit == SHELL_UNIT or comm == SHELL_COMM:
+            shell_threads += len(cs1)
+            shell_counted = True
+    if phase == "T0" and shell_counted:
+        err.extend(daemon_budget(shell_pss, shell_threads, wallpaper))
     for group in ("shell", "session", "outside", "unclassified"):
         pss, cpu, ctx = totals[group]
         print(f"{group:12s} total: {pss:.2f} MiB, {cpu:.2f}% CPU, {ctx:.2f} CS/s")

@@ -95,13 +95,13 @@ cmd_up() {
     if [ -e "$WARM_DIR" ]; then
         rm -rf -- "$WARM_DIR"
     fi
-    make_overlay "$BASE_VMDIR" "$WARM_DIR"
-    chmod 700 -- "$WARM_DIR"
-    VMDIR="$WARM_DIR"
 
     local started=false
     fail_cleanup() {
+        trap - EXIT
+        trap '' INT TERM
         if [ "$started" = false ]; then
+            VMDIR="$WARM_DIR"
             if [ -f "$WARM_DIR/vm.pid" ]; then
                 vm_pid="$(<"$WARM_DIR/vm.pid")"
                 stop_vm || true
@@ -111,7 +111,13 @@ cmd_up() {
             fi
         fi
     }
-    trap fail_cleanup EXIT INT TERM
+    trap fail_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    make_overlay "$BASE_VMDIR" "$WARM_DIR"
+    chmod 700 -- "$WARM_DIR"
+    VMDIR="$WARM_DIR"
 
     local start now
     start="$(date +%s)"
@@ -189,12 +195,12 @@ cmd_push() {
     if [ "$debug" = true ]; then
         bin="$REPO_DIR/kaze-shell/target/debug/kaze-shell"
         if [ "$no_build" = false ]; then
-            (cd "$REPO_DIR/kaze-shell" && cargo build -p kaze-cli --frozen)
+            (cd "$REPO_DIR/kaze-shell" && cargo build -p kaze-app --bin kaze-shell --frozen)
         fi
     else
         bin="$REPO_DIR/kaze-shell/target/release/kaze-shell"
         if [ "$no_build" = false ]; then
-            (cd "$REPO_DIR/kaze-shell" && cargo build --release -p kaze-cli --frozen)
+            (cd "$REPO_DIR/kaze-shell" && cargo build --release -p kaze-app --bin kaze-shell --frozen)
         fi
     fi
 

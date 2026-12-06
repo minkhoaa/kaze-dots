@@ -17,7 +17,10 @@ local repo_dir = os.getenv("KAZE_DOTS_DIR")
 if repo_dir and repo_dir ~= "" then
     paths[#paths + 1] = repo_dir .. "/lua/?.lua"
 end
-local data_home = os.getenv("XDG_DATA_HOME") or ((os.getenv("HOME") or "") .. "/.local/share")
+local data_home = os.getenv("XDG_DATA_HOME")
+if data_home == nil or data_home == "" then
+    data_home = (os.getenv("HOME") or "") .. "/.local/share"
+end
 paths[#paths + 1] = script_dir .. "/../lua/?.lua"
 paths[#paths + 1] = data_home .. "/kaze-dots/lua/?.lua"
 paths[#paths + 1] = package.path
@@ -210,11 +213,11 @@ end
 local function open_hub_window(reload, initial_tab, live_preview)
     local addr, is_active = find_existing_hub_window()
     if addr then
-        local win_arg = "'address:0x" .. addr .. "'"
+        local target = "address:0x" .. addr
         if is_active then
-            os.execute("hyprctl dispatch " .. q("hl.dsp.window.close({ window = " .. win_arg .. " })") .. " >/dev/null 2>&1")
+            os.execute("hyprctl dispatch closewindow " .. q(target) .. " >/dev/null 2>&1")
         else
-            os.execute("hyprctl dispatch " .. q("hl.dsp.focus({ window = " .. win_arg .. " })") .. " >/dev/null 2>&1")
+            os.execute("hyprctl dispatch focuswindow " .. q(target) .. " >/dev/null 2>&1")
         end
         os.exit(0)
     end
@@ -414,6 +417,14 @@ elseif mode == "themes" then
 elseif mode == "hub" then
     local sig = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
     if sig and sig ~= "" then
+        local sub = "panel-toggle theme-hub"
+        if hub_tab then
+            sub = sub .. " " .. q(hub_tab)
+        end
+        local ok = os.execute("kaze-shell msg " .. sub .. " >/dev/null 2>&1")
+        if ok == true or ok == 0 then
+            os.exit(0)
+        end
         open_hub_window(reload, hub_tab, live_preview)
     elseif is_interactive_tty() then
         run_hub_tui(reload, hub_tab, live_preview)

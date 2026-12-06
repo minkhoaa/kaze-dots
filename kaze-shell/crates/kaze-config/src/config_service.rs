@@ -238,7 +238,7 @@ impl ConfigService {
             watcher,
         };
         service.read_overrides();
-        service.load_all();
+        service.load_all(false);
         Ok(service)
     }
 
@@ -486,7 +486,7 @@ impl ConfigService {
     }
 
     pub fn force_reload(&mut self) {
-        self.reload_with_callbacks(false);
+        self.reload_with_callbacks(true);
     }
 
     pub fn watch_fd(&self) -> Option<RawFd> {
@@ -536,7 +536,7 @@ impl ConfigService {
         if read_overrides {
             self.read_overrides();
         }
-        let wallpaper_changed = self.load_all();
+        let wallpaper_changed = self.load_all(true);
         if wallpaper_changed {
             self.notify_wallpaper_changed();
         }
@@ -568,7 +568,7 @@ impl ConfigService {
         self.last_written_overrides = None;
     }
 
-    fn load_all(&mut self) -> bool {
+    fn load_all(&mut self, is_reload: bool) -> bool {
         let mut source =
             merge_config_with_includes(&self.paths.config_dir, &self.paths.system_dirs);
         self.refresh_watches(&source);
@@ -584,7 +584,8 @@ impl ConfigService {
             }
             let (merged, migrated, mut issues) = build_layers(&source, &self.overrides)?;
             let diagnostics = validate_merged_config(&merged, &source.origins);
-            if let Some(problem) = first_problem(&diagnostics, Some(RecoveryScope::Document)) {
+            let scope = (!is_reload).then_some(RecoveryScope::Document);
+            if let Some(problem) = first_problem(&diagnostics, scope) {
                 return Err(problem);
             }
             let wallpaper = WallpaperState::from_table(&merged);
@@ -846,7 +847,7 @@ impl ConfigService {
             }
             self.write_overrides(candidate)?;
             match effects {
-                MutationEffects::Reload => self.force_reload(),
+                MutationEffects::Reload => self.reload_with_callbacks(false),
                 MutationEffects::WallpaperOnly | MutationEffects::FavoritesOnly => {
                     let (merged, _, _) = build_layers(&source, &self.overrides)?;
                     self.wallpaper = WallpaperState::from_table(&merged);
@@ -855,7 +856,7 @@ impl ConfigService {
                     }
                 }
                 MutationEffects::WallpaperSelection => {
-                    self.load_all();
+                    self.load_all(true);
                     self.notify_reload();
                     self.notify_wallpaper_changed();
                 }
@@ -1012,7 +1013,11 @@ impl ConfigService {
         match command {
             "config-reload" => {
                 self.force_reload();
-                Some("ok\n".to_owned())
+                if let Some(problem) = &self.problem {
+                    Some(format!("error: {}\n", problem.message))
+                } else {
+                    Some("ok\n".to_owned())
+                }
             }
             "config-get" => {
                 let Some(path) = single_shell_word(args) else {
@@ -1616,5 +1621,43 @@ mod tests {
             Some(("plugin_settings.'has space'.value", "[1, 2]")),
         );
         assert!(split_config_set_args("plugin_settings.'open value").is_none());
+    }
+
+    #[test]
+    fn value_error_reload_preserves_active_config_and_recovers() {
+        let (_temp, mut service, source) = fixture(false);
+        let before = service.config_table();
+        assert!(service.config().dock.enabled);
+        fs::write(
+            &source,
+            "[dock]\nenabled = false\n[location]\ncustom_schedule = true\nsunrise = \"bad\"\n",
+        )
+        .expect("value error config");
+        service.force_reload();
+        assert!(service.problem().is_some());
+        assert!(Arc::ptr_eq(&before, &service.config_table()));
+        assert!(service.config().dock.enabled);
+        fs::write(&source, "[dock]\nenabled = false\n").expect("repaired config");
+        service.force_reload();
+        assert!(service.problem().is_none());
+        assert!(!service.config().dock.enabled);
+    }
+
+    #[test]
+    fn force_reload_recovers_after_external_settings_repair() {
+        let (_temp, mut service, _) = fixture(false);
+        let settings = service.paths().settings_path.clone();
+        fs::write(&settings, "[dock\nenabled = false\n").expect("malformed settings");
+        let failed = service.handle_ipc("config-reload", "");
+        assert!(failed.is_some_and(|reply| reply.starts_with("error: ")));
+        assert!(service.problem().is_some());
+        assert!(service.config().dock.enabled);
+        fs::write(&settings, "[dock]\nenabled = false\n").expect("repaired settings");
+        assert_eq!(
+            service.handle_ipc("config-reload", "").as_deref(),
+            Some("ok\n")
+        );
+        assert!(service.problem().is_none());
+        assert!(!service.config().dock.enabled);
     }
 }

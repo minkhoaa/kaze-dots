@@ -1234,6 +1234,7 @@ config_struct! {
         screen_time_enabled: bool,
         screen_time_colorize_icons: bool,
         shared_gl_context: bool = true,
+        render_backend: String = "auto".into(),
         disable_mipmaps: bool,
         clipboard_auto_paste: ClipboardAutoPasteMode,
         clipboard_image_action_command: String,

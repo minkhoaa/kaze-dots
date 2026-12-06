@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kaze_render::animation::{Easing, SpringAnimation};
@@ -18,9 +19,40 @@ enum PanelPhase {
 }
 
 #[derive(Clone)]
+pub enum CachedTransitionSource {
+    Pixmap(FramePixmap),
+    Scene(Arc<Scene>),
+}
+
+fn strip_transition(scene: &Scene) -> Arc<Scene> {
+    let mut copy = scene.clone();
+    copy.transition = None;
+    Arc::new(copy)
+}
+
+fn build_transition_scene(
+    source: &CachedTransitionSource,
+    width: u32,
+    height: u32,
+    mut transition: SurfaceTransition,
+) -> Scene {
+    match source {
+        CachedTransitionSource::Pixmap(frame) => {
+            transition.cached_frame = Some(frame.clone());
+            Scene::new(width, height).with_transition(transition)
+        }
+        CachedTransitionSource::Scene(scene) => {
+            let mut out = (**scene).clone();
+            out.transition = Some(transition);
+            out
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct ClosingPanelSnapshot {
     pub spec: SurfaceSpec,
-    pub frame: FramePixmap,
+    pub source: CachedTransitionSource,
     pub base_margins: (i32, i32, i32, i32),
 }
 
@@ -30,12 +62,13 @@ struct ToastTrack {
     top: SpringAnimation,
     exiting: bool,
     last_spec: Option<SurfaceSpec>,
-    last_frame: Option<FramePixmap>,
+    last_frame: Option<CachedTransitionSource>,
 }
 
 pub struct ShellMotion {
     live: bool,
     enabled: bool,
+    gpu_transitions: bool,
     speed: f32,
     scale: f32,
     last_tick: Instant,
@@ -44,7 +77,7 @@ pub struct ShellMotion {
     panel_phase: PanelPhase,
     panel_started: Instant,
     panel_progress: f32,
-    panel_cached: Option<(PanelId, u32, u32, FramePixmap)>,
+    panel_cached: Option<(PanelId, u32, u32, CachedTransitionSource)>,
     panel_cached_spec: Option<(PanelId, SurfaceSpec)>,
     closing_panel: Option<ClosingPanelSnapshot>,
 
@@ -63,7 +96,7 @@ pub struct ShellMotion {
     osd_level: SpringAnimation,
     osd_active_last: bool,
     osd_last_spec: Option<SurfaceSpec>,
-    osd_last_frame: Option<FramePixmap>,
+    osd_last_frame: Option<CachedTransitionSource>,
 
     toasts: HashMap<u32, ToastTrack>,
 
@@ -85,8 +118,8 @@ pub struct ShellMotion {
     cc_bright: SpringAnimation,
     cc_sliders_init: bool,
 
-    wp_prev: Option<FramePixmap>,
-    wp_next: Option<FramePixmap>,
+    wp_prev: Option<CachedTransitionSource>,
+    wp_next: Option<CachedTransitionSource>,
     wp_started: Instant,
     wp_animating: bool,
     wp_duration_ms: f32,
@@ -114,6 +147,7 @@ impl ShellMotion {
         Self {
             live: false,
             enabled: true,
+            gpu_transitions: false,
             speed: 1.0,
             scale: 1.0,
             last_tick: now,
@@ -185,6 +219,33 @@ impl ShellMotion {
             self.wp_prev = None;
             self.wp_next = None;
             self.wp_animating = false;
+        }
+    }
+
+    pub fn set_gpu_transitions(&mut self, enabled: bool) {
+        if self.gpu_transitions != enabled {
+            self.gpu_transitions = enabled;
+            self.panel_cached = None;
+            self.panel_cached_spec = None;
+            self.closing_panel = None;
+            self.osd_last_frame = None;
+            for track in self.toasts.values_mut() {
+                track.last_frame = None;
+            }
+            self.wp_prev = None;
+            self.wp_next = None;
+            self.wp_animating = false;
+        }
+    }
+
+    fn capture_source(&self, scene: &Scene) -> Option<CachedTransitionSource> {
+        if self.gpu_transitions {
+            Some(CachedTransitionSource::Scene(strip_transition(scene)))
+        } else {
+            SoftwareRenderer::new(self.scale)
+                .render_frame(scene)
+                .ok()
+                .map(CachedTransitionSource::Pixmap)
         }
     }
 
@@ -284,7 +345,7 @@ impl ShellMotion {
         {
             return None;
         }
-        let (cached_id, w, h, frame) = self.panel_cached.as_ref()?;
+        let (cached_id, w, h, source) = self.panel_cached.as_ref()?;
         let (spec_id, spec) = self.panel_cached_spec.as_ref()?;
         if cached_id != panel_id || spec_id != panel_id || spec.width != *w || spec.height != *h {
             return None;
@@ -320,18 +381,21 @@ impl ShellMotion {
                 18.0 * (1.0 - spatial),
             )
         };
-        let scene = Scene::new(spec.width, spec.height).with_transition(SurfaceTransition {
-            translate_x: 0.0,
-            translate_y: ty,
-            scale_x: sx,
-            scale_y: sy,
-            pivot_x,
-            pivot_y,
-            opacity: alpha.clamp(0.0, 1.0),
-            cached_frame: Some(frame.clone()),
-            crossfade_from: None,
-            crossfade_alpha: 0.0,
-        });
+        let scene = build_transition_scene(
+            source,
+            spec.width,
+            spec.height,
+            SurfaceTransition {
+                translate_x: 0.0,
+                translate_y: ty,
+                scale_x: sx,
+                scale_y: sy,
+                pivot_x,
+                pivot_y,
+                opacity: alpha.clamp(0.0, 1.0),
+                ..SurfaceTransition::default()
+            },
+        );
         Some((spec.clone(), scene))
     }
 
@@ -483,16 +547,12 @@ impl ShellMotion {
             }
             None => {
                 if let Some(spec) = last_open_spec {
-                    let cached_frame = self
+                    let cached_source = self
                         .panel_cached
                         .take()
-                        .map(|(_, _, _, frame)| frame)
-                        .or_else(|| {
-                            last_open_scene.and_then(|scene| {
-                                SoftwareRenderer::new(self.scale).render_frame(scene).ok()
-                            })
-                        });
-                    if let Some(frame) = cached_frame {
+                        .map(|(_, _, _, src)| src)
+                        .or_else(|| last_open_scene.and_then(|scene| self.capture_source(scene)));
+                    if let Some(source) = cached_source {
                         let base_margins = spec.margins;
                         self.closing_panel = Some(ClosingPanelSnapshot {
                             spec: SurfaceSpec {
@@ -500,7 +560,7 @@ impl ShellMotion {
                                 input_rect: Some((0, 0, 0, 0)),
                                 ..spec
                             },
-                            frame,
+                            source,
                             base_margins,
                         });
                         self.panel_id = None;
@@ -536,19 +596,23 @@ impl ShellMotion {
         }
         let spatial = Easing::ExpressiveDefaultSpatial.sample(t);
         let alpha = Easing::ExpressiveFastEffects.sample(t);
-        let frame = match &self.panel_cached {
-            Some((id, w, h, f)) if id == panel_id && *w == spec.width && *h == spec.height => {
-                Some(f.clone())
+        let source = match &self.panel_cached {
+            Some((id, w, h, src)) if id == panel_id && *w == spec.width && *h == spec.height => {
+                Some(src.clone())
             }
             _ => {
-                let rendered = SoftwareRenderer::new(self.scale).render_frame(scene).ok();
-                if let Some(f) = &rendered {
+                let captured = self.capture_source(scene);
+                if let Some(src) = &captured {
                     self.panel_cached =
-                        Some((panel_id.clone(), spec.width, spec.height, f.clone()));
+                        Some((panel_id.clone(), spec.width, spec.height, src.clone()));
                     self.panel_cached_spec = Some((panel_id.clone(), spec.clone()));
                 }
-                rendered
+                captured
             }
+        };
+        let frame = match source {
+            Some(CachedTransitionSource::Pixmap(f)) => Some(f),
+            _ => None,
         };
         let is_top = spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM);
         let is_bottom = spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP);
@@ -587,8 +651,7 @@ impl ShellMotion {
             pivot_y,
             opacity: alpha.clamp(0.0, 1.0),
             cached_frame: frame,
-            crossfade_from: None,
-            crossfade_alpha: 0.0,
+            ..SurfaceTransition::default()
         });
     }
 
@@ -631,18 +694,21 @@ impl ShellMotion {
                 10.0 * e,
             )
         };
-        let scene = Scene::new(spec.width, spec.height).with_transition(SurfaceTransition {
-            translate_x: 0.0,
-            translate_y: ty,
-            scale_x: sx,
-            scale_y: sy,
-            pivot_x,
-            pivot_y,
-            opacity: (1.0 - e).clamp(0.0, 1.0),
-            cached_frame: Some(snap.frame.clone()),
-            crossfade_from: None,
-            crossfade_alpha: 0.0,
-        });
+        let scene = build_transition_scene(
+            &snap.source,
+            spec.width,
+            spec.height,
+            SurfaceTransition {
+                translate_x: 0.0,
+                translate_y: ty,
+                scale_x: sx,
+                scale_y: sy,
+                pivot_x,
+                pivot_y,
+                opacity: (1.0 - e).clamp(0.0, 1.0),
+                ..SurfaceTransition::default()
+            },
+        );
         Some((spec, scene))
     }
 
@@ -691,8 +757,8 @@ impl ShellMotion {
         let p_unit = p.clamp(0.0, 1.0);
         if (p - 1.0).abs() < 0.002 && self.osd_presence.is_idle() {
             if active {
-                if let Ok(rendered) = SoftwareRenderer::new(self.scale).render_frame(scene) {
-                    self.osd_last_frame = Some(rendered);
+                if let Some(captured) = self.capture_source(scene) {
+                    self.osd_last_frame = Some(captured);
                 }
             }
             return;
@@ -704,12 +770,16 @@ impl ShellMotion {
         } else {
             0.0
         };
-        let cached = if !active {
+        let cached_source = if !active {
             self.osd_last_frame.clone()
         } else {
-            let rendered = SoftwareRenderer::new(self.scale).render_frame(scene).ok();
-            self.osd_last_frame = rendered.clone();
-            rendered
+            let captured = self.capture_source(scene);
+            self.osd_last_frame = captured.clone();
+            captured
+        };
+        let cached = match cached_source {
+            Some(CachedTransitionSource::Pixmap(f)) => Some(f),
+            _ => None,
         };
         scene.transition = Some(SurfaceTransition {
             translate_x: 0.0,
@@ -720,8 +790,7 @@ impl ShellMotion {
             pivot_y: spec.height as f32 * 0.5,
             opacity: p_unit,
             cached_frame: cached,
-            crossfade_from: None,
-            crossfade_alpha: 0.0,
+            ..SurfaceTransition::default()
         });
     }
 
@@ -734,7 +803,7 @@ impl ShellMotion {
             return None;
         }
         let spec = self.osd_last_spec.clone()?;
-        let frame = self.osd_last_frame.clone()?;
+        let source = self.osd_last_frame.clone()?;
         let p_unit = p.clamp(0.0, 1.0);
         let ty = if spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM) {
             -26.0 * (1.0 - p_unit)
@@ -743,18 +812,21 @@ impl ShellMotion {
         } else {
             0.0
         };
-        let scene = Scene::new(spec.width, spec.height).with_transition(SurfaceTransition {
-            translate_x: 0.0,
-            translate_y: ty,
-            scale_x: 0.90 + 0.10 * p_unit,
-            scale_y: 0.88 + 0.12 * p_unit,
-            pivot_x: spec.width as f32 * 0.5,
-            pivot_y: spec.height as f32 * 0.5,
-            opacity: p_unit,
-            cached_frame: Some(frame),
-            crossfade_from: None,
-            crossfade_alpha: 0.0,
-        });
+        let scene = build_transition_scene(
+            &source,
+            spec.width,
+            spec.height,
+            SurfaceTransition {
+                translate_x: 0.0,
+                translate_y: ty,
+                scale_x: 0.90 + 0.10 * p_unit,
+                scale_y: 0.88 + 0.12 * p_unit,
+                pivot_x: spec.width as f32 * 0.5,
+                pivot_y: spec.height as f32 * 0.5,
+                opacity: p_unit,
+                ..SurfaceTransition::default()
+            },
+        );
         Some((spec, scene))
     }
 
@@ -768,6 +840,18 @@ impl ShellMotion {
         if !self.is_active_mode() {
             return;
         }
+        let gpu_transitions = self.gpu_transitions;
+        let scale = self.scale;
+        let capture = |s: &Scene| {
+            if gpu_transitions {
+                Some(CachedTransitionSource::Scene(strip_transition(s)))
+            } else {
+                SoftwareRenderer::new(scale)
+                    .render_frame(s)
+                    .ok()
+                    .map(CachedTransitionSource::Pixmap)
+            }
+        };
         let track = self.toasts.entry(id).or_insert_with(|| {
             let mut slide = SpringAnimation::expressive_spatial(0.0);
             slide.set_target(1.0);
@@ -793,8 +877,12 @@ impl ShellMotion {
             || offset_y.abs() > 0.5
             || !track.top.is_idle()
         {
-            let rendered = SoftwareRenderer::new(self.scale).render_frame(scene).ok();
-            track.last_frame = rendered.clone();
+            let captured = capture(scene);
+            track.last_frame = captured.clone();
+            let cached = match captured {
+                Some(CachedTransitionSource::Pixmap(f)) => Some(f),
+                _ => None,
+            };
             scene.transition = Some(SurfaceTransition {
                 translate_x: slide_x,
                 translate_y: offset_y,
@@ -803,12 +891,11 @@ impl ShellMotion {
                 pivot_x: spec.width as f32,
                 pivot_y: spec.height as f32 * 0.5,
                 opacity: p_unit,
-                cached_frame: rendered,
-                crossfade_from: None,
-                crossfade_alpha: 0.0,
+                cached_frame: cached,
+                ..SurfaceTransition::default()
             });
         } else if track.last_frame.is_none() {
-            track.last_frame = SoftwareRenderer::new(self.scale).render_frame(scene).ok();
+            track.last_frame = capture(scene);
         }
     }
 
@@ -860,22 +947,25 @@ impl ShellMotion {
             return None;
         }
         let mut spec = track.last_spec.clone()?;
-        let frame = track.last_frame.clone()?;
+        let source = track.last_frame.clone()?;
         let p_unit = p.clamp(0.0, 1.0);
         spec.keyboard_mode = KeyboardMode::None;
         spec.input_rect = Some((0, 0, 0, 0));
-        let scene = Scene::new(spec.width, spec.height).with_transition(SurfaceTransition {
-            translate_x: 36.0 * (1.0 - p),
-            translate_y: 0.0,
-            scale_x: 0.94 + 0.06 * p_unit,
-            scale_y: 0.94 + 0.06 * p_unit,
-            pivot_x: spec.width as f32,
-            pivot_y: spec.height as f32 * 0.5,
-            opacity: p_unit,
-            cached_frame: Some(frame),
-            crossfade_from: None,
-            crossfade_alpha: 0.0,
-        });
+        let scene = build_transition_scene(
+            &source,
+            spec.width,
+            spec.height,
+            SurfaceTransition {
+                translate_x: 36.0 * (1.0 - p),
+                translate_y: 0.0,
+                scale_x: 0.94 + 0.06 * p_unit,
+                scale_y: 0.94 + 0.06 * p_unit,
+                pivot_x: spec.width as f32,
+                pivot_y: spec.height as f32 * 0.5,
+                opacity: p_unit,
+                ..SurfaceTransition::default()
+            },
+        );
         Some((spec, scene))
     }
 
@@ -898,14 +988,17 @@ impl ShellMotion {
                 let p = track.slide.value();
                 if p <= 0.015 {
                     dead.push(id);
-                } else if let (Some(mut spec), Some(frame)) =
+                } else if let (Some(mut spec), Some(source)) =
                     (track.last_spec.clone(), track.last_frame.clone())
                 {
                     if !surfaces.iter().any(|(existing, _)| existing.id == spec.id) {
                         let p_unit = p.clamp(0.0, 1.0);
                         spec.keyboard_mode = KeyboardMode::None;
                         spec.input_rect = Some((0, 0, 0, 0));
-                        let scene = Scene::new(spec.width, spec.height).with_transition(
+                        let scene = build_transition_scene(
+                            &source,
+                            spec.width,
+                            spec.height,
                             SurfaceTransition {
                                 translate_x: 36.0 * (1.0 - p),
                                 translate_y: 0.0,
@@ -914,9 +1007,7 @@ impl ShellMotion {
                                 pivot_x: spec.width as f32,
                                 pivot_y: spec.height as f32 * 0.5,
                                 opacity: p_unit,
-                                cached_frame: Some(frame),
-                                crossfade_from: None,
-                                crossfade_alpha: 0.0,
+                                ..SurfaceTransition::default()
                             },
                         );
                         surfaces.push((spec, scene));
@@ -1001,7 +1092,7 @@ impl ShellMotion {
     pub fn sync_control_center(
         &mut self,
         active_tab: ControlCenterTab,
-        tab_index: usize,
+        tab_index: Option<usize>,
         volume: f32,
         mic_volume: f32,
         brightness: f32,
@@ -1009,7 +1100,9 @@ impl ShellMotion {
     ) -> (Option<f32>, f32, f32, f32, f32, f32) {
         if !self.is_active_mode() {
             self.cc_tab = Some(active_tab);
-            self.cc_tab_index.snap(tab_index as f32);
+            if let Some(index) = tab_index {
+                self.cc_tab_index.snap(index as f32);
+            }
             self.cc_tab_animating = false;
             self.cc_vol.snap(volume);
             self.cc_mic.snap(mic_volume);
@@ -1018,17 +1111,25 @@ impl ShellMotion {
         }
         if !self.cc_tab_init {
             self.cc_tab = Some(active_tab);
-            self.cc_tab_index.snap(tab_index as f32);
+            if let Some(index) = tab_index {
+                self.cc_tab_index.snap(index as f32);
+            }
             self.cc_tab_init = true;
         } else if self.cc_tab != Some(active_tab) {
             let prev_idx = self.cc_tab_index.target();
-            self.cc_tab_dir = if (tab_index as f32) >= prev_idx {
-                1.0
+            self.cc_tab_dir = if let Some(index) = tab_index {
+                if (index as f32) >= prev_idx {
+                    1.0
+                } else {
+                    -1.0
+                }
             } else {
-                -1.0
+                1.0
             };
             self.cc_tab = Some(active_tab);
-            self.cc_tab_index.set_target(tab_index as f32);
+            if let Some(index) = tab_index {
+                self.cc_tab_index.set_target(index as f32);
+            }
             self.cc_tab_started = Instant::now();
             self.cc_tab_animating = true;
             self.last_tick = self.cc_tab_started;
@@ -1069,7 +1170,10 @@ impl ShellMotion {
         } else {
             (0.0, 0.0)
         };
-        let sidebar_indicator = (!self.cc_tab_index.is_idle()).then_some(self.cc_tab_index.value());
+        let sidebar_indicator = tab_index
+            .is_some()
+            .then(|| (!self.cc_tab_index.is_idle()).then_some(self.cc_tab_index.value()))
+            .flatten();
         (
             sidebar_indicator,
             tab_offset_y,
@@ -1098,9 +1202,8 @@ impl ShellMotion {
             self.wp_animating = false;
             return;
         }
-        let renderer = SoftwareRenderer::new(self.scale);
-        let prev = prev_scene.and_then(|s| renderer.render_frame(s).ok());
-        let next = renderer.render_frame(next_scene).ok();
+        let prev = prev_scene.and_then(|s| self.capture_source(s));
+        let next = self.capture_source(next_scene);
         if let (Some(prev), Some(next)) = (prev, next) {
             self.wp_prev = Some(prev);
             self.wp_next = Some(next);
@@ -1122,20 +1225,22 @@ impl ShellMotion {
         let fade = Easing::ExpressiveDefaultEffects.sample(raw);
         let zoom = Easing::EmphasizedDecel.sample(raw);
         let scale = 1.032 - 0.032 * zoom;
-        Some(
-            Scene::new(width, height).with_transition(SurfaceTransition {
-                translate_x: 0.0,
-                translate_y: 0.0,
-                scale_x: scale,
-                scale_y: scale,
-                pivot_x: width as f32 * 0.5,
-                pivot_y: height as f32 * 0.5,
-                opacity: fade,
-                cached_frame: Some(next.clone()),
-                crossfade_from: Some(prev.clone()),
-                crossfade_alpha: 1.0,
-            }),
-        )
+        let mut tr = SurfaceTransition {
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale_x: scale,
+            scale_y: scale,
+            pivot_x: width as f32 * 0.5,
+            pivot_y: height as f32 * 0.5,
+            opacity: fade,
+            crossfade_alpha: 1.0,
+            ..SurfaceTransition::default()
+        };
+        match prev {
+            CachedTransitionSource::Pixmap(f) => tr.crossfade_from = Some(f.clone()),
+            CachedTransitionSource::Scene(s) => tr.crossfade_from_scene = Some(s.clone()),
+        }
+        Some(build_transition_scene(next, width, height, tr))
     }
 
     pub fn is_wallpaper_animating(&self) -> bool {
@@ -1177,9 +1282,7 @@ impl ShellMotion {
             pivot_x: width as f32 * 0.5,
             pivot_y: height as f32 * 0.5,
             opacity: alpha,
-            cached_frame: None,
-            crossfade_from: None,
-            crossfade_alpha: 0.0,
+            ..SurfaceTransition::default()
         });
     }
 
@@ -1453,5 +1556,34 @@ mod tests {
         motion.notify_workspace(4);
         assert!(!motion.has_active_animations());
         assert_eq!(motion.bar_motion().prev_workspace, None);
+    }
+
+    #[test]
+    fn gpu_transitions_keep_scene_sources_without_cpu_pixmap_capture() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.0, false);
+        motion.set_gpu_transitions(true);
+
+        let mut prev = Scene::new(100, 60);
+        prev.push(kaze_render::RenderCommand::Rect {
+            rect: kaze_render::Rect::new(0.0, 0.0, 100.0, 60.0),
+            color: kaze_render::Color::rgba(10, 20, 30, 255),
+        });
+        let mut next = Scene::new(100, 60);
+        next.push(kaze_render::RenderCommand::Rect {
+            rect: kaze_render::Rect::new(0.0, 0.0, 100.0, 60.0),
+            color: kaze_render::Color::rgba(40, 50, 60, 255),
+        });
+        motion.begin_wallpaper_transition(Some("/a.png"), None, &prev);
+        motion.begin_wallpaper_transition(Some("/b.png"), Some(&prev), &next);
+        let scene = motion
+            .wallpaper_transition_scene(100, 60)
+            .expect("gpu wallpaper transition");
+        let tr = scene.transition.as_ref().expect("transition");
+        assert!(tr.cached_frame.is_none());
+        assert!(tr.crossfade_from.is_none());
+        assert!(tr.crossfade_from_scene.is_some());
+        assert!(!scene.commands.is_empty());
     }
 }

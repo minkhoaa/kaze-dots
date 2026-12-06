@@ -191,6 +191,11 @@ impl ApplicationIpc {
             "wifi-scan",
             "wifi-status",
             "wifi-toggle",
+            "display-status",
+            "island-activity",
+            "island-clear",
+            "island-toggle",
+            "layout-next",
             "effects-profile-set",
             "plugin",
             "plugins",
@@ -204,18 +209,152 @@ impl ApplicationIpc {
                 let shutdown = Arc::clone(&shutdown);
                 let clipboard_text = Arc::clone(&clipboard_text);
                 service.bind(command, move |args| {
+                    let is_locked = || {
+                        ui.as_deref()
+                            .and_then(|host| host.status_snapshot().ok())
+                            .is_some_and(|snapshot| snapshot.locked)
+                    };
                     let result = match name {
                         "status" => match ui.as_deref() {
                             Some(host) => match host.status_snapshot() {
                                 Ok(snapshot) => match backends.try_borrow() {
-                                    Ok(services) => Ok(json!({
-                                        "version": crate::build_info::display_version(),
-                                        "barVisible": snapshot.bar_visible,
-                                        "panelOpen": snapshot.panel_open,
-                                        "activePanelId": snapshot.active_panel_id,
-                                        "locked": snapshot.locked,
-                                        "dnd": services.notifications.dnd(),
-                                    })),
+                                    Ok(services) => {
+                                        let mut namespaces: Vec<String> = snapshot
+                                            .render_telemetry
+                                            .gpu_surfaces
+                                            .iter()
+                                            .chain(snapshot.render_telemetry.shm_surfaces.iter())
+                                            .cloned()
+                                            .collect();
+                                        namespaces.sort();
+                                        namespaces.dedup();
+                                        let wallpaper_count = namespaces
+                                            .iter()
+                                            .filter(|id| {
+                                                *id == "kaze-wallpaper"
+                                                    || id.starts_with("kaze-wallpaper:")
+                                            })
+                                            .count();
+                                        let detected = if snapshot.compositor_detected.is_empty() {
+                                            "unknown"
+                                        } else {
+                                            snapshot.compositor_detected.as_str()
+                                        };
+                                        let is_hypr = detected == "hyprland";
+                                        let is_niri = detected == "niri";
+                                        let is_sway = detected == "sway";
+                                        let is_umbriel = detected == "umbriel";
+                                        let is_dwl = detected == "dwl";
+                                        let is_mango = detected == "mango";
+                                        let is_labwc = detected == "labwc";
+                                        let caps = json!({
+                                            "workspaces": is_hypr || is_niri || is_sway || is_umbriel || is_dwl || is_mango,
+                                            "toplevels": is_hypr || is_niri || is_sway || is_labwc || is_mango || is_umbriel,
+                                            "window_focus": is_hypr || is_niri || is_sway || is_labwc || is_mango || is_umbriel,
+                                            "window_close": is_hypr || is_niri || is_sway || is_labwc || is_mango || is_umbriel,
+                                            "dynamic_layout_rules": is_hypr,
+                                            "overview_events": is_hypr || is_niri,
+                                            "window_preview": is_hypr || is_niri || is_sway || is_labwc || is_mango,
+                                        });
+                                        let workspaces_json: Vec<serde_json::Value> = snapshot
+                                            .workspaces
+                                            .iter()
+                                            .map(|(id, name, urgent, windows)| {
+                                                json!({
+                                                    "id": id,
+                                                    "name": name,
+                                                    "urgent": urgent,
+                                                    "windows": windows,
+                                                })
+                                            })
+                                            .collect();
+                                        let windows_json: Vec<serde_json::Value> = snapshot
+                                            .windows
+                                            .iter()
+                                            .map(|(address, app_id, title, workspace, focused)| {
+                                                json!({
+                                                    "address": address,
+                                                    "app_id": app_id,
+                                                    "title": title,
+                                                    "workspace": workspace,
+                                                    "focused": focused,
+                                                })
+                                            })
+                                            .collect();
+                                        let plugins_val = list_plugins_json(&services);
+                                        let plugins_list: Vec<serde_json::Value> = plugins_val
+                                            .get("plugins")
+                                            .and_then(serde_json::Value::as_array)
+                                            .map(|items| {
+                                                items
+                                                    .iter()
+                                                    .map(|p| {
+                                                        let enabled = p
+                                                            .get("enabled")
+                                                            .and_then(serde_json::Value::as_bool)
+                                                            .unwrap_or(false);
+                                                        json!({
+                                                            "id": p.get("id").and_then(serde_json::Value::as_str).unwrap_or(""),
+                                                            "state": if enabled { "running" } else { "disabled" },
+                                                            "reason": "",
+                                                        })
+                                                    })
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        let wallpaper_path = if snapshot.wallpaper_path.is_empty() {
+                                            services
+                                                .config
+                                                .wallpaper()
+                                                .default_wallpaper_path(None)
+                                                .to_owned()
+                                        } else {
+                                            snapshot.wallpaper_path.clone()
+                                        };
+                                        Ok(json!({
+                                            "pid": std::process::id(),
+                                            "version": crate::build_info::display_version(),
+                                            "barVisible": snapshot.bar_visible,
+                                            "panelOpen": snapshot.panel_open,
+                                            "activePanelId": snapshot.active_panel_id,
+                                            "locked": snapshot.locked,
+                                            "dnd": services.notifications.dnd(),
+                                            "animating_surfaces": snapshot.animating_surfaces,
+                                            "wallpaper_count": wallpaper_count,
+                                            "wallpaper_path": wallpaper_path,
+                                            "namespaces": namespaces,
+                                            "outputs": snapshot.outputs,
+                                            "active_workspace_id": snapshot.active_workspace_id,
+                                            "workspaces": workspaces_json,
+                                            "windows": windows_json,
+                                            "active_window_address": snapshot.active_window_address,
+                                            "compositor": {
+                                                "detected": detected,
+                                                "socket_connected": snapshot.compositor_socket_connected,
+                                                "capabilities": caps,
+                                            },
+                                            "hypr_connected": is_hypr && snapshot.compositor_socket_connected,
+                                            "effective_font_scale": f64::from(snapshot.effective_font_scale_milli) / 1000.0,
+                                            "last_settings_target": snapshot.last_settings_target,
+                                            "layout_preset": snapshot.layout_preset,
+                                            "overview_backdrop": false,
+                                            "template_status": [],
+                                            "plugins": plugins_list,
+                                            "render": {
+                                                "backendMode": snapshot.render_telemetry.backend_mode,
+                                                "gpuActive": snapshot.render_telemetry.gpu_active,
+                                                "gpuRenderer": snapshot.render_telemetry.gpu_renderer,
+                                                "gpuSurfaces": snapshot.render_telemetry.gpu_surfaces,
+                                                "shmSurfaces": snapshot.render_telemetry.shm_surfaces,
+                                                "gpuSwaps": snapshot.render_telemetry.gpu_swaps,
+                                                "shmCommits": snapshot.render_telemetry.shm_commits,
+                                                "gpuFallbacks": snapshot.render_telemetry.gpu_fallbacks,
+                                                "lastFallbackReason": snapshot.render_telemetry.last_fallback_reason,
+                                                "lastFrameUs": snapshot.render_telemetry.last_frame_us,
+                                                "p95FrameUs": snapshot.render_telemetry.p95_frame_us,
+                                            },
+                                        }))
+                                    }
                                     Err(_) => Err("backend services busy".to_owned()),
                                 },
                                 Err(error) => Err(error),
@@ -253,34 +392,50 @@ impl ApplicationIpc {
                                     Err("UI action requested without a UI delegate".to_owned())
                                 }
                             }
-                            action @ ("lock" | "menu") => {
-                                match ui.as_deref() {
-                                    Some(host) => host
-                                        .dispatch_action(&format!("session {action}"))
-                                        .map(|_| json!({"action": action, "message": "action dispatched"})),
-                                    None => Err("UI action requested without a UI delegate".to_owned()),
+                            "lock" => match ui.as_deref() {
+                                Some(host) => host
+                                    .dispatch_action("session lock")
+                                    .map(|_| json!({"action": "lock", "message": "action dispatched"})),
+                                None => Err("UI action requested without a UI delegate".to_owned()),
+                            },
+                            "menu" => {
+                                if is_locked() {
+                                    Err("cannot open session menu while session is locked".to_owned())
+                                } else {
+                                    match ui.as_deref() {
+                                        Some(host) => host
+                                            .dispatch_action("session menu")
+                                            .map(|_| json!({"action": "menu", "message": "action dispatched"})),
+                                        None => Err("UI action requested without a UI delegate".to_owned()),
+                                    }
                                 }
                             }
                             "" => Err("session requires an action".to_owned()),
                             other => Err(format!("invalid session action: {other}")),
                         },
-                        "config-get" | "config-set" | "config-reload" => match backends.try_borrow_mut() {
-                            Ok(mut services) => match services.config.handle_ipc(name, args) {
-                                Some(response) if response.starts_with("error: ") => {
-                                    Err(response.trim().strip_prefix("error: ").unwrap_or(response.trim()).to_owned())
-                                }
-                                Some(response) => {
-                                    if matches!(name, "config-set" | "config-reload") {
-                                        if let Some(host) = ui.as_deref() {
-                                            let _ = host.dispatch_action("config-reload");
+                        "config-get" | "config-set" | "config-reload" => {
+                            if name == "config-set" && is_locked() {
+                                Err("config-set refused while session is locked".to_owned())
+                            } else {
+                                match backends.try_borrow_mut() {
+                                    Ok(mut services) => match services.config.handle_ipc(name, args) {
+                                        Some(response) if response.starts_with("error: ") => {
+                                            Err(response.trim().strip_prefix("error: ").unwrap_or(response.trim()).to_owned())
                                         }
-                                    }
-                                    Ok(json!({"response": response.trim()}))
-                                },
-                                None => Err("configuration handler unavailable".to_owned()),
-                            },
-                            Err(_) => Err("backend services busy".to_owned()),
-                        },
+                                        Some(response) => {
+                                            if matches!(name, "config-set" | "config-reload") {
+                                                if let Some(host) = ui.as_deref() {
+                                                    let _ = host.dispatch_action("config-reload");
+                                                }
+                                            }
+                                            Ok(json!({"response": response.trim()}))
+                                        },
+                                        None => Err("configuration handler unavailable".to_owned()),
+                                    },
+                                    Err(_) => Err("backend services busy".to_owned()),
+                                }
+                            }
+                        }
                         "notification-dnd-status" => match backends.try_borrow() {
                             Ok(services) => Ok(json!({"enabled": services.notifications.dnd()})),
                             Err(_) => Err("backend services busy".to_owned()),
@@ -320,19 +475,28 @@ impl ApplicationIpc {
                                 let ids: Vec<_> = services.notifications.all().iter().map(|notification| notification.id).collect();
                                 let count = ids.iter().filter(|id| services.notifications.close(**id, kaze_notification::CloseReason::Dismissed)).count();
                                 if let Some(host) = ui.as_deref() {
-                                    let _ = host.dispatch_action("notifications-clear");
+                                    let _ = host.dispatch_action("notifications-clear-active");
                                 }
                                 Ok(json!({"cleared": count}))
                             }
                             Err(_) => Err("backend services busy".to_owned()),
                         },
-                        "notification-clear-history" => match backends.try_borrow_mut() {
-                            Ok(mut services) => {
-                                services.notifications.clear_history();
-                                Ok(json!({"message": "notification history cleared"}))
+                        "notification-clear-history" => {
+                            if is_locked() {
+                                Err("notification-clear-history refused while session is locked".to_owned())
+                            } else {
+                                match backends.try_borrow_mut() {
+                                    Ok(mut services) => {
+                                        services.notifications.clear_history();
+                                        if let Some(host) = ui.as_deref() {
+                                            let _ = host.dispatch_action("notifications-clear-history");
+                                        }
+                                        Ok(json!({"message": "notification history cleared"}))
+                                    }
+                                    Err(_) => Err("backend services busy".to_owned()),
+                                }
                             }
-                            Err(_) => Err("backend services busy".to_owned()),
-                        },
+                        }
                         "notification-show" => match backends.try_borrow_mut() {
                             Ok(mut services) => {
                                 match parse_notification_show_args(args) {
@@ -358,24 +522,48 @@ impl ApplicationIpc {
                             }
                             Err(_) => Err("backend services busy".to_owned()),
                         },
-                        "notification-list" => match backends.try_borrow_mut() {
-                            Ok(mut services) => {
-                                services.notifications.expire(Instant::now());
-                                Ok(json!({"notifications": services.notifications.all()}))
+                        "notification-list" => {
+                            if is_locked() {
+                                Err("notification-list refused while session is locked".to_owned())
+                            } else {
+                                match backends.try_borrow_mut() {
+                                    Ok(mut services) => {
+                                        services.notifications.expire(Instant::now());
+                                        Ok(json!({"notifications": services.notifications.all()}))
+                                    }
+                                    Err(_) => Err("backend services busy".to_owned()),
+                                }
                             }
-                            Err(_) => Err("backend services busy".to_owned()),
-                        },
-                        "notification-invoke-latest" => match ui.as_deref() {
-                            Some(host) => host
-                                .dispatch_action("notification-invoke-latest")
-                                .map(|_| json!({})),
-                            None => Ok(json!({})),
-                        },
-                        "notification-dismiss" => match (args.trim().parse::<u32>(), backends.try_borrow_mut()) {
-                            (Ok(id), Ok(mut services)) => Ok(json!({"dismissed": services.notifications.close(id, kaze_notification::CloseReason::Dismissed)})),
-                            (Err(_), _) => Err("notification-dismiss requires an id".to_owned()),
-                            (_, Err(_)) => Err("backend services busy".to_owned()),
-                        },
+                        }
+                        "notification-invoke-latest" => {
+                            if is_locked() {
+                                Err("notification-invoke-latest refused while session is locked".to_owned())
+                            } else {
+                                match ui.as_deref() {
+                                    Some(host) => host
+                                        .dispatch_action("notification-invoke-latest")
+                                        .map(|_| json!({})),
+                                    None => Ok(json!({})),
+                                }
+                            }
+                        }
+                        "notification-dismiss" => {
+                            if is_locked() {
+                                Err("notification-dismiss refused while session is locked".to_owned())
+                            } else {
+                                match (args.trim().parse::<u32>(), backends.try_borrow_mut()) {
+                                    (Ok(id), Ok(mut services)) => {
+                                        let dismissed = services.notifications.close(id, kaze_notification::CloseReason::Dismissed);
+                                        if let Some(host) = ui.as_deref() {
+                                            let _ = host.dispatch_action(&format!("notification-dismiss {id}"));
+                                        }
+                                        Ok(json!({"dismissed": dismissed}))
+                                    }
+                                    (Err(_), _) => Err("notification-dismiss requires an id".to_owned()),
+                                    (_, Err(_)) => Err("backend services busy".to_owned()),
+                                }
+                            }
+                        }
                         "wallpaper-get" => match backends.try_borrow() {
                             Ok(services) => {
                                 let state = services.config.wallpaper();
@@ -385,27 +573,40 @@ impl ApplicationIpc {
                             }
                             Err(_) => Err("backend services busy".to_owned()),
                         },
-                        "wallpaper-set" => match backends.try_borrow_mut() {
-                            Ok(mut services) => {
-                                let mut parts = args.trim().splitn(2, ' ');
-                                let first = parts.next().unwrap_or("");
-                                let second = parts.next();
-                                let (connector, path) = if let Some(path) = second { (Some(first), path.trim().trim_matches('\'')) } else { (None, first.trim_matches('\'')) };
-                                if path.is_empty() { Err("wallpaper-set requires a path".to_owned()) } else {
-                                    services.config.set_wallpaper_path(connector, path).map(|_| {
-                                        if let Some(host) = ui.as_deref() {
-                                            let action = match connector {
-                                                Some(conn) => format!("wallpaper-set {conn} {path}"),
-                                                None => format!("wallpaper-set {path}"),
-                                            };
-                                            let _ = host.dispatch_action(&action);
+                        "wallpaper-set" => {
+                            if is_locked() {
+                                Err("wallpaper-set refused while session is locked".to_owned())
+                            } else {
+                                match parse_wallpaper_set_args(args) {
+                                    Err(err) => Err(err),
+                                    Ok((connector, path)) => {
+                                        if path.starts_with("color:")
+                                            && kaze_shell_bar::wallpaper::parse_solid_color(&path).is_none()
+                                        {
+                                            Err("invalid solid color wallpaper".to_owned())
+                                        } else {
+                                            match backends.try_borrow_mut() {
+                                                Ok(mut services) => services
+                                                    .config
+                                                    .set_wallpaper_path(connector.as_deref(), &path)
+                                                    .map(|_| {
+                                                        if let Some(host) = ui.as_deref() {
+                                                            let action = match connector.as_deref() {
+                                                                Some(conn) => format!("wallpaper-set {conn} {path}"),
+                                                                None => format!("wallpaper-set {path}"),
+                                                            };
+                                                            let _ = host.dispatch_action(&action);
+                                                        }
+                                                        json!({"path": path})
+                                                    })
+                                                    .map_err(|error| error.to_string()),
+                                                Err(_) => Err("backend services busy".to_owned()),
+                                            }
                                         }
-                                        json!({"path": path})
-                                    }).map_err(|error| error.to_string())
+                                    }
                                 }
                             }
-                            Err(_) => Err("backend services busy".to_owned()),
-                        },
+                        }
                         "caffeine-status" => match backends.try_borrow() {
                             Ok(services) => Ok(json!({"enabled": services.idle.inhibited()})),
                             Err(_) => Err("backend services busy".to_owned()),
@@ -605,38 +806,49 @@ impl ApplicationIpc {
                             Err(_) => Err("backend services busy".to_owned()),
                         },
                         "color-scheme-set" | "set-color-scheme" => {
-                            let mut parts = args.split_whitespace();
-                            let source = parts.next().unwrap_or("");
-                            let selection = parts.collect::<Vec<_>>().join(" ");
-                            let (source_name, field) = match source {
-                                "builtin" => ("builtin", "builtin"),
-                                "wallpaper" => ("wallpaper", "wallpaper_scheme"),
-                                "community" => ("community", "community_palette"),
-                                "custom" => ("custom", "custom_palette"),
-                                _ => return "error: color-scheme-set requires <builtin|wallpaper|community|custom> <name>\n".to_owned(),
-                            };
-                            if selection.is_empty() {
-                                Err("color-scheme-set requires a scheme name".to_owned())
+                            if is_locked() {
+                                Err("color-scheme-set refused while session is locked".to_owned())
                             } else {
-                                match backends.try_borrow_mut() {
-                                    Ok(mut services) => {
-                                        if let Err(error) = services.config.set_override(&["theme", "source"], toml::Value::String(source_name.to_owned())) {
-                                            return format!("error: {}\n", error);
+                                let mut parts = args.split_whitespace();
+                                let source = parts.next().unwrap_or("");
+                                let selection = parts.collect::<Vec<_>>().join(" ");
+                                let palette_source = match source {
+                                    "builtin" => Some(kaze_config::config_types::PaletteSource::Builtin),
+                                    "wallpaper" => Some(kaze_config::config_types::PaletteSource::Wallpaper),
+                                    "community" => Some(kaze_config::config_types::PaletteSource::Community),
+                                    "custom" => Some(kaze_config::config_types::PaletteSource::Custom),
+                                    _ => None,
+                                };
+                                match palette_source {
+                                    None => Err("color-scheme-set requires <builtin|wallpaper|community|custom> <name>".to_owned()),
+                                    Some(_) if selection.is_empty() => Err("color-scheme-set requires a scheme name".to_owned()),
+                                    Some(palette_source) => match backends.try_borrow_mut() {
+                                        Ok(mut services) => {
+                                            let custom_dir = kaze_theme::custom_palettes::custom_palette_dir(&services.config_root);
+                                            let candidate = services.config.override_context().set_theme_color_scheme(
+                                                palette_source,
+                                                &selection,
+                                                &custom_dir,
+                                            );
+                                            match services.config.commit_override_candidate(candidate) {
+                                                Ok(_) => {
+                                                    if let Some(host) = ui.as_deref() {
+                                                        let _ = host.dispatch_action("config-reload");
+                                                    }
+                                                    Ok(json!({"scheme": format!("{} {}", palette_source.as_str(), selection)}))
+                                                }
+                                                Err(error) => Err(error.to_string()),
+                                            }
                                         }
-                                        if let Err(error) = services.config.set_override(&["theme", field], toml::Value::String(selection.clone())) {
-                                            return format!("error: {}\n", error);
-                                        }
-                                        if let Some(host) = ui.as_deref() {
-                                            let _ = host.dispatch_action("config-reload");
-                                        }
-                                        Ok(json!({"scheme": format!("{source_name} {selection}")}))
-                                    }
-                                    Err(_) => Err("backend services busy".to_owned()),
+                                        Err(_) => Err("backend services busy".to_owned()),
+                                    },
                                 }
                             }
                         }
                         "color-scheme-wallpaper-tonal" | "color-scheme-wallpaper-vibrant" | "apply-templates" | "templates-apply" => {
-                            if let Some(host) = ui.as_deref() {
+                            if is_locked() {
+                                Err(format!("{name} refused while session is locked"))
+                            } else if let Some(host) = ui.as_deref() {
                                 host.dispatch_action(name).map(|_| json!({}))
                             } else {
                                 Err("UI action requested without a UI delegate".to_owned())
@@ -657,28 +869,48 @@ impl ApplicationIpc {
                             devices.sort();
                             Ok(json!({"devices": devices}))
                         }
-                        "panel-open" | "panel-close" | "panel-toggle" | "bar-show" | "bar-hide" | "bar-toggle" | "dock-show" | "dock-hide" | "dock-toggle" | "dock-reload" | "bar-auto-hide-set" | "bar-layer-set" | "bar-reserve-toggle" | "desktop-widgets-hide" | "desktop-widgets-show" | "desktop-widgets-toggle" | "desktop-widgets-edit" | "desktop-widgets-toggle-edit" | "desktop-widgets-exit" | "lockscreen-widgets-edit" | "lockscreen-widgets-toggle-edit" | "lockscreen-widgets-exit" | "dpms-off" | "osd-enable" | "osd-disable" | "osd-toggle" | "settings-open" | "settings-close" | "settings-toggle" | "settings-open-widget" | "window-switcher" | "volume-down" | "volume-mute" | "volume-set" | "volume-up" | "brightness-down" | "brightness-set" | "brightness-up" | "workspace-switch" | "power-cycle" | "network-toggle" | "media" | "taskbar-cycle" | "keyboard-layout-cycle" | "color-pick" | "nightlight-toggle" | "nightlight-force-toggle" => {
-                            let action_name = match name {
-                                "volume-set" => "audio-volume-set",
-                                "volume-mute" => "audio-mute-toggle",
-                                "volume-down" => "audio-volume-down",
-                                "volume-up" => "audio-volume-up",
-                                _ => name,
-                            };
-                            let action = if args.is_empty() { action_name.to_owned() } else { format!("{action_name} {args}") };
-                            match ui.as_deref() {
-                                Some(host) => host.dispatch_action(&action).map(|_| json!({"message": "action dispatched"})),
-                                None => Err("UI action requested without a UI delegate".to_owned()),
+                        "panel-open" | "panel-close" | "panel-toggle" | "bar-show" | "bar-hide" | "bar-toggle" | "dock-show" | "dock-hide" | "dock-toggle" | "dock-reload" | "bar-auto-hide-set" | "bar-layer-set" | "bar-reserve-toggle" | "desktop-widgets-hide" | "desktop-widgets-show" | "desktop-widgets-toggle" | "desktop-widgets-edit" | "desktop-widgets-toggle-edit" | "desktop-widgets-exit" | "lockscreen-widgets-edit" | "lockscreen-widgets-toggle-edit" | "lockscreen-widgets-exit" | "dpms-off" | "osd-enable" | "osd-disable" | "osd-toggle" | "settings-open" | "settings-close" | "settings-toggle" | "settings-open-widget" | "window-switcher" | "volume-down" | "volume-mute" | "volume-set" | "volume-up" | "brightness-down" | "brightness-set" | "brightness-up" | "workspace-switch" | "power-cycle" | "network-toggle" | "media" | "taskbar-cycle" | "keyboard-layout-cycle" | "color-pick" | "nightlight-toggle" | "nightlight-force-toggle" | "display-status" | "island-activity" | "island-clear" | "island-toggle" | "layout-next" => {
+                            let blocked_when_locked = matches!(
+                                name,
+                                "panel-open"
+                                    | "panel-toggle"
+                                    | "settings-open"
+                                    | "settings-toggle"
+                                    | "settings-open-widget"
+                                    | "window-switcher"
+                                    | "workspace-switch"
+                                    | "desktop-widgets-edit"
+                                    | "desktop-widgets-toggle-edit"
+                                    | "lockscreen-widgets-edit"
+                                    | "lockscreen-widgets-toggle-edit"
+                                    | "color-pick"
+                                    | "taskbar-cycle"
+                                    | "layout-next"
+                                    | "network-toggle"
+                            );
+                            if blocked_when_locked && is_locked() {
+                                Err(format!("{name} refused while session is locked"))
+                            } else {
+                                let action_name = match name {
+                                    "volume-set" => "audio-volume-set",
+                                    "volume-mute" => "audio-mute-toggle",
+                                    "volume-down" => "audio-volume-down",
+                                    "volume-up" => "audio-volume-up",
+                                    _ => name,
+                                };
+                                let action = if args.is_empty() { action_name.to_owned() } else { format!("{action_name} {args}") };
+                                match ui.as_deref() {
+                                    Some(host) => host.dispatch_action(&action).map(|_| json!({"message": "action dispatched"})),
+                                    None => Err("UI action requested without a UI delegate".to_owned()),
+                                }
                             }
                         }
                         "screenshot-annotate" | "annotate" => {
-                            if ui
-                                .as_deref()
-                                .and_then(|host| host.status_snapshot().ok())
-                                .is_some_and(|snapshot| snapshot.locked)
-                            {
+                            if is_locked() {
                                 Err("screenshot refused while session is locked".to_owned())
                             } else {
+                                let caller_cwd = IpcService::current_caller_cwd();
+                                let caller_cwd_path = caller_cwd.as_deref().map(Path::new);
                                 let defaults = backends
                                     .try_borrow()
                                     .map(|s| {
@@ -690,14 +922,23 @@ impl ApplicationIpc {
                                 match kaze_capture::screenshot_service::parse_screenshot_ipc_request(
                                     args,
                                     defaults,
-                                    None,
+                                    caller_cwd_path,
                                 ) {
                                     Err(err) => Err(err.to_string()),
                                     Ok(request) => {
                                         if name == "screenshot-annotate" && !request.target.is_empty() {
                                             Err("screenshot-annotate does not accept positional arguments".to_owned())
                                         } else if let Some(host) = ui.as_deref() {
-                                            let action = if args.trim().is_empty() {
+                                            let action = if name == "annotate" && !request.target.is_empty() {
+                                                let target_path = Path::new(&request.target);
+                                                let resolved = if target_path.is_relative() {
+                                                    caller_cwd_path
+                                                        .map_or_else(|| target_path.to_path_buf(), |cwd| cwd.join(target_path))
+                                                } else {
+                                                    target_path.to_path_buf()
+                                                };
+                                                format!("annotate {}", resolved.display())
+                                            } else if args.trim().is_empty() {
                                                 name.to_owned()
                                             } else {
                                                 format!("{name} {}", args.trim())
@@ -712,13 +953,11 @@ impl ApplicationIpc {
                             }
                         }
                         "screenshot-fullscreen" | "screenshot-region" | "screenshot-window" => {
-                            if ui
-                                .as_deref()
-                                .and_then(|host| host.status_snapshot().ok())
-                                .is_some_and(|snapshot| snapshot.locked)
-                            {
+                            if is_locked() {
                                 Err("screenshot refused while session is locked".to_owned())
                             } else {
+                                let caller_cwd = IpcService::current_caller_cwd();
+                                let caller_cwd_path = caller_cwd.as_deref().map(Path::new);
                                 let defaults = backends
                                     .try_borrow()
                                     .map(|s| {
@@ -730,13 +969,24 @@ impl ApplicationIpc {
                                 match kaze_capture::screenshot_service::parse_screenshot_ipc_request(
                                     args,
                                     defaults,
-                                    None,
+                                    caller_cwd_path,
                                 ) {
                                     Err(err) => Err(err.to_string()),
                                     Ok(request) => {
                                         let mode = name.strip_prefix("screenshot-").unwrap_or("fullscreen");
                                         if matches!(mode, "region" | "window") && !request.target.is_empty() {
                                             Err(format!("{name} does not accept positional arguments"))
+                                        } else if mode == "region" && request.options.geom_only {
+                                            match ui.as_deref() {
+                                                Some(host) => match host.request_region_geom() {
+                                                    Ok(rx) => {
+                                                        kaze_ipc::defer_current_reply(rx);
+                                                        Ok(json!({"message": "region geom deferred"}))
+                                                    }
+                                                    Err(err) => Err(err),
+                                                },
+                                                None => Err("UI action requested without a UI delegate".to_owned()),
+                                            }
                                         } else if mode == "region" && ui.is_some() {
                                             let action = if args.trim().is_empty() {
                                                 "screenshot-region".to_owned()
@@ -748,6 +998,19 @@ impl ApplicationIpc {
                                                     .dispatch_action(&action)
                                                     .map(|_| json!({"message": "screenshot region dispatched"})),
                                                 None => Err("UI action requested without a UI delegate".to_owned()),
+                                            }
+                                        } else if request.options.save_only_path.is_some() {
+                                            if SCREENSHOT_IN_FLIGHT
+                                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                                .is_err()
+                                            {
+                                                Err("screenshot already in progress".to_owned())
+                                            } else {
+                                                let _guard = ScreenshotInFlightGuard;
+                                                let mut features = crate::live_features::LiveFeatures::new_headless();
+                                                features
+                                                    .take_screenshot(mode, &request)
+                                                    .map(|path| json!({"path": path.display().to_string()}))
                                             }
                                         } else if SCREENSHOT_IN_FLIGHT
                                             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -797,7 +1060,14 @@ impl ApplicationIpc {
                             let parts: Vec<_> = args.split_whitespace().collect();
                             if parts.len() > 1 {
                                 Err("volume-osd accepts at most one optional [value]".to_owned())
-                            } else if parts.first().is_some_and(|value| value.parse::<f32>().is_err()) {
+                            } else if parts
+                                .first()
+                                .is_some_and(|value| {
+                                    !value
+                                        .parse::<f32>()
+                                        .is_ok_and(|n| n.is_finite() && (0.0..=150.0).contains(&n))
+                                })
+                            {
                                 Err("invalid volume value".to_owned())
                             } else if let Some(host) = ui.as_deref() {
                                 let act = if args.trim().is_empty() {
@@ -899,34 +1169,46 @@ impl ApplicationIpc {
                         | "wifi-disconnect" | "wifi-connect" | "wallpaper-next"
                         | "wallpaper-previous" | "wallpaper-random" | "osd-show"
                         | "settings-open-plugin" | "effects-profile-set" | "plugin" => {
-                            let action = if args.is_empty() {
-                                name.to_owned()
+                            if name != "osd-show" && is_locked() {
+                                Err(format!("{name} refused while session is locked"))
                             } else {
-                                format!("{name} {args}")
-                            };
-                            match ui.as_deref() {
-                                Some(host) => host.dispatch_action(&action).map(|_| json!({})),
-                                None => Err("UI action requested without a UI delegate".to_owned()),
+                                let action = if args.is_empty() {
+                                    name.to_owned()
+                                } else {
+                                    format!("{name} {args}")
+                                };
+                                match ui.as_deref() {
+                                    Some(host) => host.dispatch_action(&action).map(|_| json!({})),
+                                    None => Err("UI action requested without a UI delegate".to_owned()),
+                                }
                             }
                         }
                         "greeter-sync" => {
-                            let target = if args.trim().is_empty() {
-                                PathBuf::from("/var/cache/kaze-greeter")
+                            if is_locked() {
+                                Err("greeter-sync refused while session is locked".to_owned())
                             } else {
-                                PathBuf::from(args.trim())
-                            };
-                            crate::cli_dispatch::sync_greeter_to(&target)
-                                .map(|p| json!({"path": p.to_string_lossy()}))
+                                let target = if args.trim().is_empty() {
+                                    PathBuf::from("/var/cache/kaze-greeter")
+                                } else {
+                                    PathBuf::from(args.trim())
+                                };
+                                crate::cli_dispatch::sync_greeter_to(&target)
+                                    .map(|p| json!({"path": p.to_string_lossy()}))
+                            }
                         }
                         "clipboard-copy" => {
-                            match ui.as_deref() {
-                                Some(host) => host.dispatch_action(&format!("clipboard-copy {args}")).map(|_| {
-                                    if let Ok(mut text) = clipboard_text.lock() {
-                                        *text = args.to_owned();
-                                    }
-                                    json!({})
-                                }),
-                                None => Err("UI action requested without a UI delegate".to_owned()),
+                            if is_locked() {
+                                Err("clipboard-copy refused while session is locked".to_owned())
+                            } else {
+                                match ui.as_deref() {
+                                    Some(host) => host.dispatch_action(&format!("clipboard-copy {args}")).map(|_| {
+                                        if let Ok(mut text) = clipboard_text.lock() {
+                                            *text = args.to_owned();
+                                        }
+                                        json!({})
+                                    }),
+                                    None => Err("UI action requested without a UI delegate".to_owned()),
+                                }
                             }
                         }
                         "keyboard-backlight-osd" => {
@@ -950,20 +1232,28 @@ impl ApplicationIpc {
                             }
                         },
                         "clipboard-text" => {
-                            let text = crate::live_features::read_clipboard_text_bounded(1024 * 1024, 500)
-                                .or_else(|| clipboard_text.lock().ok().map(|text| text.clone()))
-                                .unwrap_or_default();
-                            Ok(json!({"text": text}))
+                            if is_locked() {
+                                Err("clipboard-text refused while session is locked".to_owned())
+                            } else {
+                                let text = crate::live_features::read_clipboard_text_bounded(1024 * 1024, 500)
+                                    .or_else(|| clipboard_text.lock().ok().map(|text| text.clone()))
+                                    .unwrap_or_default();
+                                Ok(json!({"text": text}))
+                            }
                         },
                         "clipboard-clear" => {
-                            match ui.as_deref() {
-                                Some(host) => host.dispatch_action("clipboard-clear").map(|_| {
-                                    if let Ok(mut text) = clipboard_text.lock() {
-                                        text.clear();
-                                    }
-                                    json!({})
-                                }),
-                                None => Err("UI action requested without a UI delegate".to_owned()),
+                            if is_locked() {
+                                Err("clipboard-clear refused while session is locked".to_owned())
+                            } else {
+                                match ui.as_deref() {
+                                    Some(host) => host.dispatch_action("clipboard-clear").map(|_| {
+                                        if let Ok(mut text) = clipboard_text.lock() {
+                                            text.clear();
+                                        }
+                                        json!({})
+                                    }),
+                                    None => Err("UI action requested without a UI delegate".to_owned()),
+                                }
                             }
                         },
                         "mic-mute" | "mic-volume-down" | "mic-volume-osd" | "mic-volume-set" | "mic-volume-up" => {
@@ -983,7 +1273,13 @@ impl ApplicationIpc {
                                 }
                             }
                         }
-                        "plugins" => handle_plugins_ipc(args, &backends, ui.as_deref()),
+                        "plugins" => {
+                            if is_locked() {
+                                Err("plugins refused while session is locked".to_owned())
+                            } else {
+                                handle_plugins_ipc(args, &backends, ui.as_deref())
+                            }
+                        }
                         _ => Err("unsupported command".to_owned()),
                     };
                     match result {
@@ -996,6 +1292,23 @@ impl ApplicationIpc {
                             "log-level-set" => "ok\n".to_owned(),
                             "notification-list" => format!("{}\n", value),
                             "clipboard-text" => value.get("text").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
+                            "brightness-list-backlight-devices" => {
+                                let devices: Vec<&str> = value
+                                    .get("devices")
+                                    .and_then(serde_json::Value::as_array)
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(serde_json::Value::as_str)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if devices.is_empty() {
+                                    "(no backlight devices)\n".to_owned()
+                                } else {
+                                    format!("{}\n", devices.join("\n"))
+                                }
+                            }
                             "workspace-alert-status" => {
                                 let alerts = value.get("alerts").and_then(serde_json::Value::as_array);
                                 match alerts {
@@ -1154,6 +1467,49 @@ impl ApplicationIpc {
     }
     pub fn dispatch_poll(&self, fds: &[kaze_core::core::poll_source::PollFd]) {
         self.service.dispatch_poll(fds);
+    }
+    pub fn flush_deferred(&self) {
+        self.service.flush_deferred();
+    }
+}
+
+fn looks_like_wallpaper_connector(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains('/')
+        && !token.starts_with('.')
+        && !token.starts_with('~')
+        && !token.starts_with("color:")
+}
+
+fn parse_wallpaper_set_args(args: &str) -> Result<(Option<String>, String), String> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return Err("wallpaper-set requires a path".to_owned());
+    }
+    let has_quotes = trimmed.contains(['\'', '"', '\\']);
+    if let Ok(tokens) = kaze_core::util::string_utils::split_shell_words(trimmed) {
+        match tokens.as_slice() {
+            [] => return Err("wallpaper-set requires a path".to_owned()),
+            [path] if !path.is_empty() => return Ok((None, path.clone())),
+            [first, second]
+                if !second.is_empty() && (has_quotes || looks_like_wallpaper_connector(first)) =>
+            {
+                return Ok((Some(first.clone()), second.clone()));
+            }
+            _ => {}
+        }
+    }
+    if let Some((first, second)) = trimmed.split_once(char::is_whitespace) {
+        let second = second.trim().trim_matches('\'');
+        if looks_like_wallpaper_connector(first) && !second.is_empty() {
+            return Ok((Some(first.to_owned()), second.to_owned()));
+        }
+    }
+    let path = trimmed.trim_matches('\'');
+    if path.is_empty() {
+        Err("wallpaper-set requires a path".to_owned())
+    } else {
+        Ok((None, path.to_owned()))
     }
 }
 
@@ -1368,6 +1724,11 @@ fn handle_plugins_ipc(
                 Ok(json!({"action": "disable", "id": id}))
             }
             ["disable", ..] => Err("plugins disable requires <author/plugin>".to_owned()),
+            ["reload"] | ["reload", _] => {
+                reload_ui = true;
+                Ok(json!({"action": "reload"}))
+            }
+            ["reload", ..] => Err("plugins reload accepts at most one [target]".to_owned()),
             ["update"] => {
                 let services = backends
                     .try_borrow()

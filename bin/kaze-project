@@ -140,6 +140,18 @@ if list_only then
     os.exit(0)
 end
 
+local function canonicalize_dir(path)
+    local q = fs.shell_quote(path)
+    local resolved = fs.capture("(realpath -e -- " .. q .. " || readlink -f -- " .. q .. ") 2>/dev/null")
+    if resolved then
+        resolved = resolved:gsub("[\r\n]+$", "")
+        if resolved ~= "" then
+            return resolved
+        end
+    end
+    return path
+end
+
 local selected_dir
 if target_arg then
     local expanded = fs.expand_home(target_arg)
@@ -148,7 +160,7 @@ if target_arg then
         io.stderr:write("kaze-project: directory not found: " .. tostring(target_arg) .. "\n")
         os.exit(1)
     end
-    selected_dir = expanded
+    selected_dir = canonicalize_dir(expanded)
 else
     local items = projects.discover(cfg)
     if #items == 0 then
@@ -176,7 +188,7 @@ else
         local maybe = fs.expand_home(choice)
         local ok = os.execute("test -d " .. fs.shell_quote(maybe) .. " >/dev/null 2>&1")
         if ok == true or ok == 0 then
-            selected_dir = maybe
+            selected_dir = canonicalize_dir(maybe)
         else
             io.stderr:write("kaze-project: unrecognized selection '" .. choice .. "'\n")
             os.exit(1)

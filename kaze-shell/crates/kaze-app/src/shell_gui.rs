@@ -123,7 +123,7 @@ use crate::parity_bridge::{
 use kaze_shell_panels::parity_panels::{
     render_control_center as render_control_center_raw, AudioDevice, AudioMenuTarget,
     BluetoothPairingKind, BluetoothPairingPrompt, ControlCenterRenderConfig,
-    ControlCenterRenderState, HomeShortcutConfig, LauncherContextMenu,
+    ControlCenterRenderState, DashboardProcess, HomeShortcutConfig, LauncherContextMenu,
     LauncherProviderOverviewItem, NetworkPasswordPrompt, NotificationMeta, PanelRenderStyle,
     PeripheralBattery, ScreenTimeApp, SidebarMode, SystemDisk, WeatherForecastRow,
 };
@@ -574,6 +574,7 @@ enum NotificationSyncOp {
 pub struct ShellGuiState {
     pub style: ThemeStyle,
     pub bar_visible: bool,
+    hidden_bar_outputs: HashSet<String>,
     pub dock_visible: bool,
     pub locked: bool,
     pub lock_confirmed: bool,
@@ -789,8 +790,17 @@ pub struct ShellGuiState {
     pending_eyedropper_capture: bool,
     eyedropper_overlay: Option<EyedropperOverlayState>,
     pending_region_capture: bool,
+    pending_region_geom_tx: Option<std::sync::mpsc::Sender<String>>,
     region_overlay: Option<RegionOverlayState>,
     last_region_rect: Option<kaze_capture::screenshot_geometry::LogicalRect>,
+    drawn_wallpaper_outputs: HashSet<String>,
+    display_status: Option<(String, String)>,
+    island_activities: std::collections::BTreeMap<String, String>,
+    compositor_detected: String,
+    compositor_socket_connected: bool,
+    last_settings_target: Option<String>,
+    layout_preset_index: usize,
+    last_panel_monitor: (u32, u32),
     battery_hook_state: kaze_hooks::battery_hook_state::BatteryHookState,
     pending_blocking_session: Option<(kaze_hooks::HookKind, SessionAction)>,
     wallpaper_palette_rx: Option<WallpaperPaletteRx>,
@@ -816,6 +826,7 @@ pub struct ShellGuiState {
     tray_submenu_hovered: Vec<Option<usize>>,
     tray_submenu_scroll: Vec<f32>,
     use_focus_grab: bool,
+    render_telemetry: kaze_shell_wayland::RenderTelemetry,
     switcher_thumbnails: HashMap<String, kaze_render::core::Texture>,
     pending_switcher_capture: bool,
     annotation_overlay: Option<kaze_capture::annotation_overlay::AnnotationOverlay>,
@@ -907,10 +918,12 @@ pub struct ShellGuiState {
     keyboard_backlight_max: i32,
     keyboard_backlight_available: bool,
     cpu_history: VecDeque<f32>,
+    cpu_cores: Vec<f32>,
     ram_history: VecDeque<f32>,
     gpu_history: VecDeque<f32>,
     gpu_percent: Option<f32>,
     gpu_temp_c: Option<f32>,
+    gpu_vram_detail: String,
     cpu_temp_c: Option<f32>,
     cpu_freq_ghz: Option<f32>,
     ram_detail: String,
@@ -919,6 +932,21 @@ pub struct ShellGuiState {
     net_rx_rate: String,
     net_tx_rate: String,
     sys_disks: Vec<(String, f32, String)>,
+    top_processes: Vec<(u32, String, f32, u64)>,
+    process_sort_ram: bool,
+    proc_prev_ticks: HashMap<u32, u64>,
+    proc_prev_total_ticks: u64,
+    capture_recording_active: bool,
+    capture_recording_label: String,
+    capture_sharing_active: bool,
+    capture_sharing_label: String,
+    theme_hub_tab: extras::ThemeHubTab,
+    theme_hub_scroll: f32,
+    theme_hub_active_style: String,
+    theme_hub_palettes: Vec<(String, String, String, [[f32; 3]; 6])>,
+    keybinds_items: Vec<(String, String, String)>,
+    keybinds_input: TextInput,
+    keybinds_scroll: f32,
     avatar_file_dialog: Option<kaze_shell_session::dialogs::FileDialog>,
     audio_sinks: Vec<LiveAudioDevice>,
     audio_sources: Vec<LiveAudioDevice>,
@@ -1032,6 +1060,7 @@ impl ShellGuiState {
         let mut state = Self {
             style,
             bar_visible,
+            hidden_bar_outputs: HashSet::new(),
             dock_visible,
             locked: false,
             lock_confirmed: false,
@@ -1261,8 +1290,17 @@ impl ShellGuiState {
             pending_eyedropper_capture: false,
             eyedropper_overlay: None,
             pending_region_capture: false,
+            pending_region_geom_tx: None,
             region_overlay: None,
             last_region_rect: None,
+            drawn_wallpaper_outputs: HashSet::new(),
+            display_status: None,
+            island_activities: std::collections::BTreeMap::new(),
+            compositor_detected: String::new(),
+            compositor_socket_connected: false,
+            last_settings_target: None,
+            layout_preset_index: 0,
+            last_panel_monitor: (1920, 1080),
             battery_hook_state: kaze_hooks::battery_hook_state::BatteryHookState::new(),
             pending_blocking_session: None,
             wallpaper_palette_rx: None,
@@ -1287,6 +1325,7 @@ impl ShellGuiState {
             tray_submenu_hovered: Vec::new(),
             tray_submenu_scroll: Vec::new(),
             use_focus_grab: false,
+            render_telemetry: kaze_shell_wayland::RenderTelemetry::default(),
             switcher_thumbnails: HashMap::new(),
             pending_switcher_capture: false,
             annotation_overlay: None,
@@ -1378,10 +1417,12 @@ impl ShellGuiState {
             keyboard_backlight_max: 0,
             keyboard_backlight_available: false,
             cpu_history: VecDeque::new(),
+            cpu_cores: Vec::new(),
             ram_history: VecDeque::new(),
             gpu_history: VecDeque::new(),
             gpu_percent: None,
             gpu_temp_c: None,
+            gpu_vram_detail: String::new(),
             cpu_temp_c: None,
             cpu_freq_ghz: None,
             ram_detail: String::new(),
@@ -1390,6 +1431,21 @@ impl ShellGuiState {
             net_rx_rate: String::new(),
             net_tx_rate: String::new(),
             sys_disks: Vec::new(),
+            top_processes: Vec::new(),
+            process_sort_ram: false,
+            proc_prev_ticks: HashMap::new(),
+            proc_prev_total_ticks: 0,
+            capture_recording_active: false,
+            capture_recording_label: "Idle".to_owned(),
+            capture_sharing_active: false,
+            capture_sharing_label: "Idle".to_owned(),
+            theme_hub_tab: extras::ThemeHubTab::Styles,
+            theme_hub_scroll: 0.0,
+            theme_hub_active_style: "dynamic-island".to_owned(),
+            theme_hub_palettes: Vec::new(),
+            keybinds_items: Vec::new(),
+            keybinds_input: TextInput::new(""),
+            keybinds_scroll: 0.0,
             avatar_file_dialog: None,
             audio_sinks: Vec::new(),
             audio_sources: Vec::new(),
@@ -1825,6 +1881,12 @@ impl ShellGuiState {
                         serial,
                         items,
                     } => {
+                        if self.locked {
+                            continue;
+                        }
+                        if self.panel_manager.active().is_some() {
+                            self.close_panel_and_sync();
+                        }
                         self.dock_context_menu = None;
                         self.tray_menu_hovered = None;
                         self.tray_menu_scroll = 0.0;
@@ -1916,6 +1978,12 @@ impl ShellGuiState {
                         serial,
                         items,
                     } => {
+                        if self.locked {
+                            continue;
+                        }
+                        if self.panel_manager.active().is_some() {
+                            self.close_panel_and_sync();
+                        }
                         self.dock_context_menu = None;
                         self.tray_menu_hovered = None;
                         self.tray_menu_scroll = 0.0;
@@ -2181,6 +2249,17 @@ impl ShellGuiState {
         }
     }
 
+    fn has_pending_backend_work(&self) -> bool {
+        self.pending_save_encrypted_notifications
+            || !self.pending_wallpaper_writes.is_empty()
+            || !self.pending_settings_patches.is_empty()
+            || !self.pending_settings_clears.is_empty()
+            || self.pending_mark_setup_complete
+            || self.pending_config_reload
+            || !self.pending_notification_ops.is_empty()
+            || !self.pending_notif_actions.is_empty()
+    }
+
     fn apply_audio_snapshot(&mut self, snap: LiveAudioSnapshot) {
         let prev_vol = self.audio_volume;
         let prev_muted = self.audio_muted;
@@ -2425,6 +2504,10 @@ impl ShellGuiState {
     }
 
     fn on_cc_tab_entered(&mut self, tab: ControlCenterTab) {
+        if tab != ControlCenterTab::System {
+            self.proc_prev_ticks.clear();
+            self.proc_prev_total_ticks = 0;
+        }
         match tab {
             ControlCenterTab::Audio => {
                 self.easyeffects.refresh_profiles();
@@ -2433,8 +2516,341 @@ impl ShellGuiState {
             ControlCenterTab::Monitor => {
                 self.pending_monitor_refresh = true;
             }
+            ControlCenterTab::System => {
+                self.sample_top_processes();
+            }
+            ControlCenterTab::Capture => {
+                self.refresh_capture_status();
+            }
             _ => {}
         }
+    }
+
+    fn sort_top_processes(&self, rows: &mut [(u32, String, f32, u64)]) {
+        if self.process_sort_ram {
+            rows.sort_by(|a, b| {
+                b.3.cmp(&a.3)
+                    .then_with(|| b.2.total_cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        } else {
+            rows.sort_by(|a, b| {
+                b.2.total_cmp(&a.2)
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        }
+    }
+
+    fn sample_top_processes(&mut self) {
+        let total_ticks = read_proc_total_cpu_ticks();
+        let delta_total = if self.proc_prev_total_ticks > 0 {
+            total_ticks.saturating_sub(self.proc_prev_total_ticks)
+        } else {
+            0
+        };
+        let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64) / 1024;
+        let mut next_ticks = HashMap::new();
+        let mut rows: Vec<(u32, String, f32, u64)> = Vec::new();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                    continue;
+                };
+                let Some((name, proc_ticks, rss_pages)) = parse_proc_stat_line(&stat) else {
+                    continue;
+                };
+                let cpu_pct = if delta_total > 0 {
+                    if let Some(&prev) = self.proc_prev_ticks.get(&pid) {
+                        ((proc_ticks.saturating_sub(prev) as f64 / delta_total as f64) * 100.0)
+                            .clamp(0.0, 100.0) as f32
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let ram_mb = rss_pages.saturating_mul(page_kb) / 1024;
+                next_ticks.insert(pid, proc_ticks);
+                rows.push((pid, name, cpu_pct, ram_mb));
+            }
+        }
+        self.proc_prev_ticks = next_ticks;
+        self.proc_prev_total_ticks = total_ticks;
+        self.sort_top_processes(&mut rows);
+        rows.truncate(5);
+        self.top_processes = rows;
+    }
+
+    fn refresh_capture_status(&mut self) {
+        let mut recording = false;
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !name.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(comm) = fs::read_to_string(entry.path().join("comm")) {
+                    let trimmed = comm.trim();
+                    if matches!(
+                        trimmed,
+                        "wf-recorder" | "gpu-screen-recorder" | "wl-screenrec"
+                    ) {
+                        recording = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.capture_recording_active = recording;
+        self.capture_recording_label = if recording {
+            "Recording".to_owned()
+        } else {
+            "Idle".to_owned()
+        };
+
+        let mut sharing = false;
+        let mut share_label = "Idle".to_owned();
+        if let Some(rdir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let state_path = PathBuf::from(rdir)
+                .join("kaze-dots")
+                .join("display-state.json");
+            if let Ok(raw) = fs::read_to_string(state_path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                    let vmon = val
+                        .get("virtual_monitor")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if mode == "present" {
+                        sharing = true;
+                        share_label = "Presenting".to_owned();
+                    } else if mode == "virtual-share" || vmon == "kaze-share" {
+                        sharing = true;
+                        share_label = "Virtual Share".to_owned();
+                    } else if mode == "mirror" {
+                        sharing = true;
+                        share_label = "Mirroring".to_owned();
+                    }
+                }
+            }
+        }
+        self.capture_sharing_active = sharing;
+        self.capture_sharing_label = share_label;
+    }
+
+    fn populate_theme_hub(&mut self) {
+        let cfg_home = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        if let Some(ref cfg) = cfg_home {
+            if let Ok(raw) = fs::read_to_string(cfg.join("kaze").join("style")) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    self.theme_hub_active_style = trimmed.to_owned();
+                }
+            }
+        }
+        let dark = self.settings.config.theme.mode != kaze_config::config_types::ThemeMode::Light;
+        let to_rgb = |c: kaze_theme::color::RgbaColor| [c.r, c.g, c.b];
+        let mut palettes: Vec<(String, String, String, [[f32; 3]; 6])> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for builtin in kaze_theme::builtin_palettes::builtin_palettes() {
+            let fixed = if dark {
+                &builtin.dark.palette
+            } else {
+                &builtin.light.palette
+            };
+            let swatches = [
+                to_rgb(fixed.surface),
+                to_rgb(fixed.surface_container),
+                to_rgb(fixed.primary),
+                to_rgb(fixed.secondary),
+                to_rgb(fixed.tertiary),
+                to_rgb(fixed.error),
+            ];
+            seen.insert(builtin.name.to_ascii_lowercase());
+            palettes.push((
+                builtin.name.to_owned(),
+                builtin.name.to_owned(),
+                "Built-in".to_owned(),
+                swatches,
+            ));
+        }
+        if let Some(ref cfg) = cfg_home {
+            let dir = cfg.join("kaze-shell").join("palettes");
+            if let Ok(entries) = fs::read_dir(dir) {
+                let mut files: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+                    .collect();
+                files.sort();
+                for path in files {
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if seen.contains(&stem.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let Ok(raw) = fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                        continue;
+                    };
+                    let mode_obj = val
+                        .get(if dark { "dark" } else { "light" })
+                        .or_else(|| val.get("dark"))
+                        .unwrap_or(&val);
+                    let swatches = [
+                        json_hex_rgb(mode_obj, &["surface", "mSurface"], [0.12, 0.12, 0.16]),
+                        json_hex_rgb(
+                            mode_obj,
+                            &["surface_container", "mSurfaceVariant"],
+                            [0.18, 0.18, 0.24],
+                        ),
+                        json_hex_rgb(mode_obj, &["primary", "mPrimary"], [0.5, 0.62, 0.85]),
+                        json_hex_rgb(mode_obj, &["secondary", "mSecondary"], [0.58, 0.5, 0.72]),
+                        json_hex_rgb(mode_obj, &["tertiary", "mTertiary"], [0.46, 0.58, 0.42]),
+                        json_hex_rgb(mode_obj, &["error", "mError"], [0.85, 0.35, 0.38]),
+                    ];
+                    seen.insert(stem.to_ascii_lowercase());
+                    palettes.push((
+                        stem.to_owned(),
+                        stem.to_owned(),
+                        "Custom".to_owned(),
+                        swatches,
+                    ));
+                }
+            }
+        }
+        let live_pal = kaze_ui::Palette::from_theme_style(&self.style);
+        let role_rgb = |role: kaze_ui::ColorRole| {
+            let c = kaze_ui::kit_controls::ControlPalette(&live_pal).color(role);
+            [c.r, c.g, c.b]
+        };
+        let active_swatches = [
+            role_rgb(kaze_ui::ColorRole::Surface),
+            role_rgb(kaze_ui::ColorRole::SurfaceContainer),
+            role_rgb(kaze_ui::ColorRole::Primary),
+            role_rgb(kaze_ui::ColorRole::Secondary),
+            role_rgb(kaze_ui::ColorRole::Tertiary),
+            role_rgb(kaze_ui::ColorRole::Error),
+        ];
+        palettes.push((
+            "wallpaper".to_owned(),
+            "Wallpaper M3".to_owned(),
+            "Material 3".to_owned(),
+            active_swatches,
+        ));
+        self.theme_hub_palettes = palettes;
+    }
+
+    fn populate_keybinds(&mut self) {
+        let mut bins: Vec<PathBuf> = vec![PathBuf::from("kaze-keys")];
+        if let Some(home) = std::env::var_os("HOME") {
+            bins.push(PathBuf::from(home).join(".local/bin/kaze-keys"));
+        }
+        for bin in bins {
+            if let Ok(out) = std::process::Command::new(&bin).arg("--list").output() {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let items: Vec<(String, String, String)> =
+                        stdout.lines().filter_map(parse_keybind_list_line).collect();
+                    if !items.is_empty() {
+                        self.keybinds_items = items;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn theme_hub_max_scroll(&self) -> f32 {
+        let scale = self.settings.config.accessibility.ui_scale.max(1.0);
+        let px = |n: f32| n * scale;
+        let panel_h = px(600.0).min(640.0);
+        let pad = px(14.0);
+        let gap = px(8.0);
+        let toolbar = px(32.0);
+        let sub_h = px(20.0);
+        let footer_h = px(20.0);
+        let body_h =
+            (panel_h - 2.0 * pad - toolbar - px(4.0) - sub_h - gap - footer_h - px(6.0)).max(1.0);
+        let extent = match self.theme_hub_tab {
+            extras::ThemeHubTab::Styles => {
+                let rows = 11usize.div_ceil(2);
+                let card_h = px(152.0);
+                let col_gap = px(12.0);
+                rows as f32 * card_h + rows.saturating_sub(1) as f32 * col_gap
+            }
+            extras::ThemeHubTab::Palettes => {
+                let rows = self.theme_hub_palettes.len().div_ceil(2);
+                let card_h = px(82.0);
+                let row_gap = px(10.0);
+                rows as f32 * card_h + rows.saturating_sub(1) as f32 * row_gap
+            }
+        };
+        (extent - body_h).max(0.0)
+    }
+
+    fn keybinds_max_scroll(&self) -> f32 {
+        let scale = self.settings.config.accessibility.ui_scale.max(1.0);
+        let px = |n: f32| n * scale;
+        let panel_h = px(620.0).min(640.0);
+        let pad = px(14.0);
+        let gap = px(8.0);
+        let toolbar = px(32.0);
+        let search_h = px(38.0);
+        let footer_h = px(20.0);
+        let body_h =
+            (panel_h - 2.0 * pad - toolbar - gap - search_h - gap - footer_h - px(6.0)).max(1.0);
+        let needle = self.keybinds_input.value().trim().to_ascii_lowercase();
+        let mut groups: Vec<(&str, usize)> = Vec::new();
+        for (group, chord, desc) in &self.keybinds_items {
+            if !needle.is_empty()
+                && !group.to_ascii_lowercase().contains(&needle)
+                && !chord.to_ascii_lowercase().contains(&needle)
+                && !desc.to_ascii_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            if let Some((_, count)) = groups.iter_mut().find(|(g, _)| *g == group.as_str()) {
+                *count += 1;
+            } else {
+                groups.push((group.as_str(), 1));
+            }
+        }
+        if groups.is_empty() {
+            return 0.0;
+        }
+        let col_gap = px(12.0);
+        let card_pad = px(10.0);
+        let head_h = px(22.0);
+        let row_h = px(26.0);
+        let row_gap = px(4.0);
+        let mut col_heights = [0.0_f32; 2];
+        for (_, count) in groups {
+            let h = 2.0 * card_pad
+                + head_h
+                + px(6.0)
+                + count as f32 * row_h
+                + count.saturating_sub(1) as f32 * row_gap;
+            let col = usize::from(col_heights[1] < col_heights[0]);
+            col_heights[col] += h + col_gap;
+        }
+        let extent = (col_heights[0].max(col_heights[1]) - col_gap).max(0.0);
+        (extent - body_h).max(0.0)
     }
 
     fn sync_clipboard_from_wayland(
@@ -2551,6 +2967,8 @@ impl ShellGuiState {
     }
 
     pub fn sync_from_compositor(&mut self, compositor: &LiveCompositor) {
+        self.compositor_detected = compositor.detected_name().to_owned();
+        self.compositor_socket_connected = compositor.is_socket_connected();
         let workspaces = compositor.workspaces().to_vec();
         self.workspace_outputs = compositor.workspace_outputs().clone();
         let alerts = compositor
@@ -3103,7 +3521,10 @@ impl ShellGuiState {
         self.lock_grace_revoked = from_suspend;
         self.lock_last_pointer_pos = None;
         self.pending_lock_password = None;
-        self.panel_manager.close();
+        self.close_panel_and_sync();
+        if self.active_tray_menu.is_some() {
+            self.close_tray_menu();
+        }
         self.cancel_polkit_if_inactive();
         self.dirty = true;
         true
@@ -3139,27 +3560,27 @@ impl ShellGuiState {
                     if self.begin_lock(true) {
                         self.pending_suspend_after_lock = true;
                     } else {
-                        self.panel_manager.close();
+                        self.close_panel_and_sync();
                         let _ = self.run_session_action(SessionAction::Suspend);
                     }
                 } else {
-                    self.panel_manager.close();
+                    self.close_panel_and_sync();
                     let _ = self.run_session_action(SessionAction::Suspend);
                 }
             }
             "reboot_uefi" => {
-                self.panel_manager.close();
+                self.close_panel_and_sync();
                 let _ = live_session::run_reboot_uefi();
             }
             "command" => {
-                self.panel_manager.close();
+                self.close_panel_and_sync();
                 if let Some(cmd) = command.filter(|c| !c.trim().is_empty()) {
                     let _ = crate::live_features::spawn_detached_shell_command(cmd);
                 }
             }
             other => {
                 if let Some(sa) = session_action(other) {
-                    self.panel_manager.close();
+                    self.close_panel_and_sync();
                     let _ = self.run_session_action(sa);
                 }
             }
@@ -3208,23 +3629,26 @@ impl ShellGuiState {
         }
     }
 
-    fn expire_notifications(&mut self, now: Instant) -> bool {
+    fn expire_notifications(&mut self, now: Instant) -> Vec<u32> {
         let hovered = self.hovered_toast_id;
-        let before = self.notifications.items.len();
+        let mut expired = Vec::new();
         self.notifications.items.retain(|item| {
             if Some(item.id) == hovered || self.toast_paused_remaining.contains_key(&item.id) {
                 return true;
             }
-            item.expiry_time.is_none_or(|deadline| deadline > now)
+            let keep = item.expiry_time.is_none_or(|deadline| deadline > now);
+            if !keep {
+                expired.push(item.id);
+            }
+            keep
         });
         let active_ids: HashSet<u32> = self.notifications.items.iter().map(|i| i.id).collect();
         self.toast_paused_remaining
             .retain(|id, _| active_ids.contains(id));
-        let changed = self.notifications.items.len() != before;
-        if changed {
+        if !expired.is_empty() {
             self.mark_toast_dirty();
         }
-        changed
+        expired
     }
 
     fn clear_tooltip(&mut self) {
@@ -3398,10 +3822,25 @@ impl ShellGuiState {
         }
     }
 
+    fn close_panel_and_sync(&mut self) {
+        let prev = self.panel_manager.active().cloned();
+        self.panel_manager.close();
+        self.sync_panel_lifecycle(prev.as_ref());
+    }
+
+    fn open_panel_and_sync(&mut self, panel: PanelId) {
+        let prev = self.panel_manager.active().cloned();
+        self.panel_manager.open(panel);
+        self.sync_panel_lifecycle(prev.as_ref());
+    }
+
     fn sync_panel_lifecycle(&mut self, prev: Option<&PanelId>) {
         let curr = self.panel_manager.active().cloned();
         if prev == curr.as_ref() {
             return;
+        }
+        if curr.is_some() && self.active_tray_menu.is_some() {
+            self.close_tray_menu();
         }
         self.clear_tooltip();
         self.panel_slider = None;
@@ -3409,7 +3848,7 @@ impl ShellGuiState {
         self.panel_keyboard_relaxed = false;
         if prev.is_some() && curr.is_some() {
             self.focus_grab_transition_grace_until =
-                Some(Instant::now() + Duration::from_millis(80));
+                Some(Instant::now() + Duration::from_millis(250));
         }
         self.panel_keyboard_relax_at = match curr.as_ref() {
             Some(id)
@@ -3452,12 +3891,28 @@ impl ShellGuiState {
             self.cc_network_prompt = None;
             self.cc_bluetooth_pairing = None;
             self.cc_reply_state = None;
+            self.proc_prev_ticks.clear();
+            self.proc_prev_total_ticks = 0;
         }
         if prev == Some(&PanelId::Switcher) && curr != Some(PanelId::Switcher) {
             self.switcher_shortcut.reset();
             self.switcher_scope = "all".to_owned();
             self.switcher_thumbnails.clear();
             self.pending_switcher_capture = false;
+        }
+        if matches!(prev, Some(PanelId::Custom(name)) if name == "theme-hub")
+            && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "theme-hub")
+        {
+            self.theme_hub_scroll = 0.0;
+            self.theme_hub_palettes.clear();
+        }
+        if matches!(prev, Some(PanelId::Custom(name)) if name == "keybinds")
+            && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "keybinds")
+        {
+            self.keybinds_scroll = 0.0;
+            self.keybinds_input.set_value("");
+            self.keybinds_input.set_preedit("");
+            self.keybinds_items.clear();
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "annotate")
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "annotate")
@@ -3482,6 +3937,7 @@ impl ShellGuiState {
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "region-capture")
         {
             self.region_overlay = None;
+            self.pending_region_geom_tx = None;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "session") {
             self.session_countdown = None;
@@ -3928,6 +4384,7 @@ impl ShellGuiState {
             if !chosen.is_empty() {
                 self.wallpaper_path = Some(chosen.clone());
                 self.wallpaper_panel.set_active(&chosen);
+                self.pending_wallpaper_writes.push((None, chosen.clone()));
                 if self.settings.config.theme.source
                     == kaze_config::config_types::PaletteSource::Wallpaper
                 {
@@ -4036,6 +4493,28 @@ impl ShellGuiState {
         }
     }
 
+    fn populate_wallpapers_sync(&mut self) {
+        let dirs = self.wallpaper_scan_dirs();
+        let current = self.wallpaper_path.clone();
+        let flatten = self.wallpaper_flatten || self.settings.config.wallpaper.automation.recursive;
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        for dir in dirs {
+            for found in scan_directory(&dir, flatten) {
+                if seen.insert(found.path.clone()) {
+                    let active =
+                        !found.directory && current.as_deref() == Some(found.path.as_str());
+                    entries.push(WallpaperEntry {
+                        path: found.path,
+                        name: found.name,
+                        active,
+                    });
+                }
+            }
+        }
+        self.apply_scanned_wallpapers(entries);
+    }
+
     fn populate_wallpapers_if_needed(&mut self) {
         if !self.wallpaper_panel.items.is_empty() {
             return;
@@ -4073,22 +4552,7 @@ impl ShellGuiState {
             });
             return;
         }
-        let mut seen = HashSet::new();
-        let mut entries = Vec::new();
-        for dir in dirs {
-            for found in scan_directory(&dir, flatten) {
-                if seen.insert(found.path.clone()) {
-                    let active =
-                        !found.directory && current.as_deref() == Some(found.path.as_str());
-                    entries.push(WallpaperEntry {
-                        path: found.path,
-                        name: found.name,
-                        active,
-                    });
-                }
-            }
-        }
-        self.apply_scanned_wallpapers(entries);
+        self.populate_wallpapers_sync();
     }
 
     fn trigger_wallpaper_theme_extraction(&mut self, path: &str) {
@@ -4142,6 +4606,9 @@ impl ShellGuiState {
         page: Option<&str>,
         anchor: Option<(f32, f32)>,
     ) {
+        if self.active_tray_menu.is_some() {
+            self.close_tray_menu();
+        }
         let id = parse_panel_id(target);
         let mut context = PanelContext::default();
         if let Some((x, y)) = anchor {
@@ -4201,10 +4668,33 @@ impl ShellGuiState {
         if matches!(&id, PanelId::Custom(name) if name == "wallpaper") {
             self.populate_wallpapers_if_needed();
         }
-        if toggle {
-            self.panel_manager.toggle_with_context(id, context);
+        let opened = if toggle {
+            self.panel_manager.toggle_with_context(id.clone(), context)
         } else {
-            self.panel_manager.open_with_context(id, context);
+            self.panel_manager.open_with_context(id.clone(), context);
+            true
+        };
+        if opened {
+            match &id {
+                PanelId::Custom(name) if name == "theme-hub" => {
+                    if let Some(p) = page {
+                        if p.eq_ignore_ascii_case("palettes") || p.eq_ignore_ascii_case("themes") {
+                            self.theme_hub_tab = extras::ThemeHubTab::Palettes;
+                        } else if p.eq_ignore_ascii_case("styles") {
+                            self.theme_hub_tab = extras::ThemeHubTab::Styles;
+                        }
+                    }
+                    self.theme_hub_scroll = 0.0;
+                    self.populate_theme_hub();
+                }
+                PanelId::Custom(name) if name == "keybinds" => {
+                    self.keybinds_scroll = 0.0;
+                    self.keybinds_input.set_value("");
+                    self.keybinds_input.set_preedit("");
+                    self.populate_keybinds();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -4365,22 +4855,113 @@ impl ShellGuiState {
         let rest = rest.trim();
         let target = rest.split_whitespace().next().unwrap_or("");
         match verb {
-            "bar-show" => self.bar_visible = true,
-            "bar-hide" => {
-                if !rest.is_empty()
-                    && !matches!(target, "main" | "bar")
-                    && !self
-                        .settings
-                        .config
-                        .bars
-                        .iter()
-                        .any(|bar| bar.name == target)
-                {
-                    return Err(format!("bar-hide: unknown bar '{}'", target));
+            "bar-show" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                match parts.as_slice() {
+                    [] => {
+                        self.bar_visible = true;
+                        self.hidden_bar_outputs.clear();
+                    }
+                    [first] => {
+                        if matches!(*first, "default" | "main" | "bar")
+                            || self
+                                .settings
+                                .config
+                                .bars
+                                .iter()
+                                .any(|bar| bar.name == *first)
+                        {
+                            self.bar_visible = true;
+                            self.hidden_bar_outputs.clear();
+                        } else {
+                            self.hidden_bar_outputs.remove(*first);
+                        }
+                    }
+                    [first, monitor] => {
+                        if !matches!(*first, "default" | "main" | "bar")
+                            && !self
+                                .settings
+                                .config
+                                .bars
+                                .iter()
+                                .any(|bar| bar.name == *first)
+                        {
+                            return Err(format!("bar-show: unknown bar '{first}'"));
+                        }
+                        self.hidden_bar_outputs.remove(*monitor);
+                    }
+                    _ => return Err("usage: bar-show [bar-name] [monitor-selector]".to_owned()),
                 }
-                self.bar_visible = false;
+                self.mark_bar_dirty();
             }
-            "bar-toggle" => self.bar_visible = !self.bar_visible,
+            "bar-hide" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                match parts.as_slice() {
+                    [] => {
+                        self.bar_visible = false;
+                    }
+                    [first] => {
+                        if matches!(*first, "default" | "main" | "bar")
+                            || self
+                                .settings
+                                .config
+                                .bars
+                                .iter()
+                                .any(|bar| bar.name == *first)
+                        {
+                            self.bar_visible = false;
+                        } else if self.output_sizes.contains_key(*first)
+                            || self.all_output_rects.iter().any(|(n, _)| n == *first)
+                        {
+                            self.hidden_bar_outputs.insert((*first).to_owned());
+                        } else {
+                            return Err(format!("bar-hide: unknown bar '{first}'"));
+                        }
+                    }
+                    [first, monitor] => {
+                        if !matches!(*first, "default" | "main" | "bar")
+                            && !self
+                                .settings
+                                .config
+                                .bars
+                                .iter()
+                                .any(|bar| bar.name == *first)
+                        {
+                            return Err(format!("bar-hide: unknown bar '{first}'"));
+                        }
+                        self.hidden_bar_outputs.insert((*monitor).to_owned());
+                    }
+                    _ => return Err("usage: bar-hide [bar-name] [monitor-selector]".to_owned()),
+                }
+                self.mark_bar_dirty();
+            }
+            "bar-toggle" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                match parts.as_slice() {
+                    [first, monitor] => {
+                        if !matches!(*first, "default" | "main" | "bar")
+                            && !self
+                                .settings
+                                .config
+                                .bars
+                                .iter()
+                                .any(|bar| bar.name == *first)
+                        {
+                            return Err(format!("bar-toggle: unknown bar '{first}'"));
+                        }
+                        if !self.hidden_bar_outputs.remove(*monitor) {
+                            self.hidden_bar_outputs.insert((*monitor).to_owned());
+                        }
+                    }
+                    _ => {
+                        self.bar_visible = !self.bar_visible;
+                        if self.bar_visible {
+                            self.hidden_bar_outputs.clear();
+                        }
+                    }
+                }
+                self.mark_bar_dirty();
+            }
             "bar-auto-hide-set" => {
                 if !matches!(
                     target,
@@ -4480,20 +5061,46 @@ impl ShellGuiState {
                 {
                     return Err("settings-open-widget needs <bar-name> <widget-name> unless invoked from a bar widget".to_owned());
                 }
+                let trimmed = rest.trim();
+                self.last_settings_target = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                 let widget_target = if verb == "settings-open-widget" {
                     widget_parts.last().map(|value| (*value).to_owned())
                 } else {
-                    None
+                    trimmed
+                        .strip_prefix("widget:")
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
                 };
                 self.settings_target_widget = widget_target;
                 if let Some(widget_name) = self.settings_target_widget.as_deref() {
                     self.settings.open_widget(widget_name);
                     self.settings_page = Some((self.settings.active_tab(), 22));
                     self.settings_subview = 4;
+                    self.settings_scroll = 0.0;
+                    self.settings_text_input = None;
+                } else if !trimmed.is_empty() {
+                    if let Some((page_idx, subtab_idx)) = resolve_settings_context(trimmed) {
+                        if let Some(tab) = SettingsTab::ALL
+                            .into_iter()
+                            .find(|&tab| settings_page(tab) == page_idx)
+                        {
+                            self.settings.select_tab(tab);
+                        }
+                        self.settings_page = Some((self.settings.active_tab(), page_idx));
+                        self.settings_subtab = subtab_idx;
+                        self.settings_expanded_groups = (subtab_idx > 0).then(|| vec![subtab_idx]);
+                        self.settings_subview = 0;
+                        self.settings_scroll = 0.0;
+                        self.settings_text_input = None;
+                    } else {
+                        self.settings_subview = 0;
+                    }
                 } else {
                     self.settings_subview = 0;
                 }
                 self.panel_manager.open(PanelId::Custom("settings".into()));
+                self.mark_panel_dirty();
             }
             "settings-close" => {
                 if matches!(
@@ -4662,10 +5269,16 @@ impl ShellGuiState {
                 let (connector_opt, path_str) =
                     if let Some((first, second)) = rest.split_once(char::is_whitespace) {
                         let second_trimmed = second.trim();
+                        let looks_like_connector = !first.is_empty()
+                            && !first.contains('/')
+                            && !first.starts_with('.')
+                            && !first.starts_with('~')
+                            && !first.starts_with("color:");
                         let known_connector = first == "ALL"
                             || self.output_sizes.contains_key(first)
                             || self.all_output_rects.iter().any(|(n, _)| n == first)
-                            || (!Path::new(rest).exists()
+                            || (looks_like_connector
+                                && !Path::new(rest).exists()
                                 && !is_solid_color_spec(rest)
                                 && !second_trimmed.is_empty());
                         if known_connector {
@@ -4712,18 +5325,25 @@ impl ShellGuiState {
                 }
             }
             "wallpaper-next" | "wallpaper-previous" | "wallpaper-random" => {
-                self.populate_wallpapers_if_needed();
-                let count = self.wallpaper_panel.items.len();
+                if self.wallpaper_panel.items.is_empty() {
+                    self.populate_wallpapers_sync();
+                }
+                let connector_opt = (!rest.trim().is_empty()).then(|| rest.trim().to_owned());
+                let candidates: Vec<String> = self
+                    .wallpaper_panel
+                    .items
+                    .iter()
+                    .filter(|item| !self.wallpaper_dirs.contains(&item.path))
+                    .map(|item| item.path.clone())
+                    .collect();
+                let count = candidates.len();
                 if count > 0 {
-                    let cur = self
-                        .wallpaper_path
+                    let current_path = connector_opt
                         .as_deref()
-                        .and_then(|p| {
-                            self.wallpaper_panel
-                                .items
-                                .iter()
-                                .position(|item| item.path == p)
-                        })
+                        .and_then(|out| self.per_monitor_wallpapers.get(out).map(String::as_str))
+                        .or(self.wallpaper_path.as_deref());
+                    let cur = current_path
+                        .and_then(|p| candidates.iter().position(|item| item == p))
                         .unwrap_or(0);
                     let next = match verb {
                         "wallpaper-previous" => (cur + count - 1) % count,
@@ -4740,9 +5360,16 @@ impl ShellGuiState {
                         }
                         _ => (cur + 1) % count,
                     };
-                    let path = self.wallpaper_panel.items[next].path.clone();
-                    self.wallpaper_path = Some(path.clone());
-                    self.wallpaper_panel.set_active(&path);
+                    let path = candidates[next].clone();
+                    if let Some(ref connector) = connector_opt {
+                        self.per_monitor_wallpapers
+                            .insert(connector.clone(), path.clone());
+                    } else {
+                        self.wallpaper_path = Some(path.clone());
+                        self.wallpaper_panel.set_active(&path);
+                    }
+                    self.pending_wallpaper_writes
+                        .push((connector_opt, path.clone()));
                     if self.settings.config.theme.source
                         == kaze_config::config_types::PaletteSource::Wallpaper
                     {
@@ -4752,6 +5379,7 @@ impl ShellGuiState {
                         kaze_hooks::HookKind::WallpaperChanged,
                         vec![("KAZE_SHELL_WALLPAPER_PATH".to_owned(), path)],
                     ));
+                    self.mark_wallpaper_dirty();
                 }
             }
             "dnd" => {
@@ -4763,6 +5391,28 @@ impl ShellGuiState {
                 self.notifications.clear_all();
                 self.notification_history.clear();
                 self.save_persisted_notifications();
+                self.mark_toast_dirty();
+            }
+            "notifications-clear-active" => {
+                self.notifications.clear_all();
+                self.mark_toast_dirty();
+            }
+            "notifications-clear-history" => {
+                self.notification_history.clear();
+                self.save_persisted_notifications();
+                if self.panel_manager.active() == Some(&PanelId::Notifications) {
+                    self.mark_panel_dirty();
+                }
+            }
+            "notification-dismiss" => {
+                if let Ok(id) = rest.trim().parse::<u32>() {
+                    self.notifications.dismiss(id);
+                    self.toast_paused_remaining.remove(&id);
+                    self.mark_toast_dirty();
+                    if self.panel_manager.active() == Some(&PanelId::Notifications) {
+                        self.mark_panel_dirty();
+                    }
+                }
             }
             "notification-add" => {
                 let mut fields = rest.splitn(3, '\t');
@@ -4937,6 +5587,7 @@ impl ShellGuiState {
                     .trim()
                     .parse::<f32>()
                     .ok()
+                    .filter(|v| v.is_finite())
                     .map(|v| (v / 100.0).clamp(0.0, 1.5))
                     .unwrap_or_else(|| f32::from(self.audio_volume) / 100.0);
                 self.show_osd(OsdKind::Volume, val, self.audio_muted);
@@ -4946,6 +5597,7 @@ impl ShellGuiState {
                     .trim()
                     .parse::<f32>()
                     .ok()
+                    .filter(|v| v.is_finite())
                     .map(|v| (v / 100.0).clamp(0.0, 1.0))
                     .unwrap_or_else(|| f32::from(self.brightness_percent.unwrap_or(70)) / 100.0);
                 self.show_osd(OsdKind::Brightness, val, false);
@@ -4955,6 +5607,7 @@ impl ShellGuiState {
                     .trim()
                     .parse::<f32>()
                     .ok()
+                    .filter(|v| v.is_finite())
                     .map(|v| (v / 100.0).clamp(0.0, 1.0))
                     .unwrap_or_else(|| {
                         if self.keyboard_backlight_max > 0 {
@@ -5052,9 +5705,17 @@ impl ShellGuiState {
                 }
             }
             "brightness-set" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let raw_value = match parts.as_slice() {
+                    [val] => *val,
+                    [_target, val] => *val,
+                    [] => return Err("brightness-set requires <value>".to_owned()),
+                    _ => return Err("usage: brightness-set [target] <value>".to_owned()),
+                };
+                let parsed = parse_percent_strict(raw_value)
+                    .ok_or_else(|| format!("invalid brightness value: {raw_value}"))?;
                 let min_b = min_brightness_percent(&self.settings.config.brightness);
-                let value = parse_percent_arg(target, self.brightness_percent.unwrap_or(70))
-                    .clamp(min_b, 100);
+                let value = parsed.clamp(min_b, 100);
                 self.brightness_percent = Some(value);
                 self.control_center.brightness = f32::from(value) / 100.0;
                 self.pending_power_commands
@@ -5062,7 +5723,13 @@ impl ShellGuiState {
                 self.show_osd(OsdKind::Brightness, f32::from(value) / 100.0, false);
             }
             "brightness-up" | "brightness-down" => {
-                let step = parse_percent_arg(target, 5);
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let step = match parts.as_slice() {
+                    [] => 5,
+                    [one] => parse_percent_strict(one).unwrap_or(5),
+                    [_target, step_arg] => parse_percent_strict(step_arg).unwrap_or(5),
+                    _ => 5,
+                };
                 let current = self.brightness_percent.unwrap_or(70);
                 let min_b = min_brightness_percent(&self.settings.config.brightness);
                 let value = if verb == "brightness-up" {
@@ -5259,7 +5926,13 @@ impl ShellGuiState {
             }
             "annotate" | "screenshot-annotate" => {
                 if verb == "annotate" && !rest.trim().is_empty() {
-                    let path = Path::new(rest.trim());
+                    let raw = rest.trim();
+                    let unquoted = kaze_core::util::string_utils::split_shell_words(raw)
+                        .ok()
+                        .filter(|tokens| tokens.len() == 1)
+                        .and_then(|mut tokens| tokens.pop())
+                        .unwrap_or_else(|| raw.to_owned());
+                    let path = Path::new(&unquoted);
                     let bytes = std::fs::read(path)
                         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
                     let tex = kaze_render::codecs::image_codec::decode_image(&bytes)
@@ -5279,6 +5952,52 @@ impl ShellGuiState {
             }
             "keyboard-layout-cycle" => {
                 self.pending_layout_cycle = true;
+            }
+            "display-status" => {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let mode = parts.next().unwrap_or("").trim();
+                let detail = parts.next().unwrap_or("").trim();
+                if mode.is_empty() || mode == "idle" {
+                    self.display_status = None;
+                } else {
+                    self.display_status = Some((mode.to_owned(), detail.to_owned()));
+                }
+                self.mark_bar_dirty();
+            }
+            "island-activity" => {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let id = parts.next().unwrap_or("").trim();
+                let payload = parts.next().unwrap_or("").trim();
+                if !id.is_empty() {
+                    self.island_activities
+                        .insert(id.to_owned(), payload.to_owned());
+                    self.mark_bar_dirty();
+                }
+            }
+            "island-clear" => {
+                let id = rest.trim();
+                if id.is_empty() || id == "all" {
+                    self.island_activities.clear();
+                } else {
+                    self.island_activities.remove(id);
+                }
+                self.mark_bar_dirty();
+            }
+            "island-toggle" => {
+                self.bar_visible = !self.bar_visible;
+                self.mark_bar_dirty();
+            }
+            "layout-next" => {
+                self.layout_preset_index = (self.layout_preset_index + 1) % 4;
+                if let Some(bar) = self.settings.config.bars.first_mut() {
+                    bar.margin_edge = if matches!(self.layout_preset_index, 0 | 2) {
+                        6
+                    } else {
+                        0
+                    };
+                    self.bar_margin_edge = bar.margin_edge;
+                }
+                self.mark_bar_dirty();
             }
             "settings-open-plugin" => {
                 self.settings_page = Some((self.settings.active_tab(), 21));
@@ -5336,10 +6055,31 @@ impl ShellGuiState {
                         self.settings_page = Some((self.settings.active_tab(), 21));
                         self.panel_manager.open(PanelId::Custom("settings".into()));
                     }
+                    entry if kaze_scripting::plugin_id::is_valid_plugin_entry_id(entry) => {
+                        let mut router = kaze_scripting::plugin_ipc::PluginIpcRouter::default();
+                        let outputs = self
+                            .all_output_rects
+                            .iter()
+                            .map(|(name, _)| kaze_scripting::plugin_ipc::IpcOutput {
+                                connector: name.clone(),
+                                ..kaze_scripting::plugin_ipc::IpcOutput::default()
+                            })
+                            .collect();
+                        router
+                            .set_outputs(outputs, self.focused_output.clone().unwrap_or_default());
+                        let reply = router.dispatch(rest);
+                        let trimmed_reply = reply.trim();
+                        if let Some(err) = trimmed_reply.strip_prefix("error:") {
+                            return Err(err.trim().to_owned());
+                        }
+                    }
                     _ => return Err(format!("invalid plugin command: {rest}")),
                 }
             }
             "color-pick" => {
+                if self.locked {
+                    return Err("color-pick refused while session is locked".to_owned());
+                }
                 if self.live_mode && rest.trim() == "screen" {
                     self.pending_eyedropper_capture = true;
                 } else {
@@ -6504,11 +7244,14 @@ impl ShellGuiState {
         match self.panel_manager.active()? {
             PanelId::Launcher => {
                 let cats = self.launcher_categories();
-                let metrics = parity_bridge::launcher_metrics_for(
+                let max_body =
+                    self.panel_max_body_size(self.last_panel_monitor.0, self.last_panel_monitor.1);
+                let metrics = parity_bridge::launcher_metrics_for_sized(
                     &self.settings.config,
                     &cats,
                     self.launcher_section,
                     self.launcher.results().len(),
+                    Some(max_body),
                 );
                 let vp = if track_rect.height >= metrics.list_viewport.height * 0.5 {
                     track_rect
@@ -6574,6 +7317,16 @@ impl ShellGuiState {
                     self.wallpaper_panel.scroll_offset as f32 * 120.0,
                 ))
             }
+            PanelId::Custom(name) if name == "theme-hub" => Some((
+                track_rect,
+                track_rect.height + self.theme_hub_max_scroll(),
+                self.theme_hub_scroll,
+            )),
+            PanelId::Custom(name) if name == "keybinds" => Some((
+                track_rect,
+                track_rect.height + self.keybinds_max_scroll(),
+                self.keybinds_scroll,
+            )),
             _ => None,
         }
     }
@@ -6583,11 +7336,14 @@ impl ShellGuiState {
         match self.panel_manager.active().cloned() {
             Some(PanelId::Launcher) => {
                 let cats = self.launcher_categories();
-                let metrics = parity_bridge::launcher_metrics_for(
+                let max_body =
+                    self.panel_max_body_size(self.last_panel_monitor.0, self.last_panel_monitor.1);
+                let metrics = parity_bridge::launcher_metrics_for_sized(
                     &self.settings.config,
                     &cats,
                     self.launcher_section,
                     self.launcher.results().len(),
+                    Some(max_body),
                 );
                 let max_scroll = (metrics.content_extent - metrics.list_viewport.height).max(0.0);
                 let clamped = next.clamp(0.0, max_scroll);
@@ -6675,6 +7431,24 @@ impl ShellGuiState {
                 let next_row = ((next / 120.0).round() as usize).min(rows);
                 let changed = next_row != self.wallpaper_panel.scroll_offset;
                 self.wallpaper_panel.scroll_offset = next_row;
+                if changed {
+                    self.mark_panel_dirty();
+                }
+                changed
+            }
+            Some(PanelId::Custom(name)) if name == "theme-hub" => {
+                let clamped = next.clamp(0.0, self.theme_hub_max_scroll());
+                let changed = (clamped - self.theme_hub_scroll).abs() > 0.05;
+                self.theme_hub_scroll = clamped;
+                if changed {
+                    self.mark_panel_dirty();
+                }
+                changed
+            }
+            Some(PanelId::Custom(name)) if name == "keybinds" => {
+                let clamped = next.clamp(0.0, self.keybinds_max_scroll());
+                let changed = (clamped - self.keybinds_scroll).abs() > 0.05;
+                self.keybinds_scroll = clamped;
                 if changed {
                     self.mark_panel_dirty();
                 }
@@ -7506,6 +8280,154 @@ impl ShellGuiState {
                         }
                         "screenshot" => {
                             self.pending_screenshot = Some("region".to_owned());
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return None;
+                }
+                if let Some(sort_key) = id.strip_prefix("sys-sort:") {
+                    self.process_sort_ram = sort_key == "ram";
+                    let mut rows = std::mem::take(&mut self.top_processes);
+                    self.sort_top_processes(&mut rows);
+                    self.top_processes = rows;
+                    self.dirty = true;
+                    return None;
+                }
+                if let Some(pid) = id
+                    .strip_prefix("sys-kill:")
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    if pid > 1 && pid != std::process::id() {
+                        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                        self.top_processes.retain(|(p, _, _, _)| *p != pid);
+                        self.dirty = true;
+                    }
+                    return None;
+                }
+                if let Some(tool) = id.strip_prefix("sys-tool:") {
+                    match tool {
+                        "btop" => {
+                            self.panel_manager.close();
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-tui sysmon",
+                            );
+                        }
+                        "mirror" => {
+                            self.panel_manager.close();
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-mirror --tui-window",
+                            );
+                        }
+                        "theme-hub" => {
+                            self.open_or_toggle_panel(false, "theme-hub", Some("styles"), None);
+                        }
+                        "keybinds" => {
+                            self.open_or_toggle_panel(false, "keybinds", None, None);
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return None;
+                }
+                if let Some(rec) = id.strip_prefix("cap-record:") {
+                    match rec {
+                        "full" => {
+                            self.panel_manager.close();
+                            let _ =
+                                crate::live_features::spawn_detached_shell_command("kaze-record");
+                        }
+                        "region" => {
+                            self.panel_manager.close();
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-record --region",
+                            );
+                        }
+                        "gif" => {
+                            self.panel_manager.close();
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-record --gif",
+                            );
+                        }
+                        "audio" => {
+                            self.panel_manager.close();
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-record --audio",
+                            );
+                        }
+                        "stop" => {
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-record stop",
+                            );
+                            self.capture_recording_active = false;
+                            self.capture_recording_label = "Idle".to_owned();
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return None;
+                }
+                if let Some(disp) = id.strip_prefix("cap-display:") {
+                    match disp {
+                        "menu" => {
+                            self.panel_manager.close();
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-display --menu",
+                            );
+                        }
+                        "present" => {
+                            self.panel_manager.close();
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-display present",
+                            );
+                        }
+                        "virtual" => {
+                            self.panel_manager.close();
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-display virtual-share",
+                            );
+                        }
+                        "push" => {
+                            self.panel_manager.close();
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-display toggle-window-share",
+                            );
+                        }
+                        "preview" => {
+                            self.panel_manager.close();
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-display toggle-preview",
+                            );
+                        }
+                        "stop" => {
+                            let _ = crate::live_features::spawn_detached_shell_command(
+                                "kaze-display stop-virtual; kaze-display stop-present",
+                            );
+                            self.capture_sharing_active = false;
+                            self.capture_sharing_label = "Idle".to_owned();
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                    return None;
+                }
+                if let Some(shot) = id.strip_prefix("cap-shot:") {
+                    match shot {
+                        "full" => {
+                            self.panel_manager.close();
+                            self.pending_screenshot = Some("fullscreen".to_owned());
+                        }
+                        "region" => {
+                            self.panel_manager.close();
+                            self.pending_screenshot = Some("region".to_owned());
+                        }
+                        "window" => {
+                            self.panel_manager.close();
+                            self.pending_screenshot = Some("window".to_owned());
+                        }
+                        "color" => {
+                            self.panel_manager
+                                .open(PanelId::Custom("color-picker".into()));
                         }
                         _ => {}
                     }
@@ -8696,8 +9618,28 @@ impl ShellGuiState {
                 self.last_region_rect = Some(rect);
                 (rect, confirm)
             }
-            RegionOutcome::Fullscreen(_) | RegionOutcome::Cancelled(_) => return,
+            RegionOutcome::Fullscreen(_) | RegionOutcome::Cancelled(_) => {
+                self.pending_region_geom_tx.take();
+                return;
+            }
         };
+        if let Some(tx) = self.pending_region_geom_tx.take() {
+            let output_name = self.single_output_containing_rect(rect);
+            let reply = if let Some(out) = output_name {
+                format!(
+                    "{},{} {}x{}\n{}\n",
+                    rect.x,
+                    rect.y,
+                    rect.width.max(1),
+                    rect.height.max(1),
+                    out
+                )
+            } else {
+                "error: selection does not belong to a single output\n".to_owned()
+            };
+            let _ = tx.send(reply);
+            return;
+        }
         let Some(img) = frozen else {
             self.pending_screenshot = Some("region".to_owned());
             return;
@@ -9994,7 +10936,17 @@ impl ShellGuiState {
                             (p + enabled.len() - 1) % enabled.len()
                         })
                     };
-                    set_hovered(self, Some(enabled[next_pos].0));
+                    let next_idx = enabled[next_pos].0;
+                    set_hovered(self, Some(next_idx));
+                    let next_scroll = menu.scroll_to_entry(next_idx);
+                    if depth == 0 {
+                        self.tray_menu_scroll = next_scroll;
+                    } else {
+                        if self.tray_submenu_scroll.len() < depth {
+                            self.tray_submenu_scroll.resize(depth, 0.0);
+                        }
+                        self.tray_submenu_scroll[depth - 1] = next_scroll;
+                    }
                     self.mark_tray_dirty();
                     true
                 }
@@ -10099,6 +11051,9 @@ impl ShellGuiState {
             Some(PanelId::Clipboard) => (true, false, Some((24, 24, 320, 36))),
             Some(PanelId::Custom(name)) if name == "wallpaper" => {
                 (true, false, Some((24, 24, 300, 36)))
+            }
+            Some(PanelId::Custom(name)) if name == "keybinds" => {
+                (true, false, Some((24, 60, 420, 36)))
             }
             Some(PanelId::Custom(name)) if name == "polkit" => {
                 (true, true, Some((40, 140, 280, 36)))
@@ -12366,6 +13321,279 @@ impl ShellGuiState {
                             return true;
                         }
                     }
+                    Some(PanelId::Custom(name)) if name == "theme-hub" => {
+                        if parity_press {
+                            match hit_id {
+                                "close" => {
+                                    self.panel_manager.close();
+                                }
+                                "hub-tab:styles" => {
+                                    self.theme_hub_tab = extras::ThemeHubTab::Styles;
+                                    self.theme_hub_scroll = 0.0;
+                                }
+                                "hub-tab:palettes" => {
+                                    self.theme_hub_tab = extras::ThemeHubTab::Palettes;
+                                    self.theme_hub_scroll = 0.0;
+                                    if self.theme_hub_palettes.is_empty() {
+                                        self.populate_theme_hub();
+                                    }
+                                }
+                                "hub-mode" => {
+                                    let _ = self.handle_action("theme-mode-toggle");
+                                    self.populate_theme_hub();
+                                }
+                                "hub-wall" => {
+                                    self.populate_wallpapers_if_needed();
+                                    self.panel_manager.open(PanelId::Custom("wallpaper".into()));
+                                }
+                                "hub-settings" => {
+                                    self.panel_manager.open(PanelId::Custom("settings".into()));
+                                }
+                                other => {
+                                    if let Some(style_id) = other.strip_prefix("hub-style:") {
+                                        if !style_id.is_empty()
+                                            && style_id.bytes().all(|b| {
+                                                b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+                                            })
+                                        {
+                                            self.theme_hub_active_style = style_id.to_owned();
+                                            let cmd = format!("kaze-style {style_id}");
+                                            let _ =
+                                                crate::live_features::spawn_detached_shell_command(
+                                                    &cmd,
+                                                );
+                                        }
+                                    } else if let Some(pal_id) = other.strip_prefix("hub-palette:")
+                                    {
+                                        if !pal_id.is_empty()
+                                            && pal_id.chars().all(|c| {
+                                                c.is_alphanumeric() || matches!(c, '-' | '_' | ' ')
+                                            })
+                                        {
+                                            if pal_id.eq_ignore_ascii_case("wallpaper") {
+                                                self.settings.config.theme.source =
+                                                    kaze_config::config_types::PaletteSource::Wallpaper;
+                                            } else if kaze_theme::builtin_palettes::find_builtin_palette(
+                                                pal_id,
+                                            )
+                                            .is_some()
+                                            {
+                                                self.settings.config.theme.source =
+                                                    kaze_config::config_types::PaletteSource::Builtin;
+                                                self.settings.config.theme.builtin_palette =
+                                                    pal_id.to_owned();
+                                                self.settings.config.theme.custom_palette.clear();
+                                            } else {
+                                                self.settings.config.theme.source =
+                                                    kaze_config::config_types::PaletteSource::Custom;
+                                                self.settings.config.theme.custom_palette =
+                                                    pal_id.to_owned();
+                                            }
+                                            let cmd = format!("kaze-style --theme '{pal_id}'");
+                                            let _ =
+                                                crate::live_features::spawn_detached_shell_command(
+                                                    &cmd,
+                                                );
+                                        }
+                                    }
+                                }
+                            }
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        match &event {
+                            InputEvent::Scroll { dy, .. } => {
+                                let delta = Self::scroll_step_px(*dy, scroll_meta, 64.0);
+                                let max = self.theme_hub_max_scroll();
+                                self.theme_hub_scroll =
+                                    (self.theme_hub_scroll + delta).clamp(0.0, max);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                            InputEvent::KeyPress { key, .. } => match key.as_str() {
+                                "Escape" => {
+                                    self.panel_manager.close();
+                                    self.dirty = true;
+                                    return true;
+                                }
+                                "Tab" | "ISO_Left_Tab" => {
+                                    self.theme_hub_tab = match self.theme_hub_tab {
+                                        extras::ThemeHubTab::Styles => {
+                                            extras::ThemeHubTab::Palettes
+                                        }
+                                        extras::ThemeHubTab::Palettes => {
+                                            extras::ThemeHubTab::Styles
+                                        }
+                                    };
+                                    self.theme_hub_scroll = 0.0;
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                                "Up" | "ArrowUp" | "Down" | "ArrowDown" | "Page_Up"
+                                | "Page_Down" => {
+                                    let step = match key.as_str() {
+                                        "Up" | "ArrowUp" => -72.0,
+                                        "Down" | "ArrowDown" => 72.0,
+                                        "Page_Up" => -240.0,
+                                        _ => 240.0,
+                                    };
+                                    let max = self.theme_hub_max_scroll();
+                                    self.theme_hub_scroll =
+                                        (self.theme_hub_scroll + step).clamp(0.0, max);
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                    }
+                    Some(PanelId::Custom(name)) if name == "keybinds" => {
+                        let now_ms = self.motion_elapsed_ms();
+                        if parity_press {
+                            if hit_id == "close" {
+                                self.panel_manager.close();
+                                self.dirty = true;
+                                return true;
+                            }
+                            if hit_id == "filter/clear" {
+                                self.keybinds_input.set_value("");
+                                self.keybinds_input.set_preedit("");
+                                self.keybinds_scroll = 0.0;
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                        }
+                        match &event {
+                            InputEvent::Scroll { dy, .. } => {
+                                let delta = Self::scroll_step_px(*dy, scroll_meta, 56.0);
+                                let max = self.keybinds_max_scroll();
+                                self.keybinds_scroll =
+                                    (self.keybinds_scroll + delta).clamp(0.0, max);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                            InputEvent::TextInput(TextEvent::Preedit(text)) => {
+                                self.keybinds_input.set_preedit(text);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                            InputEvent::TextInput(
+                                TextEvent::Commit(text) | TextEvent::Paste(text),
+                            ) => {
+                                self.keybinds_input.set_preedit("");
+                                let res = self.keybinds_input.handle_key(
+                                    TextKey::Text(text),
+                                    TextModifiers::default(),
+                                    now_ms,
+                                );
+                                if res.changed || res.handled {
+                                    self.keybinds_scroll = 0.0;
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                            }
+                            InputEvent::KeyPress { key, modifiers } => {
+                                let mods = TextModifiers {
+                                    shift: modifiers.shift,
+                                    ctrl: modifiers.control,
+                                    alt: modifiers.alt,
+                                    logo: modifiers.super_key,
+                                };
+                                match key.as_str() {
+                                    "Escape" => {
+                                        if !self.keybinds_input.value().is_empty() {
+                                            self.keybinds_input.set_value("");
+                                            self.keybinds_input.set_preedit("");
+                                            self.keybinds_scroll = 0.0;
+                                        } else {
+                                            self.panel_manager.close();
+                                        }
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "BackSpace" | "Backspace" => {
+                                        let _ = self.keybinds_input.handle_key(
+                                            TextKey::Backspace,
+                                            mods,
+                                            now_ms,
+                                        );
+                                        self.keybinds_scroll = 0.0;
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "Delete" => {
+                                        let _ = self.keybinds_input.handle_key(
+                                            TextKey::Delete,
+                                            mods,
+                                            now_ms,
+                                        );
+                                        self.keybinds_scroll = 0.0;
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "Left" | "ArrowLeft" | "Right" | "ArrowRight" | "Home"
+                                    | "End" => {
+                                        let tkey = match key.as_str() {
+                                            "Left" | "ArrowLeft" => TextKey::Left,
+                                            "Right" | "ArrowRight" => TextKey::Right,
+                                            "Home" => TextKey::Home,
+                                            _ => TextKey::End,
+                                        };
+                                        let _ = self.keybinds_input.handle_key(tkey, mods, now_ms);
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "Up" | "ArrowUp" | "Down" | "ArrowDown" | "Page_Up"
+                                    | "Page_Down" => {
+                                        let step = match key.as_str() {
+                                            "Up" | "ArrowUp" => -56.0,
+                                            "Down" | "ArrowDown" => 56.0,
+                                            "Page_Up" => -240.0,
+                                            _ => 240.0,
+                                        };
+                                        let max = self.keybinds_max_scroll();
+                                        self.keybinds_scroll =
+                                            (self.keybinds_scroll + step).clamp(0.0, max);
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "a" | "A" if modifiers.control => {
+                                        let _ = self.keybinds_input.handle_key(
+                                            TextKey::SelectAll,
+                                            mods,
+                                            now_ms,
+                                        );
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "u" | "U" if modifiers.control => {
+                                        self.keybinds_input.set_value("");
+                                        self.keybinds_scroll = 0.0;
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     Some(PanelId::Custom(name)) if name == "avatar-picker" => {
                         if let Some((hit, _)) = pressed.as_ref() {
                             match hit.id.as_str() {
@@ -12902,11 +14130,16 @@ impl ShellGuiState {
                         if let InputEvent::Scroll { dy, .. } = event {
                             let step = Self::scroll_step_px(dy, scroll_meta, 48.0);
                             let cats = self.launcher_categories();
-                            let metrics = parity_bridge::launcher_metrics_for(
+                            let max_body = self.panel_max_body_size(
+                                self.last_panel_monitor.0,
+                                self.last_panel_monitor.1,
+                            );
+                            let metrics = parity_bridge::launcher_metrics_for_sized(
                                 &self.settings.config,
                                 &cats,
                                 self.launcher_section,
                                 self.launcher.results().len(),
+                                Some(max_body),
                             );
                             if self.launcher.scroll_pixels(
                                 step,
@@ -14137,7 +15370,7 @@ impl ShellGuiState {
     }
 
     fn control_center_visible_tabs(&self) -> Vec<ControlCenterTab> {
-        const ORDER: [ControlCenterTab; 12] = [
+        const ORDER: [ControlCenterTab; 13] = [
             ControlCenterTab::Home,
             ControlCenterTab::System,
             ControlCenterTab::Media,
@@ -14146,6 +15379,7 @@ impl ShellGuiState {
             ControlCenterTab::Network,
             ControlCenterTab::Bluetooth,
             ControlCenterTab::Notifications,
+            ControlCenterTab::Capture,
             ControlCenterTab::Monitor,
             ControlCenterTab::Weather,
             ControlCenterTab::Calendar,
@@ -14177,11 +15411,104 @@ impl ShellGuiState {
         tabs
     }
 
-    fn control_center_tab_index(&self, active: ControlCenterTab) -> usize {
+    fn control_center_tab_index(&self, active: ControlCenterTab) -> Option<usize> {
         self.control_center_visible_tabs()
             .iter()
             .position(|tab| *tab == active)
-            .unwrap_or(0)
+    }
+
+    fn panel_max_body_size(&self, monitor_w: u32, monitor_h: u32) -> (f32, f32) {
+        let bar = BarGeometry {
+            bar_height: self.bar_height,
+            bar_margin_edge: self.bar_margin_edge,
+        };
+        let bar_pos = self
+            .settings
+            .config
+            .bars
+            .first()
+            .map(|b| b.position.as_str())
+            .unwrap_or("top");
+        let direction = match self.settings.config.shell.shadow.direction {
+            kaze_config::config_types::ShadowDirection::Center => {
+                kaze_render::core::styles::ShadowDirection::Center
+            }
+            kaze_config::config_types::ShadowDirection::Down => {
+                kaze_render::core::styles::ShadowDirection::Down
+            }
+            kaze_config::config_types::ShadowDirection::Up => {
+                kaze_render::core::styles::ShadowDirection::Up
+            }
+            kaze_config::config_types::ShadowDirection::Left => {
+                kaze_render::core::styles::ShadowDirection::Left
+            }
+            kaze_config::config_types::ShadowDirection::Right => {
+                kaze_render::core::styles::ShadowDirection::Right
+            }
+            kaze_config::config_types::ShadowDirection::DownLeft => {
+                kaze_render::core::styles::ShadowDirection::DownLeft
+            }
+            kaze_config::config_types::ShadowDirection::DownRight => {
+                kaze_render::core::styles::ShadowDirection::DownRight
+            }
+            kaze_config::config_types::ShadowDirection::UpLeft => {
+                kaze_render::core::styles::ShadowDirection::UpLeft
+            }
+            kaze_config::config_types::ShadowDirection::UpRight => {
+                kaze_render::core::styles::ShadowDirection::UpRight
+            }
+        };
+        let bleed = kaze_render::core::styles::SurfaceShadowBleed::compute(
+            kaze_render::core::styles::ShadowStyle {
+                direction,
+                alpha: self.settings.config.shell.shadow.alpha,
+            },
+            true,
+            kaze_ui::kit_layout::Style::POPUP_SHADOW_SAFETY_PAD,
+        );
+        let bleed_v = bleed.top + bleed.bottom;
+        let bleed_h = bleed.left + bleed.right;
+        let strip = self.bar_height as i32 + self.bar_margin_edge + 6;
+        let reserved_v = if matches!(bar_pos, "top" | "bottom") {
+            let top_y = bar.body_top_y(&self.settings.config).max(strip);
+            (top_y - bleed.top).max(0) + bleed_v + 12
+        } else {
+            24 + bleed_v
+        };
+        let reserved_h = if matches!(bar_pos, "left" | "right") {
+            strip + 16 + bleed_h
+        } else {
+            16 + bleed_h
+        };
+        let max_w = (monitor_w as i32 - reserved_h).max(280) as f32;
+        let max_h = (monitor_h as i32 - reserved_v).max(240) as f32;
+        (max_w, max_h)
+    }
+
+    fn single_output_containing_rect(
+        &self,
+        rect: kaze_capture::screenshot_geometry::LogicalRect,
+    ) -> Option<String> {
+        let x1 = rect.x;
+        let y1 = rect.y;
+        let x2 = rect.x + rect.width.max(1);
+        let y2 = rect.y + rect.height.max(1);
+        let mut containing: Vec<&str> = self
+            .all_output_rects
+            .iter()
+            .filter_map(|(name, out)| {
+                let ox2 = out.x + out.width as i32;
+                let oy2 = out.y + out.height as i32;
+                (x1 >= out.x && y1 >= out.y && x2 <= ox2 && y2 <= oy2).then_some(name.as_str())
+            })
+            .collect();
+        if containing.len() == 1 {
+            return Some(containing.remove(0).to_owned());
+        }
+        if self.all_output_rects.len() == 1 {
+            return Some(self.all_output_rects[0].0.clone());
+        }
+        None
     }
 
     fn render_control_center_parity(
@@ -14189,6 +15516,7 @@ impl ShellGuiState {
         bar: BarGeometry,
         notifications_only: bool,
         interaction: panels::PanelInteraction<'_>,
+        max_body_size: Option<(f32, f32)>,
     ) -> RenderedPanel {
         self.refresh_uptime_cache(false);
         let mut model = self.control_center.clone();
@@ -14674,6 +16002,25 @@ impl ShellGuiState {
         } else {
             self.media_position_us
         };
+        let top_processes: Vec<DashboardProcess<'_>> = self
+            .top_processes
+            .iter()
+            .map(|(pid, name, cpu_percent, ram_mb)| DashboardProcess {
+                pid: *pid,
+                name: name.as_str(),
+                cpu_percent: *cpu_percent,
+                ram_mb: *ram_mb,
+            })
+            .collect();
+        let service_health = [
+            (
+                "PipeWire",
+                self.audio_output_device.is_some() || !self.audio_sinks.is_empty(),
+            ),
+            ("Network", self.network_connected),
+            ("Bluetooth", self.bluetooth_available),
+            ("Hyprland", is_hyprland_compositor()),
+        ];
         let min_brightness = f32::from(min_brightness_percent(&config.brightness)) / 100.0;
         let state = ControlCenterRenderState {
             model,
@@ -14742,10 +16089,12 @@ impl ShellGuiState {
             replying_notification_id: self.cc_reply_state.as_ref().map(|(id, _, _)| *id),
             reply_input: self.cc_reply_state.as_ref().map(|(_, input, _)| input),
             cpu_history: &cpu_history,
+            cpu_cores: &self.cpu_cores,
             ram_history: &ram_history,
             gpu_percent: self.gpu_percent,
             gpu_history: &gpu_history,
             gpu_temp_c: self.gpu_temp_c,
+            gpu_vram_detail: &self.gpu_vram_detail,
             cpu_temp_c: self.cpu_temp_c,
             cpu_freq_ghz: self.cpu_freq_ghz,
             ram_detail: &self.ram_detail,
@@ -14754,6 +16103,13 @@ impl ShellGuiState {
             net_rx_rate: &self.net_rx_rate,
             net_tx_rate: &self.net_tx_rate,
             disks: &disks,
+            top_processes: &top_processes,
+            process_sort_ram: self.process_sort_ram,
+            service_health: &service_health,
+            recording_active: self.capture_recording_active,
+            recording_label: &self.capture_recording_label,
+            sharing_active: self.capture_sharing_active,
+            sharing_label: &self.capture_sharing_label,
             weather_location: &self.cc_weather_location,
             weather_glyph: &self.cc_weather_glyph,
             weather_feels_like: &self.cc_weather_feels_like,
@@ -14874,12 +16230,13 @@ impl ShellGuiState {
             || config.control_center.calendar_tab.show_week_numbers
             || !config.control_center.media_tab.show_visualizer;
         if !needs_direct {
-            return parity_bridge::render_control_center_panel_parity(
+            return parity_bridge::render_control_center_panel_parity_sized(
                 config,
                 &self.style,
                 bar,
                 &state,
                 metadata,
+                max_body_size,
             );
         }
         let cc_cfg = &config.control_center;
@@ -14959,9 +16316,16 @@ impl ShellGuiState {
         };
         let avatar_pb =
             (!shell.avatar_path.trim().is_empty()).then(|| PathBuf::from(shell.avatar_path.trim()));
+        let mut cc_width = width;
+        let mut cc_height = 520.0_f32;
+        if let Some((max_w, max_h)) = max_body_size {
+            let scale = panel_style.content_scale.max(0.25);
+            cc_width = cc_width.min((max_w / scale).max(320.0));
+            cc_height = cc_height.min((max_h / scale).max(240.0));
+        }
         let render_config = ControlCenterRenderConfig {
-            width,
-            height: 520.0,
+            width: cc_width,
+            height: cc_height,
             sidebar,
             sidebar_section_mode: Some(sidebar_to_panel(cc_cfg.sidebar_section_mode)),
             hidden_tabs: cc_cfg
@@ -15057,6 +16421,8 @@ impl ShellGuiState {
         monitor_w: u32,
         monitor_h: u32,
     ) -> Option<RenderedPanel> {
+        self.last_panel_monitor = (monitor_w, monitor_h);
+        let max_body_size = Some(self.panel_max_body_size(monitor_w, monitor_h));
         let bar = BarGeometry {
             bar_height: self.bar_height,
             bar_margin_edge: self.bar_margin_edge,
@@ -15233,12 +16599,13 @@ impl ShellGuiState {
                     interaction: panel_input,
                     ..panels::LauncherRenderState::default()
                 };
-                parity_bridge::render_launcher_panel_parity(
+                parity_bridge::render_launcher_panel_parity_sized(
                     &self.settings.config,
                     &self.style,
                     bar,
                     &state,
                     &categories,
+                    max_body_size,
                 )
             }
             PanelId::ControlCenter | PanelId::Notifications => {
@@ -15253,6 +16620,7 @@ impl ShellGuiState {
                     bar,
                     *active == PanelId::Notifications,
                     panel_input,
+                    max_body_size,
                 )
             }
             PanelId::Clipboard => {
@@ -15792,6 +17160,181 @@ impl ShellGuiState {
                         identity_switchable: self.polkit.identities.len() > 1,
                         password_chars: self.polkit.password_mask().chars().count(),
                         ..PolkitParity::default()
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "theme-hub" => {
+                let dark_mode =
+                    self.settings.config.theme.mode != kaze_config::config_types::ThemeMode::Light;
+                let active_palette = if self.settings.config.theme.source
+                    == kaze_config::config_types::PaletteSource::Wallpaper
+                {
+                    "wallpaper"
+                } else if self.settings.config.theme.source
+                    == kaze_config::config_types::PaletteSource::Custom
+                    && !self.settings.config.theme.custom_palette.is_empty()
+                {
+                    self.settings.config.theme.custom_palette.as_str()
+                } else {
+                    self.settings.config.theme.builtin_palette.as_str()
+                };
+                let preset_defs: [(&str, &str, &str, &str, &str); 11] = [
+                    (
+                        "omarchy-rail",
+                        "Omarchy / Brutalist",
+                        "Angular & Minimal",
+                        "42px left rail, 0px flat",
+                        "",
+                    ),
+                    (
+                        "swiss-grid",
+                        "Swiss Grid",
+                        "Angular & Minimal",
+                        "Warm paper light, 1px grid",
+                        "Palette",
+                    ),
+                    (
+                        "corner-hud",
+                        "Corner HUD",
+                        "Angular & Minimal",
+                        "2 corner pods, open center",
+                        "",
+                    ),
+                    (
+                        "ghost-zero",
+                        "Ghost / Zero-Bar",
+                        "Angular & Minimal",
+                        "Auto-hide bar, 100% canvas",
+                        "",
+                    ),
+                    (
+                        "dynamic-island",
+                        "Dynamic Island",
+                        "Dynamic & Modern",
+                        "3-cluster floating pills",
+                        "Default",
+                    ),
+                    (
+                        "hardware-notch",
+                        "Hardware Notch",
+                        "Dynamic & Modern",
+                        "Flush top center notch",
+                        "",
+                    ),
+                    (
+                        "glass-studio",
+                        "Glass Studio",
+                        "Dynamic & Modern",
+                        "Frosted bar & floating dock",
+                        "",
+                    ),
+                    (
+                        "floating-rail",
+                        "Floating Rail",
+                        "Dynamic & Modern",
+                        "Detached rounded left rail",
+                        "",
+                    ),
+                    (
+                        "tui-hacker",
+                        "TUI / Hacker",
+                        "Retro & Editorial",
+                        "CRT phosphor terminal bar",
+                        "Palette",
+                    ),
+                    (
+                        "retro-90s",
+                        "Retro 90s",
+                        "Retro & Editorial",
+                        "Classic silver taskbar",
+                        "Palette",
+                    ),
+                    (
+                        "cinema-frame",
+                        "Cinema Frame",
+                        "Retro & Editorial",
+                        "Letterbox widescreen bars",
+                        "",
+                    ),
+                ];
+                let presets: Vec<extras::ThemeHubPreset<'_>> = preset_defs
+                    .iter()
+                    .map(
+                        |&(id, title, category, summary, badge)| extras::ThemeHubPreset {
+                            id,
+                            title,
+                            category,
+                            summary,
+                            badge,
+                            active: self.theme_hub_active_style == id,
+                        },
+                    )
+                    .collect();
+                let palettes: Vec<extras::ThemeHubPalette<'_>> = self
+                    .theme_hub_palettes
+                    .iter()
+                    .map(|(id, name, kind, colors)| extras::ThemeHubPalette {
+                        id: id.as_str(),
+                        name: name.as_str(),
+                        kind: kind.as_str(),
+                        colors: *colors,
+                        active: id.eq_ignore_ascii_case(active_palette),
+                    })
+                    .collect();
+                let hub_input = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    ..extras::Interaction::default()
+                };
+                parity_bridge::render_theme_hub_panel_parity(
+                    &self.settings.config,
+                    &self.style,
+                    monitor_h,
+                    &extras::ThemeHubState {
+                        tab: self.theme_hub_tab,
+                        active_style: &self.theme_hub_active_style,
+                        active_palette,
+                        dark_mode,
+                        presets: &presets,
+                        palettes: &palettes,
+                        scroll_offset: self.theme_hub_scroll,
+                        interaction: hub_input,
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "keybinds" => {
+                let now_ms = self.motion_elapsed_ms();
+                let mut kb_input = self.keybinds_input.clone();
+                kb_input.focus(true, now_ms);
+                let cursor_chars = {
+                    let val = kb_input.value();
+                    let byte_at = kb_input.cursor().min(val.len());
+                    val[..byte_at].chars().count()
+                };
+                let items: Vec<extras::KeybindItem<'_>> = self
+                    .keybinds_items
+                    .iter()
+                    .map(|(group, chord, desc)| extras::KeybindItem {
+                        group: group.as_str(),
+                        chord: chord.as_str(),
+                        desc: desc.as_str(),
+                    })
+                    .collect();
+                let kb_interaction = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    ..extras::Interaction::default()
+                };
+                parity_bridge::render_keybinds_panel_parity(
+                    &self.settings.config,
+                    &self.style,
+                    monitor_h,
+                    &extras::KeybindsState {
+                        items: &items,
+                        query: kb_input.value(),
+                        input: Some(&kb_input),
+                        cursor: Some(cursor_chars),
+                        now_ms,
+                        scroll_offset: self.keybinds_scroll,
+                        interaction: kb_interaction,
                     },
                 )
             }
@@ -16615,39 +18158,45 @@ impl ShellGuiState {
             } else {
                 Scene::new(monitor_w, monitor_h)
             };
+            let has_existing = (is_primary && self.last_wallpaper_scene.is_some())
+                || self.drawn_wallpaper_outputs.contains(&wp_id);
             if pending {
                 self.wallpaper_pending = true;
-            }
-            let final_wallpaper = if is_primary {
-                if !pending {
-                    self.motion.begin_wallpaper_transition(
-                        resolved_wp.as_deref(),
-                        self.last_wallpaper_scene.as_ref(),
-                        &wallpaper,
-                    );
-                    self.last_wallpaper_scene = Some(wallpaper.clone());
-                }
-                self.motion
-                    .wallpaper_transition_scene(monitor_w, monitor_h)
-                    .unwrap_or(wallpaper)
             } else {
-                wallpaper
-            };
-            surfaces.push((
-                SurfaceSpec {
-                    id: wp_id,
-                    namespace: "kaze-wallpaper".to_owned(),
-                    role: LayerRole::Background,
-                    anchor: Anchor::TOP | Anchor::LEFT,
-                    width: monitor_w,
-                    height: monitor_h,
-                    exclusive_zone: -1,
-                    margins: (0, 0, 0, 0),
-                    keyboard_mode: KeyboardMode::None,
-                    input_rect: None,
-                },
-                final_wallpaper,
-            ));
+                self.drawn_wallpaper_outputs.insert(wp_id.clone());
+            }
+            if !(pending && has_existing) {
+                let final_wallpaper = if is_primary {
+                    if !pending {
+                        self.motion.begin_wallpaper_transition(
+                            resolved_wp.as_deref(),
+                            self.last_wallpaper_scene.as_ref(),
+                            &wallpaper,
+                        );
+                        self.last_wallpaper_scene = Some(wallpaper.clone());
+                    }
+                    self.motion
+                        .wallpaper_transition_scene(monitor_w, monitor_h)
+                        .unwrap_or(wallpaper)
+                } else {
+                    wallpaper
+                };
+                surfaces.push((
+                    SurfaceSpec {
+                        id: wp_id,
+                        namespace: "kaze-wallpaper".to_owned(),
+                        role: LayerRole::Background,
+                        anchor: Anchor::TOP | Anchor::LEFT,
+                        width: monitor_w,
+                        height: monitor_h,
+                        exclusive_zone: -1,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: None,
+                    },
+                    final_wallpaper,
+                ));
+            }
         }
 
         if BackdropSurfaceModel::is_active(&backdrop_cfg, true) {
@@ -16709,7 +18258,10 @@ impl ShellGuiState {
         } else {
             LayerRole::Top
         };
-        if !self.bar_visible || self.locked {
+        if !self.bar_visible
+            || self.locked
+            || output_name.is_some_and(|name| self.hidden_bar_outputs.contains(name))
+        {
             return host_layer;
         }
         let out_key = output_name
@@ -17447,7 +18999,12 @@ impl ShellGuiState {
                     namespace: if is_settings_toplevel {
                         "kaze-settings".to_owned()
                     } else {
-                        "kaze-panel".to_owned()
+                        match &active {
+                            PanelId::Custom(name) if name == "polkit" => "kaze-polkit".to_owned(),
+                            PanelId::Notifications => "kaze-notify".to_owned(),
+                            PanelId::Clipboard => "kaze-clipboard".to_owned(),
+                            _ => "kaze-panel".to_owned(),
+                        }
                     },
                     role: if is_settings_toplevel {
                         LayerRole::Toplevel
@@ -18307,6 +19864,46 @@ fn settings_page(tab: SettingsTab) -> usize {
     }
 }
 
+fn resolve_settings_context(raw: &str) -> Option<(usize, usize)> {
+    let section = raw.split(':').next().unwrap_or(raw).trim();
+    let norm: String = section
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    match norm.as_str() {
+        "appearance" | "theme" => Some((0, 0)),
+        "interface" => Some((0, 1)),
+        "accessibility" => Some((0, 2)),
+        "motion" => Some((0, 3)),
+        "borders" => Some((0, 4)),
+        "effects" => Some((0, 5)),
+        "wallpaper" | "wallpapers" => Some((1, 0)),
+        "templates" | "template" => Some((2, 0)),
+        "desktop" | "canvas" => Some((3, 0)),
+        "lockscreen" | "lock" | "idle" => Some((4, 0)),
+        "dock" => Some((5, 0)),
+        "panels" | "panel" | "island" => Some((6, 0)),
+        "launcher" => Some((7, 0)),
+        "controlcenter" | "cc" => Some((8, 0)),
+        "notifications" | "notification" => Some((9, 0)),
+        "osd" => Some((10, 0)),
+        "screenshot" | "capture" => Some((11, 0)),
+        "shell" => Some((12, 0)),
+        "keybinds" | "shortcuts" => Some((13, 0)),
+        "privacy" | "security" | "privacysecurity" => Some((14, 0)),
+        "system" | "general" | "display" => Some((15, 0)),
+        "services" | "service" => Some((16, 0)),
+        "location" | "weather" => Some((17, 0)),
+        "calendar" => Some((18, 0)),
+        "power" => Some((19, 0)),
+        "hooks" | "hook" => Some((20, 0)),
+        "plugins" | "plugin" => Some((21, 0)),
+        "bar" | "bars" | "widgets" | "widget" => Some((22, 0)),
+        _ => None,
+    }
+}
+
 fn format_uptime_human(secs: i64) -> String {
     let formatted = kaze_core::time::time_format::format_duration(secs);
     if !formatted.starts_with("!!") {
@@ -18367,6 +19964,19 @@ fn resolve_uid_username(uid: u32) -> String {
         }
     }
     format!("uid:{uid}")
+}
+
+fn parse_percent_strict(arg: &str) -> Option<u8> {
+    let cleaned = arg.trim().trim_end_matches('%');
+    let value = cleaned.parse::<f32>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    if value <= 1.0 && cleaned.contains('.') {
+        Some((value.clamp(0.0, 1.0) * 100.0).round() as u8)
+    } else {
+        Some(value.clamp(0.0, 100.0).round() as u8)
+    }
 }
 
 fn parse_percent_arg(arg: &str, default: u8) -> u8 {
@@ -18591,12 +20201,46 @@ fn distinct_disk_mounts() -> Vec<&'static str> {
     mounts
 }
 
+fn read_proc_total_cpu_ticks() -> u64 {
+    let Ok(stat) = fs::read_to_string("/proc/stat") else {
+        return 0;
+    };
+    let Some(first) = stat.lines().next() else {
+        return 0;
+    };
+    first
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|part| part.parse::<u64>().ok())
+        .sum()
+}
+
+fn parse_proc_stat_line(line: &str) -> Option<(String, u64, u64)> {
+    let open = line.find('(')?;
+    let close = line.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let name = line[open + 1..close].to_owned();
+    let rest = line.get(close + 1..)?;
+    let mut fields = rest.split_whitespace();
+    let utime = fields.nth(11)?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
+    let rss = fields.nth(8)?.parse::<i64>().ok()?.max(0) as u64;
+    Some((name, utime.saturating_add(stime), rss))
+}
+
 fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMonitorService) {
     let stats = monitor.latest();
     let cpu = stats.cpu_usage_percent.round() as f32;
     let ram = stats.ram_usage_percent.round() as f32;
     state.cpu_percent = cpu;
     state.ram_percent = ram;
+    state.cpu_cores = stats
+        .cpu_core_usage_percent
+        .iter()
+        .map(|v| *v as f32)
+        .collect();
     state.cpu_history.push_back(cpu);
     while state.cpu_history.len() > 32 {
         state.cpu_history.pop_front();
@@ -18613,6 +20257,14 @@ fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMonitorService)
         }
     }
     state.gpu_temp_c = stats.gpu_temp_c.map(|v| v as f32);
+    state.gpu_vram_detail = match (stats.gpu_vram_used_bytes, stats.gpu_vram_total_bytes) {
+        (Some(used), Some(total)) if total > 0 => format!(
+            "{:.1}/{:.1} GB",
+            used as f64 / 1_073_741_824.0,
+            total as f64 / 1_073_741_824.0
+        ),
+        _ => String::new(),
+    };
     state.cpu_temp_c = stats.cpu_temp_c.map(|v| v as f32);
     state.cpu_freq_ghz = (stats.cpu_freq_mhz > 0.0).then(|| (stats.cpu_freq_mhz / 1000.0) as f32);
     state.ram_detail = if stats.ram_total_mb > 0 {
@@ -18647,6 +20299,11 @@ fn apply_system_stats(state: &mut ShellGuiState, monitor: &SystemMonitorService)
         }
     }
     state.sys_disks = disks;
+    if state.panel_manager.active() == Some(&PanelId::ControlCenter)
+        && state.control_center.active_tab == ControlCenterTab::System
+    {
+        state.sample_top_processes();
+    }
     state.mark_bar_dirty();
     state.mark_desktop_widgets_dirty();
     if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
@@ -18663,6 +20320,41 @@ fn is_hyprland_compositor() -> bool {
         .unwrap_or(false)
 }
 
+fn json_hex_rgb(obj: &serde_json::Value, keys: &[&str], fallback: [f32; 3]) -> [f32; 3] {
+    for key in keys {
+        if let Some(hex) = obj.get(*key).and_then(|v| v.as_str()) {
+            let clean = hex.trim().trim_start_matches('#');
+            if clean.len() == 6 {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    u8::from_str_radix(&clean[0..2], 16),
+                    u8::from_str_radix(&clean[2..4], 16),
+                    u8::from_str_radix(&clean[4..6], 16),
+                ) {
+                    return [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn parse_keybind_list_line(line: &str) -> Option<(String, String, String)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let close = trimmed.find(']')?;
+    let group = trimmed[1..close].trim().to_owned();
+    let rest = trimmed[close + 1..].trim_start();
+    let split_at = rest.find("  ")?;
+    let chord = rest[..split_at].trim().to_owned();
+    let desc = rest[split_at..].trim().to_owned();
+    if group.is_empty() || chord.is_empty() || desc.is_empty() {
+        return None;
+    }
+    Some((group, chord, desc))
+}
+
 fn panel_keyboard_mode(panel: &PanelId) -> KeyboardMode {
     match panel {
         PanelId::Launcher | PanelId::Clipboard | PanelId::Switcher | PanelId::Overview => {
@@ -18671,7 +20363,14 @@ fn panel_keyboard_mode(panel: &PanelId) -> KeyboardMode {
         PanelId::Custom(name)
             if matches!(
                 name.as_str(),
-                "session" | "polkit" | "confirm" | "annotate" | "eyedropper" | "region-capture"
+                "session"
+                    | "polkit"
+                    | "confirm"
+                    | "annotate"
+                    | "eyedropper"
+                    | "region-capture"
+                    | "theme-hub"
+                    | "keybinds"
             ) =>
         {
             KeyboardMode::Exclusive
@@ -18730,14 +20429,112 @@ impl UiSurfaceHost for SharedGuiHost {
         }
     }
 
+    fn request_region_geom(&self) -> Result<std::sync::mpsc::Receiver<String>, String> {
+        let mut state = self
+            .gui
+            .lock()
+            .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.pending_region_geom_tx = Some(tx);
+        if state.live_mode {
+            state.pending_region_capture = true;
+            state.dirty = true;
+        } else {
+            return Err("interactive region selection requires a live Wayland session".to_owned());
+        }
+        Ok(rx)
+    }
+
     fn status_snapshot(&self) -> Result<crate::application_ui::UiStatusSnapshot, String> {
         let state = self
             .gui
             .lock()
             .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
         let active_panel_id = state.panel_manager.active().map(format_panel_id);
+        let mut animating_surfaces = 0usize;
+        if state.motion.has_bar_animations()
+            || state.has_bar_auto_hide_slide_animating()
+            || state.bar_has_active_marquee()
+        {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_panel_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_osd_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_toast_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_wallpaper_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_lock_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_idle_grace_animations() {
+            animating_surfaces += 1;
+        }
+        if state.has_dock_auto_hide_slide_animating() {
+            animating_surfaces += 1;
+        }
+        let mut outputs: Vec<String> = state
+            .all_output_rects
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        outputs.sort();
+        outputs.dedup();
+        let workspaces: Vec<(i32, String, bool, usize)> = state
+            .workspaces
+            .iter()
+            .map(|ws| {
+                let ws_str = ws.id.to_string();
+                let count = state
+                    .running_windows
+                    .iter()
+                    .filter(|w| w.workspace == ws_str || w.workspace == ws.name)
+                    .count();
+                let urgent = state
+                    .workspace_alerts
+                    .iter()
+                    .any(|a| a == &ws_str || a == &ws.name);
+                (ws.id, ws.name.clone(), urgent, count)
+            })
+            .collect();
+        let windows: Vec<(String, String, String, String, bool)> = state
+            .running_windows
+            .iter()
+            .map(|w| {
+                (
+                    w.id.clone(),
+                    w.app_id.clone(),
+                    w.title.clone(),
+                    w.workspace.clone(),
+                    w.focused,
+                )
+            })
+            .collect();
+        let active_window_address = state
+            .running_windows
+            .iter()
+            .find(|w| w.focused)
+            .map(|w| w.id.clone())
+            .unwrap_or_default();
+        let layout_preset = match state.layout_preset_index % 4 {
+            0 => "island",
+            1 => "zentui",
+            2 => "swiss",
+            _ => "ghost",
+        }
+        .to_owned();
         Ok(crate::application_ui::UiStatusSnapshot {
-            bar_visible: state.bar_visible,
+            bar_visible: state.bar_visible
+                && !state
+                    .focused_output
+                    .as_deref()
+                    .is_some_and(|out| state.hidden_bar_outputs.contains(out)),
             panel_open: active_panel_id.is_some(),
             active_panel_id,
             locked: state.locked || state.lock_confirmed,
@@ -18761,6 +20558,21 @@ impl UiSurfaceHost for SharedGuiHost {
             } else {
                 "light".to_owned()
             },
+            render_telemetry: state.render_telemetry.clone(),
+            animating_surfaces,
+            wallpaper_path: state.wallpaper_path.clone().unwrap_or_default(),
+            outputs,
+            active_workspace_id: state.active_workspace,
+            workspaces,
+            windows,
+            active_window_address,
+            compositor_detected: state.compositor_detected.clone(),
+            compositor_socket_connected: state.compositor_socket_connected,
+            effective_font_scale_milli: (state.settings.config.accessibility.font_scale.max(0.1)
+                * 1000.0)
+                .round() as u32,
+            last_settings_target: state.last_settings_target.clone(),
+            layout_preset,
         })
     }
 }
@@ -18816,7 +20628,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     let mut power_services = LivePowerServices::new();
     let mut media_net = LiveMediaNet::new();
     let mut live_features = LiveFeatures::new_headless();
-    let _ = live_features.start_dmenu();
+    if let Err(err) = live_features.start_dmenu() {
+        eprintln!("kaze-shell: failed to start dmenu ipc: {err}");
+    }
     let backends = Rc::new(RefCell::new(BackendServices::new_live()?));
     {
         let mut services = backends.borrow_mut();
@@ -18869,7 +20683,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             media_net.send_command(LiveMediaNetCommand::SetPolkitEnabled(false));
         }
     }
+    presenter.set_render_backend_config(kaze_shell_wayland::RenderBackendMode::parse(
+        &initial_gui.settings.config.shell.render_backend,
+    ));
     initial_gui.motion.enable_live(presenter.primary_scale());
+    initial_gui
+        .motion
+        .set_gpu_transitions(presenter.prefers_gpu_transitions());
     initial_gui.motion.sync_config(
         initial_gui.settings.config.shell.animation.enabled,
         initial_gui.settings.config.shell.animation.speed,
@@ -18880,8 +20700,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     let host: Arc<dyn UiSurfaceHost> = Arc::new(SharedGuiHost {
         gui: Arc::clone(&gui),
     });
-    let socket_path =
-        resolve_socket_path().unwrap_or_else(|| std::path::PathBuf::from("/tmp/kaze-shell.sock"));
+    let socket_path = resolve_socket_path().unwrap_or_else(|| {
+        kaze_ipc::ipc_client::runtime_dir_or_uid_fallback().join("kaze-shell.sock")
+    });
     let ipc = ApplicationIpc::new(
         &socket_path,
         Rc::clone(&backends),
@@ -18900,8 +20721,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     let mut lock_auth = live_session::AsyncLockAuth::new();
     let mut monitor = SystemMonitorService::new(MonitorConfig::default());
     monitor.retain_cpu_temp();
+    monitor.retain_cpu_cores();
     monitor.retain_gpu_usage();
     monitor.retain_gpu_temp();
+    monitor.retain_gpu_vram();
     for mount in distinct_disk_mounts() {
         monitor.retain_disk_path(mount);
     }
@@ -19329,6 +21152,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 .min(i32::MAX as u128) as i32;
             timeout_ms = timeout_ms.min(ms);
         }
+        if presenter.dispatch_pending().unwrap_or(0) > 0 {
+            timeout_ms = 0;
+        }
+        let _ = presenter.flush();
         let ready = unsafe {
             libc::poll(
                 poll_fds.as_mut_ptr(),
@@ -19345,6 +21172,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         }
         if poll_fds[0].revents != 0 {
             presenter.read_and_dispatch()?;
+            if let Ok(mut state) = gui.lock() {
+                state.render_telemetry = presenter.render_telemetry();
+            }
             if presenter.take_focus_grab_cleared() {
                 if let Ok(mut state) = gui.lock() {
                     let suppress_stale_clear = state
@@ -19364,7 +21194,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 .pending_media_net
                                 .push(LiveMediaNetCommand::CancelPolkit { cookie });
                         }
-                        state.panel_manager.close();
+                        state.close_panel_and_sync();
                         state.dirty = true;
                     }
                     if state.active_tray_menu.is_some() {
@@ -19459,7 +21289,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 if let Ok(mut state) = gui.lock() {
                     for closed_id in closed_toplevels {
                         if closed_id == "kaze-panel" {
-                            state.panel_manager.close();
+                            state.close_panel_and_sync();
                             state.settings_window_size = None;
                             state.dirty = true;
                         }
@@ -19512,7 +21342,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         {
                             state.pending_focus_window = Some(win_id);
                         }
-                        state.panel_manager.close();
+                        state.close_panel_and_sync();
                         state.switcher_shortcut.reset();
                         state.mark_panel_dirty();
                         switcher_focus_after_reconcile = true;
@@ -20014,6 +21844,11 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     revents: entry.revents,
                 });
             }
+            if let Ok(mut state) = gui.lock() {
+                if aux_wayland.is_none() {
+                    state.pending_clipboard_ops.clear();
+                }
+            }
             if ipc_ready || ipc_timeout == 0 {
                 ipc.dispatch_poll(&ipc_dispatched);
                 if let Ok(mut state) = gui.lock() {
@@ -20024,12 +21859,29 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         &power_services,
                     );
                     state.flush_compositor(&mut compositor);
-                    if let Ok(services) = backends.try_borrow() {
+                    if let Ok(mut services) = backends.try_borrow_mut() {
+                        state.flush_backend_services(
+                            &mut services,
+                            Some(&mut dbus_to_mgr),
+                            Some(&live_backends),
+                        );
                         state.sync_notifications_from_backend(&services);
                     }
                 }
             }
         }
+        if let Ok(mut state) = gui.lock() {
+            if state.has_pending_backend_work() {
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    state.flush_backend_services(
+                        &mut services,
+                        Some(&mut dbus_to_mgr),
+                        Some(&live_backends),
+                    );
+                }
+            }
+        }
+        ipc.flush_deferred();
         if let Some(index) = live_idx {
             if poll_fds[index].revents != 0 {
                 let events = live_backends.drain_events();
@@ -20258,7 +22110,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                             state.dmenu_finished = None;
                                             cancel_dmenu_now = true;
                                         }
-                                        state.panel_manager.close();
+                                        state.close_panel_and_sync();
                                         state.cancel_polkit_if_inactive();
                                         state.dirty = true;
                                     }
@@ -20439,7 +22291,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 state.polkit.identities =
                                     identities.into_iter().map(resolve_uid_username).collect();
                                 state.polkit.select_identity(0);
-                                state.panel_manager.open(PanelId::Custom("polkit".into()));
+                                state.open_panel_and_sync(PanelId::Custom("polkit".into()));
                                 state.mark_panel_dirty();
                             }
                             LiveMediaNetEvent::PolkitPrompt { cookie, prompt } => {
@@ -20468,7 +22320,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                         state.panel_manager.active(),
                                         Some(PanelId::Custom(name)) if name == "polkit"
                                     ) {
-                                        state.panel_manager.close();
+                                        state.close_panel_and_sync();
                                     }
                                     state.mark_panel_dirty();
                                 }
@@ -20689,15 +22541,23 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 .is_some_and(|slice| slice.iter().any(|fd| fd.revents != 0));
             if dmenu_ready || dmenu_timeout == 0 {
                 if let Some(prompt) = live_features.dispatch_dmenu_poll(&poll_fds, dmenu_start) {
+                    let mut reject_locked = false;
                     if let Ok(mut state) = gui.lock() {
-                        state.dmenu_active = true;
-                        state.launcher.prompt_title =
-                            (!prompt.prompt.is_empty()).then_some(prompt.prompt);
-                        state.launcher.set_results(prompt.items);
-                        state.launcher.search("");
-                        state.panel_manager.open(PanelId::Launcher);
-                        state.cancel_polkit_if_inactive();
-                        state.dirty = true;
+                        if state.locked {
+                            reject_locked = true;
+                        } else {
+                            state.dmenu_active = true;
+                            state.launcher.prompt_title =
+                                (!prompt.prompt.is_empty()).then_some(prompt.prompt);
+                            state.launcher.set_results(prompt.items);
+                            state.launcher.search("");
+                            state.open_panel_and_sync(PanelId::Launcher);
+                            state.cancel_polkit_if_inactive();
+                            state.dirty = true;
+                        }
+                    }
+                    if reject_locked {
+                        live_features.finish_dmenu(None);
                     }
                 }
             }
@@ -20713,10 +22573,37 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         let mut relax_panel_focus = false;
+        let mut expired_dbus_ids: Vec<u32> = Vec::new();
         if let Ok(mut state) = gui.lock() {
-            state.expire_notifications(now);
+            let expired_ui = state.expire_notifications(now);
             if let Ok(mut services) = backends.try_borrow_mut() {
+                for mgr_id in &expired_ui {
+                    let _ = services.notifications.close(*mgr_id, CloseReason::Expired);
+                }
                 services.notifications.expire(now);
+                let live_mgr_ids: HashSet<u32> =
+                    services.notifications.all().iter().map(|n| n.id).collect();
+                let stale_dbus: Vec<u32> = dbus_to_mgr
+                    .iter()
+                    .filter_map(|(&dbus_id, &mgr_id)| {
+                        (!live_mgr_ids.contains(&mgr_id)).then_some(dbus_id)
+                    })
+                    .collect();
+                for dbus_id in stale_dbus {
+                    dbus_to_mgr.remove(&dbus_id);
+                    expired_dbus_ids.push(dbus_id);
+                }
+            } else {
+                for mgr_id in expired_ui {
+                    let matched: Vec<u32> = dbus_to_mgr
+                        .iter()
+                        .filter_map(|(&dbus_id, &m)| (m == mgr_id).then_some(dbus_id))
+                        .collect();
+                    for dbus_id in matched {
+                        dbus_to_mgr.remove(&dbus_id);
+                        expired_dbus_ids.push(dbus_id);
+                    }
+                }
             }
             state.tick_tooltip(now);
             state.tick_session_countdown(now);
@@ -20747,7 +22634,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
             if let Some((ref panel_id, deadline)) = state.panel_keyboard_relax_at {
-                if now >= deadline && state.panel_manager.active() == Some(panel_id) {
+                if state.panel_manager.active() != Some(panel_id) {
+                    state.panel_keyboard_relax_at = None;
+                } else if now >= deadline {
                     state.panel_keyboard_relax_at = None;
                     state.panel_keyboard_relaxed = true;
                     relax_panel_focus = true;
@@ -20785,6 +22674,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     }
                 }
             }
+        }
+        for dbus_id in expired_dbus_ids {
+            live_backends.close_notification(dbus_id);
         }
         if relax_panel_focus
             && gui.lock().is_ok_and(|state| {
@@ -21008,7 +22900,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if let Some((kind, sa)) = blocking_session_req {
             let _ = hook_manager.fire_blocking(kind);
             if let Ok(mut state) = gui.lock() {
-                state.panel_manager.close();
+                state.close_panel_and_sync();
                 let _ = (state.session_runner)(sa);
             }
         }
@@ -21077,9 +22969,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         Some(PanelId::Custom(name)) if name == "color-picker"
                     );
                     state.eyedropper_overlay = Some((overlay, out_map, reopen));
-                    state
-                        .panel_manager
-                        .open(PanelId::Custom("eyedropper".to_owned()));
+                    state.open_panel_and_sync(PanelId::Custom("eyedropper".to_owned()));
                     state.dirty = true;
                 }
             }
@@ -21172,9 +23062,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         desktop.height.max(1) as u32,
                     ),
                 ));
-                state
-                    .panel_manager
-                    .open(PanelId::Custom("region-capture".to_owned()));
+                state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
                 state.dirty = true;
             }
         }
@@ -21191,7 +23079,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     if let Ok(mut state) = gui.lock() {
                         if state.panel_manager.active() == Some(&PanelId::Switcher) {
                             state.switcher_thumbnails = thumbs;
-                            state.dirty = true;
+                            state.mark_panel_dirty();
                         }
                     }
                 }
@@ -21460,6 +23348,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     state.mark_toast_dirty();
                 }
                 if had_wallpaper || state.motion.has_wallpaper_animations() {
+                    if had_wallpaper && !state.motion.has_wallpaper_animations() {
+                        state.wallpaper_pending = true;
+                    }
                     state.mark_wallpaper_dirty();
                 }
                 if had_lock || state.motion.has_lock_animations() {
@@ -21804,7 +23695,17 @@ fn build_hook_manager(cfg: &kaze_config::config_types::Config) -> kaze_hooks::Ho
         for pair in env {
             cmd.env(&pair.name, &pair.value);
         }
-        cmd.spawn().is_ok()
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let _ = std::thread::Builder::new()
+                    .name("kaze-reap".to_owned())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                true
+            }
+            Err(_) => false,
+        }
     });
     manager.set_blocking_command_runner_fn(|command, env| {
         let mut cmd = std::process::Command::new("sh");
@@ -21961,14 +23862,22 @@ fn reconcile_surfaces(
     monitor_w: u32,
     monitor_h: u32,
 ) -> Result<(), String> {
-    let locked = {
+    let (locked, render_backend) = {
         let mut state = gui
             .lock()
             .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
         let is_locked = state.locked;
         state.motion.notify_locked(is_locked);
-        is_locked
+        let mode = kaze_shell_wayland::RenderBackendMode::parse(
+            &state.settings.config.shell.render_backend,
+        );
+        (is_locked, mode)
     };
+    presenter.set_render_backend_config(render_backend);
+    let gpu_transitions = presenter.prefers_gpu_transitions();
+    if let Ok(mut state) = gui.lock() {
+        state.motion.set_gpu_transitions(gpu_transitions);
+    }
     if locked && !presenter.supports_session_lock() {
         if let Ok(mut state) = gui.lock() {
             state.locked = false;
@@ -21988,6 +23897,8 @@ fn reconcile_surfaces(
                 .lock()
                 .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
             state.dirty = false;
+            state.dirty_all = false;
+            state.dirty_surfaces.clear();
             state.lock_output_sizes = configured_lock_sizes.clone();
             if outputs.is_empty() {
                 vec![(
@@ -22023,6 +23934,7 @@ fn reconcile_surfaces(
                 let mut suspend_now = false;
                 if let Ok(mut state) = gui.lock() {
                     state.lock_confirmed = confirmed;
+                    state.render_telemetry = presenter.render_telemetry();
                     if confirmed && state.pending_suspend_after_lock {
                         state.pending_suspend_after_lock = false;
                         suspend_now = true;
@@ -22049,6 +23961,7 @@ fn reconcile_surfaces(
                     state.lock_confirmed = false;
                     state.pending_suspend_after_lock = false;
                     state.dirty = true;
+                    state.render_telemetry = presenter.render_telemetry();
                 }
                 return Ok(());
             }
@@ -22096,6 +24009,9 @@ fn reconcile_surfaces(
                     }
                 }
             }
+            if let Ok(mut state) = gui.lock() {
+                state.render_telemetry = presenter.render_telemetry();
+            }
             return Ok(());
         }
     }
@@ -22104,6 +24020,7 @@ fn reconcile_surfaces(
         *session_lock_active = false;
         if let Ok(mut state) = gui.lock() {
             state.lock_confirmed = false;
+            state.dirty_all = true;
         }
         if *locked_hint_sent {
             power_services.send_command(LivePowerCommand::SetLockedHint(false));
@@ -22546,6 +24463,40 @@ fn reconcile_surfaces(
             || dirty_set.contains(&surface_id)
             || !active_ids.contains(&surface_id)
             || cached_specs.get(&surface_id) != Some(&spec);
+        let blur_rect_for_surface = if supports_blur {
+            if surface_id == "kaze-bar" || surface_id.starts_with("kaze-bar:") {
+                Some(bar_blur.then_some((0, 0, spec.width as i32, spec.height as i32, bar_radius)))
+            } else if surface_id == "kaze-dock" || surface_id.starts_with("kaze-dock:") {
+                Some(if dock_blur {
+                    dock_blur_rect.or(Some((0, 0, spec.width as i32, spec.height as i32, 12.0)))
+                } else {
+                    None
+                })
+            } else if surface_id == "kaze-panel" {
+                Some(if panel_blur {
+                    panel_blur_rect.or_else(|| {
+                        spec.input_rect
+                            .map(|(bx, by, bw, bh)| (bx, by, bw, bh, 12.0))
+                    })
+                } else {
+                    None
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let blur_prepared_before_draw = if is_dirty && active_ids.contains(&surface_id) {
+            if let Some(rect) = blur_rect_for_surface {
+                presenter.prepare_surface_blur_rect(&surface_id, rect, false);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if is_dirty {
             let wants_frame = if surface_id == "kaze-bar" || surface_id.starts_with("kaze-bar:") {
                 anim_flags.0
@@ -22583,27 +24534,8 @@ fn reconcile_surfaces(
             )?;
             cached_specs.insert(surface_id.clone(), spec.clone());
         }
-        if supports_blur {
-            if surface_id == "kaze-bar" || surface_id.starts_with("kaze-bar:") {
-                let rect =
-                    bar_blur.then_some((0, 0, spec.width as i32, spec.height as i32, bar_radius));
-                presenter.set_surface_blur_rect(&surface_id, rect);
-            } else if surface_id == "kaze-dock" || surface_id.starts_with("kaze-dock:") {
-                let rect = if dock_blur {
-                    dock_blur_rect.or(Some((0, 0, spec.width as i32, spec.height as i32, 12.0)))
-                } else {
-                    None
-                };
-                presenter.set_surface_blur_rect(&surface_id, rect);
-            } else if surface_id == "kaze-panel" {
-                let rect = if panel_blur {
-                    panel_blur_rect.or_else(|| {
-                        spec.input_rect
-                            .map(|(bx, by, bw, bh)| (bx, by, bw, bh, 12.0))
-                    })
-                } else {
-                    None
-                };
+        if supports_blur && !blur_prepared_before_draw {
+            if let Some(rect) = blur_rect_for_surface {
                 presenter.set_surface_blur_rect(&surface_id, rect);
             } else if surface_id == "kaze-tray-menu" || surface_id.starts_with("kaze-tray-submenu-")
             {
@@ -22648,6 +24580,9 @@ fn reconcile_surfaces(
         }
     }
     presenter.set_text_input_state(ime_enabled, ime_password, ime_rect);
+    if let Ok(mut state) = gui.lock() {
+        state.render_telemetry = presenter.render_telemetry();
+    }
     *wallpaper_key = Some(current_key);
     *active_ids = desired_layer_ids;
     *active_popups = desired_popup_ids;
@@ -23134,5 +25069,140 @@ mod tests {
         assert!(!state
             .control_center_visible_tabs()
             .contains(&ControlCenterTab::System));
+    }
+
+    #[test]
+    fn proc_stat_and_keybind_list_parsers_handle_edge_cases() {
+        let stat = "1234 (Web Content (1)) S 1 1234 1234 0 -1 4194304 100 0 0 0 250 50 0 0 20 0 4 0 1000 50000000 10240 18446744073709551615";
+        let (name, ticks, rss) = parse_proc_stat_line(stat).expect("valid proc stat");
+        assert_eq!(name, "Web Content (1)");
+        assert_eq!(ticks, 300);
+        assert_eq!(rss, 10240);
+
+        let kb = parse_keybind_list_line("[Launchers]  Super + Alt + T   Open Theme Hub")
+            .expect("valid keybind row");
+        assert_eq!(kb.0, "Launchers");
+        assert_eq!(kb.1, "Super + Alt + T");
+        assert_eq!(kb.2, "Open Theme Hub");
+        assert!(parse_keybind_list_line("invalid row").is_none());
+    }
+
+    #[test]
+    fn capture_tab_theme_hub_and_keybinds_panels_render_and_stay_event_driven() {
+        let mut state = ShellGuiState::new();
+        assert!(state
+            .control_center_visible_tabs()
+            .contains(&ControlCenterTab::Capture));
+        assert!(state
+            .handle_action("panel-open control-center capture")
+            .is_ok());
+        assert_eq!(state.control_center.active_tab, ControlCenterTab::Capture);
+        assert!(!state.needs_system_monitor());
+
+        assert!(state.handle_action("panel-open theme-hub palettes").is_ok());
+        assert_eq!(state.theme_hub_tab, extras::ThemeHubTab::Palettes);
+        assert!(!state.theme_hub_palettes.is_empty());
+        let hub_panel = state
+            .render_parity_panel(&PanelId::Custom("theme-hub".into()), 1920, 1080)
+            .expect("theme-hub panel renders");
+        assert!(hub_panel.hits.iter().any(|h| h.id == "hub-tab:styles"));
+        assert!(hub_panel.hits.iter().any(|h| h.id == "hub-palette:Ayu"));
+        state.theme_hub_scroll = state.theme_hub_max_scroll();
+        let hub_bottom = state
+            .render_parity_panel(&PanelId::Custom("theme-hub".into()), 1920, 1080)
+            .expect("theme-hub bottom renders");
+        assert!(hub_bottom
+            .hits
+            .iter()
+            .any(|h| h.id == "hub-palette:wallpaper"));
+
+        assert!(state.handle_action("panel-open keybinds").is_ok());
+        state.keybinds_items = vec![
+            (
+                "Launchers".to_owned(),
+                "Super + Space".to_owned(),
+                "Toggle app launcher".to_owned(),
+            ),
+            (
+                "System".to_owned(),
+                "Super + L".to_owned(),
+                "Lock screen".to_owned(),
+            ),
+        ];
+        let kb_panel = state
+            .render_parity_panel(&PanelId::Custom("keybinds".into()), 1920, 1080)
+            .expect("keybinds panel renders");
+        assert!(kb_panel.hits.iter().any(|h| h.id == "close"));
+        assert!(kb_panel.hits.iter().any(|h| h.id == "filter"));
+
+        assert!(state.handle_action("panel-close").is_ok());
+        assert!(!state.needs_system_monitor());
+    }
+
+    #[test]
+    fn privacy_namespaces_bar_hide_per_output_relax_clear_and_ui_scroll_invariants() {
+        let mut state = ShellGuiState::new();
+        state.use_focus_grab = true;
+        assert!(state.handle_action("panel-open control-center").is_ok());
+        assert!(state.panel_keyboard_relax_at.is_some());
+        state.close_panel_and_sync();
+        assert!(state.panel_keyboard_relax_at.is_none());
+
+        for (action, expected_ns) in [
+            ("panel-open notifications", "kaze-notify"),
+            ("panel-open clipboard", "kaze-clipboard"),
+            ("panel-open polkit", "kaze-polkit"),
+        ] {
+            assert!(state.handle_action(action).is_ok());
+            let surfaces = state.render_surface_specs(1920, 1080);
+            let panel = surfaces
+                .iter()
+                .find(|(spec, _)| spec.id == "kaze-panel")
+                .map(|(spec, _)| spec)
+                .expect("panel surface");
+            assert_eq!(panel.namespace, expected_ns);
+        }
+        assert!(state.handle_action("panel-close").is_ok());
+
+        assert!(state.handle_action("bar-hide default Virtual-1").is_ok());
+        let hidden = state.render_surfaces(1920, 1080, false, Some("Virtual-1"));
+        assert!(!hidden.iter().any(|(spec, _)| spec.namespace == "kaze-bar"));
+        let other = state.render_surfaces(1920, 1080, false, Some("eDP-1"));
+        assert!(other.iter().any(|(spec, _)| spec.namespace == "kaze-bar"));
+        assert!(state.handle_action("bar-show default Virtual-1").is_ok());
+        let shown = state.render_surfaces(1920, 1080, false, Some("Virtual-1"));
+        assert!(shown.iter().any(|(spec, _)| spec.namespace == "kaze-bar"));
+
+        assert!(state
+            .handle_action("brightness-set intel_backlight 42")
+            .is_ok());
+        assert_eq!(state.brightness_percent, Some(42));
+        assert!(state
+            .handle_action("brightness-set intel_backlight")
+            .is_err());
+
+        let plugin_err = state
+            .handle_action("plugin demo/test:widget all ping")
+            .expect_err("unregistered entry reports no match instead of invalid command");
+        assert!(plugin_err.contains("no plugin entry matched"));
+
+        state.push_notification(7, "App".to_owned(), "Sum".to_owned(), "Body".to_owned());
+        assert_eq!(state.notifications.items.len(), 1);
+        assert_eq!(state.notification_history.len(), 1);
+        assert!(state.handle_action("notifications-clear-active").is_ok());
+        assert!(state.notifications.items.is_empty());
+        assert_eq!(state.notification_history.len(), 1);
+        assert!(state.handle_action("notifications-clear-history").is_ok());
+        assert!(state.notification_history.is_empty());
+
+        state.push_notification(9, "App".to_owned(), "Sum".to_owned(), "Body".to_owned());
+        assert!(state.handle_action("notification-dismiss 9").is_ok());
+        assert!(state.notifications.items.is_empty());
+
+        state.settings.config.accessibility.ui_scale = 1.0;
+        let max_1x = state.theme_hub_max_scroll();
+        state.settings.config.accessibility.ui_scale = 2.0;
+        let max_2x = state.theme_hub_max_scroll();
+        assert!(max_2x > max_1x * 2.0);
     }
 }

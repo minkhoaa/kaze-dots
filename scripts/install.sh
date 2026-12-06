@@ -475,6 +475,7 @@ fi
 
 PRE_PKGS_TMP=""
 ADDED_PKGS_TMP=""
+STATE_STAGE_DIR=""
 
 cleanup() {
     tui_cleanup
@@ -483,6 +484,7 @@ cleanup() {
     fi
     [[ -n "$PRE_PKGS_TMP" && -f "$PRE_PKGS_TMP" ]] && rm -f -- "$PRE_PKGS_TMP"
     [[ -n "$ADDED_PKGS_TMP" && -f "$ADDED_PKGS_TMP" ]] && rm -f -- "$ADDED_PKGS_TMP"
+    [[ -n "$STATE_STAGE_DIR" && -d "$STATE_STAGE_DIR" ]] && rm -rf -- "$STATE_STAGE_DIR"
     kaze_stop_sudo_keepalive
     kaze_cleanup_aur_tmp
 }
@@ -719,62 +721,52 @@ if [[ -e "$CONFIG_HOME/hypr/user.lua" || -L "$CONFIG_HOME/hypr/user.lua" ]]; the
     HAD_PREINSTALL_USER_LUA=true
 fi
 
-HAD_PREINSTALL_PROFILE=false
-PREINSTALL_PROFILE_CONTENT=""
-if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$PROFILE_FILE" ]] || [[ -L "$PROFILE_FILE" ]]; }; then
-    HAD_PREINSTALL_PROFILE=true
-    PREINSTALL_PROFILE_CONTENT="$(cat -- "$PROFILE_FILE")"
-fi
-
-HAD_PREINSTALL_STYLE=false
-PREINSTALL_STYLE_CONTENT=""
-if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$STYLE_FILE" ]] || [[ -L "$STYLE_FILE" ]]; }; then
-    HAD_PREINSTALL_STYLE=true
-    PREINSTALL_STYLE_CONTENT="$(cat -- "$STYLE_FILE")"
-fi
-
 HYPR_STYLE_FILE="$CONFIG_HOME/hypr/kaze-style.lua"
-HAD_PREINSTALL_HYPR_STYLE=false
-PREINSTALL_HYPR_STYLE_CONTENT=""
-if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$HYPR_STYLE_FILE" ]] || [[ -L "$HYPR_STYLE_FILE" ]]; }; then
-    HAD_PREINSTALL_HYPR_STYLE=true
-    PREINSTALL_HYPR_STYLE_CONTENT="$(cat -- "$HYPR_STYLE_FILE")"
-fi
-
 GTK_STYLE_FILE="$CONFIG_HOME/gtk-3.0/kaze-style.css"
-HAD_PREINSTALL_GTK_STYLE=false
-PREINSTALL_GTK_STYLE_CONTENT=""
-if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$GTK_STYLE_FILE" ]] || [[ -L "$GTK_STYLE_FILE" ]]; }; then
-    HAD_PREINSTALL_GTK_STYLE=true
-    PREINSTALL_GTK_STYLE_CONTENT="$(cat -- "$GTK_STYLE_FILE")"
-fi
-
 THEME_BACKUP_FILE="$CONFIG_HOME/kaze/saved-theme.json"
-HAD_PREINSTALL_THEME_BACKUP=false
-PREINSTALL_THEME_BACKUP_CONTENT=""
-if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$THEME_BACKUP_FILE" ]] || [[ -L "$THEME_BACKUP_FILE" ]]; }; then
-    HAD_PREINSTALL_THEME_BACKUP=true
-    PREINSTALL_THEME_BACKUP_CONTENT="$(cat -- "$THEME_BACKUP_FILE")"
-fi
+STATE_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kaze-state-stage.XXXXXX")"
+
+stage_preinstall_state_file() {
+    local src="$1" name="$2"
+    if [[ ! -f "$LAST_BACKUP" ]] && { [[ -e "$src" ]] || [[ -L "$src" ]]; }; then
+        cp -a -- "$src" "$STATE_STAGE_DIR/$name"
+    fi
+}
+
+stage_preinstall_state_file "$PROFILE_FILE" "profile"
+stage_preinstall_state_file "$STYLE_FILE" "style"
+stage_preinstall_state_file "$HYPR_STYLE_FILE" "hypr-style.lua"
+stage_preinstall_state_file "$GTK_STYLE_FILE" "gtk-style.css"
+stage_preinstall_state_file "$THEME_BACKUP_FILE" "saved-theme.json"
 
 "$REPO_DIR/scripts/apply.sh" ${APPLY_FLAGS[@]+"${APPLY_FLAGS[@]}"}
 
+for state_f in "$PROFILE_FILE" "$STYLE_FILE" "$HYPR_STYLE_FILE" "$GTK_STYLE_FILE" "$THEME_BACKUP_FILE"; do
+    if [[ -L "$state_f" ]]; then
+        rm -f -- "$state_f"
+    fi
+done
+
 mkdir -p -- "$(dirname -- "$PROFILE_FILE")"
-printf '%s\n' "$PROFILE" > "$PROFILE_FILE"
+profile_tmp="$(mktemp -- "$PROFILE_FILE.XXXXXXXX")"
+printf '%s\n' "$PROFILE" > "$profile_tmp"
+chmod 0644 -- "$profile_tmp"
+mv -fT -- "$profile_tmp" "$PROFILE_FILE"
 
 KAZE_DOTS_DIR="$REPO_DIR" KAZE_STYLE_QUIET=1 "$BIN_HOME/kaze-style" --no-reload "$STYLE" >/dev/null
 
 record_state_file() {
-    local dst="$1" had_pre="$2" pre_content="$3"
+    local dst="$1" stage_name="$2"
     if [[ ! -f "$LAST_BACKUP" ]]; then
         return 0
     fi
-    local backup_dir rel_path saved_path
+    local backup_dir rel_path saved_path staged_src
     backup_dir="$(<"$LAST_BACKUP")"
+    staged_src="$STATE_STAGE_DIR/$stage_name"
     if [[ -d "$backup_dir" ]] && [[ -f "$backup_dir/installed.list" ]]; then
         if ! grep -Fxq "$dst" "$backup_dir/installed.list" 2>/dev/null; then
             printf '%s\n' "$dst" >> "$backup_dir/installed.list"
-            if [[ "$had_pre" == true ]] && [[ -f "$backup_dir/backed_up.list" ]]; then
+            if { [[ -e "$staged_src" ]] || [[ -L "$staged_src" ]]; } && [[ -f "$backup_dir/backed_up.list" ]]; then
                 rel_path="${dst#"$HOME"/}"
                 if [[ "$rel_path" == "$dst" ]]; then
                     rel_path="_abs/${dst#/}"
@@ -782,7 +774,7 @@ record_state_file() {
                 saved_path="$backup_dir/files/$rel_path"
                 if [[ ! -e "$saved_path" ]] && [[ ! -L "$saved_path" ]]; then
                     mkdir -p -- "$(dirname -- "$saved_path")"
-                    printf '%s\n' "$pre_content" > "$saved_path"
+                    cp -aT -- "$staged_src" "$saved_path"
                     printf '%s\t%s\n' "$rel_path" "$dst" >> "$backup_dir/backed_up.list"
                 fi
             fi
@@ -790,13 +782,15 @@ record_state_file() {
     fi
 }
 
-record_state_file "$PROFILE_FILE" "$HAD_PREINSTALL_PROFILE" "$PREINSTALL_PROFILE_CONTENT"
-record_state_file "$STYLE_FILE" "$HAD_PREINSTALL_STYLE" "$PREINSTALL_STYLE_CONTENT"
-record_state_file "$HYPR_STYLE_FILE" "$HAD_PREINSTALL_HYPR_STYLE" "$PREINSTALL_HYPR_STYLE_CONTENT"
-record_state_file "$GTK_STYLE_FILE" "$HAD_PREINSTALL_GTK_STYLE" "$PREINSTALL_GTK_STYLE_CONTENT"
-if [[ -f "$THEME_BACKUP_FILE" ]] || [[ "$HAD_PREINSTALL_THEME_BACKUP" == true ]]; then
-    record_state_file "$THEME_BACKUP_FILE" "$HAD_PREINSTALL_THEME_BACKUP" "$PREINSTALL_THEME_BACKUP_CONTENT"
+record_state_file "$PROFILE_FILE" "profile"
+record_state_file "$STYLE_FILE" "style"
+record_state_file "$HYPR_STYLE_FILE" "hypr-style.lua"
+record_state_file "$GTK_STYLE_FILE" "gtk-style.css"
+if [[ -f "$THEME_BACKUP_FILE" ]] || [[ -e "$STATE_STAGE_DIR/saved-theme.json" ]] || [[ -L "$STATE_STAGE_DIR/saved-theme.json" ]]; then
+    record_state_file "$THEME_BACKUP_FILE" "saved-theme.json"
 fi
+rm -rf -- "$STATE_STAGE_DIR"
+STATE_STAGE_DIR=""
 log_ok "Profile '${PROFILE}' and style '${STYLE}' recorded under $CONFIG_HOME/kaze"
 
 HYBRID_GPU_SEEDED=false

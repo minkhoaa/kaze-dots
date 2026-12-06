@@ -209,10 +209,14 @@ stop_recorder() {
 }
 
 cleanup() {
+    trap - EXIT
+    trap '' INT TERM
     stop_recorder
     rm -f "$FIFO" "$STOP_FILE" "$WPID_FILE"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Keep write-end of FIFO open across wf-recorder restarts (e.g. mirror / hyprctl reload)
 # so the host viewer window stays open seamlessly without EOF.
@@ -261,6 +265,8 @@ SSH_PID=""
 LIFE_FD_OPEN=false
 
 cleanup_host() {
+    trap - EXIT
+    trap '' INT TERM
     if [ "$LIFE_FD_OPEN" = true ]; then
         exec 3>&- 2>/dev/null || true
         LIFE_FD_OPEN=false
@@ -270,7 +276,9 @@ cleanup_host() {
     fi
     rm -f "$HOST_FIFO" "$LIFE_FIFO"
 }
-trap cleanup_host EXIT INT TERM
+trap cleanup_host EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "Streaming $MONITOR from VM ($VMDIR, action=$ACTION, viewer=$VIEWER; close window to stop)..."
 ssh "${SSH_OPTS[@]}" bench@127.0.0.1 \

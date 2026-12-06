@@ -49,9 +49,10 @@ fn assert_oracle_position(panel: RenderedPanel, xywh: (i32, i32, u32, u32)) {
 
 fn has_shadow(panel: &RenderedPanel) -> bool {
     panel.scene.paint_scene.as_ref().is_some_and(|scene| {
-        scene.ops.iter().any(|op| {
-            matches!(op, PaintOp::Rect { style, .. } if style.cutout.is_some() && style.softness > 0.0)
-        })
+        scene
+            .ops
+            .iter()
+            .any(|op| matches!(op, PaintOp::Rect { style, .. } if style.cutout.is_some()))
     })
 }
 

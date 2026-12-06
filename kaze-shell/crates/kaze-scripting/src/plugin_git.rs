@@ -109,7 +109,7 @@ pub fn ensure_repo(repo: &Path, url: &str) -> Result<(), String> {
     if repo.join(".git").is_dir() {
         run(
             Some(repo),
-            &["remote", "set-url", "origin", url],
+            &["remote", "set-url", "--", "origin", url],
             false,
             true,
             65536,

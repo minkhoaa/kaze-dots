@@ -1,6 +1,8 @@
 #![deny(clippy::unwrap_used)]
 
 pub mod draw_bridge;
+#[cfg(feature = "gpu-gles")]
+pub mod egl_surface;
 #[allow(
     dead_code,
     irrefutable_let_patterns,
@@ -22,6 +24,7 @@ pub mod surface_geometry;
 pub use layer_spec::{Anchor, KeyboardMode, LayerRole, SurfaceSpec};
 pub use presenter::{
     compute_buffer_damage_rect, normalize_scroll_delta, reset_lost_capability_state,
-    resolve_configure_size, scaled_buffer_size, tessellate_blur_rects, CursorShape, OutputInfo,
-    PopupSpec, ScrollMeta, ScrollSource, WaylandPresenter,
+    resolve_configure_size, scaled_buffer_size, tessellate_blur_rects, CursorShape,
+    GpuSurfaceFilter, OutputInfo, PopupSpec, RenderBackendMode, RenderTelemetry, ScrollMeta,
+    ScrollSource, WaylandPresenter,
 };

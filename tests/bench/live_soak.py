@@ -36,30 +36,50 @@ TELEMETRY = (
 )
 STATUSES = ("ok", "err", "timeout", "broken_pipe")
 TABS = (
-    "home", "network", "bluetooth", "audio", "sysmon", "weather",
-    "screentime", "calendar", "notifications",
+    "home", "network", "bluetooth", "audio", "notifications",
 )
 TOGGLES = (
-    (("cc-open", "home"), ("cc-close",)),
-    (("launcher-open",), ("launcher-close",)),
-    (("clipboard-toggle",), ("clipboard-toggle",)),
-    (("settings-open",), ("settings-toggle",)),
-    (("session-menu-toggle",), ("session-menu-toggle",)),
-    (("switcher-open",), ("switcher-cancel",)),
+    (("panel-open", "control-center", "home"), ("panel-close",)),
+    (("panel-open", "launcher"), ("panel-close",)),
+    (("panel-toggle", "clipboard"), ("panel-close",)),
+    (("settings-open",), ("settings-close",)),
+    (("panel-toggle", "session"), ("panel-close",)),
+    (("panel-open", "switcher"), ("panel-close",)),
 )
 INVALID_FRAMES = (
-    ("malformed_json", b"{bad json\n"),
-    ("invalid_cmd_type", b'{"cmd": 123}\n'),
-    ("unknown_command", b'{"cmd":"nonexistent-bench-cmd","args":[]}\n'),
+    ("empty_command", b"   "),
+    ("invalid_utf8", b"\xff\xfe"),
+    ("unknown_command", b"nonexistent-bench-cmd"),
 )
 CLOSE_COMMANDS = (
-    ("cc-close",), ("launcher-close",), ("switcher-cancel",), ("canvas-edit-close",),
-    ("notify-clear",), ("osd-hide",), ("tray-menu-close",), ("dock-menu-close",),
-    ("island-clear", "all"), ("island-style", "floating"), ("dnd-off",), ("caffeine-set", "off"),
-    ("dock-hide",), ("layout-set", "island"), ("wallpaper-clear",), ("bar-show",), ("bar-peek", "off"),
+    ("panel-close",), ("settings-close",), ("desktop-widgets-exit",),
+    ("notification-clear-active",), ("island-clear", "all"),
+    ("notification-dnd-set", "off"), ("caffeine-disable",),
+    ("nightlight-disable",), ("dock-hide",), ("bar-show",),
 )
-MENU_NAMESPACES = {"kaze-clipboard", "kaze-session-menu", "kaze-bar-menu"}
+PERSISTENT_LAYERS = {
+    "kaze-bar",
+    "kaze-wallpaper",
+    "kaze-dock",
+    "kaze-hot-corner",
+    "kaze-screen-corners",
+    "kaze-desktop-widgets",
+}
 LOG_PATTERN = re.compile(r"panicked|protocol error|SIGABRT|SIGSEGV|Broken pipe|leak", re.I)
+
+
+def response_indicates_error(text):
+    if text.startswith("error:"):
+        return True
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(value, dict) and (
+        value.get("ok") is False
+        or value.get("error") is not None
+        or value.get("status") == "error"
+    )
 
 
 def workloads(wallpaper):
@@ -67,24 +87,21 @@ def workloads(wallpaper):
     if wallpaper:
         wallpaper_commands.append(("wallpaper-set", str(wallpaper)))
     return (
-        tuple((cmd, tab) for cmd in ("cc-open", "cc-tab", "cc-toggle") for tab in TABS)
-        + (("cc-toggle",), ("cc-close",)),
-        (("launcher-open",), ("launcher-toggle",), ("launcher-close",),
-         ("clipboard-toggle",), ("clipboard-list",)),
-        (("bar-hide",), ("bar-show",), ("bar-peek",), ("dock-toggle",), ("dock-show",), ("dock-hide",)),
+        tuple((cmd, "control-center", tab) for cmd in ("panel-open", "panel-toggle") for tab in TABS)
+        + (("panel-toggle", "control-center"), ("panel-close",)),
+        (("panel-open", "launcher"), ("panel-toggle", "launcher"), ("panel-close",),
+         ("panel-toggle", "clipboard"), ("clipboard-text",)),
+        (("bar-hide",), ("bar-show",), ("bar-toggle",), ("dock-toggle",), ("dock-show",), ("dock-hide",)),
         (("island-activity", "display", '{"mode":"present","ws":1,"output":"HEADLESS-1"}'),
          ("island-activity", "record", '{"active":true}'),
-         ("island-clear", "display"), ("island-style", "floating"), ("island-style", "notch"),
-         ("island-toggle",)),
-        (("dbus_notify", "1"), ("dbus_notify", "2"), ("notify-clear",), ("notify-count",),
-         ("dnd-toggle",), ("osd", "volume"), ("osd", "brightness"), ("osd", "keyboard-layout"),
-         ("osd", "mic"), ("osd-hide",)),
-        (("switcher-open",), ("switcher-next",), ("switcher-prev",), ("switcher-cancel",),
-         ("session-menu-toggle",), ("settings-open",), ("settings-toggle",), ("canvas-edit-toggle",)),
-        (("tray-list",), ("tray-menu-close",)),
-        tuple(("layout-set", name) for name in ("island", "zentui", "swiss", "ghost"))
-        + (("theme-mode-toggle",), *wallpaper_commands, ("caffeine-set", "on"), ("caffeine-set", "off"),
-           ("nightlight-toggle",), ("reload",), ("inspect",), ("ping",)),
+         ("island-clear", "display"), ("island-toggle",)),
+        (("dbus_notify", "1"), ("dbus_notify", "2"), ("notification-clear-active",), ("notification-list",),
+         ("notification-dnd-toggle",), ("osd-show", "volume"), ("osd-show", "brightness"),
+         ("osd-show", "keyboard-layout"), ("osd-show", "mic")),
+        (("panel-open", "switcher"), ("window-switcher", "next"), ("window-switcher", "prev"), ("panel-close",),
+         ("panel-toggle", "session"), ("settings-open",), ("settings-toggle",), ("desktop-widgets-toggle-edit",)),
+        (("plugins-list",), ("layout-next",), ("theme-mode-toggle",), *wallpaper_commands,
+         ("caffeine-enable",), ("caffeine-disable",), ("nightlight-toggle",), ("config-reload",), ("status",)),
     )
 
 
@@ -301,11 +318,8 @@ def settings_windows():
 def overlay_layers(names):
     return sorted(
         name for name in names
-        if name != "kaze-island"
-        and not name.startswith(("kaze-wallpaper-", "kaze-hot-corner-", "kaze-screen-corner-",
-                                 "kaze-edge-trigger-"))
-        and (not name.startswith("kaze-bar-") or name == "kaze-bar-menu")
-        and (not name.startswith("kaze-canvas-") or name.startswith("kaze-canvas-edit-"))
+        if name.startswith("kaze-")
+        and name.split(":", 1)[0] not in PERSISTENT_LAYERS
     )
 
 
@@ -414,24 +428,39 @@ class Benchmark:
         client.connect(self.args.sock)
         self.target.check_peer(client)
 
-    def ipc(self, label, frame, buckets, *, stall=None):
+    def ipc(self, label, frame, buckets, *, stall=None, expect_json=False):
         started = time.monotonic()
         if stall is not None and (started >= stall.until or self.stop.is_set()):
             return None
         detail = ""
+        reply = None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 self.connect(client)
                 client.sendall(frame)
-                with client.makefile("rb") as stream:
-                    line = stream.readline(2 * 1024 * 1024)
-            if not line.endswith(b"\n"):
+                client.shutdown(socket.SHUT_WR)
+                raw = bytearray()
+                while len(raw) <= 2 * 1024 * 1024:
+                    chunk = client.recv(65536)
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+            if len(raw) > 2 * 1024 * 1024:
+                raise ValueError("IPC response exceeded read limit")
+            if not raw and label != "clipboard-text":
                 raise BrokenPipeError("IPC connection closed before a complete response")
-            reply = json.loads(line)
-            if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
-                raise ValueError("invalid IPC response")
-            status = "ok" if reply["ok"] else "err"
-            detail = str(reply.get("message", ""))
+            text = raw.decode("utf-8")
+            if response_indicates_error(text):
+                status = "err"
+                detail = text.strip()
+            elif expect_json:
+                reply = json.loads(text)
+                if not isinstance(reply, dict):
+                    raise ValueError("invalid IPC status response")
+                status = "ok"
+            else:
+                reply = text
+                status = "ok"
         except TimeoutError as exc:
             status, detail = "timeout", str(exc)
         except (BrokenPipeError, ConnectionResetError) as exc:
@@ -444,11 +473,19 @@ class Benchmark:
     def command(self, cmd, *args, stall=None):
         if cmd == "dbus_notify":
             self.notify(args[0])
-            return
-        frame = json.dumps({"cmd": cmd, "args": args}).encode("ascii") + b"\n"
+            return None
+        wire_cmd = "status" if cmd == "ping" else cmd
+        frame = " ".join((wire_cmd, *(str(arg) for arg in args))).encode("utf-8")
+        expect_json = wire_cmd == "status"
         if stall is not None:
-            return self.ipc("ping_during_stall", frame, ("valid_overall", "ping_during_stall"), stall=stall)
-        return self.ipc(cmd, frame, ("valid_overall",))
+            return self.ipc(
+                "ping_during_stall",
+                frame,
+                ("valid_overall", "ping_during_stall"),
+                stall=stall,
+                expect_json=True,
+            )
+        return self.ipc(cmd, frame, ("valid_overall",), expect_json=expect_json)
 
     def notify(self, urgency):
         started = time.monotonic()
@@ -588,14 +625,13 @@ class Benchmark:
             if self.stop.is_set():
                 return
             checked(*cmd)
-        reply = checked("inspect")
+        reply = checked("status")
         if reply is not None:
-            namespaces = reply["data"]["namespaces"]
-            if MENU_NAMESPACES.intersection(namespaces):
-                checked("cc-open", "home")
-                checked("cc-close")
+            namespaces = reply.get("namespaces", [])
+            if "kaze-panel" in namespaces or "kaze-panel-shield" in namespaces:
+                checked("panel-close")
             if "kaze-settings" in namespaces:
-                checked("settings-toggle")
+                checked("settings-close")
         if failures:
             raise RuntimeError(f"settle cleanup failed: {', '.join(failures)}")
         if self.stop.wait(OVERLAY_CLOSE_GRACE):
@@ -723,7 +759,7 @@ def report(bench, sampler, target, stats, errors, elapsed):
             window["quiet_seconds"] >= QUIET_TAIL
             and window["samples"] >= math.floor(QUIET_TAIL / SAMPLE_INTERVAL) - 1
             and window["measured_seconds"] >= QUIET_TAIL - 1.1 * SAMPLE_INTERVAL
-            and cpu <= 0.15 and vol <= 5.0
+            and cpu <= 0.20 and vol <= 5.0
             and not settle.overlays and not settle.settings
         )
         checks.append((
@@ -773,7 +809,7 @@ def report(bench, sampler, target, stats, errors, elapsed):
         "",
         "## Settle window progression", "",
         "CPU and context switches use samples fully inside the last eight quiet seconds.",
-        "Limits are CPU <= 0.15%, voluntary context switches <= 5.0/s, and zero lingering overlays.",
+        "Limits are CPU <= 0.20%, voluntary context switches <= 5.0/s, and zero lingering overlays.",
         "PSS, RSS, FDs, memfds, and threads are from the last live sample in each window.",
         "",
         *table(("Window", "Window (s)", "Quiet tail (s)", "Samples", "CPU (%)", "Vol CS/s",

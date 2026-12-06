@@ -2534,19 +2534,27 @@ local function cmd_exists(cmd)
     return ok == true or ok == 0
 end
 
+local function write_atomic_safe(path, content)
+    local ok, err = pcall(fs.write_atomic, path, content)
+    if not ok then
+        return nil, tostring(err)
+    end
+    return true
+end
+
 local function validate_shell_text(config_path, text)
     if not cmd_exists("kaze-shell") then
         return true
     end
     local dir = fs.dirname(config_path)
-    local ok_dir, dir_err = fs.mkdir_p(dir)
+    local ok_dir, dir_err = pcall(fs.mkdir_p, dir)
     if not ok_dir then
-        return nil, dir_err
+        return nil, tostring(dir_err)
     end
     local probe = dir .. "/.kaze-style-validate.toml"
     local fh, err = io.open(probe, "w")
     if not fh then
-        return nil, err
+        return nil, tostring(err)
     end
     fh:write(text)
     fh:close()
@@ -2565,7 +2573,40 @@ local DYNAMIC_STATE_WIDGETS = {
     ["widget.record.actions"] = true,
 }
 
-local function clean_shell_state_overrides(state_path)
+local function is_shadowed_state_section(blk, mode)
+    local sec = blk.sec
+    if not sec then
+        return false
+    end
+    if sec == "theme" or sec:sub(1, 6) == "theme." then
+        return true
+    end
+    if mode == "theme" then
+        return false
+    end
+    if sec == "dock" or sec:sub(1, 5) == "dock." then
+        return true
+    end
+    if sec == "bar" or sec:sub(1, 4) == "bar." then
+        return true
+    end
+    if not blk.is_array and DYNAMIC_STATE_WIDGETS[sec] then
+        return true
+    end
+    return false
+end
+
+local function is_shadowed_root_line(line, mode)
+    if line:match("^%s*theme%.") then
+        return true
+    end
+    if mode == "theme" then
+        return false
+    end
+    return line:match("^%s*dock%.") ~= nil or line:match("^%s*bar%.") ~= nil
+end
+
+local function clean_shell_state_overrides(state_path, mode)
     local raw = fs.read_file(state_path)
     if not raw or not raw:find("%S") then
         return true
@@ -2574,8 +2615,16 @@ local function clean_shell_state_overrides(state_path)
     local kept = {}
     local changed = false
     for _, blk in ipairs(blocks) do
-        if not blk.is_array and blk.sec and DYNAMIC_STATE_WIDGETS[blk.sec] then
+        if is_shadowed_state_section(blk, mode) then
             changed = true
+        elseif blk.sec == nil then
+            for _, ln in ipairs(blk.lines) do
+                if is_shadowed_root_line(ln, mode) then
+                    changed = true
+                else
+                    kept[#kept + 1] = ln
+                end
+            end
         else
             for _, ln in ipairs(blk.lines) do
                 kept[#kept + 1] = ln
@@ -2589,7 +2638,7 @@ local function clean_shell_state_overrides(state_path)
         table.remove(kept)
     end
     local out = #kept > 0 and (table.concat(kept, "\n") .. "\n") or ""
-    return fs.write_atomic(state_path, out)
+    return write_atomic_safe(state_path, out)
 end
 
 function M.apply(style_name, opts)
@@ -2646,44 +2695,67 @@ function M.apply(style_name, opts)
     local hypr_text = assert(M.render_hypr_lua(resolved))
     local gtk_text = assert(M.render_gtk_css(resolved))
 
+    local written = {}
+    local function rollback_writes()
+        for idx = #written, 1, -1 do
+            local entry = written[idx]
+            if entry.existed and entry.prev ~= nil then
+                pcall(fs.write_atomic, entry.path, entry.prev)
+            else
+                os.remove(entry.path)
+            end
+        end
+    end
+    local function stage_write(path, content)
+        local prev = fs.read_file(path)
+        local ok_w, w_err = write_atomic_safe(path, content)
+        if not ok_w then
+            rollback_writes()
+            return nil, w_err
+        end
+        written[#written + 1] = { path = path, existed = prev ~= nil, prev = prev }
+        return true
+    end
+
     if save_backup_tbl then
-        local ok_bk, bk_err = fs.write_atomic(backup_path, json.encode(save_backup_tbl) .. "\n")
+        local ok_bk, bk_err = stage_write(backup_path, json.encode(save_backup_tbl) .. "\n")
         if not ok_bk then
             return nil, bk_err
         end
     end
 
-    local ok_cfg, cfg_err = fs.write_atomic(cfg_path, rendered)
+    local ok_cfg, cfg_err = stage_write(cfg_path, rendered)
     if not ok_cfg then
         return nil, cfg_err
     end
 
-    if remove_backup then
-        os.remove(backup_path)
-    end
-
     local hypr_path = M.hypr_style_file(opts)
-    local ok_hl, hl_err = fs.write_atomic(hypr_path, hypr_text)
+    local ok_hl, hl_err = stage_write(hypr_path, hypr_text)
     if not ok_hl then
         return nil, hl_err
     end
 
     local gtk_path = M.gtk_style_file(opts)
-    local ok_gtk, gtk_err = fs.write_atomic(gtk_path, gtk_text)
+    local ok_gtk, gtk_err = stage_write(gtk_path, gtk_text)
     if not ok_gtk then
         return nil, gtk_err
     end
 
     local st_path = M.state_file(opts)
-    local ok_st, st_err = fs.write_atomic(st_path, resolved .. "\n")
+    local ok_st, st_err = stage_write(st_path, resolved .. "\n")
     if not ok_st then
         return nil, st_err
     end
 
     local noc_state_path = M.shell_state_file(opts)
-    local ok_nst, nst_err = clean_shell_state_overrides(noc_state_path)
+    local ok_nst, nst_err = clean_shell_state_overrides(noc_state_path, "style")
     if not ok_nst then
+        rollback_writes()
         return nil, nst_err
+    end
+
+    if remove_backup then
+        os.remove(backup_path)
     end
 
     local theme_changed = not themes_equal(M.extract_theme(src_text), M.extract_theme(rendered))
@@ -2885,9 +2957,21 @@ function M.apply_theme(target, opts)
         end
     end
 
-    local ok_cfg, cfg_err = fs.write_atomic(cfg_path, rendered)
+    local prev_cfg = fs.read_file(cfg_path)
+    local ok_cfg, cfg_err = write_atomic_safe(cfg_path, rendered)
     if not ok_cfg then
         return nil, cfg_err
+    end
+
+    local noc_state_path = M.shell_state_file(opts)
+    local ok_nst, nst_err = clean_shell_state_overrides(noc_state_path, "theme")
+    if not ok_nst then
+        if prev_cfg ~= nil then
+            pcall(fs.write_atomic, cfg_path, prev_cfg)
+        else
+            os.remove(cfg_path)
+        end
+        return nil, nst_err
     end
 
     local backup_path = M.theme_backup_file(opts)

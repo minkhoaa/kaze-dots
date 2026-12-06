@@ -1,4 +1,6 @@
 pub mod analytic;
+#[cfg(feature = "gpu-gles")]
+pub mod gpu_gles;
 pub mod paint_scene;
 
 use crate::codecs::rasterize_svg;
@@ -61,7 +63,18 @@ impl SoftwareRenderer {
                     owned_source = self.render_base(scene, damage)?;
                     &owned_source
                 };
-                return composite_transition(source, width, height, self.scale, transition);
+                let owned_prev;
+                let prev_frame = if let Some(prev) = transition.crossfade_from.as_ref() {
+                    Some(prev.as_ref())
+                } else if let Some(prev_scene) = transition.crossfade_from_scene.as_ref() {
+                    owned_prev = self.render_base(prev_scene, None)?;
+                    Some(&owned_prev)
+                } else {
+                    None
+                };
+                return composite_transition(
+                    source, prev_frame, width, height, self.scale, transition,
+                );
             }
         }
         self.render_base(scene, damage)
@@ -175,19 +188,20 @@ impl SoftwareRenderer {
 
 fn composite_transition(
     source: &Pixmap,
+    prev_frame: Option<&Pixmap>,
     width: u32,
     height: u32,
     scale: f32,
     transition: &SurfaceTransition,
 ) -> Result<Pixmap, RenderError> {
     let mut out = Pixmap::new(width, height).ok_or(RenderError::InvalidDimensions)?;
-    if let Some(prev) = &transition.crossfade_from {
+    if let Some(prev) = prev_frame {
         let prev_alpha = transition.crossfade_alpha.clamp(0.0, 1.0);
         if prev_alpha > 0.001 && prev.width() == width && prev.height() == height {
             out.draw_pixmap(
                 0,
                 0,
-                Pixmap::as_ref(prev),
+                prev.as_ref(),
                 &PixmapPaint {
                     opacity: prev_alpha,
                     blend_mode: BlendMode::SourceOver,
@@ -310,6 +324,7 @@ fn draw_command(
     clip: Rect,
     damage: Option<&DamageRegion>,
 ) -> Result<(), RenderError> {
+    let active_clip = clip;
     let geometry = match command {
         RenderCommand::Rect { rect, .. }
         | RenderCommand::RoundedRect { rect, .. }
@@ -327,9 +342,9 @@ fn draw_command(
             ..
         } => Rect::new(
             position.x,
-            position.y - size,
-            text.chars().count() as f32 * size * 0.7,
-            size * 1.3,
+            position.y,
+            (text.chars().count() as f32 * size * 0.85).max(*size),
+            size * 1.4,
         ),
         _ => return Ok(()),
     };
@@ -418,7 +433,7 @@ fn draw_command(
         } => gradient(pixmap, bounds, *start, *end, *angle, opacity),
         RenderCommand::Image { texture, .. } => {
             if let Some(image) = Pixmap::from_vec(
-                texture.pixels.to_vec(),
+                premultiply_rgba(&texture.pixels),
                 tiny_skia::IntSize::from_wh(texture.width, texture.height)
                     .ok_or(RenderError::InvalidDimensions)?,
             ) {
@@ -443,7 +458,7 @@ fn draw_command(
         RenderCommand::Svg { svg, .. } => {
             let texture = rasterize_svg(svg, scale)?;
             if let Some(image) = Pixmap::from_vec(
-                texture.pixels.to_vec(),
+                premultiply_rgba(&texture.pixels),
                 tiny_skia::IntSize::from_wh(texture.width, texture.height)
                     .ok_or(RenderError::InvalidDimensions)?,
             ) {
@@ -470,7 +485,21 @@ fn draw_command(
             text,
             color,
             size,
-        } => draw_text_blocks(pixmap, *position, text, *color, *size * scale, opacity),
+        } => {
+            let transformed = Point::new(
+                (position.x * sx + tx) * scale,
+                (position.y * sy + ty) * scale,
+            );
+            draw_text_blocks(
+                pixmap,
+                transformed,
+                text,
+                *color,
+                *size * sx * scale,
+                opacity,
+                active_clip,
+            );
+        }
         RenderCommand::Glyph { rect, name, color } => {
             let engine = TEXT_ENGINE.get_or_init(|| Mutex::new(crate::text::TextEngine::new()));
             if let Ok(mut engine) = engine.lock() {
@@ -786,6 +815,24 @@ fn gradient(pixmap: &mut Pixmap, rect: Rect, start: Color, end: Color, angle: f3
         }
     }
 }
+fn premultiply_rgba(pixels: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len());
+    for px in pixels.as_chunks::<4>().0 {
+        let a = u16::from(px[3]);
+        match a {
+            0 => out.extend_from_slice(&[0, 0, 0, 0]),
+            255 => out.extend_from_slice(px),
+            _ => out.extend_from_slice(&[
+                ((u16::from(px[0]) * a + 127) / 255) as u8,
+                ((u16::from(px[1]) * a + 127) / 255) as u8,
+                ((u16::from(px[2]) * a + 127) / 255) as u8,
+                px[3],
+            ]),
+        }
+    }
+    out
+}
+
 fn draw_text_blocks(
     pixmap: &mut Pixmap,
     position: Point,
@@ -793,17 +840,107 @@ fn draw_text_blocks(
     color: Color,
     size: f32,
     opacity: f32,
+    clip: Rect,
 ) {
+    if text.is_empty() || size <= 0.0 || clip.width <= 0.0 || clip.height <= 0.0 {
+        return;
+    }
+    let pw = pixmap.width() as i32;
+    let ph = pixmap.height() as i32;
+    let cx0 = (clip.x.floor() as i32).clamp(0, pw);
+    let cy0 = (clip.y.floor() as i32).clamp(0, ph);
+    let cx1 = (clip.right().ceil() as i32).clamp(0, pw);
+    let cy1 = (clip.bottom().ceil() as i32).clamp(0, ph);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return;
+    }
+    let px = position.x.round() as i32;
+    let py = position.y.round() as i32;
     let engine = TEXT_ENGINE.get_or_init(|| Mutex::new(crate::text::TextEngine::new()));
     let Ok(mut engine) = engine.lock() else {
         return;
     };
+    let draw_color = color.with_opacity(opacity);
+    let wrap_width = (pixmap.width() as f32 - position.x.max(0.0)).max(1.0);
+    if cx0 == 0 && cy0 == 0 && cx1 == pw && cy1 == ph {
+        engine.draw(pixmap, text, size, wrap_width, (px, py), draw_color);
+        return;
+    }
+    let Some(mut scratch) = Pixmap::new((cx1 - cx0) as u32, (cy1 - cy0) as u32) else {
+        return;
+    };
     engine.draw(
-        pixmap,
+        &mut scratch,
         text,
         size,
-        pixmap.width() as f32,
-        (position.x as i32, position.y as i32),
-        color.with_opacity(opacity),
+        wrap_width,
+        (px.saturating_sub(cx0), py.saturating_sub(cy0)),
+        draw_color,
     );
+    pixmap.draw_pixmap(
+        cx0,
+        cy0,
+        scratch.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Texture;
+
+    #[test]
+    fn image_command_premultiplies_straight_rgba_texture() {
+        let tex = Texture::new(4, 4, [255, 0, 0, 128].repeat(16)).expect("tex");
+        let mut scene = Scene::new(4, 4);
+        scene.push(RenderCommand::Image {
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+            texture: tex,
+        });
+        let pm = SoftwareRenderer::new(1.0)
+            .render(&scene, None)
+            .expect("render image");
+        let px = pm.pixel(2, 2).expect("pixel");
+        assert_eq!(px.alpha(), 128);
+        assert!((127..=129).contains(&px.red()));
+        assert_eq!(px.green(), 0);
+        assert_eq!(px.blue(), 0);
+    }
+
+    #[test]
+    fn text_command_applies_transform_scale_and_clip() {
+        let mut scene = Scene::new(100, 50);
+        scene.push(RenderCommand::ClipPush(Rect::new(40.0, 10.0, 15.0, 20.0)));
+        scene.push(RenderCommand::TransformPush {
+            translate: Point::new(40.0, 10.0),
+            scale: Point::new(1.0, 1.0),
+        });
+        scene.push(RenderCommand::Text {
+            position: Point::new(0.0, 0.0),
+            text: "MMMMMM".to_owned(),
+            color: Color::rgba(255, 255, 255, 255),
+            size: 14.0,
+        });
+        scene.push(RenderCommand::TransformPop);
+        scene.push(RenderCommand::ClipPop);
+
+        let pm = SoftwareRenderer::new(2.0)
+            .render(&scene, None)
+            .expect("render text");
+        let w = pm.width() as usize;
+        let h = pm.height() as usize;
+        let data = pm.data();
+        let inside_lit = (20..60).any(|y| (80..110).any(|x| data[(y * w + x) * 4 + 3] > 0));
+        assert!(inside_lit);
+        let outside_lit = (0..h).any(|y| {
+            (0..w).any(|x| {
+                let in_clip = (80..110).contains(&x) && (20..60).contains(&y);
+                !in_clip && data[(y * w + x) * 4 + 3] > 0
+            })
+        });
+        assert!(!outside_lit);
+    }
 }

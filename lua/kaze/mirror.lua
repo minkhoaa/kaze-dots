@@ -123,24 +123,196 @@ function M.median(values)
     return (sorted[n // 2] + sorted[n // 2 + 1]) / 2.0
 end
 
-local function is_private_or_loopback_host(host)
-    local h = host:lower():gsub(":%d+$", "")
-    if h == "localhost" or h:match("%.localhost$") or h == "[::1]" or h == "::1" or h == "0.0.0.0" then
+local function is_private_ipv4_octets(a, b, c, d)
+    if a == 0 or a == 10 or a == 127 or a >= 224 then
         return true
     end
-    local a, b = h:match("^(%d+)%.(%d+)%.%d+%.%d+$")
-    if a and b then
-        a, b = tonumber(a), tonumber(b)
-        if a == 127 or a == 10 or a == 0 then return true end
-        if a == 192 and b == 168 then return true end
-        if a == 169 and b == 254 then return true end
-        if a == 172 and b >= 16 and b <= 31 then return true end
+    if a == 100 and b >= 64 and b <= 127 then
+        return true
     end
-    if h:match("^%[?[fF][cCdDeE][0-9a-fA-F]") then
+    if a == 169 and b == 254 then
+        return true
+    end
+    if a == 172 and b >= 16 and b <= 31 then
+        return true
+    end
+    if a == 192 and b == 168 then
+        return true
+    end
+    if a == 192 and b == 0 and (c == 0 or c == 2) then
+        return true
+    end
+    if a == 198 and (b == 18 or b == 19) then
+        return true
+    end
+    if d < 0 or d > 255 then
         return true
     end
     return false
 end
+
+local function parse_canonical_ipv4(s)
+    local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then
+        return nil
+    end
+    for _, part in ipairs({ a, b, c, d }) do
+        if #part > 1 and part:sub(1, 1) == "0" then
+            return nil
+        end
+        local n = tonumber(part)
+        if not n or n < 0 or n > 255 then
+            return nil
+        end
+    end
+    return tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+end
+
+local function parse_ipv6_hextets(raw)
+    local s = raw:lower()
+    if s == "" or s:find("[^0-9a-f:%.]") then
+        return nil
+    end
+    if s:find("%.") then
+        local prefix, tail = s:match("^(.*:)([^:]+)$")
+        if not prefix or not tail then
+            return nil
+        end
+        local a, b, c, d = parse_canonical_ipv4(tail)
+        if not a then
+            return nil
+        end
+        s = string.format("%s%x:%x", prefix, a * 256 + b, c * 256 + d)
+        if s:find("%.") then
+            return nil
+        end
+    end
+    local dbl_start, dbl_end = s:find("::", 1, true)
+    local left_str, right_str
+    if dbl_start then
+        if s:find("::", dbl_end + 1, true) then
+            return nil
+        end
+        left_str = s:sub(1, dbl_start - 1)
+        right_str = s:sub(dbl_end + 1)
+    else
+        left_str = s
+        right_str = nil
+    end
+    local function parse_groups(part)
+        local out = {}
+        if part == "" then
+            return out
+        end
+        local pos = 1
+        local n = #part
+        while true do
+            local sep = part:find(":", pos, true)
+            local tok = sep and part:sub(pos, sep - 1) or part:sub(pos, n)
+            if tok == "" or #tok > 4 or not tok:match("^[0-9a-f]+$") then
+                return nil
+            end
+            out[#out + 1] = tonumber(tok, 16)
+            if not sep then
+                break
+            end
+            pos = sep + 1
+            if pos > n then
+                return nil
+            end
+        end
+        return out
+    end
+    local left = parse_groups(left_str)
+    if not left then
+        return nil
+    end
+    if not right_str then
+        if #left ~= 8 then
+            return nil
+        end
+        return left
+    end
+    local right = parse_groups(right_str)
+    if not right then
+        return nil
+    end
+    local missing = 8 - #left - #right
+    if missing < 1 then
+        return nil
+    end
+    local out = {}
+    for i = 1, #left do out[#out + 1] = left[i] end
+    for _ = 1, missing do out[#out + 1] = 0 end
+    for i = 1, #right do out[#out + 1] = right[i] end
+    return out
+end
+
+local function is_private_ipv6(addr)
+    local h = parse_ipv6_hextets(addr)
+    if not h then
+        return true
+    end
+    if h[1] == 0 and h[2] == 0 and h[3] == 0 and h[4] == 0 and h[5] == 0 then
+        if h[6] == 0 or h[6] == 0xffff then
+            return true
+        end
+    end
+    if h[1] == 0 and h[2] == 0 and h[3] == 0 and h[4] == 0 and h[5] == 0xffff and h[6] == 0 then
+        return true
+    end
+    if h[1] == 0x0064 and h[2] == 0xff9b and h[3] == 0 and h[4] == 0 and h[5] == 0 and h[6] == 0 then
+        return true
+    end
+    if h[1] == 0x0100 and h[2] == 0 and h[3] == 0 and h[4] == 0 then
+        return true
+    end
+    if h[1] == 0x2001 and h[2] == 0x0db8 then
+        return true
+    end
+    if h[1] >= 0xfc00 then
+        return true
+    end
+    return false
+end
+
+local function is_private_or_loopback_host(host)
+    if type(host) ~= "string" or host == "" then
+        return true
+    end
+    local bracketed = host:match("^%[([^%]]+)%]")
+    if bracketed then
+        return is_private_ipv6(bracketed)
+    end
+    if host:find(":", 1, true) and not host:match("^[^:]+:%d+$") then
+        return is_private_ipv6(host)
+    end
+    local h = host:lower():gsub(":%d+$", ""):gsub("%.+$", "")
+    if h == "" or h:sub(1, 1) == "." or h:find("..", 1, true) then
+        return true
+    end
+    if h == "localhost" or h:match("%.localhost$") then
+        return true
+    end
+    local labels = {}
+    local all_numeric_like = true
+    for lbl in h:gmatch("[^%.]+") do
+        labels[#labels + 1] = lbl
+        if not (lbl:match("^%d+$") or lbl:match("^0x[0-9a-f]+$")) then
+            all_numeric_like = false
+        end
+    end
+    if all_numeric_like then
+        local a, b, c, d = parse_canonical_ipv4(h)
+        if not a then
+            return true
+        end
+        return is_private_ipv4_octets(a, b, c, d)
+    end
+    return false
+end
+
+M.is_private_or_loopback_host = is_private_or_loopback_host
 
 function M.is_safe_https_url(url)
     if type(url) ~= "string" or url == "" then
@@ -160,7 +332,15 @@ function M.is_safe_https_url(url)
     if path:find("/%.%./", 1, false) or path:match("/%.%.$") then
         return false
     end
-    if host:find(":", 1, true) and not host:match("^[%w%.%-]+:%d+$") and not host:match("^%[[0-9a-fA-F:]+%]$") then
+    if host:sub(1, 1) == "[" then
+        if not host:match("^%[[0-9a-fA-F:%.]+%]$") and not host:match("^%[[0-9a-fA-F:%.]+%]:%d+$") then
+            return false
+        end
+    elseif host:find(":", 1, true) then
+        if not host:match("^[%w%.%-]+:%d+$") then
+            return false
+        end
+    elseif not host:match("^[%w%.%-]+$") then
         return false
     end
     if is_private_or_loopback_host(host) then
@@ -856,7 +1036,6 @@ function M.build_parallel_curl_config(items, opts)
         end
         lines[#lines + 1] = "silent"
         lines[#lines + 1] = "show-error"
-        lines[#lines + 1] = "location"
         if ipv4_only then
             lines[#lines + 1] = "ipv4"
         end
@@ -864,8 +1043,6 @@ function M.build_parallel_curl_config(items, opts)
             lines[#lines + 1] = "head"
         end
         lines[#lines + 1] = 'proto = "=https"'
-        lines[#lines + 1] = 'proto-redir = "=https"'
-        lines[#lines + 1] = "max-redirs = 3"
         lines[#lines + 1] = "connect-timeout = " .. tostring(connect_timeout)
         lines[#lines + 1] = "max-time = " .. tostring(max_time)
         if not head_only then
@@ -983,6 +1160,12 @@ function M.validate_probe_sample(parsed, payload_len, magic_bytes, limit, max_ti
         return nil
     end
     if parsed.ssl_verify ~= 0 then
+        return nil
+    end
+    if type(parsed.remote_ip) == "string" and parsed.remote_ip ~= "" and is_private_or_loopback_host(parsed.remote_ip) then
+        return nil
+    end
+    if type(parsed.url_effective) == "string" and parsed.url_effective ~= "" and not M.is_safe_https_url(parsed.url_effective) then
         return nil
     end
     if payload_len <= 0 or (limit and not allow_timeout and payload_len > limit) then

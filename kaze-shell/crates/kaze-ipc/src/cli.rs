@@ -269,15 +269,18 @@ pub fn build_cli_action<S: AsRef<str>>(argv: &[S]) -> CliAction {
         return CliAction::Help(render_help(&MSG_CMD, "kaze-shell msg"));
     }
     let spec = find_msg_command(command);
-    if let Some(spec) = spec.filter(|_| args.last().is_some_and(|arg| is_help(arg.as_ref()))) {
-        return CliAction::Help(render_help(spec, &format!("kaze-shell msg {command}")));
+    if args.last().is_some_and(|arg| is_help(arg.as_ref())) {
+        return match spec {
+            Some(spec) => CliAction::Help(render_help(spec, &format!("kaze-shell msg {command}"))),
+            None => CliAction::Error("error: unknown msg command (try: kaze-shell msg --help)"),
+        };
     }
     if let ("notification-show", [summary, _, ..]) = (command, args) {
         let body: Vec<_> = args[1..].iter().map(AsRef::as_ref).collect();
         let payload = json!({ "summary": summary.as_ref(), "body": body.join(" ") });
         return CliAction::Send(format!("{command} {payload}"));
     }
-    let quote = spec.is_some_and(|spec| !spec.flags.is_empty());
+    let quote = spec.is_some_and(|spec| !spec.flags.is_empty()) || command == "wallpaper-set";
     let mut line = command.to_owned();
     for arg in args {
         let arg = arg.as_ref();
@@ -297,7 +300,13 @@ pub fn run_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
             print!("{text}");
             0
         }
-        CliAction::Send(command) => IpcClient::send(&command),
+        CliAction::Send(command) => {
+            if command.contains("--geom-only") {
+                IpcClient::send_with_timeout(&command, std::time::Duration::from_secs(120))
+            } else {
+                IpcClient::send(&command)
+            }
+        }
         CliAction::Error(message) => {
             eprintln!("{message}");
             1
@@ -320,7 +329,7 @@ mod tests {
         );
         assert_eq!(
             render_args_spec(find_msg_command("plugins").expect("plugins")),
-            "<{list|enable|disable|update|source}> ..."
+            "<{list|enable|disable|reload|update|source}> ..."
         );
         assert_eq!(build_cli_action(&["kaze-shell", "msg", "theme-mode-set", "anything", "-h"]), CliAction::Help(
             "Usage: kaze-shell msg theme-mode-set <mode>\n\nArguments:\n  <mode>  one of: dark, light, auto\n\nOptions:\n  -h, --help  Show this help message\n".into()
@@ -442,9 +451,39 @@ mod tests {
             build_cli_action(&["kaze-shell", "msg", "clipboard-copy", "a b", "it's raw"]),
             CliAction::Send("clipboard-copy a b it's raw".into())
         );
-        assert_eq!(
+        assert!(matches!(
             build_cli_action(&["kaze-shell", "msg", "unknown", "--help"]),
-            CliAction::Send("unknown --help".into())
+            CliAction::Error(_)
+        ));
+    }
+
+    #[test]
+    fn quotes_wallpaper_set_arguments_with_spaces() {
+        assert_eq!(
+            build_cli_action(&["kaze-shell", "msg", "wallpaper-set", "/tmp/test.png"]),
+            CliAction::Send("wallpaper-set /tmp/test.png".into())
+        );
+        assert_eq!(
+            build_cli_action(&[
+                "kaze-shell",
+                "msg",
+                "wallpaper-set",
+                "/tmp/my walls/cool pic.png",
+            ]),
+            CliAction::Send("wallpaper-set '/tmp/my walls/cool pic.png'".into())
+        );
+        let CliAction::Send(line) = build_cli_action(&[
+            "kaze-shell",
+            "msg",
+            "wallpaper-set",
+            "DP-1",
+            "/tmp/my's walls/cool pic.png",
+        ]) else {
+            panic!("expected IPC command");
+        };
+        assert_eq!(
+            split_shell_words(&line).expect("shell words"),
+            ["wallpaper-set", "DP-1", "/tmp/my's walls/cool pic.png"]
         );
     }
 }

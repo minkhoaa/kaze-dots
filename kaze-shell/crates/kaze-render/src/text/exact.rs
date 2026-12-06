@@ -387,14 +387,32 @@ impl Default for ExactTextEngine {
 
 impl ExactTextEngine {
     pub fn new() -> Self {
+        let mut font_system = FontSystem::new();
+        super::configure_default_families(font_system.db_mut());
+        let mut system_font = SystemFont::read();
+        if !system_font.family.is_empty()
+            && !matches!(
+                system_font.family.as_str(),
+                "sans-serif" | "serif" | "monospace"
+            )
+            && font_system
+                .db()
+                .query(&cosmic_text::fontdb::Query {
+                    families: &[Family::Name(system_font.family.as_str())],
+                    ..Default::default()
+                })
+                .is_none()
+        {
+            system_font.family.clear();
+        }
         Self {
-            font_system: FontSystem::new(),
+            font_system,
             swash_cache: SwashCache::new(),
             swash_ops: 0,
             font_metrics: LruCache::new(FONT_METRICS_CACHE_CAP),
             measure_cache: LruCache::new(MEASURE_CACHE_CAP),
             raster_cache: LruCache::new(RASTER_CACHE_CAP),
-            system_font: SystemFont::read(),
+            system_font,
         }
     }
 
@@ -778,7 +796,21 @@ impl ExactTextEngine {
             "" | "sans-serif" => Family::SansSerif,
             "serif" => Family::Serif,
             "monospace" => Family::Monospace,
-            family => Family::Name(family),
+            family => {
+                let exists = self
+                    .font_system
+                    .db()
+                    .query(&cosmic_text::fontdb::Query {
+                        families: &[Family::Name(family)],
+                        ..Default::default()
+                    })
+                    .is_some();
+                if exists {
+                    Family::Name(family)
+                } else {
+                    Family::SansSerif
+                }
+            }
         };
         let attrs = Attrs::new()
             .family(family)
@@ -1078,5 +1110,31 @@ mod tests {
             .iter()
             .any(|k| k.text == "measure-40"));
         assert_eq!(engine.cache_lengths().0, 512);
+    }
+
+    #[test]
+    fn sans_serif_fallback_stays_proportional_across_weights() {
+        let mut engine = ExactTextEngine::new();
+        engine.system_font = SystemFont {
+            family: "MissingFontFamilyXYZ".to_owned(),
+            size_px: None,
+        };
+        for weight in [400_u16, 500, 600, 700] {
+            let spec = TextSpec {
+                text: "Thunar File Manager".to_owned(),
+                font_weight: weight,
+                ..TextSpec::default()
+            };
+            let buffer = engine.shape(&spec, Some(300.0));
+            let glyph = buffer
+                .layout_runs()
+                .flat_map(|run| run.glyphs.iter())
+                .next()
+                .expect("shaped glyph");
+            assert!(
+                !engine.font_system.is_monospace(glyph.font_id),
+                "weight {weight} resolved to monospace font"
+            );
+        }
     }
 }

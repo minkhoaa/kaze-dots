@@ -18,7 +18,7 @@ use kaze_ui::{
     ThemeStyle, UiRoot,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     os::fd::{AsRawFd, RawFd},
     os::unix::net::UnixStream,
     time::{Duration, Instant},
@@ -213,6 +213,10 @@ struct LockSurface {
     configured: bool,
     scene: Scene,
     buffers: Vec<BufferSlot>,
+    #[cfg(feature = "gpu-gles")]
+    egl_window: Option<crate::egl_surface::EglWindow>,
+    using_gpu: bool,
+    last_buffer_size: Option<(u32, u32)>,
     frame_callback: Option<WlCallback>,
     frame_pending: bool,
     frame_ready: bool,
@@ -223,10 +227,12 @@ struct LockState {
     surfaces: HashMap<u32, LockSurface>,
 }
 
+#[allow(clippy::mutable_key_type)]
 fn teardown_lock_surface(
     surface_ids_by_object: &mut HashMap<ObjectId, String>,
     pointer_focus: &mut Option<String>,
     keyboard_focus: &mut Option<String>,
+    #[cfg(feature = "gpu-gles")] egl: Option<&mut crate::egl_surface::EglRuntime>,
     surface: LockSurface,
 ) {
     surface_ids_by_object.remove(&surface.surface.id());
@@ -237,6 +243,12 @@ fn teardown_lock_surface(
         *keyboard_focus = None;
     }
     drop(surface.frame_callback);
+    #[cfg(feature = "gpu-gles")]
+    if let Some(win) = surface.egl_window {
+        if let Some(egl) = egl {
+            egl.destroy_window(win);
+        }
+    }
     for slot in surface.buffers {
         slot.buffer.destroy();
     }
@@ -253,6 +265,44 @@ struct BufferSlot {
     buffer: WlBuffer,
     storage: ShmSlot,
     in_use: bool,
+}
+
+fn prune_stale_buffers(buffers: &mut Vec<BufferSlot>, keep_size: Option<(u32, u32)>) {
+    buffers.retain(|slot| {
+        if slot.in_use {
+            return true;
+        }
+        if keep_size == Some((slot.storage.width, slot.storage.height)) {
+            return true;
+        }
+        slot.buffer.destroy();
+        false
+    });
+}
+
+fn compute_render_scale(
+    logical_w: u32,
+    logical_h: u32,
+    scene: &Scene,
+    use_fractional: bool,
+    fractional_scale_120: Option<u32>,
+    integer_scale: i32,
+) -> f32 {
+    let base_scale = if use_fractional {
+        fractional_scale_120.map_or(integer_scale.max(1) as f32, |s| s as f32 / 120.0)
+    } else {
+        integer_scale.max(1) as f32
+    };
+    let lw = logical_w.max(1);
+    let lh = logical_h.max(1);
+    let sw = scene.width.max(1);
+    let sh = scene.height.max(1);
+    if sw == lw && sh == lh {
+        return base_scale;
+    }
+    let sx = lw as f32 / sw as f32;
+    let sy = lh as f32 / sh as f32;
+    base_scale * sx.min(sy)
 }
 pub fn resolve_configure_size(
     width: u32,
@@ -442,6 +492,137 @@ impl ShortcutKeymap for XkbShortcutKeymap<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RenderBackendMode {
+    #[default]
+    Auto,
+    Shm,
+    Gpu,
+}
+
+impl RenderBackendMode {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "shm" | "software" | "cpu" => Self::Shm,
+            "gpu" | "gles" | "egl" => Self::Gpu,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Shm => "shm",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    pub fn from_env_override() -> Option<Self> {
+        let raw = std::env::var("KAZE_SHELL_RENDER_BACKEND").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(Self::parse(trimmed))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpuSurfaceFilter {
+    targets: Vec<String>,
+}
+
+impl Default for GpuSurfaceFilter {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl GpuSurfaceFilter {
+    pub fn from_env() -> Self {
+        match std::env::var("KAZE_SHELL_GPU_SURFACES") {
+            Ok(raw) if !raw.trim().is_empty() => Self::parse(&raw),
+            _ => Self {
+                targets: vec!["all".to_owned()],
+            },
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let targets = raw
+            .split(',')
+            .map(|item| item.trim().to_ascii_lowercase())
+            .filter(|item| !item.is_empty())
+            .collect();
+        Self { targets }
+    }
+
+    pub fn allows(&self, surface_id: &str) -> bool {
+        for target in &self.targets {
+            match target.as_str() {
+                "none" => return false,
+                "all" => return true,
+                "bar" if surface_id == "kaze-bar" || surface_id.starts_with("kaze-bar:") => {
+                    return true;
+                }
+                "panel" if surface_id == "kaze-panel" => return true,
+                "osd" if surface_id == "kaze-osd" || surface_id.starts_with("kaze-osd:") => {
+                    return true;
+                }
+                "toast" if surface_id == "kaze-toast" || surface_id.starts_with("kaze-toast-") => {
+                    return true;
+                }
+                "wallpaper"
+                    if surface_id == "kaze-wallpaper"
+                        || surface_id.starts_with("kaze-wallpaper:") =>
+                {
+                    return true;
+                }
+                "lock" | "lockscreen"
+                    if surface_id == "kaze-lockscreen"
+                        || surface_id.starts_with("kaze-lockscreen:") =>
+                {
+                    return true;
+                }
+                "dock" if surface_id == "kaze-dock" || surface_id.starts_with("kaze-dock:") => {
+                    return true;
+                }
+                "greeter"
+                    if surface_id == "kaze-greeter" || surface_id.starts_with("kaze-greeter:") =>
+                {
+                    return true;
+                }
+                "popup"
+                    if surface_id == "kaze-tray-menu"
+                        || surface_id.starts_with("kaze-tray-submenu-")
+                        || surface_id == "kaze-tooltip" =>
+                {
+                    return true;
+                }
+                "widgets" if surface_id == "kaze-desktop-widgets" => return true,
+                exact if exact == surface_id => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RenderTelemetry {
+    pub backend_mode: String,
+    pub gpu_active: bool,
+    pub gpu_renderer: String,
+    pub gpu_surfaces: Vec<String>,
+    pub shm_surfaces: Vec<String>,
+    pub gpu_swaps: u64,
+    pub shm_commits: u64,
+    pub gpu_fallbacks: u64,
+    pub last_fallback_reason: Option<String>,
+    pub last_frame_us: u64,
+    pub p95_frame_us: u64,
+}
+
 type BlurRect = (i32, i32, i32, i32, f32);
 type AppliedBlurKey = (Option<BlurRect>, u32, u32);
 
@@ -465,6 +646,9 @@ struct LiveSurface {
     entered_outputs: Vec<u32>,
     spec: SurfaceSpec,
     buffers: Vec<BufferSlot>,
+    #[cfg(feature = "gpu-gles")]
+    egl_window: Option<crate::egl_surface::EglWindow>,
+    using_gpu: bool,
     last_buffer_size: Option<(u32, u32)>,
     scene: Option<Scene>,
     rendered_empty: bool,
@@ -539,6 +723,63 @@ struct WaylandState {
     modifiers: Modifiers,
     caps_lock: bool,
     keyboard_layout: String,
+    #[cfg(feature = "gpu-gles")]
+    egl: Option<crate::egl_surface::EglRuntime>,
+    #[cfg(feature = "gpu-gles")]
+    egl_unavailable: bool,
+    #[cfg(feature = "gpu-gles")]
+    egl_init_allowed: bool,
+    #[cfg(feature = "gpu-gles")]
+    allow_software_gl: bool,
+    render_backend_mode: RenderBackendMode,
+    render_backend_env_override: Option<RenderBackendMode>,
+    gpu_surface_filter: GpuSurfaceFilter,
+    gpu_swaps: u64,
+    shm_commits: u64,
+    gpu_fallbacks: u64,
+    last_fallback_reason: Option<String>,
+    frame_samples_us: VecDeque<u64>,
+    last_frame_us: u64,
+    pending_redraws: Vec<String>,
+    pending_lock_redraws: Vec<u32>,
+}
+
+impl WaylandState {
+    fn effective_render_backend(&self) -> RenderBackendMode {
+        self.render_backend_env_override
+            .unwrap_or(self.render_backend_mode)
+    }
+
+    fn queue_redraw(&mut self, id: &str) {
+        if !self.pending_redraws.iter().any(|existing| existing == id) {
+            self.pending_redraws.push(id.to_owned());
+        }
+    }
+
+    fn queue_lock_redraw(&mut self, global_name: u32) {
+        if !self.pending_lock_redraws.contains(&global_name) {
+            self.pending_lock_redraws.push(global_name);
+        }
+    }
+
+    fn record_frame_time(&mut self, duration: Duration) {
+        let us = duration.as_micros().min(u128::from(u64::MAX)) as u64;
+        self.last_frame_us = us;
+        if self.frame_samples_us.len() >= 256 {
+            self.frame_samples_us.pop_front();
+        }
+        self.frame_samples_us.push_back(us);
+    }
+
+    fn p95_frame_us(&self) -> u64 {
+        if self.frame_samples_us.is_empty() {
+            return 0;
+        }
+        let mut sorted: Vec<u64> = self.frame_samples_us.iter().copied().collect();
+        sorted.sort_unstable();
+        let idx = ((sorted.len() * 95) / 100).min(sorted.len() - 1);
+        sorted[idx]
+    }
 }
 
 pub struct WaylandPresenter {
@@ -547,13 +788,52 @@ pub struct WaylandPresenter {
     state: WaylandState,
 }
 
+impl Drop for WaylandPresenter {
+    fn drop(&mut self) {
+        let ids: Vec<String> = self.state.surfaces.keys().cloned().collect();
+        for id in ids {
+            teardown_surface_tree(&mut self.state, &id);
+        }
+        if let Some(lock) = self.state.lock_state.take() {
+            for surface in lock.surfaces.into_values() {
+                teardown_lock_surface(
+                    &mut self.state.surface_ids_by_object,
+                    &mut self.state.pointer_focus,
+                    &mut self.state.keyboard_focus,
+                    #[cfg(feature = "gpu-gles")]
+                    self.state.egl.as_mut(),
+                    surface,
+                );
+            }
+            if lock.confirmed {
+                lock.lock.unlock_and_destroy();
+            } else {
+                lock.lock.destroy();
+            }
+        }
+        #[cfg(feature = "gpu-gles")]
+        if let Some(mut egl) = self.state.egl.take() {
+            egl.shutdown();
+        }
+    }
+}
+
 impl WaylandPresenter {
     pub fn connect() -> Result<Self, String> {
         let connection = Connection::connect_to_env().map_err(|error| error.to_string())?;
         let mut queue = connection.new_event_queue();
         let handle = queue.handle();
         let _registry = connection.display().get_registry(&handle, ());
-        let mut state = WaylandState::default();
+        let mut state = WaylandState {
+            #[cfg(feature = "gpu-gles")]
+            egl_init_allowed: true,
+            #[cfg(feature = "gpu-gles")]
+            allow_software_gl: std::env::var("KAZE_SHELL_ALLOW_SOFTWARE_GL")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            render_backend_env_override: RenderBackendMode::from_env_override(),
+            gpu_surface_filter: GpuSurfaceFilter::from_env(),
+            ..WaylandState::default()
+        };
         queue
             .roundtrip(&mut state)
             .map_err(|error| error.to_string())?;
@@ -574,7 +854,13 @@ impl WaylandPresenter {
         let queue = connection.new_event_queue();
         let handle = queue.handle();
         let _registry = connection.display().get_registry(&handle, ());
-        let state = WaylandState::default();
+        let state = WaylandState {
+            #[cfg(feature = "gpu-gles")]
+            egl_init_allowed: false,
+            render_backend_env_override: RenderBackendMode::from_env_override(),
+            gpu_surface_filter: GpuSurfaceFilter::from_env(),
+            ..WaylandState::default()
+        };
         let _ = connection.flush();
         Ok(Self {
             connection,
@@ -582,13 +868,144 @@ impl WaylandPresenter {
             state,
         })
     }
+    pub fn set_render_backend_config(&mut self, mode: RenderBackendMode) {
+        let prev = self.state.effective_render_backend();
+        self.state.render_backend_mode = mode;
+        let next = self.state.effective_render_backend();
+        if prev != next {
+            let ids: Vec<String> = self
+                .state
+                .surfaces
+                .iter()
+                .filter(|(id, live)| {
+                    live.configured && (live.using_gpu || self.state.gpu_surface_filter.allows(id))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                self.state.queue_redraw(&id);
+            }
+            let lock_globals: Vec<u32> = self
+                .state
+                .lock_state
+                .as_ref()
+                .map(|lock| {
+                    lock.surfaces
+                        .iter()
+                        .filter(|(_, live)| {
+                            live.configured
+                                && (live.using_gpu
+                                    || self.state.gpu_surface_filter.allows(&live.lock_id))
+                        })
+                        .map(|(&global_name, _)| global_name)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for global_name in lock_globals {
+                self.state.queue_lock_redraw(global_name);
+            }
+            self.flush_pending_redraws();
+            let _ = self.connection.flush();
+        }
+    }
+    pub fn prefers_gpu_transitions(&self) -> bool {
+        #[cfg(feature = "gpu-gles")]
+        {
+            self.state.egl_init_allowed
+                && !self.state.egl_unavailable
+                && self.state.effective_render_backend() != RenderBackendMode::Shm
+                && (self.state.gpu_surface_filter.allows("kaze-panel")
+                    || self.state.gpu_surface_filter.allows("kaze-osd")
+                    || self.state.gpu_surface_filter.allows("kaze-wallpaper"))
+        }
+        #[cfg(not(feature = "gpu-gles"))]
+        {
+            false
+        }
+    }
+    pub fn render_telemetry(&self) -> RenderTelemetry {
+        let mut gpu_surfaces = Vec::new();
+        let mut shm_surfaces = Vec::new();
+        for (id, live) in &self.state.surfaces {
+            if live.using_gpu {
+                gpu_surfaces.push(id.clone());
+            } else {
+                shm_surfaces.push(id.clone());
+            }
+        }
+        if let Some(lock) = &self.state.lock_state {
+            for live in lock.surfaces.values() {
+                if live.using_gpu {
+                    gpu_surfaces.push(live.lock_id.clone());
+                } else {
+                    shm_surfaces.push(live.lock_id.clone());
+                }
+            }
+        }
+        gpu_surfaces.sort();
+        shm_surfaces.sort();
+        #[cfg(feature = "gpu-gles")]
+        let (gpu_active, gpu_renderer) = match &self.state.egl {
+            Some(egl) => (true, egl.renderer_name().to_owned()),
+            None => (false, String::new()),
+        };
+        #[cfg(not(feature = "gpu-gles"))]
+        let (gpu_active, gpu_renderer) = (false, String::new());
+        RenderTelemetry {
+            backend_mode: self.state.effective_render_backend().as_str().to_owned(),
+            gpu_active,
+            gpu_renderer,
+            gpu_surfaces,
+            shm_surfaces,
+            gpu_swaps: self.state.gpu_swaps,
+            shm_commits: self.state.shm_commits,
+            gpu_fallbacks: self.state.gpu_fallbacks,
+            last_fallback_reason: self.state.last_fallback_reason.clone(),
+            last_frame_us: self.state.last_frame_us,
+            p95_frame_us: self.state.p95_frame_us(),
+        }
+    }
+    fn flush_pending_redraws(&mut self) {
+        let qh = self.queue.handle();
+        if !self.state.pending_redraws.is_empty() {
+            let ids = std::mem::take(&mut self.state.pending_redraws);
+            for id in ids {
+                let scene = self
+                    .state
+                    .surfaces
+                    .get(&id)
+                    .filter(|live| live.configured)
+                    .and_then(|live| live.scene.clone());
+                if let Some(scene) = scene {
+                    let _ = render_surface_with_damage_state(
+                        &self.connection,
+                        &mut self.state,
+                        &id,
+                        &scene,
+                        None,
+                        &qh,
+                    );
+                }
+            }
+        }
+        if !self.state.pending_lock_redraws.is_empty() {
+            let globals = std::mem::take(&mut self.state.pending_lock_redraws);
+            for global_name in globals {
+                let _ =
+                    render_lock_surface_state(&self.connection, &mut self.state, global_name, &qh);
+            }
+        }
+    }
     pub fn wayland_fd(&self) -> RawFd {
         self.connection.backend().poll_fd().as_raw_fd()
     }
     pub fn dispatch_pending(&mut self) -> Result<usize, String> {
-        self.queue
+        let dispatched = self
+            .queue
             .dispatch_pending(&mut self.state)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.flush_pending_redraws();
+        Ok(dispatched)
     }
     pub fn read_and_dispatch(&mut self) -> Result<usize, String> {
         let _ = self.connection.flush();
@@ -599,6 +1016,7 @@ impl WaylandPresenter {
             .queue
             .dispatch_pending(&mut self.state)
             .map_err(|error| error.to_string())?;
+        self.flush_pending_redraws();
         let _ = self.connection.flush();
         Ok(dispatched)
     }
@@ -1111,6 +1529,47 @@ impl WaylandPresenter {
             let _ = self.connection.flush();
         }
     }
+    pub fn prepare_surface_blur_rect(
+        &mut self,
+        id: &str,
+        blur: Option<(i32, i32, i32, i32, f32)>,
+        commit_if_changed: bool,
+    ) {
+        let Some(live) = self.state.surfaces.get_mut(id) else {
+            return;
+        };
+        let Some(rect) = blur else {
+            let had_effect = live.background_effect.is_some();
+            live.blur_enabled = false;
+            live.blur_rect = None;
+            live.blur_applied = None;
+            if let Some(effect) = live.background_effect.take() {
+                effect.set_blur_region(None);
+                effect.destroy();
+            }
+            if had_effect && commit_if_changed {
+                live.surface.commit();
+                let _ = self.connection.flush();
+            }
+            return;
+        };
+        live.blur_enabled = true;
+        live.blur_rect = Some(rect);
+        if !self.state.supports_blur {
+            return;
+        }
+        let (Some(manager), Some(compositor)) = (
+            self.state.background_effect_manager.as_ref(),
+            self.state.compositor.as_ref(),
+        ) else {
+            return;
+        };
+        let qh = self.queue.handle();
+        if apply_surface_blur_region(live, manager, compositor, &qh) && commit_if_changed {
+            live.surface.commit();
+            let _ = self.connection.flush();
+        }
+    }
     pub fn set_text_input_state(
         &mut self,
         enabled: bool,
@@ -1257,6 +1716,7 @@ impl WaylandPresenter {
                 || (spec.height > 0 && spec.height != surface.configured_height)
                 || (spec.width == 0 && stretch_w_changed)
                 || (spec.height == 0 && stretch_h_changed);
+            let surface_id = spec.id.clone();
             surface.spec = spec;
             surface.scene = Some(scene.clone());
             if !surface.configured {
@@ -1268,12 +1728,14 @@ impl WaylandPresenter {
                 surface.pending_configure = true;
                 surface.surface.commit();
             } else if !surface.pending_configure {
-                render_surface_with_damage(
-                    &self.state.shm,
-                    surface,
+                let qh = self.queue.handle();
+                render_surface_with_damage_state(
+                    &self.connection,
+                    &mut self.state,
+                    &surface_id,
                     scene,
                     damage,
-                    &self.queue.handle(),
+                    &qh,
                 )?;
             }
             self.connection.flush().map_err(|error| error.to_string())?;
@@ -1389,6 +1851,9 @@ impl WaylandPresenter {
                 entered_outputs: output_id.into_iter().collect(),
                 spec,
                 buffers: Vec::new(),
+                #[cfg(feature = "gpu-gles")]
+                egl_window: None,
+                using_gpu: false,
                 last_buffer_size: None,
                 scene: Some(scene.clone()),
                 rendered_empty: false,
@@ -1454,14 +1919,24 @@ impl WaylandPresenter {
                     }
                 }
                 if !need_recreate {
+                    let popup_id = spec.id.clone();
                     live.spec.width = spec.size.0;
                     live.spec.height = spec.size.1;
                     live.scene = Some(scene.clone());
-                    if live.configured && !size_changed {
-                        render_surface_with_damage(&self.state.shm, live, scene, None, &qh)?;
-                    } else if size_changed {
+                    let should_render = live.configured && !size_changed;
+                    if size_changed && !should_render {
                         live.pending_configure = true;
                         live.surface.commit();
+                    }
+                    if should_render {
+                        render_surface_with_damage_state(
+                            &self.connection,
+                            &mut self.state,
+                            &popup_id,
+                            scene,
+                            None,
+                            &qh,
+                        )?;
                     }
                     self.connection.flush().map_err(|error| error.to_string())?;
                     return Ok(());
@@ -1605,6 +2080,9 @@ impl WaylandPresenter {
                 entered_outputs: parent_output_id.into_iter().collect(),
                 spec: synthetic_spec,
                 buffers: Vec::new(),
+                #[cfg(feature = "gpu-gles")]
+                egl_window: None,
+                using_gpu: false,
                 last_buffer_size: None,
                 scene: Some(scene.clone()),
                 rendered_empty: false,
@@ -1765,6 +2243,10 @@ impl WaylandPresenter {
                     configured: false,
                     scene: scene.clone(),
                     buffers: Vec::new(),
+                    #[cfg(feature = "gpu-gles")]
+                    egl_window: None,
+                    using_gpu: false,
+                    last_buffer_size: None,
                     frame_callback: None,
                     frame_pending: false,
                     frame_ready: false,
@@ -1779,6 +2261,7 @@ impl WaylandPresenter {
         self.queue
             .roundtrip(&mut self.state)
             .map_err(|error| error.to_string())?;
+        self.flush_pending_redraws();
         self.connection.flush().map_err(|error| error.to_string())?;
         Ok(self.state.lock_state.is_some())
     }
@@ -1814,13 +2297,18 @@ impl WaylandPresenter {
             .lock_state
             .as_mut()
             .ok_or_else(|| "session is not locked".to_owned())?;
-        for (global_name, surface) in &mut lock.surfaces {
-            if output_name.is_empty() || target_globals.contains(global_name) {
+        let mut to_render = Vec::new();
+        for (&global_name, surface) in &mut lock.surfaces {
+            if output_name.is_empty() || target_globals.contains(&global_name) {
                 surface.scene = scene.clone();
                 if surface.configured {
-                    render_lock_surface(&self.state.shm, surface, scene, &self.queue.handle())?;
+                    to_render.push(global_name);
                 }
             }
+        }
+        let qh = self.queue.handle();
+        for global_name in to_render {
+            render_lock_surface_state(&self.connection, &mut self.state, global_name, &qh)?;
         }
         self.connection.flush().map_err(|error| error.to_string())
     }
@@ -1885,6 +2373,10 @@ impl WaylandPresenter {
                     configured: false,
                     scene,
                     buffers: Vec::new(),
+                    #[cfg(feature = "gpu-gles")]
+                    egl_window: None,
+                    using_gpu: false,
+                    last_buffer_size: None,
                     frame_callback: None,
                     frame_pending: false,
                     frame_ready: false,
@@ -1909,6 +2401,8 @@ impl WaylandPresenter {
                     &mut self.state.surface_ids_by_object,
                     &mut self.state.pointer_focus,
                     &mut self.state.keyboard_focus,
+                    #[cfg(feature = "gpu-gles")]
+                    self.state.egl.as_mut(),
                     surface,
                 );
             }
@@ -2049,6 +2543,12 @@ fn teardown_live_surface(state: &mut WaylandState, id: &str, surface: LiveSurfac
         state.ime_surface = None;
     }
     drop(surface.frame_callback);
+    #[cfg(feature = "gpu-gles")]
+    if let Some(win) = surface.egl_window {
+        if let Some(egl) = state.egl.as_mut() {
+            egl.destroy_window(win);
+        }
+    }
     for slot in surface.buffers {
         slot.buffer.destroy();
     }
@@ -2243,41 +2743,264 @@ fn scene_is_empty(scene: &Scene) -> bool {
     scene.commands.is_empty() && scene.paint_scene.is_none() && scene.transition.is_none()
 }
 
-fn render_surface(
-    shm: &Option<WlShm>,
-    live: &mut LiveSurface,
-    scene: &Scene,
-    queue: &QueueHandle<WaylandState>,
-) -> Result<(), String> {
-    render_surface_with_damage(shm, live, scene, None, queue)
+pub(crate) fn surface_eligible_for_gpu(logical_w: u32, logical_h: u32, empty_scene: bool) -> bool {
+    !empty_scene && (logical_w > 32 || logical_h > 32)
 }
 
-fn render_surface_with_damage(
-    shm: &Option<WlShm>,
-    live: &mut LiveSurface,
+#[cfg(feature = "gpu-gles")]
+fn handle_fatal_egl_error(
+    state: &mut WaylandState,
+    mut egl: crate::egl_surface::EglRuntime,
+    skip_surface_id: Option<&str>,
+    skip_lock_global: Option<u32>,
+) {
+    let mut other_gpu_ids = Vec::new();
+    for (other_id, surf) in &mut state.surfaces {
+        if let Some(win) = surf.egl_window.take() {
+            egl.destroy_window(win);
+            surf.using_gpu = false;
+            if skip_surface_id != Some(other_id.as_str()) && surf.configured {
+                other_gpu_ids.push(other_id.clone());
+            }
+        }
+    }
+    let mut other_lock_globals = Vec::new();
+    if let Some(lock) = state.lock_state.as_mut() {
+        for (&global_name, surf) in &mut lock.surfaces {
+            if let Some(win) = surf.egl_window.take() {
+                egl.destroy_window(win);
+                surf.using_gpu = false;
+                if skip_lock_global != Some(global_name) && surf.configured {
+                    other_lock_globals.push(global_name);
+                }
+            }
+        }
+    }
+    egl.shutdown();
+    state.egl_unavailable = true;
+    for other_id in other_gpu_ids {
+        state.queue_redraw(&other_id);
+    }
+    for global_name in other_lock_globals {
+        state.queue_lock_redraw(global_name);
+    }
+}
+
+fn render_surface_with_damage_state(
+    #[allow(unused_variables)] connection: &Connection,
+    state: &mut WaylandState,
+    id: &str,
     scene: &Scene,
     damage: Option<(i32, i32, i32, i32)>,
     queue: &QueueHandle<WaylandState>,
 ) -> Result<(), String> {
-    let logical_w = live.configured_width.max(1);
-    let logical_h = live.configured_height.max(1);
-    let empty_scene = scene_is_empty(scene);
-    let (width, height, use_viewport_1x1, use_fractional) =
-        if empty_scene && live.viewport.is_some() {
-            (1u32, 1u32, true, false)
-        } else if let (Some(scale_120), Some(_)) = (live.fractional_scale_120, &live.viewport) {
-            let bw = ((logical_w as u64 * scale_120 as u64 + 60) / 120).max(1) as u32;
-            let bh = ((logical_h as u64 * scale_120 as u64 + 60) / 120).max(1) as u32;
-            (bw, bh, false, true)
-        } else {
-            let (bw, bh) = scaled_buffer_size(logical_w, logical_h, live.scale)
-                .ok_or_else(|| "scaled buffer dimensions overflow".to_owned())?;
-            (bw, bh, false, false)
+    let (
+        logical_w,
+        logical_h,
+        width,
+        height,
+        use_viewport_1x1,
+        use_fractional,
+        empty_scene,
+        size_changed,
+    ) = {
+        let Some(live) = state.surfaces.get(id) else {
+            return Ok(());
         };
-    let size_changed = live.last_buffer_size != Some((width, height));
-    let shm = shm
+        let logical_w = live.configured_width.max(1);
+        let logical_h = live.configured_height.max(1);
+        let empty_scene = scene_is_empty(scene);
+        let (width, height, use_viewport_1x1, use_fractional) =
+            if empty_scene && live.viewport.is_some() {
+                (1u32, 1u32, true, false)
+            } else if let (Some(scale_120), Some(_)) = (live.fractional_scale_120, &live.viewport) {
+                let bw = ((logical_w as u64 * scale_120 as u64 + 60) / 120).max(1) as u32;
+                let bh = ((logical_h as u64 * scale_120 as u64 + 60) / 120).max(1) as u32;
+                (bw, bh, false, true)
+            } else {
+                let (bw, bh) = scaled_buffer_size(logical_w, logical_h, live.scale)
+                    .ok_or_else(|| "scaled buffer dimensions overflow".to_owned())?;
+                (bw, bh, false, false)
+            };
+        let size_changed = live.last_buffer_size != Some((width, height));
+        (
+            logical_w,
+            logical_h,
+            width,
+            height,
+            use_viewport_1x1,
+            use_fractional,
+            empty_scene,
+            size_changed,
+        )
+    };
+
+    #[cfg(feature = "gpu-gles")]
+    {
+        let effective_mode = state.effective_render_backend();
+        let wants_gpu = surface_eligible_for_gpu(logical_w, logical_h, empty_scene)
+            && state.egl_init_allowed
+            && !state.egl_unavailable
+            && effective_mode != RenderBackendMode::Shm
+            && state.gpu_surface_filter.allows(id);
+        if wants_gpu {
+            if state.egl.is_none() {
+                let display_ptr = connection
+                    .backend()
+                    .display_ptr()
+                    .cast::<std::ffi::c_void>();
+                match unsafe {
+                    crate::egl_surface::EglRuntime::init(display_ptr, state.allow_software_gl)
+                } {
+                    Ok(runtime) => {
+                        state.egl = Some(runtime);
+                    }
+                    Err(reason) => {
+                        state.egl_unavailable = true;
+                        state.gpu_fallbacks = state.gpu_fallbacks.saturating_add(1);
+                        state.last_fallback_reason = Some(reason);
+                    }
+                }
+            }
+            if let Some(mut egl) = state.egl.take() {
+                let t0 = Instant::now();
+                let gpu_result: Result<(), crate::egl_surface::EglCallError> = (|| {
+                    let Some(live) = state.surfaces.get_mut(id) else {
+                        return Ok(());
+                    };
+                    if live.egl_window.is_none() {
+                        let surf_ptr = live.surface.id().as_ptr().cast::<std::ffi::c_void>();
+                        let win = unsafe { egl.create_window(surf_ptr, width, height) }?;
+                        live.egl_window = Some(win);
+                    }
+                    let Some(win) = live.egl_window.as_mut() else {
+                        return Err(crate::egl_surface::EglCallError::Surface(
+                            "missing EGL window".to_owned(),
+                        ));
+                    };
+                    egl.resize_window(win, width, height);
+                    if use_fractional {
+                        live.surface.set_buffer_scale(1);
+                        if let Some(vp) = &live.viewport {
+                            vp.set_destination(logical_w as i32, logical_h as i32);
+                        }
+                    } else {
+                        live.surface.set_buffer_scale(live.scale.max(1));
+                        if let Some(vp) = &live.viewport {
+                            vp.set_destination(-1, -1);
+                        }
+                    }
+                    let render_scale = compute_render_scale(
+                        logical_w,
+                        logical_h,
+                        scene,
+                        use_fractional,
+                        live.fractional_scale_120,
+                        live.scale,
+                    );
+                    egl.render_scene(win, scene, render_scale)?;
+                    if live.wants_frame && !live.frame_pending {
+                        let cb = live.surface.frame(queue, live.surface.id());
+                        live.frame_callback = Some(cb);
+                        live.frame_pending = true;
+                    }
+                    let buf_damage = if size_changed || live.rendered_empty {
+                        None
+                    } else {
+                        damage.and_then(|dmg| {
+                            compute_buffer_damage_rect(dmg, (logical_w, logical_h), (width, height))
+                        })
+                    };
+                    egl.swap_buffers(win, buf_damage)?;
+                    live.using_gpu = true;
+                    live.rendered_empty = false;
+                    live.last_buffer_size = Some((width, height));
+                    prune_stale_buffers(&mut live.buffers, None);
+                    Ok(())
+                })();
+                match gpu_result {
+                    Ok(()) => {
+                        state.egl = Some(egl);
+                        state.gpu_swaps = state.gpu_swaps.saturating_add(1);
+                        state.record_frame_time(t0.elapsed());
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        state.gpu_fallbacks = state.gpu_fallbacks.saturating_add(1);
+                        state.last_fallback_reason = Some(err.to_string());
+                        if err.is_fatal() {
+                            handle_fatal_egl_error(state, egl, Some(id), None);
+                        } else {
+                            if let Some(live) = state.surfaces.get_mut(id) {
+                                if let Some(win) = live.egl_window.take() {
+                                    egl.destroy_window(win);
+                                }
+                                live.using_gpu = false;
+                            }
+                            state.egl = Some(egl);
+                        }
+                    }
+                }
+            }
+        } else if let Some(live) = state.surfaces.get_mut(id) {
+            if let Some(win) = live.egl_window.take() {
+                if let Some(egl) = state.egl.as_mut() {
+                    egl.destroy_window(win);
+                }
+                live.using_gpu = false;
+            }
+        }
+    }
+
+    let shm = state
+        .shm
         .as_ref()
-        .ok_or_else(|| "wl_shm unavailable".to_owned())?;
+        .ok_or_else(|| "wl_shm unavailable".to_owned())?
+        .clone();
+    let Some(live) = state.surfaces.get_mut(id) else {
+        return Ok(());
+    };
+    let t0 = Instant::now();
+    let res = render_surface_shm(
+        &shm,
+        live,
+        scene,
+        damage,
+        queue,
+        logical_w,
+        logical_h,
+        width,
+        height,
+        use_viewport_1x1,
+        use_fractional,
+        empty_scene,
+        size_changed,
+    );
+    if res.is_ok() {
+        live.using_gpu = false;
+        state.shm_commits = state.shm_commits.saturating_add(1);
+        state.record_frame_time(t0.elapsed());
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_surface_shm(
+    shm: &WlShm,
+    live: &mut LiveSurface,
+    scene: &Scene,
+    damage: Option<(i32, i32, i32, i32)>,
+    queue: &QueueHandle<WaylandState>,
+    logical_w: u32,
+    logical_h: u32,
+    width: u32,
+    height: u32,
+    use_viewport_1x1: bool,
+    use_fractional: bool,
+    empty_scene: bool,
+    size_changed: bool,
+) -> Result<(), String> {
+    prune_stale_buffers(&mut live.buffers, Some((width, height)));
     let index = if let Some(index) = live.buffers.iter().position(|slot| {
         !slot.in_use && slot.storage.width == width && slot.storage.height == height
     }) {
@@ -2309,6 +3032,14 @@ fn render_surface_with_damage(
         });
         live.buffers.len() - 1
     };
+    let render_scale = compute_render_scale(
+        logical_w,
+        logical_h,
+        scene,
+        use_fractional,
+        live.fractional_scale_120,
+        live.scale,
+    );
     let slot = &mut live.buffers[index];
     if use_viewport_1x1 {
         slot.storage.clear_transparent();
@@ -2329,7 +3060,7 @@ fn render_surface_with_damage(
             }
         }
         slot.storage
-            .render_fitted(scene, width as f32 / scene.width.max(1) as f32)
+            .render_fitted(scene, render_scale)
             .map_err(|error| error.to_string())?;
     }
     slot.in_use = true;
@@ -2353,6 +3084,182 @@ fn render_surface_with_damage(
     }
     live.surface.commit();
     Ok(())
+}
+
+fn render_lock_surface_state(
+    #[allow(unused_variables)] connection: &Connection,
+    state: &mut WaylandState,
+    global_name: u32,
+    queue: &QueueHandle<WaylandState>,
+) -> Result<(), String> {
+    let (lock_id, logical_w, logical_h, width, height, use_fractional, scene, empty_scene) = {
+        let Some(live) = state
+            .lock_state
+            .as_ref()
+            .and_then(|lock| lock.surfaces.get(&global_name))
+            .filter(|live| live.configured)
+        else {
+            return Ok(());
+        };
+        let logical_w = live.width.max(1);
+        let logical_h = live.height.max(1);
+        let (width, height, use_fractional) =
+            if let (Some(scale_120), Some(_)) = (live.fractional_scale_120, &live.viewport) {
+                let bw = ((logical_w as u64 * scale_120 as u64 + 60) / 120).max(1) as u32;
+                let bh = ((logical_h as u64 * scale_120 as u64 + 60) / 120).max(1) as u32;
+                (bw, bh, true)
+            } else {
+                let scale = live.scale.max(1);
+                let (bw, bh) = scaled_buffer_size(logical_w, logical_h, scale)
+                    .ok_or_else(|| "scaled lock buffer dimensions overflow".to_owned())?;
+                (bw, bh, false)
+            };
+        let scene = live.scene.clone();
+        let empty_scene = scene_is_empty(&scene);
+        (
+            live.lock_id.clone(),
+            logical_w,
+            logical_h,
+            width,
+            height,
+            use_fractional,
+            scene,
+            empty_scene,
+        )
+    };
+
+    #[cfg(feature = "gpu-gles")]
+    {
+        let effective_mode = state.effective_render_backend();
+        let wants_gpu = surface_eligible_for_gpu(logical_w, logical_h, empty_scene)
+            && state.egl_init_allowed
+            && !state.egl_unavailable
+            && effective_mode != RenderBackendMode::Shm
+            && state.gpu_surface_filter.allows(&lock_id);
+        if wants_gpu {
+            if state.egl.is_none() {
+                let display_ptr = connection
+                    .backend()
+                    .display_ptr()
+                    .cast::<std::ffi::c_void>();
+                match unsafe {
+                    crate::egl_surface::EglRuntime::init(display_ptr, state.allow_software_gl)
+                } {
+                    Ok(runtime) => {
+                        state.egl = Some(runtime);
+                    }
+                    Err(reason) => {
+                        state.egl_unavailable = true;
+                        state.gpu_fallbacks = state.gpu_fallbacks.saturating_add(1);
+                        state.last_fallback_reason = Some(reason);
+                    }
+                }
+            }
+            if let Some(mut egl) = state.egl.take() {
+                let t0 = Instant::now();
+                let gpu_result: Result<(), crate::egl_surface::EglCallError> = (|| {
+                    let Some(live) = state
+                        .lock_state
+                        .as_mut()
+                        .and_then(|lock| lock.surfaces.get_mut(&global_name))
+                    else {
+                        return Ok(());
+                    };
+                    if live.egl_window.is_none() {
+                        let surf_ptr = live.surface.id().as_ptr().cast::<std::ffi::c_void>();
+                        let win = unsafe { egl.create_window(surf_ptr, width, height) }?;
+                        live.egl_window = Some(win);
+                    }
+                    let Some(win) = live.egl_window.as_mut() else {
+                        return Err(crate::egl_surface::EglCallError::Surface(
+                            "missing EGL window".to_owned(),
+                        ));
+                    };
+                    egl.resize_window(win, width, height);
+                    if use_fractional {
+                        live.surface.set_buffer_scale(1);
+                        if let Some(vp) = &live.viewport {
+                            vp.set_destination(logical_w as i32, logical_h as i32);
+                        }
+                    } else {
+                        live.surface.set_buffer_scale(live.scale.max(1));
+                        if let Some(vp) = &live.viewport {
+                            vp.set_destination(-1, -1);
+                        }
+                    }
+                    let render_scale = compute_render_scale(
+                        logical_w,
+                        logical_h,
+                        &scene,
+                        use_fractional,
+                        live.fractional_scale_120,
+                        live.scale,
+                    );
+                    egl.render_scene(win, &scene, render_scale)?;
+                    egl.swap_buffers(win, None)?;
+                    live.using_gpu = true;
+                    live.last_buffer_size = Some((width, height));
+                    prune_stale_buffers(&mut live.buffers, None);
+                    Ok(())
+                })();
+                match gpu_result {
+                    Ok(()) => {
+                        state.egl = Some(egl);
+                        state.gpu_swaps = state.gpu_swaps.saturating_add(1);
+                        state.record_frame_time(t0.elapsed());
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        state.gpu_fallbacks = state.gpu_fallbacks.saturating_add(1);
+                        state.last_fallback_reason = Some(err.to_string());
+                        if err.is_fatal() {
+                            handle_fatal_egl_error(state, egl, None, Some(global_name));
+                        } else {
+                            if let Some(live) = state
+                                .lock_state
+                                .as_mut()
+                                .and_then(|lock| lock.surfaces.get_mut(&global_name))
+                            {
+                                if let Some(win) = live.egl_window.take() {
+                                    egl.destroy_window(win);
+                                }
+                                live.using_gpu = false;
+                            }
+                            state.egl = Some(egl);
+                        }
+                    }
+                }
+            }
+        } else if let Some(live) = state
+            .lock_state
+            .as_mut()
+            .and_then(|lock| lock.surfaces.get_mut(&global_name))
+        {
+            if let Some(win) = live.egl_window.take() {
+                if let Some(egl) = state.egl.as_mut() {
+                    egl.destroy_window(win);
+                }
+                live.using_gpu = false;
+            }
+        }
+    }
+
+    let shm = state.shm.clone();
+    let Some(live) = state
+        .lock_state
+        .as_mut()
+        .and_then(|lock| lock.surfaces.get_mut(&global_name))
+    else {
+        return Ok(());
+    };
+    let t0 = Instant::now();
+    let res = render_lock_surface(&shm, live, &scene, queue);
+    if res.is_ok() {
+        live.using_gpu = false;
+        state.shm_commits = state.shm_commits.saturating_add(1);
+        state.record_frame_time(t0.elapsed());
+    }
+    res
 }
 
 fn render_lock_surface(
@@ -2388,6 +3295,7 @@ fn render_lock_surface(
     let shm = shm
         .as_ref()
         .ok_or_else(|| "wl_shm unavailable".to_owned())?;
+    prune_stale_buffers(&mut live.buffers, Some((width, height)));
     let index = if let Some(index) = live.buffers.iter().position(|slot| {
         !slot.in_use && slot.storage.width == width && slot.storage.height == height
     }) {
@@ -2419,11 +3327,20 @@ fn render_lock_surface(
         });
         live.buffers.len() - 1
     };
+    let render_scale = compute_render_scale(
+        logical_w,
+        logical_h,
+        scene,
+        use_fractional,
+        live.fractional_scale_120,
+        live.scale,
+    );
     let slot = &mut live.buffers[index];
     slot.storage
-        .render_fitted(scene, width as f32 / scene.width.max(1) as f32)
+        .render_fitted(scene, render_scale)
         .map_err(|error| error.to_string())?;
     slot.in_use = true;
+    live.last_buffer_size = Some((width, height));
     live.surface.attach(Some(&slot.buffer), 0, 0);
     live.surface
         .damage_buffer(0, 0, width as i32, height as i32);
@@ -2501,6 +3418,8 @@ impl Dispatch<ExtSessionLockV1, ()> for WaylandState {
                             &mut state.surface_ids_by_object,
                             &mut state.pointer_focus,
                             &mut state.keyboard_focus,
+                            #[cfg(feature = "gpu-gles")]
+                            state.egl.as_mut(),
                             surface,
                         );
                     }
@@ -2523,7 +3442,7 @@ impl Dispatch<ExtSessionLockSurfaceV1, u32> for WaylandState {
         event: ext_session_lock_surface_v1::Event,
         global_name: &u32,
         _: &Connection,
-        queue: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
         if let ext_session_lock_surface_v1::Event::Configure {
             serial,
@@ -2532,6 +3451,7 @@ impl Dispatch<ExtSessionLockSurfaceV1, u32> for WaylandState {
         } = event
         {
             surface.ack_configure(serial);
+            let mut should_redraw = false;
             if let Some(lock) = &mut state.lock_state {
                 if let Some(live) = lock.surfaces.get_mut(global_name) {
                     let next_w = width.max(1);
@@ -2546,9 +3466,11 @@ impl Dispatch<ExtSessionLockSurfaceV1, u32> for WaylandState {
                     live.width = next_w;
                     live.height = next_h;
                     live.configured = true;
-                    let scene = live.scene.clone();
-                    let _ = render_lock_surface(&state.shm, live, &scene, queue);
+                    should_redraw = true;
                 }
+            }
+            if should_redraw {
+                state.queue_lock_redraw(*global_name);
             }
         }
     }
@@ -2592,6 +3514,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         &mut state.surface_ids_by_object,
                         &mut state.pointer_focus,
                         &mut state.keyboard_focus,
+                        #[cfg(feature = "gpu-gles")]
+                        state.egl.as_mut(),
                         surface,
                     );
                 }
@@ -2750,18 +3674,20 @@ impl Dispatch<WlOutput, ()> for WaylandState {
                     info.info.scale = next_scale;
                     info.sync_effective_size();
                     state.outputs_changed = true;
-                    for live in state.surfaces.values_mut() {
+                    let mut redraw_ids = Vec::new();
+                    for (sid, live) in &mut state.surfaces {
                         if live.output_id == Some(oid) {
                             live.scale = next_scale;
                             if live.fractional_scale_120.is_none() {
                                 live.surface.set_buffer_scale(live.scale);
-                                if live.configured {
-                                    if let Some(scene) = live.scene.clone() {
-                                        let _ = render_surface(&state.shm, live, &scene, queue);
-                                    }
+                                if live.configured && live.scene.is_some() {
+                                    redraw_ids.push(sid.clone());
                                 }
                             }
                         }
+                    }
+                    for sid in redraw_ids {
+                        state.queue_redraw(&sid);
                     }
                     if let Some(lock) = state.lock_state.as_mut() {
                         for live in lock.surfaces.values_mut() {
@@ -3346,13 +4272,17 @@ impl Dispatch<ZwlrLayerSurfaceV1, String> for WaylandState {
                     live.configured = true;
                     live.pending_configure = false;
                     live.pending_property_commit = false;
+                    let mut should_redraw = false;
                     if supports_blur && live.blur_enabled {
                         if let (Some(mgr), Some(comp)) = (bg_mgr, compositor) {
                             apply_surface_blur_region(live, mgr, comp, queue);
                         }
                     }
-                    if let Some(scene) = live.scene.clone() {
-                        let _ = render_surface(&state.shm, live, &scene, queue);
+                    if live.scene.is_some() {
+                        should_redraw = true;
+                    }
+                    if should_redraw {
+                        state.queue_redraw(id);
                     }
                 }
             }
@@ -3434,8 +4364,9 @@ impl Dispatch<XdgSurface, String> for WaylandState {
                         apply_surface_blur_region(live, mgr, comp, queue);
                     }
                 }
-                if let Some(scene) = live.scene.clone() {
-                    let _ = render_surface(&state.shm, live, &scene, queue);
+                let should_redraw = live.scene.is_some();
+                if should_redraw {
+                    state.queue_redraw(id);
                 }
             }
         }
@@ -3530,7 +4461,9 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
                         .find(|slot| slot.buffer.id() == buffer.id())
                     {
                         slot.in_use = false;
-                        break;
+                        let keep = (!live.using_gpu).then_some(live.last_buffer_size).flatten();
+                        prune_stale_buffers(&mut live.buffers, keep);
+                        return;
                     }
                 }
             }
@@ -3541,6 +4474,8 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
                     .find(|slot| slot.buffer.id() == buffer.id())
                 {
                     slot.in_use = false;
+                    let keep = (!live.using_gpu).then_some(live.last_buffer_size).flatten();
+                    prune_stale_buffers(&mut live.buffers, keep);
                     break;
                 }
             }
@@ -3549,7 +4484,11 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
 }
 #[cfg(test)]
 mod unit_tests {
-    use super::{apply_lock_transition, output_index_by_name, LockTransition, OutputInfo};
+    use super::{
+        apply_lock_transition, compute_render_scale, output_index_by_name, LockTransition,
+        OutputInfo,
+    };
+    use kaze_render::Scene;
 
     #[test]
     fn lock_state_transitions_confirm_and_finish() {
@@ -3579,6 +4518,20 @@ mod unit_tests {
         ];
         assert_eq!(output_index_by_name(&outputs, "two"), Some(1));
         assert_eq!(output_index_by_name(&outputs, "missing"), None);
+    }
+
+    #[test]
+    fn compute_render_scale_is_isotropic_under_fractional_scaling() {
+        let vertical_bar = Scene::new(38, 1080);
+        let scale = compute_render_scale(38, 1080, &vertical_bar, true, Some(150), 2);
+        assert!((scale - 1.25).abs() < 1e-6);
+
+        let integer = compute_render_scale(38, 1080, &vertical_bar, false, Some(150), 2);
+        assert!((integer - 2.0).abs() < 1e-6);
+
+        let mismatched = Scene::new(192, 108);
+        let fitted = compute_render_scale(108, 192, &mismatched, false, None, 1);
+        assert!((fitted - (108.0 / 192.0)).abs() < 1e-6);
     }
 }
 
@@ -3627,32 +4580,39 @@ impl Dispatch<WpFractionalScaleV1, String> for WaylandState {
         event: wp_fractional_scale_v1::Event,
         id: &String,
         _: &Connection,
-        queue: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             let next = scale.max(1);
             if let Some(live) = state.surfaces.get_mut(id) {
+                let mut should_redraw = false;
                 if live.fractional_scale_120 != Some(next) {
                     live.fractional_scale_120 = Some(next);
-                    if live.configured {
-                        if let Some(scene) = live.scene.clone() {
-                            let _ = render_surface(&state.shm, live, &scene, queue);
-                        }
+                    if live.configured && live.scene.is_some() {
+                        should_redraw = true;
                     }
+                }
+                if should_redraw {
+                    state.queue_redraw(id);
                 }
                 return;
             }
             if id.starts_with("kaze-lockscreen") {
+                let mut redraw_global = None;
                 if let Some(lock) = state.lock_state.as_mut() {
-                    if let Some(live) = lock.surfaces.values_mut().find(|s| s.lock_id == *id) {
+                    if let Some((&global_name, live)) =
+                        lock.surfaces.iter_mut().find(|(_, s)| s.lock_id == *id)
+                    {
                         if live.fractional_scale_120 != Some(next) {
                             live.fractional_scale_120 = Some(next);
                             if live.configured {
-                                let scene = live.scene.clone();
-                                let _ = render_lock_surface(&state.shm, live, &scene, queue);
+                                redraw_global = Some(global_name);
                             }
                         }
                     }
+                }
+                if let Some(global_name) = redraw_global {
+                    state.queue_lock_redraw(global_name);
                 }
             }
         }
@@ -3666,7 +4626,7 @@ impl Dispatch<WlSurface, ()> for WaylandState {
         event: wl_surface::Event,
         _: &(),
         _: &Connection,
-        queue: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
         let (output_proxy, enter) = match event {
             wl_surface::Event::Enter { output } => (output, true),
@@ -3680,6 +4640,7 @@ impl Dispatch<WlSurface, ()> for WaylandState {
             .map(|o| o.info.scale.max(1))
             .unwrap_or(1);
         if let Some(id) = state.surface_ids_by_object.get(&surface.id()).cloned() {
+            let mut should_redraw = false;
             if let Some(live) = state.surfaces.get_mut(&id) {
                 if enter {
                     if !live.entered_outputs.contains(&oid) {
@@ -3689,10 +4650,8 @@ impl Dispatch<WlSurface, ()> for WaylandState {
                     if live.fractional_scale_120.is_none() && live.scale != out_scale {
                         live.scale = out_scale;
                         live.surface.set_buffer_scale(out_scale);
-                        if live.configured {
-                            if let Some(scene) = live.scene.clone() {
-                                let _ = render_surface(&state.shm, live, &scene, queue);
-                            }
+                        if live.configured && live.scene.is_some() {
+                            should_redraw = true;
                         }
                     }
                 } else {
@@ -3708,20 +4667,24 @@ impl Dispatch<WlSurface, ()> for WaylandState {
                             if live.fractional_scale_120.is_none() && live.scale != fallback_scale {
                                 live.scale = fallback_scale;
                                 live.surface.set_buffer_scale(fallback_scale);
-                                if live.configured {
-                                    if let Some(scene) = live.scene.clone() {
-                                        let _ = render_surface(&state.shm, live, &scene, queue);
-                                    }
+                                if live.configured && live.scene.is_some() {
+                                    should_redraw = true;
                                 }
                             }
                         }
                     }
                 }
+                if should_redraw {
+                    state.queue_redraw(&id);
+                }
                 return;
             }
             if id.starts_with("kaze-lockscreen") {
+                let mut redraw_global = None;
                 if let Some(lock) = state.lock_state.as_mut() {
-                    if let Some(live) = lock.surfaces.values_mut().find(|s| s.lock_id == id) {
+                    if let Some((&global_name, live)) =
+                        lock.surfaces.iter_mut().find(|(_, s)| s.lock_id == id)
+                    {
                         if enter {
                             if !live.entered_outputs.contains(&oid) {
                                 live.entered_outputs.push(oid);
@@ -3730,8 +4693,7 @@ impl Dispatch<WlSurface, ()> for WaylandState {
                             if live.fractional_scale_120.is_none() && live.scale != out_scale {
                                 live.scale = out_scale;
                                 if live.configured {
-                                    let scene = live.scene.clone();
-                                    let _ = render_lock_surface(&state.shm, live, &scene, queue);
+                                    redraw_global = Some(global_name);
                                 }
                             }
                         } else {
@@ -3748,14 +4710,15 @@ impl Dispatch<WlSurface, ()> for WaylandState {
                                 {
                                     live.scale = fallback_scale;
                                     if live.configured {
-                                        let scene = live.scene.clone();
-                                        let _ =
-                                            render_lock_surface(&state.shm, live, &scene, queue);
+                                        redraw_global = Some(global_name);
                                     }
                                 }
                             }
                         }
                     }
+                }
+                if let Some(global_name) = redraw_global {
+                    state.queue_lock_redraw(global_name);
                 }
             }
         }
@@ -4067,5 +5030,26 @@ mod keysym_tests {
         assert_eq!(xkb::keysym_get_name(xkb::Keysym::Down), "Down");
         assert_eq!(xkb::keysym_get_name(xkb::Keysym::_1), "1");
         assert_eq!(xkb::keysym_get_name(xkb::Keysym::f), "f");
+    }
+
+    #[test]
+    fn gpu_surface_filter_and_size_eligibility() {
+        let all = super::GpuSurfaceFilter::parse("all");
+        assert!(all.allows("kaze-bar"));
+        assert!(all.allows("kaze-panel"));
+        assert!(all.allows("kaze-lockscreen:DP-1"));
+        assert!(all.allows("kaze-tray-menu"));
+
+        let subset = super::GpuSurfaceFilter::parse("lock,dock,popup");
+        assert!(subset.allows("kaze-lockscreen"));
+        assert!(subset.allows("kaze-dock:HDMI-A-1"));
+        assert!(subset.allows("kaze-tooltip"));
+        assert!(!subset.allows("kaze-bar"));
+
+        assert!(!super::surface_eligible_for_gpu(1920, 1080, true));
+        assert!(!super::surface_eligible_for_gpu(2, 2, false));
+        assert!(!super::surface_eligible_for_gpu(16, 16, false));
+        assert!(super::surface_eligible_for_gpu(1920, 44, false));
+        assert!(super::surface_eligible_for_gpu(220, 48, false));
     }
 }

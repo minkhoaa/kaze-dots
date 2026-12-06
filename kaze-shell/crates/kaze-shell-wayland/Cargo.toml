@@ -7,6 +7,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["gpu-gles"]
+gpu-gles = ["kaze-render/gpu-gles"]
+
 [dependencies]
 bitflags.workspace = true
 libc.workspace = true

@@ -441,7 +441,11 @@ impl<'a> Layout<'a> {
         }
         if liquid_glide {
             if let (Some(prev), Some(curr)) = (prev_slot, active_slot) {
-                let p = self.motion.workspace_progress;
+                let p = if self.motion.workspace_progress.is_finite() {
+                    self.motion.workspace_progress
+                } else {
+                    1.0
+                };
                 let p_unit = p.clamp(0.0, 1.0);
                 let c0 = main + prev.start + prev.len * 0.5;
                 let c1 = main + curr.start + curr.len * 0.5;
@@ -454,11 +458,25 @@ impl<'a> Layout<'a> {
                 let pill_cross = self.indicator * (1.0 - 0.14 * flight);
                 let min_edge = main;
                 let max_edge = main + axes.main(self.size);
-                let left = (cx - pill_len * 0.5).clamp(min_edge - 4.0, max_edge - pill_len + 4.0);
-                let liquid_rect = axes.rect(left, middle - pill_cross * 0.5, pill_len, pill_cross);
-                let radius = self.radius.unwrap_or(f32::INFINITY);
-                let primary = color(palette, self.active_color);
-                pill(ops, liquid_rect, radius, primary, None);
+                let lo = min_edge - 4.0;
+                let hi = max_edge - pill_len + 4.0;
+                let left = if !cx.is_finite()
+                    || !pill_len.is_finite()
+                    || !lo.is_finite()
+                    || !hi.is_finite()
+                    || lo > hi
+                {
+                    (min_edge + max_edge - pill_len) * 0.5
+                } else {
+                    (cx - pill_len * 0.5).clamp(lo, hi)
+                };
+                if left.is_finite() && pill_len.is_finite() && pill_cross.is_finite() {
+                    let liquid_rect =
+                        axes.rect(left, middle - pill_cross * 0.5, pill_len, pill_cross);
+                    let radius = self.radius.unwrap_or(f32::INFINITY);
+                    let primary = color(palette, self.active_color);
+                    pill(ops, liquid_rect, radius, primary, None);
+                }
             }
         }
         let mut hits = Vec::with_capacity(self.slots.len());
@@ -557,4 +575,86 @@ fn readable(palette: &Palette, fill: ColorSpec) -> ColorF {
         }
     };
     color(palette, ColorSpec::Role(role))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use kaze_config::config_types::{BarConfig, WidgetConfig};
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+    use kaze_ui::ThemeStyle;
+
+    use crate::parity_bar::{paint_configured_bar_scene_with_motion, BarMotion};
+    use crate::widget::{BarSnapshot, WorkspaceSnapshot};
+    use crate::widgets_shell::create_shell_widget;
+
+    #[test]
+    fn liquid_glide_does_not_panic_when_pill_exceeds_strip_width() {
+        let bar = BarConfig {
+            thickness: 38,
+            ..BarConfig::default()
+        };
+        let snapshot = BarSnapshot {
+            workspaces: vec![
+                WorkspaceSnapshot {
+                    id: 1,
+                    occupied: true,
+                    ..WorkspaceSnapshot::default()
+                },
+                WorkspaceSnapshot {
+                    id: 2,
+                    active: true,
+                    occupied: true,
+                    ..WorkspaceSnapshot::default()
+                },
+            ],
+            ..BarSnapshot::default()
+        };
+        let theme = ThemeStyle::dark_default();
+
+        for (style_name, active_pill) in [("dots", None), ("focus_hint", Some(0.25))] {
+            let mut ws_cfg = WidgetConfig::default();
+            ws_cfg.settings.insert(
+                "style".into(),
+                WidgetSettingValue::String(style_name.into()),
+            );
+            ws_cfg
+                .settings
+                .insert("scale".into(), WidgetSettingValue::Float(1.5));
+            ws_cfg
+                .settings
+                .insert("show_labels".into(), WidgetSettingValue::Bool(false));
+            if let Some(size) = active_pill {
+                ws_cfg
+                    .settings
+                    .insert("active_pill_size".into(), WidgetSettingValue::Float(size));
+            }
+            let widget = create_shell_widget("workspaces", "workspaces", &bar, Some(&ws_cfg))
+                .expect("workspace widget");
+            let widgets = [widget];
+            let configs = BTreeMap::from([("workspaces".into(), ws_cfg)]);
+            for progress in [0.5_f32, f32::INFINITY, f32::NAN] {
+                let motion = BarMotion {
+                    prev_workspace: Some(1),
+                    workspace_progress: progress,
+                    ..BarMotion::default()
+                };
+                let (scene, hits) = paint_configured_bar_scene_with_motion(
+                    &bar,
+                    (400, 38),
+                    &widgets,
+                    &[],
+                    &[],
+                    &snapshot,
+                    &theme,
+                    None,
+                    &configs,
+                    motion,
+                );
+                assert!(!hits.is_empty());
+                assert!(scene.paint_scene.is_some());
+            }
+        }
+    }
 }

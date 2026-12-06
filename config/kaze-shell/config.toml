@@ -335,7 +335,7 @@ hidden_tabs = [ "weather", "calendar", "monitor", "screen-time" ]
 sidebar = "compact"
 show_avatar_border = true
 show_shortcut_labels = true
-width = 600
+width = 700
 
 [control_center.media]
 show_visualizer = false

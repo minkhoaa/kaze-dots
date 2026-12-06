@@ -56,7 +56,14 @@ def has_rust_comment(source: str) -> list[int]:
                 in_char = False
             i += 1
             continue
-        if ch == "r" and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
+        if ch == "r" and (
+            i == 0
+            or not (source[i - 1].isalnum() or source[i - 1] == "_")
+            or (
+                source[i - 1] in ("b", "c")
+                and (i == 1 or not (source[i - 2].isalnum() or source[i - 2] == "_"))
+            )
+        ):
             j = i + 1
             while j < n and source[j] == "#":
                 j += 1
@@ -108,6 +115,9 @@ def check() -> bool:
         if not m or float(m.group(1)) != 0.0:
             print("KDS requires SURFACE_SHADOW_BLUR = 0.0 (zero CPU drop shadows)", file=sys.stderr)
             passed = False
+    else:
+        print(f"missing KDS token file: {tokens_path.relative_to(ROOT)}", file=sys.stderr)
+        passed = False
 
     for path in sorted(SHELL.rglob("*.rs")):
         rel = path.relative_to(ROOT).as_posix()

@@ -926,7 +926,7 @@ fn run_dbus(
     runtime.block_on(async move {
         let _wake_write = wake_write;
         let notifications = match Builder::session() {
-            Ok(builder) => NotificationService::start(builder, Duration::from_secs(86400 * 365))
+            Ok(builder) => NotificationService::start(builder, Duration::from_secs(30))
                 .await
                 .ok(),
             Err(_) => None,

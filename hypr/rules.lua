@@ -166,7 +166,7 @@ hl.window_rule({
 hl.layer_rule({
     name = "kaze-shell-no-anim",
     match = {
-        namespace = "^(kaze-bar(-.+)?|kaze-dock(-.*)?|kaze-edge-trigger-.*|kaze-switcher|kaze-hot-corner(-.*)?|kaze-screen-corners?|kaze-screen-corner-.*|kaze-desktop-widgets|kaze-greeter|kaze-canvas-.*|kaze-window-menu|kaze-island|kaze-osd|kaze-toast|kaze-notify(-group)?|kaze-launcher|kaze-cc|kaze-tray-menu|kaze-clipboard|kaze-polkit|kaze-session-menu|kaze-capture-.*|kaze-pin|kaze-submap|kaze-color-picker|kaze-overview-backdrop|kaze-lock|kaze-lockscreen|kaze-panel|kaze-panel-shield|kaze-wallpaper(-.+)?)$",
+        namespace = "^(kaze-bar(-.+)?|kaze-dock(-.*)?|kaze-edge-trigger-.*|kaze-switcher|kaze-hot-corner(-.*)?|kaze-screen-corners?|kaze-screen-corner-.*|kaze-desktop-widgets|kaze-greeter|kaze-canvas-.*|kaze-window-menu|kaze-island|kaze-osd|kaze-toast|kaze-notify(-group)?|kaze-launcher|kaze-cc|kaze-tray-menu|kaze-clipboard|kaze-polkit|kaze-session-menu|kaze-capture-.*|kaze-pin|kaze-submap|kaze-color-picker|kaze-backdrop|kaze-overview-backdrop|kaze-lock|kaze-lockscreen|kaze-panel|kaze-panel-shield|kaze-wallpaper(-.+)?)$",
     },
     no_anim = true,
 })
@@ -215,17 +215,7 @@ pcall(hl.window_rule, {
 pcall(hl.layer_rule, {
     name = "kaze-shell-privacy-layers",
     match = {
-        namespace = "^(kaze-polkit|kaze-notify(-group)?|kaze-toast)$",
+        namespace = "^(kaze-polkit|kaze-notify(-group)?|kaze-clipboard|kaze-toast)$",
     },
     no_screen_share = true,
 })
-
-if cfg.shadow == true then
-    hl.layer_rule({
-        name = "kaze-shell-shadow",
-        match = {
-            namespace = "^(kaze-island|kaze-cc|kaze-launcher|kaze-clipboard|kaze-notify(-group)?|kaze-toast|kaze-osd|kaze-tray-menu|kaze-polkit|kaze-session-menu|kaze-switcher|kaze-panel|kaze-dock(-.+)?)$",
-        },
-        shadow = true,
-    })
-end

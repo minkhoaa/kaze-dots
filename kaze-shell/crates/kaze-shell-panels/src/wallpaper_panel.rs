@@ -60,6 +60,9 @@ impl WallpaperSortMode {
 pub fn parse_solid_color_hex(spec: &str) -> Option<(u8, u8, u8)> {
     let raw = spec.trim().strip_prefix("color:")?.trim();
     let hex = raw.strip_prefix('#').unwrap_or(raw);
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -518,6 +521,17 @@ mod tests {
                 button: 1
             }),
             Some(WallpaperPanelAction::Select("/one.jpg".into()))
+        );
+    }
+
+    #[test]
+    fn parse_solid_color_hex_rejects_multibyte_utf8_without_panicking() {
+        assert_eq!(parse_solid_color_hex("color:#\u{65e5}"), None);
+        assert_eq!(parse_solid_color_hex("color:#\u{65e5}\u{65e5}"), None);
+        assert_eq!(parse_solid_color_hex("color:#\u{1f525}\u{1f525}"), None);
+        assert_eq!(
+            parse_solid_color_hex("color:#123456"),
+            Some((0x12, 0x34, 0x56))
         );
     }
 }

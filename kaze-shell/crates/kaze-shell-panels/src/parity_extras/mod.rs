@@ -1,11 +1,14 @@
 #![deny(clippy::unwrap_used)]
 
 mod clipboard;
+mod keybinds;
 mod osd_toast_cal_switcher;
 mod overview;
+mod theme_hub;
 mod wallpaper;
 
 pub use clipboard::{render_clipboard_parity, ClipboardEntry, ClipboardState};
+pub use keybinds::{render_keybinds_parity, KeybindItem, KeybindsState};
 pub use osd_toast_cal_switcher::{
     render_calendar_parity, render_osd_parity, render_osd_parity_configured,
     render_switcher_parity, render_toast_parity, CalendarEvent, CalendarState, LockKey, OsdConfig,
@@ -14,6 +17,9 @@ pub use osd_toast_cal_switcher::{
 };
 pub use overview::{
     render_overview_parity, OverviewState, OverviewWindowCard, OverviewWorkspaceCard,
+};
+pub use theme_hub::{
+    render_theme_hub_parity, ThemeHubPalette, ThemeHubPreset, ThemeHubState, ThemeHubTab,
 };
 pub use wallpaper::{render_wallpaper_parity, WallpaperState, WallpaperTile};
 

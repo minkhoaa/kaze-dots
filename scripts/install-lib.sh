@@ -37,6 +37,7 @@ KAZE_TUNE_BIN=""
 KAZE_TUNE_TEST_ROOT=""
 KAZE_MIRROR_OPTIMIZED=false
 KAZE_MIRROR_BIN=""
+KAZE_MIRROR_TEST_ROOT=""
 KAZE_ADDED_VIDEO_GROUP=false
 KAZE_PREV_SHELL=""
 
@@ -895,11 +896,15 @@ kaze_run_fast_mirrors() {
     local cmd=("$mirror_bin" --fast --apply)
     if [[ -n "$mirror_root" ]]; then
         cmd+=(--test-root "$mirror_root")
+        if [[ -f "$mirror_root/etc/pacman.conf" ]]; then
+            cmd+=(--pacman-conf "$mirror_root/etc/pacman.conf")
+        fi
     fi
 
     if "${cmd[@]}"; then
         KAZE_MIRROR_OPTIMIZED=true
         KAZE_MIRROR_BIN="$mirror_bin"
+        KAZE_MIRROR_TEST_ROOT="$mirror_root"
         _kaze_msg_ok "Optimized Pacman mirrors via kaze-mirror --fast --apply"
     else
         _kaze_msg_warn "kaze-mirror --fast --apply returned non-zero; continuing with existing mirrorlist"
@@ -916,47 +921,137 @@ kaze_write_system_changes_manifest() {
     fi
 
     local has_added_pkgs=false
+    local pkg_list_file="$backup_dir/packages-added.list"
     if [[ -n "$added_pkgs_file" && -s "$added_pkgs_file" ]]; then
         has_added_pkgs=true
-        cp -- "$added_pkgs_file" "$backup_dir/packages-added.list"
+        if [[ -s "$pkg_list_file" ]]; then
+            local merged_pkgs
+            merged_pkgs="$(mktemp -- "$pkg_list_file.XXXXXXXX")"
+            LC_ALL=C sort -u -- "$pkg_list_file" "$added_pkgs_file" > "$merged_pkgs"
+            mv -fT -- "$merged_pkgs" "$pkg_list_file"
+        else
+            cp -- "$added_pkgs_file" "$pkg_list_file"
+        fi
+    elif [[ -s "$pkg_list_file" ]]; then
+        has_added_pkgs=true
+    fi
+
+    local cur_snapper_config="$SNAPPER_CONFIG"
+    local cur_snapshot_pre="$KAZE_SNAPSHOT_PRE_NUM"
+    local cur_snapshot_post="$KAZE_SNAPSHOT_POST_NUM"
+    local cur_prev_shell="$KAZE_PREV_SHELL"
+    local cur_sys_units="${KAZE_ENABLED_SYS_UNITS[*]:-}"
+    local cur_dm_unit="$KAZE_ENABLED_DM_UNIT"
+    local cur_disabled_getty="$KAZE_DISABLED_GETTY"
+    local cur_greetd_config="$KAZE_GREETD_CONFIG_PATH"
+    local cur_greetd_backup="$KAZE_GREETD_BACKUP"
+    local cur_greetd_hypr="$KAZE_GREETD_HYPR_CONFIG_INSTALLED"
+    local cur_greeter_bin="$KAZE_GREETER_BIN_INSTALLED"
+    local cur_pam_helper="$KAZE_PAM_HELPER_BIN_INSTALLED"
+    local cur_greeter_cache="$KAZE_GREETER_CACHE_INSTALLED"
+    local cur_tune_applied="$KAZE_TUNE_APPLIED"
+    local cur_tune_bin="$KAZE_TUNE_BIN"
+    local cur_tune_root="$KAZE_TUNE_TEST_ROOT"
+    local cur_mirror_opt="$KAZE_MIRROR_OPTIMIZED"
+    local cur_mirror_bin="$KAZE_MIRROR_BIN"
+    local cur_mirror_root="$KAZE_MIRROR_TEST_ROOT"
+    local cur_video_group="$KAZE_ADDED_VIDEO_GROUP"
+
+    local TARGET_USER="" SNAPPER_CONFIG="" SNAPSHOT_PRE="" SNAPSHOT_POST=""
+    local PREV_SHELL="" ENABLED_SYS_UNITS="" ENABLED_DM_UNIT="" DISABLED_GETTY=false
+    local GREETD_CONFIG="" GREETD_BACKUP="" GREETD_HYPR_CONFIG=""
+    local GREETER_BIN="" PAM_HELPER_BIN="" GREETER_CACHE=""
+    local TUNE_APPLIED=false TUNE_BIN="" TUNE_TEST_ROOT=""
+    local MIRROR_OPTIMIZED=false MIRROR_BIN="" MIRROR_TEST_ROOT=""
+    local ADDED_VIDEO_GROUP=false
+
+    local env_file="$backup_dir/system-changes.env"
+    local has_prior_env=false
+    if [[ -f "$env_file" ]]; then
+        has_prior_env=true
+        source "$env_file"
     fi
 
     local has_changes=false
-    if [[ "$has_added_pkgs" == true || -n "$KAZE_SNAPSHOT_PRE_NUM" || -n "$KAZE_PREV_SHELL" ||
-          -n "$KAZE_ENABLED_DM_UNIT" || "$KAZE_DISABLED_GETTY" == true || -n "$KAZE_GREETD_BACKUP" ||
-          -n "$KAZE_GREETD_HYPR_CONFIG_INSTALLED" || -n "$KAZE_GREETER_BIN_INSTALLED" ||
-          -n "$KAZE_PAM_HELPER_BIN_INSTALLED" || -n "$KAZE_GREETER_CACHE_INSTALLED" ||
-          "$KAZE_TUNE_APPLIED" == true || "$KAZE_MIRROR_OPTIMIZED" == true ||
-          "$KAZE_ADDED_VIDEO_GROUP" == true || ${#KAZE_ENABLED_SYS_UNITS[@]} -gt 0 ]]; then
+    if [[ "$has_prior_env" == true || "$has_added_pkgs" == true || -n "$cur_snapshot_pre" || -n "$cur_prev_shell" ||
+          -n "$cur_dm_unit" || "$cur_disabled_getty" == true || -n "$cur_greetd_backup" ||
+          -n "$cur_greetd_hypr" || -n "$cur_greeter_bin" ||
+          -n "$cur_pam_helper" || -n "$cur_greeter_cache" ||
+          "$cur_tune_applied" == true || "$cur_mirror_opt" == true ||
+          "$cur_video_group" == true || -n "$cur_sys_units" ]]; then
         has_changes=true
     fi
     if [[ "$has_changes" != true ]]; then
         return 0
     fi
 
-    local env_file="$backup_dir/system-changes.env"
-    local sys_units="${KAZE_ENABLED_SYS_UNITS[*]:-}"
+    TARGET_USER="${target_user:-$TARGET_USER}"
+    SNAPPER_CONFIG="${cur_snapper_config:-$SNAPPER_CONFIG}"
+    if [[ -n "$cur_snapshot_pre" ]]; then
+        SNAPSHOT_PRE="$cur_snapshot_pre"
+        SNAPSHOT_POST="$cur_snapshot_post"
+    fi
+    [[ -n "$cur_prev_shell" ]] && PREV_SHELL="$cur_prev_shell"
+    [[ -n "$cur_dm_unit" ]] && ENABLED_DM_UNIT="$cur_dm_unit"
+    [[ "$cur_disabled_getty" == true ]] && DISABLED_GETTY=true
+    [[ -n "$cur_greetd_config" ]] && GREETD_CONFIG="$cur_greetd_config"
+    [[ -n "$cur_greetd_backup" ]] && GREETD_BACKUP="$cur_greetd_backup"
+    [[ -n "$cur_greetd_hypr" ]] && GREETD_HYPR_CONFIG="$cur_greetd_hypr"
+    [[ -n "$cur_greeter_bin" ]] && GREETER_BIN="$cur_greeter_bin"
+    [[ -n "$cur_pam_helper" ]] && PAM_HELPER_BIN="$cur_pam_helper"
+    [[ -n "$cur_greeter_cache" ]] && GREETER_CACHE="$cur_greeter_cache"
+    if [[ "$cur_tune_applied" == true ]]; then
+        TUNE_APPLIED=true
+        TUNE_BIN="$cur_tune_bin"
+        TUNE_TEST_ROOT="$cur_tune_root"
+    fi
+    if [[ "$cur_mirror_opt" == true ]]; then
+        MIRROR_OPTIMIZED=true
+        MIRROR_BIN="$cur_mirror_bin"
+        MIRROR_TEST_ROOT="$cur_mirror_root"
+    fi
+    [[ "$cur_video_group" == true ]] && ADDED_VIDEO_GROUP=true
+
+    local merged_units=()
+    local u seen_u existing_u
+    for u in $ENABLED_SYS_UNITS $cur_sys_units; do
+        seen_u=false
+        for existing_u in "${merged_units[@]}"; do
+            if [[ "$existing_u" == "$u" ]]; then
+                seen_u=true
+                break
+            fi
+        done
+        if [[ "$seen_u" == false ]]; then
+            merged_units+=("$u")
+        fi
+    done
+    ENABLED_SYS_UNITS="${merged_units[*]:-}"
+
+    local env_tmp
+    env_tmp="$(mktemp -- "$env_file.XXXXXXXX")"
     {
-        printf '# Recorded system-level changes from kaze-dots install\n'
-        printf 'TARGET_USER=%q\n' "$target_user"
+        printf 'TARGET_USER=%q\n' "$TARGET_USER"
         printf 'SNAPPER_CONFIG=%q\n' "$SNAPPER_CONFIG"
-        printf 'SNAPSHOT_PRE=%q\n' "$KAZE_SNAPSHOT_PRE_NUM"
-        printf 'SNAPSHOT_POST=%q\n' "$KAZE_SNAPSHOT_POST_NUM"
-        printf 'PREV_SHELL=%q\n' "$KAZE_PREV_SHELL"
-        printf 'ENABLED_SYS_UNITS=%q\n' "$sys_units"
-        printf 'ENABLED_DM_UNIT=%q\n' "$KAZE_ENABLED_DM_UNIT"
-        printf 'DISABLED_GETTY=%q\n' "$KAZE_DISABLED_GETTY"
-        printf 'GREETD_CONFIG=%q\n' "$KAZE_GREETD_CONFIG_PATH"
-        printf 'GREETD_BACKUP=%q\n' "$KAZE_GREETD_BACKUP"
-        printf 'GREETD_HYPR_CONFIG=%q\n' "$KAZE_GREETD_HYPR_CONFIG_INSTALLED"
-        printf 'GREETER_BIN=%q\n' "$KAZE_GREETER_BIN_INSTALLED"
-        printf 'PAM_HELPER_BIN=%q\n' "$KAZE_PAM_HELPER_BIN_INSTALLED"
-        printf 'GREETER_CACHE=%q\n' "$KAZE_GREETER_CACHE_INSTALLED"
-        printf 'TUNE_APPLIED=%q\n' "$KAZE_TUNE_APPLIED"
-        printf 'TUNE_BIN=%q\n' "$KAZE_TUNE_BIN"
-        printf 'TUNE_TEST_ROOT=%q\n' "$KAZE_TUNE_TEST_ROOT"
-        printf 'MIRROR_OPTIMIZED=%q\n' "$KAZE_MIRROR_OPTIMIZED"
-        printf 'MIRROR_BIN=%q\n' "$KAZE_MIRROR_BIN"
-        printf 'ADDED_VIDEO_GROUP=%q\n' "$KAZE_ADDED_VIDEO_GROUP"
-    } > "$env_file"
+        printf 'SNAPSHOT_PRE=%q\n' "$SNAPSHOT_PRE"
+        printf 'SNAPSHOT_POST=%q\n' "$SNAPSHOT_POST"
+        printf 'PREV_SHELL=%q\n' "$PREV_SHELL"
+        printf 'ENABLED_SYS_UNITS=%q\n' "$ENABLED_SYS_UNITS"
+        printf 'ENABLED_DM_UNIT=%q\n' "$ENABLED_DM_UNIT"
+        printf 'DISABLED_GETTY=%q\n' "$DISABLED_GETTY"
+        printf 'GREETD_CONFIG=%q\n' "$GREETD_CONFIG"
+        printf 'GREETD_BACKUP=%q\n' "$GREETD_BACKUP"
+        printf 'GREETD_HYPR_CONFIG=%q\n' "$GREETD_HYPR_CONFIG"
+        printf 'GREETER_BIN=%q\n' "$GREETER_BIN"
+        printf 'PAM_HELPER_BIN=%q\n' "$PAM_HELPER_BIN"
+        printf 'GREETER_CACHE=%q\n' "$GREETER_CACHE"
+        printf 'TUNE_APPLIED=%q\n' "$TUNE_APPLIED"
+        printf 'TUNE_BIN=%q\n' "$TUNE_BIN"
+        printf 'TUNE_TEST_ROOT=%q\n' "$TUNE_TEST_ROOT"
+        printf 'MIRROR_OPTIMIZED=%q\n' "$MIRROR_OPTIMIZED"
+        printf 'MIRROR_BIN=%q\n' "$MIRROR_BIN"
+        printf 'MIRROR_TEST_ROOT=%q\n' "$MIRROR_TEST_ROOT"
+        printf 'ADDED_VIDEO_GROUP=%q\n' "$ADDED_VIDEO_GROUP"
+    } > "$env_tmp"
+    mv -fT -- "$env_tmp" "$env_file"
 }

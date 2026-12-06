@@ -631,8 +631,8 @@ if [ "${ORPHAN_NOC:-0}" = 1 ]; then printf '  299 noctalia /usr/bin/noctalia\n';
         local tmp = make_tmp_dir()
         local ok_cli, err_cli = pcall(function()
             local stub_bin = tmp .. "/bin"
-            local home, cfg, data, cache, runtime = tmp .. "/home", tmp .. "/cfg", tmp .. "/data", tmp .. "/cache", tmp .. "/runtime"
-            for _, d in ipairs({ stub_bin, home, cfg, data, cache, runtime }) do fs.mkdir_p(d) end
+            local home, cfg, data, state, cache, runtime = tmp .. "/home", tmp .. "/cfg", tmp .. "/data", tmp .. "/state", tmp .. "/cache", tmp .. "/runtime"
+            for _, d in ipairs({ stub_bin, home, cfg, data, state, cache, runtime }) do fs.mkdir_p(d) end
             for _, b in ipairs({ "lua", "readlink", "nohup", "rm", "mkdir", "kill", "cat", "id", "install", "sleep", "grep", "flock", "timeout", "env" }) do
                 link_host_bin(stub_bin, b)
             end
@@ -712,8 +712,8 @@ fi
             fs.write_atomic(home .. "/mock-activewindow.json", '{"address":"0xdef","monitor":0,"workspace":{"id":1}}')
 
             local cli_env = string.format(
-                "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_RUNTIME_DIR=%s XDG_SESSION_ID=s1 PATH=%s",
-                q(home), q(cfg), q(data), q(cache), q(runtime), q(stub_bin)
+                "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_STATE_HOME=%s XDG_CACHE_HOME=%s XDG_RUNTIME_DIR=%s XDG_SESSION_ID=s1 PATH=%s",
+                q(home), q(cfg), q(data), q(state), q(cache), q(runtime), q(stub_bin)
             )
             local kdisplay = q(repo_dir .. "/bin/kaze-display")
 
@@ -739,7 +739,7 @@ fi
             local p_out, p_ok = read_all(cli_env .. " TEST_DND=off " .. kdisplay .. " present 3 2>&1")
             assert_true(p_ok, "present 3 failed: " .. p_out)
             local noc_log = assert(fs.read_file(home .. "/noc-calls"))
-            assert_contains(noc_log, "msg bar-hide HDMI-A-1\n")
+            assert_contains(noc_log, "msg bar-hide default HDMI-A-1\n")
             assert_contains(noc_log, "msg dnd-on\n")
             assert_contains(noc_log, "msg island-activity display ")
             local hypr_log = assert(fs.read_file(home .. "/hypr-calls"))
@@ -756,7 +756,7 @@ fi
             fs.write_atomic(home .. "/noc-calls", "")
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-present >/dev/null 2>&1"))
             local stop_noc = assert(fs.read_file(home .. "/noc-calls"))
-            assert_contains(stop_noc, "msg bar-show HDMI-A-1\n")
+            assert_contains(stop_noc, "msg bar-show default HDMI-A-1\n")
             assert_contains(stop_noc, "msg dnd-off\n")
             assert_contains(stop_noc, "msg island-clear display\n")
 
@@ -777,7 +777,7 @@ fi
             local nested_out, nested_ok = read_all(cli_env .. " TEST_DND=off " .. kdisplay .. " present 3 2>&1")
             assert_true(nested_ok, "nested present must succeed: " .. nested_out)
             local nested_log = assert(fs.read_file(home .. "/noc-calls"))
-            assert_contains(nested_log, "msg bar-hide Nested-2\n")
+            assert_contains(nested_log, "msg bar-hide default Nested-2\n")
             assert_contains(nested_log, "msg dnd-on\n")
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-present >/dev/null 2>&1"))
             assert_contains(assert(fs.read_file(home .. "/noc-calls")), "msg dnd-off\n")
@@ -794,7 +794,8 @@ fi
             local p_pin = assert(vs_log:find('output = "eDP-1"', 1, true))
             local p_ks = assert(vs_log:find('output = "kaze-share"', 1, true))
             assert_true(p_pin < p_ks, "primary must be pinned at 0x0 before configuring kaze-share")
-            assert_true(not assert(fs.read_file(home .. "/noc-calls")):find("msg bar-hide kaze-share", 1, true))
+            local vs_noc = assert(fs.read_file(home .. "/noc-calls"))
+            assert_true(not vs_noc:find("msg bar-hide default kaze-share", 1, true) and not vs_noc:find("msg bar-hide kaze-share", 1, true))
             local vs_st = json.decode(assert(fs.read_file(runtime .. "/kaze/display-state.json")))
             assert_eq(vs_st.bar_hidden_monitors, nil, "virtual-share must not record kaze-share in bar_hidden_monitors")
 
@@ -1026,7 +1027,7 @@ fi
             local p_ws_back = assert(ret_hypr:find('workspace.move({ workspace = "3", monitor = "HDMI-A-1" })', 1, true))
             local p_ws_restore = assert(ret_hypr:find('focus({ workspace = "1" })', 1, true))
             assert_true(p_reload < p_ext_pos and p_ext_pos < p_ws_back and p_ws_back < p_ws_restore)
-            assert_contains(assert(fs.read_file(home .. "/noc-calls")), "msg bar-hide HDMI-A-1\n")
+            assert_contains(assert(fs.read_file(home .. "/noc-calls")), "msg bar-hide default HDMI-A-1\n")
             local ret_st = json.decode(assert(fs.read_file(runtime .. "/kaze/display-state.json")))
             assert_eq(ret_st.control_on_laptop, false)
             assert_eq(ret_st.saved_laptop_workspace, nil)
@@ -1050,13 +1051,13 @@ fi
             fs.write_atomic(home .. "/noc-calls", "")
             assert_true(os.execute(cli_env .. " TEST_DND=off " .. kdisplay .. " present 3 >/dev/null 2>&1"))
             local multi_noc = assert(fs.read_file(home .. "/noc-calls"))
-            assert_contains(multi_noc, "msg bar-hide HDMI-A-1\n")
+            assert_contains(multi_noc, "msg bar-hide default HDMI-A-1\n")
             assert_contains(multi_noc, "msg display-status present WS 3\n")
             assert_contains(multi_noc, "msg island-activity display ")
             fs.write_atomic(home .. "/noc-calls", "")
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-present >/dev/null 2>&1"))
             local multi_stop = assert(fs.read_file(home .. "/noc-calls"))
-            assert_contains(multi_stop, "msg bar-show HDMI-A-1\n")
+            assert_contains(multi_stop, "msg bar-show default HDMI-A-1\n")
             assert_contains(multi_stop, "msg display-status idle\n")
             assert_contains(multi_stop, "msg island-clear display\n")
 
@@ -1118,7 +1119,8 @@ fi
             assert_contains(vs_reload_hypr, "reload\n")
             assert_contains(vs_reload_hypr, 'output = "kaze-share", mode = "1920x1080@60", position = "9999x0", scale = 1')
             assert_contains(vs_reload_hypr, 'name = "kaze-share-edge"')
-            assert_true(not assert(fs.read_file(home .. "/noc-calls")):find("msg bar-hide kaze-share", 1, true))
+            local vs_noc = assert(fs.read_file(home .. "/noc-calls"))
+            assert_true(not vs_noc:find("msg bar-hide default kaze-share", 1, true) and not vs_noc:find("msg bar-hide kaze-share", 1, true))
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-virtual >/dev/null 2>&1"))
 
             -- 11. Zero-monitor --on-disconnect still cleans up active present + restores DND
@@ -1213,6 +1215,7 @@ fi
             assert_eq(fs.read_file(home .. "/hypr-calls") or "", "", "dropped mutation must not execute hyprctl")
 
             -- 14b. Held display-menu.lock drops overlapping --hotplug / --menu cleanly without spawning second dmenu
+            os.remove(state .. "/kaze/display-profiles.json")
             fs.write_atomic(home .. "/noc-calls", "")
             local menu_drop_ok = os.execute(string.format(
                 "flock -x %s sh -c %s >/dev/null 2>&1",

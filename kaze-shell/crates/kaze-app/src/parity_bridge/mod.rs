@@ -16,8 +16,8 @@ use kaze_render::{PaintOp, Scene};
 use kaze_shell_bar::screen_position::screen_position_anchor;
 use kaze_shell_panels::control_center::ControlCenterTab;
 use kaze_shell_panels::parity_extras::{
-    self, CalendarState, ClipboardState, ExtraStyle, OsdConfig as ParityOsdConfig, OsdState,
-    ParitySurface, SwitcherState, ToastState, WallpaperState,
+    self, CalendarState, ClipboardState, ExtraStyle, KeybindsState, OsdConfig as ParityOsdConfig,
+    OsdState, ParitySurface, SwitcherState, ThemeHubState, ToastState, WallpaperState,
 };
 use kaze_shell_panels::parity_panels::{
     launcher_layout_metrics, render_control_center as render_control_center_parity,
@@ -68,7 +68,7 @@ pub struct BarGeometry {
 }
 
 impl BarGeometry {
-    fn body_top_y(self, config: &Config) -> i32 {
+    pub(crate) fn body_top_y(self, config: &Config) -> i32 {
         self.bar_margin_edge + self.bar_height as i32 + config.shell.panel.floating_offset
     }
 }
@@ -206,9 +206,18 @@ fn avatar_path(config: &Config) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
+#[cfg(test)]
 fn launcher_render_config(config: &Config, categories: &[String]) -> LauncherRenderConfig {
+    launcher_render_config_sized(config, categories, None)
+}
+
+fn launcher_render_config_sized(
+    config: &Config,
+    categories: &[String],
+    max_body_size: Option<(f32, f32)>,
+) -> LauncherRenderConfig {
     let launcher = &config.shell.launcher;
-    let (layout, width, height) = match launcher.layout {
+    let (layout, mut width, mut height): (LauncherLayout, f32, f32) = match launcher.layout {
         ConfigLauncherLayout::Simple => (LauncherLayout::Simple, 560.0, 500.0),
         ConfigLauncherLayout::Full => (
             if launcher.app_grid {
@@ -220,6 +229,12 @@ fn launcher_render_config(config: &Config, categories: &[String]) -> LauncherRen
             620.0,
         ),
     };
+    let panel_style = detached_panel_style(config);
+    if let Some((max_w, max_h)) = max_body_size {
+        let scale = panel_style.content_scale.max(0.25);
+        width = width.min((max_w / scale).max(280.0));
+        height = height.min((max_h / scale).max(240.0));
+    }
     LauncherRenderConfig {
         compact: launcher.compact,
         search_position: match launcher.search_position {
@@ -240,7 +255,7 @@ fn launcher_render_config(config: &Config, categories: &[String]) -> LauncherRen
             Vec::new()
         },
         avatar_path: avatar_path(config),
-        style: detached_panel_style(config),
+        style: panel_style,
     }
 }
 
@@ -250,7 +265,17 @@ pub fn launcher_metrics_for(
     section: usize,
     result_count: usize,
 ) -> LauncherLayoutMetrics {
-    let render_config = launcher_render_config(config, categories);
+    launcher_metrics_for_sized(config, categories, section, result_count, None)
+}
+
+pub fn launcher_metrics_for_sized(
+    config: &Config,
+    categories: &[String],
+    section: usize,
+    result_count: usize,
+    max_body_size: Option<(f32, f32)>,
+) -> LauncherLayoutMetrics {
+    let render_config = launcher_render_config_sized(config, categories, max_body_size);
     launcher_layout_metrics(&render_config, section, result_count)
 }
 
@@ -261,7 +286,18 @@ pub fn render_launcher_panel_parity(
     state: &LauncherRenderState<'_>,
     categories: &[String],
 ) -> RenderedPanel {
-    let render_config = launcher_render_config(config, categories);
+    render_launcher_panel_parity_sized(config, style, bar, state, categories, None)
+}
+
+pub fn render_launcher_panel_parity_sized(
+    config: &Config,
+    style: &ThemeStyle,
+    bar: BarGeometry,
+    state: &LauncherRenderState<'_>,
+    categories: &[String],
+    max_body_size: Option<(f32, f32)>,
+) -> RenderedPanel {
+    let render_config = launcher_render_config_sized(config, categories, max_body_size);
     let surface = render_launcher_parity(&render_config, state, &Palette::from_theme_style(style));
     detached_panel(surface, config, render_config.style.shadow, |_| {
         bar.body_top_y(config)
@@ -275,18 +311,38 @@ pub fn render_control_center_panel_parity(
     state: &ControlCenterRenderState<'_>,
     metadata: ControlCenterMetadata<'_>,
 ) -> RenderedPanel {
+    render_control_center_panel_parity_sized(config, style, bar, state, metadata, None)
+}
+
+pub fn render_control_center_panel_parity_sized(
+    config: &Config,
+    style: &ThemeStyle,
+    bar: BarGeometry,
+    state: &ControlCenterRenderState<'_>,
+    metadata: ControlCenterMetadata<'_>,
+    max_body_size: Option<(f32, f32)>,
+) -> RenderedPanel {
     let control_center = &config.control_center;
     let (sidebar, width_factor) = match control_center.sidebar_mode {
         ControlCenterSidebarMode::Compact => (SidebarMode::Compact, 0.85),
         ControlCenterSidebarMode::Full => (SidebarMode::Full, 1.0),
         ControlCenterSidebarMode::None => (SidebarMode::None, 0.75),
     };
-    let width = f64::from(control_center.width).clamp(
+    let panel_style = detached_panel_style(config);
+    let mut width = (f64::from(control_center.width).clamp(
         CONTROL_CENTER_WIDTH.min.unwrap_or(f64::MIN),
         CONTROL_CENTER_WIDTH.max.unwrap_or(f64::MAX),
-    ) as f32;
+    ) as f32)
+        * width_factor;
+    let mut height = ControlCenterRenderConfig::default().height;
+    if let Some((max_w, max_h)) = max_body_size {
+        let scale = panel_style.content_scale.max(0.25);
+        width = width.min((max_w / scale).max(320.0));
+        height = height.min((max_h / scale).max(240.0));
+    }
     let render_config = ControlCenterRenderConfig {
-        width: width * width_factor,
+        width,
+        height,
         sidebar,
         hidden_tabs: control_center
             .hidden_tabs
@@ -302,7 +358,7 @@ pub fn render_control_center_panel_parity(
         uptime: metadata.uptime.to_owned(),
         version: metadata.version.to_owned(),
         compositor_label: metadata.compositor_label.to_owned(),
-        style: detached_panel_style(config),
+        style: panel_style,
         ..ControlCenterRenderConfig::default()
     };
     let surface =
@@ -327,6 +383,40 @@ pub fn render_clipboard_panel_parity(
         &Palette::from_theme_style(style),
         &render_style,
         &state,
+    );
+    detached_panel(surface, config, render_style.shadow, |body_height| {
+        (monitor_h.saturating_sub(body_height) / 2) as i32
+    })
+}
+
+pub fn render_theme_hub_panel_parity(
+    config: &Config,
+    style: &ThemeStyle,
+    monitor_h: u32,
+    state: &ThemeHubState<'_>,
+) -> RenderedPanel {
+    let render_style = extra_style(detached_panel_style(config));
+    let surface = parity_extras::render_theme_hub_parity(
+        &Palette::from_theme_style(style),
+        &render_style,
+        state,
+    );
+    detached_panel(surface, config, render_style.shadow, |body_height| {
+        (monitor_h.saturating_sub(body_height) / 2) as i32
+    })
+}
+
+pub fn render_keybinds_panel_parity(
+    config: &Config,
+    style: &ThemeStyle,
+    monitor_h: u32,
+    state: &KeybindsState<'_>,
+) -> RenderedPanel {
+    let render_style = extra_style(detached_panel_style(config));
+    let surface = parity_extras::render_keybinds_parity(
+        &Palette::from_theme_style(style),
+        &render_style,
+        state,
     );
     detached_panel(surface, config, render_style.shadow, |body_height| {
         (monitor_h.saturating_sub(body_height) / 2) as i32
@@ -417,7 +507,7 @@ pub fn render_calendar_panel_parity(
     bar: BarGeometry,
     state: &CalendarState<'_>,
 ) -> RenderedPanel {
-    let render_style = panel_style(config);
+    let render_style = detached_panel_style(config);
     let surface = parity_extras::render_calendar_parity(
         &Palette::from_theme_style(style),
         &extra_style(render_style.clone()),

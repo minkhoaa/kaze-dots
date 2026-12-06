@@ -38,14 +38,16 @@ jobs:
         run: python3 -B tests/check_kds_chrome.py
 
       - name: Bash syntax check (bash -n)
-        run: bash -n scripts/*.sh tests/vm/*.sh
+        run: |
+          find scripts tests/vm kaze-shell/scripts -type f -name '*.sh' -print0 \
+            | xargs -0 -r -n1 bash -n
 
       - name: ShellCheck (errors)
-        run: shellcheck --severity=error scripts/*.sh tests/vm/verify-kaze-shell.sh tests/vm/common.sh
+        run: shellcheck --severity=error scripts/*.sh tests/vm/*.sh kaze-shell/scripts/*.sh
 
       - name: ShellCheck (warnings, advisory)
         continue-on-error: true
-        run: shellcheck --severity=warning scripts/*.sh tests/vm/verify-kaze-shell.sh tests/vm/common.sh
+        run: shellcheck --severity=warning scripts/*.sh tests/vm/*.sh kaze-shell/scripts/*.sh
 
       - name: Dry-run installer & package manifest consistency
         run: |

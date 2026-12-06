@@ -521,7 +521,20 @@ fn rasterize_svg_size(
         height as f32 / tree.size().height(),
     );
     resvg::render(tree, transform, &mut pixmap.as_mut());
-    Texture::new(width, height, pixmap.data().to_vec()).ok_or(CodecError::InvalidDimensions)
+    let mut pixels = pixmap.data().to_vec();
+    for px in pixels.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((u32::from(px[0]) * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((u32::from(px[1]) * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((u32::from(px[2]) * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    Texture::new(width, height, pixels).ok_or(CodecError::InvalidDimensions)
 }
 
 struct BitReader<'a> {
@@ -1073,7 +1086,7 @@ fn store_processed_cache(key: ProcessedCacheKey, texture: Option<Texture>) {
         guard.0.insert(key.clone(), texture);
         guard.1.retain(|entry| entry != &key);
         guard.1.push_back(key);
-        while guard.0.len() > 16 {
+        while guard.0.len() > 2 {
             if let Some(oldest) = guard.1.pop_front() {
                 guard.0.remove(&oldest);
             }
@@ -1376,5 +1389,16 @@ mod tests {
 
         let fit_tex = decode_svg_scaled(svg_str, 10000, 1, false).expect("fit over 8192");
         assert!(fit_tex.width <= 8192 && fit_tex.height <= 8192);
+    }
+
+    #[test]
+    fn rasterize_svg_returns_straight_rgba_for_semitransparent_fill() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" fill=\"#ff0000\" fill-opacity=\"0.5\"/></svg>";
+        let tex = rasterize_svg(svg, 1.0).expect("rasterize svg");
+        let px = &tex.pixels[0..4];
+        assert!(px[0] >= 250);
+        assert_eq!(px[1], 0);
+        assert_eq!(px[2], 0);
+        assert!((126..=129).contains(&px[3]));
     }
 }

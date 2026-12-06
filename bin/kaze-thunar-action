@@ -325,7 +325,7 @@ local function do_checksum(paths_arg)
         return 1
     end
     local out = fs.capture("sha256sum -- " .. q(path) .. " 2>/dev/null")
-    local hash = out and out:match("^([0-9a-fA-F]+)%s+")
+    local hash = out and out:match("^\\?([0-9a-fA-F]+)%s+")
     if not hash then
         notify("Checksum failed", "Could not hash " .. basename(path), "critical")
         return 1

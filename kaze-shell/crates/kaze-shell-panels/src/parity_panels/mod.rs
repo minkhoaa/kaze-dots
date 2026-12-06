@@ -4,10 +4,10 @@ mod launcher;
 pub use self::control_center::{
     render_control_center, slider_fraction_for_x, AudioDevice, AudioMenuTarget, AudioStream,
     BluetoothDevice, BluetoothDeviceState, BluetoothPairingKind, BluetoothPairingPrompt,
-    ControlCenterRenderConfig, ControlCenterRenderState, HomeShortcutConfig, ModemInfo,
-    MonitorDisplay, NetworkAccessPoint, NetworkPasswordPrompt, NotificationEntry, NotificationMeta,
-    NotificationPeriod, PeripheralBattery, ScreenTimeApp, SidebarMode, SystemDisk, VpnConnection,
-    WeatherForecastRow,
+    ControlCenterRenderConfig, ControlCenterRenderState, DashboardProcess, HomeShortcutConfig,
+    ModemInfo, MonitorDisplay, NetworkAccessPoint, NetworkPasswordPrompt, NotificationEntry,
+    NotificationMeta, NotificationPeriod, PeripheralBattery, ScreenTimeApp, SidebarMode,
+    SystemDisk, VpnConnection, WeatherForecastRow,
 };
 pub use self::launcher::{
     launcher_layout_metrics, render_launcher, LauncherContextMenu, LauncherLayout,
@@ -421,7 +421,7 @@ mod tests {
         let alpha = |x: u32, y: u32| raster.data()[((y * width + x) * 4 + 3) as usize];
         assert_eq!(alpha(0, 0), 0);
         assert_eq!(alpha(width / 2, height / 2), 255);
-        assert!(alpha(width / 2, height - 12) > 0);
+        assert!(alpha(width / 2, height - 15) > 0);
     }
 
     fn verify_inside(hits: &[HitRegion], bounds: Rect) {
@@ -629,6 +629,12 @@ mod tests {
                         ControlCenterTab::Notifications => {
                             &["notification:one", "dnd", "clear-notifications"]
                         }
+                        ControlCenterTab::Capture => &[
+                            "cap-record:full",
+                            "cap-display:menu",
+                            "cap-shot:region",
+                            "cap-shot:color",
+                        ],
                         _ => &[],
                     };
                     for id in ids {

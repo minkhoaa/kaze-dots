@@ -10,7 +10,8 @@ StartLimitBurst=5
 Type=exec
 Slice=session.slice
 Environment=MALLOC_ARENA_MAX=2
-Environment=KAZE_SHELL_ASSET_DIR=%h/.local/share/kaze-shell
+Environment=MESA_GLTHREAD=false
+Environment=MESA_SHADER_CACHE_DISABLE=true
 EnvironmentFile=%t/kaze/session.env
 ExecStart=%h/.local/bin/kaze-shell daemon
 Restart=on-failure

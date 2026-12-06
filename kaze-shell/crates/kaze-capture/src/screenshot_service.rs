@@ -59,6 +59,8 @@ pub struct OutputOptions {
     pub format: ScreenshotFormat,
     pub quality: u8,
     pub backdrop: Option<ScreenshotBackdrop>,
+    pub geom_only: bool,
+    pub save_only_path: Option<PathBuf>,
 }
 
 impl Default for OutputOptions {
@@ -83,6 +85,8 @@ impl Default for OutputOptions {
             format: ScreenshotFormat::Png,
             quality: 90,
             backdrop: None,
+            geom_only: false,
+            save_only_path: None,
         }
     }
 }
@@ -154,6 +158,7 @@ pub fn parse_screenshot_ipc_request(
             "close-on-save" => Some(&mut options.close_on_save),
             "copy-on-close" => Some(&mut options.copy_on_close),
             "append-mode-suffix" => Some(&mut options.append_mode_suffix),
+            "geom-only" => Some(&mut options.geom_only),
             _ => None,
         };
         if let Some(field) = boolean {
@@ -167,7 +172,12 @@ pub fn parse_screenshot_ipc_request(
         if !on
             || !matches!(
                 key,
-                "pipe-command" | "directory" | "filename-pattern" | "format" | "quality"
+                "pipe-command"
+                    | "directory"
+                    | "filename-pattern"
+                    | "format"
+                    | "quality"
+                    | "save-only"
             )
         {
             return Err(CaptureError::Protocol(format!("unknown option {name}")));
@@ -199,6 +209,26 @@ pub fn parse_screenshot_ipc_request(
                     .ok()
                     .filter(|q| (1..=100).contains(q))
                     .ok_or_else(|| CaptureError::Protocol(format!("invalid quality {value}")))?
+            }
+            "save-only" => {
+                if value.trim().is_empty() {
+                    return Err(CaptureError::Protocol(format!("missing value for {name}")));
+                }
+                let resolved = resolve_path(&value, cwd);
+                if resolved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")
+                    })
+                {
+                    options.format = ScreenshotFormat::Jpeg;
+                }
+                options.save_only_path = Some(resolved);
+                options.save_to_file = true;
+                options.copy_to_clipboard = false;
+                options.pipe_to_command = false;
+                options.annotate = false;
             }
             _ => return Err(CaptureError::Protocol(format!("unknown option {name}"))),
         }

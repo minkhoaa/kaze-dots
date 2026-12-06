@@ -20,6 +20,19 @@ pub struct UiStatusSnapshot {
     pub nightlight_forced: bool,
     pub nightlight_kelvin: Option<i32>,
     pub resolved_theme_mode: String,
+    pub render_telemetry: kaze_shell_wayland::RenderTelemetry,
+    pub animating_surfaces: usize,
+    pub wallpaper_path: String,
+    pub outputs: Vec<String>,
+    pub active_workspace_id: i32,
+    pub workspaces: Vec<(i32, String, bool, usize)>,
+    pub windows: Vec<(String, String, String, String, bool)>,
+    pub active_window_address: String,
+    pub compositor_detected: String,
+    pub compositor_socket_connected: bool,
+    pub effective_font_scale_milli: u32,
+    pub last_settings_target: Option<String>,
+    pub layout_preset: String,
 }
 
 pub trait UiSurfaceHost: Send + Sync {
@@ -36,6 +49,9 @@ pub trait UiSurfaceHost: Send + Sync {
     }
     fn set_lockscreen(&self, _active: bool) -> Result<(), String> {
         Ok(())
+    }
+    fn request_region_geom(&self) -> Result<std::sync::mpsc::Receiver<String>, String> {
+        Err("region geometry selection unavailable".to_owned())
     }
 }
 

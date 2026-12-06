@@ -16,6 +16,7 @@ pub struct SurfaceTransition {
     pub opacity: f32,
     pub cached_frame: Option<FramePixmap>,
     pub crossfade_from: Option<FramePixmap>,
+    pub crossfade_from_scene: Option<Arc<Scene>>,
     pub crossfade_alpha: f32,
 }
 
@@ -31,6 +32,7 @@ impl Default for SurfaceTransition {
             opacity: 1.0,
             cached_frame: None,
             crossfade_from: None,
+            crossfade_from_scene: None,
             crossfade_alpha: 0.0,
         }
     }
@@ -40,6 +42,7 @@ impl SurfaceTransition {
     pub fn is_identity(&self) -> bool {
         self.cached_frame.is_none()
             && self.crossfade_from.is_none()
+            && self.crossfade_from_scene.is_none()
             && self.translate_x.abs() < 0.01
             && self.translate_y.abs() < 0.01
             && (self.scale_x - 1.0).abs() < 0.0005

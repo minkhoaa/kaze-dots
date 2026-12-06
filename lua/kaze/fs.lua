@@ -118,7 +118,15 @@ function M.expand_home(path, home)
 end
 
 function M.dirname(path)
-    return path:match("^(.*)/[^/]+$") or "."
+    local clean = path:gsub("/+$", "")
+    if clean == "" then
+        return path:sub(1, 1) == "/" and "/" or "."
+    end
+    local dir = clean:match("^(.*)/[^/]+$")
+    if dir == "" then
+        return "/"
+    end
+    return dir or "."
 end
 
 function M.file_exists(path)

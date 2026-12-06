@@ -37,6 +37,7 @@ setup_path()
 
 local fs = require("kaze.fs")
 local hypr_user = require("kaze.hypr_user")
+local json = require("kaze.json")
 local styles = require("kaze.styles")
 local toml_diff = require("kaze.toml_diff")
 
@@ -276,8 +277,6 @@ done
         q(config_home),
         q(config_home),
         q(config_home),
-        q(config_home),
-        q(config_home),
         q(fs.home()),
         q(fs.home()),
         q(config_home),
@@ -369,16 +368,55 @@ do
     end
 
     if has_kaze_shell then
-        local summary = fs.capture("kaze-shell doctor --offline 2>/dev/null") or ""
+        local doc_proc = io.popen("kaze-shell doctor --offline 2>&1", "r")
+        local summary = doc_proc and doc_proc:read("*a") or ""
+        local doc_ok, doc_why, doc_code = false, "exit", 1
+        if doc_proc then
+            doc_ok, doc_why, doc_code = doc_proc:close()
+        end
+        local doc_rc = fs.exit_status(doc_ok, doc_why, doc_code)
+        local saw_greeter_fail = false
         for line in summary:gmatch("[^\r\n]+") do
             local level, detail = line:match("^%[(%u+)%]%s+(greeter%-sync:.*)$")
-            if level == "OK" then report_ok(detail)
-            elseif level == "WARN" then report_warn(detail) end
+            if level == "OK" then
+                report_ok(detail)
+            elseif level == "WARN" then
+                report_warn(detail)
+            elseif level == "FAIL" then
+                saw_greeter_fail = true
+                report_fail(detail)
+            elseif line:match("^kaze%-shell doctor:%s*ok$") then
+                report_ok("kaze-shell: doctor --offline ok")
+            end
+        end
+        if doc_rc ~= 0 and not saw_greeter_fail then
+            local detail = summary:gsub("^%s+", ""):gsub("%s+$", ""):gsub("[\r\n]+", " ")
+            report_fail("kaze-shell: doctor --offline failed" .. (detail ~= "" and (": " .. detail) or ""))
         end
         if not offline then
             local plugins = fs.capture("kaze-shell plugin list 2>/dev/null") or ""
-            for line in plugins:gmatch("[^\r\n]+") do
-                if line:match("\tfaulted") then report_warn("kaze-shell: " .. line) end
+            local ok_pl, pl_data = pcall(json.decode, plugins)
+            if ok_pl and type(pl_data) == "table" then
+                local payload = type(pl_data.data) == "table" and pl_data.data or pl_data
+                for _, perr in ipairs(type(payload.errors) == "table" and payload.errors or {}) do
+                    if type(perr) == "string" and perr ~= "" then
+                        report_warn("kaze-shell: plugin error: " .. perr)
+                    end
+                end
+                for _, pitem in ipairs(type(payload.plugins) == "table" and payload.plugins or {}) do
+                    if type(pitem) == "table" then
+                        if pitem.state == "faulted" then
+                            local reason = (type(pitem.reason) == "string" and pitem.reason ~= "") and (" (" .. pitem.reason .. ")") or ""
+                            report_warn("kaze-shell: plugin " .. tostring(pitem.id or pitem.name or "unknown") .. " faulted" .. reason)
+                        elseif pitem.enabled == true and pitem.materialized == false then
+                            report_warn("kaze-shell: plugin " .. tostring(pitem.id or pitem.name or "unknown") .. " enabled but not materialized")
+                        end
+                    end
+                end
+            else
+                for line in plugins:gmatch("[^\r\n]+") do
+                    if line:match("\tfaulted") then report_warn("kaze-shell: " .. line) end
+                end
             end
         end
     end
@@ -467,8 +505,14 @@ end
 local hypr_sig = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
 if has_kaze_shell and not offline then
     local inspect = fs.capture("kaze-shell inspect 2>/dev/null") or ""
-    local detected = inspect:match('"detected"%s*:%s*"([%w_-]+)"')
-    if detected then report_ok("compositor.detected: " .. detected) end
+    local ok_in, insp_top = pcall(json.decode, inspect)
+    local detected = nil
+    if ok_in and type(insp_top) == "table" and type(insp_top.compositor) == "table" and type(insp_top.compositor.detected) == "string" then
+        detected = insp_top.compositor.detected
+    else
+        detected = inspect:match('"detected"%s*:%s*"([%w_-]+)"')
+    end
+    if detected and detected ~= "" then report_ok("compositor.detected: " .. detected) end
 end
 if offline then
     report_ok("session: skipped live compositor/systemd/D-Bus checks (--offline)")
@@ -619,7 +663,12 @@ else
             local inspect_out = fs.capture("kaze-shell inspect 2>/dev/null")
                 or fs.capture("kaze-shell msg status 2>/dev/null")
                 or ""
+            local ok_ins, insp = pcall(json.decode, inspect_out)
+            if not ok_ins or type(insp) ~= "table" then
+                insp = nil
+            end
             local owns_notif = (owner_out:find("kaze%-shell") ~= nil)
+                or (insp ~= nil and insp.notifications_bus_owned == true)
                 or (inspect_out:find('"notifications_bus_owned"%s*:%s*true') ~= nil)
             if owns_notif then
                 report_ok("kaze-shell: owns D-Bus org.freedesktop.Notifications")
@@ -629,11 +678,42 @@ else
 
             local tray_out = fs.capture("busctl --user status org.kde.StatusNotifierWatcher 2>/dev/null") or ""
             local owns_tray = (tray_out:find("kaze%-shell") ~= nil)
+                or (insp ~= nil and insp.tray_bus_owned == true)
                 or (inspect_out:find('"tray_bus_owned"%s*:%s*true') ~= nil)
             if owns_tray then
                 report_ok("kaze-shell: owns D-Bus org.kde.StatusNotifierWatcher")
             else
                 report_fail("kaze-shell: does not own D-Bus org.kde.StatusNotifierWatcher")
+            end
+
+            if insp ~= nil then
+                if type(insp.hypr_connected) == "boolean" then
+                    if insp.hypr_connected then
+                        report_ok("kaze-shell: Hyprland IPC connected")
+                    else
+                        report_warn("kaze-shell: hypr_connected=false in inspect")
+                    end
+                end
+                if type(insp.render) == "table" then
+                    local mode = tostring(insp.render.backendMode or "unknown")
+                    local gpu = insp.render.gpuActive == true and "true" or "false"
+                    local fb = tonumber(insp.render.gpuFallbacks) or 0
+                    report_ok(string.format("kaze-shell: render backend=%s (gpu=%s, fallbacks=%d)", mode, gpu, fb))
+                end
+                if type(insp.namespaces) == "table" then
+                    if #insp.namespaces > 0 then
+                        report_ok(string.format("kaze-shell: %d active layer surface(s)", #insp.namespaces))
+                    else
+                        report_warn("kaze-shell: no active layer surfaces reported in inspect")
+                    end
+                end
+                if type(insp.locked) == "boolean" then
+                    if insp.locked then
+                        report_warn("kaze-shell: session currently locked")
+                    else
+                        report_ok("kaze-shell: lock state unlocked")
+                    end
+                end
             end
 
             if inspect_out:find('"polkit_bus_owned"%s*:') then

@@ -20,6 +20,37 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 std::thread_local! {
     static CURRENT_CALLER_CWD: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static DEFERRED_REPLY: RefCell<Option<std::sync::mpsc::Receiver<String>>> =
+        const { RefCell::new(None) };
+}
+
+const DEFERRED_DEADLINE: Duration = Duration::from_secs(120);
+
+pub fn defer_current_reply(receiver: std::sync::mpsc::Receiver<String>) {
+    DEFERRED_REPLY.with(|slot| {
+        *slot.borrow_mut() = Some(receiver);
+    });
+}
+
+fn clear_deferred_reply() {
+    DEFERRED_REPLY.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+struct DeferredReplyClearGuard;
+
+impl DeferredReplyClearGuard {
+    fn new() -> Self {
+        clear_deferred_reply();
+        Self
+    }
+}
+
+impl Drop for DeferredReplyClearGuard {
+    fn drop(&mut self) {
+        clear_deferred_reply();
+    }
 }
 
 struct CurrentCallerCwdScope(Option<PathBuf>);
@@ -129,6 +160,7 @@ impl Drop for Listener {
 
 enum Frame {
     Read(Vec<u8>),
+    Deferred(std::sync::mpsc::Receiver<String>),
     Write { reply: String, offset: usize },
 }
 
@@ -141,14 +173,17 @@ struct Connection {
 impl Connection {
     fn poll_fd(&self) -> PollFd {
         let mut fd = readable(self.socket.as_raw_fd());
-        if matches!(self.frame, Frame::Write { .. }) {
-            fd.events = libc::POLLOUT;
+        match self.frame {
+            Frame::Write { .. } => fd.events = libc::POLLOUT,
+            Frame::Deferred(_) => fd.events = 0,
+            Frame::Read(_) => {}
         }
         fd
     }
 
-    fn advance(&mut self, service: &IpcService) -> bool {
+    fn advance(&mut self, service: &IpcService, revents: i16) -> bool {
         if let Frame::Read(command) = &mut self.frame {
+            clear_deferred_reply();
             let mut buffer = [0; 4096];
             let reply = loop {
                 let limit = buffer.len().min(MAX_COMMAND_BYTES - command.len());
@@ -158,6 +193,7 @@ impl Connection {
                 if Instant::now() >= self.deadline {
                     if let Some(newline) = command.iter().position(|byte| *byte == b'\n') {
                         let line = &command[..newline];
+                        clear_deferred_reply();
                         break service.execute_socket(line.strip_suffix(b"\r").unwrap_or(line));
                     }
                     if command.is_empty() {
@@ -167,15 +203,38 @@ impl Connection {
                 }
                 match self.socket.read(&mut buffer[..limit]) {
                     Ok(0) if command.is_empty() => return false,
-                    Ok(0) => break service.execute_socket(command),
+                    Ok(0) => {
+                        clear_deferred_reply();
+                        break service.execute_socket(command);
+                    }
                     Ok(count) => command.extend_from_slice(&buffer[..count]),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
                     Err(_) => return false,
                 }
             };
-            self.frame = Frame::Write { reply, offset: 0 };
-            self.deadline = Instant::now() + DEADLINE;
+            if let Some(receiver) = DEFERRED_REPLY.with(|slot| slot.borrow_mut().take()) {
+                self.frame = Frame::Deferred(receiver);
+                self.deadline = Instant::now() + DEFERRED_DEADLINE;
+            } else {
+                self.frame = Frame::Write { reply, offset: 0 };
+                self.deadline = Instant::now() + DEADLINE;
+            }
+        }
+        if let Frame::Deferred(receiver) = &self.frame {
+            if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                return false;
+            }
+            match receiver.try_recv() {
+                Ok(reply) => {
+                    self.frame = Frame::Write { reply, offset: 0 };
+                    self.deadline = Instant::now() + DEADLINE;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    return Instant::now() < self.deadline;
+                }
+            }
         }
         if let Frame::Write { reply, offset } = &mut self.frame {
             while *offset < reply.len() && Instant::now() < self.deadline {
@@ -355,6 +414,7 @@ impl IpcService {
     }
 
     pub fn execute(&self, line: &str) -> String {
+        let _clear = DeferredReplyClearGuard::new();
         self.execute_bytes(line.as_bytes())
     }
 
@@ -454,6 +514,19 @@ impl IpcService {
         self.accept_connections();
     }
 
+    pub fn has_deferred(&self) -> bool {
+        self.connections
+            .borrow()
+            .values()
+            .any(|conn| matches!(conn.frame, Frame::Deferred(_)))
+    }
+
+    pub fn flush_deferred(&self) {
+        if self.has_deferred() {
+            self.process_ready(&[]);
+        }
+    }
+
     pub fn dispatch_poll(&self, fds: &[PollFd]) {
         let Some((listener, clients)) = fds.split_first() else {
             return;
@@ -469,31 +542,30 @@ impl IpcService {
 
     fn process_ready(&self, clients: &[PollFd]) {
         let now = Instant::now();
-        let mut ready = [0; MAX_CONNECTIONS];
+        let mut ready = [(0, 0i16); MAX_CONNECTIONS];
         let mut count = 0;
         for (&fd, connection) in self.connections.borrow().iter() {
-            if clients.is_empty()
-                || now >= connection.deadline
-                || clients
-                    .iter()
-                    .any(|entry| entry.fd == fd && entry.revents != 0)
-            {
-                ready[count] = fd;
+            let revents = clients
+                .iter()
+                .find(|entry| entry.fd == fd)
+                .map_or(0, |entry| entry.revents);
+            if clients.is_empty() || now >= connection.deadline || revents != 0 {
+                ready[count] = (fd, revents);
                 count += 1;
             }
         }
-        for &fd in &ready[..count] {
+        for &(fd, revents) in &ready[..count] {
             let connection = self.connections.borrow_mut().remove(&fd);
             if let Some(connection) = connection {
-                self.advance_connection(fd, connection);
+                self.advance_connection(fd, connection, revents);
             }
         }
     }
 
-    fn advance_connection(&self, fd: RawFd, mut connection: Connection) {
+    fn advance_connection(&self, fd: RawFd, mut connection: Connection, revents: i16) {
         self.in_flight.set(self.in_flight.get() + 1);
         let _flight = InFlight(&self.in_flight);
-        if connection.advance(self) {
+        if connection.advance(self, revents) {
             self.connections.borrow_mut().insert(fd, connection);
         }
     }
@@ -534,7 +606,7 @@ impl IpcService {
                 deadline: Instant::now() + DEADLINE,
                 frame: Frame::Read(Vec::new()),
             };
-            self.advance_connection(fd, connection);
+            self.advance_connection(fd, connection, 0);
         }
     }
 }
@@ -765,6 +837,58 @@ mod tests {
             service.execute("unknown"),
             "error: unknown command (try: kaze-shell msg --help)\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_connection_closes_on_client_hangup_and_execute_clears_deferred() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ipc.sock");
+        let mut service = IpcService::new();
+        service.start_at(&path)?;
+        let senders = RefCell::new(Vec::new());
+        service.bind(
+            find_msg_command("clipboard-copy").expect("schema"),
+            move |args| {
+                if args == "defer" {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    senders.borrow_mut().push(tx);
+                    defer_current_reply(rx);
+                }
+                "ok\n".to_owned()
+            },
+            IpcHandlerOptions::default(),
+        );
+        assert_eq!(service.execute("clipboard-copy defer"), "ok\n");
+        let mut normal = UnixStream::connect(&path)?;
+        normal.set_read_timeout(Some(Duration::from_secs(1)))?;
+        normal.write_all(b"clipboard-copy plain")?;
+        normal.shutdown(Shutdown::Write)?;
+        service.dispatch();
+        let mut reply = String::new();
+        normal.read_to_string(&mut reply)?;
+        assert_eq!(reply, "ok\n");
+        assert!(!service.has_deferred());
+
+        let mut peer = UnixStream::connect(&path)?;
+        peer.write_all(b"clipboard-copy defer")?;
+        peer.shutdown(Shutdown::Write)?;
+        service.dispatch();
+        assert!(service.has_deferred());
+        drop(peer);
+        let mut source = IpcPollSource::new(&service);
+        let mut fds = Vec::new();
+        source.append_poll_fds(&mut fds);
+        assert_eq!(fds.len(), 2);
+        assert_eq!(fds[1].events, 0);
+        assert_eq!(
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 1000) },
+            1
+        );
+        assert_ne!(fds[1].revents & libc::POLLHUP, 0);
+        source.dispatch(&fds, 0);
+        assert!(!service.has_deferred());
+        assert_eq!(service.connections.borrow().len(), 0);
         Ok(())
     }
 }

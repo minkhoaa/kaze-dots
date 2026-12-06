@@ -643,7 +643,10 @@ pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette)
                 next_y += 46.0;
             }
             if show_actions {
-                let bar = centered(region(next_y + 12.0, 38.0), 340.0, 38.0);
+                let bar_w = (card.width - 40.0).min(404.0);
+                let gap = 8.0;
+                let btn_w = ((bar_w - 2.0 * gap) / 3.0).floor();
+                let bar = centered(region(next_y + 12.0, 38.0), btn_w * 3.0 + 2.0 * gap, 38.0);
                 for (i, (text, icon, variant)) in [
                     ("Suspend", "player-pause", ButtonVariant::Outline),
                     ("Reboot", "refresh", ButtonVariant::Outline),
@@ -652,14 +655,19 @@ pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette)
                 .into_iter()
                 .enumerate()
                 {
-                    button(
+                    let id = format!("session:{i}");
+                    Button {
+                        leading: Some(icon),
+                        padding_x: Some(10.0),
+                        state: ControlState {
+                            disabled: state.authenticating,
+                            ..ControlState::default()
+                        },
+                        ..Button::new(&id, text, variant)
+                    }
+                    .draw(
                         canvas,
-                        rect(bar.x + i as f32 * 116.0, bar.y, 108.0, bar.height),
-                        &format!("session:{i}"),
-                        text,
-                        Some(icon),
-                        variant,
-                        !state.authenticating,
+                        rect(bar.x + i as f32 * (btn_w + gap), bar.y, btn_w, bar.height),
                     );
                 }
             }

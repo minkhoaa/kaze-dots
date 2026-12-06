@@ -34,6 +34,7 @@ pub enum ControlCenterTab {
     System,
     Weather,
     ScreenTime,
+    Capture,
 }
 
 impl ControlCenterTab {
@@ -51,6 +52,7 @@ impl ControlCenterTab {
             "system" | "sys" | "dashboard" | "dash" => Some(Self::System),
             "weather" | "wx" => Some(Self::Weather),
             "screentime" | "screen-time" | "screen_time" => Some(Self::ScreenTime),
+            "capture" | "record" | "share" | "tools" => Some(Self::Capture),
             _ => None,
         }
     }
@@ -69,6 +71,7 @@ impl ControlCenterTab {
             Self::System => "system",
             Self::Weather => "weather",
             Self::ScreenTime => "screen-time",
+            Self::Capture => "capture",
         }
     }
 
@@ -86,6 +89,7 @@ impl ControlCenterTab {
             Self::System => "Dashboard",
             Self::Weather => "Weather",
             Self::ScreenTime => "Screen Time",
+            Self::Capture => "Capture & Share",
         }
     }
 }
@@ -819,6 +823,11 @@ impl ControlCenter {
                 section(&mut d, bounds, content_top, "Screen Time", p);
                 section(&mut d, bounds, 164.0, "Today: no usage data", p);
                 section(&mut d, bounds, 214.0, "Most used applications", p);
+            }
+            ControlCenterTab::Capture => {
+                section(&mut d, bounds, content_top, "Screen Recording", p);
+                section(&mut d, bounds, 164.0, "Display & Share", p);
+                section(&mut d, bounds, 214.0, "Screenshots & Color", p);
             }
         }
         let mut root = UiRoot::new();

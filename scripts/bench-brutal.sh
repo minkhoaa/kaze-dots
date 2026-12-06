@@ -99,7 +99,7 @@ stage_binary() {
         (
             cd -- "$ROOT/kaze-shell"
             CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR" cargo build --target-dir "$CARGO_TARGET_DIR" \
-                --release --frozen -p kaze-cli
+                --release --frozen -p kaze-app --bin kaze-shell
         )
     fi
     [[ -f "$KAZE_SHELL_BIN" && -x "$KAZE_SHELL_BIN" ]] || die "missing executable $KAZE_SHELL_BIN"
@@ -264,6 +264,10 @@ printf 'return { display_hotplug_menu = false }\n' > "$HOME/.config/hypr/user.lu
 "$HOME/kaze-dots/scripts/apply.sh" --yes
 test -x "$HOME/.local/bin/kaze-shell"
 GUEST
+default_wallpaper_enabled=0
+if ssh_guest 'grep -Eq "^\[wallpaper\]" "$HOME/.config/kaze-shell/config.toml" && awk "/^\[wallpaper\]/{f=1;next}/^\[/{f=0}f && /^enabled *= *true/{ok=1}END{exit !ok}" "$HOME/.config/kaze-shell/config.toml"'; then
+    default_wallpaper_enabled=1
+fi
 stop_bench_vm
 rm -f -- "$VMDIR/vm.pid"
 
@@ -272,9 +276,12 @@ wait_session
 printf '%s\n' "$boot_status" > "$OUT_DIR/boot.status"
 
 sample() {
-    local phase=$1 seconds=$2 status=0
+    local phase=$1 seconds=$2 status=0 wp_flag=""
+    if (( default_wallpaper_enabled )); then
+        wp_flag=" --wallpaper"
+    fi
     printf '==> %s idle sampler (%ss)\n' "$phase" "$seconds"
-    ssh_guest "python3 -u ~/kaze-dots/tests/vm/idle_sampler.py --phase $phase --seconds $seconds --guest-sudo-pss" \
+    ssh_guest "python3 -u ~/kaze-dots/tests/vm/idle_sampler.py --phase $phase --seconds $seconds --guest-sudo-pss${wp_flag}" \
         > "$OUT_DIR/${phase,,}_sampler.txt" 2>&1 || status=$?
     cat -- "$OUT_DIR/${phase,,}_sampler.txt"
     printf '%s\n' "$status" > "$OUT_DIR/${phase,,}_sampler.status"

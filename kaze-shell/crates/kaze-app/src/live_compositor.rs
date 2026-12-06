@@ -102,6 +102,37 @@ impl LiveCompositor {
         self.kind.clone()
     }
 
+    pub fn detected_name(&self) -> &'static str {
+        match self.kind {
+            CompositorKind::Hyprland => "hyprland",
+            CompositorKind::Niri => "niri",
+            CompositorKind::Sway => "sway",
+            CompositorKind::Unknown => {
+                self.platform
+                    .as_ref()
+                    .map_or("unknown", |platform| match platform.kind() {
+                        kaze_compositors::compositor_detect::CompositorKind::Hyprland => "hyprland",
+                        kaze_compositors::compositor_detect::CompositorKind::Niri => "niri",
+                        kaze_compositors::compositor_detect::CompositorKind::Sway => "sway",
+                        kaze_compositors::compositor_detect::CompositorKind::Labwc => "labwc",
+                        kaze_compositors::compositor_detect::CompositorKind::Mango => "mango",
+                        kaze_compositors::compositor_detect::CompositorKind::Umbriel => "umbriel",
+                        kaze_compositors::compositor_detect::CompositorKind::Dwl => "dwl",
+                        kaze_compositors::compositor_detect::CompositorKind::Kde => "kde",
+                        kaze_compositors::compositor_detect::CompositorKind::Unknown => "unknown",
+                    })
+            }
+        }
+    }
+
+    pub fn is_socket_connected(&self) -> bool {
+        self.event_fd().is_some()
+            || self
+                .platform
+                .as_ref()
+                .is_some_and(kaze_compositors::compositor_platform::Platform::is_connected)
+    }
+
     pub fn event_fd(&self) -> Option<RawFd> {
         if let Some(stream) = self.event_stream.as_ref() {
             return match stream {
@@ -157,12 +188,19 @@ impl LiveCompositor {
     pub fn cycle_keyboard_layout(&self) -> Result<(), String> {
         match self.kind {
             CompositorKind::Hyprland => {
-                let _ = std::process::Command::new("hyprctl")
+                if let Ok(mut child) = std::process::Command::new("hyprctl")
                     .args(["switchxkblayout", "all", "next"])
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
-                    .spawn();
+                    .spawn()
+                {
+                    let _ = std::thread::Builder::new()
+                        .name("kaze-reap".to_owned())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                }
                 Ok(())
             }
             CompositorKind::Niri => {

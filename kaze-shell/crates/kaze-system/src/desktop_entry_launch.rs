@@ -1,4 +1,5 @@
 use crate::desktop_entry::{DesktopAction, DesktopEntry, DesktopSources};
+use crate::freedesktop_key_file::unescape_value;
 use crate::{process, terminal_launch};
 use std::collections::HashMap;
 use std::io;
@@ -41,27 +42,6 @@ pub enum PrepareError {
     NoTerminal,
 }
 
-fn decode_desktop_string_value(value: &str) -> String {
-    let mut result = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                result.push(match next {
-                    's' => ' ',
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    _ => next,
-                });
-                continue;
-            }
-        }
-        result.push(c);
-    }
-    result
-}
-
 fn tokenize(exec: &str) -> Result<Vec<String>, PrepareError> {
     let mut args = Vec::new();
     let mut arg = String::new();
@@ -102,6 +82,9 @@ fn tokenize(exec: &str) -> Result<Vec<String>, PrepareError> {
         }
         arg.push(c);
         token_started = true;
+    }
+    if in_single || in_double {
+        return Err(PrepareError::UnterminatedQuote);
     }
     if token_started {
         args.push(arg);
@@ -220,7 +203,7 @@ pub fn prepare_command(
     options: &terminal_launch::Options,
 ) -> Result<Vec<String>, PrepareError> {
     let mut args = Vec::new();
-    let decoded = decode_desktop_string_value(exec);
+    let decoded = unescape_value(exec);
     let tokens = tokenize(&strip_deprecated_field_codes(&decoded))?;
     if tokens
         .first()
@@ -528,5 +511,37 @@ mod tests {
         let args =
             prepare_command("FOO=bar app %c", true, &context, &options).expect("terminal Exec");
         assert_eq!(&args[1..], &["-e", "env", "FOO=bar", "app", "name; $HOME"]);
+    }
+
+    #[test]
+    fn rejects_unterminated_quotes_and_preserves_double_quoted_escapes() {
+        assert_eq!(
+            prepare_command(
+                "app \"unterminated",
+                false,
+                &Default::default(),
+                &Default::default(),
+            ),
+            Err(PrepareError::UnterminatedQuote)
+        );
+        assert_eq!(
+            prepare_command(
+                "app 'unterminated",
+                false,
+                &Default::default(),
+                &Default::default(),
+            ),
+            Err(PrepareError::UnterminatedQuote)
+        );
+        assert_eq!(
+            prepare_command(
+                r#"app "a \"b c\"" "d \\"e f\\"" "g\\\\h \\$i""#,
+                false,
+                &Default::default(),
+                &Default::default(),
+            )
+            .expect("escaped quotes"),
+            vec!["app", "a \"b c\"", "d \"e f\"", "g\\h $i"]
+        );
     }
 }

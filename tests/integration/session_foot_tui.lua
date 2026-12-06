@@ -1067,7 +1067,7 @@ exit "${TEST_BUSCTL_EXIT:-0}"
         "org.freedesktop.login1", "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager", "LidClosed",
       }
-      local expected_dpms_all = { "dispatch", 'hl.dsp.dpms({ action = "on" })' }
+      local expected_dpms_all = { "dispatch", "dpms", "on" }
 
       -- Case 1: LidClosed == "b false" -> global dpms on
       sb:clear_calls()

@@ -22,7 +22,8 @@ pub use ipc_client::{
 pub use ipc_invocation_context::IpcInvocationContext;
 pub use ipc_poll_source::IpcPollSource;
 pub use ipc_service::{
-    HandlerInfo, InvocationScope, IpcActionEditorVisibility, IpcHandlerOptions, IpcService,
+    defer_current_reply, HandlerInfo, InvocationScope, IpcActionEditorVisibility,
+    IpcHandlerOptions, IpcService,
 };
 pub use pixel_stream_client::{PixelFrame, PixelStreamClient};
 pub use pixel_stream_service::{PixelStreamClientId, PixelStreamService};

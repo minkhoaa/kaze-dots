@@ -232,6 +232,9 @@ pub fn parse_solid_color(spec: &str) -> Option<Color> {
         .strip_prefix("color:")?
         .trim()
         .trim_start_matches('#');
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         8 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -664,6 +667,17 @@ mod tests {
         assert_eq!(
             reds(WallpaperFillMode::Tile),
             [0, 100, 0, 100, 120, 220, 120, 220, 0, 100, 0, 100]
+        );
+    }
+
+    #[test]
+    fn parse_solid_color_rejects_multibyte_utf8_without_panicking() {
+        assert_eq!(parse_solid_color("color:#\u{65e5}"), None);
+        assert_eq!(parse_solid_color("color:#\u{65e5}\u{65e5}"), None);
+        assert_eq!(parse_solid_color("color:#\u{1f525}\u{1f525}"), None);
+        assert_eq!(
+            parse_solid_color("color:#123456"),
+            Some(Color::rgba(0x12, 0x34, 0x56, 0xff))
         );
     }
 }

@@ -99,6 +99,10 @@ main() {
                 ;;
             --dir=*)
                 TARGET_DIR="${1#--dir=}"
+                if [[ -z "$TARGET_DIR" ]]; then
+                    echo "bootstrap.sh: --dir requires a path" >&2
+                    exit 2
+                fi
                 shift
                 ;;
             --repo)
@@ -111,6 +115,10 @@ main() {
                 ;;
             --repo=*)
                 REPO_URL="${1#--repo=}"
+                if [[ -z "$REPO_URL" ]]; then
+                    echo "bootstrap.sh: --repo requires a URL" >&2
+                    exit 2
+                fi
                 shift
                 ;;
             --branch)
@@ -123,6 +131,10 @@ main() {
                 ;;
             --branch=*)
                 BRANCH="${1#--branch=}"
+                if [[ -z "$BRANCH" ]]; then
+                    echo "bootstrap.sh: --branch requires a ref" >&2
+                    exit 2
+                fi
                 shift
                 ;;
             --dry-run|--check)

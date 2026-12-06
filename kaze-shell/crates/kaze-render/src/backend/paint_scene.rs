@@ -7,9 +7,14 @@ use crate::backend::analytic::{
     draw_ring_sdf, draw_spinner_sdf, gaussian_blur_rgba,
 };
 use crate::backend::RenderError;
-use crate::core::styles::ColorF;
-use crate::core::Rect;
-use crate::scene::graph::{PaintOp, PaintScene, TextAlign, TextBaselineMode, TextWrap};
+use crate::core::styles::{
+    ColorF, FillStyle, Gradient4, GradientStop, ImageFitMode, ImageStyle, Mat3, Radii, RectStyle,
+};
+use crate::core::{Color, CornerRadius, Rect};
+use crate::scene::graph::{
+    GlyphPayload, PaintOp, PaintScene, TextAlign, TextBaselineMode, TextPayload, TextWrap,
+};
+use crate::scene::{RenderCommand, Scene};
 use crate::text::exact::{ExactTextEngine, TextSpec};
 
 static EXACT_TEXT: OnceLock<Mutex<ExactTextEngine>> = OnceLock::new();
@@ -31,6 +36,479 @@ fn intersect_rect(a: Rect, b: Rect) -> Rect {
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
+struct RoundedClipCorner {
+    x0: u32,
+    y0: u32,
+    rw: u32,
+    rh: u32,
+    saved: Vec<u8>,
+}
+
+struct RoundedClipLayer {
+    rect: Rect,
+    radius: f32,
+    corners: [RoundedClipCorner; 4],
+}
+
+fn save_rounded_clip_layer(
+    buf: &[u8],
+    width: u32,
+    height: u32,
+    scale: f32,
+    clip_rect: Rect,
+    radius: f32,
+    scissor: Rect,
+) -> Option<RoundedClipLayer> {
+    if !radius.is_finite() || radius <= 0.0 || scissor.is_empty() || clip_rect.is_empty() {
+        return None;
+    }
+    let r = radius.clamp(0.0, clip_rect.width.min(clip_rect.height) * 0.5);
+    if r <= 0.0 {
+        return None;
+    }
+    let sx0 = (scissor.x * scale).floor().clamp(0.0, width as f32) as u32;
+    let sy0 = (scissor.y * scale).floor().clamp(0.0, height as f32) as u32;
+    let sx1 = (scissor.right() * scale).ceil().clamp(0.0, width as f32) as u32;
+    let sy1 = (scissor.bottom() * scale).ceil().clamp(0.0, height as f32) as u32;
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return None;
+    }
+    let mid_x = ((clip_rect.x + clip_rect.width * 0.5) * scale)
+        .round()
+        .clamp(sx0 as f32, sx1 as f32) as u32;
+    let mid_y = ((clip_rect.y + clip_rect.height * 0.5) * scale)
+        .round()
+        .clamp(sy0 as f32, sy1 as f32) as u32;
+    let left_end = (((clip_rect.x + r) * scale).ceil().max(0.0) as u32)
+        .saturating_add(2)
+        .clamp(sx0, mid_x);
+    let right_start = (((clip_rect.right() - r) * scale).floor().max(0.0) as u32)
+        .saturating_sub(2)
+        .clamp(mid_x, sx1);
+    let top_end = (((clip_rect.y + r) * scale).ceil().max(0.0) as u32)
+        .saturating_add(2)
+        .clamp(sy0, mid_y);
+    let bottom_start = (((clip_rect.bottom() - r) * scale).floor().max(0.0) as u32)
+        .saturating_sub(2)
+        .clamp(mid_y, sy1);
+    let boxes = [
+        (sx0, sy0, left_end, top_end),
+        (right_start, sy0, sx1, top_end),
+        (sx0, bottom_start, left_end, sy1),
+        (right_start, bottom_start, sx1, sy1),
+    ];
+    let corners = boxes.map(|(x0, y0, x1, y1)| {
+        let rw = x1.saturating_sub(x0);
+        let rh = y1.saturating_sub(y0);
+        let mut saved = vec![0u8; (rw as usize) * (rh as usize) * 4];
+        if rw > 0 && rh > 0 {
+            let row_bytes = rw as usize * 4;
+            for row in 0..rh {
+                let src = (((y0 + row) as usize) * (width as usize) + x0 as usize) * 4;
+                let dst = row as usize * row_bytes;
+                saved[dst..dst + row_bytes].copy_from_slice(&buf[src..src + row_bytes]);
+            }
+        }
+        RoundedClipCorner {
+            x0,
+            y0,
+            rw,
+            rh,
+            saved,
+        }
+    });
+    Some(RoundedClipLayer {
+        rect: clip_rect,
+        radius: r,
+        corners,
+    })
+}
+
+fn apply_rounded_clip_layer(buf: &mut [u8], width: u32, scale: f32, layer: &RoundedClipLayer) {
+    let r = layer.radius;
+    let rw = layer.rect.width;
+    let rh = layer.rect.height;
+    for (idx, corner) in layer.corners.iter().enumerate() {
+        if corner.rw == 0 || corner.rh == 0 {
+            continue;
+        }
+        for row in 0..corner.rh {
+            let py = corner.y0 + row;
+            let ly = (py as f32 + 0.5) / scale - layer.rect.y;
+            for col in 0..corner.rw {
+                let px = corner.x0 + col;
+                let lx = (px as f32 + 0.5) / scale - layer.rect.x;
+                let d = match idx {
+                    0 if lx < r && ly < r => (r - lx).hypot(r - ly) - r,
+                    1 if lx > rw - r && ly < r => (lx - (rw - r)).hypot(r - ly) - r,
+                    2 if lx < r && ly > rh - r => (r - lx).hypot(ly - (rh - r)) - r,
+                    3 if lx > rw - r && ly > rh - r => (lx - (rw - r)).hypot(ly - (rh - r)) - r,
+                    _ => continue,
+                };
+                let cov = (0.5 - d * scale).clamp(0.0, 1.0);
+                if cov >= 1.0 {
+                    continue;
+                }
+                let dst = (py as usize * width as usize + px as usize) * 4;
+                let src = (row as usize * corner.rw as usize + col as usize) * 4;
+                if cov <= 0.0 {
+                    buf[dst..dst + 4].copy_from_slice(&corner.saved[src..src + 4]);
+                } else {
+                    let inv = 1.0 - cov;
+                    for c in 0..4 {
+                        let s = f32::from(corner.saved[src + c]);
+                        let cur = f32::from(buf[dst + c]);
+                        buf[dst + c] = (s * inv + cur * cov).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn color_to_f(c: Color) -> ColorF {
+    ColorF::rgba(
+        f32::from(c.r) / 255.0,
+        f32::from(c.g) / 255.0,
+        f32::from(c.b) / 255.0,
+        f32::from(c.a) / 255.0,
+    )
+}
+
+fn radii_from_corner(r: CornerRadius, sx: f32) -> Radii {
+    Radii {
+        tl: (r.top_left * sx).max(0.0),
+        tr: (r.top_right * sx).max(0.0),
+        br: (r.bottom_right * sx).max(0.0),
+        bl: (r.bottom_left * sx).max(0.0),
+    }
+}
+
+pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintScene> {
+    if scene.width == 0 || scene.height == 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let valid_rect = |r: Rect| {
+        r.x.is_finite()
+            && r.y.is_finite()
+            && r.width.is_finite()
+            && r.height.is_finite()
+            && r.width >= 0.0
+            && r.height >= 0.0
+    };
+    let valid_radius = |r: CornerRadius| {
+        [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.0)
+    };
+    let mut ops = Vec::with_capacity(scene.commands.len());
+    let mut transforms = vec![(0.0_f32, 0.0_f32, 1.0_f32, 1.0_f32)];
+    for command in &scene.commands {
+        let (tx, ty, sx, sy) = *transforms.last().unwrap_or(&(0.0, 0.0, 1.0, 1.0));
+        let xform = |r: Rect| Rect::new(r.x * sx + tx, r.y * sy + ty, r.width * sx, r.height * sy);
+        match command {
+            RenderCommand::ClipPush(rect) => {
+                if !valid_rect(*rect) {
+                    return None;
+                }
+                ops.push(PaintOp::PushClip {
+                    rect: *rect,
+                    radius: 0.0,
+                });
+            }
+            RenderCommand::ClipPop => ops.push(PaintOp::PopClip),
+            RenderCommand::TransformPush {
+                translate,
+                scale: sc,
+            } => {
+                if !translate.x.is_finite()
+                    || !translate.y.is_finite()
+                    || !sc.x.is_finite()
+                    || !sc.y.is_finite()
+                    || sc.x < 0.0
+                    || sc.y < 0.0
+                {
+                    return None;
+                }
+                transforms.push((
+                    tx + translate.x * sx,
+                    ty + translate.y * sy,
+                    sx * sc.x,
+                    sy * sc.y,
+                ));
+            }
+            RenderCommand::TransformPop => {
+                if transforms.len() > 1 {
+                    transforms.pop();
+                }
+            }
+            RenderCommand::OpacityPush(value) => {
+                if !value.is_finite() {
+                    return None;
+                }
+                ops.push(PaintOp::PushOpacity(value.clamp(0.0, 1.0)));
+            }
+            RenderCommand::OpacityPop => ops.push(PaintOp::PopOpacity),
+            RenderCommand::Rect { rect, color } => {
+                if !valid_rect(*rect) {
+                    return None;
+                }
+                ops.push(PaintOp::Rect {
+                    rect: xform(*rect),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(color_to_f(*color)),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+            RenderCommand::RoundedRect {
+                rect,
+                radius,
+                color,
+            } => {
+                if !valid_rect(*rect) || !valid_radius(*radius) {
+                    return None;
+                }
+                ops.push(PaintOp::Rect {
+                    rect: xform(*rect),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(color_to_f(*color)),
+                        radii: radii_from_corner(*radius, sx),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+            RenderCommand::Border {
+                rect,
+                radius,
+                color,
+                width,
+            } => {
+                if !valid_rect(*rect) || !valid_radius(*radius) {
+                    return None;
+                }
+                ops.push(PaintOp::Rect {
+                    rect: xform(*rect),
+                    style: RectStyle {
+                        fill: FillStyle::None,
+                        border_color: color_to_f(*color),
+                        border_width: (*width * sx).max(0.0),
+                        radii: radii_from_corner(*radius, sx),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+            RenderCommand::Shadow {
+                rect,
+                radius,
+                color,
+                blur,
+                offset,
+            } => {
+                if !valid_rect(*rect)
+                    || !valid_radius(*radius)
+                    || !blur.is_finite()
+                    || *blur < 0.0
+                    || !offset.x.is_finite()
+                    || !offset.y.is_finite()
+                {
+                    return None;
+                }
+                let base = xform(*rect);
+                let base_color = color_to_f(*color);
+                let radii = radii_from_corner(*radius, sx);
+                for pass in (1..=6).rev() {
+                    let spread = *blur * pass as f32 / 6.0;
+                    let expanded = Rect::new(
+                        base.x + offset.x * sx - spread,
+                        base.y + offset.y * sy - spread,
+                        base.width + spread * 2.0,
+                        base.height + spread * 2.0,
+                    );
+                    let alpha =
+                        ((1.0 - pass as f32 / 7.0).powi(2) * base_color.a * 0.45).clamp(0.0, 1.0);
+                    ops.push(PaintOp::Rect {
+                        rect: expanded,
+                        style: RectStyle {
+                            fill: FillStyle::Solid(ColorF::rgba(
+                                base_color.r,
+                                base_color.g,
+                                base_color.b,
+                                alpha,
+                            )),
+                            radii,
+                            ..RectStyle::default()
+                        },
+                        transform: Mat3::identity(),
+                    });
+                }
+            }
+            RenderCommand::LinearGradient {
+                rect,
+                start,
+                end,
+                angle,
+            } => {
+                if !valid_rect(*rect) || !angle.is_finite() {
+                    return None;
+                }
+                ops.push(PaintOp::Rect {
+                    rect: xform(*rect),
+                    style: RectStyle {
+                        fill: FillStyle::LinearGradient(Gradient4 {
+                            stops: [
+                                GradientStop {
+                                    position: 0.0,
+                                    color: color_to_f(*start),
+                                },
+                                GradientStop {
+                                    position: 1.0,
+                                    color: color_to_f(*end),
+                                },
+                                GradientStop::default(),
+                                GradientStop::default(),
+                            ],
+                            count: 2,
+                            angle_rad: *angle,
+                        }),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+            RenderCommand::Image { rect, texture } => {
+                if !valid_rect(*rect) {
+                    return None;
+                }
+                ops.push(PaintOp::Image {
+                    rect: xform(*rect),
+                    texture: texture.clone(),
+                    style: ImageStyle {
+                        fit_mode: ImageFitMode::Stretch,
+                        ..ImageStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+            RenderCommand::Svg { rect, svg } => {
+                if !valid_rect(*rect) {
+                    return None;
+                }
+                if let Ok(texture) = crate::codecs::rasterize_svg(svg, scale) {
+                    ops.push(PaintOp::Image {
+                        rect: xform(*rect),
+                        texture,
+                        style: ImageStyle {
+                            fit_mode: ImageFitMode::Stretch,
+                            ..ImageStyle::default()
+                        },
+                        transform: Mat3::identity(),
+                    });
+                }
+            }
+            RenderCommand::Text {
+                position,
+                text,
+                color,
+                size,
+            } => {
+                if !position.x.is_finite()
+                    || !position.y.is_finite()
+                    || !size.is_finite()
+                    || *size < 0.0
+                {
+                    return None;
+                }
+                if text.is_empty() || *size <= 0.0 {
+                    continue;
+                }
+                let rx = position.x * sx + tx;
+                let ry = position.y * sy + ty;
+                let font_size = (*size * sx).max(1.0);
+                let box_w = (scene.width as f32 - rx).max(1.0);
+                let box_h = (font_size * 1.3).max(1.0);
+                ops.push(PaintOp::Text {
+                    rect: Rect::new(rx, ry, box_w, box_h),
+                    payload: TextPayload {
+                        text: text.clone(),
+                        font_family: String::new(),
+                        font_size,
+                        font_weight: 400,
+                        italic: false,
+                        color: color_to_f(*color),
+                        align: TextAlign::Start,
+                        wrap: TextWrap::None,
+                        max_lines: 0,
+                        ellipsis: false,
+                        baseline_mode: TextBaselineMode::Multiline,
+                        single_pua_ink_center: false,
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+            RenderCommand::Glyph { rect, name, color } => {
+                if !valid_rect(*rect) {
+                    return None;
+                }
+                let r = xform(*rect);
+                if crate::icons::has_icon_glyph(name) {
+                    ops.push(PaintOp::Glyph {
+                        rect: r,
+                        payload: GlyphPayload {
+                            name: name.clone(),
+                            size: r.width.min(r.height).max(1.0),
+                            color: color_to_f(*color),
+                        },
+                        transform: Mat3::identity(),
+                    });
+                } else {
+                    let glyph = name
+                        .chars()
+                        .find(|c| c.is_ascii_alphabetic())
+                        .map(|c| c.to_ascii_uppercase())
+                        .unwrap_or('?');
+                    ops.push(PaintOp::Text {
+                        rect: r,
+                        payload: TextPayload {
+                            text: glyph.to_string(),
+                            font_family: String::new(),
+                            font_size: (r.width.min(r.height) * 0.85).max(1.0),
+                            font_weight: 400,
+                            italic: false,
+                            color: color_to_f(*color),
+                            align: TextAlign::Center,
+                            wrap: TextWrap::None,
+                            max_lines: 1,
+                            ellipsis: false,
+                            baseline_mode: TextBaselineMode::CapCentered,
+                            single_pua_ink_center: false,
+                        },
+                        transform: Mat3::identity(),
+                    });
+                }
+            }
+            RenderCommand::BlurRegion { rect, radius } => {
+                if !valid_rect(*rect) {
+                    return None;
+                }
+                ops.push(PaintOp::BlurRegion {
+                    rect: xform(*rect),
+                    radius: (*radius as f32).clamp(0.0, 20.0),
+                });
+            }
+        }
+    }
+    Some(PaintScene {
+        width: scene.width,
+        height: scene.height,
+        scale,
+        ops,
+    })
+}
+
 pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
     if !scene.scale.is_finite() || scene.scale <= 0.0 || scene.width == 0 || scene.height == 0 {
         return Err(RenderError::InvalidDimensions);
@@ -40,6 +518,7 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
     let height = ((scene.height as f32) * scale).ceil().clamp(1.0, 16384.0) as u32;
     let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
     let mut clip_stack: Vec<Rect> = Vec::new();
+    let mut rounded_clips: Vec<Option<RoundedClipLayer>> = Vec::new();
     let mut opacity_stack: Vec<f32> = vec![1.0];
 
     for op in &scene.ops {
@@ -48,15 +527,21 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
             .map(|c| Rect::new(c.x * scale, c.y * scale, c.width * scale, c.height * scale));
         let active_opacity = opacity_stack.last().copied().unwrap_or(1.0);
         match op {
-            PaintOp::PushClip { rect, .. } => {
+            PaintOp::PushClip { rect, radius } => {
                 let next = match active_clip {
                     Some(prev) => intersect_rect(prev, *rect),
                     None => *rect,
                 };
                 clip_stack.push(next);
+                rounded_clips.push(save_rounded_clip_layer(
+                    &buf, width, height, scale, *rect, *radius, next,
+                ));
             }
             PaintOp::PopClip => {
                 clip_stack.pop();
+                if let Some(Some(layer)) = rounded_clips.pop() {
+                    apply_rounded_clip_layer(&mut buf, width, scale, &layer);
+                }
             }
             PaintOp::PushOpacity(value) => {
                 opacity_stack.push((active_opacity * value.clamp(0.0, 1.0)).clamp(0.0, 1.0));
@@ -337,6 +822,12 @@ pub fn render_paint_scene(scene: &PaintScene) -> Result<Pixmap, RenderError> {
         }
     }
 
+    while let Some(entry) = rounded_clips.pop() {
+        if let Some(layer) = entry {
+            apply_rounded_clip_layer(&mut buf, width, scale, &layer);
+        }
+    }
+
     let size = IntSize::from_wh(width, height).ok_or(RenderError::InvalidDimensions)?;
     Pixmap::from_vec(buf, size).ok_or(RenderError::InvalidDimensions)
 }
@@ -473,5 +964,103 @@ mod tests {
             })
         });
         assert!(hidpi_text_visible);
+    }
+
+    #[test]
+    fn legacy_render_commands_adapt_to_paint_scene_and_crossfade_scene_renders() {
+        use crate::backend::SoftwareRenderer;
+        use crate::core::Point;
+        use crate::scene::SurfaceTransition;
+        use std::sync::Arc;
+
+        let mut legacy = Scene::new(80, 40);
+        legacy.push(RenderCommand::RoundedRect {
+            rect: Rect::new(4.0, 4.0, 72.0, 32.0),
+            radius: CornerRadius::uniform(6.0),
+            color: Color::rgba(30, 80, 160, 255),
+        });
+        legacy.push(RenderCommand::Border {
+            rect: Rect::new(4.0, 4.0, 72.0, 32.0),
+            radius: CornerRadius::uniform(6.0),
+            color: Color::rgba(255, 255, 255, 200),
+            width: 1.0,
+        });
+        legacy.push(RenderCommand::Glyph {
+            rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+            name: "close".to_owned(),
+            color: Color::rgba(255, 255, 255, 255),
+        });
+        legacy.push(RenderCommand::Text {
+            position: Point::new(36.0, 12.0),
+            text: "OK".to_owned(),
+            color: Color::rgba(255, 255, 255, 255),
+            size: 12.0,
+        });
+        let adapted = scene_commands_to_paint_scene(&legacy, 1.0).expect("adapted");
+        assert_eq!(adapted.ops.len(), 4);
+        let pm = render_paint_scene(&adapted).expect("render adapted");
+        let center = pm.pixel(20, 20).expect("center");
+        assert!(center.alpha() > 200);
+
+        let mut prev = Scene::new(32, 32);
+        prev.push(RenderCommand::Rect {
+            rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+            color: Color::rgba(200, 0, 0, 255),
+        });
+        let mut next = Scene::new(32, 32);
+        next.push(RenderCommand::Rect {
+            rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+            color: Color::rgba(0, 0, 200, 255),
+        });
+        next.transition = Some(SurfaceTransition {
+            opacity: 0.5,
+            crossfade_from_scene: Some(Arc::new(prev)),
+            crossfade_alpha: 1.0,
+            ..SurfaceTransition::default()
+        });
+        let blended = SoftwareRenderer::new(1.0)
+            .render(&next, None)
+            .expect("crossfade");
+        let px = blended.pixel(16, 16).expect("px");
+        assert!(px.red() > 80 && px.blue() > 80);
+    }
+
+    #[test]
+    fn rounded_push_clip_masks_corners_and_preserves_background() {
+        let scene = PaintScene {
+            width: 40,
+            height: 40,
+            scale: 1.0,
+            ops: vec![
+                PaintOp::Rect {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(ColorF::rgba(0.0, 0.0, 1.0, 1.0)),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::PushClip {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    radius: 12.0,
+                },
+                PaintOp::Rect {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(ColorF::rgba(1.0, 0.0, 0.0, 1.0)),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                },
+                PaintOp::PopClip,
+            ],
+        };
+        let pm = render_paint_scene(&scene).expect("rounded clip render");
+        let corner = pm.pixel(0, 0).expect("corner");
+        assert_eq!(corner.red(), 0);
+        assert_eq!(corner.blue(), 255);
+        let center = pm.pixel(20, 20).expect("center");
+        assert_eq!(center.red(), 255);
+        assert_eq!(center.blue(), 0);
     }
 }
