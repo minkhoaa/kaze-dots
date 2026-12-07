@@ -1133,3 +1133,89 @@ fn clipboard_copy_and_clear_live_mode_enqueue_nonblocking_ops() {
     assert_eq!(state.clipboard.entries.len(), 1);
     assert_eq!(state.clipboard.entries[0].text, "pinned item");
 }
+
+#[test]
+fn pin_toolbar_buttons_adapt_to_width_without_overlap() {
+    for w in [64u32, 100, 150, 240] {
+        let btns = ShellGuiState::pin_toolbar_buttons(w);
+        assert!(btns.iter().any(|(k, _, _)| *k == PinButton::Close));
+        for (i, (_, r, _)) in btns.iter().enumerate() {
+            assert!(r.x >= 4.0, "width {w}: x={} out of bounds", r.x);
+            assert!(r.x + r.width <= w as f32, "width {w}: right edge overflow");
+            for (_, other, _) in btns.iter().skip(i + 1) {
+                let separated = r.x + r.width <= other.x || other.x + other.width <= r.x;
+                assert!(separated, "width {w}: overlapping toolbar buttons");
+            }
+        }
+    }
+    assert_eq!(ShellGuiState::pin_toolbar_buttons(240).len(), 4);
+    assert!(ShellGuiState::pin_toolbar_buttons(64).len() < 4);
+}
+
+#[test]
+fn pin_input_border_toggle_and_reset_one_to_one() {
+    let mut state = ShellGuiState::new();
+    let img = kaze_capture::ScreencopyImage::from_raw(160, 120, vec![0x80; 160 * 120 * 4])
+        .expect("valid image");
+    state.open_pin_overlay(
+        img,
+        kaze_capture::screenshot_geometry::LogicalRect {
+            x: 100,
+            y: 100,
+            width: 160,
+            height: 120,
+        },
+    );
+    if let Some(pin) = state.pin_overlay.as_mut() {
+        pin.scale = 1.8;
+        pin.opacity = 0.6;
+        pin.x = 5000;
+        pin.y = 5000;
+        pin.hovered = true;
+    }
+
+    assert!(state.handle_pin_input(&InputEvent::KeyPress {
+        key: "b".to_owned(),
+        modifiers: kaze_ui::input::Modifiers::default(),
+    }));
+    let pin_ref = state.pin_overlay.as_ref().expect("pin open");
+    assert!(!pin_ref.show_border);
+    let (_, scene) = state.render_pin_surface(1920, 1080).expect("pin renders");
+    let paint = scene.paint_scene.as_ref().expect("paint scene");
+    let img_radius = paint.ops.iter().find_map(|op| match op {
+        kaze_render::PaintOp::Image { style, .. } => Some(style.radius),
+        _ => None,
+    });
+    assert_eq!(img_radius, Some(0.0));
+
+    assert!(state.handle_pin_input(&InputEvent::KeyPress {
+        key: "0".to_owned(),
+        modifiers: kaze_ui::input::Modifiers::default(),
+    }));
+    let pin_ref = state.pin_overlay.as_ref().expect("pin open");
+    assert!((pin_ref.scale - 1.0).abs() < 1e-6);
+    assert!((pin_ref.opacity - 1.0).abs() < 1e-6);
+    assert!(pin_ref.x <= 1920 - 48);
+    assert!(pin_ref.y <= 1080 - 48);
+}
+
+#[test]
+fn pin_encode_and_save_png_writes_valid_unique_files_and_job_notifies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pixels = vec![0x44u8; 32 * 24 * 4];
+    let p1 = encode_and_save_pin_png(32, 24, &pixels, dir.path()).expect("save 1");
+    let p2 = encode_and_save_pin_png(32, 24, &pixels, dir.path()).expect("save 2");
+    assert_ne!(p1, p2);
+    let b1 = fs::read(&p1).expect("read p1");
+    let b2 = fs::read(&p2).expect("read p2");
+    assert!(b1.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(b2.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let mut state = ShellGuiState::new();
+    state.apply_background_job(CaptureJobResult::PinSaved(Ok(p1.clone())));
+    assert!(state
+        .notifications
+        .items
+        .iter()
+        .any(|n| n.id == 9966 && n.data.body == p1));
+}

@@ -407,6 +407,7 @@ enum CaptureJobResult {
     OcrDone(Result<String, (String, String)>),
     QrDone(Result<String, (String, String)>),
     PinPngCopied(Vec<u8>),
+    PinSaved(Result<String, String>),
     KeybindsLoaded {
         generation: u64,
         items: Vec<(String, String, String)>,
@@ -419,6 +420,14 @@ enum CaptureJobResult {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinButton {
+    Copy,
+    Save,
+    Ocr,
+    Close,
+}
+
 #[derive(Clone)]
 struct PinOverlayState {
     texture: kaze_render::core::Texture,
@@ -428,8 +437,9 @@ struct PinOverlayState {
     y: i32,
     scale: f32,
     opacity: f32,
+    show_border: bool,
     hovered: bool,
-    hover_btn: Option<u8>,
+    hover_btn: Option<PinButton>,
     drag_grab: Option<(f32, f32)>,
     pending_drag_pos: Option<Point>,
 }
@@ -3067,6 +3077,24 @@ impl ShellGuiState {
                     "Pinned image copied".to_owned(),
                     "Copied PNG to clipboard.".to_owned(),
                     Duration::from_secs(3),
+                );
+            }
+            CaptureJobResult::PinSaved(Ok(path)) => {
+                self.push_transient_notification(
+                    9966,
+                    "Kaze Pin".to_owned(),
+                    "Pinned image saved".to_owned(),
+                    path,
+                    Duration::from_secs(4),
+                );
+            }
+            CaptureJobResult::PinSaved(Err(err)) => {
+                self.push_transient_notification(
+                    9966,
+                    "Kaze Pin".to_owned(),
+                    "Failed to save pinned image".to_owned(),
+                    err,
+                    Duration::from_secs(4),
                 );
             }
             CaptureJobResult::KeybindsLoaded { generation, items } => {
@@ -6885,6 +6913,7 @@ impl ShellGuiState {
             y,
             scale,
             opacity: 1.0,
+            show_border: true,
             hovered: false,
             hover_btn: None,
             drag_grab: None,
@@ -6908,54 +6937,73 @@ impl ShellGuiState {
         (w, h)
     }
 
-    fn pin_button_rects(w: u32) -> (kaze_render::Rect, kaze_render::Rect) {
+    fn pin_toolbar_buttons(w: u32) -> Vec<(PinButton, kaze_render::Rect, &'static str)> {
         let btn_h = 24.0;
-        let close_w = 24.0;
-        let copy_w = 48.0;
         let pad = 8.0;
         let gap = 6.0;
-        let close_rect =
-            kaze_render::Rect::new((w as f32 - pad - close_w).max(4.0), pad, close_w, btn_h);
-        let copy_rect =
-            kaze_render::Rect::new((close_rect.x - gap - copy_w).max(4.0), pad, copy_w, btn_h);
-        (copy_rect, close_rect)
+        let wf = w as f32;
+        let mut out = Vec::with_capacity(4);
+        let close_w = 24.0;
+        let close_x = (wf - pad - close_w).max(4.0);
+        out.push((
+            PinButton::Close,
+            kaze_render::Rect::new(close_x, pad, close_w, btn_h),
+            "X",
+        ));
+        let mut cursor_x = close_x;
+        for (kind, label, bw) in [
+            (PinButton::Copy, "COPY", 46.0),
+            (PinButton::Save, "SAVE", 46.0),
+            (PinButton::Ocr, "OCR", 38.0),
+        ] {
+            let next_x = cursor_x - gap - bw;
+            if next_x >= pad {
+                out.push((kind, kaze_render::Rect::new(next_x, pad, bw, btn_h), label));
+                cursor_x = next_x;
+            } else {
+                break;
+            }
+        }
+        out
     }
 
     fn render_pin_surface(&self, monitor_w: u32, monitor_h: u32) -> Option<(SurfaceSpec, Scene)> {
         let pin = self.pin_overlay.as_ref()?;
         let (w, h) = Self::pin_surface_size(pin, monitor_w, monitor_h);
-        let f2u = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let border_c = ColorF::rgba(
             self.style.primary.r,
             self.style.primary.g,
             self.style.primary.b,
             0.9 * pin.opacity,
         );
-        let mut ops = Vec::with_capacity(8);
+        let radius = if pin.show_border { 10.0 } else { 0.0 };
+        let mut ops = Vec::with_capacity(14);
         ops.push(kaze_render::PaintOp::Image {
             rect: kaze_render::Rect::new(0.0, 0.0, w as f32, h as f32),
             texture: pin.texture.clone(),
             style: kaze_render::core::styles::ImageStyle {
                 fit_mode: kaze_render::core::styles::ImageFitMode::Stretch,
                 opacity: pin.opacity.clamp(0.2, 1.0),
-                radius: 10.0,
+                radius,
                 ..kaze_render::core::styles::ImageStyle::default()
             },
             transform: kaze_render::core::styles::Mat3::identity(),
         });
-        ops.push(kaze_render::PaintOp::Rect {
-            rect: kaze_render::Rect::new(0.0, 0.0, w as f32, h as f32),
-            style: kaze_render::core::styles::RectStyle {
-                fill: kaze_render::core::styles::FillStyle::Solid(ColorF::transparent()),
-                border_color: border_c,
-                border_width: 1.5,
-                radii: kaze_render::core::styles::Radii::uniform(10.0),
-                ..kaze_render::core::styles::RectStyle::default()
-            },
-            transform: kaze_render::core::styles::Mat3::identity(),
-        });
+        if pin.show_border {
+            ops.push(kaze_render::PaintOp::Rect {
+                rect: kaze_render::Rect::new(0.0, 0.0, w as f32, h as f32),
+                style: kaze_render::core::styles::RectStyle {
+                    fill: kaze_render::core::styles::FillStyle::Solid(ColorF::transparent()),
+                    border_color: border_c,
+                    border_width: 1.5,
+                    radii: kaze_render::core::styles::Radii::uniform(10.0),
+                    ..kaze_render::core::styles::RectStyle::default()
+                },
+                transform: kaze_render::core::styles::Mat3::identity(),
+            });
+        }
         if pin.hovered {
-            let (copy_rect, close_rect) = Self::pin_button_rects(w);
+            let buttons = Self::pin_toolbar_buttons(w);
             let bg_idle = ColorF::rgba(
                 self.style.surface_variant.r,
                 self.style.surface_variant.g,
@@ -6976,8 +7024,8 @@ impl ShellGuiState {
                 self.style.on_primary.b,
                 1.0,
             );
-            for (idx, btn_rect, label) in [(0u8, copy_rect, "COPY"), (1u8, close_rect, "X")] {
-                let hot = pin.hover_btn == Some(idx);
+            for (btn_kind, btn_rect, label) in buttons {
+                let hot = pin.hover_btn == Some(btn_kind);
                 ops.push(kaze_render::PaintOp::Rect {
                     rect: btn_rect,
                     style: kaze_render::core::styles::RectStyle {
@@ -7012,8 +7060,54 @@ impl ShellGuiState {
                     transform: kaze_render::core::styles::Mat3::identity(),
                 });
             }
+            if w >= 110 && h >= 72 {
+                let scale_pct = (pin.scale * 100.0).round() as u32;
+                let badge_text = if pin.opacity >= 0.995 {
+                    format!("{scale_pct}%")
+                } else {
+                    let op_pct = (pin.opacity * 100.0).round() as u32;
+                    format!("{scale_pct}% | {op_pct}%")
+                };
+                let badge_w = ((badge_text.len() as f32 * 7.0) + 14.0)
+                    .clamp(44.0, (w as f32 - 16.0).max(44.0));
+                let badge_h = 20.0;
+                let badge_rect = kaze_render::Rect::new(
+                    8.0,
+                    (h as f32 - 8.0 - badge_h).max(4.0),
+                    badge_w,
+                    badge_h,
+                );
+                ops.push(kaze_render::PaintOp::Rect {
+                    rect: badge_rect,
+                    style: kaze_render::core::styles::RectStyle {
+                        fill: kaze_render::core::styles::FillStyle::Solid(bg_idle),
+                        border_color: border_c,
+                        border_width: 1.0,
+                        radii: kaze_render::core::styles::Radii::uniform(6.0),
+                        ..kaze_render::core::styles::RectStyle::default()
+                    },
+                    transform: kaze_render::core::styles::Mat3::identity(),
+                });
+                ops.push(kaze_render::PaintOp::Text {
+                    rect: badge_rect,
+                    payload: kaze_render::scene::graph::TextPayload {
+                        text: badge_text,
+                        font_family: String::new(),
+                        font_size: 10.5,
+                        font_weight: 600,
+                        italic: false,
+                        color: fg_idle,
+                        align: kaze_render::scene::graph::TextAlign::Center,
+                        wrap: kaze_render::scene::graph::TextWrap::None,
+                        max_lines: 1,
+                        ellipsis: false,
+                        baseline_mode: kaze_render::scene::graph::TextBaselineMode::CapCentered,
+                        single_pua_ink_center: false,
+                    },
+                    transform: kaze_render::core::styles::Mat3::identity(),
+                });
+            }
         }
-        let _ = f2u;
         let paint = kaze_render::scene::graph::PaintScene {
             width: w,
             height: h,
@@ -7037,7 +7131,26 @@ impl ShellGuiState {
         ))
     }
 
+    fn pin_screenshot_dir(&self) -> PathBuf {
+        let configured = self.settings.config.shell.screenshot.directory.trim();
+        if !configured.is_empty() {
+            if let Some(rest) = configured.strip_prefix("~/") {
+                if let Some(home) = std::env::var_os("HOME") {
+                    return PathBuf::from(home).join(rest);
+                }
+            }
+            return PathBuf::from(configured);
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Pictures/Screenshots");
+        }
+        PathBuf::from("/tmp")
+    }
+
     fn spawn_pin_copy_job(&self, pin: &PinOverlayState) {
+        if cfg!(test) {
+            return;
+        }
         let w = pin.texture.width;
         let h = pin.texture.height;
         let pixels = Arc::clone(&pin.texture.pixels);
@@ -7066,7 +7179,41 @@ impl ShellGuiState {
             });
     }
 
+    fn spawn_pin_save_job(&self, pin: &PinOverlayState) {
+        if cfg!(test) {
+            return;
+        }
+        let w = pin.texture.width;
+        let h = pin.texture.height;
+        let pixels = Arc::clone(&pin.texture.pixels);
+        let dir = self.pin_screenshot_dir();
+        let tx = self.capture_job_tx.clone();
+        let wakeup = self.wallpaper_scan_wakeup.clone();
+        let _ = std::thread::Builder::new()
+            .name("kaze-pin-save".to_owned())
+            .spawn(move || {
+                let res = encode_and_save_pin_png(w, h, &pixels, &dir);
+                let _ = tx.send(CaptureJobResult::PinSaved(res));
+                if let Some(wake) = wakeup {
+                    wake();
+                }
+            });
+    }
+
+    fn spawn_pin_ocr_job(&self, pin: &PinOverlayState) {
+        if let Some(img) = kaze_capture::ScreencopyImage::from_raw(
+            pin.texture.width,
+            pin.texture.height,
+            (*pin.texture.pixels).clone(),
+        ) {
+            self.spawn_capture_extract_job(img, true);
+        }
+    }
+
     fn spawn_capture_extract_job(&self, cropped: kaze_capture::ScreencopyImage, is_ocr: bool) {
+        if cfg!(test) {
+            return;
+        }
         let tx = self.capture_job_tx.clone();
         let wakeup = self.wallpaper_scan_wakeup.clone();
         let thread_name = if is_ocr {
@@ -7142,26 +7289,20 @@ impl ShellGuiState {
             return false;
         };
         let (w, _) = Self::pin_surface_size(pin_snapshot, self.monitor_w, self.monitor_h);
-        let (copy_rect, close_rect) = Self::pin_button_rects(w);
+        let buttons = Self::pin_toolbar_buttons(w);
+        let hit_button = |p: Point| -> Option<PinButton> {
+            buttons.iter().find_map(|(kind, r, _)| {
+                (p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height)
+                    .then_some(*kind)
+            })
+        };
         match event {
             InputEvent::Move(pos) => {
                 if let Some(pin) = self.pin_overlay.as_mut() {
                     let prev_hover = pin.hovered;
                     let prev_btn = pin.hover_btn;
                     pin.hovered = true;
-                    let hit = |r: kaze_render::Rect| {
-                        pos.x >= r.x
-                            && pos.x <= r.x + r.width
-                            && pos.y >= r.y
-                            && pos.y <= r.y + r.height
-                    };
-                    pin.hover_btn = if hit(copy_rect) {
-                        Some(0)
-                    } else if hit(close_rect) {
-                        Some(1)
-                    } else {
-                        None
-                    };
+                    pin.hover_btn = hit_button(*pos);
                     if pin.drag_grab.is_some() {
                         pin.pending_drag_pos = Some(*pos);
                     }
@@ -7188,19 +7329,24 @@ impl ShellGuiState {
                     return true;
                 }
                 if *button == 1 || *button == 0x110 {
-                    let hit = |r: kaze_render::Rect| {
-                        position.x >= r.x
-                            && position.x <= r.x + r.width
-                            && position.y >= r.y
-                            && position.y <= r.y + r.height
-                    };
-                    if hit(close_rect) {
-                        self.close_pin_overlay();
-                        return true;
-                    }
-                    if hit(copy_rect) {
-                        if let Some(pin) = self.pin_overlay.as_ref() {
-                            self.spawn_pin_copy_job(pin);
+                    if let Some(clicked) = hit_button(*position) {
+                        match clicked {
+                            PinButton::Close => self.close_pin_overlay(),
+                            PinButton::Copy => {
+                                if let Some(pin) = self.pin_overlay.as_ref() {
+                                    self.spawn_pin_copy_job(pin);
+                                }
+                            }
+                            PinButton::Save => {
+                                if let Some(pin) = self.pin_overlay.as_ref() {
+                                    self.spawn_pin_save_job(pin);
+                                }
+                            }
+                            PinButton::Ocr => {
+                                if let Some(pin) = self.pin_overlay.as_ref() {
+                                    self.spawn_pin_ocr_job(pin);
+                                }
+                            }
                         }
                         return true;
                     }
@@ -7246,6 +7392,42 @@ impl ShellGuiState {
                         self.spawn_pin_copy_job(pin);
                     }
                     true
+                }
+                "s" | "S" => {
+                    if let Some(pin) = self.pin_overlay.as_ref() {
+                        self.spawn_pin_save_job(pin);
+                    }
+                    true
+                }
+                "o" | "O" => {
+                    if let Some(pin) = self.pin_overlay.as_ref() {
+                        self.spawn_pin_ocr_job(pin);
+                    }
+                    true
+                }
+                "b" | "B" => {
+                    if let Some(pin) = self.pin_overlay.as_mut() {
+                        pin.show_border = !pin.show_border;
+                        return true;
+                    }
+                    false
+                }
+                "0" | "1" | "KP_0" | "KP_1" => {
+                    let mw = self.monitor_w;
+                    let mh = self.monitor_h;
+                    if let Some(pin) = self.pin_overlay.as_mut() {
+                        pin.scale = 1.0;
+                        pin.opacity = 1.0;
+                        let (rw, rh) = Self::pin_surface_size(pin, mw, mh);
+                        let min_x = -(rw as i32) + 48;
+                        let max_x = (mw as i32 - 48).max(0);
+                        let min_y = -(rh as i32) + 48;
+                        let max_y = (mh as i32 - 48).max(0);
+                        pin.x = pin.x.clamp(min_x, max_x);
+                        pin.y = pin.y.clamp(min_y, max_y);
+                        return true;
+                    }
+                    false
                 }
                 "plus" | "equal" | "KP_Add" | "+" | "=" => {
                     if let Some(pin) = self.pin_overlay.as_mut() {
@@ -8507,6 +8689,41 @@ fn spawn_detached_wl_copy_clear() {
                 wait_child_bounded(&mut child, Duration::from_secs(2));
             }
         });
+}
+
+fn encode_and_save_pin_png(w: u32, h: u32, pixels: &[u8], dir: &Path) -> Result<String, String> {
+    static PIN_SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    let img = kaze_capture::ScreencopyImage::from_raw(w, h, pixels.to_vec())
+        .ok_or_else(|| "Invalid pinned image buffer".to_owned())?;
+    let mut png = Vec::new();
+    kaze_capture::screenshot_image::encode(
+        &img,
+        kaze_capture::screenshot_image::ScreenshotFormat::Png,
+        90,
+        &mut png,
+    )
+    .map_err(|e| format!("PNG encode failed: {e}"))?;
+    fs::create_dir_all(dir).map_err(|e| format!("Could not create directory: {e}"))?;
+    let stamp = format_local_time("%Y%m%d-%H%M%S");
+    let pid = std::process::id();
+    let seq = PIN_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut candidate = dir.join(format!("pin-{stamp}.png"));
+    if candidate.exists() {
+        candidate = dir.join(format!("pin-{stamp}-{seq}.png"));
+        let mut extra = 1u32;
+        while candidate.exists() {
+            candidate = dir.join(format!("pin-{stamp}-{seq}-{extra}.png"));
+            extra = extra.saturating_add(1);
+        }
+    }
+    let tmp = dir.join(format!(".pin-{stamp}-{pid}-{seq}.tmp"));
+    fs::write(&tmp, &png).map_err(|e| format!("Write failed: {e}"))?;
+    if let Err(err) = fs::rename(&tmp, &candidate) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Rename failed: {err}"));
+    }
+    Ok(candidate.to_string_lossy().into_owned())
 }
 
 fn run_capture_tool_with_png(is_ocr: bool, png: &[u8]) -> Result<String, (String, String)> {
