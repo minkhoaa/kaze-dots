@@ -1,11 +1,15 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use toml::{Table, Value};
 use toml_edit::{Document, Item, TableLike};
 
 use crate::schema::{Diagnostics, SourceOrigin};
+
+const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct ConfigOriginIndex {
@@ -145,9 +149,39 @@ pub(crate) struct ParsedConfig {
     pub(crate) include_file_origins: Vec<SourceOrigin>,
 }
 
+fn read_config_source(path: &Path) -> io::Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "config is not a regular file",
+        ));
+    }
+    if metadata.len() > MAX_CONFIG_FILE_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "config file exceeds size limit",
+        ));
+    }
+    let mut source = String::new();
+    file.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+        .read_to_string(&mut source)?;
+    if source.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "config file exceeds size limit",
+        ));
+    }
+    Ok(source)
+}
+
 pub(crate) fn load_config(file: &Path) -> Result<ParsedConfig, LoadError> {
     let source =
-        fs::read_to_string(file).map_err(|error| (file_origin(file), error.to_string()))?;
+        read_config_source(file).map_err(|error| (file_origin(file), error.to_string()))?;
     let doc = parse_document(file, &source)?;
     let positions = Positions::new(file, &source);
     let mut origins = ConfigOriginIndex::default();
@@ -266,6 +300,50 @@ mod tests {
         origins.annotate(&mut diag);
         assert_eq!(diag.entries[0].origin.column, 27);
         assert_eq!(diag.entries[1].origin, explicit);
+        Ok(())
+    }
+
+    #[test]
+    fn load_config_rejects_non_regular_and_oversized_files_without_blocking() -> io::Result<()> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir()?;
+
+        let (_, dir_msg) = load_config(dir.path()).expect_err("directory rejected");
+        assert!(dir_msg.contains("config is not a regular file"));
+
+        let fifo = dir.path().join("pipe.toml");
+        let fifo_cstr = CString::new(fifo.as_os_str().as_bytes()).expect("fifo cstr");
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+        let (_, fifo_msg) = load_config(&fifo).expect_err("fifo rejected");
+        assert!(fifo_msg.contains("config is not a regular file"));
+
+        let huge = dir.path().join("huge.toml");
+        std::fs::write(&huge, vec![b'a'; MAX_CONFIG_FILE_BYTES + 1])?;
+        let (_, huge_msg) = load_config(&huge).expect_err("oversized rejected");
+        assert!(huge_msg.contains("config file exceeds size limit"));
+
+        let valid = dir.path().join("config.toml");
+        std::fs::write(&valid, "[shell]\nsize = 28\n")?;
+        let parsed = load_config(&valid).expect("valid config parses");
+        assert_eq!(
+            parsed
+                .table
+                .get("shell")
+                .and_then(Value::as_table)
+                .and_then(|t| t.get("size"))
+                .and_then(Value::as_integer),
+            Some(28)
+        );
+        assert_eq!(
+            parsed.origins.find("shell.size"),
+            Some(&SourceOrigin {
+                file: valid.to_string_lossy().into_owned(),
+                line: 2,
+                column: 8,
+            })
+        );
         Ok(())
     }
 }
