@@ -2892,3 +2892,94 @@ fn overview_window_close_via_button_middle_click_and_ctrl_w() {
     assert_eq!(state.pending_close_window.as_deref(), Some("win-alpha"));
     assert_eq!(state.panel_manager.active(), Some(&PanelId::Overview));
 }
+
+#[test]
+fn theme_hub_filter_keyboard_nav_enter_apply_and_layered_escape() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    assert!(state.handle_action("panel-open theme-hub styles").is_ok());
+    let _ = state.render_surface_specs(1920, 1080);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("rail".into())),
+    ));
+    assert_eq!(state.theme_hub_input.value(), "rail");
+    assert_eq!(state.theme_hub_filtered_count(), 2);
+    assert_eq!(state.theme_hub_selected, Some(0));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowRight".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.theme_hub_selected, Some(1));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Enter".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.theme_hub_active_style, "floating-rail");
+
+    let esc = InputEvent::KeyPress {
+        key: "Escape".into(),
+        modifiers: Modifiers::default(),
+    };
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.theme_hub_input.value().is_empty());
+    assert!(matches!(
+        state.panel_manager.active(),
+        Some(PanelId::Custom(name)) if name == "theme-hub"
+    ));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Tab".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.theme_hub_tab, extras::ThemeHubTab::Palettes);
+    assert!(!state.theme_hub_palettes.is_empty());
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("Ayu".into())),
+    ));
+    assert_eq!(state.theme_hub_filtered_count(), 1);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Enter".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.settings.config.theme.builtin_palette, "Ayu");
+
+    let before_mode = state.settings.config.theme.mode;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "d".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert_ne!(state.settings.config.theme.mode, before_mode);
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.theme_hub_input.value().is_empty());
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc));
+    assert!(state.panel_manager.active().is_none());
+}

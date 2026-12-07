@@ -2062,119 +2062,26 @@ impl ShellGuiState {
                 } else {
                     self.settings.config.theme.builtin_palette.as_str()
                 };
-                let preset_defs: [(&str, &str, &str, &str, &str); 11] = [
-                    (
-                        "omarchy-rail",
-                        "Omarchy / Brutalist",
-                        "Angular & Minimal",
-                        "42px left rail, 0px flat",
-                        "",
-                    ),
-                    (
-                        "swiss-grid",
-                        "Swiss Grid",
-                        "Angular & Minimal",
-                        "Warm paper light, 1px grid",
-                        "Palette",
-                    ),
-                    (
-                        "corner-hud",
-                        "Corner HUD",
-                        "Angular & Minimal",
-                        "2 corner pods, open center",
-                        "",
-                    ),
-                    (
-                        "ghost-zero",
-                        "Ghost / Zero-Bar",
-                        "Angular & Minimal",
-                        "Auto-hide bar, 100% canvas",
-                        "",
-                    ),
-                    (
-                        "dynamic-island",
-                        "Dynamic Island",
-                        "Dynamic & Modern",
-                        "3-cluster floating pills",
-                        "Default",
-                    ),
-                    (
-                        "hardware-notch",
-                        "Hardware Notch",
-                        "Dynamic & Modern",
-                        "Flush top center notch",
-                        "",
-                    ),
-                    (
-                        "glass-studio",
-                        "Glass Studio",
-                        "Dynamic & Modern",
-                        "Frosted bar & floating dock",
-                        "",
-                    ),
-                    (
-                        "floating-rail",
-                        "Floating Rail",
-                        "Dynamic & Modern",
-                        "Detached rounded left rail",
-                        "",
-                    ),
-                    (
-                        "tui-hacker",
-                        "TUI / Hacker",
-                        "Retro & Editorial",
-                        "CRT phosphor terminal bar",
-                        "Palette",
-                    ),
-                    (
-                        "retro-90s",
-                        "Retro 90s",
-                        "Retro & Editorial",
-                        "Classic silver taskbar",
-                        "Palette",
-                    ),
-                    (
-                        "cinema-frame",
-                        "Cinema Frame",
-                        "Retro & Editorial",
-                        "Letterbox widescreen bars",
-                        "",
-                    ),
-                ];
-                let presets: Vec<extras::ThemeHubPreset<'_>> = preset_defs
-                    .iter()
-                    .map(
-                        |&(id, title, category, summary, badge)| extras::ThemeHubPreset {
-                            id,
-                            title,
-                            category,
-                            summary,
-                            badge,
-                            active: self.theme_hub_active_style == id,
-                        },
-                    )
-                    .collect();
-                let palettes: Vec<extras::ThemeHubPalette<'_>> = self
-                    .theme_hub_palettes
-                    .iter()
-                    .map(|(id, name, kind, colors)| extras::ThemeHubPalette {
-                        id: id.as_str(),
-                        name: name.as_str(),
-                        kind: kind.as_str(),
-                        colors: *colors,
-                        active: id.eq_ignore_ascii_case(active_palette),
-                    })
-                    .collect();
-                let hub_input = extras::Interaction {
-                    hovered: self.panel_hover.as_deref(),
-                    pressed: pressed_panel_hit.as_deref(),
-                    ..extras::Interaction::default()
-                };
+                let now_ms = self.motion_elapsed_ms();
                 let hub_tab_idx =
                     usize::from(self.theme_hub_tab == extras::ThemeHubTab::Palettes) as u8;
                 let (tab_offset_x, tab_fade, scroll_offset) = self
                     .motion
                     .sync_theme_hub(hub_tab_idx, self.theme_hub_scroll);
+                let mut hub_text_input = self.theme_hub_input.clone();
+                hub_text_input.focus(true, now_ms);
+                let cursor_chars = {
+                    let s = hub_text_input.value();
+                    let cur = hub_text_input.cursor().min(s.len());
+                    s.get(..cur).map_or(0, |p| p.chars().count())
+                };
+                let presets = self.theme_hub_presets();
+                let palettes = self.theme_hub_palettes_view(active_palette);
+                let hub_input = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    ..extras::Interaction::default()
+                };
                 parity_bridge::render_theme_hub_panel_parity(
                     &self.settings.config,
                     &self.style,
@@ -2186,6 +2093,11 @@ impl ShellGuiState {
                         dark_mode,
                         presets: &presets,
                         palettes: &palettes,
+                        query: hub_text_input.value(),
+                        input: Some(&hub_text_input),
+                        cursor: Some(cursor_chars),
+                        now_ms,
+                        selected: self.theme_hub_selected,
                         scroll_offset,
                         tab_offset_x,
                         tab_fade,

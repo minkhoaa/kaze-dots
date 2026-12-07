@@ -1,5 +1,85 @@
 use super::*;
 
+pub(super) const THEME_HUB_PRESETS: [(&str, &str, &str, &str, &str); 11] = [
+    (
+        "omarchy-rail",
+        "Omarchy / Brutalist",
+        "Angular & Minimal",
+        "42px left rail, 0px flat",
+        "",
+    ),
+    (
+        "swiss-grid",
+        "Swiss Grid",
+        "Angular & Minimal",
+        "Warm paper light, 1px grid",
+        "Palette",
+    ),
+    (
+        "corner-hud",
+        "Corner HUD",
+        "Angular & Minimal",
+        "2 corner pods, open center",
+        "",
+    ),
+    (
+        "ghost-zero",
+        "Ghost / Zero-Bar",
+        "Angular & Minimal",
+        "Auto-hide bar, 100% canvas",
+        "",
+    ),
+    (
+        "dynamic-island",
+        "Dynamic Island",
+        "Dynamic & Modern",
+        "3-cluster floating pills",
+        "Default",
+    ),
+    (
+        "hardware-notch",
+        "Hardware Notch",
+        "Dynamic & Modern",
+        "Flush top center notch",
+        "",
+    ),
+    (
+        "glass-studio",
+        "Glass Studio",
+        "Dynamic & Modern",
+        "Frosted bar & floating dock",
+        "",
+    ),
+    (
+        "floating-rail",
+        "Floating Rail",
+        "Dynamic & Modern",
+        "Detached rounded left rail",
+        "",
+    ),
+    (
+        "tui-hacker",
+        "TUI / Hacker",
+        "Retro & Editorial",
+        "CRT phosphor terminal bar",
+        "Palette",
+    ),
+    (
+        "retro-90s",
+        "Retro 90s",
+        "Retro & Editorial",
+        "Classic silver taskbar",
+        "Palette",
+    ),
+    (
+        "cinema-frame",
+        "Cinema Frame",
+        "Retro & Editorial",
+        "Letterbox widescreen bars",
+        "",
+    ),
+];
+
 impl ShellGuiState {
     pub(super) fn populate_theme_hub(&mut self) {
         let cfg_home = std::env::var_os("XDG_CONFIG_HOME")
@@ -314,7 +394,53 @@ impl ShellGuiState {
         }
     }
 
-    pub(super) fn theme_hub_max_scroll(&self) -> f32 {
+    pub(super) fn theme_hub_presets(&self) -> Vec<extras::ThemeHubPreset<'_>> {
+        THEME_HUB_PRESETS
+            .iter()
+            .map(
+                |&(id, title, category, summary, badge)| extras::ThemeHubPreset {
+                    id,
+                    title,
+                    category,
+                    summary,
+                    badge,
+                    active: self.theme_hub_active_style == id,
+                },
+            )
+            .collect()
+    }
+
+    pub(super) fn theme_hub_palettes_view(
+        &self,
+        active_palette: &str,
+    ) -> Vec<extras::ThemeHubPalette<'_>> {
+        self.theme_hub_palettes
+            .iter()
+            .map(|(id, name, kind, colors)| extras::ThemeHubPalette {
+                id: id.as_str(),
+                name: name.as_str(),
+                kind: kind.as_str(),
+                colors: *colors,
+                active: id.eq_ignore_ascii_case(active_palette),
+            })
+            .collect()
+    }
+
+    pub(super) fn theme_hub_filtered_count(&self) -> usize {
+        let query = self.theme_hub_input.value();
+        match self.theme_hub_tab {
+            extras::ThemeHubTab::Styles => {
+                let presets = self.theme_hub_presets();
+                extras::theme_hub_filtered_preset_indices(&presets, query).len()
+            }
+            extras::ThemeHubTab::Palettes => {
+                let palettes = self.theme_hub_palettes_view("");
+                extras::theme_hub_filtered_palette_indices(&palettes, query).len()
+            }
+        }
+    }
+
+    fn theme_hub_body_height(&self) -> f32 {
         let scale = self.settings.config.accessibility.ui_scale.max(1.0);
         let px = |n: f32| n * scale;
         let panel_h = px(600.0).min(640.0);
@@ -322,19 +448,99 @@ impl ShellGuiState {
         let gap = px(8.0);
         let toolbar = px(32.0);
         let sub_h = px(20.0);
+        let search_h = px(32.0);
         let footer_h = px(20.0);
-        let body_h =
-            (panel_h - 2.0 * pad - toolbar - px(4.0) - sub_h - gap - footer_h - px(6.0)).max(1.0);
+        (panel_h
+            - 2.0 * pad
+            - toolbar
+            - px(4.0)
+            - sub_h
+            - px(6.0)
+            - search_h
+            - gap
+            - footer_h
+            - px(6.0))
+        .max(1.0)
+    }
+
+    pub(super) fn theme_hub_sync_scroll_to_selection(&mut self) {
+        let Some(pos) = self.theme_hub_selected else {
+            return;
+        };
+        let scale = self.settings.config.accessibility.ui_scale.max(1.0);
+        let px = |n: f32| n * scale;
+        let body_h = self.theme_hub_body_height();
+        let (card_h, row_gap) = match self.theme_hub_tab {
+            extras::ThemeHubTab::Styles => (px(152.0), px(12.0)),
+            extras::ThemeHubTab::Palettes => (px(86.0), px(10.0)),
+        };
+        let row = pos / 2;
+        let top = row as f32 * (card_h + row_gap);
+        let bottom = top + card_h;
+        let max = self.theme_hub_max_scroll();
+        if top < self.theme_hub_scroll {
+            self.theme_hub_scroll = top.clamp(0.0, max);
+        } else if bottom > self.theme_hub_scroll + body_h {
+            self.theme_hub_scroll = (bottom - body_h).clamp(0.0, max);
+        }
+    }
+
+    pub(super) fn apply_theme_hub_style(&mut self, style_id: &str) -> bool {
+        if style_id.is_empty()
+            || !style_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+        self.theme_hub_active_style = style_id.to_owned();
+        if self.live_mode && !cfg!(test) {
+            let cmd = format!("kaze-style {style_id}");
+            let _ = crate::live_features::spawn_detached_shell_command(&cmd);
+        }
+        true
+    }
+
+    pub(super) fn apply_theme_hub_palette(&mut self, pal_id: &str) -> bool {
+        if pal_id.is_empty()
+            || !pal_id
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
+        {
+            return false;
+        }
+        if pal_id.eq_ignore_ascii_case("wallpaper") {
+            self.settings.config.theme.source = kaze_config::config_types::PaletteSource::Wallpaper;
+        } else if kaze_theme::builtin_palettes::find_builtin_palette(pal_id).is_some() {
+            self.settings.config.theme.source = kaze_config::config_types::PaletteSource::Builtin;
+            self.settings.config.theme.builtin_palette = pal_id.to_owned();
+            self.settings.config.theme.custom_palette.clear();
+        } else {
+            self.settings.config.theme.source = kaze_config::config_types::PaletteSource::Custom;
+            self.settings.config.theme.custom_palette = pal_id.to_owned();
+        }
+        if self.live_mode && !cfg!(test) {
+            let cmd = format!("kaze-style --theme '{pal_id}'");
+            let _ = crate::live_features::spawn_detached_shell_command(&cmd);
+        }
+        true
+    }
+
+    pub(super) fn theme_hub_max_scroll(&self) -> f32 {
+        let scale = self.settings.config.accessibility.ui_scale.max(1.0);
+        let px = |n: f32| n * scale;
+        let body_h = self.theme_hub_body_height();
+        let count = self.theme_hub_filtered_count();
         let extent = match self.theme_hub_tab {
             extras::ThemeHubTab::Styles => {
-                let rows = 11usize.div_ceil(2);
+                let rows = count.div_ceil(2);
                 let card_h = px(152.0);
                 let col_gap = px(12.0);
                 rows as f32 * card_h + rows.saturating_sub(1) as f32 * col_gap
             }
             extras::ThemeHubTab::Palettes => {
-                let rows = self.theme_hub_palettes.len().div_ceil(2);
-                let card_h = px(82.0);
+                let rows = count.div_ceil(2);
+                let card_h = px(86.0);
                 let row_gap = px(10.0);
                 rows as f32 * card_h + rows.saturating_sub(1) as f32 * row_gap
             }

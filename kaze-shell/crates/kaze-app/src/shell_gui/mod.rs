@@ -906,6 +906,8 @@ pub struct ShellGuiState {
     theme_hub_scroll: f32,
     theme_hub_active_style: String,
     theme_hub_palettes: Vec<(String, String, String, [[f32; 3]; 6])>,
+    theme_hub_input: TextInput,
+    theme_hub_selected: Option<usize>,
     keybinds_items: Vec<(String, String, String)>,
     keybinds_input: TextInput,
     keybinds_group: Option<String>,
@@ -1448,6 +1450,8 @@ impl ShellGuiState {
             theme_hub_scroll: 0.0,
             theme_hub_active_style: "dynamic-island".to_owned(),
             theme_hub_palettes: Vec::new(),
+            theme_hub_input: TextInput::new(""),
+            theme_hub_selected: None,
             keybinds_items: Vec::new(),
             keybinds_input: TextInput::new(""),
             keybinds_group: None,
@@ -3742,6 +3746,9 @@ impl ShellGuiState {
         {
             self.theme_hub_scroll = 0.0;
             self.theme_hub_palettes.clear();
+            self.theme_hub_input.set_value("");
+            self.theme_hub_input.set_preedit("");
+            self.theme_hub_selected = None;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "keybinds")
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "keybinds")
@@ -4811,6 +4818,10 @@ impl ShellGuiState {
                         }
                     }
                     self.theme_hub_scroll = 0.0;
+                    self.theme_hub_input.set_value("");
+                    self.theme_hub_input.set_preedit("");
+                    self.theme_hub_input.focus(true, self.motion_elapsed_ms());
+                    self.theme_hub_selected = Some(0);
                     self.populate_theme_hub();
                 }
                 PanelId::Custom(name) if name == "keybinds" => {

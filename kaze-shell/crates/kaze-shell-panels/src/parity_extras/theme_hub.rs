@@ -34,10 +34,53 @@ pub struct ThemeHubState<'a> {
     pub dark_mode: bool,
     pub presets: &'a [ThemeHubPreset<'a>],
     pub palettes: &'a [ThemeHubPalette<'a>],
+    pub query: &'a str,
+    pub input: Option<&'a TextInput>,
+    pub cursor: Option<usize>,
+    pub now_ms: u64,
+    pub selected: Option<usize>,
     pub scroll_offset: f32,
     pub tab_offset_x: f32,
     pub tab_fade: f32,
     pub interaction: Interaction<'a>,
+}
+
+pub fn theme_hub_filtered_preset_indices(
+    presets: &[ThemeHubPreset<'_>],
+    query: &str,
+) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    presets
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, preset)| {
+            (needle.is_empty()
+                || preset.id.to_lowercase().contains(&needle)
+                || preset.title.to_lowercase().contains(&needle)
+                || preset.category.to_lowercase().contains(&needle)
+                || preset.summary.to_lowercase().contains(&needle)
+                || preset.badge.to_lowercase().contains(&needle))
+            .then_some(idx)
+        })
+        .collect()
+}
+
+pub fn theme_hub_filtered_palette_indices(
+    palettes: &[ThemeHubPalette<'_>],
+    query: &str,
+) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    palettes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, pal)| {
+            (needle.is_empty()
+                || pal.id.to_lowercase().contains(&needle)
+                || pal.name.to_lowercase().contains(&needle)
+                || pal.kind.to_lowercase().contains(&needle))
+            .then_some(idx)
+        })
+        .collect()
 }
 
 fn color_rgb(rgb: [f32; 3]) -> ColorF {
@@ -626,8 +669,22 @@ pub fn render_theme_hub_parity(
             )
             .draw(canvas, rect(inner.x, sub_y, inner.width, sub_h));
 
+            let search_h = px(Style::CONTROL_HEIGHT_SM);
+            let search_y = sub_y + sub_h + px(6.0);
+            draw.search_with_state(
+                canvas,
+                rect(inner.x, search_y, inner.width, search_h),
+                state.input,
+                state.query,
+                state.cursor,
+                "Filter styles or palettes...",
+                true,
+                !state.query.is_empty(),
+                state.now_ms,
+            );
+
             let footer_h = px(20.0);
-            let body_y = sub_y + sub_h + gap;
+            let body_y = search_y + search_h + gap;
             let body_h = (bottom(inner) - body_y - footer_h - px(6.0)).max(1.0);
             let body = rect(inner.x, body_y, inner.width, body_h);
             let col_gap = px(Style::SPACE_MD);
@@ -637,8 +694,20 @@ pub fn render_theme_hub_parity(
             let tab_opacity = (1.0 - state.tab_fade.clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let draw_hub_tab = |canvas: &mut ControlCanvas<'_>| match state.tab {
                 ThemeHubTab::Styles => {
+                    let filtered = theme_hub_filtered_preset_indices(state.presets, state.query);
+                    if filtered.is_empty() {
+                        centered(draw.label(
+                            canvas,
+                            "No matching styles",
+                            Style::FONT_SIZE_BODY,
+                            400,
+                            ColorRole::OnSurfaceVariant,
+                        ))
+                        .draw(canvas, body);
+                        return;
+                    }
                     let card_h = px(152.0);
-                    let rows = state.presets.len().div_ceil(2);
+                    let rows = filtered.len().div_ceil(2);
                     let extent = rows as f32 * card_h + rows.saturating_sub(1) as f32 * col_gap;
                     draw.scroll(
                         canvas,
@@ -647,9 +716,10 @@ pub fn render_theme_hub_parity(
                         extent,
                         state.scroll_offset,
                         |canvas, offset| {
-                            for (idx, preset) in state.presets.iter().enumerate() {
-                                let row = idx / 2;
-                                let col = idx % 2;
+                            for (pos, &orig_idx) in filtered.iter().enumerate() {
+                                let preset = &state.presets[orig_idx];
+                                let row = pos / 2;
+                                let col = pos % 2;
                                 let cy = body.y + row as f32 * (card_h + col_gap) - offset;
                                 if cy + card_h < body.y || cy > bottom(body) {
                                     continue;
@@ -662,8 +732,14 @@ pub fn render_theme_hub_parity(
                                 );
                                 let hit_id = format!("hub-style:{}", preset.id);
                                 let ctrl = draw.input.control(&hit_id);
+                                let is_selected = state.selected == Some(pos);
                                 let border = if preset.active {
-                                    Some((canvas.color(ColorRole::Primary), px(2.0)))
+                                    Some((
+                                        canvas.color(ColorRole::Primary),
+                                        px(if is_selected { 2.5 } else { 2.0 }),
+                                    ))
+                                } else if is_selected {
+                                    Some((canvas.color(ColorRole::Secondary), px(2.0)))
                                 } else if ctrl.hovered || ctrl.pressed {
                                     Some((canvas.color(ColorRole::Hover), px(1.5)))
                                 } else if style.runtime.card_borders {
@@ -683,7 +759,15 @@ pub fn render_theme_hub_parity(
                                     style.card_opacity,
                                     border,
                                 );
-                                canvas.hit(&hit_id, card, ctrl);
+                                let clip_y0 = card.y.max(body.y);
+                                let clip_y1 = bottom(card).min(bottom(body));
+                                if clip_y1 > clip_y0 {
+                                    canvas.hit(
+                                        &hit_id,
+                                        rect(card.x, clip_y0, card.width, clip_y1 - clip_y0),
+                                        ctrl,
+                                    );
+                                }
                                 let ci = inset(card, px(12.0), px(10.0));
                                 let head_h = px(24.0);
                                 let badge_txt = if preset.active {
@@ -766,9 +850,21 @@ pub fn render_theme_hub_parity(
                     );
                 }
                 ThemeHubTab::Palettes => {
+                    let filtered = theme_hub_filtered_palette_indices(state.palettes, state.query);
+                    if filtered.is_empty() {
+                        centered(draw.label(
+                            canvas,
+                            "No matching palettes",
+                            Style::FONT_SIZE_BODY,
+                            400,
+                            ColorRole::OnSurfaceVariant,
+                        ))
+                        .draw(canvas, body);
+                        return;
+                    }
                     let card_h = px(86.0);
                     let row_gap = px(10.0);
-                    let rows = state.palettes.len().div_ceil(2);
+                    let rows = filtered.len().div_ceil(2);
                     let extent = rows as f32 * card_h + rows.saturating_sub(1) as f32 * row_gap;
                     draw.scroll(
                         canvas,
@@ -777,9 +873,10 @@ pub fn render_theme_hub_parity(
                         extent,
                         state.scroll_offset,
                         |canvas, offset| {
-                            for (idx, pal) in state.palettes.iter().enumerate() {
-                                let row = idx / 2;
-                                let col = idx % 2;
+                            for (pos, &orig_idx) in filtered.iter().enumerate() {
+                                let pal = &state.palettes[orig_idx];
+                                let row = pos / 2;
+                                let col = pos % 2;
                                 let cy = body.y + row as f32 * (card_h + row_gap) - offset;
                                 if cy + card_h < body.y || cy > bottom(body) {
                                     continue;
@@ -792,8 +889,14 @@ pub fn render_theme_hub_parity(
                                 );
                                 let hit_id = format!("hub-palette:{}", pal.id);
                                 let ctrl = draw.input.control(&hit_id);
+                                let is_selected = state.selected == Some(pos);
                                 let border = if pal.active {
-                                    Some((canvas.color(ColorRole::Primary), px(2.0)))
+                                    Some((
+                                        canvas.color(ColorRole::Primary),
+                                        px(if is_selected { 2.5 } else { 2.0 }),
+                                    ))
+                                } else if is_selected {
+                                    Some((canvas.color(ColorRole::Secondary), px(2.0)))
                                 } else if ctrl.hovered || ctrl.pressed {
                                     Some((canvas.color(ColorRole::Hover), px(1.5)))
                                 } else if style.runtime.card_borders {
@@ -813,7 +916,15 @@ pub fn render_theme_hub_parity(
                                     style.card_opacity,
                                     border,
                                 );
-                                canvas.hit(&hit_id, card, ctrl);
+                                let clip_y0 = card.y.max(body.y);
+                                let clip_y1 = bottom(card).min(bottom(body));
+                                if clip_y1 > clip_y0 {
+                                    canvas.hit(
+                                        &hit_id,
+                                        rect(card.x, clip_y0, card.width, clip_y1 - clip_y0),
+                                        ctrl,
+                                    );
+                                }
                                 let ci = inset(card, px(12.0), px(10.0));
                                 let head_h = px(24.0);
                                 let tag = if pal.active { "Active" } else { pal.kind };
@@ -897,7 +1008,7 @@ pub fn render_theme_hub_parity(
 
             draw.label(
                 canvas,
-                "Click to apply   |   Tab switch view   |   Scroll to browse   |   Esc close",
+                "Type to filter  |  Arrows + Enter apply  |  Tab switch  |  Ctrl+D mode  |  Esc close",
                 Style::FONT_SIZE_MINI,
                 500,
                 ColorRole::OnSurfaceVariant,
@@ -932,5 +1043,70 @@ mod tests {
             assert!(scene.width <= 1366);
             assert!(scene.height <= 768);
         }
+    }
+
+    #[test]
+    fn theme_hub_filter_and_card_hits_clip_within_body() {
+        let palette = Palette::dark_default();
+        let style = ExtraStyle::default();
+        let presets = [
+            ThemeHubPreset {
+                id: "swiss-grid",
+                title: "Swiss Grid",
+                category: "Angular",
+                summary: "Paper light",
+                badge: "Palette",
+                active: false,
+            },
+            ThemeHubPreset {
+                id: "glass-studio",
+                title: "Glass Studio",
+                category: "Modern",
+                summary: "Frosted bar",
+                badge: "",
+                active: true,
+            },
+            ThemeHubPreset {
+                id: "tui-hacker",
+                title: "TUI / Hacker",
+                category: "Retro",
+                summary: "CRT terminal",
+                badge: "Palette",
+                active: false,
+            },
+        ];
+        let (scene, hits) = render_theme_hub_parity(
+            &palette,
+            &style,
+            &ThemeHubState {
+                tab: ThemeHubTab::Styles,
+                presets: &presets,
+                query: "glass",
+                selected: Some(0),
+                ..ThemeHubState::default()
+            },
+        );
+        assert!(hits.iter().any(|h| h.id == "filter/clear"));
+        assert!(hits.iter().any(|h| h.id == "hub-style:glass-studio"));
+        assert!(!hits.iter().any(|h| h.id == "hub-style:swiss-grid"));
+        for hit in &hits {
+            assert!(
+                hit.rect.x >= 0.0
+                    && hit.rect.y >= 0.0
+                    && hit.rect.x + hit.rect.width <= scene.width as f32 + 1.0
+                    && hit.rect.y + hit.rect.height <= scene.height as f32 + 1.0
+            );
+        }
+        let (_, empty_hits) = render_theme_hub_parity(
+            &palette,
+            &style,
+            &ThemeHubState {
+                tab: ThemeHubTab::Styles,
+                presets: &presets,
+                query: "zzz-nonexistent",
+                ..ThemeHubState::default()
+            },
+        );
+        assert!(!empty_hits.iter().any(|h| h.id.starts_with("hub-style:")));
     }
 }

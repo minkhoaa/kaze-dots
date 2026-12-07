@@ -23,7 +23,8 @@ pub use overview::{
     render_overview_parity, OverviewState, OverviewWindowCard, OverviewWorkspaceCard,
 };
 pub use theme_hub::{
-    render_theme_hub_parity, ThemeHubPalette, ThemeHubPreset, ThemeHubState, ThemeHubTab,
+    render_theme_hub_parity, theme_hub_filtered_palette_indices, theme_hub_filtered_preset_indices,
+    ThemeHubPalette, ThemeHubPreset, ThemeHubState, ThemeHubTab,
 };
 pub use vm_hub::{
     render_vm_hub_parity, vm_hub_drawer_height, vm_hub_instances_extent, VmHubDistro, VmHubItem,

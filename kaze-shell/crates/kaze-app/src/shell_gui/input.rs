@@ -1212,6 +1212,20 @@ impl ShellGuiState {
                         self.mark_panel_dirty();
                         return true;
                     }
+                    if matches!(
+                        self.panel_manager.active(),
+                        Some(PanelId::Custom(name)) if name == "theme-hub"
+                    ) && !self.theme_hub_input.value().is_empty()
+                    {
+                        self.theme_hub_input.set_value("");
+                        self.theme_hub_input.set_preedit("");
+                        self.theme_hub_scroll = 0.0;
+                        self.theme_hub_selected =
+                            (self.theme_hub_filtered_count() > 0).then_some(0);
+                        self.dirty = true;
+                        self.mark_panel_dirty();
+                        return true;
+                    }
                 }
                 if self.panel_manager.dispatch(&event) {
                     if self.dmenu_active {
@@ -2664,14 +2678,24 @@ impl ShellGuiState {
                         }
                     }
                     Some(PanelId::Custom(name)) if name == "theme-hub" => {
+                        let now_ms = self.motion_elapsed_ms();
                         if parity_press {
                             match hit_id {
                                 "close" => {
                                     self.panel_manager.close();
                                 }
+                                "filter/clear" | "search/clear" => {
+                                    self.theme_hub_input.set_value("");
+                                    self.theme_hub_input.set_preedit("");
+                                    self.theme_hub_scroll = 0.0;
+                                    self.theme_hub_selected =
+                                        (self.theme_hub_filtered_count() > 0).then_some(0);
+                                }
                                 "hub-tab:styles" => {
                                     self.theme_hub_tab = extras::ThemeHubTab::Styles;
                                     self.theme_hub_scroll = 0.0;
+                                    self.theme_hub_selected =
+                                        (self.theme_hub_filtered_count() > 0).then_some(0);
                                 }
                                 "hub-tab:palettes" => {
                                     self.theme_hub_tab = extras::ThemeHubTab::Palettes;
@@ -2679,6 +2703,8 @@ impl ShellGuiState {
                                     if self.theme_hub_palettes.is_empty() {
                                         self.populate_theme_hub();
                                     }
+                                    self.theme_hub_selected =
+                                        (self.theme_hub_filtered_count() > 0).then_some(0);
                                 }
                                 "hub-mode" => {
                                     let _ = self.handle_action("theme-mode-toggle");
@@ -2693,50 +2719,10 @@ impl ShellGuiState {
                                 }
                                 other => {
                                     if let Some(style_id) = other.strip_prefix("hub-style:") {
-                                        if !style_id.is_empty()
-                                            && style_id.bytes().all(|b| {
-                                                b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-                                            })
-                                        {
-                                            self.theme_hub_active_style = style_id.to_owned();
-                                            let cmd = format!("kaze-style {style_id}");
-                                            let _ =
-                                                crate::live_features::spawn_detached_shell_command(
-                                                    &cmd,
-                                                );
-                                        }
+                                        let _ = self.apply_theme_hub_style(style_id);
                                     } else if let Some(pal_id) = other.strip_prefix("hub-palette:")
                                     {
-                                        if !pal_id.is_empty()
-                                            && pal_id.chars().all(|c| {
-                                                c.is_alphanumeric() || matches!(c, '-' | '_' | ' ')
-                                            })
-                                        {
-                                            if pal_id.eq_ignore_ascii_case("wallpaper") {
-                                                self.settings.config.theme.source =
-                                                    kaze_config::config_types::PaletteSource::Wallpaper;
-                                            } else if kaze_theme::builtin_palettes::find_builtin_palette(
-                                                pal_id,
-                                            )
-                                            .is_some()
-                                            {
-                                                self.settings.config.theme.source =
-                                                    kaze_config::config_types::PaletteSource::Builtin;
-                                                self.settings.config.theme.builtin_palette =
-                                                    pal_id.to_owned();
-                                                self.settings.config.theme.custom_palette.clear();
-                                            } else {
-                                                self.settings.config.theme.source =
-                                                    kaze_config::config_types::PaletteSource::Custom;
-                                                self.settings.config.theme.custom_palette =
-                                                    pal_id.to_owned();
-                                            }
-                                            let cmd = format!("kaze-style --theme '{pal_id}'");
-                                            let _ =
-                                                crate::live_features::spawn_detached_shell_command(
-                                                    &cmd,
-                                                );
-                                        }
+                                        let _ = self.apply_theme_hub_palette(pal_id);
                                     }
                                 }
                             }
@@ -2754,10 +2740,19 @@ impl ShellGuiState {
                                 self.mark_panel_dirty();
                                 return true;
                             }
-                            InputEvent::KeyPress { key, .. } => match key.as_str() {
+                            InputEvent::KeyPress { key, modifiers } => match key.as_str() {
                                 "Escape" => {
-                                    self.panel_manager.close();
+                                    if !self.theme_hub_input.value().is_empty() {
+                                        self.theme_hub_input.set_value("");
+                                        self.theme_hub_input.set_preedit("");
+                                        self.theme_hub_scroll = 0.0;
+                                        self.theme_hub_selected =
+                                            (self.theme_hub_filtered_count() > 0).then_some(0);
+                                    } else {
+                                        self.panel_manager.close();
+                                    }
                                     self.dirty = true;
+                                    self.mark_panel_dirty();
                                     return true;
                                 }
                                 "Tab" | "ISO_Left_Tab" => {
@@ -2769,18 +2764,61 @@ impl ShellGuiState {
                                             extras::ThemeHubTab::Styles
                                         }
                                     };
+                                    if self.theme_hub_tab == extras::ThemeHubTab::Palettes
+                                        && self.theme_hub_palettes.is_empty()
+                                    {
+                                        self.populate_theme_hub();
+                                    }
                                     self.theme_hub_scroll = 0.0;
+                                    self.theme_hub_selected =
+                                        (self.theme_hub_filtered_count() > 0).then_some(0);
                                     self.dirty = true;
                                     self.mark_panel_dirty();
                                     return true;
                                 }
-                                "Up" | "ArrowUp" | "Down" | "ArrowDown" | "Page_Up"
-                                | "Page_Down" => {
-                                    let step = match key.as_str() {
-                                        "Up" | "ArrowUp" => -72.0,
-                                        "Down" | "ArrowDown" => 72.0,
-                                        "Page_Up" => -240.0,
-                                        _ => 240.0,
+                                "d" | "D" if modifiers.control && !modifiers.alt => {
+                                    let _ = self.handle_action("theme-mode-toggle");
+                                    self.populate_theme_hub();
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                                "u" | "U" if modifiers.control && !modifiers.alt => {
+                                    self.theme_hub_input.set_value("");
+                                    self.theme_hub_input.set_preedit("");
+                                    self.theme_hub_scroll = 0.0;
+                                    self.theme_hub_selected =
+                                        (self.theme_hub_filtered_count() > 0).then_some(0);
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                                "Left" | "ArrowLeft" | "Right" | "ArrowRight" | "Up"
+                                | "ArrowUp" | "Down" | "ArrowDown"
+                                    if !modifiers.control && !modifiers.alt =>
+                                {
+                                    let count = self.theme_hub_filtered_count();
+                                    if count > 0 {
+                                        let cur =
+                                            self.theme_hub_selected.unwrap_or(0).min(count - 1);
+                                        let next = match key.as_str() {
+                                            "Left" | "ArrowLeft" => cur.saturating_sub(1),
+                                            "Right" | "ArrowRight" => (cur + 1).min(count - 1),
+                                            "Up" | "ArrowUp" => cur.saturating_sub(2),
+                                            _ => (cur + 2).min(count - 1),
+                                        };
+                                        self.theme_hub_selected = Some(next);
+                                        self.theme_hub_sync_scroll_to_selection();
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                    }
+                                    return true;
+                                }
+                                "Page_Up" | "PageUp" | "Page_Down" | "PageDown" => {
+                                    let step = if matches!(key.as_str(), "Page_Up" | "PageUp") {
+                                        -240.0
+                                    } else {
+                                        240.0
                                     };
                                     let max = self.theme_hub_max_scroll();
                                     self.theme_hub_scroll =
@@ -2789,8 +2827,74 @@ impl ShellGuiState {
                                     self.mark_panel_dirty();
                                     return true;
                                 }
-                                _ => {}
+                                "Enter" | "Return" | "KP_Enter" => {
+                                    let pos = self.theme_hub_selected.unwrap_or(0);
+                                    let query = self.theme_hub_input.value().to_owned();
+                                    match self.theme_hub_tab {
+                                        extras::ThemeHubTab::Styles => {
+                                            let presets = self.theme_hub_presets();
+                                            let filtered =
+                                                extras::theme_hub_filtered_preset_indices(
+                                                    &presets, &query,
+                                                );
+                                            if let Some(&orig) = filtered.get(pos) {
+                                                let id = THEME_HUB_PRESETS[orig].0.to_owned();
+                                                let _ = self.apply_theme_hub_style(&id);
+                                                self.dirty = true;
+                                                self.mark_panel_dirty();
+                                            }
+                                        }
+                                        extras::ThemeHubTab::Palettes => {
+                                            let palettes = self.theme_hub_palettes_view("");
+                                            let filtered =
+                                                extras::theme_hub_filtered_palette_indices(
+                                                    &palettes, &query,
+                                                );
+                                            if let Some(&orig) = filtered.get(pos) {
+                                                if let Some((pal_id, _, _, _)) =
+                                                    self.theme_hub_palettes.get(orig)
+                                                {
+                                                    let pal_id = pal_id.clone();
+                                                    let _ = self.apply_theme_hub_palette(&pal_id);
+                                                    self.dirty = true;
+                                                    self.mark_panel_dirty();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return true;
+                                }
+                                _ => {
+                                    self.theme_hub_input.focus(true, now_ms);
+                                    if let Some(changed) =
+                                        drive_text_input(&mut self.theme_hub_input, &event, now_ms)
+                                    {
+                                        if changed {
+                                            self.theme_hub_scroll = 0.0;
+                                            self.theme_hub_selected =
+                                                (self.theme_hub_filtered_count() > 0).then_some(0);
+                                        }
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                }
                             },
+                            InputEvent::TextInput(_) => {
+                                self.theme_hub_input.focus(true, now_ms);
+                                if let Some(changed) =
+                                    drive_text_input(&mut self.theme_hub_input, &event, now_ms)
+                                {
+                                    if changed {
+                                        self.theme_hub_scroll = 0.0;
+                                        self.theme_hub_selected =
+                                            (self.theme_hub_filtered_count() > 0).then_some(0);
+                                    }
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                            }
                             _ => {}
                         }
                     }
