@@ -511,6 +511,42 @@ impl ShellGuiState {
     }
 
     pub(super) fn parity_control_action(&mut self, id: &str) -> Option<ControlCenterAction> {
+        if id == "timer-dnd-toggle" {
+            self.cc_timer_dnd = !self.cc_timer_dnd;
+            self.mark_panel_dirty();
+            return None;
+        }
+        if id == "timer-toggle" {
+            self.toggle_focus_timer();
+            return None;
+        }
+        if id == "timer-stop" {
+            self.stop_focus_timer();
+            return None;
+        }
+        if let Some(mins_str) = id.strip_prefix("timer-preset:") {
+            if let Ok(mins) = mins_str.parse::<u64>() {
+                if (1..=1440).contains(&mins) {
+                    let label = if mins <= 5 {
+                        "Break"
+                    } else if mins <= 15 {
+                        "Sprint"
+                    } else {
+                        "Focus"
+                    };
+                    self.start_focus_timer(mins * 60, self.cc_timer_dnd, label.to_owned());
+                }
+            }
+            return None;
+        }
+        if let Some(mins_str) = id.strip_prefix("timer-add:") {
+            if let Ok(mins) = mins_str.parse::<u64>() {
+                if (1..=120).contains(&mins) {
+                    self.extend_focus_timer(mins * 60);
+                }
+            }
+            return None;
+        }
         let action = match id {
             "settings" => ControlCenterAction::OpenSettings,
             "avatar" => {

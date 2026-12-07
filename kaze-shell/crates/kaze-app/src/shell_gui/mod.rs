@@ -965,6 +965,7 @@ pub struct ShellGuiState {
     recording_started_at: Option<Instant>,
     recording_last_secs: Option<u64>,
     focus_timer: FocusTimerState,
+    cc_timer_dnd: bool,
     osd_absorbed_active: bool,
     fullscreen_active: bool,
     active_submap: String,
@@ -1497,6 +1498,7 @@ impl ShellGuiState {
             recording_started_at: None,
             recording_last_secs: None,
             focus_timer: FocusTimerState::Idle,
+            cc_timer_dnd: true,
             osd_absorbed_active: false,
             fullscreen_active: false,
             active_submap: String::new(),
@@ -5206,6 +5208,165 @@ impl ShellGuiState {
         }
     }
 
+    fn mark_timer_surfaces_dirty(&mut self) {
+        self.mark_bar_dirty();
+        if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
+            self.mark_panel_dirty();
+        }
+    }
+
+    fn start_focus_timer(&mut self, secs: u64, dnd: bool, label: String) {
+        let secs = secs.clamp(1, 86_400);
+        let clean_label: String = label.chars().filter(|c| !c.is_control()).take(32).collect();
+        let prev_restore = match &self.focus_timer {
+            FocusTimerState::Running {
+                dnd_restore_off, ..
+            }
+            | FocusTimerState::Paused {
+                dnd_restore_off, ..
+            } => *dnd_restore_off,
+            FocusTimerState::Idle => false,
+        };
+        let dnd_restore_off = if dnd {
+            if !self.notifications.dnd {
+                self.set_dnd_state(true, true);
+                true
+            } else {
+                prev_restore
+            }
+        } else {
+            if prev_restore {
+                self.set_dnd_state(false, true);
+            }
+            false
+        };
+        let now = Instant::now();
+        self.focus_timer = FocusTimerState::Running {
+            deadline: now + Duration::from_secs(secs),
+            total_secs: secs,
+            label: clean_label,
+            dnd_restore_off,
+            last_displayed_secs: secs,
+        };
+        self.sync_timer_island_activity(now);
+        self.mark_timer_surfaces_dirty();
+    }
+
+    fn pause_focus_timer(&mut self) {
+        let now = Instant::now();
+        if let FocusTimerState::Running {
+            deadline,
+            total_secs,
+            label,
+            dnd_restore_off,
+            ..
+        } = &self.focus_timer
+        {
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                let restore = *dnd_restore_off;
+                self.focus_timer = FocusTimerState::Idle;
+                if restore {
+                    self.set_dnd_state(false, true);
+                }
+            } else {
+                self.focus_timer = FocusTimerState::Paused {
+                    remaining,
+                    total_secs: *total_secs,
+                    label: label.clone(),
+                    dnd_restore_off: *dnd_restore_off,
+                };
+            }
+            self.sync_timer_island_activity(now);
+            self.mark_timer_surfaces_dirty();
+        }
+    }
+
+    fn resume_focus_timer(&mut self) {
+        let now = Instant::now();
+        if let FocusTimerState::Paused {
+            remaining,
+            total_secs,
+            label,
+            dnd_restore_off,
+        } = &self.focus_timer
+        {
+            let rem_secs = remaining.as_millis().div_ceil(1000) as u64;
+            self.focus_timer = FocusTimerState::Running {
+                deadline: now + *remaining,
+                total_secs: *total_secs,
+                label: label.clone(),
+                dnd_restore_off: *dnd_restore_off,
+                last_displayed_secs: rem_secs,
+            };
+            self.sync_timer_island_activity(now);
+            self.mark_timer_surfaces_dirty();
+        }
+    }
+
+    fn toggle_focus_timer(&mut self) {
+        match self.focus_timer {
+            FocusTimerState::Running { .. } => self.pause_focus_timer(),
+            FocusTimerState::Paused { .. } => self.resume_focus_timer(),
+            FocusTimerState::Idle => {}
+        }
+    }
+
+    fn stop_focus_timer(&mut self) {
+        let prev = std::mem::replace(&mut self.focus_timer, FocusTimerState::Idle);
+        if let FocusTimerState::Running {
+            dnd_restore_off: true,
+            ..
+        }
+        | FocusTimerState::Paused {
+            dnd_restore_off: true,
+            ..
+        } = prev
+        {
+            self.set_dnd_state(false, true);
+        }
+        self.island_activities.remove("timer");
+        self.mark_timer_surfaces_dirty();
+    }
+
+    fn extend_focus_timer(&mut self, add_secs: u64) {
+        let now = Instant::now();
+        let max_dur = Duration::from_secs(86_400);
+        let changed = match &mut self.focus_timer {
+            FocusTimerState::Running {
+                deadline,
+                total_secs,
+                last_displayed_secs,
+                ..
+            } => {
+                let current_rem = deadline.saturating_duration_since(now);
+                let next_rem = current_rem
+                    .saturating_add(Duration::from_secs(add_secs))
+                    .min(max_dur);
+                *deadline = now + next_rem;
+                *total_secs = total_secs.saturating_add(add_secs).min(86_400);
+                *last_displayed_secs = next_rem.as_millis().div_ceil(1000) as u64;
+                true
+            }
+            FocusTimerState::Paused {
+                remaining,
+                total_secs,
+                ..
+            } => {
+                *remaining = remaining
+                    .saturating_add(Duration::from_secs(add_secs))
+                    .min(max_dur);
+                *total_secs = total_secs.saturating_add(add_secs).min(86_400);
+                true
+            }
+            FocusTimerState::Idle => false,
+        };
+        if changed {
+            self.sync_timer_island_activity(now);
+            self.mark_timer_surfaces_dirty();
+        }
+    }
+
     fn tick_focus_timer(&mut self, now: Instant) -> Option<(String, bool)> {
         let finished = match &mut self.focus_timer {
             FocusTimerState::Running {
@@ -5223,7 +5384,7 @@ impl ShellGuiState {
                     if rem != *last_displayed_secs {
                         *last_displayed_secs = rem;
                         self.sync_timer_island_activity(now);
-                        self.mark_bar_dirty();
+                        self.mark_timer_surfaces_dirty();
                     }
                     false
                 }
@@ -5235,7 +5396,7 @@ impl ShellGuiState {
         }
         let prev = std::mem::replace(&mut self.focus_timer, FocusTimerState::Idle);
         self.island_activities.remove("timer");
-        self.mark_bar_dirty();
+        self.mark_timer_surfaces_dirty();
         match prev {
             FocusTimerState::Running {
                 label,

@@ -690,6 +690,9 @@ impl ShellGuiState {
             || (model.active_tab == ControlCenterTab::Network && network_password_prompt.is_some())
             || (model.active_tab == ControlCenterTab::Bluetooth && bluetooth_pairing.is_some());
         let popup_progress = self.motion.sync_cc_popup(popup_open);
+        let timer_snap = self.timer_status_snapshot(Instant::now());
+        let timer_active = timer_snap.state != "idle";
+        let timer_paused = timer_snap.state == "paused";
         let state = ControlCenterRenderState {
             model,
             unavailable_tabs: &unavailable_tabs,
@@ -790,6 +793,16 @@ impl ShellGuiState {
             screen_time_total: &self.cc_screen_time_total,
             screen_time_apps: &screen_time_apps,
             screen_time_bars: &screen_time_bars,
+            timer_active,
+            timer_paused,
+            timer_remaining_secs: timer_snap.remaining_secs,
+            timer_total_secs: timer_snap.total_secs,
+            timer_label: &timer_snap.label,
+            timer_dnd: if timer_active {
+                timer_snap.dnd_managed
+            } else {
+                self.cc_timer_dnd
+            },
             scan_elapsed_ms,
             tab_offset_y,
             tab_fade,

@@ -342,6 +342,7 @@ pub fn widget_type_gesture_defaults(
         "sysmon" => &SYSMON,
         "taskbar" => &TASKBAR,
         "theme_mode" => &THEME_MODE,
+        "timer" => &TIMER,
         "wallpaper" => &WALLPAPER,
         "weather" => &WEATHER,
         "workspaces" => &WORKSPACES,
@@ -359,6 +360,20 @@ static SYSMON: [GestureBinding; 1] = [GestureBinding {
     gesture: Gesture::Left,
     action: "panel-toggle control-center system",
 }];
+static TIMER: [GestureBinding; 3] = [
+    GestureBinding {
+        gesture: Gesture::Left,
+        action: "timer-toggle",
+    },
+    GestureBinding {
+        gesture: Gesture::Right,
+        action: "panel-toggle control-center home",
+    },
+    GestureBinding {
+        gesture: Gesture::Middle,
+        action: "timer-stop",
+    },
+];
 
 pub fn widget_type_reserved_gestures(widget_type: &str) -> GestureMask {
     match widget_type {
@@ -422,6 +437,7 @@ mod tests {
             "sysmon",
             "taskbar",
             "theme_mode",
+            "timer",
             "wallpaper",
             "weather",
             "workspaces",
@@ -447,6 +463,18 @@ mod tests {
         assert!(reserved.contains(Gesture::Left) && reserved.contains(Gesture::Middle));
         assert!(widget_type_reserved_gestures("tray").contains(Gesture::Right));
         assert!(widget_type_reserved_gestures("screenshot").contains(Gesture::Right));
+        assert_eq!(
+            widget_type_gesture_defaults("timer", None)[0].action,
+            "timer-toggle"
+        );
+        assert_eq!(
+            widget_type_gesture_defaults("timer", None)[1].action,
+            "panel-toggle control-center home"
+        );
+        assert_eq!(
+            widget_type_gesture_defaults("timer", None)[2].action,
+            "timer-stop"
+        );
         assert_eq!(builtin_gesture_defaults()[0].gesture, Gesture::Middle);
         assert_eq!(dead_zone_gesture_defaults()[0].gesture, Gesture::Right);
     }

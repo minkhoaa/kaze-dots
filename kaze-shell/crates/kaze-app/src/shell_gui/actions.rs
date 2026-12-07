@@ -1247,108 +1247,20 @@ impl ShellGuiState {
                     .get("label")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("")
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(32)
-                    .collect::<String>();
-                let prev_restore = match &self.focus_timer {
-                    FocusTimerState::Running {
-                        dnd_restore_off, ..
-                    }
-                    | FocusTimerState::Paused {
-                        dnd_restore_off, ..
-                    } => *dnd_restore_off,
-                    FocusTimerState::Idle => false,
-                };
-                let dnd_restore_off = if dnd {
-                    if !self.notifications.dnd {
-                        self.set_dnd_state(true, true);
-                        true
-                    } else {
-                        prev_restore
-                    }
-                } else {
-                    if prev_restore {
-                        self.set_dnd_state(false, true);
-                    }
-                    false
-                };
-                let now = Instant::now();
-                self.focus_timer = FocusTimerState::Running {
-                    deadline: now + Duration::from_secs(secs),
-                    total_secs: secs,
-                    label,
-                    dnd_restore_off,
-                    last_displayed_secs: secs,
-                };
-                self.sync_timer_island_activity(now);
-                self.mark_bar_dirty();
+                    .to_owned();
+                self.start_focus_timer(secs, dnd, label);
             }
             "timer-pause" => {
-                let now = Instant::now();
-                if let FocusTimerState::Running {
-                    deadline,
-                    total_secs,
-                    label,
-                    dnd_restore_off,
-                    ..
-                } = &self.focus_timer
-                {
-                    let remaining = deadline.saturating_duration_since(now);
-                    if remaining.is_zero() {
-                        let restore = *dnd_restore_off;
-                        self.focus_timer = FocusTimerState::Idle;
-                        if restore {
-                            self.set_dnd_state(false, true);
-                        }
-                    } else {
-                        self.focus_timer = FocusTimerState::Paused {
-                            remaining,
-                            total_secs: *total_secs,
-                            label: label.clone(),
-                            dnd_restore_off: *dnd_restore_off,
-                        };
-                    }
-                    self.sync_timer_island_activity(now);
-                    self.mark_bar_dirty();
-                }
+                self.pause_focus_timer();
             }
             "timer-resume" => {
-                let now = Instant::now();
-                if let FocusTimerState::Paused {
-                    remaining,
-                    total_secs,
-                    label,
-                    dnd_restore_off,
-                } = &self.focus_timer
-                {
-                    let rem_secs = remaining.as_millis().div_ceil(1000) as u64;
-                    self.focus_timer = FocusTimerState::Running {
-                        deadline: now + *remaining,
-                        total_secs: *total_secs,
-                        label: label.clone(),
-                        dnd_restore_off: *dnd_restore_off,
-                        last_displayed_secs: rem_secs,
-                    };
-                    self.sync_timer_island_activity(now);
-                    self.mark_bar_dirty();
-                }
+                self.resume_focus_timer();
+            }
+            "timer-toggle" => {
+                self.toggle_focus_timer();
             }
             "timer-stop" => {
-                let prev = std::mem::replace(&mut self.focus_timer, FocusTimerState::Idle);
-                if let FocusTimerState::Running {
-                    dnd_restore_off: true,
-                    ..
-                }
-                | FocusTimerState::Paused {
-                    dnd_restore_off: true,
-                    ..
-                } = prev
-                {
-                    self.set_dnd_state(false, true);
-                }
-                self.island_activities.remove("timer");
-                self.mark_bar_dirty();
+                self.stop_focus_timer();
             }
             "settings-open-plugin" => {
                 self.settings_page = Some((

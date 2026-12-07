@@ -529,10 +529,22 @@ mod tests {
         assert!(!hits
             .iter()
             .any(|hit| hit.id == "tab:system" || hit.id == "tab:weather"));
-        assert_eq!(hit(&hits, "wallpaper").rect, rect(98.0, 72.0, 412.0, 241.0));
+        assert_eq!(hit(&hits, "wallpaper").rect, rect(98.0, 72.0, 412.0, 189.0));
         for id in [
-            "settings", "power", "close", "toggle:0", "toggle:1", "toggle:2", "toggle:3",
-            "toggle:4", "toggle:5",
+            "settings",
+            "power",
+            "close",
+            "timer-preset:5",
+            "timer-preset:15",
+            "timer-preset:25",
+            "timer-preset:45",
+            "timer-dnd-toggle",
+            "toggle:0",
+            "toggle:1",
+            "toggle:2",
+            "toggle:3",
+            "toggle:4",
+            "toggle:5",
         ] {
             hit(&hits, id);
         }

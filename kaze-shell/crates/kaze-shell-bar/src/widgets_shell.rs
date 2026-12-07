@@ -637,7 +637,9 @@ impl BarWidget for ShellWidget {
                     } else {
                         ColorRole::Primary
                     }));
-                    view.tooltip = format!("Focus timer: {prefix} ({clock_text})");
+                    view.tooltip = format!(
+                        "Focus timer: {prefix} ({clock_text}) - Left: Pause/Resume, Right: Controls, Middle: Stop"
+                    );
                 } else {
                     view.visible = false;
                 }

@@ -409,6 +409,12 @@ pub struct ControlCenterRenderState<'a> {
     pub screen_time_total: &'a str,
     pub screen_time_apps: &'a [ScreenTimeApp<'a>],
     pub screen_time_bars: &'a [(&'a str, f32)],
+    pub timer_active: bool,
+    pub timer_paused: bool,
+    pub timer_remaining_secs: u64,
+    pub timer_total_secs: u64,
+    pub timer_label: &'a str,
+    pub timer_dnd: bool,
     pub scan_elapsed_ms: f32,
     pub tab_offset_y: f32,
     pub tab_fade: f32,
@@ -767,12 +773,32 @@ fn home(
         .round()
         .min((body.height - gap - painter.px(Style::CONTROL_HEIGHT_LG)).max(0.0));
     let bento_top = bottom(body) - bento_height;
-    profile(
-        canvas,
-        painter,
-        config,
-        rect(body.x, body.y, body.width, bento_top - gap - body.y),
-    );
+    let top_h = (bento_top - gap - body.y).max(0.0);
+    let timer_h = painter
+        .px(Style::CONTROL_HEIGHT_SM + Style::SPACE_XS * 2.0)
+        .round();
+    if top_h >= timer_h + gap + painter.px(72.0) {
+        let prof_h = (top_h - timer_h - gap).max(0.0);
+        profile(
+            canvas,
+            painter,
+            config,
+            rect(body.x, body.y, body.width, prof_h),
+        );
+        focus_timer_card(
+            canvas,
+            painter,
+            state,
+            rect(body.x, body.y + prof_h + gap, body.width, timer_h),
+        );
+    } else {
+        profile(
+            canvas,
+            painter,
+            config,
+            rect(body.x, body.y, body.width, top_h),
+        );
+    }
     let (left, right) = if canvas.rtl {
         (body.x + right_width + gap, body.x)
     } else {
@@ -990,6 +1016,167 @@ fn home_card(
         },
     );
     canvas.hit(id, area, state);
+}
+
+fn focus_timer_card(
+    canvas: &mut ControlCanvas<'_>,
+    painter: Painter<'_>,
+    state: &ControlCenterRenderState<'_>,
+    area: Rect,
+) {
+    painter.card(canvas, area);
+    let pad_x = painter.px(Style::SPACE_MD);
+    let pad_y = painter.px(Style::SPACE_XS);
+    let gap = painter.px(Style::SPACE_XS);
+    let inner = inset(area, pad_x, pad_y);
+    let btn_h = inner.height.max(painter.px(24.0));
+    if state.timer_active {
+        let elapsed_frac = if state.timer_total_secs > 0 {
+            (1.0 - state.timer_remaining_secs as f32 / state.timer_total_secs as f32)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if elapsed_frac > 0.001 {
+            let fill_color = canvas
+                .color(if state.timer_paused {
+                    ColorRole::Tertiary
+                } else {
+                    ColorRole::Primary
+                })
+                .multiply_alpha(0.14);
+            let rad = canvas.theme.radius(Style::RADIUS_XL);
+            canvas.clipped(area, rad, |canvas| {
+                canvas.rect(
+                    rect(area.x, area.y, area.width * elapsed_frac, area.height),
+                    0.0,
+                    fill_color,
+                );
+            });
+        }
+        let icon_w = btn_h;
+        let stop_x = (right(inner) - icon_w).max(inner.x);
+        painter.icon(
+            canvas,
+            "timer-stop",
+            "player-stop",
+            rect(stop_x, inner.y, icon_w, btn_h),
+            ButtonVariant::Danger,
+        );
+        let toggle_x = (stop_x - gap - icon_w).max(inner.x);
+        painter.icon(
+            canvas,
+            "timer-toggle",
+            if state.timer_paused {
+                "play"
+            } else {
+                "player-pause"
+            },
+            rect(toggle_x, inner.y, icon_w, btn_h),
+            if state.timer_paused {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Tonal
+            },
+        );
+        let add_w = painter.px(44.0);
+        let add_x = toggle_x - gap - add_w;
+        let left_limit = if add_x >= inner.x + painter.px(96.0) {
+            Button {
+                state: painter.interaction.state("timer-add:5"),
+                font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                ..Button::new("timer-add:5", "+5m", ButtonVariant::Tonal)
+            }
+            .draw(canvas, rect(add_x, inner.y, add_w, btn_h));
+            add_x - gap
+        } else {
+            toggle_x - gap
+        };
+        let glyph_s = painter.px(Style::BASE_GLYPH_SIZE);
+        let accent = if state.timer_paused {
+            ColorRole::Tertiary
+        } else {
+            ColorRole::Primary
+        };
+        canvas.glyph(
+            rect(inner.x, inner.y, glyph_s, inner.height),
+            "clock",
+            glyph_s,
+            canvas.color(accent),
+        );
+        let text_x = inner.x + glyph_s + painter.px(Style::SPACE_SM);
+        let mins = state.timer_remaining_secs / 60;
+        let secs = state.timer_remaining_secs % 60;
+        let readout = format!("{mins:02}:{secs:02}");
+        let label_text = if state.timer_paused {
+            "Paused"
+        } else {
+            nonempty(state.timer_label, "Focus")
+        };
+        let combined = format!("{readout}  {label_text}");
+        let avail_w = (left_limit - text_x).max(0.0);
+        if avail_w > 4.0 {
+            painter
+                .label(canvas, &combined, Style::FONT_SIZE_BODY, 700, accent)
+                .draw(canvas, rect(text_x, inner.y, avail_w, inner.height));
+        }
+    } else {
+        let icon_w = btn_h;
+        let dnd_x = (right(inner) - icon_w).max(inner.x);
+        painter.icon(
+            canvas,
+            "timer-dnd-toggle",
+            if state.timer_dnd { "bell-off" } else { "bell" },
+            rect(dnd_x, inner.y, icon_w, btn_h),
+            if state.timer_dnd {
+                ButtonVariant::TabActive
+            } else {
+                ButtonVariant::Tonal
+            },
+        );
+        let mut cursor_x = dnd_x;
+        let pill_w = painter.px(42.0);
+        let min_left_w = painter.px(76.0);
+        for (id, label) in [
+            ("timer-preset:45", "45m"),
+            ("timer-preset:25", "25m"),
+            ("timer-preset:15", "15m"),
+            ("timer-preset:5", "5m"),
+        ] {
+            let next_x = cursor_x - gap - pill_w;
+            if next_x >= inner.x + min_left_w {
+                Button {
+                    state: painter.interaction.state(id),
+                    font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                    ..Button::new(id, label, ButtonVariant::Tonal)
+                }
+                .draw(canvas, rect(next_x, inner.y, pill_w, btn_h));
+                cursor_x = next_x;
+            } else {
+                break;
+            }
+        }
+        let glyph_s = painter.px(Style::BASE_GLYPH_SIZE);
+        canvas.glyph(
+            rect(inner.x, inner.y, glyph_s, inner.height),
+            "clock",
+            glyph_s,
+            canvas.color(ColorRole::OnSurfaceVariant),
+        );
+        let text_x = inner.x + glyph_s + painter.px(Style::SPACE_SM);
+        let avail_w = (cursor_x - gap - text_x).max(0.0);
+        if avail_w > 4.0 {
+            painter
+                .label(
+                    canvas,
+                    "Focus",
+                    Style::FONT_SIZE_CAPTION,
+                    600,
+                    ColorRole::OnSurfaceVariant,
+                )
+                .draw(canvas, rect(text_x, inner.y, avail_w, inner.height));
+        }
+    }
 }
 
 fn profile(

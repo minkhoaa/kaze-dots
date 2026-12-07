@@ -1219,3 +1219,64 @@ fn pin_encode_and_save_png_writes_valid_unique_files_and_job_notifies() {
         .iter()
         .any(|n| n.id == 9966 && n.data.body == p1));
 }
+
+#[test]
+fn focus_timer_cc_presets_toggle_extend_and_dnd_restore() {
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    assert!(state.focus_timer_next_tick_ms(Instant::now()).is_none());
+
+    let idle_panel = state
+        .render_parity_panel(&PanelId::ControlCenter, 1920, 1080)
+        .expect("cc home idle renders");
+    for expected in [
+        "timer-preset:5",
+        "timer-preset:15",
+        "timer-preset:25",
+        "timer-preset:45",
+        "timer-dnd-toggle",
+    ] {
+        assert!(
+            idle_panel.hits.iter().any(|h| h.id == expected),
+            "missing idle timer hit {expected}"
+        );
+    }
+
+    assert!(!state.notifications.dnd);
+    assert!(state.cc_timer_dnd);
+    assert!(state.parity_control_action("timer-preset:25").is_none());
+    assert!(state.notifications.dnd);
+    assert!(state.focus_timer_next_tick_ms(Instant::now()).is_some());
+
+    let running_panel = state
+        .render_parity_panel(&PanelId::ControlCenter, 1920, 1080)
+        .expect("cc home running renders");
+    for expected in ["timer-toggle", "timer-stop", "timer-add:5"] {
+        assert!(
+            running_panel.hits.iter().any(|h| h.id == expected),
+            "missing running timer hit {expected}"
+        );
+    }
+
+    let before_ext = state.timer_status_snapshot(Instant::now()).total_secs;
+    assert_eq!(before_ext, 1500);
+    assert!(state.parity_control_action("timer-add:5").is_none());
+    assert_eq!(state.timer_status_snapshot(Instant::now()).total_secs, 1800);
+
+    assert!(state.handle_action("timer-toggle").is_ok());
+    assert_eq!(state.timer_status_snapshot(Instant::now()).state, "paused");
+    assert!(state.focus_timer_next_tick_ms(Instant::now()).is_none());
+
+    assert!(state.handle_action("timer-toggle").is_ok());
+    assert_eq!(state.timer_status_snapshot(Instant::now()).state, "running");
+
+    assert!(state.parity_control_action("timer-stop").is_none());
+    assert_eq!(state.timer_status_snapshot(Instant::now()).state, "idle");
+    assert!(!state.notifications.dnd);
+    assert!(state.focus_timer_next_tick_ms(Instant::now()).is_none());
+
+    state.set_dnd_state(true, false);
+    assert!(state.parity_control_action("timer-preset:5").is_none());
+    assert!(state.parity_control_action("timer-stop").is_none());
+    assert!(state.notifications.dnd);
+}
