@@ -2345,7 +2345,7 @@ fn bluetooth(
     let toggle_x = right(inner) - toggle_w;
     let adapter = state.bluetooth_adapter_present;
     let enabled = adapter != Some(false) && state.model.bluetooth;
-    let refresh_width = painter.px(Style::BASE_GLYPH_SIZE + 2.0 * Style::SPACE_XS);
+    let refresh_width = painter.px(Style::CONTROL_HEIGHT_SM);
     let timer_w =
         if state.bluetooth_scanning && enabled && state.bluetooth_scan_remaining_secs.is_some() {
             painter.px(28.0)
@@ -3094,8 +3094,8 @@ fn notifications(
             .replying_notification_id
             .is_some_and(|rid| id.parse::<u32>().ok() == Some(rid))
     };
-    let btn_sm = painter.px(Style::CONTROL_HEIGHT_SM * 0.75);
-    let action_h = painter.px(Style::CONTROL_HEIGHT_SM * 0.85);
+    let btn_sm = painter.px(28.0);
+    let action_h = painter.px(Style::CONTROL_HEIGHT_SM);
     let reply_h = painter.px(Style::CONTROL_HEIGHT);
     enum NotifRow<'a> {
         GroupHeader {
@@ -3145,7 +3145,7 @@ fn notifications(
                 for entry in entries {
                     let meta = meta_for(entry.id);
                     let extra = meta.map_or(0.0, |m| {
-                        let exp = if m.expanded { painter.px(24.0) } else { 0.0 };
+                        let exp = if m.expanded { painter.px(36.0) } else { 0.0 };
                         let act = if m.actions.is_empty() {
                             0.0
                         } else {
@@ -3165,7 +3165,7 @@ fn notifications(
         for entry in history {
             let meta = meta_for(entry.id);
             let extra = meta.map_or(0.0, |m| {
-                let exp = if m.expanded { painter.px(24.0) } else { 0.0 };
+                let exp = if m.expanded { painter.px(36.0) } else { 0.0 };
                 let act = if m.actions.is_empty() {
                     0.0
                 } else {
@@ -3205,6 +3205,22 @@ fn notifications(
                         let gid = format!("notification-group:{app}");
                         let gstate = painter.interaction.state(&gid);
                         painter.card(canvas, row);
+                        if gstate.hovered || gstate.focused {
+                            canvas.border(
+                                row,
+                                canvas.theme.radius(Style::RADIUS_XL),
+                                canvas.color(if gstate.focused {
+                                    ColorRole::Secondary
+                                } else {
+                                    ColorRole::Hover
+                                }),
+                                if gstate.focused {
+                                    Style::FOCUS_RING_WIDTH
+                                } else {
+                                    Style::BORDER_WIDTH
+                                },
+                            );
+                        }
                         canvas.hit(&gid, row, gstate);
                         let inner = inset(row, pad, 0.0);
                         let clear_id = format!("notification-group-clear:{app}");
@@ -3255,12 +3271,20 @@ fn notifications(
                         painter.card(canvas, row);
                         let id = format!("notification:{}", entry.id);
                         let card_state = painter.interaction.state(&id);
-                        if card_state.focused {
+                        if card_state.focused || card_state.hovered {
                             canvas.border(
                                 row,
                                 canvas.theme.radius(Style::RADIUS_XL),
-                                canvas.color(ColorRole::Secondary),
-                                Style::FOCUS_RING_WIDTH,
+                                canvas.color(if card_state.focused {
+                                    ColorRole::Secondary
+                                } else {
+                                    ColorRole::Hover
+                                }),
+                                if card_state.focused {
+                                    Style::FOCUS_RING_WIDTH
+                                } else {
+                                    Style::BORDER_WIDTH
+                                },
                             );
                         }
                         canvas.hit(&id, row, card_state);
@@ -3395,6 +3419,7 @@ fn notifications(
                                 Button {
                                     state: painter.interaction.state(&aid),
                                     font_size: Some(painter.px(Style::FONT_SIZE_CAPTION)),
+                                    padding_x: Some(gap),
                                     ..Button::new(&aid, label, ButtonVariant::Tonal)
                                 }
                                 .draw(canvas, rect(ax, ay, bw, action_h));
@@ -3606,7 +3631,7 @@ fn extra_tab(
                 || !state.net_tx_rate.is_empty()
                 || !state.load_avg.is_empty())
             .then_some(2.0 * pad + section_title_h + gap + line_h);
-            let proc_row_h = painter.px(26.0);
+            let proc_row_h = painter.px(Style::CONTROL_HEIGHT_SM);
             let proc_gap = painter.px(Style::SPACE_XS);
             let proc_count = state.top_processes.len().min(5);
             let proc_h = (proc_count > 0).then_some(
@@ -3950,7 +3975,7 @@ fn extra_tab(
                             .draw(canvas, rect(x, inner.y, sort_w, section_title_h));
                         }
                         let mut py = inner.y + section_title_h + gap;
-                        let kill_sz = painter.px(22.0);
+                        let kill_sz = painter.px(26.0);
                         let stats_w = painter.px(116.0);
                         for proc_item in state.top_processes.iter().take(5) {
                             let row = rect(inner.x, py, inner.width, proc_row_h);
@@ -4675,8 +4700,8 @@ fn extra_tab(
                     month_names[usize::from(month - 1)],
                     state.calendar_year
                 );
-                let btn_sm = painter.px(Style::CONTROL_HEIGHT_SM * 0.85);
-                let day_row_h = painter.px(26.0);
+                let btn_sm = painter.px(Style::CONTROL_HEIGHT_SM);
+                let day_row_h = painter.px(30.0);
                 let grid_h = 2.0 * pad + btn_sm + gap + painter.px(18.0) + 6.0 * day_row_h;
                 let grid_card = rect(body.x, body.y, body.width, grid_h);
                 painter.card(canvas, grid_card);
@@ -4699,6 +4724,7 @@ fn extra_tab(
                 Button {
                     state: painter.interaction.state("cc-cal-today"),
                     font_size: Some(painter.px(Style::FONT_SIZE_MINI)),
+                    padding_x: Some(painter.px(Style::SPACE_SM)),
                     ..Button::new("cc-cal-today", "Today", ButtonVariant::Tonal)
                 }
                 .draw(
@@ -4788,7 +4814,7 @@ fn extra_tab(
                         col_w,
                         day_row_h,
                     );
-                    let day_btn = centered(cell, painter.px(24.0), painter.px(24.0));
+                    let day_btn = centered(cell, painter.px(28.0), painter.px(28.0));
                     let id = format!("cc-cal-day:{day}");
                     let dstate = painter.interaction.state(&id);
                     let is_sel = state.calendar_selected_day == Some(day);

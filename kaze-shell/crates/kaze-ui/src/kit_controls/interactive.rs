@@ -240,8 +240,8 @@ impl<'a> Button<'a> {
                     ..Label::new(text)
                 };
                 let size = label.measure(canvas, None);
-                let w = size.width + canvas.theme.px(SPACE_XS) * 2.0;
-                let h = size.height + canvas.theme.px(FOCUS_RING) * 2.0;
+                let w = size.width + canvas.theme.px(SPACE_XS + 2.0) * 2.0;
+                let h = size.height + canvas.theme.px(SPACE_XS) * 2.0;
                 let badge = rect(bounds.x + bounds.width - w, bounds.y, w, h);
                 canvas.rect(badge, canvas.theme.radius(RADIUS_SM), colors.content);
                 label.draw(canvas, badge);

@@ -1096,8 +1096,8 @@ impl Dock {
                         let offset = d as f32 * (dot_size + dot_gap);
                         let dot_rect = if vertical {
                             let dot_x = match self.layout.position {
-                                DockEdge::Left => tile.x + 2.0,
-                                _ => tile.x + tile.width - 6.0,
+                                DockEdge::Left => tile.x + 1.0,
+                                _ => tile.x + tile.width - 5.0,
                             };
                             Rect {
                                 x: dot_x,
@@ -1107,8 +1107,8 @@ impl Dock {
                             }
                         } else {
                             let dot_y = match self.layout.position {
-                                DockEdge::Top => tile.y + 2.0,
-                                _ => tile.y + tile.height - 6.0,
+                                DockEdge::Top => tile.y + 1.0,
+                                _ => tile.y + tile.height - 5.0,
                             };
                             Rect {
                                 x: tile.x + (tile.width - span) * 0.5 + offset,

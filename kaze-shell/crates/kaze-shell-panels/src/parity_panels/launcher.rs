@@ -804,7 +804,7 @@ fn results(
                                 }
                                 if !badge_text.is_empty() {
                                     tx -= badge_w;
-                                    let bh = painter.px(Style::FONT_SIZE_MINI + Style::SPACE_XS);
+                                    let bh = painter.px(Style::FONT_SIZE_MINI + Style::SPACE_SM);
                                     let pill =
                                         rect(tx, inner.y + (inner.height - bh) * 0.5, badge_w, bh);
                                     canvas.rect(
@@ -935,10 +935,10 @@ fn providers_overview_list(
                     0.0
                 } else {
                     painter
-                        .label(canvas, item.prefix, Style::FONT_SIZE_CAPTION, 600, role)
+                        .label(canvas, item.prefix, Style::FONT_SIZE_CAPTION, 700, role)
                         .measure(canvas, None)
                         .width
-                        + pad
+                        + 2.0 * painter.px(Style::SPACE_SM)
                 };
                 let text_x = inner.x + icon_s + pad;
                 let text_w = (right(inner) - text_x - prefix_w - gap).max(0.0);
@@ -966,9 +966,9 @@ fn providers_overview_list(
                 if !item.prefix.is_empty() {
                     let pill = rect(
                         right(inner) - prefix_w,
-                        inner.y + (inner.height - painter.px(24.0)) * 0.5,
+                        inner.y + (inner.height - painter.px(26.0)) * 0.5,
                         prefix_w,
-                        painter.px(24.0),
+                        painter.px(26.0),
                     );
                     canvas.rect(
                         pill,

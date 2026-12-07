@@ -162,8 +162,8 @@ fn draw_entry(
             TextAlign::Center,
         );
         text.ellipsis = true;
-        let text_height = 20.0;
-        let max_width = card.width - 2.0 * Style::SPACE_XS;
+        let text_height = 24.0;
+        let max_width = card.width - 2.0 * Style::SPACE_SM;
         let text_width = text
             .measure(canvas, None)
             .width
@@ -246,9 +246,9 @@ fn draw_entry(
             );
             badge_text.ellipsis = true;
             let measured = badge_text.measure(canvas, None);
-            let height = (measured.height.ceil() + 4.0).max(20.0);
-            let width = (measured.width.ceil() + 2.0 * margin)
-                .clamp(height.max(19.0), card.width - 2.0 * margin);
+            let height = (measured.height.ceil() + 2.0 * Style::SPACE_XS).max(22.0);
+            let width = (measured.width.ceil() + 2.0 * (margin + 2.0))
+                .clamp(height.max(22.0), card.width - 2.0 * margin);
             let badge = rect(
                 card.x + card.width - width - margin,
                 card.y + margin,

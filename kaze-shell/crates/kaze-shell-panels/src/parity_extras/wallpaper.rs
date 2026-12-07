@@ -203,7 +203,7 @@ pub fn render_wallpaper_parity(
                 draw,
                 "crop",
                 fill_mode_label(state.crop),
-                rect(end - mode_w - gap - px(80.0), y, px(80.0), side),
+                rect(end - mode_w - gap - px(100.0), y, px(100.0), side),
             );
             segments(
                 canvas,
@@ -352,7 +352,7 @@ fn paint_dropdown_popover(
         Some((canvas.color(ColorRole::OutlineVariant), Style::BORDER_WIDTH)),
     );
     let inner = inset(bounds, pad, pad);
-    let head_h = px(Style::FONT_SIZE_CAPTION + Style::SPACE_XS);
+    let head_h = px(Style::FONT_SIZE_CAPTION + Style::SPACE_SM);
     draw.label(
         canvas,
         heading,
@@ -405,7 +405,7 @@ fn paint_color_popover(
         Some((canvas.color(ColorRole::OutlineVariant), Style::BORDER_WIDTH)),
     );
     let inner = inset(bounds, pad, pad);
-    let head_h = px(Style::FONT_SIZE_CAPTION + Style::SPACE_XS);
+    let head_h = px(Style::FONT_SIZE_CAPTION + Style::SPACE_SM);
     draw.label(
         canvas,
         "Solid Color Wallpaper",

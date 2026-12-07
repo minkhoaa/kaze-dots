@@ -266,7 +266,7 @@ impl<'a> Layout<'a> {
             let dot = mode == Mode::Dots || (mode == Mode::FocusHint && !active && morph < 0.01);
             let active_len = {
                 let text_main = text.as_ref().map_or(0.0, |text| {
-                    if axes.vertical && mode == Mode::FocusHint {
+                    if axes.vertical {
                         text.size.1
                     } else {
                         text.extent
@@ -305,7 +305,7 @@ impl<'a> Layout<'a> {
                     active_len
                 } else {
                     let text_main = text.as_ref().map_or(0.0, |text| {
-                        if axes.vertical && mode == Mode::FocusHint {
+                        if axes.vertical {
                             text.size.1
                         } else {
                             text.extent

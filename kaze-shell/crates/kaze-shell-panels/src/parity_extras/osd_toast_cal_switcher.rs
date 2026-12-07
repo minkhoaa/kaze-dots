@@ -493,7 +493,7 @@ pub fn render_toast_parity(
     let pad = px(Style::SPACE_MD);
     let gap = px(Style::SPACE_SM);
     let xs = px(Style::SPACE_XS);
-    let close = px(20.0);
+    let close = px(26.0);
     let inner_w = w - 2.0 * pad;
     let action_h = px(Style::CONTROL_HEIGHT_SM);
     let has_actions = state
@@ -609,11 +609,17 @@ pub fn render_toast_parity(
         } else {
             0.0
         };
+        let has_group_badge = state.group_count.is_some_and(|c| c > 1);
+        let footer_h = if has_group_badge {
+            app_h.max(px(22.0))
+        } else {
+            app_h
+        };
         let height = (2.0 * pad
             + icon.max(block)
             + action_block
             + reply_block
-            + if app_h > 0.0 { gap + app_h } else { 0.0 })
+            + if footer_h > 0.0 { gap + footer_h } else { 0.0 })
         .min(px(360.0))
         .ceil();
         ((title_h, body_h, app_h), actions, height)
@@ -751,10 +757,12 @@ pub fn render_toast_parity(
             y += reply_h;
         }
         y += gap;
+        let mut badge_offset = 0.0;
+        let badge_h = app_h.max(px(22.0));
         if let Some(count) = state.group_count.filter(|&c| c > 1) {
             let badge_text = format!("+{count}");
-            let bw = px(28.0);
-            let badge = rect(row.x, y, bw, app_h.max(px(16.0)));
+            let bw = px(34.0);
+            let badge = rect(row.x, y, bw, badge_h);
             canvas.rect(badge, badge.height * 0.5, canvas.color(PrimaryContainer));
             centered(draw.label(
                 canvas,
@@ -764,6 +772,7 @@ pub fn render_toast_parity(
                 OnPrimaryContainer,
             ))
             .draw(canvas, badge);
+            badge_offset = bw + gap;
         }
         Label {
             align: TextAlign::End,
@@ -775,7 +784,15 @@ pub fn render_toast_parity(
                 OnSurfaceVariant,
             )
         }
-        .draw(canvas, rect(row.x, y, row.width, app_h));
+        .draw(
+            canvas,
+            rect(
+                row.x + badge_offset,
+                y,
+                (row.width - badge_offset).max(1.0),
+                if badge_offset > 0.0 { badge_h } else { app_h },
+            ),
+        );
     };
     if state.border {
         if let Some(custom_col) = state

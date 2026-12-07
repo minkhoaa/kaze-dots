@@ -558,7 +558,7 @@ pub fn render_theme_hub_parity(
                 ButtonVariant::Tonal,
             );
 
-            let tab_w = px(118.0);
+            let tab_w = px(138.0);
             let palettes_x = right_edge - tab_w;
             let styles_x = palettes_x - gap - tab_w;
             let styles_lbl = format!("Styles ({})", state.presets.len());
@@ -684,14 +684,14 @@ pub fn render_theme_hub_parity(
                                     border,
                                 );
                                 canvas.hit(&hit_id, card, ctrl);
-                                let ci = inset(card, px(10.0), px(8.0));
-                                let head_h = px(20.0);
+                                let ci = inset(card, px(12.0), px(10.0));
+                                let head_h = px(24.0);
                                 let badge_txt = if preset.active {
                                     "Active"
                                 } else {
                                     preset.badge
                                 };
-                                let badge_w = if badge_txt.is_empty() { 0.0 } else { px(62.0) };
+                                let badge_w = if badge_txt.is_empty() { 0.0 } else { px(70.0) };
                                 draw.label(
                                     canvas,
                                     preset.title,
@@ -766,7 +766,7 @@ pub fn render_theme_hub_parity(
                     );
                 }
                 ThemeHubTab::Palettes => {
-                    let card_h = px(82.0);
+                    let card_h = px(86.0);
                     let row_gap = px(10.0);
                     let rows = state.palettes.len().div_ceil(2);
                     let extent = rows as f32 * card_h + rows.saturating_sub(1) as f32 * row_gap;
@@ -814,8 +814,8 @@ pub fn render_theme_hub_parity(
                                     border,
                                 );
                                 canvas.hit(&hit_id, card, ctrl);
-                                let ci = inset(card, px(12.0), px(9.0));
-                                let head_h = px(22.0);
+                                let ci = inset(card, px(12.0), px(10.0));
+                                let head_h = px(24.0);
                                 let tag = if pal.active { "Active" } else { pal.kind };
                                 let tag_w = px(74.0);
                                 draw.label(
@@ -835,9 +835,9 @@ pub fn render_theme_hub_parity(
                                 );
                                 let tag_rect = rect(
                                     right(ci) - tag_w,
-                                    ci.y + px(2.0),
+                                    ci.y + px(1.0),
                                     tag_w,
-                                    head_h - px(4.0),
+                                    head_h - px(2.0),
                                 );
                                 canvas.rect(
                                     tag_rect,

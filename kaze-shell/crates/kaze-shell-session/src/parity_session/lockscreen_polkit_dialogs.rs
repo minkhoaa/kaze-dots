@@ -672,12 +672,12 @@ pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette)
                 }
             }
             if let Some(layout) = state.keyboard_layout.filter(|text| !text.is_empty()) {
-                let chip_w = (layout.chars().count() as f32 * 7.5 + 24.0).clamp(56.0, 140.0);
+                let chip_w = (layout.chars().count() as f32 * 7.5 + 24.0).clamp(60.0, 148.0);
                 let chip = rect(
                     card.x + card.width - chip_w - 14.0,
                     card.y + 14.0,
                     chip_w,
-                    26.0,
+                    30.0,
                 );
                 let chip_state = ControlState {
                     hovered: state.keyboard_layout_hovered,
@@ -703,7 +703,7 @@ pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette)
                         1.0,
                     )),
                 );
-                label(
+                let mut chip_lbl = label(
                     layout,
                     11.0,
                     if state.keyboard_layout_switchable {
@@ -713,8 +713,17 @@ pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette)
                     },
                     600,
                     TextAlign::Center,
-                )
-                .draw(canvas, chip);
+                );
+                chip_lbl.ellipsis = true;
+                chip_lbl.draw(
+                    canvas,
+                    rect(
+                        chip.x + 8.0,
+                        chip.y,
+                        (chip.width - 16.0).max(16.0),
+                        chip.height,
+                    ),
+                );
                 canvas.hit("keyboard-layout", chip, chip_state);
             }
         });
@@ -2806,7 +2815,7 @@ fn setup_wizard_with_palette(
                         start_x + p_idx as f32 * (chip_w + gap),
                         chip_y,
                         chip_w,
-                        26.0,
+                        30.0,
                     );
                     let active =
                         !wallpaper_colors && selected_palette.eq_ignore_ascii_case(preset.name);
@@ -2844,7 +2853,7 @@ fn setup_wizard_with_palette(
                         rect(
                             chip.x + 10.0 + p_size.width,
                             chip.y,
-                            (chip.width - 14.0 - p_size.width).max(20.0),
+                            (chip.width - 18.0 - p_size.width).max(20.0),
                             chip.height,
                         ),
                     );

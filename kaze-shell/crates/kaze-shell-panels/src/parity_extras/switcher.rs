@@ -616,8 +616,8 @@ fn paint_switcher_card(
         canvas.glyph(icon_box, "app-window", side, canvas.color(OnSurfaceVariant));
     }
     if item.minimized {
-        let badge_w = px(34.0);
-        let badge_h = px(18.0);
+        let badge_w = px(40.0);
+        let badge_h = px(22.0);
         let badge_rect = rect(
             preview.x + px(Style::SPACE_XS),
             preview.y + px(Style::SPACE_XS),
@@ -665,15 +665,15 @@ fn paint_switcher_card(
     canvas.hit(&id, frame, control);
     let close_id = format!("close:{}", card.index);
     if (control.hovered || draw.input.hovered == Some(close_id.as_str())) && !icons {
-        let size =
-            px(Style::CONTROL_HEIGHT_SM - Style::SPACE_SM).min(preview.width.min(preview.height));
+        let size = px(28.0).min(preview.width.min(preview.height));
+        let inset_c = px(Style::SPACE_XS);
         let box_ = rect(
             if card.side < 0 {
-                preview.x
+                preview.x + inset_c
             } else {
-                right(preview) - size
+                right(preview) - size - inset_c
             },
-            preview.y,
+            preview.y + inset_c,
             size,
             size,
         );

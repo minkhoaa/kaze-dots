@@ -573,18 +573,33 @@ fn emit_hover_pill(
     let sx = stretch_x.abs().min(12.0);
     let sy = stretch_y.abs().min(12.0);
     let inset = GROUP_HOVER_CROSS_INSET.max(3.0);
+    let main_expand = if vertical {
+        if hover_rect.height < 26.0 {
+            2.0
+        } else {
+            0.0
+        }
+    } else if hover_rect.width < 26.0 {
+        2.0
+    } else {
+        0.0
+    };
     let base_rect = if vertical {
+        let y0 = (hover_rect.y - main_expand).max(body.y + 1.0);
+        let y1 = (hover_rect.y + hover_rect.height + main_expand).min(body.y + body.height - 1.0);
         Rect {
             x: hover_rect.x + inset,
-            y: hover_rect.y + 2.0,
+            y: y0,
             width: (hover_rect.width - 2.0 * inset).max(2.0),
-            height: (hover_rect.height - 4.0).max(2.0),
+            height: (y1 - y0).max(2.0),
         }
     } else {
+        let x0 = (hover_rect.x - main_expand).max(body.x + 1.0);
+        let x1 = (hover_rect.x + hover_rect.width + main_expand).min(body.x + body.width - 1.0);
         Rect {
-            x: hover_rect.x + 2.0,
+            x: x0,
             y: hover_rect.y + inset,
-            width: (hover_rect.width - 4.0).max(2.0),
+            width: (x1 - x0).max(2.0),
             height: (hover_rect.height - 2.0 * inset).max(2.0),
         }
     };
@@ -1509,7 +1524,20 @@ impl Slot<'_> {
             }
             Ink::Tray(icon, attention) => {
                 if hovered && state.config.hover_highlight {
-                    pill(ops, rect, f32::INFINITY, tint.with_alpha(HOVER_ALPHA), None);
+                    let pad = 3.0;
+                    let hover_box = Rect {
+                        x: rect.x - pad,
+                        y: rect.y - pad,
+                        width: rect.width + 2.0 * pad,
+                        height: rect.height + 2.0 * pad,
+                    };
+                    pill(
+                        ops,
+                        hover_box,
+                        f32::INFINITY,
+                        tint.with_alpha(HOVER_ALPHA),
+                        None,
+                    );
                 }
                 glyph_op(ops, icon, rect, tint);
                 if *attention {
@@ -1876,8 +1904,18 @@ impl<'a> Member<'a> {
                 icon_slot.into_iter().chain(label_slots).collect()
             };
             for (size, ink) in ordered {
-                let slot_gap = if stacked_clock { gap * 0.25 } else { gap };
+                let slot_gap = if stacked_clock { gap * 0.5 } else { gap };
                 inline_slot(&mut slots, axes, size, ink, slot_gap, None);
+            }
+            let stack_pad = if stacked_clock && !slots.is_empty() {
+                (4.0 * scale).round()
+            } else {
+                0.0
+            };
+            if stack_pad > 0.0 {
+                for slot in &mut slots {
+                    slot.start += stack_pad;
+                }
             }
             for item in &view.sub_items {
                 let sub = Some((item.id.as_str(), item.tooltip.as_str()));
@@ -2008,7 +2046,7 @@ impl<'a> Member<'a> {
             }
             let len = slots
                 .last()
-                .map_or(0.0, |last| last.start + axes.main(last.size));
+                .map_or(0.0, |last| last.start + axes.main(last.size) + stack_pad);
             let cross = slots
                 .iter()
                 .map(|slot| axes.cross(slot.size))
@@ -2027,11 +2065,9 @@ impl<'a> Member<'a> {
         let hover = interactive
             && kind != "workspaces"
             && kind != "tray"
-            && (view.wants_hover_highlight
-                || matches!(
-                    kind,
-                    "volume" | "clock" | "network" | "bluetooth" | "battery" | "custom_button"
-                ));
+            && kind != "audio-visualizer"
+            && kind != "spacer"
+            && (kind != "text" || view.wants_hover_highlight);
         Self {
             index,
             group: group.is_some() || !cap.group.is_empty(),

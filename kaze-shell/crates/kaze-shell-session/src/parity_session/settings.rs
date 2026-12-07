@@ -21,9 +21,9 @@ pub const SETTINGS_PLUGINS_TAB: usize = 11;
 pub const APPEARANCE_GROUP_COUNT: usize = 5;
 
 const HEADER_HEIGHT: f32 = 60.0;
-const RAIL_HEADER_HEIGHT: f32 = 24.0;
-const RAIL_ITEM_HEIGHT: f32 = 34.0;
-const RAIL_ITEM_STEP: f32 = 37.0;
+const RAIL_HEADER_HEIGHT: f32 = 26.0;
+const RAIL_ITEM_HEIGHT: f32 = 38.0;
+const RAIL_ITEM_STEP: f32 = 42.0;
 const CARD_HEADER_HEIGHT: f32 = 44.0;
 
 pub const SETTINGS_TABS: [(&str, &str); 12] = [
@@ -1394,9 +1394,9 @@ fn row_width(kind: Kind) -> f32 {
 
 fn row_height(row: &Descriptor, width: f32) -> f32 {
     if row.description.len() as f32 * 6.8 > width - 56.0 - row_width(row.kind) {
-        70.0
+        76.0
     } else {
-        54.0
+        60.0
     }
 }
 
@@ -1436,10 +1436,10 @@ fn draw_row(
         let reset_id = format!("reset:{i}");
         button(
             canvas,
-            rect(area.x + area.width - 28.0, control.y + 5.0, 28.0, 28.0),
+            rect(area.x + area.width - 32.0, control.y + 3.0, 32.0, 32.0),
             Button {
                 leading: Some("refresh"),
-                glyph_size: Some(13.0),
+                glyph_size: Some(14.0),
                 state: state.control_state(&reset_id),
                 ..Button::new(&reset_id, "", ButtonVariant::Ghost)
             },
@@ -1450,7 +1450,7 @@ fn draw_row(
     let mut title_w = left;
     if is_overridden {
         canvas.rect(
-            rect(area.x, area.y + 11.0, 6.0, 6.0),
+            rect(area.x, area.y + 15.0, 6.0, 6.0),
             3.0,
             canvas.color(Primary),
         );
@@ -1464,7 +1464,7 @@ fn draw_row(
         600,
         TextAlign::Start,
     )
-    .draw(canvas, rect(title_x, area.y + 4.0, title_w, 22.0));
+    .draw(canvas, rect(title_x, area.y + 8.0, title_w, 22.0));
     let hint = label(
         desc.description,
         12.0,
@@ -1472,11 +1472,11 @@ fn draw_row(
         400,
         TextAlign::Start,
     );
-    if area.height > 54.0 {
+    if area.height > 60.0 {
         hint.multiline(TextWrap::Word, 2, true)
-            .draw(canvas, rect(area.x, area.y + 28.0, left, 36.0));
+            .draw(canvas, rect(area.x, area.y + 32.0, left, 36.0));
     } else {
-        hint.draw(canvas, rect(area.x, area.y + 26.0, left, 20.0));
+        hint.draw(canvas, rect(area.x, area.y + 32.0, left, 20.0));
     }
     match desc.kind {
         Segmented(options) => segmented(canvas, config_raw, &id, control, options, text, state),
@@ -1739,7 +1739,7 @@ fn sidebar(
                     text_lbl.ellipsis = true;
                     text_lbl.draw(
                         canvas,
-                        rect(area.x + 33.0, area.y, area.width - 40.0, area.height),
+                        rect(area.x + 33.0, area.y, area.width - 43.0, area.height),
                     );
                     canvas.hit(&id, area, ctrl);
                     y += RAIL_ITEM_STEP;
@@ -2621,7 +2621,7 @@ fn draw_hooks_subview(
         let mut idx = 0usize;
         for (kind, cmds) in &config.hooks.commands {
             for cmd in cmds {
-                let row = rect(viewport.x, y, viewport.width, 50.0);
+                let row = rect(viewport.x, y, viewport.width, 60.0);
                 if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
                     frame(canvas, row, card_r, ColorRole::SurfaceContainerLow);
                     label(
@@ -2631,7 +2631,7 @@ fn draw_hooks_subview(
                         700,
                         TextAlign::Start,
                     )
-                    .draw(canvas, rect(row.x + 12.0, row.y + 4.0, 180.0, 22.0));
+                    .draw(canvas, rect(row.x + 12.0, row.y + 8.0, 180.0, 20.0));
                     let mut cmd_lbl = label(
                         cmd,
                         12.0,
@@ -2644,15 +2644,15 @@ fn draw_hooks_subview(
                         canvas,
                         rect(
                             row.x + 12.0,
-                            row.y + 24.0,
+                            row.y + 30.0,
                             (row.width - 110.0).max(80.0),
-                            20.0,
+                            22.0,
                         ),
                     );
                     let rm_id = format!("hook:{idx}:remove");
                     button(
                         canvas,
-                        rect(row.x + row.width - 42.0, row.y + 9.0, 32.0, 32.0),
+                        rect(row.x + row.width - 42.0, row.y + 14.0, 32.0, 32.0),
                         Button {
                             leading: Some("trash"),
                             glyph_size: Some(14.0),
@@ -2661,7 +2661,7 @@ fn draw_hooks_subview(
                         },
                     );
                 }
-                y += 56.0;
+                y += 66.0;
                 idx += 1;
             }
         }

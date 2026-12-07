@@ -204,7 +204,7 @@ pub fn render_vm_hub_parity(
                 ButtonVariant::Tonal,
             );
 
-            let tab_w = px(134.0);
+            let tab_w = px(152.0);
             let create_x = right_edge - tab_w;
             let inst_x = create_x - gap - tab_w;
             let inst_lbl = format!("Instances ({})", state.items.len());
@@ -396,7 +396,7 @@ pub fn render_vm_hub_parity(
                                                 leading: Some("player-stop"),
                                                 glyph_size: Some(px(14.0)),
                                                 font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                                padding_x: Some(px(Style::SPACE_XS)),
+                                                padding_x: Some(px(Style::SPACE_SM)),
                                                 ..Button::new(
                                                     &format!("vm-stop:{}", item.name),
                                                     "Stop",
@@ -417,7 +417,7 @@ pub fn render_vm_hub_parity(
                                                 leading: Some("terminal"),
                                                 glyph_size: Some(px(14.0)),
                                                 font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                                padding_x: Some(px(Style::SPACE_XS)),
+                                                padding_x: Some(px(Style::SPACE_SM)),
                                                 ..Button::new(
                                                     &format!("vm-ssh:{}", item.name),
                                                     "SSH",
@@ -443,7 +443,7 @@ pub fn render_vm_hub_parity(
                                                 leading: Some("trash"),
                                                 glyph_size: Some(px(14.0)),
                                                 font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                                padding_x: Some(px(Style::SPACE_XS)),
+                                                padding_x: Some(px(Style::SPACE_SM)),
                                                 ..Button::new(
                                                     &format!("vm-rm:{}", item.name),
                                                     if armed { "Confirm?" } else { "Delete" },
@@ -468,7 +468,7 @@ pub fn render_vm_hub_parity(
                                                 leading: Some("terminal"),
                                                 glyph_size: Some(px(14.0)),
                                                 font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                                padding_x: Some(px(Style::SPACE_XS)),
+                                                padding_x: Some(px(Style::SPACE_SM)),
                                                 ..Button::new(
                                                     &format!("vm-ssh:{}", item.name),
                                                     "SSH",
@@ -489,7 +489,7 @@ pub fn render_vm_hub_parity(
                                                 leading: Some("play"),
                                                 glyph_size: Some(px(14.0)),
                                                 font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                                padding_x: Some(px(Style::SPACE_XS)),
+                                                padding_x: Some(px(Style::SPACE_SM)),
                                                 ..Button::new(
                                                     &format!("vm-start:{}", item.name),
                                                     "Start",
@@ -506,8 +506,8 @@ pub fn render_vm_hub_parity(
                                     }
 
                                     let text_w = (act_x - ci.x - gap).max(1.0);
-                                    let head_h = px(24.0);
-                                    let pill_w = px(68.0);
+                                    let head_h = px(26.0);
+                                    let pill_w = px(72.0);
                                     let name_w = (text_w - pill_w - gap).max(1.0);
                                     draw.label(
                                         canvas,
@@ -523,9 +523,9 @@ pub fn render_vm_hub_parity(
                                     .draw(canvas, rect(ci.x, ci.y, name_w, head_h));
                                     let pill = rect(
                                         ci.x + text_w - pill_w,
-                                        ci.y + px(2.0),
+                                        ci.y + px(1.0),
                                         pill_w,
-                                        head_h - px(4.0),
+                                        head_h - px(2.0),
                                     );
                                     canvas.rect(
                                         pill,
@@ -613,7 +613,7 @@ pub fn render_vm_hub_parity(
                             canvas,
                             Button {
                                 font_size: Some(px(Style::FONT_SIZE_MINI)),
-                                padding_x: Some(px(Style::SPACE_XS)),
+                                padding_x: Some(px(Style::SPACE_SM)),
                                 ..Button::new(
                                     &format!("vm-preset:{}", preset.id()),
                                     preset.label(),
@@ -679,11 +679,11 @@ pub fn render_vm_hub_parity(
                                     border,
                                 );
                                 let ci = inset(card, px(12.0), px(10.0));
-                                let head_h = px(22.0);
+                                let head_h = px(24.0);
                                 let badge_w = if distro.badge.is_empty() {
                                     0.0
                                 } else {
-                                    px(68.0)
+                                    px(72.0)
                                 };
                                 draw.label(
                                     canvas,
@@ -705,12 +705,7 @@ pub fn render_vm_hub_parity(
                                     ),
                                 );
                                 if !distro.badge.is_empty() {
-                                    let b_rect = rect(
-                                        right(ci) - badge_w,
-                                        ci.y + px(1.0),
-                                        badge_w,
-                                        head_h - px(2.0),
-                                    );
+                                    let b_rect = rect(right(ci) - badge_w, ci.y, badge_w, head_h);
                                     canvas.rect(
                                         b_rect,
                                         canvas.theme.radius(Style::RADIUS_MD),
@@ -747,7 +742,7 @@ pub fn render_vm_hub_parity(
                                         leading: Some("terminal"),
                                         glyph_size: Some(px(14.0)),
                                         font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                        padding_x: Some(px(Style::SPACE_XS)),
+                                        padding_x: Some(px(Style::SPACE_SM)),
                                         ..Button::new(
                                             &format!("vm-launch:{}", distro.id),
                                             "Launch + SSH",
@@ -762,7 +757,7 @@ pub fn render_vm_hub_parity(
                                         leading: Some("play"),
                                         glyph_size: Some(px(14.0)),
                                         font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                        padding_x: Some(px(Style::SPACE_XS)),
+                                        padding_x: Some(px(Style::SPACE_SM)),
                                         ..Button::new(
                                             &format!("vm-bg:{}", distro.id),
                                             "Background",
