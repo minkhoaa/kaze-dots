@@ -1202,6 +1202,16 @@ impl ShellGuiState {
                             return true;
                         }
                     }
+                    if matches!(self.panel_manager.active(), Some(PanelId::Overview))
+                        && (!self.overview_capture.query().is_empty()
+                            || !self.overview_capture.preedit.is_empty())
+                    {
+                        self.overview_capture.reset();
+                        self.overview.selected = 0;
+                        self.dirty = true;
+                        self.mark_panel_dirty();
+                        return true;
+                    }
                 }
                 if self.panel_manager.dispatch(&event) {
                     if self.dmenu_active {
@@ -2142,10 +2152,19 @@ impl ShellGuiState {
                         let action = if parity_press {
                             if hit_id == "close" {
                                 Some(OverviewAction::Close)
-                            } else if hit_id == "overview-search/clear" {
+                            } else if hit_id == "overview-search/clear"
+                                || hit_id == "overview-search:clear"
+                            {
                                 self.overview_capture.reset();
+                                self.overview.selected = 0;
                                 self.dirty = true;
-                                None
+                                self.mark_panel_dirty();
+                                return true;
+                            } else if let Some(wid) = hit_id.strip_prefix("overview-win-close:") {
+                                self.pending_close_window = Some(wid.to_owned());
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
                             } else if let Some(wid) = hit_id.strip_prefix("overview-win:") {
                                 Some(OverviewAction::FocusWindow(wid.to_owned()))
                             } else {
@@ -2153,6 +2172,91 @@ impl ShellGuiState {
                                     .strip_prefix("overview-ws:")
                                     .and_then(|s| s.parse::<i32>().ok())
                                     .map(OverviewAction::SelectWorkspace)
+                            }
+                        } else if let InputEvent::Press {
+                            position,
+                            button: 2 | 0x112,
+                        } = event
+                        {
+                            if let Some(wid) = self.panel_hit(position).and_then(|hit| {
+                                hit.id
+                                    .strip_prefix("overview-win:")
+                                    .or_else(|| hit.id.strip_prefix("overview-win-close:"))
+                                    .map(str::to_owned)
+                            }) {
+                                self.pending_close_window = Some(wid);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                            None
+                        } else if let InputEvent::KeyPress {
+                            ref key, modifiers, ..
+                        } = event
+                        {
+                            let digit = if (modifiers.control || modifiers.alt) && !modifiers.shift
+                            {
+                                let d = key.strip_prefix("KP_").unwrap_or(key.as_str());
+                                (d.len() == 1 && matches!(d.as_bytes()[0], b'1'..=b'9'))
+                                    .then(|| (d.as_bytes()[0] - b'1') as usize)
+                            } else {
+                                None
+                            };
+                            if let Some(idx) = digit {
+                                let filtered = self.overview.filtered_workspaces(
+                                    &workspaces,
+                                    self.overview_capture.query(),
+                                );
+                                filtered
+                                    .get(idx)
+                                    .map(|ws| OverviewAction::SelectWorkspace(ws.id))
+                            } else if modifiers.control
+                                && !modifiers.alt
+                                && matches!(key.as_str(), "w" | "W")
+                            {
+                                let filtered = self.overview.filtered_workspaces(
+                                    &workspaces,
+                                    self.overview_capture.query(),
+                                );
+                                if let Some(wi) = self.overview_capture.focused_window {
+                                    if let Some(ws) = filtered.get(self.overview.selected) {
+                                        if let Some(win) = ws.windows.get(wi) {
+                                            self.pending_close_window = Some(win.id.clone());
+                                            if ws.windows.len() <= 1 {
+                                                self.overview_capture.focused_window = None;
+                                            } else {
+                                                self.overview_capture.focused_window =
+                                                    Some(wi.min(ws.windows.len() - 2));
+                                            }
+                                            self.dirty = true;
+                                            self.mark_panel_dirty();
+                                            return true;
+                                        }
+                                    }
+                                }
+                                None
+                            } else {
+                                match self.overview_capture.handle_input(
+                                    &mut self.overview,
+                                    &event,
+                                    &workspaces,
+                                ) {
+                                    OverviewCaptureOutcome::Filtered => {
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    OverviewCaptureOutcome::LaunchQuery(q) => {
+                                        self.panel_manager.open(PanelId::Launcher);
+                                        self.launcher.search(q);
+                                        self.update_launcher_extras();
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    OverviewCaptureOutcome::Action(act) => Some(act),
+                                    OverviewCaptureOutcome::Ignored => None,
+                                }
                             }
                         } else {
                             match self.overview_capture.handle_input(
@@ -2162,6 +2266,7 @@ impl ShellGuiState {
                             ) {
                                 OverviewCaptureOutcome::Filtered => {
                                     self.dirty = true;
+                                    self.mark_panel_dirty();
                                     return true;
                                 }
                                 OverviewCaptureOutcome::LaunchQuery(q) => {
@@ -2169,6 +2274,7 @@ impl ShellGuiState {
                                     self.launcher.search(q);
                                     self.update_launcher_extras();
                                     self.dirty = true;
+                                    self.mark_panel_dirty();
                                     return true;
                                 }
                                 OverviewCaptureOutcome::Action(act) => Some(act),
@@ -2193,10 +2299,12 @@ impl ShellGuiState {
                                 }
                             }
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                         if self.overview.selected != prev_selected {
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                     }

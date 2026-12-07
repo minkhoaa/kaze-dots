@@ -2712,3 +2712,183 @@ fn region_capture_copy_queues_clipboard_png_without_host_spawn() {
         .iter()
         .any(|n| n.data.summary == "Screenshot copied"));
 }
+
+#[test]
+fn overview_search_clear_layered_escape_and_ctrl_digit_jump() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.workspaces = vec![
+        Workspace {
+            id: 1,
+            name: "1: Code".to_owned(),
+            active: true,
+        },
+        Workspace {
+            id: 2,
+            name: "2: Web".to_owned(),
+            active: false,
+        },
+    ];
+    state.running_windows = vec![
+        LiveWindow {
+            id: "w1".to_owned(),
+            app_id: "foot".to_owned(),
+            title: "Terminal".to_owned(),
+            workspace: "1".to_owned(),
+            focused: true,
+        },
+        LiveWindow {
+            id: "w2".to_owned(),
+            app_id: "firefox".to_owned(),
+            title: "Browser".to_owned(),
+            workspace: "2".to_owned(),
+            focused: false,
+        },
+    ];
+    state.open_panel_and_sync(PanelId::Overview);
+    let _ = state.render_surface_specs(1920, 1080);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("Web".into())),
+    ));
+    assert_eq!(state.overview_capture.query(), "Web");
+    let _ = state.render_surface_specs(1920, 1080);
+    let clear_rect = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "overview-search/clear")
+        .map(|h| h.rect)
+        .expect("overview-search/clear hit");
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: clear_rect.x + clear_rect.width * 0.5,
+                y: clear_rect.y + clear_rect.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert!(state.overview_capture.query().is_empty());
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Overview));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("Code".into())),
+    ));
+    assert_eq!(state.overview_capture.query(), "Code");
+    let esc = InputEvent::KeyPress {
+        key: "Escape".into(),
+        modifiers: Modifiers::default(),
+    };
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.overview_capture.query().is_empty());
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Overview));
+
+    assert!(state.handle_input("kaze-panel", esc));
+    assert!(state.panel_manager.active().is_none());
+
+    state.open_panel_and_sync(PanelId::Overview);
+    let _ = state.render_surface_specs(1920, 1080);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "2".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert_eq!(state.active_workspace, 2);
+    assert_eq!(state.pending_workspace_switch.as_deref(), Some("2"));
+    assert!(state.panel_manager.active().is_none());
+}
+
+#[test]
+fn overview_window_close_via_button_middle_click_and_ctrl_w() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.workspaces = vec![Workspace {
+        id: 1,
+        name: "1: Code".to_owned(),
+        active: true,
+    }];
+    state.running_windows = vec![
+        LiveWindow {
+            id: "win-alpha".to_owned(),
+            app_id: "foot".to_owned(),
+            title: "Alpha".to_owned(),
+            workspace: "1".to_owned(),
+            focused: true,
+        },
+        LiveWindow {
+            id: "win-beta".to_owned(),
+            app_id: "foot".to_owned(),
+            title: "Beta".to_owned(),
+            workspace: "1".to_owned(),
+            focused: false,
+        },
+    ];
+    state.open_panel_and_sync(PanelId::Overview);
+    state.overview.selected = 0;
+    state.overview_capture.focused_window = Some(0);
+    let _ = state.render_surface_specs(1920, 1080);
+
+    let close_rect = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "overview-win-close:win-alpha")
+        .map(|h| h.rect)
+        .expect("overview-win-close hit");
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: close_rect.x + close_rect.width * 0.5,
+                y: close_rect.y + close_rect.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert_eq!(state.pending_close_window.as_deref(), Some("win-alpha"));
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Overview));
+
+    state.pending_close_window = None;
+    let win_rect = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "overview-win:win-beta")
+        .map(|h| h.rect)
+        .expect("overview-win hit");
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: win_rect.x + win_rect.width * 0.5,
+                y: win_rect.y + win_rect.height * 0.5,
+            },
+            button: 2,
+        },
+    ));
+    assert_eq!(state.pending_close_window.as_deref(), Some("win-beta"));
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Overview));
+
+    state.pending_close_window = None;
+    state.overview_capture.focused_window = Some(0);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "w".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert_eq!(state.pending_close_window.as_deref(), Some("win-alpha"));
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Overview));
+}

@@ -86,7 +86,7 @@ pub fn render_overview_parity(
                 ti
             });
             if input.placeholder.is_empty() {
-                input.placeholder = "Type to filter workspaces or launch\u{2026}".to_owned();
+                input.placeholder = "Type to filter workspaces or launch...".to_owned();
             }
             let mut search_state = draw.input.control("overview-search");
             search_state.focused = true;
@@ -121,11 +121,10 @@ pub fn render_overview_parity(
                 (bottom(inner) - inner.y - bar_h - gap).max(0.0),
             );
             let query = state.search.trim().to_lowercase();
-            let filtered: Vec<(usize, &OverviewWorkspaceCard<'_>)> = state
+            let filtered: Vec<&OverviewWorkspaceCard<'_>> = state
                 .workspaces
                 .iter()
-                .enumerate()
-                .filter(|(_, ws)| {
+                .filter(|ws| {
                     query.is_empty()
                         || ws.name.to_lowercase().contains(&query)
                         || ws.windows.iter().any(|w| {
@@ -149,7 +148,7 @@ pub fn render_overview_parity(
             let rows = filtered.len().div_ceil(cols).max(1);
             let cell_w = ((grid_area.width - gap * (cols - 1) as f32) / cols as f32).max(1.0);
             let cell_h = ((grid_area.height - gap * (rows - 1) as f32) / rows as f32).max(1.0);
-            for (pos, (orig_idx, ws)) in filtered.into_iter().enumerate() {
+            for (pos, ws) in filtered.into_iter().enumerate() {
                 let col = pos % cols;
                 let row = pos / cols;
                 let cell = rect(
@@ -160,7 +159,7 @@ pub fn render_overview_parity(
                 );
                 let ws_id = format!("overview-ws:{}", ws.id);
                 let ws_ctrl = draw.input.control(&ws_id);
-                let selected = orig_idx == state.selected_workspace;
+                let selected = pos == state.selected_workspace;
                 let (border_role, border_w) = if ws.active {
                     (Primary, px(Style::EMPHASIZED_BORDER_WIDTH))
                 } else if selected || ws_ctrl.focused {
@@ -181,6 +180,59 @@ pub fn render_overview_parity(
                 canvas.hit(&ws_id, cell, ws_ctrl);
                 let ws_inner = inset(cell, px(Style::SPACE_SM), px(Style::SPACE_SM));
                 let head_h = px(Style::FONT_SIZE_BODY + Style::SPACE_XS);
+                let mut right_edge = right(ws_inner);
+                let head_gap = px(Style::SPACE_XS);
+                if ws.urgent {
+                    let dot = px(8.0);
+                    right_edge -= dot;
+                    canvas.rect(
+                        rect(right_edge, ws_inner.y + (head_h - dot) * 0.5, dot, dot),
+                        dot * 0.5,
+                        canvas.color(Error),
+                    );
+                    right_edge -= head_gap;
+                }
+                if pos < 9 {
+                    let hint_text = format!("^{}", pos + 1);
+                    let hint_label = draw.label(
+                        canvas,
+                        &hint_text,
+                        Style::FONT_SIZE_MINI,
+                        500,
+                        OnSurfaceVariant,
+                    );
+                    let hint_w = hint_label.measure(canvas, None).width;
+                    right_edge -= hint_w;
+                    hint_label.draw(canvas, rect(right_edge, ws_inner.y, hint_w, head_h));
+                    right_edge -= head_gap;
+                }
+                if !ws.windows.is_empty() {
+                    let count_text = format!("{}", ws.windows.len());
+                    let count_label = centered(draw.label(
+                        canvas,
+                        &count_text,
+                        Style::FONT_SIZE_MINI,
+                        600,
+                        OnSurfaceVariant,
+                    ));
+                    let badge_h = px(16.0).min(head_h);
+                    let badge_w = (count_label.measure(canvas, None).width + px(10.0)).max(badge_h);
+                    right_edge -= badge_w;
+                    let badge_rect = rect(
+                        right_edge,
+                        ws_inner.y + (head_h - badge_h) * 0.5,
+                        badge_w,
+                        badge_h,
+                    );
+                    canvas.rect(
+                        badge_rect,
+                        badge_h * 0.5,
+                        canvas.color(SurfaceContainerHigh),
+                    );
+                    count_label.draw(canvas, badge_rect);
+                    right_edge -= head_gap;
+                }
+                let name_w = (right_edge - ws_inner.x).max(0.0);
                 draw.label(
                     canvas,
                     ws.name,
@@ -188,15 +240,7 @@ pub fn render_overview_parity(
                     700,
                     if ws.active { Primary } else { OnSurface },
                 )
-                .draw(canvas, rect(ws_inner.x, ws_inner.y, ws_inner.width, head_h));
-                if ws.urgent {
-                    let dot = px(8.0);
-                    canvas.rect(
-                        rect(right(ws_inner) - dot, ws_inner.y + px(4.0), dot, dot),
-                        dot * 0.5,
-                        canvas.color(Error),
-                    );
-                }
+                .draw(canvas, rect(ws_inner.x, ws_inner.y, name_w, head_h));
                 let win_area = rect(
                     ws_inner.x,
                     ws_inner.y + head_h + px(Style::SPACE_XS),
@@ -229,11 +273,13 @@ pub fn render_overview_parity(
                         wh,
                     );
                     let wid = format!("overview-win:{}", win.id);
+                    let close_id = format!("overview-win-close:{}", win.id);
                     let wctrl = draw.input.control(&wid);
                     let win_selected = selected && state.focused_window == Some(wi);
+                    let close_hovered = draw.input.hovered == Some(close_id.as_str());
                     let border = if win.focused || win_selected {
                         Some((canvas.color(Primary), px(Style::FOCUS_RING_WIDTH)))
-                    } else if wctrl.hovered {
+                    } else if wctrl.hovered || close_hovered {
                         Some((canvas.color(Hover), px(Style::BORDER_WIDTH)))
                     } else {
                         Some((canvas.color(OutlineVariant), px(Style::BORDER_WIDTH)))
@@ -246,6 +292,15 @@ pub fn render_overview_parity(
                     );
                     canvas.hit(&wid, wcard, wctrl);
                     let win_inner = inset(wcard, px(Style::SPACE_XS), px(Style::SPACE_XS));
+                    let close_s = px(18.0);
+                    let show_close = (win_selected || wctrl.hovered || close_hovered)
+                        && wcard.width >= px(54.0)
+                        && wcard.height >= px(28.0);
+                    let title_w = if show_close {
+                        (win_inner.width - close_s - px(Style::SPACE_XS)).max(0.0)
+                    } else {
+                        win_inner.width
+                    };
                     draw.label(
                         canvas,
                         if win.title.is_empty() {
@@ -261,9 +316,105 @@ pub fn render_overview_parity(
                         },
                         OnSurface,
                     )
-                    .draw(canvas, win_inner);
+                    .draw(
+                        canvas,
+                        rect(win_inner.x, win_inner.y, title_w, win_inner.height),
+                    );
+                    if show_close {
+                        let close_rect =
+                            rect(right(win_inner) - close_s, win_inner.y, close_s, close_s);
+                        let close_variant = if close_hovered {
+                            ButtonVariant::Danger
+                        } else {
+                            ButtonVariant::Ghost
+                        };
+                        draw.icon(
+                            canvas,
+                            &close_id,
+                            "x",
+                            close_rect,
+                            close_variant,
+                            Style::FONT_SIZE_MINI,
+                        );
+                    }
                 }
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_renders_workspace_badges_and_window_close_hits_cleanly() {
+        let palette = Palette::dark_default();
+        let style = ExtraStyle::default();
+        let wins = [OverviewWindowCard {
+            id: "w1",
+            title: "Terminal",
+            app_id: "foot",
+            focused: true,
+        }];
+        let workspaces = [
+            OverviewWorkspaceCard {
+                id: 1,
+                name: "1: Code",
+                active: true,
+                urgent: true,
+                windows: &wins,
+            },
+            OverviewWorkspaceCard {
+                id: 2,
+                name: "2: Web",
+                active: false,
+                urgent: false,
+                windows: &[],
+            },
+        ];
+        let (scene, hits) = render_overview_parity(
+            &palette,
+            &style,
+            &OverviewState {
+                workspaces: &workspaces,
+                selected_workspace: 0,
+                focused_window: Some(0),
+                search: "Term",
+                ..OverviewState::default()
+            },
+        );
+        let clear_hit = hits
+            .iter()
+            .find(|h| h.id == "overview-search/clear")
+            .expect("clear button hit");
+        let ws_hit = hits
+            .iter()
+            .find(|h| h.id == "overview-ws:1")
+            .expect("workspace hit");
+        let win_pos = hits
+            .iter()
+            .position(|h| h.id == "overview-win:w1")
+            .expect("window hit");
+        let close_pos = hits
+            .iter()
+            .position(|h| h.id == "overview-win-close:w1")
+            .expect("window close hit");
+        assert!(close_pos > win_pos);
+        let win_hit = &hits[win_pos];
+        let close_hit = &hits[close_pos];
+        assert!(
+            clear_hit.rect.x >= 0.0
+                && clear_hit.rect.x + clear_hit.rect.width <= scene.width as f32 + 1.0
+        );
+        assert!(
+            ws_hit.rect.x >= 0.0 && ws_hit.rect.x + ws_hit.rect.width <= scene.width as f32 + 1.0
+        );
+        assert!(
+            close_hit.rect.x >= win_hit.rect.x
+                && close_hit.rect.x + close_hit.rect.width <= win_hit.rect.x + win_hit.rect.width
+                && close_hit.rect.y >= win_hit.rect.y
+                && close_hit.rect.y + close_hit.rect.height <= win_hit.rect.y + win_hit.rect.height
+        );
+    }
 }
