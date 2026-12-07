@@ -3382,6 +3382,61 @@ impl ShellGuiState {
         self.dirty = true;
     }
 
+    const ANNOTATION_SWATCHES: [[u8; 4]; 6] = [
+        [245, 51, 71, 255],
+        [255, 232, 51, 255],
+        [34, 197, 94, 255],
+        [56, 189, 248, 255],
+        [168, 85, 247, 255],
+        [248, 250, 252, 255],
+    ];
+
+    fn annotation_width_presets(
+        tool: kaze_capture::annotation_document::AnnotationTool,
+    ) -> [f64; 3] {
+        use kaze_capture::annotation_document::AnnotationTool;
+        match tool {
+            AnnotationTool::Highlighter
+            | AnnotationTool::Text
+            | AnnotationTool::Blur
+            | AnnotationTool::Eraser
+            | AnnotationTool::Numbering => [14.0, 24.0, 40.0],
+            _ => [3.0, 6.0, 14.0],
+        }
+    }
+
+    fn pin_annotation(&mut self) {
+        use kaze_capture::annotation_raster::BitmapText;
+        use kaze_capture::screenshot_geometry::LogicalRect;
+
+        let Some(overlay) = self.annotation_overlay.as_mut() else {
+            return;
+        };
+        let Ok(exported) = overlay.export(&BitmapText) else {
+            return;
+        };
+        let (ew, eh) = exported.dimensions();
+        let (ox, oy, _, _) = self.output_rect_for_name(
+            self.focused_output.as_deref(),
+            self.monitor_w,
+            self.monitor_h,
+        );
+        self.annotation_overlay = None;
+        self.annotation_preview = None;
+        self.annotation_preview_dirty = false;
+        self.panel_manager.close();
+        self.open_pin_overlay(
+            exported,
+            LogicalRect {
+                x: ox + 32,
+                y: oy + 32,
+                width: ew as i32,
+                height: eh as i32,
+            },
+        );
+        self.dirty = true;
+    }
+
     fn export_annotation(&mut self, save_file: bool, copy_clip: bool) {
         use kaze_capture::annotation_raster::BitmapText;
         use kaze_capture::screenshot_image::{encode, ScreenshotFormat};
@@ -3397,56 +3452,41 @@ impl ShellGuiState {
             return;
         }
         if copy_clip {
-            let bytes = png_bytes.clone();
-            let _ = std::thread::Builder::new()
-                .name("kaze-annot-copy".to_owned())
-                .spawn(move || {
-                    if let Ok(mut child) = std::process::Command::new("wl-copy")
-                        .args(["--type", "image/png"])
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(&bytes);
-                        }
-                        let _ = child.wait();
-                    }
-                });
+            self.pending_clipboard_ops
+                .push(PendingClipboardOp::CopyImagePng(png_bytes.clone()));
+            if self.live_mode {
+                spawn_detached_wl_copy_png(png_bytes.clone());
+            }
+            self.push_transient_notification(
+                9961,
+                "Kaze Capture".to_owned(),
+                "Annotated screenshot copied".to_owned(),
+                "Copied PNG to clipboard.".to_owned(),
+                Duration::from_secs(3),
+            );
         }
         if save_file {
-            let dir = if !self
-                .settings
-                .config
-                .shell
-                .screenshot
-                .directory
-                .trim()
-                .is_empty()
-            {
-                PathBuf::from(&self.settings.config.shell.screenshot.directory)
-            } else {
-                std::env::var_os("HOME")
-                    .map(|home| PathBuf::from(home).join("Pictures/Screenshots"))
-                    .unwrap_or_else(|| PathBuf::from("/tmp"))
-            };
-            let _ = fs::create_dir_all(&dir);
-            let stamp = format_local_time("%Y%m%d-%H%M%S");
-            let path = dir.join(format!("screenshot-{stamp}-annotated.png"));
-            if fs::write(&path, &png_bytes).is_ok() {
-                self.push_notification(
-                    9960,
-                    "Kaze Shell".to_owned(),
-                    "Annotated screenshot saved".to_owned(),
-                    path.to_string_lossy().into_owned(),
-                );
+            if !self.live_mode || cfg!(test) {
+                return;
             }
+            let dir = self.pin_screenshot_dir();
+            let tx = self.capture_job_tx.clone();
+            let wakeup = self.wallpaper_scan_wakeup.clone();
+            let _ = std::thread::Builder::new()
+                .name("kaze-annot-save".to_owned())
+                .spawn(move || {
+                    let res =
+                        save_png_atomic_unique(&png_bytes, &dir, "screenshot", "-annotated.png");
+                    let _ = tx.send(CaptureJobResult::AnnotationSaved(res));
+                    if let Some(cb) = wakeup {
+                        cb();
+                    }
+                });
         }
     }
 
     pub(super) fn handle_annotation_input(&mut self, event: &InputEvent) -> bool {
-        use kaze_capture::annotation_document::{AnnotationPoint, AnnotationTool};
+        use kaze_capture::annotation_document::{AnnotationColor, AnnotationPoint, AnnotationTool};
 
         match event {
             InputEvent::KeyPress { key, modifiers } => {
@@ -3461,6 +3501,7 @@ impl ShellGuiState {
                                 }
                                 self.annotation_preview_dirty = true;
                                 self.dirty = true;
+                                self.mark_panel_dirty();
                             }
                             return true;
                         }
@@ -3469,34 +3510,63 @@ impl ShellGuiState {
                                 overlay.document.redo();
                                 self.annotation_preview_dirty = true;
                                 self.dirty = true;
+                                self.mark_panel_dirty();
                             }
                             return true;
                         }
                         "c" => {
                             self.export_annotation(false, true);
                             if self.settings.config.shell.screenshot.close_on_copy {
+                                self.annotation_overlay = None;
+                                self.annotation_preview = None;
                                 self.panel_manager.close();
                             }
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                         "s" => {
                             self.export_annotation(true, false);
                             if self.settings.config.shell.screenshot.close_on_save {
+                                self.annotation_overlay = None;
+                                self.annotation_preview = None;
                                 self.panel_manager.close();
                             }
                             self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        "p" => {
+                            self.pin_annotation();
                             return true;
                         }
                         _ => {}
                     }
                 }
                 match key.as_str() {
+                    "Escape" => {
+                        if let Some(overlay) = self.annotation_overlay.as_mut() {
+                            if overlay.has_active_gesture() {
+                                overlay.cancel_gesture();
+                                self.annotation_preview_dirty = true;
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                        }
+                        self.annotation_overlay = None;
+                        self.annotation_preview = None;
+                        self.annotation_preview_dirty = false;
+                        self.panel_manager.close();
+                        self.dirty = true;
+                        return true;
+                    }
                     "BackSpace" | "Backspace" => {
                         if let Some(overlay) = self.annotation_overlay.as_mut() {
                             if overlay.backspace() {
                                 self.annotation_preview_dirty = true;
                                 self.dirty = true;
+                                self.mark_panel_dirty();
                                 return true;
                             }
                         }
@@ -3506,10 +3576,72 @@ impl ShellGuiState {
                             overlay.finish();
                             self.annotation_preview_dirty = true;
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                     }
                     _ => {}
+                }
+                let editing_text = self
+                    .annotation_overlay
+                    .as_ref()
+                    .is_some_and(|o| o.is_editing_text());
+                if !modifiers.control && !modifiers.alt && !editing_text {
+                    let tool_shortcut = match key.as_str() {
+                        "1" | "KP_1" => Some(AnnotationTool::Brush),
+                        "2" | "KP_2" => Some(AnnotationTool::Arrow),
+                        "3" | "KP_3" => Some(AnnotationTool::Rectangle),
+                        "4" | "KP_4" => Some(AnnotationTool::Circle),
+                        "5" | "KP_5" => Some(AnnotationTool::Line),
+                        "6" | "KP_6" => Some(AnnotationTool::Highlighter),
+                        "7" | "KP_7" => Some(AnnotationTool::Text),
+                        "8" | "KP_8" => Some(AnnotationTool::Blur),
+                        "9" | "KP_9" => Some(AnnotationTool::Eraser),
+                        _ => None,
+                    };
+                    if let Some(tool) = tool_shortcut {
+                        if let Some(overlay) = self.annotation_overlay.as_mut() {
+                            overlay.tools.tool = tool;
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                        }
+                        return true;
+                    }
+                    match key.as_str() {
+                        "[" | "bracketleft" => {
+                            if let Some(overlay) = self.annotation_overlay.as_mut() {
+                                let w = overlay.tools.width();
+                                let step = if w > 16.0 { 4.0 } else { 2.0 };
+                                overlay.tools.set_width(w - step);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                            }
+                            return true;
+                        }
+                        "]" | "bracketright" => {
+                            if let Some(overlay) = self.annotation_overlay.as_mut() {
+                                let w = overlay.tools.width();
+                                let step = if w >= 16.0 { 4.0 } else { 2.0 };
+                                overlay.tools.set_width(w + step);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                            }
+                            return true;
+                        }
+                        "f" | "F" => {
+                            if let Some(overlay) = self.annotation_overlay.as_mut() {
+                                overlay.tools.fill = overlay.tools.fill.cycle(true);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                            }
+                            return true;
+                        }
+                        "p" | "P" => {
+                            self.pin_annotation();
+                            return true;
+                        }
+                        _ => {}
+                    }
                 }
                 false
             }
@@ -3518,6 +3650,7 @@ impl ShellGuiState {
                     if overlay.insert_text(text) {
                         self.annotation_preview_dirty = true;
                         self.dirty = true;
+                        self.mark_panel_dirty();
                         return true;
                     }
                 }
@@ -3533,16 +3666,69 @@ impl ShellGuiState {
                             if let Some(overlay) = self.annotation_overlay.as_mut() {
                                 overlay.tools.tool = tool;
                                 self.dirty = true;
+                                self.mark_panel_dirty();
                             }
                             return true;
                         }
                     }
+                    if let Some(idx_s) = hit.id.strip_prefix("annotate:color:") {
+                        if let Some(rgba) = idx_s
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| Self::ANNOTATION_SWATCHES.get(i))
+                            .copied()
+                        {
+                            if let Some(overlay) = self.annotation_overlay.as_mut() {
+                                let tool = overlay.tools.tool;
+                                overlay.tools.colors.insert(tool, AnnotationColor(rgba));
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                            }
+                            return true;
+                        }
+                    }
+                    if let Some(preset) = hit.id.strip_prefix("annotate:width:") {
+                        if let Some(overlay) = self.annotation_overlay.as_mut() {
+                            let presets = Self::annotation_width_presets(overlay.tools.tool);
+                            let next = match preset {
+                                "s" => Some(presets[0]),
+                                "m" => Some(presets[1]),
+                                "l" => Some(presets[2]),
+                                _ => None,
+                            };
+                            if let Some(w) = next {
+                                overlay.tools.set_width(w);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                            }
+                        }
+                        return true;
+                    }
                     match hit.id.as_str() {
+                        "annotate:fill" => {
+                            if let Some(overlay) = self.annotation_overlay.as_mut() {
+                                overlay.tools.fill = overlay.tools.fill.cycle(true);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                            }
+                            return true;
+                        }
+                        "annotate:clear" => {
+                            if let Some(overlay) = self.annotation_overlay.as_mut() {
+                                overlay.finish();
+                                overlay.document.clear();
+                                self.annotation_preview_dirty = true;
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                            }
+                            return true;
+                        }
                         "annotate:undo" => {
                             if let Some(overlay) = self.annotation_overlay.as_mut() {
                                 overlay.document.undo();
                                 self.annotation_preview_dirty = true;
                                 self.dirty = true;
+                                self.mark_panel_dirty();
                             }
                             return true;
                         }
@@ -3551,26 +3737,39 @@ impl ShellGuiState {
                                 overlay.document.redo();
                                 self.annotation_preview_dirty = true;
                                 self.dirty = true;
+                                self.mark_panel_dirty();
                             }
+                            return true;
+                        }
+                        "annotate:pin" => {
+                            self.pin_annotation();
                             return true;
                         }
                         "annotate:copy" => {
                             self.export_annotation(false, true);
                             if self.settings.config.shell.screenshot.close_on_copy {
+                                self.annotation_overlay = None;
+                                self.annotation_preview = None;
                                 self.panel_manager.close();
                             }
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                         "annotate:save" => {
                             self.export_annotation(true, false);
                             if self.settings.config.shell.screenshot.close_on_save {
+                                self.annotation_overlay = None;
+                                self.annotation_preview = None;
                                 self.panel_manager.close();
                             }
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                         "annotate:close" => {
+                            self.annotation_overlay = None;
+                            self.annotation_preview = None;
                             self.panel_manager.close();
                             self.dirty = true;
                             return true;
@@ -3585,28 +3784,35 @@ impl ShellGuiState {
                     );
                     self.annotation_preview_dirty = true;
                     self.dirty = true;
+                    self.mark_panel_dirty();
                     return true;
                 }
                 false
             }
             InputEvent::Move(position) => {
                 if let Some(overlay) = self.annotation_overlay.as_mut() {
-                    overlay.motion(
-                        AnnotationPoint::new(f64::from(position.x), f64::from(position.y)),
-                        false,
-                    );
-                    self.annotation_preview_dirty = true;
-                    self.dirty = true;
-                    return true;
+                    if overlay.has_active_gesture() {
+                        overlay.motion(
+                            AnnotationPoint::new(f64::from(position.x), f64::from(position.y)),
+                            self.current_modifiers.shift,
+                        );
+                        self.annotation_preview_dirty = true;
+                        self.dirty = true;
+                        self.mark_panel_dirty();
+                        return true;
+                    }
                 }
                 false
             }
             InputEvent::Release { .. } => {
                 if let Some(overlay) = self.annotation_overlay.as_mut() {
-                    overlay.release();
-                    self.annotation_preview_dirty = true;
-                    self.dirty = true;
-                    return true;
+                    if overlay.has_active_gesture() {
+                        overlay.release();
+                        self.annotation_preview_dirty = true;
+                        self.dirty = true;
+                        self.mark_panel_dirty();
+                        return true;
+                    }
                 }
                 false
             }
@@ -3619,7 +3825,8 @@ impl ShellGuiState {
         monitor_w: u32,
         monitor_h: u32,
     ) -> RenderedPanel {
-        use kaze_capture::annotation_document::{AnnotationRect, AnnotationTool};
+        use kaze_capture::annotation_document::{AnnotationColor, AnnotationRect, AnnotationTool};
+        use kaze_capture::annotation_overlay::AnnotationFillMode;
         use kaze_capture::annotation_raster::{compose_export, BitmapText};
         use kaze_render::core::styles::{FillStyle, ImageStyle, Mat3, Radii, RectStyle};
         use kaze_render::core::Rect as RenderRect;
@@ -3655,10 +3862,36 @@ impl ShellGuiState {
         let primary = palette.color(ColorRole::Primary);
         let on_primary = palette.color(ColorRole::OnPrimary);
         let fg = palette.color(ColorRole::OnSurface);
-        let active_tool = self
-            .annotation_overlay
-            .as_ref()
-            .map_or(AnnotationTool::Brush, |o| o.tools.tool);
+        let (active_tool, active_color, active_width, fill_mode, can_undo, can_redo, has_items) =
+            self.annotation_overlay.as_ref().map_or(
+                (
+                    AnnotationTool::Brush,
+                    AnnotationColor(Self::ANNOTATION_SWATCHES[0]),
+                    6.0,
+                    AnnotationFillMode::Off,
+                    false,
+                    false,
+                    false,
+                ),
+                |o| {
+                    let tool = o.tools.tool;
+                    let color = o
+                        .tools
+                        .colors
+                        .get(&tool)
+                        .copied()
+                        .unwrap_or(AnnotationColor(Self::ANNOTATION_SWATCHES[0]));
+                    (
+                        tool,
+                        color,
+                        o.tools.width(),
+                        o.tools.fill,
+                        o.document.can_undo(),
+                        o.document.can_redo(),
+                        !o.document.annotations().is_empty(),
+                    )
+                },
+            );
 
         let mut paint = PaintScene {
             width: w,
@@ -3682,61 +3915,183 @@ impl ShellGuiState {
                 transform: Mat3::identity(),
             });
         }
-        let buttons: [(&str, &str, Option<AnnotationTool>); 13] = [
-            ("annotate:tool:brush", "Brush", Some(AnnotationTool::Brush)),
-            ("annotate:tool:arrow", "Arrow", Some(AnnotationTool::Arrow)),
+
+        let buttons: [(&str, &str, Option<AnnotationTool>, bool); 15] = [
+            (
+                "annotate:tool:brush",
+                "Brush",
+                Some(AnnotationTool::Brush),
+                true,
+            ),
+            (
+                "annotate:tool:arrow",
+                "Arrow",
+                Some(AnnotationTool::Arrow),
+                true,
+            ),
             (
                 "annotate:tool:rectangle",
                 "Rect",
                 Some(AnnotationTool::Rectangle),
+                true,
             ),
             (
                 "annotate:tool:circle",
                 "Circle",
                 Some(AnnotationTool::Circle),
+                true,
             ),
-            ("annotate:tool:line", "Line", Some(AnnotationTool::Line)),
+            (
+                "annotate:tool:line",
+                "Line",
+                Some(AnnotationTool::Line),
+                true,
+            ),
             (
                 "annotate:tool:highlighter",
                 "Mark",
                 Some(AnnotationTool::Highlighter),
+                true,
             ),
-            ("annotate:tool:text", "Text", Some(AnnotationTool::Text)),
-            ("annotate:tool:blur", "Blur", Some(AnnotationTool::Blur)),
+            (
+                "annotate:tool:text",
+                "Text",
+                Some(AnnotationTool::Text),
+                true,
+            ),
+            (
+                "annotate:tool:blur",
+                "Blur",
+                Some(AnnotationTool::Blur),
+                true,
+            ),
             (
                 "annotate:tool:eraser",
                 "Erase",
                 Some(AnnotationTool::Eraser),
+                true,
             ),
-            ("annotate:undo", "Undo", None),
-            ("annotate:copy", "Copy", None),
-            ("annotate:save", "Save", None),
-            ("annotate:close", "Close", None),
+            ("annotate:undo", "Undo", None, can_undo),
+            ("annotate:redo", "Redo", None, can_redo),
+            ("annotate:pin", "Pin", None, true),
+            ("annotate:copy", "Copy", None, true),
+            ("annotate:save", "Save", None, true),
+            ("annotate:close", "Close", None, true),
         ];
-        let btn_w = 56.0_f32;
-        let btn_h = 32.0_f32;
+
         let gap = 4.0_f32;
         let pad = 8.0_f32;
-        let bar_w = buttons.len() as f32 * btn_w + (buttons.len() - 1) as f32 * gap + pad * 2.0;
-        let bar_h = btn_h + pad * 2.0;
-        let bar_x = ((w as f32 - bar_w) * 0.5).max(8.0);
-        let bar_y = (h as f32 - bar_h - 24.0).max(8.0);
-        paint.ops.push(PaintOp::Rect {
-            rect: RenderRect::new(bar_x, bar_y, bar_w, bar_h),
-            style: RectStyle {
-                fill: FillStyle::Solid(ColorF::rgba(surface.r, surface.g, surface.b, 0.95)),
-                border_color: ColorF::rgba(border.r, border.g, border.b, border.a),
-                border_width: 1.0,
-                radii: Radii::uniform(14.0),
-                ..RectStyle::default()
-            },
-            transform: Mat3::identity(),
-        });
-        let mut hits = Vec::with_capacity(buttons.len());
-        for (i, (id, label, tool)) in buttons.iter().enumerate() {
-            let x = bar_x + pad + i as f32 * (btn_w + gap);
-            let y = bar_y + pad;
-            let selected = tool.is_some_and(|t| t == active_tool);
+        let avail_w = (w as f32 - 32.0).max(580.0);
+        let btn_w = ((avail_w - pad * 2.0 - (buttons.len() - 1) as f32 * gap)
+            / buttons.len() as f32)
+            .clamp(34.0, 50.0);
+        let btn_h = 30.0_f32;
+        let bot_bar_w = buttons.len() as f32 * btn_w + (buttons.len() - 1) as f32 * gap + pad * 2.0;
+        let bot_bar_h = btn_h + 14.0;
+        let bot_bar_x = ((w as f32 - bot_bar_w) * 0.5).max(8.0);
+        let bot_bar_y = (h as f32 - bot_bar_h - 18.0).max(8.0);
+
+        let swatch_s = 22.0_f32;
+        let swatch_gap = 6.0_f32;
+        let group_gap = 10.0_f32;
+        let wbtn_w = 28.0_f32;
+        let ctrl_h = 26.0_f32;
+        let readout_w = 38.0_f32;
+        let fill_w = 78.0_f32;
+        let clear_w = 52.0_f32;
+        let top_inner_w = Self::ANNOTATION_SWATCHES.len() as f32 * swatch_s
+            + (Self::ANNOTATION_SWATCHES.len() - 1) as f32 * swatch_gap
+            + group_gap
+            + 3.0 * wbtn_w
+            + 2.0 * gap
+            + swatch_gap
+            + readout_w
+            + group_gap
+            + fill_w
+            + swatch_gap
+            + clear_w;
+        let top_bar_w = top_inner_w + pad * 2.0;
+        let top_bar_h = ctrl_h + 12.0;
+        let top_bar_x = ((w as f32 - top_bar_w) * 0.5).max(8.0);
+        let top_bar_y = (bot_bar_y - 6.0 - top_bar_h).max(8.0);
+
+        for (rx, ry, rw, rh) in [
+            (top_bar_x, top_bar_y, top_bar_w, top_bar_h),
+            (bot_bar_x, bot_bar_y, bot_bar_w, bot_bar_h),
+        ] {
+            paint.ops.push(PaintOp::Rect {
+                rect: RenderRect::new(rx, ry, rw, rh),
+                style: RectStyle {
+                    fill: FillStyle::Solid(ColorF::rgba(surface.r, surface.g, surface.b, 0.95)),
+                    border_color: ColorF::rgba(border.r, border.g, border.b, border.a),
+                    border_width: 1.0,
+                    radii: Radii::uniform(13.0),
+                    ..RectStyle::default()
+                },
+                transform: Mat3::identity(),
+            });
+        }
+
+        let mut hits = Vec::with_capacity(buttons.len() + 11);
+        let mut cx = top_bar_x + pad;
+        let swatch_y = top_bar_y + (top_bar_h - swatch_s) * 0.5;
+        let ctrl_y = top_bar_y + (top_bar_h - ctrl_h) * 0.5;
+
+        for (idx, rgba) in Self::ANNOTATION_SWATCHES.iter().enumerate() {
+            let id = format!("annotate:color:{idx}");
+            let is_active = active_color.0[0] == rgba[0]
+                && active_color.0[1] == rgba[1]
+                && active_color.0[2] == rgba[2];
+            let hovered = self.panel_hover.as_deref() == Some(id.as_str());
+            let fill_c = ColorF::rgba(
+                f32::from(rgba[0]) / 255.0,
+                f32::from(rgba[1]) / 255.0,
+                f32::from(rgba[2]) / 255.0,
+                1.0,
+            );
+            let ring_c = if is_active {
+                ColorF::rgba(primary.r, primary.g, primary.b, 1.0)
+            } else if hovered {
+                ColorF::rgba(fg.r, fg.g, fg.b, 0.85)
+            } else {
+                ColorF::rgba(border.r, border.g, border.b, 0.9)
+            };
+            paint.ops.push(PaintOp::Rect {
+                rect: RenderRect::new(cx, swatch_y, swatch_s, swatch_s),
+                style: RectStyle {
+                    fill: FillStyle::Solid(fill_c),
+                    border_color: ring_c,
+                    border_width: if is_active { 2.5 } else { 1.0 },
+                    radii: Radii::uniform(swatch_s * 0.5),
+                    ..RectStyle::default()
+                },
+                transform: Mat3::identity(),
+            });
+            hits.push(HitRegion {
+                id,
+                rect: Rect {
+                    x: cx,
+                    y: swatch_y,
+                    width: swatch_s,
+                    height: swatch_s,
+                },
+            });
+            cx += swatch_s
+                + if idx + 1 < Self::ANNOTATION_SWATCHES.len() {
+                    swatch_gap
+                } else {
+                    group_gap
+                };
+        }
+
+        let presets = Self::annotation_width_presets(active_tool);
+        let width_buttons = [
+            ("annotate:width:s", "S", presets[0]),
+            ("annotate:width:m", "M", presets[1]),
+            ("annotate:width:l", "L", presets[2]),
+        ];
+        for (idx, (id, label, target_w)) in width_buttons.iter().enumerate() {
+            let selected = (active_width - *target_w).abs() < 0.6;
             let hovered = self.panel_hover.as_deref() == Some(*id);
             if selected || hovered {
                 let fill = if selected {
@@ -3745,7 +4100,182 @@ impl ShellGuiState {
                     ColorF::rgba(fg.r, fg.g, fg.b, 0.12)
                 };
                 paint.ops.push(PaintOp::Rect {
-                    rect: RenderRect::new(x, y, btn_w, btn_h),
+                    rect: RenderRect::new(cx, ctrl_y, wbtn_w, ctrl_h),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(fill),
+                        radii: Radii::uniform(7.0),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+            paint.ops.push(PaintOp::Text {
+                rect: RenderRect::new(cx, ctrl_y, wbtn_w, ctrl_h),
+                payload: TextPayload {
+                    text: (*label).to_owned(),
+                    font_family: String::new(),
+                    font_size: 11.5,
+                    font_weight: if selected { 700 } else { 500 },
+                    italic: false,
+                    color: if selected {
+                        ColorF::rgba(on_primary.r, on_primary.g, on_primary.b, 1.0)
+                    } else {
+                        ColorF::rgba(fg.r, fg.g, fg.b, 1.0)
+                    },
+                    align: TextAlign::Center,
+                    wrap: TextWrap::None,
+                    max_lines: 1,
+                    ellipsis: false,
+                    baseline_mode: TextBaselineMode::CapCentered,
+                    single_pua_ink_center: false,
+                },
+                transform: Mat3::identity(),
+            });
+            hits.push(HitRegion {
+                id: (*id).to_owned(),
+                rect: Rect {
+                    x: cx,
+                    y: ctrl_y,
+                    width: wbtn_w,
+                    height: ctrl_h,
+                },
+            });
+            cx += wbtn_w
+                + if idx + 1 < width_buttons.len() {
+                    gap
+                } else {
+                    swatch_gap
+                };
+        }
+
+        paint.ops.push(PaintOp::Text {
+            rect: RenderRect::new(cx, ctrl_y, readout_w, ctrl_h),
+            payload: TextPayload {
+                text: format!("{active_width:.0}px"),
+                font_family: String::new(),
+                font_size: 11.0,
+                font_weight: 500,
+                italic: false,
+                color: ColorF::rgba(fg.r, fg.g, fg.b, 0.78),
+                align: TextAlign::Center,
+                wrap: TextWrap::None,
+                max_lines: 1,
+                ellipsis: false,
+                baseline_mode: TextBaselineMode::CapCentered,
+                single_pua_ink_center: false,
+            },
+            transform: Mat3::identity(),
+        });
+        cx += readout_w + group_gap;
+
+        let fill_label = match fill_mode {
+            AnnotationFillMode::Off => "Fill: Off",
+            AnnotationFillMode::Semi => "Fill: Semi",
+            AnnotationFillMode::Opaque => "Fill: Solid",
+        };
+        let fill_active = fill_mode != AnnotationFillMode::Off;
+        let fill_hovered = self.panel_hover.as_deref() == Some("annotate:fill");
+        if fill_active || fill_hovered {
+            paint.ops.push(PaintOp::Rect {
+                rect: RenderRect::new(cx, ctrl_y, fill_w, ctrl_h),
+                style: RectStyle {
+                    fill: FillStyle::Solid(if fill_active {
+                        ColorF::rgba(primary.r, primary.g, primary.b, 1.0)
+                    } else {
+                        ColorF::rgba(fg.r, fg.g, fg.b, 0.12)
+                    }),
+                    radii: Radii::uniform(7.0),
+                    ..RectStyle::default()
+                },
+                transform: Mat3::identity(),
+            });
+        }
+        paint.ops.push(PaintOp::Text {
+            rect: RenderRect::new(cx, ctrl_y, fill_w, ctrl_h),
+            payload: TextPayload {
+                text: fill_label.to_owned(),
+                font_family: String::new(),
+                font_size: 11.5,
+                font_weight: if fill_active { 600 } else { 500 },
+                italic: false,
+                color: if fill_active {
+                    ColorF::rgba(on_primary.r, on_primary.g, on_primary.b, 1.0)
+                } else {
+                    ColorF::rgba(fg.r, fg.g, fg.b, 1.0)
+                },
+                align: TextAlign::Center,
+                wrap: TextWrap::None,
+                max_lines: 1,
+                ellipsis: false,
+                baseline_mode: TextBaselineMode::CapCentered,
+                single_pua_ink_center: false,
+            },
+            transform: Mat3::identity(),
+        });
+        hits.push(HitRegion {
+            id: "annotate:fill".to_owned(),
+            rect: Rect {
+                x: cx,
+                y: ctrl_y,
+                width: fill_w,
+                height: ctrl_h,
+            },
+        });
+        cx += fill_w + swatch_gap;
+
+        let clear_hovered = self.panel_hover.as_deref() == Some("annotate:clear");
+        if clear_hovered && has_items {
+            paint.ops.push(PaintOp::Rect {
+                rect: RenderRect::new(cx, ctrl_y, clear_w, ctrl_h),
+                style: RectStyle {
+                    fill: FillStyle::Solid(ColorF::rgba(fg.r, fg.g, fg.b, 0.12)),
+                    radii: Radii::uniform(7.0),
+                    ..RectStyle::default()
+                },
+                transform: Mat3::identity(),
+            });
+        }
+        paint.ops.push(PaintOp::Text {
+            rect: RenderRect::new(cx, ctrl_y, clear_w, ctrl_h),
+            payload: TextPayload {
+                text: "Clear".to_owned(),
+                font_family: String::new(),
+                font_size: 11.5,
+                font_weight: 500,
+                italic: false,
+                color: ColorF::rgba(fg.r, fg.g, fg.b, if has_items { 1.0 } else { 0.42 }),
+                align: TextAlign::Center,
+                wrap: TextWrap::None,
+                max_lines: 1,
+                ellipsis: false,
+                baseline_mode: TextBaselineMode::CapCentered,
+                single_pua_ink_center: false,
+            },
+            transform: Mat3::identity(),
+        });
+        hits.push(HitRegion {
+            id: "annotate:clear".to_owned(),
+            rect: Rect {
+                x: cx,
+                y: ctrl_y,
+                width: clear_w,
+                height: ctrl_h,
+            },
+        });
+
+        let bot_y = bot_bar_y + (bot_bar_h - btn_h) * 0.5;
+        for (i, (id, label, tool, enabled)) in buttons.iter().enumerate() {
+            let x = bot_bar_x + pad + i as f32 * (btn_w + gap);
+            let selected = tool.is_some_and(|t| t == active_tool);
+            let hovered = self.panel_hover.as_deref() == Some(*id);
+            if selected || (hovered && *enabled) {
+                let fill = if selected {
+                    ColorF::rgba(primary.r, primary.g, primary.b, 1.0)
+                } else {
+                    ColorF::rgba(fg.r, fg.g, fg.b, 0.12)
+                };
+                paint.ops.push(PaintOp::Rect {
+                    rect: RenderRect::new(x, bot_y, btn_w, btn_h),
                     style: RectStyle {
                         fill: FillStyle::Solid(fill),
                         radii: Radii::uniform(8.0),
@@ -3757,14 +4287,14 @@ impl ShellGuiState {
             let color = if selected {
                 ColorF::rgba(on_primary.r, on_primary.g, on_primary.b, 1.0)
             } else {
-                ColorF::rgba(fg.r, fg.g, fg.b, 1.0)
+                ColorF::rgba(fg.r, fg.g, fg.b, if *enabled { 1.0 } else { 0.42 })
             };
             paint.ops.push(PaintOp::Text {
-                rect: RenderRect::new(x, y, btn_w, btn_h),
+                rect: RenderRect::new(x, bot_y, btn_w, btn_h),
                 payload: TextPayload {
                     text: (*label).to_owned(),
                     font_family: String::new(),
-                    font_size: 12.0,
+                    font_size: 11.5,
                     font_weight: if selected { 600 } else { 500 },
                     italic: false,
                     color,
@@ -3781,7 +4311,7 @@ impl ShellGuiState {
                 id: (*id).to_owned(),
                 rect: Rect {
                     x,
-                    y,
+                    y: bot_y,
                     width: btn_w,
                     height: btn_h,
                 },

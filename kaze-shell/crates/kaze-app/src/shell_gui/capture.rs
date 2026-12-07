@@ -5,6 +5,7 @@ pub(super) enum CaptureJobResult {
     QrDone(Result<String, (String, String)>),
     PinPngCopied(Vec<u8>),
     PinSaved(Result<String, String>),
+    AnnotationSaved(Result<String, String>),
     KeybindsLoaded {
         generation: u64,
         items: Vec<(String, String, String)>,
@@ -971,14 +972,42 @@ pub(super) fn spawn_detached_wl_copy_clear() {
         });
 }
 
+pub(super) fn save_png_atomic_unique(
+    png: &[u8],
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+) -> Result<String, String> {
+    static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    fs::create_dir_all(dir).map_err(|e| format!("Could not create directory: {e}"))?;
+    let stamp = format_local_time("%Y%m%d-%H%M%S");
+    let pid = std::process::id();
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut candidate = dir.join(format!("{prefix}-{stamp}{suffix}"));
+    if candidate.exists() {
+        candidate = dir.join(format!("{prefix}-{stamp}-{seq}{suffix}"));
+        let mut extra = 1u32;
+        while candidate.exists() {
+            candidate = dir.join(format!("{prefix}-{stamp}-{seq}-{extra}{suffix}"));
+            extra = extra.saturating_add(1);
+        }
+    }
+    let tmp = dir.join(format!(".{prefix}-{stamp}-{pid}-{seq}.tmp"));
+    fs::write(&tmp, png).map_err(|e| format!("Write failed: {e}"))?;
+    if let Err(err) = fs::rename(&tmp, &candidate) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Rename failed: {err}"));
+    }
+    Ok(candidate.to_string_lossy().into_owned())
+}
+
 pub(super) fn encode_and_save_pin_png(
     w: u32,
     h: u32,
     pixels: &[u8],
     dir: &Path,
 ) -> Result<String, String> {
-    static PIN_SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
     let img = kaze_capture::ScreencopyImage::from_raw(w, h, pixels.to_vec())
         .ok_or_else(|| "Invalid pinned image buffer".to_owned())?;
     let mut png = Vec::new();
@@ -989,26 +1018,7 @@ pub(super) fn encode_and_save_pin_png(
         &mut png,
     )
     .map_err(|e| format!("PNG encode failed: {e}"))?;
-    fs::create_dir_all(dir).map_err(|e| format!("Could not create directory: {e}"))?;
-    let stamp = format_local_time("%Y%m%d-%H%M%S");
-    let pid = std::process::id();
-    let seq = PIN_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut candidate = dir.join(format!("pin-{stamp}.png"));
-    if candidate.exists() {
-        candidate = dir.join(format!("pin-{stamp}-{seq}.png"));
-        let mut extra = 1u32;
-        while candidate.exists() {
-            candidate = dir.join(format!("pin-{stamp}-{seq}-{extra}.png"));
-            extra = extra.saturating_add(1);
-        }
-    }
-    let tmp = dir.join(format!(".pin-{stamp}-{pid}-{seq}.tmp"));
-    fs::write(&tmp, &png).map_err(|e| format!("Write failed: {e}"))?;
-    if let Err(err) = fs::rename(&tmp, &candidate) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Rename failed: {err}"));
-    }
-    Ok(candidate.to_string_lossy().into_owned())
+    save_png_atomic_unique(&png, dir, "pin", ".png")
 }
 
 pub(super) fn run_capture_tool_with_png(

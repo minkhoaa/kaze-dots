@@ -3064,6 +3064,24 @@ impl ShellGuiState {
                     Duration::from_secs(4),
                 );
             }
+            CaptureJobResult::AnnotationSaved(Ok(path)) => {
+                self.push_transient_notification(
+                    9960,
+                    "Kaze Capture".to_owned(),
+                    "Annotated screenshot saved".to_owned(),
+                    path,
+                    Duration::from_secs(4),
+                );
+            }
+            CaptureJobResult::AnnotationSaved(Err(err)) => {
+                self.push_transient_notification(
+                    9960,
+                    "Kaze Capture".to_owned(),
+                    "Failed to save screenshot".to_owned(),
+                    err,
+                    Duration::from_secs(4),
+                );
+            }
             CaptureJobResult::KeybindsLoaded { generation, items } => {
                 if generation != self.keybinds_load_gen {
                     return;

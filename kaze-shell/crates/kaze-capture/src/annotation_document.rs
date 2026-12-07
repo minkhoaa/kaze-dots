@@ -211,6 +211,12 @@ impl AnnotationDocument {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
     fn changed(&mut self) {
         self.generation = self.generation.wrapping_add(1);
     }

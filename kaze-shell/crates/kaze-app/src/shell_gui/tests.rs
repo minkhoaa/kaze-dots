@@ -1637,3 +1637,261 @@ fn launcher_ctrl_digit_and_ctrl_return_dispatch_cleanly() {
         Some(&PanelId::Custom("vm".into()))
     );
 }
+
+fn make_test_annotation_state(w: u32, h: u32) -> ShellGuiState {
+    use kaze_capture::annotation_document::AnnotationRect;
+    use kaze_capture::annotation_overlay::{AnnotationMode, AnnotationOverlay};
+    use kaze_capture::screenshot_image::ScreenshotImage;
+
+    let mut state = ShellGuiState::new();
+    let img = kaze_capture::ScreencopyImage::from_raw(w, h, vec![40u8; (w * h * 4) as usize])
+        .expect("valid test image");
+    let bg = ScreenshotImage {
+        image: img,
+        ..ScreenshotImage::default()
+    };
+    state.annotation_overlay = Some(AnnotationOverlay::new(
+        AnnotationMode::Frozen,
+        (f64::from(w), f64::from(h)),
+        Some(bg),
+        AnnotationRect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::from(w),
+            height: f64::from(h),
+        },
+    ));
+    state.open_panel_and_sync(PanelId::Custom("annotate".into()));
+    state
+}
+
+#[test]
+fn annotation_toolbar_renders_all_controls_without_overlap() {
+    let mut state = make_test_annotation_state(1280, 720);
+    let expected = [
+        "annotate:tool:brush",
+        "annotate:tool:arrow",
+        "annotate:tool:rectangle",
+        "annotate:tool:circle",
+        "annotate:tool:line",
+        "annotate:tool:highlighter",
+        "annotate:tool:text",
+        "annotate:tool:blur",
+        "annotate:tool:eraser",
+        "annotate:undo",
+        "annotate:redo",
+        "annotate:pin",
+        "annotate:copy",
+        "annotate:save",
+        "annotate:close",
+        "annotate:fill",
+        "annotate:clear",
+        "annotate:color:0",
+        "annotate:color:1",
+        "annotate:color:2",
+        "annotate:color:3",
+        "annotate:color:4",
+        "annotate:color:5",
+        "annotate:width:s",
+        "annotate:width:m",
+        "annotate:width:l",
+    ];
+    for (w, h) in [(1280u32, 720u32), (800u32, 600u32)] {
+        let panel = state.render_annotation_panel(w, h);
+        for id in expected {
+            let hit = panel
+                .hits
+                .iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("missing hit {id} at {w}x{h}"));
+            assert!(hit.rect.x >= 0.0 && hit.rect.y >= 0.0);
+            assert!(hit.rect.x + hit.rect.width <= w as f32 + 0.5);
+            assert!(hit.rect.y + hit.rect.height <= h as f32 + 0.5);
+        }
+        for i in 0..panel.hits.len() {
+            for j in (i + 1)..panel.hits.len() {
+                let a = panel.hits[i].rect;
+                let b = panel.hits[j].rect;
+                let overlap_x = a.x < b.x + b.width - 0.1 && a.x + a.width > b.x + 0.1;
+                let overlap_y = a.y < b.y + b.height - 0.1 && a.y + a.height > b.y + 0.1;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "overlap between {} and {} at {w}x{h}",
+                    panel.hits[i].id,
+                    panel.hits[j].id
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn annotation_shortcuts_color_width_fill_and_text_guard() {
+    use kaze_capture::annotation_document::AnnotationTool;
+    use kaze_capture::annotation_overlay::AnnotationFillMode;
+    use kaze_ui::input::Modifiers;
+
+    let mut state = make_test_annotation_state(800, 600);
+    let panel = state.render_annotation_panel(800, 600);
+    state.last_panel_hits = panel.hits;
+
+    let key = |k: &str| InputEvent::KeyPress {
+        key: k.into(),
+        modifiers: Modifiers::default(),
+    };
+    assert!(state.handle_input("kaze-panel", key("2")));
+    assert_eq!(
+        state
+            .annotation_overlay
+            .as_ref()
+            .expect("overlay")
+            .tools
+            .tool,
+        AnnotationTool::Arrow
+    );
+    let w_before = state
+        .annotation_overlay
+        .as_ref()
+        .expect("overlay")
+        .tools
+        .width();
+    assert!(state.handle_input("kaze-panel", key("]")));
+    assert!(
+        state
+            .annotation_overlay
+            .as_ref()
+            .expect("overlay")
+            .tools
+            .width()
+            > w_before
+    );
+    assert!(state.handle_input("kaze-panel", key("[")));
+    assert!(state.handle_input("kaze-panel", key("f")));
+    assert_eq!(
+        state
+            .annotation_overlay
+            .as_ref()
+            .expect("overlay")
+            .tools
+            .fill,
+        AnnotationFillMode::Semi
+    );
+
+    let swatch_hit = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "annotate:color:3")
+        .expect("swatch 3")
+        .rect;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: swatch_hit.x + swatch_hit.width * 0.5,
+                y: swatch_hit.y + swatch_hit.height * 0.5,
+            },
+            button: 0x110,
+        },
+    ));
+    assert_eq!(
+        state
+            .annotation_overlay
+            .as_ref()
+            .expect("overlay")
+            .tools
+            .colors
+            .get(&AnnotationTool::Arrow)
+            .map(|c| c.0),
+        Some([56, 189, 248, 255])
+    );
+
+    assert!(state.handle_input("kaze-panel", key("7")));
+    assert_eq!(
+        state
+            .annotation_overlay
+            .as_ref()
+            .expect("overlay")
+            .tools
+            .tool,
+        AnnotationTool::Text
+    );
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 100.0, y: 100.0 },
+            button: 0x110,
+        },
+    ));
+    assert!(state
+        .annotation_overlay
+        .as_ref()
+        .expect("overlay")
+        .is_editing_text());
+    assert!(!state.handle_input("kaze-panel", key("1")));
+    assert!(!state.handle_input("kaze-panel", key("p")));
+    assert!(!state.handle_input("kaze-panel", key("f")));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(TextEvent::Commit("1[pf".into())),
+    ));
+    assert_eq!(
+        state
+            .annotation_overlay
+            .as_ref()
+            .expect("overlay")
+            .tools
+            .tool,
+        AnnotationTool::Text
+    );
+    assert!(state.pin_overlay.is_none());
+
+    assert!(state.handle_input("kaze-panel", key("Escape")));
+    assert!(state.panel_manager.active().is_some());
+    assert!(!state
+        .annotation_overlay
+        .as_ref()
+        .expect("overlay")
+        .has_active_gesture());
+
+    assert!(state.handle_input("kaze-panel", key("Escape")));
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.annotation_overlay.is_none());
+}
+
+#[test]
+fn annotation_idle_hover_does_not_dirty_preview_and_pin_handoff_opens_pin() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = make_test_annotation_state(640, 480);
+    let panel = state.render_annotation_panel(640, 480);
+    state.last_panel_hits = panel.hits;
+    assert!(!state.annotation_preview_dirty);
+
+    let _ = state.handle_input("kaze-panel", InputEvent::Move(Point { x: 120.0, y: 120.0 }));
+    assert!(!state.annotation_preview_dirty);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "p".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.annotation_overlay.is_none());
+    let pin = state.pin_overlay.as_ref().expect("pin overlay opened");
+    assert_eq!((pin.orig_w, pin.orig_h), (640, 480));
+}
+
+#[test]
+fn save_png_atomic_unique_writes_distinct_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let png = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let p1 =
+        save_png_atomic_unique(&png, dir.path(), "screenshot", "-annotated.png").expect("save 1");
+    let p2 =
+        save_png_atomic_unique(&png, dir.path(), "screenshot", "-annotated.png").expect("save 2");
+    assert_ne!(p1, p2);
+    assert_eq!(std::fs::read(&p1).expect("read 1"), png);
+    assert_eq!(std::fs::read(&p2).expect("read 2"), png);
+}

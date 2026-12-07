@@ -1080,6 +1080,23 @@ impl ShellGuiState {
                         self.mark_panel_dirty();
                         return true;
                     }
+                    if matches!(
+                        self.panel_manager.active(),
+                        Some(PanelId::Custom(name)) if name == "annotate"
+                    ) {
+                        if let Some(overlay) = self.annotation_overlay.as_mut() {
+                            if overlay.has_active_gesture() {
+                                overlay.cancel_gesture();
+                                self.annotation_preview_dirty = true;
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                        }
+                        self.annotation_overlay = None;
+                        self.annotation_preview = None;
+                        self.annotation_preview_dirty = false;
+                    }
                 }
                 if self.panel_manager.dispatch(&event) {
                     if self.dmenu_active {
@@ -1121,7 +1138,7 @@ impl ShellGuiState {
                                 let native_press_release = matches!(
                                     self.panel_manager.active(),
                                     Some(PanelId::Custom(name))
-                                        if name == "color-picker" || name == "confirm"
+                                        if name == "color-picker" || name == "confirm" || name == "annotate"
                                 );
                                 let allow_slider = !native_press_release
                                     && (matches!(
@@ -1175,7 +1192,7 @@ impl ShellGuiState {
                             let native_press_release = matches!(
                                 self.panel_manager.active(),
                                 Some(PanelId::Custom(name))
-                                    if name == "color-picker" || name == "confirm"
+                                    if name == "color-picker" || name == "confirm" || name == "annotate"
                             );
                             if self.click_on_release && !native_press_release {
                                 if let Some(hit) = self.panel_hit(position).cloned() {
@@ -1201,7 +1218,7 @@ impl ShellGuiState {
                             && !matches!(
                                 self.panel_manager.active(),
                                 Some(PanelId::Custom(name))
-                                    if name == "color-picker" || name == "confirm"
+                                    if name == "color-picker" || name == "confirm" || name == "annotate"
                             ) =>
                         {
                             self.motion.notify_panel_press(false);
@@ -1232,7 +1249,7 @@ impl ShellGuiState {
                             && !matches!(
                                 self.panel_manager.active(),
                                 Some(PanelId::Custom(name))
-                                    if name == "color-picker" || name == "confirm"
+                                    if name == "color-picker" || name == "confirm" || name == "annotate"
                             ) =>
                         {
                             self.motion.notify_panel_press(false);

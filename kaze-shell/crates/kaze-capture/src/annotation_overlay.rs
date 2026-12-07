@@ -390,6 +390,12 @@ impl AnnotationOverlay {
             self.document.end_interaction();
         }
     }
+    pub fn has_active_gesture(&self) -> bool {
+        self.gesture.is_some()
+    }
+    pub fn is_editing_text(&self) -> bool {
+        matches!(self.gesture, Some(Gesture::Text(_)))
+    }
     pub fn cancel_gesture(&mut self) {
         if self.gesture.take().is_some() {
             self.document.discard_interaction();
@@ -409,5 +415,44 @@ impl AnnotationOverlay {
     ) -> Result<ScreencopyImage> {
         self.finish();
         compose_export(Some(background), self.logical, &self.document, text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gesture_and_history_accessors_reflect_state() {
+        let mut overlay = AnnotationOverlay::new(
+            AnnotationMode::Frozen,
+            (320.0, 240.0),
+            None,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 240.0,
+            },
+        );
+        assert!(!overlay.has_active_gesture());
+        assert!(!overlay.is_editing_text());
+        assert!(!overlay.document.can_undo());
+        assert!(!overlay.document.can_redo());
+
+        overlay.tools.tool = AnnotationTool::Text;
+        overlay.press(Point::new(40.0, 40.0), false);
+        assert!(overlay.has_active_gesture());
+        assert!(overlay.is_editing_text());
+        assert!(overlay.insert_text("hi"));
+        overlay.finish();
+        assert!(!overlay.has_active_gesture());
+        assert!(!overlay.is_editing_text());
+        assert!(overlay.document.can_undo());
+        assert!(!overlay.document.can_redo());
+
+        assert!(overlay.document.undo());
+        assert!(!overlay.document.can_undo());
+        assert!(overlay.document.can_redo());
     }
 }
