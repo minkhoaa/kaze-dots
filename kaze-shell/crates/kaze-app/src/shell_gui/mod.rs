@@ -135,6 +135,7 @@ mod actions;
 mod bar_dock;
 mod bar_dock_input;
 mod capture;
+mod capture_overlays;
 mod hubs;
 mod input;
 mod panel_actions;
@@ -144,6 +145,7 @@ mod system_helpers;
 #[cfg(test)]
 mod tests;
 mod timer_notifications;
+mod tray_menu_input;
 mod wayland_loop;
 
 use bar_dock::*;

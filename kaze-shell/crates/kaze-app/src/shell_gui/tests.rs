@@ -4050,3 +4050,121 @@ fn wallpaper_scrollbar_clamps_to_favorites_only_visible_indices() {
     assert!(state.apply_scrollbar_offset("scrollbar", 0.0, 360.0));
     assert_eq!(state.wallpaper_panel.scroll_offset, 0);
 }
+
+#[test]
+fn control_center_app_stream_and_media_seek_sliders_support_keyboard_and_scroll() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.panel_manager.open(PanelId::ControlCenter);
+    state.rendered_panel = Some(PanelId::ControlCenter);
+    state.control_center.active_tab = ControlCenterTab::Audio;
+    state.settings.config.audio.enable_overdrive = false;
+    state.audio_streams = vec![LiveAudioStream {
+        id: 77,
+        title: "Firefox".to_owned(),
+        volume: 0.50,
+        muted: false,
+    }];
+    state.media_length_us = 120_000_000;
+    state.media_position_us = 30_000_000;
+
+    state.cc_keyboard_focused_hit = Some("slider:app:77".to_owned());
+    state.pending_audio_ops.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowRight".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert!((state.audio_streams[0].volume - 0.55).abs() < 0.005);
+    assert!(matches!(
+        state.pending_audio_ops.last(),
+        Some(PendingAudioOp::StreamVolume(77, v)) if (*v - 0.55).abs() < 0.005
+    ));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowLeft".into(),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert!((state.audio_streams[0].volume - 0.54).abs() < 0.005);
+
+    state.cc_keyboard_focused_hit = Some("slider:media-seek".to_owned());
+    state.pending_media_net.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowRight".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.media_position_us, 35_000_000);
+    assert!(matches!(
+        state.pending_media_net.last(),
+        Some(LiveMediaNetCommand::MediaSetPositionUs(35_000_000))
+    ));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowLeft".into(),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert_eq!(state.media_position_us, 34_000_000);
+
+    state.rendered_panel = Some(PanelId::ControlCenter);
+    state.last_panel_hits = vec![
+        HitRegion {
+            id: "slider:app:77".to_owned(),
+            rect: Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 200.0,
+                height: 24.0,
+            },
+        },
+        HitRegion {
+            id: "slider:media-seek".to_owned(),
+            rect: Rect {
+                x: 20.0,
+                y: 60.0,
+                width: 200.0,
+                height: 24.0,
+            },
+        },
+    ];
+    state.dirty_surfaces.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Scroll {
+            position: Point { x: 80.0, y: 30.0 },
+            dx: 0.0,
+            dy: -1.0,
+        },
+    ));
+    assert!((state.audio_streams[0].volume - 0.59).abs() < 0.005);
+    assert!(state.dirty_surfaces.contains("kaze-panel"));
+
+    state.dirty_surfaces.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Scroll {
+            position: Point { x: 80.0, y: 70.0 },
+            dx: 0.0,
+            dy: 1.0,
+        },
+    ));
+    assert_eq!(state.media_position_us, 29_000_000);
+    assert!(state.dirty_surfaces.contains("kaze-panel"));
+}

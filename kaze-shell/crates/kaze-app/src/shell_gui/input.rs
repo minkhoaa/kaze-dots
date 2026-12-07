@@ -5018,6 +5018,47 @@ impl ShellGuiState {
                 self.mark_panel_dirty();
                 true
             }
+            id if id.starts_with("slider:app:") => {
+                if let Some(stream_id) = id
+                    .strip_prefix("slider:app:")
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    let max_f = if self.settings.config.audio.enable_overdrive {
+                        1.5
+                    } else {
+                        1.0
+                    };
+                    if let Some(stream) = self.audio_streams.iter_mut().find(|s| s.id == stream_id)
+                    {
+                        let next = (stream.volume + delta as f32 / 100.0).clamp(0.0, max_f);
+                        stream.volume = next;
+                        self.pending_audio_ops
+                            .push(PendingAudioOp::StreamVolume(stream_id, next));
+                        self.dirty = true;
+                        self.mark_panel_dirty();
+                        return true;
+                    }
+                }
+                false
+            }
+            "slider:media-seek" => {
+                if self.media_length_us > 0 {
+                    let step_us = i64::from(delta).saturating_mul(1_000_000);
+                    self.media_position_us = self
+                        .media_position_us
+                        .saturating_add(step_us)
+                        .clamp(0, self.media_length_us);
+                    self.media_position_synced_at = Some(Instant::now());
+                    self.pending_media_net
+                        .push(LiveMediaNetCommand::MediaSetPositionUs(
+                            self.media_position_us,
+                        ));
+                    self.dirty = true;
+                    self.mark_panel_dirty();
+                    return true;
+                }
+                false
+            }
             id if id.starts_with("slider:monitor:") => {
                 if let Some(mon_idx) = id
                     .strip_prefix("slider:monitor:")

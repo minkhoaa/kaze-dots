@@ -82,9 +82,6 @@ use std::{
 };
 
 pub fn read_clipboard_text_bounded(max_bytes: usize, timeout_ms: u64) -> Option<String> {
-    use std::io::Read;
-    use std::os::fd::AsRawFd;
-
     let wayland_display = std::env::var_os("WAYLAND_DISPLAY")?;
     let mut child = Command::new("wl-paste")
         .env("WAYLAND_DISPLAY", wayland_display)
@@ -94,27 +91,42 @@ pub fn read_clipboard_text_bounded(max_bytes: usize, timeout_ms: u64) -> Option<
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    read_pipe_text_bounded(&mut child, max_bytes, timeout_ms)
+}
+
+fn read_pipe_text_bounded(
+    child: &mut std::process::Child,
+    max_bytes: usize,
+    timeout_ms: u64,
+) -> Option<String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut truncated = false;
     let result = (|| {
         let mut stdout = child.stdout.take()?;
         if max_bytes == 0 {
+            truncated = true;
             return Some(String::new());
         }
+        let fd = stdout.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
         let mut descriptor = libc::pollfd {
-            fd: stdout.as_raw_fd(),
+            fd,
             events: libc::POLLIN | libc::POLLHUP,
             revents: 0,
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
-        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
-        if ready <= 0 {
-            return None;
-        }
-        let mut bytes = vec![0; max_bytes];
-        let mut count = 0;
+        let mut bytes = vec![0u8; max_bytes];
+        let mut count = 0usize;
         loop {
             if count == max_bytes {
+                truncated = true;
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -124,18 +136,43 @@ pub fn read_clipboard_text_bounded(max_bytes: usize, timeout_ms: u64) -> Option<
             descriptor.revents = 0;
             let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
             let ready = unsafe { libc::poll(&mut descriptor, 1, timeout) };
-            if ready <= 0 {
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
                 return None;
             }
-            let read_count = stdout.read(&mut bytes[count..]).ok()?;
-            if read_count == 0 {
-                break;
+            if ready == 0 {
+                return None;
             }
-            count += read_count;
+            match stdout.read(&mut bytes[count..]) {
+                Ok(0) => break,
+                Ok(n) => count += n,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if descriptor.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => return None,
+            }
         }
         bytes.truncate(count);
         Some(String::from_utf8_lossy(&bytes).into_owned())
     })();
+    if truncated {
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        return result;
+    }
     if result.is_some() {
         while Instant::now() < deadline {
             if child.try_wait().ok().flatten().is_some() {
@@ -4826,5 +4863,36 @@ mod tests {
         assert_eq!(snaps[0].tag, "clean1");
         assert_eq!(snaps[0].date, "2026-01-01 00:00:00");
         assert_eq!(snaps[0].vm_size, "0 B");
+    }
+
+    #[test]
+    fn read_pipe_text_bounded_handles_small_oversized_failing_and_slow_pipes() {
+        let spawn = |script: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn /bin/sh")
+        };
+
+        let mut small = spawn("printf 'hello-kaze'");
+        assert_eq!(
+            super::read_pipe_text_bounded(&mut small, 64, 500).as_deref(),
+            Some("hello-kaze")
+        );
+
+        let mut oversized = spawn("dd if=/dev/zero bs=4096 count=64 2>/dev/null | tr '\\0' 'A'");
+        let out = super::read_pipe_text_bounded(&mut oversized, 16, 1000);
+        assert_eq!(out.as_deref(), Some("AAAAAAAAAAAAAAAA"));
+
+        let mut failing = spawn("printf 'partial'; exit 1");
+        assert_eq!(super::read_pipe_text_bounded(&mut failing, 64, 500), None);
+
+        let started = std::time::Instant::now();
+        let mut slow = spawn("sleep 5");
+        assert_eq!(super::read_pipe_text_bounded(&mut slow, 64, 80), None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(1500));
     }
 }
