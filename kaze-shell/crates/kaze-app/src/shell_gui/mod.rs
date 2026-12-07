@@ -695,6 +695,7 @@ pub struct ShellGuiState {
     clipboard_selected_classify: Option<ClipboardClassifyCache>,
     switcher_shortcut: WindowSwitcherShortcutState,
     switcher_scope: String,
+    switcher_suppress_ctrl_release: bool,
     window_mru: Vec<String>,
     ui_started_at: Instant,
     tray_meta: Vec<LiveTrayItem>,
@@ -1240,6 +1241,7 @@ impl ShellGuiState {
             clipboard_selected_classify: None,
             switcher_shortcut: WindowSwitcherShortcutState::default(),
             switcher_scope: "all".to_owned(),
+            switcher_suppress_ctrl_release: false,
             window_mru: Vec::new(),
             ui_started_at: Instant::now(),
             tray_meta: Vec::new(),
@@ -2748,6 +2750,71 @@ impl ShellGuiState {
         self.switcher_grid_row = 0;
     }
 
+    pub(super) fn close_switcher_window_at(&mut self, index: usize) -> bool {
+        if index >= self.switcher.windows.len() {
+            return false;
+        }
+        let (id, _) = self.switcher.windows.remove(index);
+        self.pending_close_window = Some(id);
+        if self.switcher.windows.is_empty() {
+            self.switcher.selected = 0;
+            self.switcher_grid_row = 0;
+            self.panel_manager.close();
+        } else {
+            self.switcher.selected = self.switcher.selected.min(self.switcher.windows.len() - 1);
+        }
+        self.dirty = true;
+        self.mark_panel_dirty();
+        true
+    }
+
+    pub(super) fn toggle_switcher_scope(&mut self) {
+        self.switcher_scope = if self.switcher_scope == "workspace" {
+            "all".to_owned()
+        } else {
+            "workspace".to_owned()
+        };
+        self.rebuild_switcher_windows();
+        self.switcher.selected = 0;
+        self.switcher_grid_row = 0;
+        self.dirty = true;
+        self.mark_panel_dirty();
+    }
+
+    pub(super) fn calendar_month_event_indices(&self) -> Vec<(usize, u8, u8)> {
+        let year = self.calendar.year;
+        let month = self.calendar.month;
+        let shown_month = format!("{year:04}-{month:02}");
+        self.calendar
+            .events
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, event)| {
+                let start = format_local_unix_time(event.start, "%Y-%m-%d");
+                let end = format_local_unix_time(
+                    event.end.saturating_sub(1).max(event.start),
+                    "%Y-%m-%d",
+                );
+                let start_month = start.get(..7)?;
+                let end_month = end.get(..7)?;
+                if shown_month.as_str() < start_month || shown_month.as_str() > end_month {
+                    return None;
+                }
+                let day_start: u8 = if shown_month == start_month {
+                    start.get(8..)?.parse().ok()?
+                } else {
+                    1
+                };
+                let day_end: u8 = if shown_month == end_month {
+                    end.get(8..)?.parse().ok()?
+                } else {
+                    31
+                };
+                Some((idx, day_start, day_end))
+            })
+            .collect()
+    }
+
     pub fn sync_from_compositor(&mut self, compositor: &LiveCompositor) {
         self.compositor_detected = compositor.detected_name().to_owned();
         self.compositor_socket_connected = compositor.is_socket_connected();
@@ -3738,6 +3805,7 @@ impl ShellGuiState {
         if prev == Some(&PanelId::Switcher) && curr != Some(PanelId::Switcher) {
             self.switcher_shortcut.reset();
             self.switcher_scope = "all".to_owned();
+            self.switcher_suppress_ctrl_release = false;
             self.switcher_thumbnails.clear();
             self.pending_switcher_capture = false;
         }
@@ -3842,6 +3910,7 @@ impl ShellGuiState {
             self.overview_capture.search_input.focus(true, now_ms);
         }
         if curr == Some(PanelId::Switcher) {
+            self.switcher_suppress_ctrl_release = false;
             self.rebuild_switcher_windows();
             self.switcher_shortcut.begin_release_check();
             self.pending_switcher_capture = true;

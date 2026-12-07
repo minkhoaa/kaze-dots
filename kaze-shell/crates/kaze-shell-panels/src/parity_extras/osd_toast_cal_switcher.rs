@@ -462,7 +462,7 @@ impl Default for ToastState<'_> {
             reply_active: false,
             reply_input: None,
             reply_text: "",
-            reply_placeholder: "Reply\u{2026}",
+            reply_placeholder: "Reply...",
             now_ms: 0,
             group_count: None,
             interaction: Interaction::default(),
@@ -1008,11 +1008,34 @@ pub fn render_calendar_parity(
                 ButtonVariant::Tonal,
                 Style::FONT_SIZE_BODY,
             );
-            let title_box = inset(bar, day_size + gap, 0.0);
+            let is_off_today =
+                state.show_today_button && (state.today.is_none() || state.selected != state.today);
+            let today_w = if is_off_today { px(52.0) } else { 0.0 };
+            let title_x = bar.x + day_size + gap;
+            let title_right =
+                right(bar) - day_size - gap - if is_off_today { today_w + xs } else { 0.0 };
+            let title_box = rect(title_x, bar.y, (title_right - title_x).max(1.0), bar.height);
             centered(draw.label(canvas, &heading, Style::FONT_SIZE_TITLE, 700, Primary))
                 .draw(canvas, title_box);
             if state.show_today_button {
                 canvas.hit("today", title_box, draw.input.control("today"));
+            }
+            if is_off_today {
+                let today_h = px(24.0).min(day_size);
+                let today_rect = rect(
+                    right(bar) - day_size - gap - today_w,
+                    bar.y + (day_size - today_h) * 0.5,
+                    today_w,
+                    today_h,
+                );
+                draw.button(
+                    canvas,
+                    Button {
+                        font_size: Some(px(Style::FONT_SIZE_MINI)),
+                        ..Button::new("today", "Today", ButtonVariant::Tonal)
+                    },
+                    today_rect,
+                );
             }
             let wk_w = if state.show_week_numbers {
                 px(24.0)
@@ -1164,9 +1187,41 @@ pub fn render_calendar_parity(
                 draw_days(canvas);
             }
             let agenda_y = date_y + 6.0 * day_stride + gap;
+            let agenda_h = px(22.0);
+            let active_day = state.selected.or(state.today);
+            let agenda_count = state
+                .events
+                .iter()
+                .filter(|ev| {
+                    active_day.is_none_or(|d| (ev.days.0..=ev.days.1).contains(&d))
+                        && !(state.hide_passed && ev.passed)
+                })
+                .count();
+            let mut agenda_title_w = inner.width;
+            if agenda_count > 0 {
+                let count_text = agenda_count.to_string();
+                let count_label = centered(draw.label(
+                    canvas,
+                    &count_text,
+                    Style::FONT_SIZE_MINI,
+                    700,
+                    OnSurfaceVariant,
+                ));
+                let pill_h = px(18.0).min(agenda_h);
+                let pill_w = (count_label.measure(canvas, None).width + px(10.0)).max(px(20.0));
+                let pill_rect = rect(
+                    right(inner) - pill_w,
+                    agenda_y + (agenda_h - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                );
+                canvas.rect(pill_rect, pill_h * 0.5, canvas.color(SurfaceContainerHigh));
+                count_label.draw(canvas, pill_rect);
+                agenda_title_w = (inner.width - pill_w - xs).max(1.0);
+            }
             draw.label(canvas, "Agenda", Style::FONT_SIZE_TITLE, 700, Primary)
-                .draw(canvas, rect(inner.x, agenda_y, inner.width, px(22.0)));
-            let top = agenda_y + px(22.0) + xs;
+                .draw(canvas, rect(inner.x, agenda_y, agenda_title_w, agenda_h));
+            let top = agenda_y + agenda_h + xs;
             paint_agenda(
                 canvas,
                 draw,
@@ -1266,4 +1321,58 @@ fn paint_agenda(
             }
         },
     );
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+
+    #[test]
+    fn calendar_off_today_shows_today_button_and_agenda_count() {
+        let palette = Palette::dark_default();
+        let style = ExtraStyle::default();
+        let events = [
+            CalendarEvent {
+                title: "Standup",
+                detail: "Room A",
+                days: (10, 10),
+                color: None,
+                passed: false,
+                link: true,
+            },
+            CalendarEvent {
+                title: "Design Review",
+                detail: "Online",
+                days: (10, 10),
+                color: None,
+                passed: false,
+                link: false,
+            },
+        ];
+        let (scene, hits) = render_calendar_parity(
+            &palette,
+            &style,
+            &CalendarState {
+                year: 2026,
+                month: 5,
+                today: None,
+                selected: Some(10),
+                events: &events,
+                ..CalendarState::default()
+            },
+        );
+        let today_hits: Vec<_> = hits.iter().filter(|h| h.id == "today").collect();
+        assert!(today_hits.len() >= 2);
+        let prev = hits
+            .iter()
+            .find(|h| h.id == "previous-month")
+            .expect("prev");
+        let next = hits.iter().find(|h| h.id == "next-month").expect("next");
+        for hit in &today_hits {
+            assert!(hit.rect.x >= prev.rect.x + prev.rect.width);
+            assert!(hit.rect.x + hit.rect.width <= next.rect.x);
+            assert!(hit.rect.x + hit.rect.width <= scene.width as f32 + 1.0);
+        }
+        assert!(hits.iter().any(|h| h.id == "event-link:0"));
+    }
 }

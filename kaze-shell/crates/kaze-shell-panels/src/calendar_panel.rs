@@ -12,6 +12,9 @@ use kaze_ui::{
 pub enum CalendarAction {
     PreviousMonth,
     NextMonth,
+    PreviousYear,
+    NextYear,
+    JumpToday,
     SelectDay(u8),
 }
 #[derive(Clone, Debug, Default)]
@@ -30,6 +33,9 @@ impl CalendarPanel {
         }
     }
     pub fn navigate(&mut self, key: &str) -> Option<CalendarAction> {
+        self.navigate_with_modifiers(key, false)
+    }
+    pub fn navigate_with_modifiers(&mut self, key: &str, shift: bool) -> Option<CalendarAction> {
         let shift_days = |this: &mut Self, delta: i64| -> CalendarAction {
             let max_cur = Self::days_in_month(this.year, this.month);
             let cur_day = this.selected_day.clamp(1, max_cur);
@@ -46,8 +52,19 @@ impl CalendarPanel {
             "ArrowRight" | "Right" => Some(shift_days(self, 1)),
             "ArrowUp" | "Up" => Some(shift_days(self, -7)),
             "ArrowDown" | "Down" => Some(shift_days(self, 7)),
-            "PageUp" | "Page_Up" => Some(CalendarAction::PreviousMonth),
-            "PageDown" | "Page_Down" => Some(CalendarAction::NextMonth),
+            "t" | "T" | "Home" => Some(CalendarAction::JumpToday),
+            "[" | "bracketleft" => Some(CalendarAction::PreviousMonth),
+            "]" | "bracketright" => Some(CalendarAction::NextMonth),
+            "PageUp" | "Page_Up" | "Prior" => Some(if shift {
+                CalendarAction::PreviousYear
+            } else {
+                CalendarAction::PreviousMonth
+            }),
+            "PageDown" | "Page_Down" | "Next" => Some(if shift {
+                CalendarAction::NextYear
+            } else {
+                CalendarAction::NextMonth
+            }),
             _ => None,
         }
     }
@@ -296,5 +313,41 @@ impl CalendarPanel {
             }
         }
         (UiRoot::new(), draw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_navigate_with_modifiers_handles_today_months_and_years() {
+        let mut cal = CalendarPanel {
+            year: 2026,
+            month: 6,
+            selected_day: 15,
+            events: Vec::new(),
+        };
+        assert_eq!(cal.navigate("t"), Some(CalendarAction::JumpToday));
+        assert_eq!(cal.navigate("T"), Some(CalendarAction::JumpToday));
+        assert_eq!(cal.navigate("Home"), Some(CalendarAction::JumpToday));
+        assert_eq!(cal.navigate("["), Some(CalendarAction::PreviousMonth));
+        assert_eq!(cal.navigate("]"), Some(CalendarAction::NextMonth));
+        assert_eq!(
+            cal.navigate_with_modifiers("Page_Up", false),
+            Some(CalendarAction::PreviousMonth)
+        );
+        assert_eq!(
+            cal.navigate_with_modifiers("Page_Up", true),
+            Some(CalendarAction::PreviousYear)
+        );
+        assert_eq!(
+            cal.navigate_with_modifiers("Page_Down", false),
+            Some(CalendarAction::NextMonth)
+        );
+        assert_eq!(
+            cal.navigate_with_modifiers("Page_Down", true),
+            Some(CalendarAction::NextYear)
+        );
     }
 }

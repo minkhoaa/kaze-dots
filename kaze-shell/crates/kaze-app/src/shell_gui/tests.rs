@@ -2983,3 +2983,270 @@ fn theme_hub_filter_keyboard_nav_enter_apply_and_layered_escape() {
     assert!(state.handle_input("kaze-panel", esc));
     assert!(state.panel_manager.active().is_none());
 }
+
+#[test]
+fn switcher_scope_toggle_digit_jump_close_pruning_and_five_col_grid_nav() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.settings.config.shell.window_switcher.style =
+        kaze_config::config_types::WindowSwitcherStyle::Grid;
+    state.active_workspace = 1;
+    state.workspaces = vec![
+        Workspace {
+            id: 1,
+            name: "1".to_owned(),
+            active: true,
+        },
+        Workspace {
+            id: 2,
+            name: "2".to_owned(),
+            active: false,
+        },
+    ];
+    state.running_windows = (1..=7)
+        .map(|i| LiveWindow {
+            id: format!("w{i}"),
+            app_id: "foot".to_owned(),
+            title: format!("Win {i}"),
+            workspace: if i <= 2 { "1" } else { "2" }.to_owned(),
+            focused: i == 1,
+        })
+        .collect();
+    state.open_panel_and_sync(PanelId::Switcher);
+    assert_eq!(state.switcher.windows.len(), 7);
+    state.switcher.selected = 0;
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowDown".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.switcher.selected, 5);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "s".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.switcher_scope, "workspace");
+    assert_eq!(state.switcher.windows.len(), 2);
+
+    let _ = state.render_surface_specs(1920, 1080);
+    let scope_rect = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "scope")
+        .map(|h| h.rect)
+        .expect("scope hit");
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: scope_rect.x + scope_rect.width * 0.5,
+                y: scope_rect.y + scope_rect.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert_eq!(state.switcher_scope, "all");
+    assert_eq!(state.switcher.windows.len(), 7);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "3".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.pending_focus_window.as_deref(), Some("w3"));
+    assert!(state.panel_manager.active().is_none());
+
+    state.open_panel_and_sync(PanelId::Switcher);
+    state.switcher_scope = "workspace".to_owned();
+    state.rebuild_switcher_windows();
+    assert_eq!(state.switcher.windows.len(), 2);
+    state.switcher.selected = 0;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Delete".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.pending_close_window.as_deref(), Some("w1"));
+    assert_eq!(state.switcher.windows.len(), 1);
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Switcher));
+
+    let _ = state.render_surface_specs(1920, 1080);
+    let win_rect = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "window:0")
+        .map(|h| h.rect)
+        .expect("window:0 hit");
+    state.pending_close_window = None;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: win_rect.x + win_rect.width * 0.5,
+                y: win_rect.y + win_rect.height * 0.5,
+            },
+            button: 2,
+        },
+    ));
+    assert_eq!(state.pending_close_window.as_deref(), Some("w2"));
+    assert!(state.switcher.windows.is_empty());
+    assert!(state.panel_manager.active().is_none());
+
+    state.open_panel_and_sync(PanelId::Switcher);
+    state.switcher_scope = "workspace".to_owned();
+    state.rebuild_switcher_windows();
+    state.switcher.selected = 0;
+    state.pending_close_window = None;
+    state.pending_focus_window = None;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "w".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert_eq!(state.pending_close_window.as_deref(), Some("w1"));
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Switcher));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyRelease {
+            key: "Control_L".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Switcher));
+    assert!(state.pending_focus_window.is_none());
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyRelease {
+            key: "Alt_L".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.pending_focus_window.as_deref(), Some("w2"));
+    assert!(state.panel_manager.active().is_none());
+}
+
+#[test]
+fn calendar_keyboard_shortcuts_agenda_scroll_reset_and_event_link_copy() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.calendar.year = 2026;
+    state.calendar.month = 6;
+    state.calendar.selected_day = 15;
+    state.calendar.events = vec![kaze_calendar::calendar_types::CalendarEvent {
+        id: "ev-1".to_owned(),
+        title: "Architecture Sync".to_owned(),
+        location: "Meet".to_owned(),
+        url: "https://meet.example.com/kaze".to_owned(),
+        start: 1_781_520_000,
+        end: 1_781_523_600,
+        ..Default::default()
+    }];
+    state.open_panel_and_sync(PanelId::Calendar);
+    state.calendar.year = 2026;
+    state.calendar.month = 6;
+    state.calendar.selected_day = 15;
+    state.calendar_agenda_scroll = 120.0;
+
+    let _ = state.render_surface_specs(1920, 1080);
+    let link_rect = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "event-link:0")
+        .map(|h| h.rect)
+        .expect("event-link:0 hit");
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: link_rect.x + link_rect.width * 0.5,
+                y: link_rect.y + link_rect.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert!(matches!(
+        state.pending_clipboard_ops.last(),
+        Some(PendingClipboardOp::CopyText(u)) if u == "https://meet.example.com/kaze"
+    ));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "]".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!((state.calendar.year, state.calendar.month), (2026, 7));
+    assert_eq!(state.calendar_agenda_scroll, 0.0);
+
+    state.calendar_agenda_scroll = 80.0;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "[".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!((state.calendar.year, state.calendar.month), (2026, 6));
+    assert_eq!(state.calendar_agenda_scroll, 0.0);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Page_Down".into(),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert_eq!((state.calendar.year, state.calendar.month), (2027, 6));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Page_Up".into(),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert_eq!((state.calendar.year, state.calendar.month), (2026, 6));
+
+    let (ty, tm, td) = current_local_ymd();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "t".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(
+        (
+            state.calendar.year,
+            state.calendar.month,
+            state.calendar.selected_day
+        ),
+        (ty, tm, td)
+    );
+}

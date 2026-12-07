@@ -2084,17 +2084,44 @@ impl ShellGuiState {
                             self.mark_panel_dirty();
                             return true;
                         }
-                        let action = match &event {
-                            InputEvent::KeyPress { key, .. } => self.calendar.navigate(key),
-                            _ => match hit_id {
-                                "today" => {
-                                    let (y, m, d) = current_local_ymd();
-                                    self.calendar.year = y;
-                                    self.calendar.month = m;
-                                    self.calendar.selected_day = d;
-                                    self.dirty = true;
-                                    return true;
+                        if parity_press {
+                            if let Some(ev_idx) = hit_index(hit_id, "event-link:") {
+                                let month_events = self.calendar_month_event_indices();
+                                if let Some(&(orig_idx, _, _)) = month_events.get(ev_idx) {
+                                    if let Some((url, title)) =
+                                        self.calendar.events.get(orig_idx).map(|ev| {
+                                            let u = if !ev.url.trim().is_empty() {
+                                                ev.url.trim().to_owned()
+                                            } else {
+                                                ev.web_url.trim().to_owned()
+                                            };
+                                            (u, ev.title.clone())
+                                        })
+                                    {
+                                        if !url.is_empty() {
+                                            self.enqueue_copy_text(url);
+                                            self.push_transient_notification(
+                                                0x4B5A_0114,
+                                                "Kaze Calendar".to_owned(),
+                                                "Event link copied".to_owned(),
+                                                title,
+                                                Duration::from_secs(3),
+                                            );
+                                            self.dirty = true;
+                                            self.mark_panel_dirty();
+                                            return true;
+                                        }
+                                    }
                                 }
+                                return false;
+                            }
+                        }
+                        let action = match &event {
+                            InputEvent::KeyPress { key, modifiers } => {
+                                self.calendar.navigate_with_modifiers(key, modifiers.shift)
+                            }
+                            _ => match hit_id {
+                                "today" => Some(CalendarAction::JumpToday),
                                 "previous-month" => Some(CalendarAction::PreviousMonth),
                                 "next-month" => Some(CalendarAction::NextMonth),
                                 _ => hit_id.strip_prefix("day:").and_then(|rest| {
@@ -2113,9 +2140,17 @@ impl ShellGuiState {
                             match action {
                                 CalendarAction::PreviousMonth => self.shift_calendar(-1),
                                 CalendarAction::NextMonth => self.shift_calendar(1),
+                                CalendarAction::PreviousYear => self.shift_calendar(-12),
+                                CalendarAction::NextYear => self.shift_calendar(12),
+                                CalendarAction::JumpToday => {
+                                    let (y, m, d) = current_local_ymd();
+                                    self.calendar.jump_to_today(y, m, d);
+                                }
                                 CalendarAction::SelectDay(day) => self.calendar.selected_day = day,
                             }
+                            self.calendar_agenda_scroll = 0.0;
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                     }
@@ -2331,6 +2366,7 @@ impl ShellGuiState {
                         };
                         let is_grid = self.settings.config.shell.window_switcher.style
                             == kaze_config::config_types::WindowSwitcherStyle::Grid;
+                        let grid_cols = self.switcher.windows.len().clamp(1, 5);
                         let prev_selected = self.switcher.selected;
                         let action = match &event {
                             InputEvent::KeyRelease { key, .. }
@@ -2346,6 +2382,12 @@ impl ShellGuiState {
                                         | "Control_R"
                                 ) =>
                             {
+                                if matches!(key.as_str(), "Control_L" | "Control_R")
+                                    && self.switcher_suppress_ctrl_release
+                                {
+                                    self.switcher_suppress_ctrl_release = false;
+                                    return true;
+                                }
                                 self.switcher
                                     .windows
                                     .get(self.switcher.selected)
@@ -2355,22 +2397,79 @@ impl ShellGuiState {
                             _ if parity_press => {
                                 if hit_id == "cancel" {
                                     Some(SwitcherAction::Close)
+                                } else if hit_id == "scope" {
+                                    self.toggle_switcher_scope();
+                                    return true;
                                 } else if let Some(index) = hit_index(hit_id, "close:") {
-                                    self.pending_close_window =
-                                        self.switcher.windows.get(index).map(|(id, _)| id.clone());
-                                    self.dirty |= self.pending_close_window.is_some();
-                                    None
+                                    return self.close_switcher_window_at(index);
                                 } else {
                                     hit_index(hit_id, "window:")
                                         .and_then(|index| self.switcher.windows.get(index))
                                         .map(|(id, _)| SwitcherAction::Focus(id.clone()))
                                 }
                             }
+                            InputEvent::Press {
+                                position,
+                                button: 2 | 0x112,
+                            } if parity => {
+                                if let Some(index) = self
+                                    .panel_hit(*position)
+                                    .and_then(|hit| hit_index(&hit.id, "window:"))
+                                {
+                                    return self.close_switcher_window_at(index);
+                                }
+                                None
+                            }
+                            InputEvent::KeyPress { key, modifiers } => {
+                                let digit = if !modifiers.shift {
+                                    let d = key.strip_prefix("KP_").unwrap_or(key.as_str());
+                                    (d.len() == 1 && matches!(d.as_bytes()[0], b'1'..=b'9'))
+                                        .then(|| (d.as_bytes()[0] - b'1') as usize)
+                                } else {
+                                    None
+                                };
+                                if let Some(idx) = digit {
+                                    if let Some((id, _)) = self.switcher.windows.get(idx) {
+                                        Some(SwitcherAction::Focus(id.clone()))
+                                    } else {
+                                        if modifiers.control {
+                                            self.switcher_suppress_ctrl_release = true;
+                                        }
+                                        None
+                                    }
+                                } else if matches!(
+                                    key.as_str(),
+                                    "Delete" | "BackSpace" | "Backspace"
+                                ) || (modifiers.control
+                                    && !modifiers.alt
+                                    && matches!(key.as_str(), "w" | "W"))
+                                {
+                                    if modifiers.control {
+                                        self.switcher_suppress_ctrl_release = true;
+                                    }
+                                    return self.close_switcher_window_at(self.switcher.selected);
+                                } else if !modifiers.control
+                                    && !modifiers.alt
+                                    && matches!(key.as_str(), "s" | "S")
+                                {
+                                    self.toggle_switcher_scope();
+                                    return true;
+                                } else if is_grid {
+                                    self.switcher.handle_grid_input(
+                                        &event,
+                                        bounds,
+                                        &mut self.switcher_grid_row,
+                                        grid_cols,
+                                    )
+                                } else {
+                                    self.switcher.handle_input(&event, bounds)
+                                }
+                            }
                             _ if is_grid => self.switcher.handle_grid_input(
                                 &event,
                                 bounds,
                                 &mut self.switcher_grid_row,
-                                3,
+                                grid_cols,
                             ),
                             _ => self.switcher.handle_input(&event, bounds),
                         };
@@ -2385,10 +2484,12 @@ impl ShellGuiState {
                                 }
                             }
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                         if self.switcher.selected != prev_selected {
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                     }

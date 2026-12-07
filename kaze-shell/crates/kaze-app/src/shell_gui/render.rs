@@ -1587,40 +1587,20 @@ impl ShellGuiState {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |time| time.as_secs() as i64);
-                let events: Vec<_> = self
-                    .calendar
-                    .events
+                let month_events = self.calendar_month_event_indices();
+                let events: Vec<_> = month_events
                     .iter()
-                    .filter_map(|event| {
-                        let start = format_local_unix_time(event.start, "%Y-%m-%d");
-                        let end = format_local_unix_time(
-                            event.end.saturating_sub(1).max(event.start),
-                            "%Y-%m-%d",
-                        );
-                        let start_month = start.get(..7)?;
-                        let end_month = end.get(..7)?;
-                        let shown_month = format!("{year:04}-{month:02}");
-                        if shown_month.as_str() < start_month || shown_month.as_str() > end_month {
-                            return None;
-                        }
+                    .filter_map(|&(idx, day_start, day_end)| {
+                        let event = self.calendar.events.get(idx)?;
+                        let has_link =
+                            !event.url.trim().is_empty() || !event.web_url.trim().is_empty();
                         Some(extras::CalendarEvent {
                             title: &event.title,
                             detail: &event.location,
-                            days: (
-                                if shown_month == start_month {
-                                    start.get(8..)?.parse().ok()?
-                                } else {
-                                    1
-                                },
-                                if shown_month == end_month {
-                                    end.get(8..)?.parse().ok()?
-                                } else {
-                                    31
-                                },
-                            ),
+                            days: (day_start, day_end),
                             color: None,
                             passed: CalendarPanel::event_passed(event, now),
-                            link: false,
+                            link: has_link,
                         })
                     })
                     .collect();
@@ -1750,6 +1730,11 @@ impl ShellGuiState {
                         grid_first_row: self.switcher_grid_row,
                         show_count: sw_cfg.show_count,
                         show_caption: sw_cfg.show_caption,
+                        scope_label: Some(if self.switcher_scope == "workspace" {
+                            "Workspace"
+                        } else {
+                            "All"
+                        }),
                         interaction: extra_input,
                     },
                 )

@@ -30,6 +30,7 @@ pub struct SwitcherState<'a> {
     pub grid_first_row: usize,
     pub show_count: bool,
     pub show_caption: bool,
+    pub scope_label: Option<&'a str>,
     pub interaction: Interaction<'a>,
 }
 
@@ -45,6 +46,7 @@ impl Default for SwitcherState<'_> {
             grid_first_row: 0,
             show_count: true,
             show_caption: true,
+            scope_label: None,
             interaction: Interaction::default(),
         }
     }
@@ -423,29 +425,128 @@ pub fn render_switcher_parity(
                 canvas.hit("switcher", host, ControlState::default());
             }
             if state.items.is_empty() {
-                centered(draw.label(canvas, "No windows", Style::FONT_SIZE_BODY, 400, OnSurface))
+                if let Some(scope) = state.scope_label {
+                    let pill_h = draw.px(Style::CONTROL_HEIGHT_SM);
+                    let pill_w = (draw
+                        .label(canvas, scope, Style::FONT_SIZE_CAPTION, 600, OnSurface)
+                        .measure(canvas, None)
+                        .width
+                        + draw.px(24.0))
+                    .clamp(
+                        draw.px(64.0),
+                        (host.width - draw.px(16.0)).max(draw.px(64.0)),
+                    );
+                    let pill_y = (host.y + host.height * 0.5 - pill_h - draw.px(6.0))
+                        .max(host.y + draw.px(8.0));
+                    let scope_rect =
+                        rect(host.x + (host.width - pill_w) * 0.5, pill_y, pill_w, pill_h);
+                    draw.button(
+                        canvas,
+                        Button {
+                            font_size: Some(draw.px(Style::FONT_SIZE_CAPTION)),
+                            ..Button::new("scope", scope, ButtonVariant::Tonal)
+                        },
+                        scope_rect,
+                    );
+                    let msg_y = bottom(scope_rect) + draw.px(Style::SPACE_SM);
+                    let msg_h = (bottom(host) - msg_y).max(draw.px(24.0));
+                    centered(draw.label(
+                        canvas,
+                        "No windows",
+                        Style::FONT_SIZE_BODY,
+                        400,
+                        OnSurface,
+                    ))
+                    .draw(canvas, rect(host.x, msg_y, host.width, msg_h));
+                } else {
+                    centered(draw.label(
+                        canvas,
+                        "No windows",
+                        Style::FONT_SIZE_BODY,
+                        400,
+                        OnSurface,
+                    ))
                     .draw(canvas, host);
+                }
                 return;
             }
             if state.show_count {
                 let badge = translate(layout.count, host);
-                color_frame(
-                    canvas,
-                    badge,
-                    Style::RADIUS_MD,
-                    Surface,
-                    style.card_opacity,
-                    Some(outline(canvas)),
-                );
                 let label = format!("{} / {}", selected + 1, state.items.len());
-                centered(draw.label(
-                    canvas,
-                    &label,
-                    Style::FONT_SIZE_CAPTION,
-                    500,
-                    OnSurfaceVariant,
-                ))
-                .draw(canvas, badge);
+                if let Some(scope) = state.scope_label {
+                    let pair_gap = draw.px(Style::SPACE_XS);
+                    let count_w = (draw
+                        .label(
+                            canvas,
+                            &label,
+                            Style::FONT_SIZE_CAPTION,
+                            500,
+                            OnSurfaceVariant,
+                        )
+                        .measure(canvas, None)
+                        .width
+                        + draw.px(20.0))
+                    .max(draw.px(52.0));
+                    let scope_w = (draw
+                        .label(canvas, scope, Style::FONT_SIZE_CAPTION, 600, OnSurface)
+                        .measure(canvas, None)
+                        .width
+                        + draw.px(22.0))
+                    .max(draw.px(56.0));
+                    let max_pair = (host.width - draw.px(Style::SPACE_SM) * 2.0).max(1.0);
+                    let total_w = (count_w + pair_gap + scope_w).min(max_pair);
+                    let scale_fit = if count_w + pair_gap + scope_w > max_pair {
+                        (max_pair - pair_gap).max(1.0) / (count_w + scope_w).max(1.0)
+                    } else {
+                        1.0
+                    };
+                    let cw = (count_w * scale_fit).max(1.0);
+                    let sw = (scope_w * scale_fit).max(1.0);
+                    let start_x = host.x + (host.width - total_w) * 0.5;
+                    let count_rect = rect(start_x, badge.y, cw, badge.height);
+                    let scope_rect = rect(start_x + cw + pair_gap, badge.y, sw, badge.height);
+                    color_frame(
+                        canvas,
+                        count_rect,
+                        Style::RADIUS_MD,
+                        Surface,
+                        style.card_opacity,
+                        Some(outline(canvas)),
+                    );
+                    centered(draw.label(
+                        canvas,
+                        &label,
+                        Style::FONT_SIZE_CAPTION,
+                        500,
+                        OnSurfaceVariant,
+                    ))
+                    .draw(canvas, count_rect);
+                    draw.button(
+                        canvas,
+                        Button {
+                            font_size: Some(draw.px(Style::FONT_SIZE_CAPTION)),
+                            ..Button::new("scope", scope, ButtonVariant::Tonal)
+                        },
+                        scope_rect,
+                    );
+                } else {
+                    color_frame(
+                        canvas,
+                        badge,
+                        Style::RADIUS_MD,
+                        Surface,
+                        style.card_opacity,
+                        Some(outline(canvas)),
+                    );
+                    centered(draw.label(
+                        canvas,
+                        &label,
+                        Style::FONT_SIZE_CAPTION,
+                        500,
+                        OnSurfaceVariant,
+                    ))
+                    .draw(canvas, badge);
+                }
             }
             layout
                 .cards
@@ -653,6 +754,43 @@ fn paint_switcher_card(
         );
         canvas.rect(mark, mark_h * 0.5, canvas.color(Secondary));
     }
+    let close_id = format!("close:{}", card.index);
+    let close_visible =
+        (control.hovered || draw.input.hovered == Some(close_id.as_str())) && !icons;
+    if card.index < 9 && !icons {
+        let num_s = px(20.0);
+        let inset_c = px(Style::SPACE_XS);
+        let mut nx = preview.x + inset_c;
+        if item.minimized {
+            nx += px(44.0);
+        }
+        if close_visible && card.side < 0 {
+            nx += px(32.0);
+        }
+        if nx + num_s <= right(preview) - inset_c && preview.height >= num_s + inset_c {
+            let num_rect = rect(nx, preview.y + inset_c, num_s, num_s);
+            color_frame(
+                canvas,
+                num_rect,
+                Style::RADIUS_MD,
+                Surface,
+                0.88,
+                Some((
+                    canvas.color(OutlineVariant).multiply_alpha(0.6),
+                    Style::BORDER_WIDTH,
+                )),
+            );
+            let num_text = format!("{}", card.index + 1);
+            centered(draw.label(
+                canvas,
+                &num_text,
+                Style::FONT_SIZE_MINI,
+                700,
+                if selected { Primary } else { OnSurfaceVariant },
+            ))
+            .draw(canvas, num_rect);
+        }
+    }
     if card.depth > 0 {
         canvas.rect(
             preview,
@@ -663,8 +801,7 @@ fn paint_switcher_card(
         );
     }
     canvas.hit(&id, frame, control);
-    let close_id = format!("close:{}", card.index);
-    if (control.hovered || draw.input.hovered == Some(close_id.as_str())) && !icons {
+    if close_visible {
         let size = px(28.0).min(preview.width.min(preview.height));
         let inset_c = px(Style::SPACE_XS);
         let box_ = rect(
@@ -732,5 +869,62 @@ fn paint_switcher_card(
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switcher_renders_scope_pill_and_index_badges_in_empty_and_non_empty_states() {
+        let palette = Palette::dark_default();
+        let style = ExtraStyle::default();
+        let items = [
+            SwitcherItem {
+                title: "Terminal",
+                subtitle: "foot",
+                ..SwitcherItem::default()
+            },
+            SwitcherItem {
+                title: "Browser",
+                subtitle: "firefox",
+                minimized: true,
+                ..SwitcherItem::default()
+            },
+        ];
+        let (scene, hits) = render_switcher_parity(
+            &palette,
+            &style,
+            &SwitcherState {
+                mode: SwitcherMode::Grid,
+                items: &items,
+                selected: 0,
+                scope_label: Some("Workspace"),
+                ..SwitcherState::default()
+            },
+        );
+        let scope_hit = hits
+            .iter()
+            .find(|h| h.id == "scope")
+            .expect("scope pill hit");
+        assert!(
+            scope_hit.rect.x >= 0.0
+                && scope_hit.rect.x + scope_hit.rect.width <= scene.width as f32
+        );
+        assert!(hits.iter().any(|h| h.id == "window:0"));
+        assert!(hits.iter().any(|h| h.id == "window:1"));
+
+        let (_, empty_hits) = render_switcher_parity(
+            &palette,
+            &style,
+            &SwitcherState {
+                mode: SwitcherMode::Grid,
+                items: &[],
+                scope_label: Some("Workspace"),
+                ..SwitcherState::default()
+            },
+        );
+        assert!(empty_hits.iter().any(|h| h.id == "scope"));
     }
 }
