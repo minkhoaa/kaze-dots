@@ -1811,7 +1811,43 @@ impl ShellGuiState {
                     self.mark_panel_dirty();
                 }
             }
-            InputEvent::KeyPress { key, modifiers } if modifiers.control => {
+            InputEvent::KeyPress { key, modifiers }
+                if (modifiers.control || modifiers.alt) && !modifiers.shift =>
+            {
+                let digit_idx = match key.as_str() {
+                    "1" | "KP_1" => Some(0usize),
+                    "2" | "KP_2" => Some(1),
+                    "3" | "KP_3" => Some(2),
+                    "4" | "KP_4" => Some(3),
+                    "5" | "KP_5" => Some(4),
+                    "6" | "KP_6" => Some(5),
+                    "7" | "KP_7" => Some(6),
+                    "8" | "KP_8" => Some(7),
+                    "9" | "KP_9" => Some(8),
+                    _ => None,
+                };
+                if let Some(pos) = digit_idx {
+                    if let Some(&target) = self.clipboard_indices().get(pos) {
+                        self.clipboard.selected = target;
+                        self.dirty = true;
+                        return Some(ClipboardAction::Select(target));
+                    }
+                    return None;
+                }
+                if modifiers.control && matches!(key.as_str(), "p" | "P") {
+                    let indices = self.clipboard_indices();
+                    let pos = indices
+                        .iter()
+                        .position(|&index| index == self.clipboard.selected)
+                        .unwrap_or(0);
+                    if let Some(&target) = indices.get(pos) {
+                        return self.toggle_pin_clipboard_entry(target);
+                    }
+                    return None;
+                }
+                if !modifiers.control {
+                    return None;
+                }
                 let mods = TextModifiers {
                     shift: modifiers.shift,
                     ctrl: modifiers.control,
@@ -1883,6 +1919,64 @@ impl ShellGuiState {
                         self.clipboard_scroll = 0.0;
                         self.dirty = true;
                         self.mark_panel_dirty();
+                    }
+                    _ => {}
+                }
+            }
+            InputEvent::KeyPress { key, modifiers }
+                if modifiers.control && modifiers.shift && matches!(key.as_str(), "c" | "C") =>
+            {
+                let indices = self.clipboard_indices();
+                let pos = indices
+                    .iter()
+                    .position(|&index| index == self.clipboard.selected)
+                    .unwrap_or(0);
+                if let Some(&target) = indices.get(pos) {
+                    self.copy_clipboard_singleline(target);
+                }
+                return None;
+            }
+            InputEvent::KeyPress { key, modifiers } if modifiers.control => {
+                let mods = TextModifiers {
+                    shift: modifiers.shift,
+                    ctrl: modifiers.control,
+                    alt: modifiers.alt,
+                    logo: modifiers.super_key,
+                };
+                match key.as_str() {
+                    "z" | "Z" => {
+                        let res = self.clipboard_editor.handle_text_key(
+                            if mods.shift {
+                                TextKey::Redo
+                            } else {
+                                TextKey::Undo
+                            },
+                            mods,
+                            now_ms,
+                        );
+                        if res.changed || res.handled {
+                            self.clipboard_query =
+                                self.clipboard_editor.search_input.value().to_owned();
+                            self.clipboard_cursor = self.clipboard_editor.search_input.cursor();
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                        }
+                    }
+                    "Left" | "ArrowLeft" | "Right" | "ArrowRight" | "Home" | "End" => {
+                        let tkey = match key.as_str() {
+                            "Left" | "ArrowLeft" => TextKey::Left,
+                            "Right" | "ArrowRight" => TextKey::Right,
+                            "Home" => TextKey::Home,
+                            _ => TextKey::End,
+                        };
+                        let res = self.clipboard_editor.handle_text_key(tkey, mods, now_ms);
+                        if res.changed || res.handled {
+                            self.clipboard_query =
+                                self.clipboard_editor.search_input.value().to_owned();
+                            self.clipboard_cursor = self.clipboard_editor.search_input.cursor();
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                        }
                     }
                     _ => {}
                 }
@@ -1962,10 +2056,52 @@ impl ShellGuiState {
                         self.clipboard_scroll = position.saturating_sub(5) as f32 * 52.0;
                         self.clipboard_preview_scroll = 0.0;
                     }
+                    "Tab" | "ISO_Left_Tab" => {
+                        let backward = key == "ISO_Left_Tab" || modifiers.shift;
+                        self.clipboard_filter = self.clipboard_filter.cycle(!backward);
+                        self.clipboard_scroll = 0.0;
+                        self.clipboard_preview_scroll = 0.0;
+                        self.clipboard_confirm_delete = None;
+                        if let Some(&first) = self.clipboard_indices().first() {
+                            self.clipboard.selected = first;
+                        }
+                        self.dirty = true;
+                        self.mark_panel_dirty();
+                    }
                     "Enter" | "Return" | "KP_Enter" => {
                         return indices.get(position).copied().map(ClipboardAction::Select)
                     }
-                    "Escape" => return Some(ClipboardAction::Close),
+                    "Escape" => {
+                        if self.clipboard_confirm_clear || self.clipboard_confirm_delete.is_some() {
+                            self.clipboard_confirm_clear = false;
+                            self.clipboard_confirm_delete = None;
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return None;
+                        }
+                        if !self.clipboard_query.is_empty() {
+                            self.clipboard_query.clear();
+                            self.clipboard_preedit.clear();
+                            self.clipboard_editor.reset();
+                            self.clipboard_cursor = 0;
+                            self.clipboard_scroll = 0.0;
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return None;
+                        }
+                        if self.clipboard_filter != extras::ClipboardFilter::All {
+                            self.clipboard_filter = extras::ClipboardFilter::All;
+                            self.clipboard_scroll = 0.0;
+                            self.clipboard_preview_scroll = 0.0;
+                            if let Some(&first) = self.clipboard_indices().first() {
+                                self.clipboard.selected = first;
+                            }
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return None;
+                        }
+                        return Some(ClipboardAction::Close);
+                    }
                     "Delete" => {
                         if self.clipboard_editor.search_input.cursor()
                             < self.clipboard_editor.search_input.value().len()
@@ -1985,13 +2121,19 @@ impl ShellGuiState {
                             }
                         } else if let Some(&target) = indices.get(position) {
                             if target < self.clipboard.entries.len() {
+                                if self.clipboard.entries.get(target).is_some_and(|e| e.pinned) {
+                                    self.clipboard_confirm_delete = Some(target);
+                                    self.clipboard_confirm_clear = false;
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return None;
+                                }
                                 self.clipboard.entries.remove(target);
                                 if target < self.clipboard_meta.len() {
                                     self.clipboard_meta.remove(target);
                                 }
                                 self.pending_clipboard_ops
                                     .push(PendingClipboardOp::Delete(target));
-                                self.save_persisted_clipboard();
                                 self.clipboard.selected = self
                                     .clipboard
                                     .selected
@@ -2008,6 +2150,51 @@ impl ShellGuiState {
         None
     }
 
+    fn copy_clipboard_singleline(&mut self, target: usize) {
+        if let Some(entry) = self.clipboard.entries.get(target) {
+            let flattened = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !flattened.is_empty() {
+                self.enqueue_copy_text(flattened);
+                self.push_transient_notification(
+                    0x4B5A_0110,
+                    "kaze-shell".to_owned(),
+                    "Clipboard".to_owned(),
+                    "Copied as single line".to_owned(),
+                    Duration::from_secs(3),
+                );
+            }
+        }
+    }
+
+    fn toggle_pin_clipboard_entry(&mut self, target: usize) -> Option<ClipboardAction> {
+        if let Some(entry) = self.clipboard.entries.get_mut(target) {
+            entry.pinned = !entry.pinned;
+            let new_pinned = entry.pinned;
+            let dest = if new_pinned {
+                0
+            } else {
+                self.clipboard.entries.iter().filter(|e| e.pinned).count()
+            };
+            if target != dest && dest <= self.clipboard.entries.len() {
+                let moved_entry = self.clipboard.entries.remove(target);
+                let insert_at = dest;
+                self.clipboard.entries.insert(insert_at, moved_entry);
+                if target < self.clipboard_meta.len() {
+                    let moved_meta = self.clipboard_meta.remove(target);
+                    let meta_at = insert_at.min(self.clipboard_meta.len());
+                    self.clipboard_meta.insert(meta_at, moved_meta);
+                }
+                self.clipboard.selected = insert_at;
+            }
+            self.pending_clipboard_ops
+                .push(PendingClipboardOp::TogglePin(target));
+            self.dirty = true;
+            self.mark_panel_dirty();
+            return Some(ClipboardAction::Pin(target));
+        }
+        None
+    }
+
     pub(super) fn parity_clipboard_action(&mut self, id: &str) -> Option<ClipboardAction> {
         let resolve_index = |raw: Option<usize>, this: &Self| -> Option<usize> {
             match raw {
@@ -2015,6 +2202,20 @@ impl ShellGuiState {
                 None => Some(this.clipboard.selected),
             }
         };
+        if let Some(filt_name) = id.strip_prefix("clip-filter:") {
+            if let Some(filt) = extras::ClipboardFilter::parse(filt_name) {
+                self.clipboard_filter = filt;
+                self.clipboard_scroll = 0.0;
+                self.clipboard_preview_scroll = 0.0;
+                self.clipboard_confirm_delete = None;
+                if let Some(&first) = self.clipboard_indices().first() {
+                    self.clipboard.selected = first;
+                }
+                self.dirty = true;
+                self.mark_panel_dirty();
+            }
+            return None;
+        }
         if id == "pause-toggle" {
             self.clipboard_paused = !self.clipboard_paused;
             self.pending_clipboard_ops
@@ -2030,6 +2231,8 @@ impl ShellGuiState {
                 let trimmed = entry.text.trim();
                 if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
                     && !trimmed.chars().any(char::is_whitespace)
+                    && self.live_mode
+                    && !cfg!(test)
                 {
                     let _ = crate::live_features::spawn_detached_program(
                         Path::new("xdg-open"),
@@ -2044,11 +2247,13 @@ impl ShellGuiState {
         {
             if let Some(entry) = self.clipboard.entries.get(target) {
                 if let Some(expanded) = expand_safe_local_clipboard_path(&entry.text) {
-                    let s = expanded.to_string_lossy().into_owned();
-                    let _ = crate::live_features::spawn_detached_program(
-                        Path::new("xdg-open"),
-                        &[s.as_str()],
-                    );
+                    if self.live_mode && !cfg!(test) {
+                        let s = expanded.to_string_lossy().into_owned();
+                        let _ = crate::live_features::spawn_detached_program(
+                            Path::new("xdg-open"),
+                            &[s.as_str()],
+                        );
+                    }
                 }
             }
             return None;
@@ -2056,19 +2261,7 @@ impl ShellGuiState {
         if let Some(target) = resolve_index(hit_index(id, "copy-singleline:"), self)
             .filter(|_| id.starts_with("copy-singleline:"))
         {
-            if let Some(entry) = self.clipboard.entries.get(target) {
-                let flattened = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !flattened.is_empty() {
-                    self.enqueue_copy_text(flattened);
-                    self.push_transient_notification(
-                        0x4B5A_0110,
-                        "kaze-shell".to_owned(),
-                        "Clipboard".to_owned(),
-                        "Copied as single line".to_owned(),
-                        Duration::from_secs(3),
-                    );
-                }
-            }
+            self.copy_clipboard_singleline(target);
             return None;
         }
         if id == "clear-cancel" {
@@ -2083,7 +2276,6 @@ impl ShellGuiState {
             let action = self.clipboard.clear();
             let keep = self.clipboard.entries.len();
             self.clipboard_meta.truncate(keep);
-            self.save_persisted_clipboard();
             self.dirty = true;
             return Some(action);
         }
@@ -2094,7 +2286,6 @@ impl ShellGuiState {
             self.clipboard.entries.clear();
             self.clipboard_meta.clear();
             self.clipboard.selected = 0;
-            self.save_persisted_clipboard();
             self.dirty = true;
             return Some(ClipboardAction::Clear);
         }
@@ -2103,16 +2294,16 @@ impl ShellGuiState {
             self.dirty = true;
             return None;
         }
-        if let Some(target) = hit_index(id, "delete-confirm:") {
+        if id.starts_with("delete-confirm:") {
+            let target = resolve_index(hit_index(id, "delete-confirm:"), self);
             self.clipboard_confirm_delete = None;
-            if target < self.clipboard.entries.len() {
+            if let Some(target) = target.filter(|&t| t < self.clipboard.entries.len()) {
                 self.clipboard.entries.remove(target);
                 if target < self.clipboard_meta.len() {
                     self.clipboard_meta.remove(target);
                 }
                 self.pending_clipboard_ops
                     .push(PendingClipboardOp::Delete(target));
-                self.save_persisted_clipboard();
                 self.clipboard.selected = self
                     .clipboard
                     .selected
@@ -2129,10 +2320,12 @@ impl ShellGuiState {
         if id == "delete" || id.starts_with("delete:") {
             let target = resolve_index(hit_index(id, "delete:"), self)?;
             if target < self.clipboard.entries.len() {
-                if id == "delete" {
+                let is_pinned = self.clipboard.entries.get(target).is_some_and(|e| e.pinned);
+                if id == "delete" || is_pinned {
                     self.clipboard_confirm_delete = Some(target);
                     self.clipboard_confirm_clear = false;
                     self.dirty = true;
+                    self.mark_panel_dirty();
                     return None;
                 }
                 self.clipboard.entries.remove(target);
@@ -2141,7 +2334,6 @@ impl ShellGuiState {
                 }
                 self.pending_clipboard_ops
                     .push(PendingClipboardOp::Delete(target));
-                self.save_persisted_clipboard();
                 self.clipboard.selected = self
                     .clipboard
                     .selected
@@ -2152,32 +2344,7 @@ impl ShellGuiState {
         }
         if id == "pin" || id.starts_with("pin:") {
             let target = resolve_index(hit_index(id, "pin:"), self)?;
-            if let Some(entry) = self.clipboard.entries.get_mut(target) {
-                entry.pinned = !entry.pinned;
-                let new_pinned = entry.pinned;
-                let dest = if new_pinned {
-                    0
-                } else {
-                    self.clipboard.entries.iter().filter(|e| e.pinned).count()
-                };
-                if target != dest && dest <= self.clipboard.entries.len() {
-                    let moved_entry = self.clipboard.entries.remove(target);
-                    let insert_at = dest;
-                    self.clipboard.entries.insert(insert_at, moved_entry);
-                    if target < self.clipboard_meta.len() {
-                        let moved_meta = self.clipboard_meta.remove(target);
-                        let meta_at = insert_at.min(self.clipboard_meta.len());
-                        self.clipboard_meta.insert(meta_at, moved_meta);
-                    }
-                    self.clipboard.selected = insert_at;
-                }
-                self.pending_clipboard_ops
-                    .push(PendingClipboardOp::TogglePin(target));
-                self.save_persisted_clipboard();
-                self.dirty = true;
-                return Some(ClipboardAction::Pin(target));
-            }
-            return None;
+            return self.toggle_pin_clipboard_entry(target);
         }
         match id {
             "clear" => {
@@ -2191,7 +2358,6 @@ impl ShellGuiState {
                         .push(PendingClipboardOp::ClearUnpinned);
                     let action = self.clipboard.clear();
                     self.clipboard_meta.truncate(self.clipboard.entries.len());
-                    self.save_persisted_clipboard();
                     Some(action)
                 }
             }

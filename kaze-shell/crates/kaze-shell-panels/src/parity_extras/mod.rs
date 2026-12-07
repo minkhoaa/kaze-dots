@@ -8,7 +8,7 @@ mod theme_hub;
 mod vm_hub;
 mod wallpaper;
 
-pub use clipboard::{render_clipboard_parity, ClipboardEntry, ClipboardState};
+pub use clipboard::{render_clipboard_parity, ClipboardEntry, ClipboardFilter, ClipboardState};
 pub use keybinds::{
     keybinds_content_extent, keybinds_filtered_indices, keybinds_groups, render_keybinds_parity,
     KeybindItem, KeybindsState,

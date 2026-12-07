@@ -14,7 +14,32 @@ impl ShellGuiState {
     }
 
     pub(super) fn clipboard_indices(&self) -> Vec<usize> {
-        self.clipboard.search(&self.clipboard_query)
+        self.clipboard
+            .search(&self.clipboard_query)
+            .into_iter()
+            .filter(|&idx| match self.clipboard_filter {
+                extras::ClipboardFilter::All => true,
+                extras::ClipboardFilter::Pinned => {
+                    self.clipboard.entries.get(idx).is_some_and(|e| e.pinned)
+                }
+                extras::ClipboardFilter::Images => self
+                    .clipboard_meta
+                    .get(idx)
+                    .is_some_and(|m| m.mime.starts_with("image/")),
+                extras::ClipboardFilter::Links => {
+                    let is_img = self
+                        .clipboard_meta
+                        .get(idx)
+                        .is_some_and(|m| m.mime.starts_with("image/"));
+                    !is_img
+                        && self.clipboard.entries.get(idx).is_some_and(|e| {
+                            let trimmed = e.text.trim();
+                            (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                                && !trimmed.chars().any(char::is_whitespace)
+                        })
+                }
+            })
+            .collect()
     }
 
     fn control_center_unavailable_tabs(&self) -> Vec<ControlCenterTab> {
@@ -1534,6 +1559,7 @@ impl ShellGuiState {
                     &extras::ClipboardState {
                         entries: &entries,
                         query: &display_clip_query,
+                        active_filter: self.clipboard_filter,
                         input: Some(&clip_input),
                         cursor: Some(cursor_chars),
                         now_ms,

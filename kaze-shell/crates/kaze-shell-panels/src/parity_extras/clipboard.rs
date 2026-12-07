@@ -29,10 +29,67 @@ impl ClipboardEntry<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClipboardFilter {
+    #[default]
+    All,
+    Pinned,
+    Images,
+    Links,
+}
+
+impl ClipboardFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Pinned, Self::Images, Self::Links];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Pinned => "pinned",
+            Self::Images => "images",
+            Self::Links => "links",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "pinned" => Some(Self::Pinned),
+            "images" => Some(Self::Images),
+            "links" => Some(Self::Links),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Pinned => "Pinned",
+            Self::Images => "Images",
+            Self::Links => "Links",
+        }
+    }
+
+    pub fn cycle(self, forward: bool) -> Self {
+        match (self, forward) {
+            (Self::All, true) | (Self::Images, false) => Self::Pinned,
+            (Self::Pinned, true) | (Self::Links, false) => Self::Images,
+            (Self::Images, true) | (Self::All, false) => Self::Links,
+            (Self::Links, true) | (Self::Pinned, false) => Self::All,
+        }
+    }
+}
+
+fn is_link_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && !trimmed.chars().any(char::is_whitespace)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ClipboardState<'a> {
     pub entries: &'a [ClipboardEntry<'a>],
     pub query: &'a str,
+    pub active_filter: ClipboardFilter,
     pub input: Option<&'a TextInput>,
     pub cursor: Option<usize>,
     pub now_ms: u64,
@@ -131,12 +188,44 @@ pub fn render_clipboard_parity(
                 state.input,
                 state.query,
                 state.cursor,
-                "Filter clipboard\u{2026}",
+                "Filter clipboard...",
                 true,
                 true,
                 state.now_ms,
             );
             let mut list_top = bottom(search) + gap;
+            let chip_h = px(24.0);
+            let chip_gap = px(4.0);
+            let chip_w = ((sidebar.width - chip_gap * (ClipboardFilter::ALL.len() as f32 - 1.0))
+                / ClipboardFilter::ALL.len() as f32)
+                .max(1.0);
+            for (idx, filt) in ClipboardFilter::ALL.into_iter().enumerate() {
+                let chip_id = format!("clip-filter:{}", filt.id());
+                let active = state.active_filter == filt;
+                draw.button(
+                    canvas,
+                    Button {
+                        font_size: Some(px(Style::FONT_SIZE_MINI)),
+                        padding_x: Some(px(Style::SPACE_XS)),
+                        ..Button::new(
+                            &chip_id,
+                            filt.label(),
+                            if active {
+                                ButtonVariant::TabActive
+                            } else {
+                                ButtonVariant::Tonal
+                            },
+                        )
+                    },
+                    rect(
+                        sidebar.x + idx as f32 * (chip_w + chip_gap),
+                        list_top,
+                        chip_w,
+                        chip_h,
+                    ),
+                );
+            }
+            list_top += chip_h + gap;
             if state.paused {
                 let banner_h = px(Style::CONTROL_HEIGHT_SM);
                 let banner = rect(sidebar.x, list_top, sidebar.width, banner_h);
@@ -256,9 +345,16 @@ pub fn render_clipboard_parity(
                 .iter()
                 .enumerate()
                 .filter_map(|(i, entry)| {
-                    (filter.is_empty()
-                        || entry.name().to_lowercase().contains(&filter)
-                        || entry.text.to_lowercase().contains(&filter))
+                    let kind_ok = match state.active_filter {
+                        ClipboardFilter::All => true,
+                        ClipboardFilter::Pinned => entry.pinned,
+                        ClipboardFilter::Images => entry.image_mime(),
+                        ClipboardFilter::Links => !entry.image_mime() && is_link_text(entry.text),
+                    };
+                    (kind_ok
+                        && (filter.is_empty()
+                            || entry.name().to_lowercase().contains(&filter)
+                            || entry.text.to_lowercase().contains(&filter)))
                     .then_some(i)
                 })
                 .collect();
@@ -302,10 +398,13 @@ pub fn render_clipboard_parity(
                                 canvas,
                                 draw,
                                 row,
-                                i,
+                                HistoryRowMeta {
+                                    index: i,
+                                    pos,
+                                    selected: selected == Some(i),
+                                    row_backgrounds: state.row_backgrounds,
+                                },
                                 &state.entries[i],
-                                selected == Some(i),
-                                state.row_backgrounds,
                             );
                         }
                     },
@@ -465,16 +564,28 @@ pub fn render_clipboard_parity(
     )
 }
 
+#[derive(Clone, Copy)]
+struct HistoryRowMeta {
+    index: usize,
+    pos: usize,
+    selected: bool,
+    row_backgrounds: bool,
+}
+
 fn history_row(
     canvas: &mut ControlCanvas<'_>,
     draw: Draw<'_>,
     row: Rect,
-    index: usize,
+    row_meta: HistoryRowMeta,
     entry: &ClipboardEntry<'_>,
-    selected: bool,
-    row_backgrounds: bool,
 ) {
     use ColorRole::*;
+    let HistoryRowMeta {
+        index,
+        pos,
+        selected,
+        row_backgrounds,
+    } = row_meta;
     let id = format!("entry:{index}");
     let control = draw.input.control(&id);
     let base = if selected {
@@ -531,8 +642,21 @@ fn history_row(
     }
     let pad = draw.px(Style::SPACE_SM);
     let pin = draw.px(16.0);
+    let shortcut_text = (pos < 9).then(|| format!("^{}", pos + 1));
+    let shortcut_w = shortcut_text.as_deref().map_or(0.0, |txt| {
+        draw.label(canvas, txt, Style::FONT_SIZE_MINI, 500, OnSurfaceVariant)
+            .measure(canvas, None)
+            .width
+            + draw.px(4.0)
+    });
     let x = right(thumb) + draw.px(Style::SPACE_MD);
-    let width = right(row) - x - pad - if entry.pinned { pin + pad } else { 0.0 };
+    let trailing = (if entry.pinned { pin + pad * 0.5 } else { 0.0 })
+        + (if shortcut_w > 0.0 {
+            shortcut_w + pad * 0.5
+        } else {
+            0.0
+        });
+    let width = (right(row) - x - pad - trailing).max(1.0);
     let role = base.map_or(OnSurface, |(_, color)| color);
     let meta_role = base.map_or(OnSurfaceVariant, |(_, color)| color);
     let title = Label {
@@ -557,9 +681,22 @@ fn history_row(
     let h = (row.height - 2.0 * draw.px(Style::SPACE_XS)) * 0.5;
     title.draw(canvas, rect(x, top, width, h));
     meta.draw(canvas, rect(x, top + h, width, h));
+    let mut tx = right(row) - pad;
+    if let Some(ref txt) = shortcut_text {
+        tx -= shortcut_w;
+        let mut hint = draw.label(canvas, txt, Style::FONT_SIZE_MINI, 500, meta_role);
+        hint.color = Some(if selected {
+            canvas.color(OnPrimary).multiply_alpha(0.72)
+        } else {
+            canvas.color(OnSurfaceVariant).multiply_alpha(0.65)
+        });
+        centered(hint).draw(canvas, rect(tx, row.y, shortcut_w, row.height));
+        tx -= pad * 0.5;
+    }
     if entry.pinned {
+        tx -= pin;
         canvas.glyph(
-            rect(right(row) - pad - pin, row.y, pin, row.height),
+            rect(tx, row.y, pin, row.height),
             "pin",
             pin,
             canvas.color(meta_role),
@@ -651,4 +788,72 @@ fn paint_preview(
         canvas.hit("preview", view, ControlState::default());
         label.draw(canvas, rect(view.x, view.y - y, view.width, h));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_filter_chips_and_shortcut_hints_render_without_overlap() {
+        let palette = Palette::dark_default();
+        let style = ExtraStyle::default();
+        let entries = [
+            ClipboardEntry {
+                mime: "text/plain",
+                text: "https://example.com",
+                pinned: true,
+                ..ClipboardEntry::default()
+            },
+            ClipboardEntry {
+                mime: "text/plain",
+                text: "hello world",
+                pinned: false,
+                ..ClipboardEntry::default()
+            },
+        ];
+        let (scene, hits) = render_clipboard_parity(
+            &palette,
+            &style,
+            &ClipboardState {
+                entries: &entries,
+                active_filter: ClipboardFilter::All,
+                selected: Some(0),
+                ..ClipboardState::default()
+            },
+        );
+        let chip_ids = [
+            "clip-filter:all",
+            "clip-filter:pinned",
+            "clip-filter:images",
+            "clip-filter:links",
+        ];
+        let mut chip_rects = Vec::new();
+        for id in chip_ids {
+            let hit = hits
+                .iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("missing chip hit {id}"));
+            assert!(hit.rect.x >= 0.0 && hit.rect.y >= 0.0);
+            assert!(hit.rect.x + hit.rect.width <= scene.width as f32 + 0.5);
+            assert!(hit.rect.y + hit.rect.height <= scene.height as f32 + 0.5);
+            chip_rects.push(hit.rect);
+        }
+        for i in 0..chip_rects.len() {
+            for j in (i + 1)..chip_rects.len() {
+                let a = chip_rects[i];
+                let b = chip_rects[j];
+                let ox = a.x < b.x + b.width - 0.1 && a.x + a.width > b.x + 0.1;
+                let oy = a.y < b.y + b.height - 0.1 && a.y + a.height > b.y + 0.1;
+                assert!(!(ox && oy), "filter chip overlap between {i} and {j}");
+            }
+        }
+        let ops = &scene.paint_scene.as_ref().expect("paint scene").ops;
+        assert!(ops.iter().any(|op| {
+            matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "^1")
+        }));
+        assert!(ops.iter().any(|op| {
+            matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "^2")
+        }));
+    }
 }

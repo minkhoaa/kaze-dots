@@ -2078,3 +2078,223 @@ fn keybinds_row_click_enter_and_ctrl_c_copy_respecting_clipboard_pause() {
     ));
     assert_eq!(state.clipboard.entries.len(), hist_len);
 }
+
+#[test]
+fn clipboard_delete_confirm_under_filter_removes_exact_filtered_entry() {
+    let mut state = ShellGuiState::new();
+    state.clipboard.entries = vec![
+        ClipboardEntry {
+            text: "pinned-top".into(),
+            pinned: true,
+        },
+        ClipboardEntry {
+            text: "alpha".into(),
+            pinned: false,
+        },
+        ClipboardEntry {
+            text: "beta-match".into(),
+            pinned: false,
+        },
+    ];
+    state.clipboard_meta = vec![
+        ClipboardItemMeta::default(),
+        ClipboardItemMeta::default(),
+        ClipboardItemMeta::default(),
+    ];
+    state.clipboard_query = "beta".to_owned();
+    assert_eq!(state.clipboard_indices(), vec![2]);
+
+    state.clipboard_confirm_delete = Some(2);
+    assert!(matches!(
+        state.parity_clipboard_action("delete-confirm:0"),
+        Some(ClipboardAction::Delete(2))
+    ));
+    let remaining: Vec<&str> = state
+        .clipboard
+        .entries
+        .iter()
+        .map(|e| e.text.as_str())
+        .collect();
+    assert_eq!(remaining, vec!["pinned-top", "alpha"]);
+    assert_eq!(state.clipboard_meta.len(), 2);
+}
+
+#[test]
+fn clipboard_filter_chips_tab_cycle_and_layered_escape() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.clipboard.entries = vec![
+        ClipboardEntry {
+            text: "pinned note".into(),
+            pinned: true,
+        },
+        ClipboardEntry {
+            text: "image-bytes".into(),
+            pinned: false,
+        },
+        ClipboardEntry {
+            text: "https://kaze.dev/docs".into(),
+            pinned: false,
+        },
+    ];
+    state.clipboard_meta = vec![
+        ClipboardItemMeta {
+            mime: "text/plain".into(),
+            ..ClipboardItemMeta::default()
+        },
+        ClipboardItemMeta {
+            mime: "image/png".into(),
+            ..ClipboardItemMeta::default()
+        },
+        ClipboardItemMeta {
+            mime: "text/plain".into(),
+            ..ClipboardItemMeta::default()
+        },
+    ];
+    state.open_panel_and_sync(PanelId::Clipboard);
+    let panel = state
+        .render_parity_panel(&PanelId::Clipboard, 1920, 1080)
+        .expect("clipboard renders");
+    state.rendered_panel = Some(PanelId::Clipboard);
+    state.last_panel_hits = panel.hits;
+
+    assert_eq!(state.clipboard_indices(), vec![0, 1, 2]);
+    assert!(state
+        .parity_clipboard_action("clip-filter:pinned")
+        .is_none());
+    assert_eq!(state.clipboard_indices(), vec![0]);
+    assert!(state
+        .parity_clipboard_action("clip-filter:images")
+        .is_none());
+    assert_eq!(state.clipboard_indices(), vec![1]);
+    assert!(state.parity_clipboard_action("clip-filter:links").is_none());
+    assert_eq!(state.clipboard_indices(), vec![2]);
+
+    let tab = InputEvent::KeyPress {
+        key: "Tab".into(),
+        modifiers: Modifiers::default(),
+    };
+    let shift_tab = InputEvent::KeyPress {
+        key: "Tab".into(),
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+    };
+    assert!(state.handle_input("kaze-panel", tab.clone()));
+    assert_eq!(state.clipboard_filter, extras::ClipboardFilter::All);
+    assert!(state.handle_input("kaze-panel", tab));
+    assert_eq!(state.clipboard_filter, extras::ClipboardFilter::Pinned);
+    assert!(state.handle_input("kaze-panel", shift_tab));
+    assert_eq!(state.clipboard_filter, extras::ClipboardFilter::All);
+
+    state.clipboard_filter = extras::ClipboardFilter::Links;
+    state.clipboard_query = "kaze".to_owned();
+    state.clipboard_confirm_clear = true;
+
+    let esc = InputEvent::KeyPress {
+        key: "Escape".into(),
+        modifiers: Modifiers::default(),
+    };
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(!state.clipboard_confirm_clear);
+    assert_eq!(state.clipboard_query, "kaze");
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.clipboard_query.is_empty());
+    assert_eq!(state.clipboard_filter, extras::ClipboardFilter::Links);
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert_eq!(state.clipboard_filter, extras::ClipboardFilter::All);
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc));
+    assert!(state.panel_manager.active().is_none());
+}
+
+#[test]
+fn clipboard_ctrl_digit_ctrl_p_and_pinned_delete_confirmation() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.clipboard.entries = vec![
+        ClipboardEntry {
+            text: "first".into(),
+            pinned: false,
+        },
+        ClipboardEntry {
+            text: "second".into(),
+            pinned: false,
+        },
+    ];
+    state.clipboard_meta = vec![
+        ClipboardItemMeta {
+            mime: "text/plain".into(),
+            metadata: "m1".into(),
+            ..ClipboardItemMeta::default()
+        },
+        ClipboardItemMeta {
+            mime: "text/plain".into(),
+            metadata: "m2".into(),
+            ..ClipboardItemMeta::default()
+        },
+    ];
+    state.open_panel_and_sync(PanelId::Clipboard);
+    let panel = state
+        .render_parity_panel(&PanelId::Clipboard, 1920, 1080)
+        .expect("clipboard renders");
+    state.rendered_panel = Some(PanelId::Clipboard);
+    state.last_panel_hits = panel.hits;
+    state.clipboard.selected = 1;
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "p".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert_eq!(state.clipboard.entries[0].text, "second");
+    assert!(state.clipboard.entries[0].pinned);
+    assert_eq!(state.clipboard_meta[0].metadata, "m2");
+
+    state.clipboard_confirm_delete = None;
+    assert!(state.parity_clipboard_action("delete:0").is_none());
+    assert_eq!(state.clipboard_confirm_delete, Some(0));
+    assert_eq!(state.clipboard.entries.len(), 2);
+
+    state.clipboard_confirm_delete = None;
+    state.clipboard.selected = 0;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Delete".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.clipboard_confirm_delete, Some(0));
+    assert_eq!(state.clipboard.entries.len(), 2);
+
+    state.pending_clipboard_ops.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "2".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert!(matches!(
+        state.pending_clipboard_ops.last(),
+        Some(PendingClipboardOp::CopyIndex(1) | PendingClipboardOp::CopyIndexAndPaste(1))
+    ));
+    assert!(state.panel_manager.active().is_none());
+}

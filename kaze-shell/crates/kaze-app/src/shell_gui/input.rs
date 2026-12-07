@@ -1121,6 +1121,36 @@ impl ShellGuiState {
                             return true;
                         }
                     }
+                    if matches!(self.panel_manager.active(), Some(PanelId::Clipboard)) {
+                        if self.clipboard_confirm_clear || self.clipboard_confirm_delete.is_some() {
+                            self.clipboard_confirm_clear = false;
+                            self.clipboard_confirm_delete = None;
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if !self.clipboard_query.is_empty() {
+                            self.clipboard_query.clear();
+                            self.clipboard_preedit.clear();
+                            self.clipboard_editor.reset();
+                            self.clipboard_cursor = 0;
+                            self.clipboard_scroll = 0.0;
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if self.clipboard_filter != extras::ClipboardFilter::All {
+                            self.clipboard_filter = extras::ClipboardFilter::All;
+                            self.clipboard_scroll = 0.0;
+                            self.clipboard_preview_scroll = 0.0;
+                            if let Some(&first) = self.clipboard_indices().first() {
+                                self.clipboard.selected = first;
+                            }
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                    }
                 }
                 if self.panel_manager.dispatch(&event) {
                     if self.dmenu_active {

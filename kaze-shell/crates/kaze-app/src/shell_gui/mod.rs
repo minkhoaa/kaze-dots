@@ -408,36 +408,6 @@ fn expand_safe_local_clipboard_path(raw: &str) -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-fn hex_encode_bytes(data: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(data.len() * 2);
-    for &b in data {
-        out.push(HEX[usize::from(b >> 4)] as char);
-        out.push(HEX[usize::from(b & 0xf)] as char);
-    }
-    out
-}
-
-fn hex_decode_bytes(hex: &str) -> Option<Vec<u8>> {
-    let bytes = hex.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let val = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.as_chunks::<2>().0 {
-        out.push((val(chunk[0])? << 4) | val(chunk[1])?);
-    }
-    Some(out)
-}
-
 type EyedropperOverlayState = (
     kaze_capture::ColorPickerOverlay,
     Vec<(String, u64, u32, u32)>,
@@ -460,16 +430,6 @@ struct ClipboardItemMeta {
     mime: String,
     metadata: String,
     image_bytes: Option<Arc<[u8]>>,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct PersistedClipboardItem {
-    text: String,
-    pinned: bool,
-    #[serde(default)]
-    mime: String,
-    #[serde(default)]
-    image_hex: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -617,6 +577,7 @@ pub struct ShellGuiState {
     settings_advanced: Option<bool>,
     settings_overridden_only: bool,
     clipboard_query: String,
+    clipboard_filter: extras::ClipboardFilter,
     clipboard_scroll: f32,
     session_pending_entry: Option<usize>,
     toast_dismiss: HashMap<String, (u32, Rect)>,
@@ -1158,6 +1119,7 @@ impl ShellGuiState {
             settings_advanced: None,
             settings_overridden_only: false,
             clipboard_query: String::new(),
+            clipboard_filter: extras::ClipboardFilter::All,
             clipboard_scroll: 0.0,
             session_pending_entry: None,
             toast_dismiss: HashMap::new(),
@@ -1540,7 +1502,6 @@ impl ShellGuiState {
             lockscreen_widgets_editing: false,
             focus_grab_transition_grace_until: None,
         };
-        state.load_persisted_clipboard();
         state.sync_desktop_widgets_from_config();
         state.refresh_live_data();
         state
@@ -2520,88 +2481,6 @@ impl ShellGuiState {
         }
     }
 
-    fn load_persisted_clipboard(&mut self) {
-        let Some(path) = clipboard_store_path() else {
-            return;
-        };
-        let Ok(raw) = fs::read_to_string(path) else {
-            return;
-        };
-        if let Ok(items) = serde_json::from_str::<Vec<PersistedClipboardItem>>(&raw) {
-            let mut entries = Vec::with_capacity(items.len());
-            let mut meta = Vec::with_capacity(items.len());
-            for item in items {
-                let image_bytes = item
-                    .image_hex
-                    .as_deref()
-                    .and_then(hex_decode_bytes)
-                    .map(Arc::<[u8]>::from);
-                let metadata = if let Some(ref b) = image_bytes {
-                    format!("{} bytes", b.len())
-                } else {
-                    format!("{} chars", item.text.len())
-                };
-                entries.push(ClipboardEntry {
-                    text: item.text,
-                    pinned: item.pinned,
-                });
-                meta.push(ClipboardItemMeta {
-                    mime: if item.mime.is_empty() {
-                        "text/plain".to_owned()
-                    } else {
-                        item.mime
-                    },
-                    metadata,
-                    image_bytes,
-                });
-            }
-            self.clipboard.entries = entries;
-            self.clipboard_meta = meta;
-        }
-    }
-
-    fn save_persisted_clipboard(&self) {
-        if self.live_mode {
-            return;
-        }
-        let Some(path) = clipboard_store_path() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let max_entries = usize::try_from(
-            self.settings
-                .config
-                .shell
-                .clipboard_history_max_entries
-                .max(1),
-        )
-        .unwrap_or(100);
-        let items: Vec<PersistedClipboardItem> = self
-            .clipboard
-            .entries
-            .iter()
-            .enumerate()
-            .take(max_entries)
-            .map(|(i, entry)| {
-                let meta = self.clipboard_meta.get(i);
-                PersistedClipboardItem {
-                    text: entry.text.clone(),
-                    pinned: entry.pinned,
-                    mime: meta.map_or_else(|| "text/plain".to_owned(), |m| m.mime.clone()),
-                    image_hex: meta
-                        .and_then(|m| m.image_bytes.as_deref())
-                        .filter(|b| b.len() <= 4 * 1024 * 1024)
-                        .map(hex_encode_bytes),
-                }
-            })
-            .collect();
-        if let Ok(json) = serde_json::to_string(&items) {
-            let _ = fs::write(path, json);
-        }
-    }
-
     fn prune_notification_history(&mut self) {
         let retention_hours = self.settings.config.notification.history_retention_hours;
         if retention_hours > 0 {
@@ -3483,7 +3362,6 @@ impl ShellGuiState {
             .min(self.clipboard.entries.len().saturating_sub(1));
         self.clipboard_tex_cache.clear();
         self.clipboard_tex_order.clear();
-        self.save_persisted_clipboard();
         if self.panel_manager.active() == Some(&PanelId::Clipboard) {
             self.mark_panel_dirty();
         } else {
@@ -4588,6 +4466,7 @@ impl ShellGuiState {
         }
         if prev == Some(&PanelId::Clipboard) && curr != Some(PanelId::Clipboard) {
             self.clipboard_query.clear();
+            self.clipboard_filter = extras::ClipboardFilter::All;
             self.clipboard_preedit.clear();
             self.clipboard_editor.reset();
             self.clipboard_scroll = 0.0;
@@ -6922,15 +6801,6 @@ fn min_brightness_percent(cfg: &kaze_config::config_types::BrightnessConfig) -> 
         raw.round().clamp(1.0, 100.0) as u8
     };
     pct.clamp(1, 100)
-}
-
-fn clipboard_store_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("kaze-shell/clipboard.json"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| PathBuf::from(home).join(".local/state/kaze-shell/clipboard.json"))
 }
 
 fn notification_history_store_path() -> Option<PathBuf> {
