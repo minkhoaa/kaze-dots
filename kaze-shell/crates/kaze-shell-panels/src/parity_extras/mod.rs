@@ -9,7 +9,10 @@ mod vm_hub;
 mod wallpaper;
 
 pub use clipboard::{render_clipboard_parity, ClipboardEntry, ClipboardState};
-pub use keybinds::{render_keybinds_parity, KeybindItem, KeybindsState};
+pub use keybinds::{
+    keybinds_content_extent, keybinds_filtered_indices, keybinds_groups, render_keybinds_parity,
+    KeybindItem, KeybindsState,
+};
 pub use osd_toast_cal_switcher::{
     render_calendar_parity, render_osd_parity, render_osd_parity_configured,
     render_switcher_parity, render_toast_parity, CalendarEvent, CalendarState, LockKey, OsdConfig,

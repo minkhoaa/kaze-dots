@@ -939,6 +939,9 @@ pub struct ShellGuiState {
     theme_hub_palettes: Vec<(String, String, String, [[f32; 3]; 6])>,
     keybinds_items: Vec<(String, String, String)>,
     keybinds_input: TextInput,
+    keybinds_group: Option<String>,
+    keybinds_selected: Option<usize>,
+    keybinds_status: String,
     keybinds_scroll: f32,
     vm_running_count: u32,
     vm_status_detail: String,
@@ -1476,6 +1479,9 @@ impl ShellGuiState {
             theme_hub_palettes: Vec::new(),
             keybinds_items: Vec::new(),
             keybinds_input: TextInput::new(""),
+            keybinds_group: None,
+            keybinds_selected: None,
+            keybinds_status: String::new(),
             keybinds_scroll: 0.0,
             vm_running_count: 0,
             vm_status_detail: String::new(),
@@ -3091,6 +3097,7 @@ impl ShellGuiState {
                     return;
                 }
                 self.keybinds_items = items;
+                self.sync_keybinds_selection();
                 self.mark_panel_dirty();
             }
             CaptureJobResult::VmHubLoaded {
@@ -3173,6 +3180,7 @@ impl ShellGuiState {
             let items = load_keybinds_items();
             if !items.is_empty() {
                 self.keybinds_items = items;
+                self.sync_keybinds_selection();
             }
             return;
         }
@@ -3357,52 +3365,78 @@ impl ShellGuiState {
         (extent - body_h).max(0.0)
     }
 
+    pub(super) fn keybinds_as_items(&self) -> Vec<extras::KeybindItem<'_>> {
+        self.keybinds_items
+            .iter()
+            .map(|(group, chord, desc)| extras::KeybindItem {
+                group: group.as_str(),
+                chord: chord.as_str(),
+                desc: desc.as_str(),
+            })
+            .collect()
+    }
+
+    pub(super) fn keybinds_filtered_indices(&self) -> Vec<usize> {
+        let items = self.keybinds_as_items();
+        extras::keybinds_filtered_indices(
+            &items,
+            self.keybinds_input.value(),
+            self.keybinds_group.as_deref(),
+        )
+    }
+
+    pub(super) fn sync_keybinds_selection(&mut self) {
+        let filtered = self.keybinds_filtered_indices();
+        if let Some(sel) = self.keybinds_selected {
+            if filtered.contains(&sel) {
+                return;
+            }
+        }
+        self.keybinds_selected = filtered.first().copied();
+    }
+
+    pub(super) fn copy_keybind_chord(&mut self, orig_idx: usize) {
+        let Some((_, chord, _)) = self.keybinds_items.get(orig_idx).cloned() else {
+            return;
+        };
+        self.keybinds_selected = Some(orig_idx);
+        self.enqueue_copy_text(chord.clone());
+        if !self.clipboard_paused
+            && self
+                .clipboard
+                .entries
+                .first()
+                .is_none_or(|top| top.text != chord)
+        {
+            self.clipboard.entries.insert(
+                0,
+                ClipboardEntry {
+                    text: chord.clone(),
+                    pinned: false,
+                },
+            );
+        }
+        self.keybinds_status = format!("Copied: {chord}");
+        self.push_transient_notification(
+            0x4B5A_0114,
+            "Kaze Keybinds".to_owned(),
+            "Shortcut copied".to_owned(),
+            chord,
+            Duration::from_secs(3),
+        );
+        self.dirty = true;
+        self.mark_panel_dirty();
+    }
+
     fn keybinds_max_scroll(&self) -> f32 {
         let scale = self.settings.config.accessibility.ui_scale.max(1.0);
-        let px = |n: f32| n * scale;
-        let panel_h = px(620.0).min(640.0);
-        let pad = px(14.0);
-        let gap = px(8.0);
-        let toolbar = px(32.0);
-        let search_h = px(38.0);
-        let footer_h = px(20.0);
-        let body_h =
-            (panel_h - 2.0 * pad - toolbar - gap - search_h - gap - footer_h - px(6.0)).max(1.0);
-        let needle = self.keybinds_input.value().trim().to_ascii_lowercase();
-        let mut groups: Vec<(&str, usize)> = Vec::new();
-        for (group, chord, desc) in &self.keybinds_items {
-            if !needle.is_empty()
-                && !group.to_ascii_lowercase().contains(&needle)
-                && !chord.to_ascii_lowercase().contains(&needle)
-                && !desc.to_ascii_lowercase().contains(&needle)
-            {
-                continue;
-            }
-            if let Some((_, count)) = groups.iter_mut().find(|(g, _)| *g == group.as_str()) {
-                *count += 1;
-            } else {
-                groups.push((group.as_str(), 1));
-            }
-        }
-        if groups.is_empty() {
-            return 0.0;
-        }
-        let col_gap = px(12.0);
-        let card_pad = px(10.0);
-        let head_h = px(22.0);
-        let row_h = px(26.0);
-        let row_gap = px(4.0);
-        let mut col_heights = [0.0_f32; 2];
-        for (_, count) in groups {
-            let h = 2.0 * card_pad
-                + head_h
-                + px(6.0)
-                + count as f32 * row_h
-                + count.saturating_sub(1) as f32 * row_gap;
-            let col = usize::from(col_heights[1] < col_heights[0]);
-            col_heights[col] += h + col_gap;
-        }
-        let extent = (col_heights[0].max(col_heights[1]) - col_gap).max(0.0);
+        let items = self.keybinds_as_items();
+        let (extent, body_h) = extras::keybinds_content_extent(
+            &items,
+            self.keybinds_input.value(),
+            self.keybinds_group.as_deref(),
+            scale,
+        );
         (extent - body_h).max(0.0)
     }
 
@@ -4598,6 +4632,9 @@ impl ShellGuiState {
             self.keybinds_scroll = 0.0;
             self.keybinds_input.set_value("");
             self.keybinds_input.set_preedit("");
+            self.keybinds_group = None;
+            self.keybinds_selected = None;
+            self.keybinds_status.clear();
             self.keybinds_items.clear();
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "vm")
@@ -5945,6 +5982,9 @@ impl ShellGuiState {
                     self.keybinds_scroll = 0.0;
                     self.keybinds_input.set_value("");
                     self.keybinds_input.set_preedit("");
+                    self.keybinds_group = None;
+                    self.keybinds_selected = None;
+                    self.keybinds_status.clear();
                     self.populate_keybinds();
                 }
                 PanelId::Custom(name) if name == "vm" => {

@@ -2197,6 +2197,9 @@ impl ShellGuiState {
                     &extras::KeybindsState {
                         items: &items,
                         query: kb_input.value(),
+                        active_group: self.keybinds_group.as_deref(),
+                        selected_index: self.keybinds_selected,
+                        status_message: &self.keybinds_status,
                         input: Some(&kb_input),
                         cursor: Some(cursor_chars),
                         now_ms,

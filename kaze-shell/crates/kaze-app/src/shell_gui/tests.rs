@@ -1895,3 +1895,186 @@ fn save_png_atomic_unique_writes_distinct_files() {
     assert_eq!(std::fs::read(&p1).expect("read 1"), png);
     assert_eq!(std::fs::read(&p2).expect("read 2"), png);
 }
+
+fn make_test_keybinds_state() -> ShellGuiState {
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::Custom("keybinds".into()));
+    state.keybinds_items = vec![
+        ("Shell".into(), "Super+Space".into(), "Open launcher".into()),
+        (
+            "Window".into(),
+            "Super+Q".into(),
+            "Close active window".into(),
+        ),
+        (
+            "Shell".into(),
+            "Super+Shift+S".into(),
+            "Region screenshot".into(),
+        ),
+    ];
+    state.sync_keybinds_selection();
+    let panel = state
+        .render_parity_panel(&PanelId::Custom("keybinds".into()), 1920, 1080)
+        .expect("keybinds renders");
+    state.rendered_panel = Some(PanelId::Custom("keybinds".into()));
+    state.last_panel_hits = panel.hits;
+    state
+}
+
+#[test]
+fn keybinds_group_filter_tab_cycle_and_layered_escape() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = make_test_keybinds_state();
+    state.click_on_release = false;
+
+    let win_chip = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "kb-group:Window")
+        .expect("window chip")
+        .rect;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: win_chip.x + win_chip.width * 0.5,
+                y: win_chip.y + win_chip.height * 0.5,
+            },
+            button: 0x110,
+        },
+    ));
+    assert_eq!(state.keybinds_group.as_deref(), Some("Window"));
+    assert_eq!(state.keybinds_selected, Some(1));
+
+    let tab = InputEvent::KeyPress {
+        key: "Tab".into(),
+        modifiers: Modifiers::default(),
+    };
+    let shift_tab = InputEvent::KeyPress {
+        key: "Tab".into(),
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+    };
+    assert!(state.handle_input("kaze-panel", tab.clone()));
+    assert_eq!(state.keybinds_group, None);
+    assert!(state.handle_input("kaze-panel", tab));
+    assert_eq!(state.keybinds_group.as_deref(), Some("Shell"));
+    assert!(state.handle_input("kaze-panel", shift_tab));
+    assert_eq!(state.keybinds_group, None);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Tab".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.keybinds_group.as_deref(), Some("Shell"));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::TextInput(TextEvent::Commit("shot".into())),
+    ));
+    assert_eq!(state.keybinds_input.value(), "shot");
+    assert_eq!(state.keybinds_selected, Some(2));
+
+    let esc = InputEvent::KeyPress {
+        key: "Escape".into(),
+        modifiers: Modifiers::default(),
+    };
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.keybinds_input.value().is_empty());
+    assert_eq!(state.keybinds_group.as_deref(), Some("Shell"));
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert_eq!(state.keybinds_group, None);
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc));
+    assert!(state.panel_manager.active().is_none());
+}
+
+#[test]
+fn keybinds_row_click_enter_and_ctrl_c_copy_respecting_clipboard_pause() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = make_test_keybinds_state();
+    state.click_on_release = false;
+    assert_eq!(state.keybinds_selected, Some(0));
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Down".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.keybinds_selected, Some(2));
+
+    state.clipboard_paused = false;
+    state.pending_clipboard_ops.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Return".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.keybinds_status, "Copied: Super+Shift+S");
+    assert!(matches!(
+        state.pending_clipboard_ops.last(),
+        Some(PendingClipboardOp::CopyText(txt)) if txt == "Super+Shift+S"
+    ));
+    assert_eq!(
+        state.clipboard.entries.first().map(|e| e.text.as_str()),
+        Some("Super+Shift+S")
+    );
+
+    let row_hit = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "kb-item:1")
+        .expect("kb-item:1 hit")
+        .rect;
+    state.clipboard_paused = true;
+    let hist_len = state.clipboard.entries.len();
+    state.pending_clipboard_ops.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point {
+                x: row_hit.x + row_hit.width * 0.5,
+                y: row_hit.y + row_hit.height * 0.5,
+            },
+            button: 0x110,
+        },
+    ));
+    assert_eq!(state.keybinds_selected, Some(1));
+    assert_eq!(state.keybinds_status, "Copied: Super+Q");
+    assert!(matches!(
+        state.pending_clipboard_ops.last(),
+        Some(PendingClipboardOp::CopyText(txt)) if txt == "Super+Q"
+    ));
+    assert_eq!(state.clipboard.entries.len(), hist_len);
+
+    state.pending_clipboard_ops.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "c".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert!(matches!(
+        state.pending_clipboard_ops.last(),
+        Some(PendingClipboardOp::CopyText(txt)) if txt == "Super+Q"
+    ));
+    assert_eq!(state.clipboard.entries.len(), hist_len);
+}

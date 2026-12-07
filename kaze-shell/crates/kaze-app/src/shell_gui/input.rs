@@ -1097,6 +1097,30 @@ impl ShellGuiState {
                         self.annotation_preview = None;
                         self.annotation_preview_dirty = false;
                     }
+                    if matches!(
+                        self.panel_manager.active(),
+                        Some(PanelId::Custom(name)) if name == "keybinds"
+                    ) {
+                        if !self.keybinds_input.value().is_empty() {
+                            self.keybinds_input.set_value("");
+                            self.keybinds_input.set_preedit("");
+                            self.keybinds_scroll = 0.0;
+                            self.keybinds_status.clear();
+                            self.sync_keybinds_selection();
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if self.keybinds_group.is_some() {
+                            self.keybinds_group = None;
+                            self.keybinds_scroll = 0.0;
+                            self.keybinds_status.clear();
+                            self.sync_keybinds_selection();
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                    }
                 }
                 if self.panel_manager.dispatch(&event) {
                     if self.dmenu_active {
@@ -2510,9 +2534,41 @@ impl ShellGuiState {
                                 self.keybinds_input.set_value("");
                                 self.keybinds_input.set_preedit("");
                                 self.keybinds_scroll = 0.0;
+                                self.keybinds_status.clear();
+                                self.sync_keybinds_selection();
                                 self.dirty = true;
                                 self.mark_panel_dirty();
                                 return true;
+                            }
+                            if hit_id == "kb-group:all" {
+                                self.keybinds_group = None;
+                                self.keybinds_scroll = 0.0;
+                                self.keybinds_status.clear();
+                                self.keybinds_selected =
+                                    self.keybinds_filtered_indices().first().copied();
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                            if let Some(group_name) = hit_id.strip_prefix("kb-group:") {
+                                if self.keybinds_group.as_deref() == Some(group_name) {
+                                    self.keybinds_group = None;
+                                } else {
+                                    self.keybinds_group = Some(group_name.to_owned());
+                                }
+                                self.keybinds_scroll = 0.0;
+                                self.keybinds_status.clear();
+                                self.keybinds_selected =
+                                    self.keybinds_filtered_indices().first().copied();
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                            if let Some(idx_str) = hit_id.strip_prefix("kb-item:") {
+                                if let Ok(orig_idx) = idx_str.parse::<usize>() {
+                                    self.copy_keybind_chord(orig_idx);
+                                    return true;
+                                }
                             }
                         }
                         match &event {
@@ -2542,6 +2598,8 @@ impl ShellGuiState {
                                 );
                                 if res.changed || res.handled {
                                     self.keybinds_scroll = 0.0;
+                                    self.keybinds_status.clear();
+                                    self.sync_keybinds_selection();
                                     self.dirty = true;
                                     self.mark_panel_dirty();
                                     return true;
@@ -2560,11 +2618,98 @@ impl ShellGuiState {
                                             self.keybinds_input.set_value("");
                                             self.keybinds_input.set_preedit("");
                                             self.keybinds_scroll = 0.0;
+                                            self.keybinds_status.clear();
+                                            self.sync_keybinds_selection();
+                                        } else if self.keybinds_group.is_some() {
+                                            self.keybinds_group = None;
+                                            self.keybinds_scroll = 0.0;
+                                            self.keybinds_status.clear();
+                                            self.sync_keybinds_selection();
                                         } else {
                                             self.panel_manager.close();
                                         }
                                         self.dirty = true;
                                         self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "Tab" | "ISO_Left_Tab" => {
+                                        let groups: Vec<String> = {
+                                            let items = self.keybinds_as_items();
+                                            extras::keybinds_groups(&items)
+                                                .into_iter()
+                                                .map(str::to_owned)
+                                                .collect()
+                                        };
+                                        if !groups.is_empty() {
+                                            let total = groups.len() + 1;
+                                            let cur = match self.keybinds_group.as_deref() {
+                                                None => 0,
+                                                Some(g) => groups
+                                                    .iter()
+                                                    .position(|cand| cand == g)
+                                                    .map_or(0, |idx| idx + 1),
+                                            };
+                                            let backward = key == "ISO_Left_Tab" || modifiers.shift;
+                                            let next = if backward {
+                                                (cur + total - 1) % total
+                                            } else {
+                                                (cur + 1) % total
+                                            };
+                                            self.keybinds_group = if next == 0 {
+                                                None
+                                            } else {
+                                                groups.get(next - 1).cloned()
+                                            };
+                                            self.keybinds_scroll = 0.0;
+                                            self.keybinds_status.clear();
+                                            self.keybinds_selected =
+                                                self.keybinds_filtered_indices().first().copied();
+                                            self.dirty = true;
+                                            self.mark_panel_dirty();
+                                        }
+                                        return true;
+                                    }
+                                    "Return" | "Enter" | "KP_Enter" => {
+                                        let target = self
+                                            .keybinds_selected
+                                            .filter(|idx| {
+                                                self.keybinds_filtered_indices().contains(idx)
+                                            })
+                                            .or_else(|| {
+                                                self.keybinds_filtered_indices().first().copied()
+                                            });
+                                        if let Some(orig_idx) = target {
+                                            self.copy_keybind_chord(orig_idx);
+                                        }
+                                        return true;
+                                    }
+                                    "c" | "C" if modifiers.control && !modifiers.shift => {
+                                        if self.keybinds_input.selection().is_some() {
+                                            let res = self.keybinds_input.handle_key(
+                                                TextKey::Copy,
+                                                mods,
+                                                now_ms,
+                                            );
+                                            if let Some(clip) = res.clipboard {
+                                                self.enqueue_copy_text(clip);
+                                            }
+                                            self.dirty = true;
+                                            self.mark_panel_dirty();
+                                        } else {
+                                            let target = self
+                                                .keybinds_selected
+                                                .filter(|idx| {
+                                                    self.keybinds_filtered_indices().contains(idx)
+                                                })
+                                                .or_else(|| {
+                                                    self.keybinds_filtered_indices()
+                                                        .first()
+                                                        .copied()
+                                                });
+                                            if let Some(orig_idx) = target {
+                                                self.copy_keybind_chord(orig_idx);
+                                            }
+                                        }
                                         return true;
                                     }
                                     "BackSpace" | "Backspace" => {
@@ -2574,6 +2719,8 @@ impl ShellGuiState {
                                             now_ms,
                                         );
                                         self.keybinds_scroll = 0.0;
+                                        self.keybinds_status.clear();
+                                        self.sync_keybinds_selection();
                                         self.dirty = true;
                                         self.mark_panel_dirty();
                                         return true;
@@ -2585,6 +2732,8 @@ impl ShellGuiState {
                                             now_ms,
                                         );
                                         self.keybinds_scroll = 0.0;
+                                        self.keybinds_status.clear();
+                                        self.sync_keybinds_selection();
                                         self.dirty = true;
                                         self.mark_panel_dirty();
                                         return true;
@@ -2602,14 +2751,29 @@ impl ShellGuiState {
                                         self.mark_panel_dirty();
                                         return true;
                                     }
-                                    "Up" | "ArrowUp" | "Down" | "ArrowDown" | "Page_Up"
-                                    | "Page_Down" => {
-                                        let step = match key.as_str() {
-                                            "Up" | "ArrowUp" => -56.0,
-                                            "Down" | "ArrowDown" => 56.0,
-                                            "Page_Up" => -240.0,
-                                            _ => 240.0,
-                                        };
+                                    "Up" | "ArrowUp" | "Down" | "ArrowDown" => {
+                                        let filtered = self.keybinds_filtered_indices();
+                                        if !filtered.is_empty() {
+                                            let down = matches!(key.as_str(), "Down" | "ArrowDown");
+                                            let next_pos =
+                                                match self.keybinds_selected.and_then(|sel| {
+                                                    filtered.iter().position(|&idx| idx == sel)
+                                                }) {
+                                                    Some(pos) if down => {
+                                                        (pos + 1).min(filtered.len() - 1)
+                                                    }
+                                                    Some(pos) => pos.saturating_sub(1),
+                                                    None => 0,
+                                                };
+                                            self.keybinds_selected = Some(filtered[next_pos]);
+                                            self.keybinds_status.clear();
+                                            self.dirty = true;
+                                            self.mark_panel_dirty();
+                                        }
+                                        return true;
+                                    }
+                                    "Page_Up" | "Page_Down" => {
+                                        let step = if key == "Page_Up" { -240.0 } else { 240.0 };
                                         let max = self.keybinds_max_scroll();
                                         self.keybinds_scroll =
                                             (self.keybinds_scroll + step).clamp(0.0, max);
@@ -2630,6 +2794,8 @@ impl ShellGuiState {
                                     "u" | "U" if modifiers.control => {
                                         self.keybinds_input.set_value("");
                                         self.keybinds_scroll = 0.0;
+                                        self.keybinds_status.clear();
+                                        self.sync_keybinds_selection();
                                         self.dirty = true;
                                         self.mark_panel_dirty();
                                         return true;
