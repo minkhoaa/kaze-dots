@@ -1,10 +1,3 @@
-/*
- * Kaze Omarchy-sharp flat overrides for Thunar & GTK3 surfaces.
- * Uses ONLY kaze-shell's live @define-color variables from kaze-shell.css (0 hardcoded hex).
- * Automatically adapts to every kaze-shell theme and dark/light mode toggle.
- */
-
-/* Flat 0px geometry across Thunar chrome, dialogs, menus, and popovers */
 window.thunar,
 window.thunar *,
 menu,
@@ -23,21 +16,20 @@ window.thunar {
     color: @window_fg_color;
 }
 
-/* Compact flat toolbar and breadcrumb pathbar */
 window.thunar toolbar {
     background-color: @headerbar_bg_color;
     color: @headerbar_fg_color;
-    border-bottom: 1px solid alpha(@window_fg_color, 0.12);
-    padding: 2px 4px;
-    min-height: 28px;
+    border-bottom: 1px solid @borders;
+    padding: 3px 6px;
+    min-height: 30px;
 }
 
 window.thunar toolbar button,
 window.thunar .path-bar button,
 window.thunar .location-bar button {
     border-radius: 0px;
-    padding: 2px 6px;
-    min-height: 22px;
+    padding: 3px 8px;
+    min-height: 24px;
     background-image: none;
     border: 1px solid transparent;
 }
@@ -53,23 +45,24 @@ window.thunar .path-bar button:checked,
 window.thunar .path-bar button.current-dir {
     background-color: alpha(@accent_bg_color, 0.18);
     color: @accent_color;
-    border-color: alpha(@accent_bg_color, 0.45);
+    border-color: alpha(@accent_bg_color, 0.55);
+    font-weight: 600;
 }
 
 window.thunar entry {
     border-radius: 0px;
-    min-height: 24px;
-    padding: 2px 6px;
+    min-height: 26px;
+    padding: 2px 8px;
     background-color: @view_bg_color;
     color: @view_fg_color;
-    border: 1px solid alpha(@window_fg_color, 0.18);
+    border: 1px solid @borders;
 }
 
 window.thunar entry:focus {
     border-color: @accent_bg_color;
+    box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.35);
 }
 
-/* Compact sidebar */
 window.thunar .sidebar,
 window.thunar .shortcuts-pane,
 window.thunar .shortcuts-pane treeview.view,
@@ -78,23 +71,33 @@ window.thunar .sidebar treeview.view {
     color: @sidebar_fg_color;
 }
 
+window.thunar .sidebar treeview.view:hover,
+window.thunar .shortcuts-pane treeview.view:hover {
+    background-color: alpha(@window_fg_color, 0.06);
+}
+
 window.thunar .sidebar treeview.view:selected,
 window.thunar .shortcuts-pane treeview.view:selected {
     background-color: @accent_bg_color;
     color: @accent_fg_color;
+    font-weight: 600;
 }
 
 window.thunar paned > separator {
-    background-color: alpha(@window_fg_color, 0.12);
+    background-color: @borders;
     min-width: 1px;
     min-height: 1px;
 }
 
-/* Dense main list / icon view */
 window.thunar .standard-view .view,
 window.thunar treeview.view {
     background-color: @view_bg_color;
     color: @view_fg_color;
+}
+
+window.thunar .standard-view .view:hover,
+window.thunar treeview.view:hover {
+    background-color: alpha(@window_fg_color, 0.05);
 }
 
 window.thunar .standard-view .view:selected,
@@ -106,57 +109,67 @@ window.thunar iconview:selected {
 
 window.thunar treeview header button {
     background-color: @headerbar_bg_color;
-    color: alpha(@headerbar_fg_color, 0.85);
+    color: alpha(@headerbar_fg_color, 0.80);
     border: none;
-    border-bottom: 1px solid alpha(@window_fg_color, 0.12);
+    border-bottom: 1px solid @borders;
     border-right: 1px solid alpha(@window_fg_color, 0.08);
     border-radius: 0px;
-    padding: 3px 6px;
-    min-height: 22px;
+    padding: 4px 8px;
+    min-height: 24px;
+    font-weight: 600;
 }
 
-/* Tabs */
+window.thunar treeview header button:hover {
+    background-color: alpha(@window_fg_color, 0.06);
+    color: @headerbar_fg_color;
+}
+
 window.thunar notebook > header {
     background-color: @headerbar_bg_color;
-    border-bottom: 1px solid alpha(@window_fg_color, 0.12);
+    border-bottom: 1px solid @borders;
 }
 
 window.thunar notebook > header tab {
     border-radius: 0px;
-    padding: 3px 8px;
-    min-height: 22px;
+    padding: 4px 10px;
+    min-height: 24px;
     border-right: 1px solid alpha(@window_fg_color, 0.08);
+    color: alpha(@headerbar_fg_color, 0.72);
+}
+
+window.thunar notebook > header tab:hover {
+    background-color: alpha(@window_fg_color, 0.05);
+    color: @headerbar_fg_color;
 }
 
 window.thunar notebook > header tab:checked {
     background-color: @view_bg_color;
     color: @accent_color;
+    font-weight: 600;
     box-shadow: inset 0 -2px @accent_bg_color;
 }
 
-/* Slim statusbar */
 window.thunar statusbar {
     background-color: @headerbar_bg_color;
-    color: alpha(@headerbar_fg_color, 0.85);
-    border-top: 1px solid alpha(@window_fg_color, 0.12);
-    padding: 1px 6px;
-    min-height: 22px;
+    color: alpha(@headerbar_fg_color, 0.82);
+    border-top: 1px solid @borders;
+    padding: 2px 8px;
+    min-height: 24px;
     font-size: 9pt;
 }
 
-/* Sharp context menus & popovers */
 menu,
 .menu,
 .context-menu {
     background-color: @popover_bg_color;
     color: @popover_fg_color;
-    border: 1px solid alpha(@window_fg_color, 0.18);
-    padding: 2px;
+    border: 1px solid @borders;
+    padding: 3px;
 }
 
 menu menuitem,
 .menu menuitem {
-    padding: 4px 10px;
+    padding: 5px 12px;
     border-radius: 0px;
 }
 
@@ -166,12 +179,11 @@ menu menuitem:hover,
     color: @accent_fg_color;
 }
 
-/* Slim sharp scrollbars */
 window.thunar scrollbar slider {
     border-radius: 0px;
     min-width: 6px;
     min-height: 6px;
-    background-color: alpha(@window_fg_color, 0.25);
+    background-color: alpha(@window_fg_color, 0.22);
 }
 
 window.thunar scrollbar slider:hover {

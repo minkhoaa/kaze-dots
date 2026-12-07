@@ -228,6 +228,9 @@ done
 backup_and_link "$REPO_DIR/config/hypr/xdph.conf" "$CONFIG_HOME/hypr/xdph.conf"
 
 backup_and_link "$REPO_DIR/config/foot/foot.ini" "$CONFIG_HOME/foot/foot.ini"
+backup_and_link "$REPO_DIR/config/fontconfig/conf.d/60-kaze-fonts.conf" "$CONFIG_HOME/fontconfig/conf.d/60-kaze-fonts.conf"
+seed_editable_file "$REPO_DIR/config/btop/btop.conf" "$CONFIG_HOME/btop/btop.conf"
+seed_placeholder_file "$CONFIG_HOME/btop/themes/kaze-shell.theme"
 backup_and_link "$REPO_DIR/config/starship/starship.toml" "$CONFIG_HOME/starship.toml"
 backup_and_link "$REPO_DIR/config/fastfetch/config.jsonc" "$CONFIG_HOME/fastfetch/config.jsonc"
 backup_and_link "$REPO_DIR/config/zsh/zshrc" "$HOME/.zshrc"

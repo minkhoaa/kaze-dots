@@ -30,6 +30,7 @@ PKG_SHELL_BUILD=(rust gcc pkgconf)
 PKG_FULL_CAPTURE=(wf-recorder ffmpeg wl-mirror)
 PKG_FULL_APPS=(thunar adw-gtk-theme papirus-icon-theme xdg-user-dirs yazi imv zathura zathura-pdf-poppler)
 PKG_FULL_IME=(gnome-keyring fcitx5 fcitx5-gtk noto-fonts noto-fonts-emoji)
+PKG_OFFICIAL_FONTS=(ttf-cascadia-code-nerd inter-font noto-fonts noto-fonts-cjk noto-fonts-emoji)
 PKG_FULL_CLI=(fzf zoxide eza bat ripgrep fd starship fastfetch)
 
 FULL_EXTRA_PACKAGES=(

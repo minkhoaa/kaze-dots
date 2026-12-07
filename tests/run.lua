@@ -163,6 +163,17 @@ test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini val
 
     local foot_src = assert(fs.read_file(repo_dir .. "/config/foot/foot.ini"))
     assert_contains(foot_src, "include=~/.config/foot/themes/kaze-shell\n", "foot includes kaze-shell theme")
+    assert_contains(foot_src, "font=monospace:size=10", "foot uses fontconfig monospace alias")
+    assert_contains(foot_src, "box-drawings-uses-font-glyphs=no\n", "foot uses native vector box drawing")
+
+    local font_cfg = assert(fs.read_file(repo_dir .. "/config/fontconfig/conf.d/60-kaze-fonts.conf"))
+    assert_contains(font_cfg, "<string>CaskaydiaCove Nerd Font Mono</string>", "fontconfig prefers CaskaydiaCove Mono")
+    assert_contains(font_cfg, "<string>JetBrainsMono Nerd Font Mono</string>", "fontconfig falls back to JetBrainsMono Mono")
+    assert_contains(font_cfg, "<string>Noto Sans Mono CJK JP</string>", "fontconfig includes CJK monospace fallback")
+
+    local btop_src = assert(fs.read_file(repo_dir .. "/config/btop/btop.conf"))
+    assert_contains(btop_src, 'color_theme = "kaze-shell"\n', "btop uses kaze-shell theme")
+    assert_contains(btop_src, "background_update = False\n", "btop disables background polling")
 
     local yazi_src = assert(fs.read_file(repo_dir .. "/config/yazi/yazi.toml"))
     assert_contains(yazi_src, "[mgr]\n", "yazi.toml uses [mgr]")
@@ -240,9 +251,12 @@ test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini val
     assert_contains(zprof_src, "zprofile.local", "zprofile supports zprofile.local")
     assert_contains(zprof_src, "exec start-hyprland -- -c", "zprofile launches Hyprland via start-hyprland")
 
-    for _, mod in ipairs({ "10-options.zsh", "20-completion.zsh", "30-keybinds.zsh", "40-tools.zsh", "50-aliases.zsh", "60-prompt.zsh" }) do
+    for _, mod in ipairs({ "10-options.zsh", "20-completion.zsh", "30-keybinds.zsh", "40-tools.zsh", "50-aliases.zsh", "60-prompt.zsh", "70-greet.zsh" }) do
         assert_true(fs.file_exists(repo_dir .. "/config/zsh/conf.d/" .. mod), "missing zsh module: " .. mod)
     end
+    local greet_src = assert(fs.read_file(repo_dir .. "/config/zsh/conf.d/70-greet.zsh"))
+    assert_contains(greet_src, "$+commands[fastfetch]", "70-greet.zsh guards fastfetch")
+    assert_contains(greet_src, "KAZE_GREET", "70-greet.zsh supports opt-out via KAZE_GREET=0")
     local tools_src = assert(fs.read_file(repo_dir .. "/config/zsh/conf.d/40-tools.zsh"))
     assert_contains(tools_src, "zsh-autosuggestions.zsh", "40-tools.zsh loads autosuggestions when present")
     for _, cmd in ipairs({ "fzf", "zoxide", "bat", "yazi" }) do
@@ -254,11 +268,14 @@ test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini val
 
     local starship_src = assert(fs.read_file(repo_dir .. "/config/starship/starship.toml"))
     assert_contains(starship_src, "add_newline = false\n", "starship single-line config")
+    assert_contains(starship_src, "right_format =", "starship configures right_format metadata")
     assert_contains(starship_src, 'success_symbol = "[>](green)"', "Starship uses an ASCII prompt")
     assert_true(not starship_src:find("#[0-9a-fA-F][0-9a-fA-F]"), "starship.toml must use ANSI colors only, not hex")
 
     local ff_src = assert(fs.read_file(repo_dir .. "/config/fastfetch/config.jsonc"))
     local ff_cfg = json.decode(ff_src)
+    assert_eq(ff_cfg.logo.type, "auto", "fastfetch uses built-in distro logo")
+    assert_eq(ff_cfg.display.key.type, "both-2", "fastfetch uses built-in key icons and labels")
     assert_true(type(ff_cfg.modules) == "table" and #ff_cfg.modules >= 10, "fastfetch config defines modules")
     assert_true(not ff_src:find("#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]"), "fastfetch config must use ANSI colors only, not hex")
 

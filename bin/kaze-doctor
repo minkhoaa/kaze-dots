@@ -240,6 +240,7 @@ do
 for p in %s/hypr/*.lua \
          %s/hypr/xdph.conf \
          %s/foot/foot.ini \
+         %s/fontconfig/conf.d/60-kaze-fonts.conf \
          %s/starship.toml \
          %s/yazi/*.toml \
          %s/zathura/zathurarc \
@@ -265,6 +266,7 @@ for p in %s/hypr/*.lua \
     fi
 done
 ]],
+        q(config_home),
         q(config_home),
         q(config_home),
         q(config_home),
@@ -307,6 +309,7 @@ done
         config_home .. "/hypr/hyprland.lua",
         config_home .. "/hypr/xdph.conf",
         config_home .. "/foot/foot.ini",
+        config_home .. "/fontconfig/conf.d/60-kaze-fonts.conf",
         config_home .. "/starship.toml",
         config_home .. "/yazi/yazi.toml",
         config_home .. "/yazi/theme.toml",
@@ -457,6 +460,19 @@ do
         end
     elseif offline then
         report_warn("foot: skipped foot.ini validation (not present or foot unavailable)")
+    end
+
+    if cmd_exists("fc-match") then
+        local font_out = fs.capture("fc-match -f '%{family}\t%{spacing}\n' monospace 2>/dev/null")
+        local family, spacing = (font_out or ""):match("^([^\t\n]*)\t([^\t\n]*)")
+        if family and family ~= "" then
+            local is_mono = spacing == "100" or spacing == "110" or family:lower():find("mono", 1, true) ~= nil
+            if is_mono then
+                report_ok("fonts: monospace resolves to " .. family)
+            else
+                report_fail("fonts: monospace resolved to non-monospace family '" .. family .. "' (run apply.sh && fc-cache -f)")
+            end
+        end
     end
 
     local zshrc = fs.home() .. "/.zshrc"

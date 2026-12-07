@@ -85,8 +85,9 @@ for pkg in noctalia noctalia-shell noctalia-greeter hyprlock hypridle hyprpolkit
         sudo pacman -Rns --noconfirm "$pkg" >/dev/null 2>&1 || sudo pacman -Rdd --noconfirm "$pkg" >/dev/null 2>&1 || true
     fi
 done
+source "$HOME/kaze-dots/scripts/packages.sh"
 missing=()
-for pkg in python-dbus python-gobject inter-font libical libqalculate; do
+for pkg in python-dbus python-gobject libical libqalculate "${PKG_OFFICIAL_FONTS[@]}"; do
     if ! pacman -Qq "$pkg" >/dev/null 2>&1; then
         missing+=("$pkg")
     fi
@@ -117,6 +118,9 @@ printf 'return {}\n' > "$HOME/.config/hypr/user.lua"
 rm -f "$HOME/.config/kaze-shell/config.toml" "$HOME/.config/systemd/user/kaze-noctalia.service"
 rm -f "$HOME/.local/state/kaze/layout-state.toml"
 "$HOME/kaze-dots/scripts/apply.sh" --yes
+if command -v fc-cache >/dev/null 2>&1; then
+    fc-cache -f >/dev/null 2>&1 || true
+fi
 test -x "$HOME/.local/bin/kaze-shell"
 "$HOME/.local/bin/kaze-shell" doctor --offline
 GUEST

@@ -1,10 +1,8 @@
-# Aliases and small daily-driver helpers
-
 if (( $+commands[eza] )); then
     alias ls='eza --icons=auto --group-directories-first'
-    alias ll='eza -lh --git --icons=auto --group-directories-first'
-    alias la='eza -lah --git --icons=auto --group-directories-first'
-    alias lt='eza --tree --level=2 --icons=auto'
+    alias ll='eza -lh --header --git --icons=auto --group-directories-first'
+    alias la='eza -lah --header --git --icons=auto --group-directories-first'
+    alias lt='eza --tree --level=2 --icons=auto --group-directories-first'
 else
     alias ls='ls --color=auto'
     alias ll='ls -lh --color=auto'
@@ -13,7 +11,6 @@ fi
 
 alias grep='grep --color=auto'
 
-# Git shortcuts
 alias gs='git status -sb'
 alias gd='git diff'
 alias gl='git log --oneline --graph --decorate -n 20'
@@ -21,7 +18,6 @@ alias ga='git add'
 alias gc='git commit'
 alias gp='git push'
 
-# Create directory and enter it
 mkcd() {
     if [[ $# -ne 1 ]]; then
         print -u2 "Usage: mkcd <directory>"
@@ -30,7 +26,6 @@ mkcd() {
     mkdir -p -- "$1" && cd -- "$1"
 }
 
-# Fuzzy-find a file with fd + fzf and open it in $EDITOR
 ff() {
     if ! (( $+commands[fd] && $+commands[fzf] )); then
         print -u2 "ff: requires fd and fzf"
@@ -38,14 +33,13 @@ ff() {
     fi
     local file
     if (( $+commands[bat] )); then
-        file="$(fd --type f --hidden --follow --exclude .git | fzf --query="${*:-}" --preview 'bat --color=always --style=numbers --line-range=:200 {}')"
+        file="$(fd --type f --hidden --follow --exclude .git | fzf --query="${*:-}" --preview 'bat --color=always --style=numbers --line-range=:200 {}' --preview-window='right,55%,border-left')"
     else
         file="$(fd --type f --hidden --follow --exclude .git | fzf --query="${*:-}")"
     fi
     [[ -n "$file" ]] && "${EDITOR:-nvim}" -- "$file"
 }
 
-# Search text with rg + fzf and open the matched file/line in $EDITOR
 rgf() {
     if ! (( $+commands[rg] && $+commands[fzf] )); then
         print -u2 "rgf: requires rg and fzf"
@@ -56,7 +50,7 @@ rgf() {
         match="$(rg --line-number --no-heading --color=always --smart-case "${*:-}" | \
             fzf --ansi --delimiter=: \
                 --preview 'bat --color=always --style=numbers --highlight-line {2} {1}' \
-                --preview-window '+{2}/2')"
+                --preview-window 'right,55%,border-left,+{2}/2')"
     else
         match="$(rg --line-number --no-heading --color=always --smart-case "${*:-}" | fzf --ansi --delimiter=:)"
     fi
@@ -69,7 +63,6 @@ rgf() {
     fi
 }
 
-# Extract common archive formats
 extract() {
     if [[ $# -ne 1 || ! -f "$1" ]]; then
         print -u2 "Usage: extract <archive-file>"

@@ -1,4 +1,3 @@
-# Completion (includes Arch extra/zsh-completions when installed)
 if [[ -d /usr/share/zsh/site-functions ]]; then
     fpath=(/usr/share/zsh/site-functions $fpath)
 fi
@@ -15,11 +14,17 @@ else
 fi
 unset dump
 
+if [[ -z "${LS_COLORS:-}" ]] && (( $+commands[dircolors] )); then
+    eval "$(dircolors -b)"
+fi
+
 zstyle ':completion:*' menu select
 zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}' 'r:|[._-]=* r:|=*' 'l:|=* r:|=*'
-zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"
+zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}" 'ma=1;7'
 zstyle ':completion:*' group-name ''
-zstyle ':completion:*:descriptions' format '%F{yellow}-- %d --%f'
+zstyle ':completion:*:descriptions' format '%F{blue}-- %d --%f'
+zstyle ':completion:*:corrections' format '%F{yellow}-- %d (errors: %e) --%f'
 zstyle ':completion:*:warnings' format '%F{red}-- no matches found --%f'
+zstyle ':completion:*:messages' format '%F{cyan}-- %d --%f'
 zstyle ':completion:*' use-cache on
 zstyle ':completion:*' cache-path "$XDG_CACHE_HOME/zsh/zcompcache"

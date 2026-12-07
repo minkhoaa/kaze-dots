@@ -1,56 +1,51 @@
-# Kaze Zathura configuration (Omarchy sharp flat minimal PDF viewer)
-
-# Minimal chrome: hide statusbar/scrollbars by default (show input/status on ':' or '/')
 set guioptions ""
 set window-title-basename true
 set window-title-page true
 set statusbar-basename true
+set statusbar-h-padding 10
+set statusbar-v-padding 6
+set page-padding 8
 
-# Direct Wayland clipboard copy on text selection
 set selection-clipboard "clipboard"
 set selection-notification true
 
-# Reading ergonomics
 set adjust-open "width"
 set pages-per-row 1
 set scroll-step 50
 set zoom-min 10
 set incremental-search true
-set font "CaskaydiaCove Nerd Font 10"
+set font "monospace 10"
 
-# Flat Tokyo-Night palette matching kaze-shell default
-set default-bg "#1a1b26"
-set default-fg "#c0caf5"
-set statusbar-bg "#1a1b26"
-set statusbar-fg "#a9b1d6"
-set inputbar-bg "#1a1b26"
-set inputbar-fg "#c0caf5"
-set completion-bg "#24283b"
-set completion-fg "#c0caf5"
-set completion-highlight-bg "#7aa2f7"
-set completion-highlight-fg "#1a1b26"
-set completion-group-bg "#1a1b26"
-set completion-group-fg "#7aa2f7"
-set index-bg "#1a1b26"
-set index-fg "#c0caf5"
-set index-active-bg "#24283b"
-set index-active-fg "#7aa2f7"
-set highlight-color "rgba(122, 162, 247, 0.35)"
-set highlight-active-color "rgba(125, 207, 255, 0.55)"
-set notification-bg "#24283b"
-set notification-fg "#c0caf5"
-set notification-error-bg "#f7768e"
-set notification-error-fg "#1a1b26"
-set notification-warning-bg "#e0af68"
-set notification-warning-fg "#1a1b26"
+set default-bg "#1f1f28"
+set default-fg "#c8c093"
+set statusbar-bg "#2a2a37"
+set statusbar-fg "#c8c093"
+set inputbar-bg "#1f1f28"
+set inputbar-fg "#c8c093"
+set completion-bg "#2a2a37"
+set completion-fg "#c8c093"
+set completion-highlight-bg "#76946a"
+set completion-highlight-fg "#1f1f28"
+set completion-group-bg "#1f1f28"
+set completion-group-fg "#7e9cd8"
+set index-bg "#1f1f28"
+set index-fg "#c8c093"
+set index-active-bg "#2a2a37"
+set index-active-fg "#76946a"
+set highlight-color "rgba(118, 148, 106, 0.32)"
+set highlight-active-color "rgba(126, 156, 216, 0.52)"
+set notification-bg "#2a2a37"
+set notification-fg "#c8c093"
+set notification-error-bg "#c34043"
+set notification-error-fg "#1f1f28"
+set notification-warning-bg "#c0a36e"
+set notification-warning-fg "#1f1f28"
 
-# Recolor dark mode ready on demand (toggle with 'i' or Ctrl+r)
 set recolor false
 set recolor-keephue true
-set recolor-lightcolor "#1a1b26"
-set recolor-darkcolor "#c0caf5"
+set recolor-lightcolor "#1f1f28"
+set recolor-darkcolor "#c8c093"
 
-# Clean Vim navigation & toggles
 map i recolor
 map [normal] u scroll half-up
 map [normal] d scroll half-down

@@ -1,25 +1,25 @@
-# Optional modern CLI integrations (all guarded so minimal profile runs cleanly)
+if (( $+commands[bat] )); then
+    export BAT_THEME="ansi"
+    export BAT_STYLE="numbers,changes,header"
+    export MANPAGER="sh -c 'col -bx | bat -l man -p'"
+    export MANROFFOPT="-c"
+fi
 
 if (( $+commands[fzf] )); then
-    export FZF_DEFAULT_OPTS="--color=16 --height=40% --layout=reverse --border"
+    export FZF_DEFAULT_OPTS='--color=16,bg+:-1,fg+:4:bold,hl:5:bold,hl+:5:bold,info:8,prompt:4:bold,pointer:2:bold,marker:3:bold,spinner:6,header:8,border:8,gutter:-1 --height=45% --layout=reverse --border=sharp --info=inline-right --prompt="> " --pointer=">" --marker="+" --margin=1,0 --padding=0,1'
     if (( $+commands[fd] )); then
         export FZF_DEFAULT_COMMAND='fd --type f --hidden --follow --exclude .git'
         export FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"
         export FZF_ALT_C_COMMAND='fd --type d --hidden --follow --exclude .git'
     fi
     if (( $+commands[bat] )); then
-        export FZF_CTRL_T_OPTS="--preview 'bat --color=always --style=numbers --line-range=:200 {}'"
+        export FZF_CTRL_T_OPTS="--preview 'bat --color=always --style=numbers --line-range=:200 {}' --preview-window='right,55%,border-left'"
     fi
     source <(fzf --zsh)
 fi
 
 if (( $+commands[zoxide] )); then
     eval "$(zoxide init zsh)"
-fi
-
-if (( $+commands[bat] )); then
-    export MANPAGER="sh -c 'col -bx | bat -l man -p'"
-    export MANROFFOPT="-c"
 fi
 
 if (( $+commands[yazi] )); then
@@ -35,5 +35,6 @@ fi
 
 if [[ -r /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
     ZSH_AUTOSUGGEST_STRATEGY=(history completion)
+    ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=8'
     source /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh
 fi

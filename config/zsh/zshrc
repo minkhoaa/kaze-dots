@@ -1,21 +1,15 @@
-# kaze-dots interactive Zsh configuration (~/.zshrc)
-# Put personal/machine-specific overrides in ~/.config/zsh/user.zsh
-
 [[ -o interactive ]] || return
 
-# Ensure user scripts are in PATH even for non-login shells
 typeset -U path PATH fpath FPATH
 if [[ -d "$HOME/.local/bin" ]]; then
     path=("$HOME/.local/bin" $path)
 fi
 
-# XDG directories for config, completion cache, and history state
 : "${XDG_CONFIG_HOME:=$HOME/.config}"
 : "${XDG_CACHE_HOME:=$HOME/.cache}"
 : "${XDG_STATE_HOME:=$HOME/.local/state}"
 mkdir -p "$XDG_CACHE_HOME/zsh" "$XDG_STATE_HOME/zsh"
 
-# Load modular config snippets in lexical order
 _kaze_conf_dir="$XDG_CONFIG_HOME/zsh/conf.d"
 if [[ ! -d "$_kaze_conf_dir" ]]; then
     _kaze_self="${${(%):-%x}:A:h}"
@@ -30,12 +24,22 @@ if [[ -d "$_kaze_conf_dir" ]]; then
 fi
 unset _kaze_conf_dir
 
-# Per-user / per-machine overrides (never overwritten or symlinked by kaze-dots)
 if [[ -r "$XDG_CONFIG_HOME/zsh/user.zsh" ]]; then
     source "$XDG_CONFIG_HOME/zsh/user.zsh"
 fi
 
-# zsh-syntax-highlighting must be sourced strictly last
 if [[ -r /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
     source /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+    typeset -A ZSH_HIGHLIGHT_STYLES
+    ZSH_HIGHLIGHT_STYLES[command]='fg=green'
+    ZSH_HIGHLIGHT_STYLES[builtin]='fg=cyan'
+    ZSH_HIGHLIGHT_STYLES[alias]='fg=green,bold'
+    ZSH_HIGHLIGHT_STYLES[function]='fg=cyan'
+    ZSH_HIGHLIGHT_STYLES[unknown-token]='fg=red,bold'
+    ZSH_HIGHLIGHT_STYLES[path]='fg=blue,underline'
+    ZSH_HIGHLIGHT_STYLES[single-quoted-argument]='fg=yellow'
+    ZSH_HIGHLIGHT_STYLES[double-quoted-argument]='fg=yellow'
+    ZSH_HIGHLIGHT_STYLES[single-hyphen-option]='fg=magenta'
+    ZSH_HIGHLIGHT_STYLES[double-hyphen-option]='fg=magenta'
+    ZSH_HIGHLIGHT_STYLES[comment]='fg=8'
 fi

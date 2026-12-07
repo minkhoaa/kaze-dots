@@ -183,7 +183,15 @@ scp -i "$KEY_FILE" -P 22222 -o BatchMode=yes -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 -o LogLevel=ERROR \
     "${bins[@]}" bench@127.0.0.1:.local/bin/
 
-ssh "${ssh_opts[@]}" bench@127.0.0.1 'bash -s' <<'GUEST'
+source "$REPO_DIR/scripts/packages.sh"
+font_pkgs=("${PKG_OFFICIAL_FONTS[@]}")
+if [ -f "$REPO_DIR/config/fontconfig/conf.d/60-kaze-fonts.conf" ]; then
+    ssh "${ssh_opts[@]}" bench@127.0.0.1 'mkdir -p "$HOME/.config/fontconfig/conf.d"'
+    scp -i "$KEY_FILE" -P 22222 -o BatchMode=yes -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 -o LogLevel=ERROR \
+        "$REPO_DIR/config/fontconfig/conf.d/60-kaze-fonts.conf" bench@127.0.0.1:.config/fontconfig/conf.d/60-kaze-fonts.conf
+fi
+ssh "${ssh_opts[@]}" bench@127.0.0.1 "bash -s -- ${font_pkgs[*]}" <<'GUEST'
 set -euo pipefail
 missing=()
 for spec in "libqalculate.so.23:libqalculate" "libical.so.3:libical"; do
@@ -193,8 +201,16 @@ for spec in "libqalculate.so.23:libqalculate" "libical.so.3:libical"; do
         missing+=("$pkg")
     fi
 done
+for pkg in "$@"; do
+    if ! pacman -Qq "$pkg" >/dev/null 2>&1; then
+        missing+=("$pkg")
+    fi
+done
 if (( ${#missing[@]} > 0 )); then
     sudo pacman -Sy --noconfirm --needed "${missing[@]}" >/dev/null
+    if command -v fc-cache >/dev/null 2>&1; then
+        fc-cache -f >/dev/null 2>&1 || true
+    fi
 fi
 for b in kaze-shell kaze-dmenu kaze-pam-helper; do
     chmod +x "$HOME/.local/bin/$b"

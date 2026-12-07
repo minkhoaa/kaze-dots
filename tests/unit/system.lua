@@ -169,6 +169,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 cfg .. "/systemd/user/kaze-fcitx5.service",
                 cfg .. "/hypr/xdph.conf",
                 cfg .. "/foot/foot.ini",
+                cfg .. "/fontconfig/conf.d/60-kaze-fonts.conf",
                 cfg .. "/starship.toml",
                 cfg .. "/yazi/yazi.toml",
                 cfg .. "/yazi/theme.toml",
@@ -196,6 +197,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             assert_contains(assert(fs.read_file(hypr_style_file)), "rounding = 12")
             assert_contains(assert(fs.read_file(gtk_style_file)), "border-radius: 8px;")
             assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), 'builtin = "Kanagawa"\n')
+            assert_contains(assert(fs.read_file(cfg .. "/btop/btop.conf")), 'color_theme = "kaze-shell"\n')
             assert_true(not fs.file_exists(cfg .. "/noctalia/config.toml"), "must not seed noctalia/config.toml")
 
             local backup_dir = assert(fs.read_file(cfg .. "/kaze/last-backup")):gsub("\n$", "")
@@ -210,6 +212,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 cfg .. "/systemd/user/kaze-fcitx5.service",
                 cfg .. "/hypr/xdph.conf",
                 cfg .. "/foot/foot.ini",
+                cfg .. "/fontconfig/conf.d/60-kaze-fonts.conf",
+                cfg .. "/btop/btop.conf",
                 cfg .. "/starship.toml",
                 cfg .. "/yazi/yazi.toml",
                 cfg .. "/zathura/zathurarc",

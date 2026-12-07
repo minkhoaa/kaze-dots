@@ -2564,8 +2564,14 @@ return {
 const BUILTIN_FOOT_TEMPLATE: &str = r#"[colors-dark]
 background={{ colors.terminal_background.dark.hex_stripped }}
 foreground={{ colors.terminal_foreground.dark.hex_stripped }}
+cursor={{ colors.terminal_cursor_text.dark.hex_stripped }} {{ colors.terminal_cursor.dark.hex_stripped }}
 selection-background={{ colors.terminal_selection_bg.dark.hex_stripped }}
 selection-foreground={{ colors.terminal_selection_fg.dark.hex_stripped }}
+urls={{ colors.primary.dark.hex_stripped }}
+jump-labels={{ colors.terminal_background.dark.hex_stripped }} {{ colors.secondary.dark.hex_stripped }}
+scrollback-indicator={{ colors.terminal_background.dark.hex_stripped }} {{ colors.primary.dark.hex_stripped }}
+search-box-no-match={{ colors.terminal_background.dark.hex_stripped }} {{ colors.error.dark.hex_stripped }}
+search-box-match={{ colors.terminal_background.dark.hex_stripped }} {{ colors.primary.dark.hex_stripped }}
 regular0={{ colors.terminal_normal_black.dark.hex_stripped }}
 regular1={{ colors.terminal_normal_red.dark.hex_stripped }}
 regular2={{ colors.terminal_normal_green.dark.hex_stripped }}
@@ -2586,8 +2592,14 @@ bright7={{ colors.terminal_bright_white.dark.hex_stripped }}
 [colors-light]
 background={{ colors.terminal_background.light.hex_stripped }}
 foreground={{ colors.terminal_foreground.light.hex_stripped }}
+cursor={{ colors.terminal_cursor_text.light.hex_stripped }} {{ colors.terminal_cursor.light.hex_stripped }}
 selection-background={{ colors.terminal_selection_bg.light.hex_stripped }}
 selection-foreground={{ colors.terminal_selection_fg.light.hex_stripped }}
+urls={{ colors.primary.light.hex_stripped }}
+jump-labels={{ colors.terminal_background.light.hex_stripped }} {{ colors.secondary.light.hex_stripped }}
+scrollback-indicator={{ colors.terminal_background.light.hex_stripped }} {{ colors.primary.light.hex_stripped }}
+search-box-no-match={{ colors.terminal_background.light.hex_stripped }} {{ colors.error.light.hex_stripped }}
+search-box-match={{ colors.terminal_background.light.hex_stripped }} {{ colors.primary.light.hex_stripped }}
 regular0={{ colors.terminal_normal_black.light.hex_stripped }}
 regular1={{ colors.terminal_normal_red.light.hex_stripped }}
 regular2={{ colors.terminal_normal_green.light.hex_stripped }}
@@ -2637,6 +2649,8 @@ theme[hi_fg]="{{ colors.primary.default.hex }}"
 theme[selected_bg]="{{ colors.primary_container.default.hex }}"
 theme[selected_fg]="{{ colors.on_primary_container.default.hex }}"
 theme[inactive_fg]="{{ colors.on_surface_variant.default.hex }}"
+theme[graph_text]="{{ colors.on_surface_variant.default.hex }}"
+theme[meter_bg]="{{ colors.surface_container_high.default.hex }}"
 theme[proc_misc]="{{ colors.tertiary.default.hex }}"
 theme[cpu_box]="{{ colors.outline_variant.default.hex }}"
 theme[mem_box]="{{ colors.outline_variant.default.hex }}"
@@ -3081,6 +3095,13 @@ mod tests {
             );
         }
         assert!(std::fs::read_to_string(&user_out)?.contains("#76946a"));
+        let foot_text = std::fs::read_to_string(cfg_home.join("foot/themes/kaze-shell"))?;
+        assert!(foot_text.contains("cursor="));
+        assert!(foot_text.contains("urls="));
+        assert!(foot_text.contains("search-box-match="));
+        let btop_text = std::fs::read_to_string(cfg_home.join("btop/themes/kaze-shell.theme"))?;
+        assert!(btop_text.contains("theme[meter_bg]="));
+        assert!(btop_text.contains("theme[graph_text]="));
         Ok(())
     }
 

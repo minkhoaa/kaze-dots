@@ -1,7 +1,5 @@
-# Kaze Yazi theme (Omarchy sharp geometry, ANSI-only colors inheriting Foot/kaze-shell)
-
 [mgr]
-cwd = { fg = "blue", bold = true }
+cwd = { fg = "cyan", bold = true }
 hovered = { reversed = true, bold = true }
 preview_hovered = { underline = true }
 
@@ -22,17 +20,17 @@ border_style = { fg = "darkgray" }
 
 [tabs]
 active = { fg = "black", bg = "blue", bold = true }
-inactive = { fg = "gray", bg = "reset" }
+inactive = { fg = "darkgray", bg = "reset" }
 sep_inner = { open = "", close = "" }
 sep_outer = { open = "", close = "" }
 
 [mode]
 normal_main = { fg = "black", bg = "blue", bold = true }
-normal_alt = { fg = "blue", bg = "black" }
+normal_alt = { fg = "blue", bg = "reset", bold = true }
 select_main = { fg = "black", bg = "green", bold = true }
-select_alt = { fg = "green", bg = "black" }
+select_alt = { fg = "green", bg = "reset", bold = true }
 unset_main = { fg = "black", bg = "red", bold = true }
-unset_alt = { fg = "red", bg = "black" }
+unset_alt = { fg = "red", bg = "reset", bold = true }
 
 [status]
 overall = {}
@@ -64,6 +62,17 @@ title = { fg = "yellow", bold = true }
 [cmp]
 border = { fg = "blue" }
 
+[spot]
+border = { fg = "blue" }
+title = { fg = "cyan", bold = true }
+tbl_col = { fg = "blue", bold = true }
+tbl_cell = { fg = "white" }
+
+[notify]
+title_info = { fg = "blue", bold = true }
+title_warn = { fg = "yellow", bold = true }
+title_error = { fg = "red", bold = true }
+
 [tasks]
 border = { fg = "blue" }
 hovered = { fg = "black", bg = "blue", bold = true }
@@ -81,4 +90,30 @@ on = { fg = "cyan", bold = true }
 run = { fg = "magenta" }
 desc = { fg = "gray" }
 hovered = { reversed = true, bold = true }
-footer = { fg = "black", bg = "blue" }
+footer = { fg = "black", bg = "blue", bold = true }
+
+[filetype]
+rules = [
+    { mime = "image/*", fg = "yellow" },
+    { mime = "video/*", fg = "magenta" },
+    { mime = "audio/*", fg = "magenta" },
+    { mime = "application/zip", fg = "red" },
+    { mime = "application/gzip", fg = "red" },
+    { mime = "application/x-tar", fg = "red" },
+    { mime = "application/x-bzip*", fg = "red" },
+    { mime = "application/x-xz", fg = "red" },
+    { mime = "application/zstd", fg = "red" },
+    { mime = "application/x-7z-compressed", fg = "red" },
+    { mime = "application/pdf", fg = "cyan" },
+    { mime = "text/*", fg = "white" },
+    { name = "*.rs", fg = "yellow" },
+    { name = "*.lua", fg = "cyan" },
+    { name = "*.sh", fg = "green" },
+    { name = "*.toml", fg = "green" },
+    { name = "*.json*", fg = "green" },
+    { name = "*.md", fg = "cyan" },
+    { name = "*", is = "orphan", fg = "red", bold = true },
+    { name = "*", is = "link", fg = "cyan" },
+    { name = "*", is = "exec", fg = "green", bold = true },
+    { name = "*/", fg = "blue", bold = true },
+]

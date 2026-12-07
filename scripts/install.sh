@@ -740,6 +740,9 @@ stage_preinstall_state_file "$GTK_STYLE_FILE" "gtk-style.css"
 stage_preinstall_state_file "$THEME_BACKUP_FILE" "saved-theme.json"
 
 "$REPO_DIR/scripts/apply.sh" ${APPLY_FLAGS[@]+"${APPLY_FLAGS[@]}"}
+if [[ "$SYSTEM_SETUP" == "true" ]] && command -v fc-cache >/dev/null 2>&1; then
+    fc-cache -f >/dev/null 2>&1 || true
+fi
 
 for state_f in "$PROFILE_FILE" "$STYLE_FILE" "$HYPR_STYLE_FILE" "$GTK_STYLE_FILE" "$THEME_BACKUP_FILE"; do
     if [[ -L "$state_f" ]]; then

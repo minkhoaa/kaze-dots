@@ -92,3 +92,6 @@ sudo pacman -Syu "${PACMAN_FLAGS[@]}" "${ALL_PACMAN_PACKAGES[@]}"
 if (( ${#AUR_PACKAGES[@]} > 0 )); then
     kaze_install_aur_packages "$AUTO_YES" "${AUR_PACKAGES[@]}"
 fi
+if command -v fc-cache >/dev/null 2>&1; then
+    fc-cache -f >/dev/null 2>&1 || true
+fi
