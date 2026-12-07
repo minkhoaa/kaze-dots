@@ -1066,6 +1066,24 @@ printf '%s\n' "$*" >> "$HOME/footclient.log"
             assert_contains(msg_log_stopped, "msg island-clear vm")
             assert_contains(msg_log_stopped, "msg notification-show VM Stopped good-arch")
 
+            os.remove(sb.home .. "/footclient.log")
+            local _, stopped_ssh_rc = sb.run("ssh-window good-arch")
+            assert_eq(stopped_ssh_rc, 0, "ssh-window on stopped VM launches detached Foot window")
+            local stopped_fc_log = nil
+            for _ = 1, 30 do
+                local cur = read_file(sb.home .. "/footclient.log")
+                if cur and cur:find("VM: good-arch", 1, true) then
+                    stopped_fc_log = cur
+                    break
+                end
+                exec_status("sleep 0.05 >/dev/null 2>&1 || sleep 1")
+            end
+            assert_true(stopped_fc_log ~= nil, "footclient.log recorded stopped-VM ssh-window")
+            assert_contains(stopped_fc_log, "Starting VM first")
+            assert_contains(stopped_fc_log, "start 'good-arch' --notify")
+            assert_contains(stopped_fc_log, "ssh 'good-arch'")
+            assert_contains(stopped_fc_log, "-- /bin/sh -c")
+
             local _, flap_create = sb.run("create flap-alp --distro alpine")
             assert_eq(flap_create, 0)
             local flap_out, flap_rc = sb.run("start flap-alp --timeout 10 --json", "STUB_COLD_PROBE_FLAP=1")

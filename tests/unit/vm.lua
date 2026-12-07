@@ -466,6 +466,9 @@ return function(test, assert_eq, assert_true, assert_contains, repo_dir)
         assert_contains(alpine_seed.user_data, 'passwd: "*"\n')
         assert_contains(alpine_seed.user_data, "sudo: ALL=(ALL) NOPASSWD:ALL\n")
         assert_contains(alpine_seed.user_data, pubkey .. "\n")
+        assert_contains(alpine_seed.user_data, "runcmd:\n")
+        assert_contains(alpine_seed.user_data, "/etc/cloud/cloud-init.disabled")
+        assert_contains(alpine_seed.user_data, "rc-update del")
         assert_true(not alpine_seed.user_data:find("bootcmd:", 1, true), "alpine omits systemd bootcmd")
 
         local systemd_seed = assert(vm.render_seed({

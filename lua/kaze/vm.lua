@@ -662,6 +662,12 @@ function M.render_seed(spec)
         ud[#ud + 1] = "  - systemctl mask systemd-time-wait-sync.service systemd-networkd-wait-online.service >/dev/null 2>&1 || true"
     end
 
+    ud[#ud + 1] = "runcmd:"
+    ud[#ud + 1] = "  - mkdir -p /etc/cloud && touch /etc/cloud/cloud-init.disabled"
+    if style == "alpine" then
+        ud[#ud + 1] = "  - for s in cloud-init-local cloud-init cloud-config cloud-final; do rc-update del \"$s\" boot >/dev/null 2>&1 || true; rc-update del \"$s\" default >/dev/null 2>&1 || true; done"
+    end
+
     if share_dir then
         local mount_opts = "trans=virtio,version=9p2000.L,nofail,_netdev"
         if spec.share_readonly then

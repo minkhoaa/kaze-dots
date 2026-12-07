@@ -43,6 +43,14 @@ local function die(code, msg)
     os.exit(code or 1)
 end
 
+local function log_step(opts, msg)
+    if opts and opts.json then
+        return
+    end
+    io.stderr:write(string.format("[kaze-vm %s] %s\n", os.date("%H:%M:%S"), tostring(msg)))
+    io.stderr:flush()
+end
+
 local function usage(out)
     out:write([[Usage: kaze-vm <command> [options]
 
@@ -229,6 +237,7 @@ local function launch_foot_window(app_id, title, shell_script)
     parts[#parts + 1] = q(app_id)
     parts[#parts + 1] = "-T"
     parts[#parts + 1] = q(title)
+    parts[#parts + 1] = "--"
     parts[#parts + 1] = "/bin/sh"
     parts[#parts + 1] = "-c"
     parts[#parts + 1] = q(shell_script)
@@ -1157,6 +1166,7 @@ local function provision_vm(name, opts, overrides)
     end
 
     if disk_path then
+        log_step(opts, string.format("creating %s disk (%s) for %s...", opts.copy_disk and "standalone" or "CoW qcow2", tostring(disk_spec), name))
         if opts.copy_disk then
             local cp_rc = run_cmd_status("qemu-img convert -O qcow2 " .. fs.shell_quote(backing_path) .. " " .. fs.shell_quote(disk_path))
             if cp_rc ~= 0 then
@@ -1188,6 +1198,7 @@ local function provision_vm(name, opts, overrides)
     local created_at = os.time()
     local seed_path = nil
     if disk_path or fs.command_exists("xorriso") or (fs.command_exists("mkfs.vfat") and fs.command_exists("mcopy")) then
+        log_step(opts, "generating cloud-init seed media for " .. name .. "...")
         local pubkey = ensure_ssh_keypair()
         local sp, serr = build_seed_media(ip, {
             name = name,
@@ -1266,12 +1277,21 @@ local function provision_vm(name, opts, overrides)
 
     write_meta(ip, meta)
     sync_shell_vm_status()
+    log_step(opts, string.format("provisioned %s (distro=%s, cpus=%d, mem=%dM, ssh_port=%d)", name, tostring(meta.distro), meta.cpus, meta.mem_mb, meta.ssh_port))
     return ip, meta
+end
+
+local function ssh_probe_prefix()
+    if fs.command_exists("timeout") then
+        return "timeout 2 "
+    end
+    return ""
 end
 
 local function ssh_probe(port, user)
     local cmd = string.format(
-        "ssh -i %s -p %d -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2 %s true >/dev/null 2>&1",
+        "%sssh -i %s -p %d -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2 -o ConnectionAttempts=1 -o ServerAliveInterval=1 -o ServerAliveCountMax=1 %s true >/dev/null 2>&1",
+        ssh_probe_prefix(),
         fs.shell_quote(PATHS.ssh_key),
         port,
         fs.shell_quote(user .. "@127.0.0.1")
@@ -1282,13 +1302,42 @@ end
 local function ssh_probe_cold(port, user)
     local remote = 'if [ -d /run/cloud-init ] && command -v cloud-init >/dev/null 2>&1; then s=$(cloud-init status 2>/dev/null || true); case "$s" in *running*) exit 1 ;; esac; fi; true'
     local cmd = string.format(
-        "ssh -i %s -p %d -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2 %s %s >/dev/null 2>&1",
+        "%sssh -i %s -p %d -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2 -o ConnectionAttempts=1 -o ServerAliveInterval=1 -o ServerAliveCountMax=1 %s %s >/dev/null 2>&1",
+        ssh_probe_prefix(),
         fs.shell_quote(PATHS.ssh_key),
         port,
         fs.shell_quote(user .. "@127.0.0.1"),
         fs.shell_quote(remote)
     )
     return run_cmd_status(cmd) == 0
+end
+
+local function last_serial_line(path)
+    local f = io.open(path, "rb")
+    if not f then
+        return nil
+    end
+    local size = f:seek("end") or 0
+    if size <= 0 then
+        f:close()
+        return nil
+    end
+    local start_pos = math.max(0, size - 4096)
+    f:seek("set", start_pos)
+    local chunk = f:read("*a") or ""
+    f:close()
+    chunk = chunk:gsub("\27%[[0-9;?]*[A-Za-z]", "")
+    local best = nil
+    for line in (chunk .. "\n"):gmatch("([^\r\n]+)") do
+        local clean = line:gsub("[%z\1-\31\127-\255]", " "):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+        if #clean >= 4 then
+            best = clean
+        end
+    end
+    if best and #best > 72 then
+        best = best:sub(1, 69) .. "..."
+    end
+    return best
 end
 
 local function tail_file(path, max_lines)
@@ -1323,14 +1372,17 @@ local function start_vm_locked(name, opts)
 
     local alive = is_vm_alive(name, ip)
     if alive then
-        if opts.json then
-            io.stdout:write(json.encode(instance_summary(name, ip, meta)) .. "\n")
-        elseif not opts.quiet_if_running then
-            io.stdout:write(string.format("vm %s is already running (ssh port %d)\n", name, meta.ssh_port))
+        if opts.wait == false or ssh_probe(meta.ssh_port, meta.user or "kaze") then
+            if opts.json then
+                io.stdout:write(json.encode(instance_summary(name, ip, meta)) .. "\n")
+            elseif not opts.quiet_if_running then
+                io.stdout:write(string.format("vm %s is already running (ssh port %d)\n", name, meta.ssh_port))
+            end
+            return ip, meta
         end
-        return ip, meta
     end
 
+    if not alive then
     local listening = collect_listening_ports()
     local port_conflict = (type(meta.ssh_port) ~= "number") or listening[meta.ssh_port] == true
     if not port_conflict then
@@ -1442,6 +1494,19 @@ local function start_vm_locked(name, opts)
         end
         die(1, "qemu-system-x86_64 exited with status " .. tostring(launch_rc))
     end
+    local _, spawned_pid = is_vm_alive(name, ip)
+    log_step(opts, string.format(
+        "launched QEMU (%s/%s, %d vCPU, %dM, accel=%s, pid=%s, port=%d)",
+        tostring(meta.machine or "q35"),
+        tostring(meta.firmware or "bios-fast"),
+        tonumber(meta.cpus) or 2,
+        tonumber(meta.mem_mb) or 1024,
+        host_caps.kvm and "kvm" or "tcg",
+        tostring(spawned_pid or "?"),
+        meta.ssh_port
+    ))
+    log_step(opts, string.format("logs: serial=%s qemu=%s", ip.serial, ip.qemu_log))
+    end
 
     if opts.wait == false then
         sync_shell_vm_status()
@@ -1457,9 +1522,18 @@ local function start_vm_locked(name, opts)
     end
 
     local timeout_sec = opts.timeout or 60
-    local deadline = os.time() + timeout_sec
-    local ssh_ready = false
+    local boot_started = os.time()
+    local deadline = boot_started + timeout_sec
+    local last_progress = boot_started
+    local last_seen_serial = nil
     local cold_boot = not meta.seeded
+    log_step(opts, string.format(
+        "waiting for SSH on 127.0.0.1:%d (%s, timeout=%ds)...",
+        meta.ssh_port,
+        cold_boot and "cold-boot" or "warm-boot",
+        timeout_sec
+    ))
+    local ssh_ready = false
     local cold_confirmed = 0
     while true do
         local still_alive = is_vm_alive(name, ip)
@@ -1486,6 +1560,9 @@ local function start_vm_locked(name, opts)
                 break
             end
             cold_confirmed = cold_confirmed + 1
+            if cold_confirmed == 1 then
+                log_step(opts, string.format("initial SSH handshake on %s (%ds); verifying cloud-init stability...", name, os.time() - boot_started))
+            end
             if cold_confirmed >= 2 then
                 ssh_ready = true
                 break
@@ -1496,10 +1573,21 @@ local function start_vm_locked(name, opts)
             run_cmd_status("sleep 0.3 >/dev/null 2>&1 || sleep 1")
         else
             cold_confirmed = 0
-            if os.time() >= deadline then
+            local now_t = os.time()
+            if not opts.json and (now_t - last_progress) >= 2 then
+                last_progress = now_t
+                local sline = last_serial_line(ip.serial)
+                if sline and sline ~= last_seen_serial then
+                    last_seen_serial = sline
+                    log_step(opts, string.format("waiting for SSH on %s (%ds) | guest: %s", name, now_t - boot_started, sline))
+                else
+                    log_step(opts, string.format("waiting for SSH on %s (%ds)...", name, now_t - boot_started))
+                end
+            end
+            if now_t >= deadline then
                 break
             end
-            run_cmd_status("sleep 0.25 >/dev/null 2>&1 || sleep 1")
+            run_cmd_status("sleep 0.2 >/dev/null 2>&1 || sleep 1")
         end
     end
 
@@ -1521,6 +1609,7 @@ local function start_vm_locked(name, opts)
         write_meta(ip, meta)
     end
 
+    log_step(opts, string.format("SSH ready on %s (port %d) in %ds", name, meta.ssh_port, os.time() - boot_started))
     sync_shell_vm_status()
     if opts.notify then
         send_desktop_notify("VM Ready", string.format("%s (%s) ssh:%d", name, tostring(meta.distro or "custom"), meta.ssh_port))
@@ -1560,6 +1649,7 @@ local function exec_ssh_cmd(name, cmd_args, batch_mode)
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
         "-o", "LogLevel=ERROR",
+        "-o", "ConnectTimeout=10",
     }
     if batch_mode then
         parts[#parts + 1] = "-o"
@@ -1568,6 +1658,9 @@ local function exec_ssh_cmd(name, cmd_args, batch_mode)
     parts[#parts + 1] = fs.shell_quote((meta.user or "kaze") .. "@127.0.0.1")
     for i = 1, #(cmd_args or {}) do
         parts[#parts + 1] = fs.shell_quote(cmd_args[i])
+    end
+    if not batch_mode and #(cmd_args or {}) == 0 then
+        log_step(nil, string.format("opening SSH session to %s@127.0.0.1:%d...", tostring(meta.user or "kaze"), meta.ssh_port))
     end
     return run_cmd_status(table.concat(parts, " "))
 end
@@ -2446,10 +2539,13 @@ local function open_ssh_window(name)
     end
     local q = fs.shell_quote
     local inner_cmd
-    if is_vm_alive(name, ip) then
-        inner_cmd = q(SELF_PATH) .. " ssh " .. q(name)
+    if is_vm_alive(name, ip) and ssh_probe(meta.ssh_port, meta.user or "kaze") then
+        inner_cmd = "printf 'Connecting to VM %s...\\n' " .. q(name) .. "; " .. q(SELF_PATH) .. " ssh " .. q(name)
     else
-        inner_cmd = q(SELF_PATH) .. " start " .. q(name) .. " --ssh --notify"
+        inner_cmd = "printf 'VM %s is not ready. Starting VM first...\\n' " .. q(name) .. "; "
+            .. q(SELF_PATH) .. " start " .. q(name) .. " --notify && "
+            .. "printf 'Connecting via SSH to %s...\\n' " .. q(name) .. " && "
+            .. q(SELF_PATH) .. " ssh " .. q(name)
     end
     return launch_foot_window("kaze-vm-ssh", "VM: " .. name, wrap_window_cmd(inner_cmd))
 end
@@ -2523,7 +2619,7 @@ local function open_up_window(rest)
     if not has_notify then
         parts[#parts + 1] = "--notify"
     end
-    return launch_foot_window("kaze-vm-ssh", "VM: " .. name, wrap_window_cmd(table.concat(parts, " ")))
+    return launch_foot_window("kaze-vm-ssh", "VM: " .. name, wrap_window_cmd("printf 'Launching VM %s...\\n' " .. q(name) .. "; " .. table.concat(parts, " ")))
 end
 
 local function open_doctor_window()
@@ -2753,8 +2849,9 @@ local function main()
     elseif cmd == "start" then
         local name, opts = parse_vm_options(rest, "start")
         local ip = assert(vm.instance_paths(PATHS, name))
+        local lock_wait = math.max(5, (opts.timeout or 60) + 5)
         local locked_argv = opts.ssh and strip_ssh_flag(arg) or arg
-        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", locked_argv, false)
+        local rc = run_locked_subcmd(ip.lock, lock_wait, "KAZE_VM_LOCK_VM", locked_argv, false)
         if rc ~= nil then
             if rc == 75 then
                 die(75, "lock timeout on " .. ip.lock)
