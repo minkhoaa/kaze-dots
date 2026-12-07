@@ -4284,3 +4284,123 @@ fn wallpaper_panel_uses_exclusive_keyboard_mode_and_dock_scroll_cycles_windows()
     ));
     assert_eq!(state.pending_focus_window.as_deref(), Some("w3"));
 }
+
+#[test]
+fn dock_middle_click_close_app_matches_wm_class_prefix_and_prefers_focused() {
+    let mut state = ShellGuiState::new();
+    state.click_on_release = false;
+    state.desktop_entries = vec![DesktopEntry {
+        id: "org.mozilla.firefox".to_owned(),
+        name: "Firefox".to_owned(),
+        exec: "firefox".to_owned(),
+        icon: "firefox".to_owned(),
+        startup_wm_class: "firefox-beta".to_owned(),
+        path: std::path::PathBuf::from("/usr/share/applications/firefox.desktop"),
+        ..DesktopEntry::default()
+    }];
+    state.pinned_apps = vec!["org.mozilla.firefox".to_owned()];
+    state.running_windows = vec![
+        LiveWindow {
+            id: "ff-bg".to_owned(),
+            title: "Background".to_owned(),
+            app_id: "firefox-beta".to_owned(),
+            workspace: "1".to_owned(),
+            focused: false,
+        },
+        LiveWindow {
+            id: "ff-focus".to_owned(),
+            title: "Active".to_owned(),
+            app_id: "firefox-beta".to_owned(),
+            workspace: "1".to_owned(),
+            focused: true,
+        },
+        LiveWindow {
+            id: "unpinned-1".to_owned(),
+            title: "Helper".to_owned(),
+            app_id: "custom-tool".to_owned(),
+            workspace: "1".to_owned(),
+            focused: false,
+        },
+        LiveWindow {
+            id: "unpinned-2".to_owned(),
+            title: "Helper Active".to_owned(),
+            app_id: "custom-tool".to_owned(),
+            workspace: "1".to_owned(),
+            focused: true,
+        },
+    ];
+
+    let mut dock = state.build_dock_for_output(Some("__primary__"));
+    let (dw, dh) = dock.recommended_size();
+    let ff_probe = (0..dw)
+        .step_by(8)
+        .find_map(|x| {
+            let pt = Point {
+                x: x as f32,
+                y: (dh as f32) * 0.5,
+            };
+            dock.set_hover(pt);
+            dock.hovered_hit_rect()
+                .filter(|(id, _)| id.contains("firefox"))
+                .map(|(_, rect)| Point {
+                    x: rect.x + rect.width * 0.5,
+                    y: rect.y + rect.height * 0.5,
+                })
+        })
+        .expect("firefox dock hit rect");
+    assert!(state.handle_input(
+        "kaze-dock",
+        InputEvent::Press {
+            position: ff_probe,
+            button: 2,
+        },
+    ));
+    assert_eq!(state.pending_close_window.as_deref(), Some("ff-focus"));
+
+    assert_eq!(
+        state.find_dock_window_for_app("app:custom-tool").as_deref(),
+        Some("unpinned-2")
+    );
+}
+
+#[test]
+fn toast_middle_and_right_click_dismiss_clears_reply_pause_and_hover_state() {
+    let mut state = ShellGuiState::new();
+    let rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 320.0,
+        height: 80.0,
+    };
+
+    for (notif_id, button) in [(55u32, 2u32), (56u32, 3u32)] {
+        let surface_id = format!("kaze-toast:{notif_id}");
+        state.push_transient_notification(
+            notif_id,
+            "App".to_owned(),
+            "Alert".to_owned(),
+            "Body".to_owned(),
+            Duration::from_secs(10),
+        );
+        state
+            .toast_dismiss
+            .insert(surface_id.clone(), (notif_id, rect));
+        state.toast_reply_state = Some((notif_id, TextInput::new("draft"), "reply".to_owned()));
+        state
+            .toast_paused_remaining
+            .insert(notif_id, Duration::from_secs(5));
+        state.hovered_toast_id = Some(notif_id);
+
+        assert!(state.handle_input(
+            &surface_id,
+            InputEvent::Press {
+                position: Point { x: 40.0, y: 20.0 },
+                button,
+            },
+        ));
+        assert!(state.toast_reply_state.is_none());
+        assert!(!state.toast_paused_remaining.contains_key(&notif_id));
+        assert_eq!(state.hovered_toast_id, None);
+        assert!(state.notifications.items.iter().all(|n| n.id != notif_id));
+    }
+}

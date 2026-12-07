@@ -1475,6 +1475,7 @@ impl ShellGuiState {
         {
             self.toast_reply_state = None;
         }
+        self.toast_paused_remaining.remove(&id);
         if !self.settings.config.notification.keep_dismissed_in_history {
             self.notification_history.retain(|item| item.id != id);
             self.save_persisted_notifications();
@@ -1485,10 +1486,19 @@ impl ShellGuiState {
         self.pending_notification_ops
             .push(NotificationSyncOp::Dismiss(id));
         self.dirty = true;
+        self.mark_toast_dirty();
     }
 
     pub(super) fn remove_notification_from_history(&mut self, id: u32) {
         self.notifications.dismiss(id);
+        if self
+            .toast_reply_state
+            .as_ref()
+            .is_some_and(|(nid, _, _)| *nid == id)
+        {
+            self.toast_reply_state = None;
+        }
+        self.toast_paused_remaining.remove(&id);
         self.notification_history.retain(|item| item.id != id);
         self.save_persisted_notifications();
         if self.hovered_toast_id == Some(id) {

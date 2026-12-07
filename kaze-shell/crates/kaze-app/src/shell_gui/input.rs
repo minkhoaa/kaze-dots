@@ -765,25 +765,8 @@ impl ShellGuiState {
                                     self.execute_dock_primary_click(dock, &app_id);
                                 }
                                 kaze_shell_bar::dock::DockAction::CloseApp(app_id) => {
-                                    let target_window = self
-                                        .desktop_entries
-                                        .iter()
-                                        .find(|entry| entry.path == Path::new(&app_id))
-                                        .and_then(|entry| {
-                                            self.running_windows.iter().find(|w| {
-                                                w.app_id.eq_ignore_ascii_case(&entry.id)
-                                                    || w.app_id.eq_ignore_ascii_case(&entry.name)
-                                                    || w.title.eq_ignore_ascii_case(&entry.name)
-                                            })
-                                        })
-                                        .map(|w| w.id.clone())
-                                        .or_else(|| {
-                                            self.running_windows
-                                                .iter()
-                                                .find(|w| w.id == app_id || w.app_id == app_id)
-                                                .map(|w| w.id.clone())
-                                        });
-                                    if let Some(window_id) = target_window {
+                                    if let Some(window_id) = self.find_dock_window_for_app(&app_id)
+                                    {
                                         self.pending_close_window = Some(window_id);
                                     }
                                 }
@@ -898,25 +881,7 @@ impl ShellGuiState {
                                 self.pending_focus_window = Some(app_id);
                             }
                             kaze_shell_bar::dock::DockAction::CloseApp(app_id) => {
-                                let target_window = self
-                                    .desktop_entries
-                                    .iter()
-                                    .find(|entry| entry.path == Path::new(&app_id))
-                                    .and_then(|entry| {
-                                        self.running_windows.iter().find(|w| {
-                                            w.app_id.eq_ignore_ascii_case(&entry.id)
-                                                || w.app_id.eq_ignore_ascii_case(&entry.name)
-                                                || w.title.eq_ignore_ascii_case(&entry.name)
-                                        })
-                                    })
-                                    .map(|w| w.id.clone())
-                                    .or_else(|| {
-                                        self.running_windows
-                                            .iter()
-                                            .find(|w| w.id == app_id || w.app_id == app_id)
-                                            .map(|w| w.id.clone())
-                                    });
-                                if let Some(window_id) = target_window {
+                                if let Some(window_id) = self.find_dock_window_for_app(&app_id) {
                                     self.pending_close_window = Some(window_id);
                                 }
                             }
@@ -4928,7 +4893,8 @@ impl ShellGuiState {
                             }
                         }
                         InputEvent::Press {
-                            button: 3 | 0x111, ..
+                            button: 2 | 3 | 0x111 | 0x112,
+                            ..
                         } => {
                             self.dismiss_notification(notif_id);
                             return true;
@@ -4996,6 +4962,47 @@ impl ShellGuiState {
             "kaze-pin" => self.handle_pin_input(&event),
             _ => false,
         }
+    }
+
+    pub(super) fn find_dock_window_for_app(&self, app_id: &str) -> Option<String> {
+        let pick_best = |matches: Vec<&LiveWindow>| -> Option<String> {
+            matches
+                .iter()
+                .find(|w| w.focused)
+                .or_else(|| matches.first())
+                .map(|w| w.id.clone())
+        };
+        if let Some(entry) = self
+            .desktop_entries
+            .iter()
+            .find(|entry| entry.path == Path::new(app_id) || entry.id == app_id)
+        {
+            let matches: Vec<&LiveWindow> = self
+                .running_windows
+                .iter()
+                .filter(|w| {
+                    w.app_id.eq_ignore_ascii_case(&entry.id)
+                        || w.app_id.eq_ignore_ascii_case(&entry.name)
+                        || (!entry.startup_wm_class.is_empty()
+                            && w.app_id.eq_ignore_ascii_case(&entry.startup_wm_class))
+                        || w.title.eq_ignore_ascii_case(&entry.name)
+                })
+                .collect();
+            if let Some(id) = pick_best(matches) {
+                return Some(id);
+            }
+        }
+        let bare = app_id.strip_prefix("app:");
+        let matches: Vec<&LiveWindow> = self
+            .running_windows
+            .iter()
+            .filter(|w| {
+                w.id == app_id
+                    || w.app_id == app_id
+                    || bare.is_some_and(|b| w.app_id.eq_ignore_ascii_case(b))
+            })
+            .collect();
+        pick_best(matches)
     }
 
     fn adjust_cc_slider_by_delta(&mut self, hit_id: &str, delta: i32) -> bool {
