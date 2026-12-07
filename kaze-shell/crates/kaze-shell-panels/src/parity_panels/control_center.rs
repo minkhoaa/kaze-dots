@@ -2027,7 +2027,7 @@ fn draw_middle_ellipsized(
         let front = n.div_ceil(2);
         let back = count - n / 2;
         let text = format!(
-            "{}\u{2026}{}",
+            "{}...{}",
             &label.text[..boundaries[front]],
             &label.text[boundaries[back]..]
         );
@@ -3656,7 +3656,7 @@ fn notifications(
                                 ti
                             });
                             if input.placeholder.is_empty() {
-                                input.placeholder = "Reply\u{2026}".to_owned();
+                                input.placeholder = "Reply...".to_owned();
                             }
                             let mut rstate = painter.interaction.state("notification-reply-input");
                             rstate.focused = true;

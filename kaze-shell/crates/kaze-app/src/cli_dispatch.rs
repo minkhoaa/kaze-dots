@@ -63,6 +63,15 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
             exit_from_i32(kaze_ipc::cli::run_cli(&argv))
         }
         "capture" => {
+            if args
+                .get(1..)
+                .is_some_and(|rest| rest.iter().any(|arg| arg == "-h" || arg == "--help"))
+            {
+                println!(
+                    "Usage: kaze-shell capture [region|full|window|annotate [FILE]] [options...]"
+                );
+                return ExitCode::SUCCESS;
+            }
             let mapped = map_capture_args(&args[1..]);
             let mut argv = Vec::with_capacity(mapped.len() + 2);
             argv.push("kaze-shell");
@@ -151,6 +160,24 @@ fn map_msg_alias(first: &str, rest: &[String]) -> Option<Vec<String>> {
             Some(out)
         }
         "clipboard-toggle" => Some(vec!["panel-toggle".into(), "clipboard".into()]),
+        "overview-toggle" => Some(vec!["panel-toggle".into(), "overview".into()]),
+        "keybinds-toggle" => Some(vec!["panel-toggle".into(), "keybinds".into()]),
+        "calendar-toggle" => Some(vec!["panel-toggle".into(), "calendar".into()]),
+        "theme-hub-toggle" => {
+            let mut out = vec!["panel-toggle".into(), "theme-hub".into()];
+            out.extend(rest.iter().cloned());
+            Some(out)
+        }
+        "vm-hub-toggle" => {
+            let mut out = vec!["panel-toggle".into(), "vm".into()];
+            out.extend(rest.iter().cloned());
+            Some(out)
+        }
+        "wallpaper-toggle" => {
+            let mut out = vec!["panel-toggle".into(), "wallpaper".into()];
+            out.extend(rest.iter().cloned());
+            Some(out)
+        }
         "session-menu-toggle" => Some(vec!["panel-toggle".into(), "session".into()]),
         "lock" => Some(vec!["session".into(), "lock".into()]),
         "notify-clear" => Some(vec!["notification-clear-active".into()]),
@@ -310,26 +337,91 @@ fn map_capture_args(rest: &[String]) -> Vec<String> {
 }
 
 fn run_doctor(args: &[String]) -> ExitCode {
+    let mut json_out = false;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("Usage: kaze-shell doctor [--offline]");
+                println!("Usage: kaze-shell doctor [--offline] [--json]");
                 return ExitCode::SUCCESS;
             }
             "--offline" => {}
+            "--json" => json_out = true,
             other => return error(&format!("unknown doctor argument: {other}")),
         }
     }
     let paths = kaze_config::config_service::ConfigPaths::from_environment();
+    let (code, stdout, stderr) = run_doctor_with_paths(paths, json_out);
+    if !stdout.is_empty() {
+        print!("{stdout}");
+    }
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
+    }
+    code
+}
+
+fn run_doctor_with_paths(
+    paths: kaze_config::config_service::ConfigPaths,
+    json_out: bool,
+) -> (ExitCode, String, String) {
+    let config_dir = paths.config_dir.to_string_lossy().into_owned();
+    let config_exists = paths.config_dir.join("config.toml").is_file();
     match kaze_config::ConfigService::with_watch(paths, false) {
         Ok(service) => {
             if let Some(problem) = service.problem() {
-                return error(&problem.message);
+                if json_out {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "config_dir": config_dir,
+                        "config_exists": config_exists,
+                        "problem": problem.message,
+                    });
+                    return (ExitCode::from(1), format!("{payload}\n"), String::new());
+                }
+                return (
+                    ExitCode::from(2),
+                    String::new(),
+                    format!("error: {}\n", problem.message),
+                );
             }
-            println!("kaze-shell doctor: ok");
-            ExitCode::SUCCESS
+            if json_out {
+                let cfg = service.config();
+                let theme_mode = match cfg.theme.mode {
+                    kaze_config::config_types::ThemeMode::Light => "light",
+                    kaze_config::config_types::ThemeMode::Auto => "auto",
+                    kaze_config::config_types::ThemeMode::Dark => "dark",
+                };
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "config_dir": config_dir,
+                    "config_exists": config_exists,
+                    "problem": serde_json::Value::Null,
+                    "theme_mode": theme_mode,
+                    "theme_builtin": cfg.theme.builtin_palette,
+                    "bars": cfg.bars.len(),
+                    "dock_enabled": cfg.dock.enabled,
+                });
+                return (ExitCode::SUCCESS, format!("{payload}\n"), String::new());
+            }
+            (
+                ExitCode::SUCCESS,
+                "kaze-shell doctor: ok\n".to_owned(),
+                String::new(),
+            )
         }
-        Err(message) => error(&message.to_string()),
+        Err(message) => {
+            let msg = message.to_string();
+            if json_out {
+                let payload = serde_json::json!({
+                    "ok": false,
+                    "config_dir": config_dir,
+                    "config_exists": config_exists,
+                    "problem": msg,
+                });
+                return (ExitCode::from(1), format!("{payload}\n"), String::new());
+            }
+            (ExitCode::from(2), String::new(), format!("error: {msg}\n"))
+        }
     }
 }
 
@@ -835,7 +927,7 @@ fn error(message: &str) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{map_capture_args, map_msg_alias, run_cli_args};
+    use super::{map_capture_args, map_msg_alias, run_cli_args, run_doctor_with_paths};
     use std::process::ExitCode;
 
     #[test]
@@ -847,6 +939,38 @@ mod tests {
         assert_eq!(
             map_msg_alias("cc-close", &[]),
             Some(vec!["panel-close".into(), "control-center".into()])
+        );
+        assert_eq!(
+            map_msg_alias("overview-toggle", &[]),
+            Some(vec!["panel-toggle".into(), "overview".into()])
+        );
+        assert_eq!(
+            map_msg_alias("keybinds-toggle", &[]),
+            Some(vec!["panel-toggle".into(), "keybinds".into()])
+        );
+        assert_eq!(
+            map_msg_alias("calendar-toggle", &[]),
+            Some(vec!["panel-toggle".into(), "calendar".into()])
+        );
+        assert_eq!(
+            map_msg_alias("theme-hub-toggle", &["palettes".into()]),
+            Some(vec![
+                "panel-toggle".into(),
+                "theme-hub".into(),
+                "palettes".into()
+            ])
+        );
+        assert_eq!(
+            map_msg_alias("vm-hub-toggle", &["create".into()]),
+            Some(vec!["panel-toggle".into(), "vm".into(), "create".into()])
+        );
+        assert_eq!(
+            map_msg_alias("wallpaper-toggle", &["favorites".into()]),
+            Some(vec![
+                "panel-toggle".into(),
+                "wallpaper".into(),
+                "favorites".into()
+            ])
         );
         assert_eq!(
             map_msg_alias("lock", &[]),
@@ -866,6 +990,14 @@ mod tests {
             vec!["screenshot-fullscreen", "--save-only", "/tmp/out.png"]
         );
         assert_eq!(
+            run_cli_args(&["capture".into(), "--help".into()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_cli_args(&["capture".into(), "-h".into()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
             run_cli_args(&["doctor".into(), "--help".into()]),
             ExitCode::SUCCESS
         );
@@ -877,5 +1009,62 @@ mod tests {
             run_cli_args(&["greeter-sync".into(), "--target=".into()]),
             ExitCode::from(2)
         );
+    }
+
+    #[test]
+    fn doctor_json_reports_valid_and_malformed_configs_isolated() {
+        let base = std::env::temp_dir().join(format!(
+            "kaze-doctor-json-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let ok_dir = base.join("ok");
+        let bad_dir = base.join("bad");
+        std::fs::create_dir_all(&ok_dir).expect("create ok dir");
+        std::fs::create_dir_all(&bad_dir).expect("create bad dir");
+        std::fs::write(ok_dir.join("config.toml"), "[theme]\nmode = \"dark\"\n")
+            .expect("write ok config");
+        std::fs::write(bad_dir.join("config.toml"), "[theme\nbroken = [")
+            .expect("write bad config");
+
+        let ok_paths = kaze_config::config_service::ConfigPaths {
+            config_dir: ok_dir.clone(),
+            system_dirs: Vec::new(),
+            settings_path: ok_dir.join("settings.json"),
+            state_path: ok_dir.join("state.json"),
+            setup_marker: ok_dir.join(".setup-complete"),
+        };
+        let (code_ok, out_ok, err_ok) = run_doctor_with_paths(ok_paths, true);
+        assert_eq!(code_ok, ExitCode::SUCCESS);
+        assert!(err_ok.is_empty());
+        let val_ok: serde_json::Value =
+            serde_json::from_str(&out_ok).expect("valid ok doctor json");
+        assert_eq!(val_ok["ok"], serde_json::Value::Bool(true));
+        assert_eq!(val_ok["config_exists"], serde_json::Value::Bool(true));
+        assert!(val_ok["problem"].is_null());
+        assert_eq!(val_ok["theme_mode"], "dark");
+        assert!(val_ok["theme_builtin"].is_string());
+        assert!(val_ok["bars"].is_u64());
+        assert!(val_ok["dock_enabled"].is_boolean());
+
+        let bad_paths = kaze_config::config_service::ConfigPaths {
+            config_dir: bad_dir.clone(),
+            system_dirs: Vec::new(),
+            settings_path: bad_dir.join("settings.json"),
+            state_path: bad_dir.join("state.json"),
+            setup_marker: bad_dir.join(".setup-complete"),
+        };
+        let (code_bad, out_bad, err_bad) = run_doctor_with_paths(bad_paths, true);
+        assert_eq!(code_bad, ExitCode::from(1));
+        assert!(err_bad.is_empty());
+        let val_bad: serde_json::Value =
+            serde_json::from_str(&out_bad).expect("valid bad doctor json");
+        assert_eq!(val_bad["ok"], serde_json::Value::Bool(false));
+        assert_eq!(val_bad["config_exists"], serde_json::Value::Bool(true));
+        assert!(val_bad["problem"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
