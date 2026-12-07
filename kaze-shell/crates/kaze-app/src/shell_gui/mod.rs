@@ -2417,6 +2417,25 @@ impl ShellGuiState {
         self.capture_sharing_label = share_label;
     }
 
+    pub(super) fn push_clipboard_text_entry(&mut self, text: String) {
+        let meta = ClipboardItemMeta {
+            mime: "text/plain".to_owned(),
+            metadata: format!("{} chars", text.len()),
+            image_bytes: None,
+        };
+        while self.clipboard_meta.len() < self.clipboard.entries.len() {
+            self.clipboard_meta.push(ClipboardItemMeta::default());
+        }
+        self.clipboard.entries.insert(
+            0,
+            ClipboardEntry {
+                text,
+                pinned: false,
+            },
+        );
+        self.clipboard_meta.insert(0, meta);
+    }
+
     fn enqueue_copy_text(&mut self, text: String) {
         if self.live_mode {
             spawn_detached_wl_copy_text(text.clone());
@@ -2431,13 +2450,7 @@ impl ShellGuiState {
                 let preview = sanitize_short_text(&text, 120);
                 self.enqueue_copy_text(text.clone());
                 if !self.clipboard_paused {
-                    self.clipboard.entries.insert(
-                        0,
-                        ClipboardEntry {
-                            text,
-                            pinned: false,
-                        },
-                    );
+                    self.push_clipboard_text_entry(text);
                 }
                 self.push_transient_notification(
                     9962,
@@ -2460,13 +2473,7 @@ impl ShellGuiState {
                 let preview = sanitize_short_text(&text, 120);
                 self.enqueue_copy_text(text.clone());
                 if !self.clipboard_paused {
-                    self.clipboard.entries.insert(
-                        0,
-                        ClipboardEntry {
-                            text,
-                            pinned: false,
-                        },
-                    );
+                    self.push_clipboard_text_entry(text);
                 }
                 self.push_transient_notification(
                     9963,

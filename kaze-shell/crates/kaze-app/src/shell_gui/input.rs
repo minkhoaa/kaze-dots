@@ -1239,6 +1239,52 @@ impl ShellGuiState {
                         self.mark_panel_dirty();
                         return true;
                     }
+                    if matches!(
+                        self.panel_manager.active(),
+                        Some(PanelId::Custom(name)) if name == "vm"
+                    ) {
+                        if self.vm_hub_armed_snap_delete.take().is_some() {
+                            self.vm_hub_status.clear();
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if self.vm_hub_armed_delete.take().is_some() {
+                            self.vm_hub_status.clear();
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if self.vm_hub_snaps_vm.is_some() {
+                            self.reset_vm_hub_snapshots();
+                            self.vm_hub_status.clear();
+                            let max = self.vm_hub_max_scroll();
+                            self.vm_hub_scroll = self.vm_hub_scroll.clamp(0.0, max);
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if self.vm_hub_tab == extras::VmHubTab::Create
+                            && !self.vm_hub_name_input.value().is_empty()
+                        {
+                            self.vm_hub_name_input.set_value("");
+                            self.vm_hub_name_input.set_preedit("");
+                            self.vm_hub_status.clear();
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                    }
+                    if matches!(
+                        self.panel_manager.active(),
+                        Some(PanelId::Custom(name)) if name == "setup-wizard"
+                    ) && self.setup_file_dialog_open
+                    {
+                        self.setup_file_dialog_open = false;
+                        self.dirty = true;
+                        self.mark_panel_dirty();
+                        return true;
+                    }
                 }
                 if self.panel_manager.dispatch(&event) {
                     if self.dmenu_active {
@@ -2595,6 +2641,7 @@ impl ShellGuiState {
                                     self.panel_manager.close();
                                 }
                                 self.dirty = true;
+                                self.mark_panel_dirty();
                                 return true;
                             }
                             InputEvent::KeyPress { key, .. } if count > 0 => {
@@ -2611,11 +2658,26 @@ impl ShellGuiState {
                                     other => other,
                                 };
                                 match normalized_key {
+                                    "Home" => {
+                                        self.session_selected_idx = 0;
+                                        self.session_keyboard_selected = true;
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "End" => {
+                                        self.session_selected_idx = count - 1;
+                                        self.session_keyboard_selected = true;
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
                                     "Right" | "ArrowRight" | "Tab" => {
                                         self.session_selected_idx =
                                             (self.session_selected_idx + 1) % count;
                                         self.session_keyboard_selected = true;
                                         self.dirty = true;
+                                        self.mark_panel_dirty();
                                         return true;
                                     }
                                     "Left" | "ArrowLeft" | "ISO_Left_Tab" => {
@@ -2625,6 +2687,7 @@ impl ShellGuiState {
                                             .unwrap_or(count - 1);
                                         self.session_keyboard_selected = true;
                                         self.dirty = true;
+                                        self.mark_panel_dirty();
                                         return true;
                                     }
                                     "Down" | "ArrowDown" => {
@@ -2632,6 +2695,7 @@ impl ShellGuiState {
                                             (self.session_selected_idx + cols) % count;
                                         self.session_keyboard_selected = true;
                                         self.dirty = true;
+                                        self.mark_panel_dirty();
                                         return true;
                                     }
                                     "Up" | "ArrowUp" => {
@@ -2640,6 +2704,7 @@ impl ShellGuiState {
                                                 % count;
                                         self.session_keyboard_selected = true;
                                         self.dirty = true;
+                                        self.mark_panel_dirty();
                                         return true;
                                     }
                                     "Enter" | "Return" | "KP_Enter" => {
@@ -2709,9 +2774,49 @@ impl ShellGuiState {
                                 self.polkit.set_password("");
                                 self.panel_manager.close();
                                 self.dirty = true;
+                                self.mark_panel_dirty();
                                 return true;
                             }
                             return false;
+                        }
+                        if let InputEvent::KeyPress {
+                            ref key, modifiers, ..
+                        } = event
+                        {
+                            if modifiers.control
+                                && !modifiers.alt
+                                && matches!(key.as_str(), "u" | "U")
+                            {
+                                self.polkit.set_password("");
+                                self.polkit.error_message.clear();
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                            if matches!(key.as_str(), "Tab" | "ISO_Left_Tab")
+                                && !modifiers.control
+                                && !modifiers.alt
+                                && self.polkit.identities.len() > 1
+                            {
+                                let len = self.polkit.identities.len();
+                                let cur = self
+                                    .polkit
+                                    .selected_identity()
+                                    .and_then(|s| {
+                                        self.polkit.identities.iter().position(|id| id == s)
+                                    })
+                                    .unwrap_or(0);
+                                let next = if modifiers.shift || key == "ISO_Left_Tab" {
+                                    (cur + len - 1) % len
+                                } else {
+                                    (cur + 1) % len
+                                };
+                                self.polkit.select_identity(next);
+                                self.polkit.error_message.clear();
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
                         }
                         if (matches!(&event, InputEvent::TextInput(_))
                             || matches!(
@@ -2740,6 +2845,7 @@ impl ShellGuiState {
                                         );
                                         self.polkit.error_message.clear();
                                         self.dirty = true;
+                                        self.mark_panel_dirty();
                                     }
                                     None
                                 }
@@ -2801,6 +2907,7 @@ impl ShellGuiState {
                                 }
                             }
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                         if self.polkit.selected_identity() != prev_selected.as_deref()
@@ -2812,6 +2919,7 @@ impl ShellGuiState {
                             )
                         {
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                     }
@@ -3972,6 +4080,7 @@ impl ShellGuiState {
                                 self.setup_file_dialog_scroll =
                                     (self.setup_file_dialog_scroll + dy * 40.0).clamp(0.0, max);
                                 self.dirty = true;
+                                self.mark_panel_dirty();
                                 return true;
                             }
                         }
@@ -4109,10 +4218,43 @@ impl ShellGuiState {
                                 _ => return false,
                             }
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                     }
                     Some(PanelId::Custom(name)) if name == "color-picker" => {
+                        if let InputEvent::KeyPress {
+                            ref key, modifiers, ..
+                        } = event
+                        {
+                            if modifiers.control && !modifiers.alt {
+                                if matches!(key.as_str(), "c" | "C")
+                                    && self.color_picker_state.focused_field.is_none()
+                                {
+                                    let hex = self.color_picker_state.formatted_color();
+                                    self.enqueue_copy_text(hex.clone());
+                                    if !self.clipboard_paused {
+                                        self.push_clipboard_text_entry(hex.clone());
+                                    }
+                                    self.push_transient_notification(
+                                        0x4B5A_0115,
+                                        "Color Picker".to_owned(),
+                                        "Color copied".to_owned(),
+                                        hex,
+                                        Duration::from_secs(3),
+                                    );
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                                if matches!(key.as_str(), "e" | "E") {
+                                    self.pending_eyedropper_capture = true;
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                            }
+                        }
                         let palette = kaze_ui::Palette::from_theme_style(&self.style);
                         self.color_picker_state.now_ms = self.motion_elapsed_ms();
                         if let Some(outcome) =
@@ -4125,12 +4267,15 @@ impl ShellGuiState {
                                 parity_session::ColorPickerOutcome::Apply(_color) => {
                                     let hex = self.color_picker_state.formatted_color();
                                     self.enqueue_copy_text(hex.clone());
-                                    self.clipboard.entries.insert(
-                                        0,
-                                        ClipboardEntry {
-                                            text: hex,
-                                            pinned: false,
-                                        },
+                                    if !self.clipboard_paused {
+                                        self.push_clipboard_text_entry(hex.clone());
+                                    }
+                                    self.push_transient_notification(
+                                        0x4B5A_0115,
+                                        "Color Picker".to_owned(),
+                                        "Color copied".to_owned(),
+                                        hex,
+                                        Duration::from_secs(3),
                                     );
                                     self.panel_manager.close();
                                 }
@@ -4140,6 +4285,7 @@ impl ShellGuiState {
                                 parity_session::ColorPickerOutcome::Changed(_) => {}
                             }
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                         if matches!(event, InputEvent::Press { .. } | InputEvent::Release { .. })
@@ -4151,6 +4297,7 @@ impl ShellGuiState {
                             ) && self.color_picker_state.focused_field.is_some())
                         {
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                     }
@@ -4428,13 +4575,7 @@ impl ShellGuiState {
                                             .first()
                                             .is_none_or(|top| top.text != text)
                                     {
-                                        self.clipboard.entries.insert(
-                                            0,
-                                            ClipboardEntry {
-                                                text: text.clone(),
-                                                pinned: false,
-                                            },
-                                        );
+                                        self.push_clipboard_text_entry(text.clone());
                                     }
                                 }
                                 if self.dmenu_active && self.dmenu_finished.is_none() {

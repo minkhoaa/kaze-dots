@@ -591,13 +591,7 @@ impl ShellGuiState {
                 .first()
                 .is_none_or(|top| top.text != chord)
         {
-            self.clipboard.entries.insert(
-                0,
-                ClipboardEntry {
-                    text: chord.clone(),
-                    pinned: false,
-                },
-            );
+            self.push_clipboard_text_entry(chord.clone());
         }
         self.keybinds_status = format!("Copied: {chord}");
         self.push_transient_notification(

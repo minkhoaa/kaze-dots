@@ -3479,3 +3479,185 @@ fn control_center_keyboard_tabs_shift_page_scroll_sliders_mute_and_dirty_flags()
         assert!(state.dirty_surfaces.contains("kaze-panel"));
     }
 }
+
+#[test]
+fn vm_hub_four_layer_escape_unwinds_before_closing() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.panel_manager.open(PanelId::Custom("vm".to_owned()));
+    state.vm_hub_armed_snap_delete = Some("snap1".to_owned());
+    state.vm_hub_armed_delete = Some("dev".to_owned());
+    state.vm_hub_snaps_vm = Some("dev".to_owned());
+    state.vm_hub_tab = extras::VmHubTab::Create;
+    state.vm_hub_name_input.set_value("arch-lab");
+
+    let esc = InputEvent::KeyPress {
+        key: "Escape".into(),
+        modifiers: Modifiers::default(),
+    };
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.vm_hub_armed_snap_delete.is_none());
+    assert!(state.vm_hub_armed_delete.is_some());
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.vm_hub_armed_delete.is_none());
+    assert!(state.vm_hub_snaps_vm.is_some());
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.vm_hub_snaps_vm.is_none());
+    assert_eq!(state.vm_hub_name_input.value(), "arch-lab");
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.vm_hub_name_input.value().is_empty());
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc));
+    assert!(state.panel_manager.active().is_none());
+}
+
+#[test]
+fn color_picker_apply_and_shortcuts_keep_clipboard_meta_aligned() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.clipboard.entries.push(ClipboardEntry {
+        text: "existing-img".to_owned(),
+        pinned: false,
+    });
+    state.clipboard_meta.push(ClipboardItemMeta {
+        mime: "image/png".to_owned(),
+        metadata: "42 bytes".to_owned(),
+        image_bytes: Some(Arc::from(vec![1u8, 2, 3, 4])),
+    });
+    state
+        .panel_manager
+        .open(PanelId::Custom("color-picker".to_owned()));
+    state.color_picker_state.focused_field = None;
+
+    let ctrl = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "c".into(),
+            modifiers: ctrl,
+        },
+    ));
+    assert_eq!(state.clipboard.entries.len(), 2);
+    assert_eq!(state.clipboard_meta.len(), 2);
+    assert_eq!(state.clipboard_meta[0].mime, "text/plain");
+    assert_eq!(state.clipboard_meta[1].mime, "image/png");
+    assert!(state.clipboard_meta[1].image_bytes.is_some());
+    assert!(state
+        .notifications
+        .items
+        .iter()
+        .any(|n| n.data.summary == "Color copied"));
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "e".into(),
+            modifiers: ctrl,
+        },
+    ));
+    assert!(state.pending_eyedropper_capture);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Return".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.clipboard.entries.len(), state.clipboard_meta.len());
+    assert_eq!(
+        state.clipboard_meta.last().map(|m| m.mime.as_str()),
+        Some("image/png")
+    );
+    assert!(state.panel_manager.active().is_none());
+}
+
+#[test]
+fn setup_wizard_escape_session_home_end_and_polkit_keyboard_polish() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state
+        .panel_manager
+        .open(PanelId::Custom("setup-wizard".to_owned()));
+    state.setup_file_dialog_open = true;
+    let esc = InputEvent::KeyPress {
+        key: "Escape".into(),
+        modifiers: Modifiers::default(),
+    };
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(!state.setup_file_dialog_open);
+    assert!(state.panel_manager.active().is_some());
+    assert!(state.handle_input("kaze-panel", esc));
+    assert!(state.panel_manager.active().is_none());
+
+    state
+        .panel_manager
+        .open(PanelId::Custom("session".to_owned()));
+    state.dirty_surfaces.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "End".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert!(state.session_selected_idx > 0);
+    assert!(state.dirty_surfaces.contains("kaze-panel"));
+    state.dirty_surfaces.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Home".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.session_selected_idx, 0);
+    assert!(state.dirty_surfaces.contains("kaze-panel"));
+
+    state
+        .panel_manager
+        .open(PanelId::Custom("polkit".to_owned()));
+    state.polkit.identities = vec!["alice".to_owned(), "root".to_owned()];
+    state.polkit.select_identity(0);
+    state.polkit.set_password("secret");
+    state.polkit.error_message = "Wrong password".to_owned();
+    state.dirty_surfaces.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "u".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert!(state.polkit.password_mask().is_empty());
+    assert!(state.polkit.error_message.is_empty());
+    assert!(state.dirty_surfaces.contains("kaze-panel"));
+
+    state.dirty_surfaces.clear();
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Tab".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.polkit.selected_identity(), Some("root"));
+    assert!(state.dirty_surfaces.contains("kaze-panel"));
+}

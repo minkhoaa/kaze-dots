@@ -1534,13 +1534,7 @@ impl ShellGuiState {
                             .iter()
                             .any(|entry| entry.text == rest)
                     {
-                        self.clipboard.entries.insert(
-                            0,
-                            ClipboardEntry {
-                                text: rest.to_owned(),
-                                pinned: false,
-                            },
-                        );
+                        self.push_clipboard_text_entry(rest.to_owned());
                     }
                 }
             }
@@ -1552,7 +1546,17 @@ impl ShellGuiState {
                 } else if !clear_clipboard() {
                     return Err("failed to clear the clipboard selection".to_owned());
                 }
-                self.clipboard.entries.retain(|entry| entry.pinned);
+                let mut kept_entries = Vec::new();
+                let mut kept_meta = Vec::new();
+                for (idx, entry) in self.clipboard.entries.drain(..).enumerate() {
+                    let meta = self.clipboard_meta.get(idx).cloned().unwrap_or_default();
+                    if entry.pinned {
+                        kept_entries.push(entry);
+                        kept_meta.push(meta);
+                    }
+                }
+                self.clipboard.entries = kept_entries;
+                self.clipboard_meta = kept_meta;
                 self.clipboard.selected = 0;
             }
             "clipboard-pause" => {

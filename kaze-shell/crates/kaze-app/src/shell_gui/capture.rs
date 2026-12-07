@@ -798,13 +798,9 @@ impl ShellGuiState {
                         self.pending_clipboard_ops
                             .push(PendingClipboardOp::CopyText(copied.clone()));
                         spawn_detached_wl_copy_text(copied.clone());
-                        self.clipboard.entries.insert(
-                            0,
-                            ClipboardEntry {
-                                text: copied.clone(),
-                                pinned: false,
-                            },
-                        );
+                        if !self.clipboard_paused {
+                            self.push_clipboard_text_entry(copied.clone());
+                        }
                         self.push_transient_notification(
                             9965,
                             "Color Picker".to_owned(),
