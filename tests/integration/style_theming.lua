@@ -427,6 +427,94 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       assert_contains(drifted.combined, "widget.mirror")
     end)
   end)
+
+  test("bb.style.json_and_next_prev_cycling", function()
+    with_sandbox(abs_repo, function(sb)
+      local json = require("kaze.json")
+      sb:seed()
+
+      assert_eq(sb:run("bin/kaze-style", { "omarchy-rail", "--no-reload" }).code, 0)
+      local r_cur = sb:run("bin/kaze-style", { "--current", "--json" })
+      assert_eq(r_cur.code, 0, r_cur.stderr)
+      local ok_c, cur_obj = pcall(json.decode, r_cur.stdout)
+      assert_true(ok_c and type(cur_obj) == "table", "--current --json must decode to object")
+      assert_eq(cur_obj.style, "omarchy-rail")
+      assert_true(type(cur_obj.theme) == "string" and cur_obj.theme ~= "", "theme field required")
+      assert_true(type(cur_obj.theme_kind) == "string" and cur_obj.theme_kind ~= "", "theme_kind field required")
+      assert_true(cur_obj.mode == "dark" or cur_obj.mode == "light", "mode field must be dark or light")
+
+      local r_list = sb:run("bin/kaze-style", { "--list", "--json" })
+      assert_eq(r_list.code, 0, r_list.stderr)
+      local ok_l, list_arr = pcall(json.decode, r_list.stdout)
+      assert_true(ok_l and type(list_arr) == "table" and #list_arr == #PRESETS, "--list --json must return all presets")
+      local active_count = 0
+      for _, p in ipairs(list_arr) do
+        assert_true(type(p.id) == "string" and p.id ~= "", "preset id required")
+        assert_true(type(p.group) == "string" and p.group ~= "", "preset group required")
+        assert_true(type(p.summary) == "string" and p.summary ~= "", "preset summary required")
+        assert_true(type(p.badge) == "string", "preset badge must be string")
+        assert_true(type(p.active) == "boolean", "preset active must be boolean")
+        if p.active then
+          assert_eq(p.id, "omarchy-rail")
+          active_count = active_count + 1
+        end
+      end
+      assert_eq(active_count, 1, "exactly one preset must be active")
+
+      local r_themes = sb:run("bin/kaze-style", { "--themes", "--json" })
+      assert_eq(r_themes.code, 0, r_themes.stderr)
+      local ok_t, themes_arr = pcall(json.decode, r_themes.stdout)
+      assert_true(ok_t and type(themes_arr) == "table" and #themes_arr >= 5, "--themes --json must return themes")
+      local active_themes = 0
+      for _, th in ipairs(themes_arr) do
+        assert_true(type(th.id) == "string" and th.id ~= "", "theme id required")
+        assert_true(type(th.kind) == "string" and th.kind ~= "", "theme kind required")
+        assert_true(type(th.detail) == "string", "theme detail required")
+        assert_true(type(th.active) == "boolean", "theme active must be boolean")
+        if th.active then
+          active_themes = active_themes + 1
+        end
+      end
+      assert_eq(active_themes, 1, "exactly one theme must be active")
+
+      local first_id = list_arr[1].id
+      local second_id = list_arr[2].id
+      local last_id = list_arr[#list_arr].id
+
+      assert_eq(sb:run("bin/kaze-style", { first_id, "--no-reload" }).code, 0)
+      local r_next = sb:run("bin/kaze-style", { "--next", "--no-reload" })
+      assert_eq(r_next.code, 0, r_next.stderr)
+      assert_eq(sb:run("bin/kaze-style", { "--current" }).stdout, second_id .. "\n")
+
+      local r_prev1 = sb:run("bin/kaze-style", { "--prev", "--no-reload" })
+      assert_eq(r_prev1.code, 0, r_prev1.stderr)
+      assert_eq(sb:run("bin/kaze-style", { "--current" }).stdout, first_id .. "\n")
+
+      local r_prev_wrap = sb:run("bin/kaze-style", { "--prev", "--no-reload" })
+      assert_eq(r_prev_wrap.code, 0, r_prev_wrap.stderr)
+      assert_eq(sb:run("bin/kaze-style", { "--current" }).stdout, last_id .. "\n")
+
+      local r_next_wrap = sb:run("bin/kaze-style", { "--next", "--no-reload" })
+      assert_eq(r_next_wrap.code, 0, r_next_wrap.stderr)
+      assert_eq(sb:run("bin/kaze-style", { "--current" }).stdout, first_id .. "\n")
+      assert_eq(read_file(sb.root .. "/kshell.log"), nil, "--next/--prev --no-reload must not trigger kaze-shell reload")
+
+      for _, bad in ipairs({
+        { "--json" },
+        { "--next", "--json" },
+        { "--prev", "--json" },
+        { "omarchy-rail", "--json" },
+        { "--current", "--list" },
+        { "--next", "--prev" },
+        { "--list", "--themes" },
+        { "--next", "swiss-grid" },
+        { "--current", "--json", "--json" },
+      }) do
+        local r_bad = sb:run("bin/kaze-style", bad)
+        assert_eq(r_bad.code, 2, "invalid args (" .. table.concat(bad, " ") .. ") must exit 2; stderr=" .. r_bad.stderr)
+      end
+    end)
+  end)
 end
 
 return register_tests

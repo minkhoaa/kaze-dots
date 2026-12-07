@@ -1957,10 +1957,155 @@ with tarfile.open(out_path, "w") as tf:
       assert_eq(r4.code, 1, "checksum missing file must exit 1")
       assert_eq(#sb:read_calls("wl-copy"), 0, "checksum missing file must not invoke wl-copy")
 
-      -- 5. Missing wl-copy -> exit 1
       sb:remove_bin("wl-copy")
       local r5 = sb:run(BIN_THUNAR, { "checksum", data_file })
       assert_eq(r5.code, 1, "checksum without wl-copy must exit 1")
+    end)
+  end)
+
+  test("bb.keys.json_group_search_and_copy_errors", function()
+    with_sandbox(function(sb)
+      local json = require("kaze.json")
+
+      local r_json = sb:run(BIN_KEYS, { "--json" })
+      assert_eq(r_json.code, 0, "kaze-keys --json must exit 0; stderr=" .. r_json.stderr)
+      local ok_j, parsed = pcall(json.decode, r_json.stdout)
+      assert_true(ok_j and type(parsed) == "table" and #parsed >= 10, "kaze-keys --json must decode to non-empty array")
+      assert_true(type(parsed[1].group) == "string", "json entry must have string group")
+      assert_true(type(parsed[1].key) == "string", "json entry must have string key")
+      assert_true(type(parsed[1].description) == "string", "json entry must have string description")
+      assert_true(type(parsed[1].kind) == "string", "json entry must have string kind")
+      assert_eq(parsed[1].live, false, "offline json entry must have live=false")
+
+      local r_list_json = sb:run(BIN_KEYS, { "--list", "--json", "--group", "launchers" })
+      assert_eq(r_list_json.code, 0, "kaze-keys --list --json --group launchers failed; stderr=" .. r_list_json.stderr)
+      local ok_g, parsed_g = pcall(json.decode, r_list_json.stdout)
+      assert_true(ok_g and type(parsed_g) == "table" and #parsed_g >= 3, "expected Launchers group entries")
+      for _, item in ipairs(parsed_g) do
+        assert_eq(item.group:lower(), "launchers", "every filtered entry must belong to Launchers")
+      end
+
+      local r_search = sb:run(BIN_KEYS, { "--list", "--search=CLIPBOARD" })
+      assert_eq(r_search.code, 0, "kaze-keys --list --search=CLIPBOARD failed; stderr=" .. r_search.stderr)
+      local search_lines = non_empty_lines(r_search.stdout)
+      assert_true(#search_lines >= 1, "expected at least one clipboard keybind")
+      for _, line in ipairs(search_lines) do
+        assert_contains(line:lower(), "clipboard", "search line must match clipboard")
+      end
+
+      local r_empty = sb:run(BIN_KEYS, { "--json", "--search", "zzz-nonexistent-shortcut-9999" })
+      assert_eq(r_empty.code, 0, "empty --json search must exit 0")
+      assert_eq(r_empty.stdout:gsub("%s+", ""), "[]", "empty --json search must emit empty JSON array")
+
+      local r_empty_list = sb:run(BIN_KEYS, { "--list", "--group=NoSuchGroup" })
+      assert_eq(r_empty_list.code, 0, "empty --list group must exit 0")
+      assert_eq(r_empty_list.stdout, "", "empty --list group must emit empty stdout")
+
+      for _, bad in ipairs({
+        { "--json", "--exec" },
+        { "--json", "--copy" },
+        { "--json", "--print" },
+        { "--json", "--json" },
+        { "--list", "--exec" },
+        { "--group" },
+        { "--group", "" },
+        { "--group=" },
+        { "--group", "   " },
+        { "--group", "System", "--group", "Media" },
+        { "--search" },
+        { "--search", "" },
+        { "--search=" },
+        { "--search", "a", "--search", "b" },
+      }) do
+        local r_bad = sb:run(BIN_KEYS, bad)
+        assert_eq(r_bad.code, 2, "kaze-keys " .. fmt_argv(bad) .. " must exit 2; stderr=" .. r_bad.stderr)
+      end
+
+      sb:install_kshell_stub({ dmenu_stdout = "[System]  Super + L  Lock screen\n", dmenu_exit = 0 })
+      sb:remove_bin("wl-copy")
+      local r_nocopy = sb:run(BIN_KEYS, { "--copy" })
+      assert_eq(r_nocopy.code, 1, "kaze-keys --copy without wl-copy must exit 1")
+      assert_contains(r_nocopy.stderr, "wl-copy", "missing wl-copy stderr must mention wl-copy")
+
+      sb:install_stub("wl-copy", { read_stdin = "always", exit_code = 1 })
+      local r_failcopy = sb:run(BIN_KEYS, { "--copy" })
+      assert_eq(r_failcopy.code, 1, "kaze-keys --copy with failing wl-copy must exit 1")
+
+      sb:clear_logs()
+      sb:install_stub("wl-copy", { read_stdin = "always", exit_code = 0 })
+      local r_okcopy = sb:run(BIN_KEYS, { "--copy" })
+      assert_eq(r_okcopy.code, 0, "kaze-keys --copy with healthy wl-copy must exit 0; stderr=" .. r_okcopy.stderr)
+      local wc = sb:read_calls("wl-copy")
+      assert_eq(#wc, 1, "expected 1 wl-copy call")
+      assert_eq(wc[1].stdin, "[System]  Super + L  Lock screen", "wl-copy must receive selected row")
+    end)
+  end)
+
+  test("bb.project.json_workspace_and_snapshot_dedup", function()
+    with_sandbox(function(sb)
+      local json = require("kaze.json")
+      sb:install_fd_stub()
+      sb:install_zoxide_stub({})
+
+      local proj_a = sb.home .. "/Projects/alpha-app"
+      local proj_b = sb.home .. "/Projects/beta-lib"
+      mkdir_p(proj_a .. "/.git")
+      mkdir_p(proj_b .. "/.git")
+
+      local r_json = sb:run(BIN_PROJECT, { "--list", "--json" })
+      assert_eq(r_json.code, 0, "kaze-project --list --json failed; stderr=" .. r_json.stderr)
+      local ok_p, items = pcall(json.decode, r_json.stdout)
+      assert_true(ok_p and type(items) == "table" and #items == 2, "expected 2 discovered projects in json")
+      for _, it in ipairs(items) do
+        assert_true(type(it.label) == "string" and it.label ~= "", "json project label required")
+        assert_true(type(it.path) == "string" and it.path ~= "", "json project path required")
+        assert_true(type(it.workspace) == "string" and it.workspace:sub(1, 5) == "name:", "json project workspace must start with name:")
+      end
+
+      local r_ws = sb:run(BIN_PROJECT, { "--workspace", proj_a })
+      assert_eq(r_ws.code, 0, "kaze-project --workspace DIR failed; stderr=" .. r_ws.stderr)
+      assert_eq(r_ws.stdout, "name:alpha-app\n", "unexpected workspace name for proj_a")
+
+      local r_ws_missing = sb:run(BIN_PROJECT, { "--workspace", sb.root .. "/missing-proj-dir" })
+      assert_eq(r_ws_missing.code, 1, "kaze-project --workspace on missing dir must exit 1")
+
+      for _, bad in ipairs({
+        { "--json" },
+        { "--snapshot-save", "--snapshot-restore" },
+        { "--list", "--snapshot-save" },
+        { "--list", "--workspace" },
+        { "--workspace", "--shell", proj_a },
+        { "--snapshot-restore", "--new" },
+        { "--list", "--new" },
+      }) do
+        local r_bad = sb:run(BIN_PROJECT, bad)
+        assert_eq(r_bad.code, 2, "kaze-project " .. fmt_argv(bad) .. " must exit 2; stderr=" .. r_bad.stderr)
+      end
+
+      local clients_payload = json.encode({
+        { class = "foot", title = "a1", workspace = { name = "name:alpha-app" } },
+        { class = "foot", title = "a2", workspace = { name = "name:alpha-app" } },
+        { class = "foot", title = "b1", workspace = { name = "name:beta-lib" } },
+        { class = "foot", title = "a3", workspace = { name = "name:alpha-app" } },
+      })
+      sb:install_stub("hyprctl", {
+        extra_body = string.format([[
+if arg[1] == "-j" and arg[2] == "clients" then
+  io.stdout:write(%q)
+end
+]], clients_payload),
+      })
+
+      local r_save = sb:run(BIN_PROJECT, { "--snapshot-save" }, { env = { HYPRLAND_INSTANCE_SIGNATURE = "test-sig" } })
+      assert_eq(r_save.code, 0, "snapshot-save failed; stderr=" .. r_save.stderr)
+
+      sb:clear_logs()
+      local r_restore = sb:run(BIN_PROJECT, { "--snapshot-restore" }, { env = { HYPRLAND_INSTANCE_SIGNATURE = "test-sig" } })
+      assert_eq(r_restore.code, 0, "snapshot-restore failed; stderr=" .. r_restore.stderr)
+      local hcalls = sb:read_calls("hyprctl")
+      assert_eq(#hcalls, 2, "snapshot-restore must deduplicate workspace dispatches (expected 2, got " .. #hcalls .. ")")
+      assert_argv(hcalls[1], { "dispatch", "workspace", "name:alpha-app" }, "first restored workspace")
+      assert_argv(hcalls[2], { "dispatch", "workspace", "name:beta-lib" }, "second restored workspace")
     end)
   end)
 end

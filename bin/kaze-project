@@ -34,14 +34,17 @@ setup_path()
 
 local fs = require("kaze.fs")
 local hypr_user = require("kaze.hypr_user")
+local json = require("kaze.json")
 local popups = require("kaze.popups")
 local projects = require("kaze.projects")
 
 local function usage(out)
-    out:write("Usage: kaze-project [--list] [--new] [--snapshot-save | --snapshot-restore] [--mode shell|nvim|split|tabbed | --shell | --nvim | --split | --tabbed] [DIR]\n")
+    out:write("Usage: kaze-project [--list [--json]] [--workspace [DIR]] [--new] [--snapshot-save | --snapshot-restore] [--mode shell|nvim|split|tabbed | --shell | --nvim | --split | --tabbed] [DIR]\n")
 end
 
 local list_only = false
+local json_out = false
+local workspace_only = false
 local force_new = false
 local snapshot_save = false
 local snapshot_restore = false
@@ -57,6 +60,10 @@ do
             os.exit(0)
         elseif a == "--list" then
             list_only = true
+        elseif a == "--json" then
+            json_out = true
+        elseif a == "--workspace" then
+            workspace_only = true
         elseif a == "--new" then
             force_new = true
         elseif a == "--snapshot-save" then
@@ -95,11 +102,81 @@ do
     end
 end
 
+local action_count = 0
+if list_only then action_count = action_count + 1 end
+if workspace_only then action_count = action_count + 1 end
+if snapshot_save then action_count = action_count + 1 end
+if snapshot_restore then action_count = action_count + 1 end
+if action_count > 1 then
+    io.stderr:write("kaze-project: conflicting action flags\n")
+    usage(io.stderr)
+    os.exit(2)
+end
+
+if json_out and not list_only then
+    io.stderr:write("kaze-project: --json requires --list\n")
+    usage(io.stderr)
+    os.exit(2)
+end
+
+if (snapshot_save or snapshot_restore) and (target_arg or force_new or cli_mode) then
+    io.stderr:write("kaze-project: snapshot flags cannot be combined with launch options or a target directory\n")
+    usage(io.stderr)
+    os.exit(2)
+end
+
+if list_only and (force_new or cli_mode) then
+    io.stderr:write("kaze-project: --list cannot be combined with launch options\n")
+    usage(io.stderr)
+    os.exit(2)
+end
+
+if workspace_only and (force_new or cli_mode) then
+    io.stderr:write("kaze-project: --workspace cannot be combined with launch options\n")
+    usage(io.stderr)
+    os.exit(2)
+end
+
 local cfg = hypr_user.load()
 local mode = cli_mode or cfg.project_mode or "shell"
 if mode ~= "shell" and mode ~= "nvim" and mode ~= "split" and mode ~= "tabbed" then
     io.stderr:write("kaze-project: invalid mode '" .. tostring(mode) .. "' (expected shell, nvim, split, or tabbed)\n")
     os.exit(2)
+end
+
+local function canonicalize_dir(path)
+    local q = fs.shell_quote(path)
+    local resolved = fs.capture("(realpath -e -- " .. q .. " || readlink -f -- " .. q .. ") 2>/dev/null")
+    if resolved then
+        resolved = resolved:gsub("[\r\n]+$", "")
+        if resolved ~= "" then
+            return resolved
+        end
+    end
+    return path
+end
+
+if workspace_only then
+    local ws_dir
+    if target_arg then
+        local expanded = fs.expand_home(target_arg)
+        local ok = os.execute("test -d " .. fs.shell_quote(expanded) .. " >/dev/null 2>&1")
+        if not (ok == true or ok == 0) then
+            io.stderr:write("kaze-project: directory not found: " .. tostring(target_arg) .. "\n")
+            os.exit(1)
+        end
+        ws_dir = canonicalize_dir(expanded)
+    else
+        local cwd = fs.capture("(pwd -P || pwd) 2>/dev/null") or ""
+        cwd = cwd:gsub("[\r\n]+$", "")
+        if cwd == "" then
+            io.stderr:write("kaze-project: failed to determine current working directory\n")
+            os.exit(1)
+        end
+        ws_dir = canonicalize_dir(cwd)
+    end
+    io.stdout:write(projects.workspace_name(ws_dir) .. "\n")
+    os.exit(0)
 end
 
 if snapshot_save then
@@ -120,8 +197,10 @@ if snapshot_restore then
         os.exit(1)
     end
     local hypr_live = (os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or "") ~= "" and fs.command_exists("hyprctl")
+    local seen_ws = {}
     for _, win in ipairs(snap.windows or {}) do
-        if hypr_live and type(win.workspace) == "string" and win.workspace ~= "" then
+        if hypr_live and type(win.workspace) == "string" and win.workspace ~= "" and not seen_ws[win.workspace] then
+            seen_ws[win.workspace] = true
             os.execute("hyprctl dispatch workspace " .. fs.shell_quote(win.workspace) .. " >/dev/null 2>&1 || true")
         end
     end
@@ -134,22 +213,22 @@ if list_only then
         os.exit(2)
     end
     local items = projects.discover(cfg)
-    for _, item in ipairs(items) do
-        io.stdout:write(item.label .. "\n")
-    end
-    os.exit(0)
-end
-
-local function canonicalize_dir(path)
-    local q = fs.shell_quote(path)
-    local resolved = fs.capture("(realpath -e -- " .. q .. " || readlink -f -- " .. q .. ") 2>/dev/null")
-    if resolved then
-        resolved = resolved:gsub("[\r\n]+$", "")
-        if resolved ~= "" then
-            return resolved
+    if json_out then
+        local out = {}
+        for _, item in ipairs(items) do
+            out[#out + 1] = {
+                label = item.label,
+                path = item.path,
+                workspace = projects.workspace_name(item.path),
+            }
+        end
+        io.stdout:write((#out == 0 and "[]" or json.encode(out)) .. "\n")
+    else
+        for _, item in ipairs(items) do
+            io.stdout:write(item.label .. "\n")
         end
     end
-    return path
+    os.exit(0)
 end
 
 local selected_dir

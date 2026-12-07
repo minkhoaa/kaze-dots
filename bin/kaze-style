@@ -33,7 +33,7 @@ local styles = require("kaze.styles")
 local q = fs.shell_quote
 
 local function print_usage(out)
-    out:write("Usage: kaze-style [PRESET | --hub | --hub-window | --hub-tui | --hub-dmenu | --menu | --theme [NAME] | --themes | --current | --list] [--tab styles|palettes] [--no-live] [--no-reload] [-h|--help]\n")
+    out:write("Usage: kaze-style [PRESET | --hub | --hub-window | --hub-tui | --hub-dmenu | --menu | --theme [NAME] | --themes | --current | --list | --next | --prev] [--json] [--tab styles|palettes] [--no-live] [--no-reload] [-h|--help]\n")
     out:write("Switch kaze-shell + Hyprland + GTK3 visual presets and color themes without extra daemons or polling.\n\n")
     out:write("Modes:\n")
     out:write("  --hub            Open 2-column visual Theme Hub with illustrations & live preview (dmenu fallback headless)\n")
@@ -45,6 +45,9 @@ local function print_usage(out)
     out:write("  --themes         List built-in, custom, and wallpaper color themes\n")
     out:write("  --current        Print active visual preset\n")
     out:write("  --list           List all 11 visual presets\n")
+    out:write("  --next           Apply the next visual preset in canonical group order\n")
+    out:write("  --prev           Apply the previous visual preset in canonical group order\n")
+    out:write("  --json           Output JSON for --current, --list, or --themes\n")
     out:write("  --tab NAME       Initial Theme Hub tab: styles (default) or palettes\n")
     out:write("  --no-live        Start visual Theme Hub with live preview paused (Space previews, Enter applies)\n")
     out:write("  --no-reload      Write configs without calling kaze-shell/hyprctl reload\n\n")
@@ -318,6 +321,16 @@ local target_theme = nil
 local hub_tab = nil
 local live_preview = true
 local reload = true
+local json_out = false
+
+local function set_mode(new_mode)
+    if mode ~= nil then
+        io.stderr:write("kaze-style: conflicting mode flags\n")
+        print_usage(io.stderr)
+        os.exit(2)
+    end
+    mode = new_mode
+end
 
 local i = 1
 while i <= #arg do
@@ -326,13 +339,13 @@ while i <= #arg do
         print_usage(io.stdout)
         os.exit(0)
     elseif a == "--hub" then
-        mode = "hub"
+        set_mode("hub")
     elseif a == "--hub-window" then
-        mode = "hub_window"
+        set_mode("hub_window")
     elseif a == "--hub-tui" then
-        mode = "hub_tui"
+        set_mode("hub_tui")
     elseif a == "--hub-dmenu" then
-        mode = "hub_dmenu"
+        set_mode("hub_dmenu")
     elseif a == "--tab" then
         i = i + 1
         hub_tab = arg[i]
@@ -349,24 +362,35 @@ while i <= #arg do
     elseif a == "--no-live" then
         live_preview = false
     elseif a == "--menu" then
-        mode = "menu"
+        set_mode("menu")
     elseif a == "--current" then
-        mode = "current"
+        set_mode("current")
     elseif a == "--list" then
-        mode = "list"
+        set_mode("list")
     elseif a == "--themes" then
-        mode = "themes"
+        set_mode("themes")
+    elseif a == "--next" then
+        set_mode("next")
+    elseif a == "--prev" then
+        set_mode("prev")
+    elseif a == "--json" then
+        if json_out then
+            io.stderr:write("kaze-style: duplicate option: --json\n")
+            print_usage(io.stderr)
+            os.exit(2)
+        end
+        json_out = true
     elseif a == "--theme" then
         if i < #arg and arg[i + 1]:sub(1, 1) ~= "-" then
             i = i + 1
             target_theme = arg[i]
-            mode = "theme_apply"
+            set_mode("theme_apply")
         else
-            mode = "theme_menu"
+            set_mode("theme_menu")
         end
     elseif a:match("^%-%-theme=(.+)$") then
         target_theme = a:match("^%-%-theme=(.+)$")
-        mode = "theme_apply"
+        set_mode("theme_apply")
     elseif a == "--no-reload" then
         reload = false
     elseif a:sub(1, 1) == "-" then
@@ -379,7 +403,7 @@ while i <= #arg do
             os.exit(2)
         end
         target_style = a
-        mode = "apply"
+        set_mode("apply")
     end
     i = i + 1
 end
@@ -388,32 +412,101 @@ if not mode then
     mode = "menu"
 end
 
+if json_out and mode ~= "current" and mode ~= "list" and mode ~= "themes" then
+    io.stderr:write("kaze-style: --json is only supported with --current, --list, or --themes\n")
+    print_usage(io.stderr)
+    os.exit(2)
+end
+
 if mode == "current" then
     local cur, err = styles.current_style()
     if not cur then
         io.stderr:write("kaze-style: " .. err .. "\n")
         os.exit(1)
     end
-    io.stdout:write(cur .. "\n")
+    if json_out then
+        local cur_theme = styles.current_theme({ template_path = resolve_template_path() })
+        io.stdout:write(json.encode({
+            style = cur,
+            theme = cur_theme.active_id,
+            theme_kind = cur_theme.source,
+            mode = cur_theme.mode,
+        }) .. "\n")
+    else
+        io.stdout:write(cur .. "\n")
+    end
     os.exit(0)
 elseif mode == "list" then
     local cur = styles.current_style() or styles.DEFAULT
-    for _, grp in ipairs(styles.groups()) do
-        io.stdout:write(grp.title .. ":\n")
-        for _, preset in ipairs(grp.items) do
-            local mark = (preset.id == cur) and "*" or " "
-            local tag = preset.badge and (" [" .. preset.badge .. "]") or ""
-            io.stdout:write(string.format("%s %-16s %s%s\n", mark, preset.id, preset.summary, tag))
+    if json_out then
+        local out = {}
+        for _, grp in ipairs(styles.groups()) do
+            for _, preset in ipairs(grp.items) do
+                out[#out + 1] = {
+                    id = preset.id,
+                    group = grp.title,
+                    summary = preset.summary,
+                    badge = preset.badge or "",
+                    active = (preset.id == cur),
+                }
+            end
+        end
+        io.stdout:write((#out == 0 and "[]" or json.encode(out)) .. "\n")
+    else
+        for _, grp in ipairs(styles.groups()) do
+            io.stdout:write(grp.title .. ":\n")
+            for _, preset in ipairs(grp.items) do
+                local mark = (preset.id == cur) and "*" or " "
+                local tag = preset.badge and (" [" .. preset.badge .. "]") or ""
+                io.stdout:write(string.format("%s %-16s %s%s\n", mark, preset.id, preset.summary, tag))
+            end
         end
     end
     os.exit(0)
 elseif mode == "themes" then
     local cur = styles.current_theme({ template_path = resolve_template_path() })
-    for _, item in ipairs(styles.list_themes()) do
-        local mark = (item.id:lower() == (cur.active_id or ""):lower()) and "*" or " "
-        io.stdout:write(string.format("%s %-18s [%s] %s\n", mark, item.id, item.kind, item.detail))
+    local list = styles.list_themes()
+    if json_out then
+        local out = {}
+        for _, item in ipairs(list) do
+            out[#out + 1] = {
+                id = item.id,
+                kind = item.kind,
+                detail = item.detail,
+                active = (item.id:lower() == (cur.active_id or ""):lower()),
+            }
+        end
+        io.stdout:write((#out == 0 and "[]" or json.encode(out)) .. "\n")
+    else
+        for _, item in ipairs(list) do
+            local mark = (item.id:lower() == (cur.active_id or ""):lower()) and "*" or " "
+            io.stdout:write(string.format("%s %-18s [%s] %s\n", mark, item.id, item.kind, item.detail))
+        end
     end
     os.exit(0)
+elseif mode == "next" or mode == "prev" then
+    local ordered = {}
+    for _, grp in ipairs(styles.groups()) do
+        for _, preset in ipairs(grp.items) do
+            ordered[#ordered + 1] = preset.id
+        end
+    end
+    if #ordered == 0 then
+        io.stderr:write("kaze-style: no presets available\n")
+        os.exit(1)
+    end
+    local cur = styles.current_style() or styles.DEFAULT
+    local idx = 1
+    for j, id in ipairs(ordered) do
+        if id == cur then
+            idx = j
+            break
+        end
+    end
+    local target_idx = (mode == "next")
+        and ((idx % #ordered) + 1)
+        or (((idx - 2) % #ordered) + 1)
+    apply_style_preset(ordered[target_idx], reload)
 elseif mode == "hub" then
     local sig = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
     if sig and sig ~= "" then
