@@ -1234,7 +1234,10 @@ impl LiveFeatures {
                 "settings",
                 "clipboard",
                 "calendar",
+                "color-picker",
+                "keybinds",
                 "notifications",
+                "theme-hub",
                 "wallpaper",
                 "vm",
                 "session",
@@ -4334,6 +4337,108 @@ fn rgb_to_hsl_and_oklch(r: u8, g: u8, b: u8) -> (String, String) {
     (hsl, oklch)
 }
 
+fn parse_int_literal(raw: &str) -> Option<i128> {
+    let cleaned: String = raw.trim().chars().filter(|&c| c != '_').collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let (neg, rest) = if let Some(s) = cleaned.strip_prefix('-') {
+        (true, s)
+    } else if let Some(s) = cleaned.strip_prefix('+') {
+        (false, s)
+    } else {
+        (false, cleaned.as_str())
+    };
+    let (radix, digits) =
+        if let Some(h) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16, h)
+        } else if let Some(b) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+            (2, b)
+        } else if let Some(o) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+            (8, o)
+        } else {
+            (10, rest)
+        };
+    if digits.is_empty() {
+        return None;
+    }
+    let mag = u128::from_str_radix(digits, radix).ok()?;
+    if neg {
+        let max_neg = (i128::MAX as u128) + 1;
+        if mag > max_neg {
+            return None;
+        }
+        if mag == max_neg {
+            Some(i128::MIN)
+        } else {
+            Some(-(mag as i128))
+        }
+    } else {
+        i128::try_from(mag).ok()
+    }
+}
+
+fn format_radix_value(val: i128, radix: u32) -> String {
+    let neg = val < 0;
+    let mag = val.unsigned_abs();
+    let body = match radix {
+        16 => format!("0x{mag:X}"),
+        2 => format!("0b{mag:b}"),
+        _ => mag.to_string(),
+    };
+    if neg {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+fn url_percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn url_percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn generate_password(len: usize) -> String {
+    const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_+=";
+    let count = len.clamp(8, 64);
+    let mut raw = vec![0u8; count];
+    fill_random_bytes(&mut raw);
+    raw.into_iter()
+        .map(|b| CHARSET[(b as usize) % CHARSET.len()] as char)
+        .collect()
+}
+
 fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
     let body = trimmed.strip_prefix('=')?.trim();
     let lower = body.to_ascii_lowercase();
@@ -4347,6 +4452,74 @@ fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
         score,
         ..LauncherResult::default()
     };
+    if body.is_empty() || lower == "help" {
+        let hints = [
+            (
+                "=now",
+                "Current Unix epoch, UTC and local time",
+                "Time",
+                1000.0,
+            ),
+            (
+                "=epoch <secs|iso>",
+                "Convert Unix epoch or ISO-8601 UTC",
+                "Time",
+                990.0,
+            ),
+            (
+                "=hex / =dec / =bin <n>",
+                "Convert integers across hex, dec and bin",
+                "Base",
+                980.0,
+            ),
+            (
+                "=b64 / =b64d <text>",
+                "Encode or decode Base64",
+                "B64",
+                970.0,
+            ),
+            (
+                "=url / =urld <text>",
+                "Percent-encode or decode URL text",
+                "URL",
+                960.0,
+            ),
+            (
+                "=len <text>",
+                "Count chars, UTF-8 bytes and words",
+                "Len",
+                950.0,
+            ),
+            ("=uuid", "Generate a random UUID v4", "UUID", 940.0),
+            (
+                "=pw [8..64]",
+                "Generate a random ASCII password",
+                "PW",
+                930.0,
+            ),
+            (
+                "=#ff8800",
+                "Convert HEX, rgb() or hsl() colors",
+                "Color",
+                920.0,
+            ),
+        ];
+        return Some(
+            hints
+                .into_iter()
+                .map(|(title, sub, badge, score)| LauncherResult {
+                    id: format!("copy:{title}"),
+                    provider_id: "Dev".to_owned(),
+                    title: title.to_owned(),
+                    subtitle: sub.to_owned(),
+                    glyph_name: "key".to_owned(),
+                    badge: badge.to_owned(),
+                    score,
+                    ..LauncherResult::default()
+                })
+                .collect(),
+        );
+    }
     if lower == "uuid" {
         let uuid = generate_uuid_v4();
         return Some(vec![copy_item(
@@ -4356,8 +4529,30 @@ fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
             1000.0,
         )]);
     }
-    if lower == "epoch" || lower.starts_with("epoch ") {
-        let arg = body.get(5..).map(str::trim).unwrap_or("");
+    if lower == "pw" || lower.starts_with("pw ") {
+        let arg = body.get(2..).map(str::trim).unwrap_or("");
+        let len = if arg.is_empty() {
+            20
+        } else {
+            match arg.parse::<usize>() {
+                Ok(n) => n.clamp(8, 64),
+                Err(_) => return Some(Vec::new()),
+            }
+        };
+        let pw = generate_password(len);
+        return Some(vec![copy_item(
+            pw,
+            &format!("Random {len}-char password - press Enter to copy"),
+            "PW",
+            1000.0,
+        )]);
+    }
+    if lower == "now" || lower == "epoch" || lower.starts_with("epoch ") {
+        let arg = if lower == "now" {
+            ""
+        } else {
+            body.get(5..).map(str::trim).unwrap_or("")
+        };
         if arg.is_empty() {
             let now = unix_now();
             let iso = format_utc_iso(now);
@@ -4381,8 +4576,28 @@ fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
             };
             let iso = format_utc_iso(secs);
             let local = format_local_unix_time(secs, "%Y-%m-%d %H:%M:%S");
+            let diff = secs.saturating_sub(unix_now());
+            let rel = if diff == 0 {
+                "now".to_owned()
+            } else {
+                let abs = diff.unsigned_abs();
+                let unit = if abs >= 86400 {
+                    format!("{}d", abs / 86400)
+                } else if abs >= 3600 {
+                    format!("{}h", abs / 3600)
+                } else if abs >= 60 {
+                    format!("{}m", abs / 60)
+                } else {
+                    format!("{abs}s")
+                };
+                if diff > 0 {
+                    format!("in {unit}")
+                } else {
+                    format!("{unit} ago")
+                }
+            };
             return Some(vec![
-                copy_item(iso, "UTC ISO-8601 timestamp", "UTC", 1000.0),
+                copy_item(iso, &format!("UTC ISO-8601 ({rel})"), "UTC", 1000.0),
                 copy_item(local, "Local timestamp", "Local", 990.0),
             ]);
         }
@@ -4403,6 +4618,84 @@ fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
             ]);
         }
         return Some(Vec::new());
+    }
+    if lower.starts_with("hex ") || lower.starts_with("dec ") || lower.starts_with("bin ") {
+        let prefix = &lower[..3];
+        let arg = body.get(3..).map(str::trim).unwrap_or("");
+        let Some(val) = parse_int_literal(arg) else {
+            return Some(Vec::new());
+        };
+        let hex_str = format_radix_value(val, 16);
+        let dec_str = format_radix_value(val, 10);
+        let bin_str = format_radix_value(val, 2);
+        let ordered = match prefix {
+            "hex" => [
+                (hex_str, "Hexadecimal - press Enter to copy", "HEX"),
+                (dec_str, "Decimal - press Enter to copy", "DEC"),
+                (bin_str, "Binary - press Enter to copy", "BIN"),
+            ],
+            "bin" => [
+                (bin_str, "Binary - press Enter to copy", "BIN"),
+                (dec_str, "Decimal - press Enter to copy", "DEC"),
+                (hex_str, "Hexadecimal - press Enter to copy", "HEX"),
+            ],
+            _ => [
+                (dec_str, "Decimal - press Enter to copy", "DEC"),
+                (hex_str, "Hexadecimal - press Enter to copy", "HEX"),
+                (bin_str, "Binary - press Enter to copy", "BIN"),
+            ],
+        };
+        return Some(
+            ordered
+                .into_iter()
+                .enumerate()
+                .map(|(i, (val, sub, badge))| {
+                    copy_item(val, sub, badge, 1000.0 - (i as f64) * 10.0)
+                })
+                .collect(),
+        );
+    }
+    if lower == "url" || lower.starts_with("url ") {
+        let payload = body.get(3..).map(str::trim_start).unwrap_or("");
+        if payload.is_empty() {
+            return Some(Vec::new());
+        }
+        return Some(vec![copy_item(
+            url_percent_encode(payload),
+            "URL percent-encoded - press Enter to copy",
+            "URL",
+            1000.0,
+        )]);
+    }
+    if lower == "urld" || lower.starts_with("urld ") {
+        let payload = body.get(4..).map(str::trim).unwrap_or("");
+        if payload.is_empty() {
+            return Some(Vec::new());
+        }
+        return match url_percent_decode(payload) {
+            Some(decoded) => Some(vec![copy_item(
+                decoded,
+                "URL decoded - press Enter to copy",
+                "URLD",
+                1000.0,
+            )]),
+            None => Some(Vec::new()),
+        };
+    }
+    if lower == "len" || lower.starts_with("len ") {
+        let payload = body.get(3..).map(str::trim_start).unwrap_or("");
+        if payload.is_empty() {
+            return Some(Vec::new());
+        }
+        let chars = payload.chars().count();
+        let bytes = payload.len();
+        let words = payload.split_whitespace().count();
+        let summary = format!("{chars} chars, {bytes} bytes, {words} words");
+        return Some(vec![
+            copy_item(summary, "Text metrics - press Enter to copy", "LEN", 1000.0),
+            copy_item(chars.to_string(), "Character count", "Chars", 990.0),
+            copy_item(bytes.to_string(), "UTF-8 byte count", "Bytes", 980.0),
+        ]);
     }
     if lower == "b64" || lower.starts_with("b64 ") {
         let payload = body.get(3..).map(str::trim_start).unwrap_or("");
@@ -4829,6 +5122,59 @@ mod tests {
         assert_eq!(color_res[0].title, "#FF8800");
         assert_eq!(color_res[1].title, "rgb(255, 136, 0)");
         assert!(color_res[3].title.starts_with("oklch("));
+
+        let help_res = features.search_providers("=", &[], &[], &[]);
+        assert!(help_res.len() >= 8);
+        assert!(help_res.iter().any(|r| r.title == "=now"));
+        let help_cmd = features.search_providers("=help", &[], &[], &[]);
+        assert_eq!(help_cmd.len(), help_res.len());
+
+        let now_res = features.search_providers("=now", &[], &[], &[]);
+        assert_eq!(now_res.len(), 3);
+        assert!(now_res[0].title.parse::<i64>().is_ok());
+
+        let hex_res = features.search_providers("=hex 255", &[], &[], &[]);
+        assert_eq!(hex_res[0].title, "0xFF");
+        assert_eq!(hex_res[1].title, "255");
+        assert_eq!(hex_res[2].title, "0b11111111");
+
+        let dec_res = features.search_providers("=dec 0x10", &[], &[], &[]);
+        assert_eq!(dec_res[0].title, "16");
+        let bin_res = features.search_providers("=bin 0o10", &[], &[], &[]);
+        assert_eq!(bin_res[0].title, "0b1000");
+        assert!(features
+            .search_providers("=hex not-a-number", &[], &[], &[])
+            .is_empty());
+
+        let url_res = features.search_providers("=url hello world&a=1", &[], &[], &[]);
+        assert_eq!(url_res[0].title, "hello%20world%26a%3D1");
+        let urld_res = features.search_providers("=urld hello%20world%26a%3D1", &[], &[], &[]);
+        assert_eq!(urld_res[0].title, "hello world&a=1");
+        assert!(features
+            .search_providers("=urld %ZZ", &[], &[], &[])
+            .is_empty());
+
+        let len_res = features.search_providers("=len hello kaze", &[], &[], &[]);
+        assert_eq!(len_res[0].title, "10 chars, 10 bytes, 2 words");
+        assert_eq!(len_res[1].title, "10");
+        assert_eq!(len_res[2].title, "10");
+
+        let pw_def = features.search_providers("=pw", &[], &[], &[]);
+        assert_eq!(pw_def.len(), 1);
+        assert_eq!(pw_def[0].title.len(), 20);
+        assert!(pw_def[0].title.is_ascii());
+        let pw_32 = features.search_providers("=pw 32", &[], &[], &[]);
+        assert_eq!(pw_32[0].title.len(), 32);
+        let pw_clamp = features.search_providers("=pw 2", &[], &[], &[]);
+        assert_eq!(pw_clamp[0].title.len(), 8);
+        assert!(features
+            .search_providers("=pw nope", &[], &[], &[])
+            .is_empty());
+
+        let pan_res = features.search_providers("/pan theme", &[], &[], &[]);
+        assert!(pan_res.iter().any(|r| r.id == "panel:theme-hub"));
+        let pan_kb = features.search_providers("/pan keybinds", &[], &[], &[]);
+        assert!(pan_kb.iter().any(|r| r.id == "panel:keybinds"));
     }
 
     #[test]

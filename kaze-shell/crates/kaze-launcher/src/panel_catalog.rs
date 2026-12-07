@@ -1,13 +1,19 @@
 use std::collections::BTreeMap;
 
 const BUILTIN: &[(&str, &str, &str)] = &[
+    ("calendar", "Calendar", "calendar"),
     ("clipboard", "Clipboard", "clipboard"),
+    ("color-picker", "Color Picker", "color-picker"),
     ("control-center", "Control center", "adjustments"),
+    ("keybinds", "Keybinds", "keyboard"),
     ("launcher", "Launcher", "search"),
+    ("overview", "Overview", "layout-grid"),
     ("polkit", "Authentication", "shield-lock"),
     ("session", "Session", "power"),
+    ("settings", "Settings", "settings"),
     ("setup-wizard", "Setup wizard", "wand"),
     ("test", "Test", "bug"),
+    ("theme-hub", "Theme Hub", "palette"),
     ("tray-drawer", "Tray drawer", "apps"),
     ("vm", "Virtual Machines", "cpu"),
     ("wallpaper", "Wallpaper", "wallpaper-selector"),
@@ -55,5 +61,33 @@ impl PanelCatalog {
             desc.glyph = "apps".into();
         }
         desc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PanelCatalog, BUILTIN};
+
+    #[test]
+    fn known_ids_and_describe_cover_all_builtin_panels() {
+        let catalog = PanelCatalog::default();
+        let ids: Vec<&str> = catalog.known_ids().collect();
+        assert_eq!(ids.len(), BUILTIN.len());
+        for &(id, expected_title, expected_glyph) in BUILTIN {
+            assert!(ids.contains(&id), "missing panel id {id}");
+            let desc = catalog.describe(id);
+            assert_eq!(desc.title, expected_title);
+            assert_eq!(desc.glyph, expected_glyph);
+        }
+        for required in [
+            "calendar",
+            "color-picker",
+            "keybinds",
+            "overview",
+            "settings",
+            "theme-hub",
+        ] {
+            assert!(ids.contains(&required));
+        }
     }
 }

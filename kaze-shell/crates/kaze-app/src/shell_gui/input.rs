@@ -725,6 +725,17 @@ impl ShellGuiState {
                     }
                     return changed;
                 }
+                if let InputEvent::Scroll { position, dy, .. } = event {
+                    if dy != 0.0 {
+                        let mut dock = self.build_dock_for_output(Some(out_key));
+                        if let Some(win_id) = dock.resolve_scroll_cycle(position, dy > 0.0) {
+                            self.pending_focus_window = Some(win_id);
+                            self.mark_dirty(id);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
                 if let InputEvent::Release { position, button } = event {
                     let mut dock = self.build_dock_for_output(Some(out_key));
                     let _ = dock.set_hover(position);

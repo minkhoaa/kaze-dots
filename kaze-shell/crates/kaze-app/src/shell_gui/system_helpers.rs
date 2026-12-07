@@ -627,6 +627,7 @@ pub(super) fn panel_keyboard_mode(panel: &PanelId) -> KeyboardMode {
                     | "theme-hub"
                     | "keybinds"
                     | "vm"
+                    | "wallpaper"
             ) =>
         {
             KeyboardMode::Exclusive

@@ -685,6 +685,35 @@ impl Dock {
         Some(DockClickOutcome::RestoreWindow(windows[0].id.clone()))
     }
 
+    pub fn resolve_scroll_cycle(&mut self, point: Point, forward: bool) -> Option<String> {
+        let _ = self.set_hover(point);
+        let (app_id, _) = self.hovered_hit_rect()?;
+        let windows = self
+            .app_meta
+            .get(&app_id)
+            .map(|m| m.windows.as_slice())
+            .unwrap_or(&[]);
+        if windows.is_empty() {
+            return None;
+        }
+        if windows.len() == 1 {
+            let w = &windows[0];
+            return (!w.active).then(|| w.id.clone());
+        }
+        let next_idx = if let Some(active_idx) = windows.iter().position(|w| w.active) {
+            if forward {
+                (active_idx + 1) % windows.len()
+            } else {
+                (active_idx + windows.len() - 1) % windows.len()
+            }
+        } else if forward {
+            0
+        } else {
+            windows.len() - 1
+        };
+        Some(windows[next_idx].id.clone())
+    }
+
     pub fn context_menu_entries(&self, index: usize) -> Vec<DockContextMenuEntry> {
         let Some(app) = self.state.apps.get(index) else {
             return Vec::new();

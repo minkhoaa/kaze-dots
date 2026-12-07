@@ -4202,3 +4202,85 @@ fn region_capture_annotate_action_opens_annotation_studio_with_cropped_image() {
         Some((80, 40))
     );
 }
+
+#[test]
+fn wallpaper_panel_uses_exclusive_keyboard_mode_and_dock_scroll_cycles_windows() {
+    assert_eq!(
+        panel_keyboard_mode(&PanelId::Custom("wallpaper".to_owned())),
+        KeyboardMode::Exclusive
+    );
+
+    let mut state = ShellGuiState::new();
+    state.desktop_entries = vec![DesktopEntry {
+        id: "foot".to_owned(),
+        name: "Foot".to_owned(),
+        exec: "foot".to_owned(),
+        icon: "foot".to_owned(),
+        path: std::path::PathBuf::from("/usr/share/applications/foot.desktop"),
+        ..DesktopEntry::default()
+    }];
+    state.pinned_apps = vec!["foot".to_owned()];
+    state.running_windows = vec![
+        LiveWindow {
+            id: "w1".to_owned(),
+            title: "Foot 1".to_owned(),
+            app_id: "foot".to_owned(),
+            workspace: "1".to_owned(),
+            focused: true,
+        },
+        LiveWindow {
+            id: "w2".to_owned(),
+            title: "Foot 2".to_owned(),
+            app_id: "foot".to_owned(),
+            workspace: "1".to_owned(),
+            focused: false,
+        },
+        LiveWindow {
+            id: "w3".to_owned(),
+            title: "Foot 3".to_owned(),
+            app_id: "foot".to_owned(),
+            workspace: "1".to_owned(),
+            focused: false,
+        },
+    ];
+
+    let mut dock = state.build_dock_for_output(Some("__primary__"));
+    let (dw, dh) = dock.recommended_size();
+    let probe = (0..dw)
+        .step_by(8)
+        .find_map(|x| {
+            let pt = Point {
+                x: x as f32,
+                y: (dh as f32) * 0.5,
+            };
+            dock.set_hover(pt);
+            dock.hovered_hit_rect()
+                .filter(|(id, _)| id.contains("foot"))
+                .map(|(_, rect)| Point {
+                    x: rect.x + rect.width * 0.5,
+                    y: rect.y + rect.height * 0.5,
+                })
+        })
+        .expect("foot dock icon hit rect");
+
+    assert!(state.handle_input(
+        "kaze-dock",
+        InputEvent::Scroll {
+            position: probe,
+            dx: 0.0,
+            dy: 1.0,
+        },
+    ));
+    assert_eq!(state.pending_focus_window.as_deref(), Some("w2"));
+
+    state.pending_focus_window = None;
+    assert!(state.handle_input(
+        "kaze-dock",
+        InputEvent::Scroll {
+            position: probe,
+            dx: 0.0,
+            dy: -1.0,
+        },
+    ));
+    assert_eq!(state.pending_focus_window.as_deref(), Some("w3"));
+}
