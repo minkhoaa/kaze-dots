@@ -38,6 +38,7 @@ pub struct WallpaperState<'a> {
     pub sort_glyph: &'a str,
     pub selected: Option<usize>,
     pub current_favorite: bool,
+    pub favorites_only: bool,
     pub show_names: bool,
     pub scroll_offset: f32,
     pub monitor_menu_open: bool,
@@ -69,6 +70,7 @@ impl Default for WallpaperState<'_> {
             sort_glyph: "sort-a-z",
             selected: None,
             current_favorite: false,
+            favorites_only: false,
             show_names: true,
             scroll_offset: 0.0,
             monitor_menu_open: false,
@@ -126,17 +128,6 @@ pub fn render_wallpaper_parity(
                 );
                 search_x += side + gap;
             }
-            draw.search_with_state(
-                canvas,
-                rect(search_x, y, px(210.0), side),
-                state.input,
-                state.filter,
-                state.cursor,
-                "Filter\u{2026}",
-                true,
-                !state.filter.is_empty(),
-                state.now_ms,
-            );
             let sort_glyph = if state.sort_glyph.is_empty() {
                 "sort-a-z"
             } else {
@@ -148,6 +139,7 @@ pub fn render_wallpaper_parity(
                 ("refresh", "refresh"),
                 ("sort", sort_glyph),
                 ("color", "color-picker"),
+                ("random", "arrows-shuffle"),
             ] {
                 x -= side;
                 draw.icon(
@@ -183,7 +175,20 @@ pub fn render_wallpaper_parity(
                 ColorRole::OnSurfaceVariant,
             );
             let w = flatten.measure(canvas, None).width;
-            flatten.draw(canvas, rect(x - gap - w, y, w, side));
+            let flatten_left = x - gap - w;
+            flatten.draw(canvas, rect(flatten_left, y, w, side));
+            let search_w = (flatten_left - gap - search_x).clamp(px(120.0), px(184.0));
+            draw.search_with_state(
+                canvas,
+                rect(search_x, y, search_w, side),
+                state.input,
+                state.filter,
+                state.cursor,
+                "Filter...",
+                true,
+                !state.filter.is_empty(),
+                state.now_ms,
+            );
 
             let y = y + side + gap;
             let modes = ["Dark", "Light", "Auto"];
@@ -249,6 +254,17 @@ pub fn render_wallpaper_parity(
                 rect(x, y, side, side),
                 ButtonVariant::Tonal,
                 Style::FONT_SIZE_BODY,
+            );
+            x += side + gap;
+            let fav_variant = if state.favorites_only {
+                ButtonVariant::TabActive
+            } else {
+                ButtonVariant::Tonal
+            };
+            draw.button(
+                canvas,
+                Button::new("favorites-filter", "Favorites", fav_variant),
+                rect(x, y, px(84.0), side),
             );
             let top = y + side + gap;
             paint_grid(
@@ -559,11 +575,33 @@ fn paint_grid(
         .iter()
         .enumerate()
         .filter(|(_, tile)| {
-            query.is_empty()
-                || tile.name.to_lowercase().contains(&query)
-                || tile.path.to_lowercase().contains(&query)
+            (!state.favorites_only || (!tile.directory && tile.favorite))
+                && (query.is_empty()
+                    || tile.name.to_lowercase().contains(&query)
+                    || tile.path.to_lowercase().contains(&query))
         })
         .collect();
+    if list.is_empty() {
+        canvas.hit("wallpaper-grid", view, ControlState::default());
+        let message = if state.favorites_only {
+            "No favorite wallpapers"
+        } else {
+            "No matching wallpapers"
+        };
+        let label = centered(draw.label(
+            canvas,
+            message,
+            Style::FONT_SIZE_BODY,
+            400,
+            ColorRole::OnSurfaceVariant,
+        ));
+        let lh = label.measure(canvas, Some(view.width)).height;
+        label.draw(
+            canvas,
+            rect(view.x, view.y + (view.height - lh) * 0.5, view.width, lh),
+        );
+        return;
+    }
     let gap = px(Style::SPACE_MD);
     let caption = px(Style::SPACE_XS + Style::FONT_SIZE_CAPTION * 1.4);
     let w = (view.width - gap * (COLUMNS - 1) as f32) / COLUMNS as f32;
@@ -758,5 +796,97 @@ fn paint_tile(
                 height,
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+    }
+
+    #[test]
+    fn wallpaper_toolbar_random_and_favorites_filter_render_without_overlap() {
+        let palette = Palette::dark_default();
+        let style = ExtraStyle::default();
+        let tiles = [
+            WallpaperTile {
+                path: "/walls/nature",
+                name: "nature",
+                directory: true,
+                favorite: true,
+                ..WallpaperTile::default()
+            },
+            WallpaperTile {
+                path: "/walls/kanagawa.png",
+                name: "kanagawa",
+                favorite: true,
+                ..WallpaperTile::default()
+            },
+            WallpaperTile {
+                path: "/walls/plain.png",
+                name: "plain",
+                favorite: false,
+                ..WallpaperTile::default()
+            },
+        ];
+        let (_, hits) = render_wallpaper_parity(
+            &palette,
+            &style,
+            &WallpaperState {
+                tiles: &tiles,
+                can_navigate_up: true,
+                favorites_only: true,
+                palette_name: "Kanagawa Wave",
+                ..WallpaperState::default()
+            },
+        );
+        let toolbar_ids = [
+            "navigate-up",
+            "random",
+            "favorites-filter",
+            "favorite-current",
+            "crop",
+            "monitor",
+            "sort",
+            "color",
+            "refresh",
+            "close",
+            "flatten",
+            "palette",
+        ];
+        let mut rects = Vec::new();
+        for id in toolbar_ids {
+            let hit = hits
+                .iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("missing toolbar hit {id}"));
+            assert!(
+                hit.rect.x >= 0.0
+                    && hit.rect.y >= 0.0
+                    && hit.rect.x + hit.rect.width <= WALLPAPER_PANEL_WIDTH + 1.0
+                    && hit.rect.y + hit.rect.height <= WALLPAPER_PANEL_HEIGHT + 1.0,
+                "hit {id} out of bounds: {:?}",
+                hit.rect
+            );
+            rects.push((id, hit.rect));
+        }
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !rects_overlap(rects[i].1, rects[j].1),
+                    "toolbar hits overlap: {} ({:?}) vs {} ({:?})",
+                    rects[i].0,
+                    rects[i].1,
+                    rects[j].0,
+                    rects[j].1
+                );
+            }
+        }
+        assert!(hits.iter().any(|h| h.id == "wallpaper:1"));
+        assert!(!hits.iter().any(|h| h.id == "wallpaper:0"));
+        assert!(!hits.iter().any(|h| h.id == "wallpaper:2"));
     }
 }

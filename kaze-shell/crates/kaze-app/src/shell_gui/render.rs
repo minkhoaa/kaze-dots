@@ -1779,7 +1779,7 @@ impl ShellGuiState {
                         ..extras::WallpaperTile::default()
                     })
                     .collect();
-                let filtered = self.wallpaper_panel.filtered_indices();
+                let filtered = self.wallpaper_filtered_indices();
                 let selected_tile = self
                     .wallpaper_keyboard_selected
                     .then(|| filtered.get(self.wallpaper_panel.selected).copied())
@@ -1846,6 +1846,7 @@ impl ShellGuiState {
                         sort_glyph,
                         selected: selected_tile,
                         current_favorite: current_fav,
+                        favorites_only: self.wallpaper_favorites_only,
                         scroll_offset,
                         monitor_menu_open: self.wallpaper_monitor_menu_open,
                         monitor_options: &monitor_opts,

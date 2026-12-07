@@ -2431,9 +2431,20 @@ impl ShellGuiState {
                         }
                     }
                 }
+                self.wallpaper_panel.selected = 0;
+                self.wallpaper_panel.scroll_offset = 0;
                 self.wallpaper_panel.items.clear();
                 self.populate_wallpapers_if_needed();
                 self.dirty = true;
+                self.mark_panel_dirty();
+                None
+            }
+            "favorites-filter" => {
+                self.wallpaper_favorites_only = !self.wallpaper_favorites_only;
+                self.wallpaper_panel.selected = 0;
+                self.wallpaper_panel.scroll_offset = 0;
+                self.dirty = true;
+                self.mark_panel_dirty();
                 None
             }
             "random" | "shuffle" => Some(WallpaperPanelAction::Shuffle),
@@ -2464,9 +2475,12 @@ impl ShellGuiState {
                 if self.wallpaper_flatten {
                     self.wallpaper_subdir = None;
                 }
+                self.wallpaper_panel.selected = 0;
+                self.wallpaper_panel.scroll_offset = 0;
                 self.wallpaper_panel.items.clear();
                 self.populate_wallpapers_if_needed();
                 self.dirty = true;
+                self.mark_panel_dirty();
                 None
             }
             "sort" => {
@@ -2506,9 +2520,12 @@ impl ShellGuiState {
                 None
             }
             "refresh" => {
+                self.wallpaper_panel.selected = 0;
+                self.wallpaper_panel.scroll_offset = 0;
                 self.wallpaper_panel.items.clear();
                 self.populate_wallpapers_if_needed();
                 self.dirty = true;
+                self.mark_panel_dirty();
                 None
             }
             "favorite-current" => {
@@ -2517,7 +2534,11 @@ impl ShellGuiState {
                     if !self.wallpaper_favorites.remove(&path) {
                         self.wallpaper_favorites.insert(path);
                     }
+                    if self.wallpaper_favorites_only {
+                        self.clamp_wallpaper_selection();
+                    }
                     self.dirty = true;
+                    self.mark_panel_dirty();
                 }
                 None
             }
@@ -2587,7 +2608,11 @@ impl ShellGuiState {
                         if !self.wallpaper_favorites.remove(&path) {
                             self.wallpaper_favorites.insert(path);
                         }
+                        if self.wallpaper_favorites_only {
+                            self.clamp_wallpaper_selection();
+                        }
                         self.dirty = true;
+                        self.mark_panel_dirty();
                     }
                     return None;
                 }
@@ -2595,15 +2620,19 @@ impl ShellGuiState {
                 if let Some(item) = self.wallpaper_panel.items.get(index) {
                     if self.wallpaper_dirs.contains(&item.path) {
                         self.wallpaper_subdir = Some(PathBuf::from(&item.path));
+                        self.wallpaper_panel.query.clear();
+                        self.wallpaper_panel.preedit.clear();
+                        self.wallpaper_panel.selected = 0;
+                        self.wallpaper_panel.scroll_offset = 0;
                         self.wallpaper_panel.items.clear();
                         self.populate_wallpapers_if_needed();
                         self.dirty = true;
+                        self.mark_panel_dirty();
                         return None;
                     }
                 }
                 self.wallpaper_panel.selected = self
-                    .wallpaper_panel
-                    .filtered_indices()
+                    .wallpaper_filtered_indices()
                     .iter()
                     .position(|&item| item == index)
                     .unwrap_or(0);

@@ -2298,3 +2298,172 @@ fn clipboard_ctrl_digit_ctrl_p_and_pinned_delete_confirmation() {
     ));
     assert!(state.panel_manager.active().is_none());
 }
+
+#[test]
+fn wallpaper_favorites_filter_ctrl_f_ctrl_r_and_shuffle_index_mapping() {
+    use kaze_ui::input::Modifiers;
+    let mut state = ShellGuiState::new();
+    state.settings.config.wallpaper.directory = "/tmp/kaze-wp-test-nonexistent".to_owned();
+    state.wallpaper_dirs.clear();
+    state
+        .wallpaper_dirs
+        .insert("/tmp/kaze-wp-test-nonexistent/sub".to_owned());
+    state.wallpaper_favorites.clear();
+    state
+        .wallpaper_favorites
+        .insert("/tmp/kaze-wp-test-nonexistent/fav1.png".to_owned());
+    state
+        .wallpaper_favorites
+        .insert("/tmp/kaze-wp-test-nonexistent/fav2.png".to_owned());
+    state.wallpaper_panel.set_items(vec![
+        kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+            path: "/tmp/kaze-wp-test-nonexistent/sub".to_owned(),
+            name: "sub".to_owned(),
+            active: false,
+        },
+        kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+            path: "/tmp/kaze-wp-test-nonexistent/plain.png".to_owned(),
+            name: "plain".to_owned(),
+            active: false,
+        },
+        kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+            path: "/tmp/kaze-wp-test-nonexistent/fav1.png".to_owned(),
+            name: "fav1".to_owned(),
+            active: false,
+        },
+        kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+            path: "/tmp/kaze-wp-test-nonexistent/fav2.png".to_owned(),
+            name: "fav2".to_owned(),
+            active: false,
+        },
+    ]);
+    state
+        .panel_manager
+        .open(PanelId::Custom("wallpaper".to_owned()));
+    assert_eq!(state.wallpaper_filtered_indices(), vec![0, 1, 2, 3]);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "f".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert!(state.wallpaper_favorites_only);
+    assert_eq!(state.wallpaper_filtered_indices(), vec![2, 3]);
+
+    let _ = state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowRight".into(),
+            modifiers: Modifiers::default(),
+        },
+    );
+    assert_eq!(state.wallpaper_panel.selected, 1);
+    let _ = state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowRight".into(),
+            modifiers: Modifiers::default(),
+        },
+    );
+    assert_eq!(state.wallpaper_panel.selected, 1);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "r".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    let picked = state.wallpaper_path.as_deref().unwrap_or("");
+    assert!(
+        picked == "/tmp/kaze-wp-test-nonexistent/fav1.png"
+            || picked == "/tmp/kaze-wp-test-nonexistent/fav2.png",
+        "unexpected shuffle pick: {picked}"
+    );
+    assert!(state.wallpaper_panel.selected < 2);
+
+    assert!(state.parity_wallpaper_action("favorites-filter").is_none());
+    assert!(!state.wallpaper_favorites_only);
+    assert_eq!(state.wallpaper_filtered_indices(), vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn wallpaper_layered_escape_and_keyboard_folder_enter() {
+    use kaze_ui::input::Modifiers;
+    let mut state = ShellGuiState::new();
+    state.settings.config.wallpaper.directory = "/tmp/kaze-wp-test-nonexistent".to_owned();
+    state.wallpaper_path = Some("/tmp/kaze-wp-test-nonexistent/current.png".to_owned());
+    let folder_path = "/tmp/kaze-wp-test-nonexistent/nature".to_owned();
+    state.wallpaper_dirs.clear();
+    state.wallpaper_dirs.insert(folder_path.clone());
+    state.wallpaper_panel.set_items(vec![
+        kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+            path: folder_path.clone(),
+            name: "nature".to_owned(),
+            active: false,
+        },
+        kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+            path: "/tmp/kaze-wp-test-nonexistent/current.png".to_owned(),
+            name: "current".to_owned(),
+            active: true,
+        },
+    ]);
+    state
+        .panel_manager
+        .open(PanelId::Custom("wallpaper".to_owned()));
+    state.wallpaper_panel.selected = 0;
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Enter".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.wallpaper_subdir, Some(PathBuf::from(&folder_path)));
+    assert_eq!(
+        state.wallpaper_path.as_deref(),
+        Some("/tmp/kaze-wp-test-nonexistent/current.png")
+    );
+
+    state.wallpaper_monitor_menu_open = true;
+    state.wallpaper_panel.query = "wave".to_owned();
+    state.wallpaper_favorites_only = true;
+
+    let esc = InputEvent::KeyPress {
+        key: "Escape".into(),
+        modifiers: Modifiers::default(),
+    };
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(!state.wallpaper_monitor_menu_open);
+    assert_eq!(state.wallpaper_panel.query, "wave");
+    assert!(state.wallpaper_favorites_only);
+    assert!(state.wallpaper_subdir.is_some());
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.wallpaper_panel.query.is_empty());
+    assert!(state.wallpaper_favorites_only);
+    assert!(state.wallpaper_subdir.is_some());
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(!state.wallpaper_favorites_only);
+    assert!(state.wallpaper_subdir.is_some());
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.wallpaper_subdir.is_none());
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc));
+    assert!(state.panel_manager.active().is_none());
+}

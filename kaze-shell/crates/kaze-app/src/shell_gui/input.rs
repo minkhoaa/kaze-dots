@@ -1151,6 +1151,49 @@ impl ShellGuiState {
                             return true;
                         }
                     }
+                    if matches!(
+                        self.panel_manager.active(),
+                        Some(PanelId::Custom(name)) if name == "wallpaper"
+                    ) {
+                        if self.wallpaper_monitor_menu_open
+                            || self.wallpaper_palette_menu_open
+                            || self.wallpaper_color_picker_open
+                        {
+                            self.wallpaper_monitor_menu_open = false;
+                            self.wallpaper_palette_menu_open = false;
+                            self.wallpaper_color_picker_open = false;
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if !self.wallpaper_panel.query.is_empty()
+                            || !self.wallpaper_panel.preedit.is_empty()
+                        {
+                            self.wallpaper_panel.query.clear();
+                            self.wallpaper_panel.preedit.clear();
+                            self.wallpaper_panel.selected = 0;
+                            self.wallpaper_panel.scroll_offset = 0;
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if self.wallpaper_favorites_only {
+                            self.wallpaper_favorites_only = false;
+                            self.wallpaper_panel.selected = 0;
+                            self.wallpaper_panel.scroll_offset = 0;
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if self.wallpaper_subdir.is_some() {
+                            let _ = self.parity_wallpaper_action("navigate-up");
+                            self.wallpaper_panel.selected = 0;
+                            self.wallpaper_panel.scroll_offset = 0;
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                    }
                 }
                 if self.panel_manager.dispatch(&event) {
                     if self.dmenu_active {
@@ -1840,8 +1883,7 @@ impl ShellGuiState {
                         } else if let InputEvent::Scroll { dy, .. } = event {
                             if parity {
                                 let max = self
-                                    .wallpaper_panel
-                                    .filtered_indices()
+                                    .wallpaper_filtered_indices()
                                     .len()
                                     .div_ceil(5)
                                     .saturating_sub(1);
@@ -1849,25 +1891,103 @@ impl ShellGuiState {
                                     scroll_index(self.wallpaper_panel.scroll_offset, dy, max);
                             }
                             None
-                        } else {
-                            if matches!(event, InputEvent::KeyPress { .. }) {
-                                self.wallpaper_keyboard_selected = true;
+                        } else if let InputEvent::KeyPress {
+                            ref key, modifiers, ..
+                        } = event
+                        {
+                            self.wallpaper_keyboard_selected = true;
+                            match key.as_str() {
+                                "r" | "R" if modifiers.control && !modifiers.alt => {
+                                    Some(WallpaperPanelAction::Shuffle)
+                                }
+                                "f" | "F"
+                                    if modifiers.control && !modifiers.shift && !modifiers.alt =>
+                                {
+                                    self.wallpaper_favorites_only = !self.wallpaper_favorites_only;
+                                    self.wallpaper_panel.selected = 0;
+                                    self.wallpaper_panel.scroll_offset = 0;
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                                "ArrowUp" | "Up" => {
+                                    self.wallpaper_panel.selected =
+                                        self.wallpaper_panel.selected.saturating_sub(5);
+                                    self.wallpaper_panel.sync_scroll_to_selection();
+                                    None
+                                }
+                                "ArrowDown" | "Down" => {
+                                    let count = self.wallpaper_filtered_indices().len();
+                                    if count > 0 {
+                                        self.wallpaper_panel.selected =
+                                            (self.wallpaper_panel.selected + 5).min(count - 1);
+                                        self.wallpaper_panel.sync_scroll_to_selection();
+                                    }
+                                    None
+                                }
+                                "ArrowLeft" | "Left" => {
+                                    self.wallpaper_panel.selected =
+                                        self.wallpaper_panel.selected.saturating_sub(1);
+                                    self.wallpaper_panel.sync_scroll_to_selection();
+                                    None
+                                }
+                                "ArrowRight" | "Right" => {
+                                    let count = self.wallpaper_filtered_indices().len();
+                                    if count > 0 {
+                                        self.wallpaper_panel.selected =
+                                            (self.wallpaper_panel.selected + 1).min(count - 1);
+                                        self.wallpaper_panel.sync_scroll_to_selection();
+                                    }
+                                    None
+                                }
+                                "Enter" | "Return" | "KP_Enter" => self
+                                    .wallpaper_filtered_indices()
+                                    .get(self.wallpaper_panel.selected)
+                                    .and_then(|&idx| self.wallpaper_panel.items.get(idx))
+                                    .map(|item| WallpaperPanelAction::Select(item.path.clone())),
+                                _ => self.wallpaper_panel.handle_input(event.clone()),
                             }
+                        } else {
                             self.wallpaper_panel.handle_input(event.clone())
                         };
                         if let Some(action) = action {
                             match action {
                                 WallpaperPanelAction::Select(path) => {
+                                    if self.wallpaper_dirs.contains(&path) {
+                                        self.wallpaper_subdir = Some(PathBuf::from(&path));
+                                        self.wallpaper_panel.query.clear();
+                                        self.wallpaper_panel.preedit.clear();
+                                        self.wallpaper_panel.selected = 0;
+                                        self.wallpaper_panel.scroll_offset = 0;
+                                        self.wallpaper_panel.items.clear();
+                                        self.populate_wallpapers_if_needed();
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
                                     self.apply_selected_wallpaper(&path);
                                 }
                                 WallpaperPanelAction::Shuffle => {
-                                    let candidates: Vec<String> = self
-                                        .wallpaper_panel
-                                        .items
-                                        .iter()
-                                        .filter(|item| !self.wallpaper_dirs.contains(&item.path))
-                                        .map(|item| item.path.clone())
-                                        .collect();
+                                    let filtered = self.wallpaper_filtered_indices();
+                                    let candidates: Vec<String> = if self.wallpaper_favorites_only {
+                                        filtered
+                                            .iter()
+                                            .filter_map(|&idx| self.wallpaper_panel.items.get(idx))
+                                            .filter(|item| {
+                                                !self.wallpaper_dirs.contains(&item.path)
+                                            })
+                                            .map(|item| item.path.clone())
+                                            .collect()
+                                    } else {
+                                        self.wallpaper_panel
+                                            .items
+                                            .iter()
+                                            .filter(|item| {
+                                                !self.wallpaper_dirs.contains(&item.path)
+                                            })
+                                            .map(|item| item.path.clone())
+                                            .collect()
+                                    };
                                     if !candidates.is_empty() {
                                         let seed = SystemTime::now()
                                             .duration_since(UNIX_EPOCH)
@@ -1876,22 +1996,27 @@ impl ShellGuiState {
                                             });
                                         let cur = self.wallpaper_path.as_deref().unwrap_or("");
                                         let scope = self.wallpaper_target_monitor.clone();
+                                        let category = if self.wallpaper_favorites_only {
+                                            "favorites"
+                                        } else {
+                                            "all"
+                                        };
                                         let path = self.wallpaper_shuffle_state.pick(
                                             &scope,
-                                            "all",
+                                            category,
                                             &candidates,
                                             cur,
                                             seed,
                                         );
                                         if !path.is_empty() {
                                             self.apply_selected_wallpaper(&path);
-                                            if let Some(idx) = self
-                                                .wallpaper_panel
-                                                .items
-                                                .iter()
-                                                .position(|item| item.path == path)
-                                            {
-                                                self.wallpaper_panel.selected = idx;
+                                            if let Some(pos) = filtered.iter().position(|&idx| {
+                                                self.wallpaper_panel
+                                                    .items
+                                                    .get(idx)
+                                                    .is_some_and(|item| item.path == path)
+                                            }) {
+                                                self.wallpaper_panel.selected = pos;
                                                 self.wallpaper_panel.sync_scroll_to_selection();
                                             }
                                         }
@@ -1903,6 +2028,7 @@ impl ShellGuiState {
                                 }
                             }
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                         if before

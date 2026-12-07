@@ -587,6 +587,7 @@ pub struct ShellGuiState {
     wallpaper_sort_mode: usize,
     wallpaper_flatten: bool,
     wallpaper_favorites: HashSet<String>,
+    wallpaper_favorites_only: bool,
     wallpaper_keyboard_selected: bool,
     monitor_w: u32,
     monitor_h: u32,
@@ -1129,6 +1130,7 @@ impl ShellGuiState {
             wallpaper_sort_mode: 0,
             wallpaper_flatten: false,
             wallpaper_favorites: HashSet::new(),
+            wallpaper_favorites_only: false,
             wallpaper_keyboard_selected: false,
             monitor_w: 1920,
             monitor_h: 1080,
@@ -5715,6 +5717,35 @@ impl ShellGuiState {
             self.style = style;
             self.dark_mode = dark;
             self.trigger_theme_templates(generated, dark);
+        }
+    }
+
+    pub(super) fn wallpaper_filtered_indices(&self) -> Vec<usize> {
+        let query = self.wallpaper_panel.query.to_lowercase();
+        self.wallpaper_panel
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let fav_ok = !self.wallpaper_favorites_only
+                    || (!self.wallpaper_dirs.contains(&item.path)
+                        && self.wallpaper_favorites.contains(&item.path));
+                let query_ok = query.is_empty()
+                    || item.name.to_lowercase().contains(&query)
+                    || item.path.to_lowercase().contains(&query);
+                (fav_ok && query_ok).then_some(index)
+            })
+            .collect()
+    }
+
+    pub(super) fn clamp_wallpaper_selection(&mut self) {
+        let count = self.wallpaper_filtered_indices().len();
+        if count == 0 {
+            self.wallpaper_panel.selected = 0;
+            self.wallpaper_panel.scroll_offset = 0;
+        } else {
+            self.wallpaper_panel.selected = self.wallpaper_panel.selected.min(count - 1);
+            self.wallpaper_panel.sync_scroll_to_selection();
         }
     }
 
