@@ -1,6 +1,3 @@
--- Pure-Lua mirror discovery, saturation math (Q1..Q4 burst-shaping + B1/B4),
--- pacman.conf parser, validators, and transactional commit/rollback helpers.
--- Strictly zero network/filesystem I/O inside pure functions.
 
 local json = require("kaze.json")
 
@@ -63,7 +60,6 @@ local function strip_bom(s)
     return tostring(s or "")
 end
 
--- Howard Hinnant's civil-to-days algorithm (UTC, zero locale/TZ dependencies).
 local function days_from_civil(y, m, d)
     if m <= 2 then
         y = y - 1
@@ -441,7 +437,6 @@ function M.parse_pacman_conf(text, opts)
         local sec = current_section
         for raw_line in (strip_bom(src_text) .. "\n"):gmatch("(.-)\r?\n") do
             local line = trim(raw_line)
-            -- Per pacman.conf(5), ONLY lines starting with '#' are comments; mid-line '#' is literal.
             if line ~= "" and line:sub(1, 1) ~= "#" then
                 local new_sec = line:match("^%[([^%]]+)%]$")
                 if new_sec then
@@ -606,7 +601,6 @@ function M.parse_mirrorlist_servers(text)
                 active[#active + 1] = norm
             end
         elseif not line:match("^##") then
-            -- Single-# commented Server = are alternates; ## marks maintainer-disabled mirrors.
             local comm_url = line:match("^#%s*Server%s*=%s*(%S+)$")
             if comm_url and M.is_safe_https_url(comm_url) then
                 local norm = comm_url:gsub("/+$", "")
@@ -692,7 +686,6 @@ function M.merge_candidates(...)
     return out
 end
 
--- Exact libalpm substitution: $repo -> repo, $arch -> base_arch (so $arch_v3 -> x86_64_v3).
 function M.expand_base_url(template, repo, base_arch)
     local url = tostring(template or "")
     url = url:gsub("%$repo", repo)
@@ -731,7 +724,6 @@ function M.parse_content_range(header)
     return tonumber(end_b), tonumber(total_b)
 end
 
--- Parse concatenated `*/desc` output from `bsdtar -xOf <repo>.db --include='*/desc'`.
 function M.parse_bsdtar_desc(text)
     local pkgs = {}
     local cur = {}
@@ -1116,7 +1108,6 @@ function M.parse_probe_line(line)
         }
     end
 
-    -- Backward-compatible 8-field format
     if #fields >= 8 then
         local id = tonumber(fields[1])
         local code = tonumber(fields[2])
@@ -1194,7 +1185,6 @@ function M.validate_probe_sample(parsed, payload_len, magic_bytes, limit, max_ti
         if allow_timeout then
             total = parsed.content_length or payload_len
         else
-            -- Guard against chunked 200 OK truncated by --max-filesize (exit 63 caught above, double-checked here)
             if parsed.content_length and parsed.content_length ~= payload_len then
                 return nil
             end
@@ -1242,8 +1232,6 @@ function M.validate_probe_sample(parsed, payload_len, magic_bytes, limit, max_ti
     }
 end
 
--- Split streamed (t_i, bytes_i) checkpoints into 4 equal time quartiles Q1..Q4.
--- Discards Q1 (TCP slow-start / initial burst) and detects burst-shaping.
 function M.analyze_stream_quartiles(checkpoints, total_wire_dt, total_bytes)
     local fallback_mbps = (total_bytes * 8.0) / (math.max(total_wire_dt or 0.01, 0.002) * 1e6)
     if type(checkpoints) ~= "table" or #checkpoints < 4 or not total_wire_dt or total_wire_dt < 0.25 then
@@ -1308,7 +1296,6 @@ function M.analyze_stream_quartiles(checkpoints, total_wire_dt, total_bytes)
     }
 end
 
--- Determine freshest corroborated Last-Modified timestamp (protects against future clock skew).
 function M.compute_freshest_timestamp(valid_list, now_ts)
     now_ts = now_ts or os.time()
     local all_ts = {}
@@ -1325,11 +1312,9 @@ function M.compute_freshest_timestamp(valid_list, now_ts)
     if #all_ts == 0 then
         return nil
     end
-    -- If >= 80% appear "in the future", host clock is probably behind; use all_ts.
     local pool = (#sane_ts >= #all_ts * 0.20 and #sane_ts > 0) and sane_ts or all_ts
     table.sort(pool, function(a, b) return a.ts > b.ts end)
 
-    -- Require >= 2 distinct hosts within 3600s if >= 2 distinct hosts exist
     local distinct_hosts = {}
     local host_count = 0
     for _, e in ipairs(pool) do
@@ -1398,7 +1383,6 @@ function M.filter_and_shortlist(samples_by_url, opts)
         else
             local wire = s.wire_mbps or s.mbps or 0
             local ttfb_s = (s.ttfb_ms or 0) / 1000.0
-            -- High-RTT / High-BW safe screening score
             item.screen_score = wire / (1.0 + ttfb_s / 0.25)
             eligible[#eligible + 1] = item
         end
@@ -1414,7 +1398,6 @@ function M.filter_and_shortlist(samples_by_url, opts)
         return a.url < b.url
     end)
 
-    -- Deduplicate by canonical host & effective redirect host
     local picked = {}
     local seen_url = {}
     local seen_host = {}
@@ -1579,7 +1562,6 @@ function M.rank_deep_results(deep_by_url, current_servers, opts)
         }
     end
 
-    -- Anchor size filter to Phase 1 median if supplied; otherwise filter only if >= 3 entries share a cluster
     local ref_size = anchor_size or (#all_totals >= 3 and M.median(all_totals) or nil)
     local filtered = {}
     if ref_size and ref_size > 0 then
@@ -1603,7 +1585,6 @@ function M.rank_deep_results(deep_by_url, current_servers, opts)
         return a.url < b.url
     end)
 
-    -- Deduplicate by canonical host & effective host
     local deduped = {}
     local seen_h, seen_eh = {}, {}
     for _, item in ipairs(filtered) do
@@ -1643,7 +1624,6 @@ function M.rank_deep_results(deep_by_url, current_servers, opts)
     local gain_pct = nil
 
     if current_primary and not current_entry then
-        -- Current #1 failed validation / freshness / secondary repos -> urgent replacement
         urgent = true
     elseif current_entry and best.url ~= current_primary then
         gain_pct = ((best.score - current_entry.score) / math.max(current_entry.score, 0.01)) * 100.0
@@ -1762,8 +1742,6 @@ function M.validate_mirrorlist_text(text)
     return true, server_count
 end
 
--- Build isolated temp pacman.conf for Stage 3 fakeroot pacman -Sw trials.
--- Optionally redirects Include = <orig_path> to staged winning mirrorlist paths.
 function M.build_temp_pacman_conf(base_conf_text, parallel_downloads, mirrorlist_overrides)
     mirrorlist_overrides = mirrorlist_overrides or {}
     local out = {}
@@ -1781,7 +1759,6 @@ function M.build_temp_pacman_conf(base_conf_text, parallel_downloads, mirrorlist
             or s:match("^DownloadUser%s*=")
             or s:match("^XferCommand%s*=")
         then
-            -- omitted for isolated temp cache benchmark
         elseif s:match("^SigLevel%s*=") then
             out[#out + 1] = "SigLevel = Never"
         else
@@ -1811,7 +1788,6 @@ function M.build_temp_pacman_conf(base_conf_text, parallel_downloads, mirrorlist
     return table.concat(out, "\n") .. "\n"
 end
 
--- Safely update ParallelDownloads inside [options] (comments out any duplicate active lines).
 function M.update_pacman_conf_parallel_downloads(base_conf_text, new_pd)
     local num = tonumber(new_pd)
     if not num or num ~= math.floor(num) or num < 1 or num > 32 then
@@ -1865,7 +1841,6 @@ function M.update_pacman_conf_parallel_downloads(base_conf_text, new_pd)
     return table.concat(out, "\n") .. "\n"
 end
 
--- Strict allowlist for root commit targets (blocks traversal, dotfiles, .pacnew, backups, subdirs).
 function M.is_allowed_commit_path(path)
     if type(path) ~= "string" or path == "" then
         return false
@@ -1899,7 +1874,6 @@ function M.escape_lua_pattern(s)
     return (tostring(s or ""):gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"))
 end
 
--- Filter and sort backup filenames belonging strictly to `<base>.kaze-bak-<YYYYMMDD_HHMMSS>[.N]`.
 function M.select_prunable_backups(base_name, filenames, keep_n)
     keep_n = keep_n or M.MAX_BACKUPS
     local pat = "^" .. M.escape_lua_pattern(base_name) .. "%.kaze%-bak%-%d%d%d%d%d%d%d%d_%d%d%d%d%d%d"

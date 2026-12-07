@@ -1,7 +1,3 @@
--- Pure-Lua TOML section/key/list drift checker for kaze-shell config.toml.
--- Zero I/O: compares repo default template against a user's editable config.toml
--- to surface newly added upstream sections, keys, and default bar/template items
--- without flagging intentional user value edits.
 
 local M = {}
 
@@ -190,7 +186,6 @@ function M.parse(text)
                 pending_depth = 0
             end
         elseif clean == "" then
-            -- ignore blank/comment lines
         elseif clean:sub(1, 2) == "[[" and clean:sub(-2) == "]]" then
             local name = trim(clean:sub(3, -3))
             current_name = "[[" .. name .. "]]"
@@ -245,7 +240,6 @@ function M.diff(template_text, user_text)
     local missing_keys = {}
     local missing_list_items = {}
 
-    -- Top-level keys (outside any [section])
     local tpl_root = tpl.sections[""]
     local usr_root = usr.sections[""]
     for _, k in ipairs(tpl_root.key_order) do

@@ -218,18 +218,47 @@ impl BarWidget for ShellWidget {
                                 || snapshot.monitor_name.is_empty()
                                 || workspace.monitor == snapshot.monitor_name)
                     })
-                    .map(|workspace| WidgetSubItem {
-                        id: format!("ws:{}", workspace.id),
-                        icon: None,
-                        label: workspace.name.clone(),
-                        tooltip: workspace.name.clone(),
-                        kind: WidgetSubItemKind::Workspace {
-                            id: workspace.id,
-                            active: workspace.active,
-                            occupied: workspace.occupied,
-                            urgent: workspace.urgent,
-                            alerted: workspace.alerted,
-                        },
+                    .map(|workspace| {
+                        let tooltip = if workspace.window_count > 0 && workspace.urgent {
+                            format!(
+                                "{} ({} {}, urgent)",
+                                workspace.name,
+                                workspace.window_count,
+                                if workspace.window_count == 1 {
+                                    "window"
+                                } else {
+                                    "windows"
+                                }
+                            )
+                        } else if workspace.window_count > 0 {
+                            format!(
+                                "{} ({} {})",
+                                workspace.name,
+                                workspace.window_count,
+                                if workspace.window_count == 1 {
+                                    "window"
+                                } else {
+                                    "windows"
+                                }
+                            )
+                        } else if workspace.urgent {
+                            format!("{} (urgent)", workspace.name)
+                        } else {
+                            workspace.name.clone()
+                        };
+                        WidgetSubItem {
+                            id: format!("ws:{}", workspace.id),
+                            icon: None,
+                            label: workspace.name.clone(),
+                            tooltip,
+                            kind: WidgetSubItemKind::Workspace {
+                                id: workspace.id,
+                                active: workspace.active,
+                                occupied: workspace.occupied,
+                                urgent: workspace.urgent,
+                                alerted: workspace.alerted,
+                            },
+                        }
                     })
                     .collect();
             }
@@ -1197,5 +1226,73 @@ mod tests {
             Some(ColorSpec::Role(ColorRole::Primary))
         );
         assert!(active_view.tooltip.contains("2 running: alpine,debian"));
+    }
+
+    #[test]
+    fn workspaces_widget_formats_tooltips_and_filters_only_monitor() {
+        let cfg = config(&[("only_monitor", WidgetSettingValue::Bool(true))]);
+        let ws_widget = make("workspaces", Some(&cfg));
+        let snap = BarSnapshot {
+            monitor_name: "DP-1".into(),
+            workspaces: vec![
+                WorkspaceSnapshot {
+                    id: 1,
+                    name: "1".into(),
+                    active: true,
+                    occupied: true,
+                    urgent: false,
+                    alerted: false,
+                    window_count: 1,
+                    monitor: "DP-1".into(),
+                },
+                WorkspaceSnapshot {
+                    id: 2,
+                    name: "2".into(),
+                    active: false,
+                    occupied: true,
+                    urgent: true,
+                    alerted: true,
+                    window_count: 3,
+                    monitor: "DP-1".into(),
+                },
+                WorkspaceSnapshot {
+                    id: 3,
+                    name: "3".into(),
+                    active: false,
+                    occupied: false,
+                    urgent: true,
+                    alerted: true,
+                    window_count: 0,
+                    monitor: "DP-1".into(),
+                },
+                WorkspaceSnapshot {
+                    id: 4,
+                    name: "4".into(),
+                    active: false,
+                    occupied: false,
+                    urgent: false,
+                    alerted: false,
+                    window_count: 0,
+                    monitor: "DP-1".into(),
+                },
+                WorkspaceSnapshot {
+                    id: 5,
+                    name: "5".into(),
+                    active: false,
+                    occupied: true,
+                    urgent: false,
+                    alerted: false,
+                    window_count: 2,
+                    monitor: "HDMI-A-1".into(),
+                },
+            ],
+            ..BarSnapshot::default()
+        };
+        let view = ws_widget.view(&snap);
+        assert_eq!(view.sub_items.len(), 4);
+        assert_eq!(view.sub_items[0].tooltip, "1 (1 window)");
+        assert_eq!(view.sub_items[1].tooltip, "2 (3 windows, urgent)");
+        assert_eq!(view.sub_items[2].tooltip, "3 (urgent)");
+        assert_eq!(view.sub_items[3].tooltip, "4");
     }
 }

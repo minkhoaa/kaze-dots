@@ -459,9 +459,6 @@ local function set_edge_to_edge_workspace(ws_id, rule_name, target_mon)
     ))
 end
 
--- Disables the temporary per-workspace rule via :set_enabled(false) so smart_gaps (w[tv1])
--- is never overridden and the workspace is never permanently pinned to a single monitor,
--- while re-preserving persistent = true for workspaces 1..persistent_workspaces.
 local function restore_workspace_edges(ws_id, rule_name)
     if ws_id == nil or tostring(ws_id) == "" then return end
     local cfg = hypr_user.load()
@@ -982,7 +979,6 @@ end
     strip_virtual_share_runtime_monitor()
 end
 
--- Parse CLI args
 local cmd = nil
 local sub_arg = nil
 local profile_action = nil
@@ -1169,8 +1165,6 @@ local function run_external_confirm_dialog(ext_name, internal_name)
     if not timeout_sec or timeout_sec <= 0 then
         timeout_sec = 15
     end
-    -- Give kaze-shell a brief moment to re-anchor layer-shell onto the external monitor
-    -- after disabling the internal display so the confirmation prompt renders cleanly.
     if timeout_sec >= 1 then
         os.execute("sleep 0.25")
     end
@@ -1190,7 +1184,6 @@ local function run_external_confirm_dialog(ext_name, internal_name)
     return "revert"
 end
 
--- Internal confirmation prompt stage (runs strictly under display-menu.lock, never holding display.lock)
 if confirm_external then
     if os.getenv("KAZE_DISPLAY_MENU_LOCKED") ~= "1" then
         local st, out = run_locked_subcmd(menu_lock_path(), nil, "KAZE_DISPLAY_MENU_LOCKED", {
@@ -1238,8 +1231,6 @@ if cmd == "--hotplug" and not pick_only and os.getenv("KAZE_DISPLAY_LOCKED") ~= 
     end
 end
 
--- Split lock phase 1: interactive dmenu picking runs under display-menu.lock (flock -n),
--- releasing display-menu.lock before acquiring display.lock for Hyprland/state mutations.
 if not pick_only and not stage_external and not revert_external and is_interactive_pick(cmd, sub_arg) then
     if os.getenv("KAZE_DISPLAY_MENU_LOCKED") ~= "1" and os.getenv("KAZE_DISPLAY_LOCKED") ~= "1" then
         local pick_argv = { "--pick-only", cmd }
@@ -1278,9 +1269,6 @@ if not pick_only and not stage_external and not revert_external and is_interacti
     end
 end
 
--- Split lock phase 2: Hyprland/state mutations run strictly under display.lock.
--- Normal mutations use flock -n (drop duplicate key taps); critical lifecycle operations
--- (--on-disconnect, cleanup, --revert-external) wait up to 5s and never silently drop.
 if not pick_only and cmd ~= "--list" then
     if revert_external then
         if os.getenv("KAZE_DISPLAY_LOCKED") ~= "1" then
@@ -1365,7 +1353,6 @@ if not pick_only and cmd ~= "--list" then
         if no_confirm then
             mut_argv[#mut_argv + 1] = "--no-confirm"
         end
-        -- DND becomes visible before present finishes saving state. Stop must wait for that state.
         local stopping = cmd == "stop-present" or cmd == "stop-mirror"
         local st = run_locked_subcmd(mutation_lock_path(), stopping and 5 or nil, "KAZE_DISPLAY_LOCKED", mut_argv, false)
         if st == 75 then
@@ -1380,7 +1367,6 @@ if not pick_only and cmd ~= "--list" then
     end
 end
 
--- Handle cleanup first (must never fail logout even if compositor/monitors are unavailable)
 if cmd == "cleanup" then
     local state = load_state()
     if state.mirror_pid then
@@ -1500,8 +1486,6 @@ if cmd == "--on-disconnect" then
         or rec.restore_bar
         or rec.restore_dnd
         or (#rec.eval_cmds > 0)
-    -- Disabling the internal panel during External Only fires monitor.removed on Hyprland 0.57+;
-    -- exit without saving state so we never bump state.generation and cancel the 15s auto-revert.
     if not has_mutation then
         os.exit(0)
     end
@@ -1548,8 +1532,6 @@ if cmd == "--on-disconnect" then
         or display.pick_primary_enabled(d_int, d_exts)
     if rec.recover_internal then
         os.execute("sleep 0.12")
-        -- Rescue any non-virtual workspaces that Hyprland temporarily migrated onto kaze-share
-        -- when external display disconnected while eDP-1 was disabled (External Only + Virtual Share).
         if rec.internal_name and state.virtual_monitor == "kaze-share" then
             local vws = tonumber(state.virtual_workspace) or -1
             local wss = get_workspaces_and_clients()
@@ -1587,7 +1569,6 @@ if cmd == "--on-disconnect" then
     end
     save_state(state)
     refresh_present_indicator(state)
-    -- If External Only confirmation was open on the unplugged output, close kaze-shell launcher cleanly.
     local rpath = revert_file_path()
     if rec.recover_internal and rpath and fs.file_exists(rpath) then
         os.remove(rpath)
@@ -1765,7 +1746,6 @@ local function run_present(ws_arg, ext_mon)
             existing_ws
         )
     end
-    -- If the user explicitly moved the virtual-share workspace onto HDMI, assign a fresh workspace to kaze-share.
     if state.virtual_monitor == "kaze-share" and state.virtual_workspace and tostring(state.virtual_workspace) == tostring(ws_id) then
         local replacement_ws = display.pick_clean_workspace_id(build_occupied_workspaces(existing_ws, { ws_id }))
         restore_workspace_edges(ws_id, "kaze-share-edge")
@@ -1799,7 +1779,6 @@ local function run_toggle_virtual_control()
             notify("Exited kaze-share control", "Returned focus to " .. (primary and primary.name or "laptop"), "low")
             return
         end
-        -- Stale state (wl-mirror already exited and focus is off kaze-share): clear and re-enter cleanly.
         state.control_virtual = nil
         state.control_pid = nil
         state.saved_virtual_laptop_workspace = nil
@@ -1842,8 +1821,6 @@ local function run_toggle_virtual_control()
         os.exit(1)
     end
 
-    -- Wait briefly for wl-mirror to map its fullscreen surface on primary before focusing
-    -- kaze-share so the newly mapped fullscreen output cannot pull monitor focus back.
     wait_for_window_title("kaze-share-control", 12)
     hypr_eval('hl.dispatch(hl.dsp.focus({ monitor = "kaze-share" }))')
     state.control_virtual = true
@@ -2203,7 +2180,6 @@ local function run_toggle_window_share()
     local primary_ws = (primary and primary.active_workspace) or 1
     local win_ws = type(win.workspace) == "table" and tonumber(win.workspace.id) or nil
 
-    -- If focused window is already on either shared target, pull it back to primary workspace.
     if share_mon then
         local share_ws = state.virtual_workspace or share_mon.active_workspace or 9
         if (share_mon.id ~= nil and win.monitor == share_mon.id) or (win_ws ~= nil and win_ws == tonumber(share_ws)) then
@@ -2293,8 +2269,6 @@ local function run_standard_mode(mode_name)
         os.exit(1)
     end
 
-    -- Safety guard for External Only: enable external output first and confirm it woke up
-    -- before disabling the internal panel so both screens can never go black simultaneously.
     if mode_name == "external" and target_ext and target_ext.disabled then
         ensure_dpms_awake(monitors)
         if plan.needs_reload then
@@ -2408,7 +2382,6 @@ local function run_standard_mode(mode_name)
             }) .. "\n")
             return
         end
-        -- Inline fallback when flock is unavailable
         local verdict = run_external_confirm_dialog(plan.target_ext, revert_plan.internal_name)
         if verdict == "keep" then
             if rpath then os.remove(rpath) end
@@ -2557,8 +2530,6 @@ if cmd == "--menu" then
     sub_arg = picked.arg
 end
 
--- When running in --pick-only phase (holding display-menu.lock), finish any follow-up
--- workspace picker dmenu, then emit the concrete command JSON and exit to release the menu lock.
 if pick_only then
     if (cmd == "present" or cmd == "switch-present") and (not sub_arg or sub_arg == "") then
         if not target_ext then

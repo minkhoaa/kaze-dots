@@ -6,7 +6,6 @@ function M.build(cfg)
     local defaults = hypr_user.defaults()
     cfg = cfg or defaults
     local terminal = cfg.terminal or defaults.terminal
-    -- Hotkeys do not need an exit status; $TERMINAL keeps footclient's wait semantics.
     local terminal_cmd = terminal == "kaze-footclient" and "kaze-footclient -N" or terminal
     local browser_cmd = cfg.browser or defaults.browser
     local editor_cmd = cfg.editor or defaults.editor
@@ -24,7 +23,6 @@ function M.build(cfg)
     end
 
     local entries = {
-        -- Kaze Shell Launchers, Panels, Layouts & Dynamic Island
         {
             group = "Launchers",
             chord = "SUPER + SUPER_L",
@@ -131,7 +129,6 @@ function M.build(cfg)
             cmd = "kaze-shell msg clipboard-toggle",
         },
 
-        -- Session & Shell Controls
         {
             group = "System",
             chord = "CTRL + ALT + Delete",
@@ -238,7 +235,6 @@ function M.build(cfg)
             release = true,
         },
 
-        -- Core Applications
         {
             group = "Apps",
             chord = "SUPER + T",
@@ -296,7 +292,6 @@ function M.build(cfg)
             cmd = "kaze-project --split",
         },
 
-        -- Quick TUI Utilities & On-Demand System Monitor
         {
             group = "Tools",
             chord = "SUPER + ALT + W",
@@ -362,7 +357,6 @@ function M.build(cfg)
             cmd = "kaze-vm --menu",
         },
 
-        -- Screenshots, Recording & Color Picker
         {
             group = "Capture",
             chord = "Print",
@@ -421,7 +415,6 @@ function M.build(cfg)
             cmd = "kaze-record --menu",
         },
 
-        -- Window Management & Groups
         {
             group = "Windows",
             chord = "SUPER + Q",
@@ -718,7 +711,6 @@ function M.build(cfg)
         mouse = true,
     }
 
-    -- Workspaces 1..10
     for i = 1, 10 do
         local key = tostring(i % 10)
         local ws = tostring(i)
@@ -750,7 +742,6 @@ function M.build(cfg)
         }
     end
 
-    -- Relative workspace navigation & moves
     local rel_ws = {
         { chord = "SUPER + mouse_down", display = "Super + Scroll / Ctrl+Super+Left/Right", display_desc = "Cycle workspaces", desc = "Next workspace", kind = "focus", args = { workspace = "+1" } },
         { chord = "SUPER + mouse_up", display = false, desc = "Previous workspace", kind = "focus", args = { workspace = "-1" } },
@@ -770,7 +761,6 @@ function M.build(cfg)
         entries[#entries + 1] = item
     end
 
-    -- Special workspaces (scratchpad + named specials)
     local specials = {
         { chord = "SUPER + S", display = "Super + S", desc = "Toggle scratchpad", kind = "toggle_special", workspace = "scratch" },
         { chord = "SUPER + ALT + S", display = "Super + Alt + S / Ctrl+Super+Shift+Up", desc = "Move window to scratchpad", kind = "window_move", args = { workspace = "special:scratch" } },
@@ -788,7 +778,6 @@ function M.build(cfg)
         entries[#entries + 1] = item
     end
 
-    -- Hardware OSD & Media via Kaze Shell IPC
     local media = {
         {
             chord = "XF86AudioRaiseVolume",
@@ -927,7 +916,6 @@ function M.build(cfg)
         item.group = "Media"
         entries[#entries + 1] = item
     end
-    -- Wayland only reports modifier changes to the focused client.
     for _, chord in ipairs({ "Caps_Lock", "Num_Lock" }) do
         entries[#entries + 1] = {
             group = "Desktop", chord = chord, display = false, desc = "Update lock-key state",
@@ -936,7 +924,6 @@ function M.build(cfg)
         }
     end
 
-    -- A pointer-only layer may not receive wl_keyboard modifier updates.
     for side, chord in ipairs({ "Shift_L", "Shift_R" }) do
         for _, release in ipairs({ false, true }) do
             entries[#entries + 1] = {

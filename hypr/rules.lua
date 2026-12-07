@@ -16,7 +16,6 @@ hl.window_rule({
     no_focus = true,
 })
 
--- Optional C++ native Smart Gaps ("no gaps when only 1 tiled window")
 if cfg.smart_gaps == true and hl.workspace_rule then
     hl.workspace_rule({ workspace = "w[tv1]", gaps_out = 0, gaps_in = 0 })
     hl.workspace_rule({ workspace = "f[1]", gaps_out = 0, gaps_in = 0 })
@@ -34,7 +33,6 @@ if cfg.smart_gaps == true and hl.workspace_rule then
     })
 end
 
--- Context-aware state borders (pinned -> error/accent, fullscreen -> secondary)
 hl.window_rule({
     name = "state-border-pinned",
     match = { pin = true },
@@ -60,7 +58,6 @@ hl.window_rule({
     size = "(monitor_w*0.58) (monitor_h*0.64)",
 })
 
--- Thunar modal/progress/rename/properties dialogs float cleanly without disrupting tiled layouts
 hl.window_rule({
     name = "thunar-dialogs",
     match = {
@@ -71,7 +68,6 @@ hl.window_rule({
     center = true,
 })
 
--- Floating TUI drawer (sysmon / btop), centered Mirror Optimizer TUI, and top dropdown
 local drawer_x = tonumber(cfg.tui_drawer_x) or 58
 hl.window_rule({
     name = "kaze-tui-drawer",
@@ -177,7 +173,6 @@ hl.window_rule({
     center = true,
 })
 
--- Disable Hyprland layer animations on kaze-shell surfaces so spring physics never double-animate or tear.
 hl.layer_rule({
     name = "kaze-shell-no-anim",
     match = {
@@ -186,7 +181,6 @@ hl.layer_rule({
     no_anim = true,
 })
 
--- Subtle blur for Dynamic Island, popups, OSD, Notifications, Switcher & Dock when active preset enables blur.
 hl.layer_rule({
     name = "kaze-shell-blur",
     match = {
@@ -196,7 +190,6 @@ hl.layer_rule({
     ignore_alpha = 0.25,
 })
 
--- Explicit override when per-monitor dock config sets compositor_blur = false.
 hl.layer_rule({
     name = "kaze-dock-noblur",
     match = {

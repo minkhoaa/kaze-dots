@@ -1,5 +1,3 @@
--- Minimal Hyprland-only settings loader (defaults + optional ~/.config/hypr/user.lua).
--- kaze-shell natively owns bar layout, theme/palettes, wallpaper, idle, lockscreen, and Night Light.
 local fs = require("kaze.fs")
 
 local M = {}
@@ -133,7 +131,6 @@ function M.no_hardware_cursors(cfg, drm_root)
     return 2
 end
 
--- Resolved visual settings shared between hypr/core.lua and Focus/Game Mode restore.
 function M.visual_config(cfg)
     cfg = cfg or DEFAULTS
     local blur = type(cfg.blur) == "table" and cfg.blur or {}

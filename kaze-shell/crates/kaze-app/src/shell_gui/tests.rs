@@ -4404,3 +4404,68 @@ fn toast_middle_and_right_click_dismiss_clears_reply_pause_and_hover_state() {
         assert!(state.notifications.items.iter().all(|n| n.id != notif_id));
     }
 }
+
+#[test]
+fn multi_monitor_bar_snapshot_filters_workspaces_per_output_when_only_monitor_enabled() {
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+
+    let mut state = ShellGuiState::new();
+    state.workspaces = vec![
+        Workspace {
+            id: 1,
+            name: "1".to_owned(),
+            active: true,
+        },
+        Workspace {
+            id: 2,
+            name: "2".to_owned(),
+            active: false,
+        },
+        Workspace {
+            id: 3,
+            name: "3".to_owned(),
+            active: false,
+        },
+        Workspace {
+            id: 4,
+            name: "4".to_owned(),
+            active: false,
+        },
+    ];
+    state.workspace_outputs.insert(1, "DP-1".to_owned());
+    state.workspace_outputs.insert(2, "DP-1".to_owned());
+    state.workspace_outputs.insert(3, "HDMI-A-1".to_owned());
+    state.workspace_outputs.insert(4, "HDMI-A-1".to_owned());
+
+    let mut ws_cfg = kaze_config::config_types::WidgetConfig::default();
+    ws_cfg
+        .settings
+        .insert("only_monitor".into(), WidgetSettingValue::Bool(true));
+    let widget = kaze_shell_bar::widgets_shell::create_shell_widget(
+        "workspaces",
+        "workspaces",
+        &kaze_config::config_types::BarConfig::default(),
+        Some(&ws_cfg),
+    )
+    .expect("workspaces widget");
+
+    let dp_snap = state.build_bar_snapshot_for_output(Some("DP-1"));
+    assert_eq!(dp_snap.monitor_name, "DP-1");
+    let dp_ids: Vec<String> = widget
+        .view(&dp_snap)
+        .sub_items
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(dp_ids, vec!["ws:1", "ws:2"]);
+
+    let hdmi_snap = state.build_bar_snapshot_for_output(Some("HDMI-A-1"));
+    assert_eq!(hdmi_snap.monitor_name, "HDMI-A-1");
+    let hdmi_ids: Vec<String> = widget
+        .view(&hdmi_snap)
+        .sub_items
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(hdmi_ids, vec!["ws:3", "ws:4"]);
+}

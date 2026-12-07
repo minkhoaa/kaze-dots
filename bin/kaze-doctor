@@ -374,7 +374,6 @@ else
     report_ok(string.format("profile: %s (kaze-shell native)", profile))
 end
 
--- 1. Required binaries in PATH for active profile
 local MINIMAL_BINS = {
     "hyprland", "hyprctl", "kaze-shell", "notify-send",
     "foot", "footclient", "zsh", "wl-copy", "wl-paste",
@@ -419,7 +418,6 @@ if profile == "full" then
     end
 end
 
--- 2. Symlink integrity across XDG_CONFIG_HOME, XDG_DATA_HOME, and ~/.local/bin
 do
     local config_home = fs.config_dir()
     local data_home = fs.data_dir()
@@ -544,7 +542,6 @@ done
     end
 end
 
--- 3. Native config syntax checks (kaze-shell + Foot)
 do
     local kshell_cfg = fs.config_dir() .. "/kaze-shell/config.toml"
     if has_kaze_shell and fs.file_exists(kshell_cfg) then
@@ -689,7 +686,6 @@ exit "$ok"
     end
 end
 
--- 4. UTF-8 locale check
 do
     local lc_all = os.getenv("LC_ALL")
     local lc_ctype = os.getenv("LC_CTYPE")
@@ -707,7 +703,6 @@ do
     end
 end
 
--- 5. Passive shell diagnostics also work on non-Hyprland sessions.
 local hypr_sig = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
 if has_kaze_shell and not offline then
     local inspect = fs.capture("kaze-shell inspect 2>/dev/null") or ""

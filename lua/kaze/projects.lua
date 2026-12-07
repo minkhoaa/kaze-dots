@@ -1,4 +1,3 @@
--- Pure-Lua project discovery and launch command builder for `kaze-project`.
 local fs = require("kaze.fs")
 local json = require("kaze.json")
 
@@ -98,7 +97,6 @@ function M.discover(cfg, opts)
         end
     end
 
-    -- 1. Frecent directories from zoxide first
     if cmd_exists("zoxide") then
         local z_out = capture("zoxide query -l 2>/dev/null") or ""
         for line in z_out:gmatch("[^\r\n]+") do
@@ -106,7 +104,6 @@ function M.discover(cfg, opts)
         end
     end
 
-    -- 2. Git repositories & direct subdirectories under configured project roots
     local roots = M.resolve_roots(cfg, { home = home, is_dir = is_dir })
     if #roots > 0 then
         if cmd_exists("fd") then

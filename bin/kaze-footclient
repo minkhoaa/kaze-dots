@@ -51,9 +51,6 @@ local function read_overrides(path)
     ini:close()
 end
 
--- foot --server keeps its startup palette. Pass kaze-shell's live generated
--- theme file as per-window overrides so new terminals pick up theme switches
--- immediately without restarting the server or killing open shells.
 local cfg_dir = fs.config_dir()
 read_overrides(cfg_dir .. "/foot/foot.ini")
 read_overrides(cfg_dir .. "/foot/themes/kaze-shell")

@@ -151,8 +151,17 @@ impl ShellGuiState {
     }
 
     pub(super) fn build_bar_snapshot(&self) -> BarSnapshot {
+        self.build_bar_snapshot_for_output(None)
+    }
+
+    pub(super) fn build_bar_snapshot_for_output(&self, output_name: Option<&str>) -> BarSnapshot {
         let alerted: HashSet<&str> = self.workspace_alerts.iter().map(String::as_str).collect();
+        let monitor_name = output_name
+            .filter(|name| !name.is_empty() && *name != "__primary__")
+            .map(str::to_owned)
+            .unwrap_or_default();
         BarSnapshot {
+            monitor_name,
             workspaces: self
                 .workspaces
                 .iter()
@@ -172,7 +181,11 @@ impl ShellGuiState {
                         urgent: is_alerted,
                         alerted: is_alerted,
                         window_count: count,
-                        monitor: String::new(),
+                        monitor: self
+                            .workspace_outputs
+                            .get(&ws.id)
+                            .cloned()
+                            .unwrap_or_default(),
                     }
                 })
                 .collect(),
@@ -587,6 +600,7 @@ impl ShellGuiState {
     pub(super) fn bar_cache_hit_and_render(
         &mut self,
         cache_key: &str,
+        output_name: Option<&str>,
         bar_cfg: &kaze_config::config_types::BarConfig,
         width: u32,
         height: u32,
@@ -597,7 +611,7 @@ impl ShellGuiState {
         } else {
             (width.max(320), height.max(24))
         };
-        let snapshot = self.build_bar_snapshot();
+        let snapshot = self.build_bar_snapshot_for_output(output_name);
         let widget_configs = &self.settings.config.widgets;
         let rebuild = match self.bar_caches.get(cache_key) {
             Some(entry) => {

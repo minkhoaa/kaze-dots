@@ -1,4 +1,3 @@
--- Strict pure-Lua JSON decoder (0 I/O) supporting UTF-16 surrogate pairs.
 local M = {}
 
 local function utf8_from_codepoint(cp)

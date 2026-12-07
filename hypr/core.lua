@@ -4,8 +4,6 @@ local cfg = ctx.cfg
 
 local vis = hypr_user.visual_config(cfg)
 
--- Fallback neutral colors before kaze-shell's built-in Hyprland template runs.
--- Once ~/.config/hypr/kaze-theme.lua exists, kaze_theme.apply_theme() overrides these live.
 hl.config({
     general = {
         layout = vis.general.layout or "dwindle",

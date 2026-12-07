@@ -22,7 +22,6 @@ local function owns_environment()
 end
 
 local function clear_environment()
-    -- The D-Bus activation API can overwrite values, but only systemd can unset them.
     local dbus_ok = os.execute(dbus_env .. "WAYLAND_DISPLAY= XDG_CURRENT_DESKTOP= HYPRLAND_INSTANCE_SIGNATURE=")
     local systemd_ok = os.execute(ctl .. "unset-environment " .. session_vars)
     return dbus_ok and systemd_ok

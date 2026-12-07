@@ -62,14 +62,12 @@ function M.private_runtime_dir()
     end
 end
 
--- Normalize Lua's os.execute/pclose tuple to a CLI status.
 function M.exit_status(ok, why, code)
     if ok then return 0 end
     if why == "signal" and code then return 128 + code end
     return code and code ~= 0 and code or 1
 end
 
--- systemd EnvironmentFile double quotes, not shell syntax.
 function M.env_entry(key, value)
     assert(type(value) == "string" and not value:find("[%z\r\n]"), "invalid EnvironmentFile value for " .. key)
     return key .. '="' .. value:gsub('["\\]', '\\%0') .. '"\n'
@@ -92,7 +90,6 @@ function M.utf8_locale()
     local lang, all, ctype = value("LANG"), value("LC_ALL"), value("LC_CTYPE")
     local effective = all or ctype or lang or "C"
     if effective:lower():find("utf%-?8") then return lang or "", all or "", ctype or effective end
-    -- An explicit non-UTF-8 LC_ALL would override the CTYPE fallback.
     return lang or "", "", "C.UTF-8"
 end
 

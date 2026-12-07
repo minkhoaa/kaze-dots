@@ -1,4 +1,3 @@
--- Pure-Lua monitor, workspace, and presentation planner for `kaze-display` (0 I/O).
 local M = {}
 
 local json = require("kaze.json")
@@ -145,7 +144,6 @@ function M.pick_roles(monitors, include_virtual)
         end
     end
     if include_virtual then
-        -- Explicit sharing may use a nested or headless display, but never kaze-share as its source.
         for _, m in ipairs(virtuals) do
             if m.name ~= "kaze-share" then
                 physical[#physical + 1] = m
@@ -351,7 +349,6 @@ function M.can_present_in_place(monitors, output)
     return #monitors == 1 and output ~= nil and not output.disabled
 end
 
--- Returns { eval_cmds = { "hl.monitor({ ... })", ... }, needs_reload = bool, summary = "...", target_ext = ... } or nil, err
 function M.plan(mode, monitors, opts)
     if type(monitors) ~= "table" or #monitors == 0 then
         return nil, "no monitors detected"
@@ -473,7 +470,6 @@ function M.plan(mode, monitors, opts)
                 scale = scale_num(primary),
             })
         else
-            -- Preserve existing multi-monitor coordinates (e.g. Extend Left / Above where HDMI is at 0x0 and eDP is offset).
             for _, m in ipairs(enabled_phys) do
                 cmds[#cmds + 1] = format_hl_monitor({
                     output = m.name,
@@ -632,8 +628,6 @@ function M.plan(mode, monitors, opts)
     return nil, "unknown display mode: " .. tostring(mode)
 end
 
--- Builds a safe revert plan from the pre-switch monitor snapshot before entering External Only.
--- Always re-enables the internal panel and preserves kaze-share when present.
 function M.plan_external_revert(prev_monitors, prev_state, opts)
     if type(prev_monitors) ~= "table" or #prev_monitors == 0 then
         return nil, "no previous monitors snapshot"
@@ -662,7 +656,6 @@ function M.plan_external_revert(prev_monitors, prev_state, opts)
         revert_mode = prev_state.mode
     end
 
-    -- Clear mirror_of from snapshot copies because External Only already exited any mirror state.
     local clean_mons = {}
     for _, m in ipairs(prev_monitors) do
         local copy = {}
@@ -691,7 +684,6 @@ function M.plan_external_revert(prev_monitors, prev_state, opts)
     }
 end
 
--- Safety rules
 
 function M.should_ignore_hotplug(mon_name, ctx)
     ctx = type(ctx) == "table" and ctx or {}

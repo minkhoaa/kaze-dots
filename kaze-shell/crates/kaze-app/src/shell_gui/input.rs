@@ -245,7 +245,9 @@ impl ShellGuiState {
                         } else {
                             Some(out_name.to_owned())
                         };
-                        let snapshot = self.build_bar_snapshot();
+                        let snapshot = self.build_bar_snapshot_for_output(
+                            (!out_name.is_empty()).then_some(out_name),
+                        );
                         let widget_configs = &self.settings.config.widgets;
                         let size = if matches!(bar_cfg.position.as_str(), "left" | "right") {
                             (width.max(24), height.max(320))

@@ -2948,7 +2948,7 @@ impl ShellGuiState {
     }
 
     pub(super) fn output_smart_auto_hide_keep(&self, output_name: Option<&str>) -> bool {
-        let snapshot = self.build_bar_snapshot();
+        let snapshot = self.build_bar_snapshot_for_output(output_name);
         let overview_open = matches!(
             self.panel_manager.active(),
             Some(PanelId::Overview | PanelId::Switcher)
@@ -3267,8 +3267,14 @@ impl ShellGuiState {
             let scene = if bar_hidden {
                 Scene::new(bar_w, bar_h)
             } else {
-                let (scene, _hits) =
-                    self.bar_cache_hit_and_render(&cache_key, &bar_cfg, bar_w, bar_h, hover_pos);
+                let (scene, _hits) = self.bar_cache_hit_and_render(
+                    &cache_key,
+                    output_name,
+                    &bar_cfg,
+                    bar_w,
+                    bar_h,
+                    hover_pos,
+                );
                 scene
             };
             let surface_id = match (is_primary, output_name, bar_idx) {
