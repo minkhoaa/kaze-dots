@@ -276,7 +276,10 @@ fn queue(task: impl FnOnce() + Send + 'static) -> bool {
 }
 
 pub fn open_in_browser(url: &str, activation_token: &str) -> bool {
-    if url.is_empty() {
+    if url.trim().is_empty()
+        || url.chars().any(char::is_control)
+        || activation_token.chars().any(char::is_control)
+    {
         return false;
     }
     let (Ok(uri), Ok(token)) = (CString::new(url), CString::new(activation_token)) else {
@@ -286,6 +289,9 @@ pub fn open_in_browser(url: &str, activation_token: &str) -> bool {
 }
 
 pub fn open_file(path: impl AsRef<Path>, activation_token: &str) -> bool {
+    if activation_token.chars().any(char::is_control) {
+        return false;
+    }
     let (Some(uri), Ok(token)) = (file_uri(path.as_ref()), CString::new(activation_token)) else {
         return false;
     };
@@ -293,6 +299,9 @@ pub fn open_file(path: impl AsRef<Path>, activation_token: &str) -> bool {
 }
 
 pub fn reveal_file(path: impl AsRef<Path>, activation_token: &str) -> bool {
+    if activation_token.chars().any(char::is_control) {
+        return false;
+    }
     let path = path.as_ref();
     let (Some(uri), Some(parent), Ok(token)) = (
         file_uri(path),
@@ -322,7 +331,13 @@ mod tests {
         assert!(!open_file("relative.png", ""));
         assert!(!reveal_file("/", ""));
         assert!(!open_in_browser("", ""));
+        assert!(!open_in_browser("   \t ", ""));
         assert!(!open_in_browser("https://example.invalid/\0", ""));
+        assert!(!open_in_browser("https://example.invalid/\nfoo", ""));
+        assert!(!open_in_browser("https://example.invalid/\r\n", ""));
+        assert!(!open_in_browser("https://example.invalid/", "tok\n"));
+        assert!(!open_file("/tmp/valid.png", "tok\r"));
+        assert!(!reveal_file("/tmp/valid.png", "tok\x1b"));
     }
 
     #[test]

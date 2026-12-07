@@ -32,9 +32,18 @@ fn embedded(text: &str) -> Option<&str> {
         while let Some(last) = link.chars().last() {
             let trim = matches!(last, '.' | ',' | ';' | ':' | '!' | '?')
                 || match last {
-                    ')' => !link.contains('('),
-                    ']' => !link.contains('['),
-                    '}' => !link.contains('{'),
+                    ')' => {
+                        link.bytes().filter(|&b| b == b')').count()
+                            > link.bytes().filter(|&b| b == b'(').count()
+                    }
+                    ']' => {
+                        link.bytes().filter(|&b| b == b']').count()
+                            > link.bytes().filter(|&b| b == b'[').count()
+                    }
+                    '}' => {
+                        link.bytes().filter(|&b| b == b'}').count()
+                            > link.bytes().filter(|&b| b == b'{').count()
+                    }
                     _ => false,
                 };
             if !trim {
@@ -56,4 +65,44 @@ pub fn resolve_event_link(location: &str, preferred: &str, url_property: &str) -
         .or_else(|| valid(url_property.trim()).then_some(url_property.trim()))
         .unwrap_or_default()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_balanced_brackets_and_trims_outer_prose_punctuation() {
+        assert_eq!(
+            resolve_event_link(
+                "(see https://en.wikipedia.org/wiki/Rust_(programming_language))",
+                "",
+                "",
+            ),
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        assert_eq!(
+            resolve_event_link("[https://example.org/a[1]],", "", ""),
+            "https://example.org/a[1]"
+        );
+        assert_eq!(
+            resolve_event_link("{https://example.org/a{b}}.", "", ""),
+            "https://example.org/a{b}"
+        );
+        assert_eq!(
+            resolve_event_link("Meet at https://meet.example.org/abc).", "", ""),
+            "https://meet.example.org/abc"
+        );
+    }
+
+    #[test]
+    fn rejects_control_characters_and_empty_host_links() {
+        assert_eq!(resolve_event_link("", "", "https://example.org/\nfoo"), "");
+        assert_eq!(resolve_event_link("", "", "https://example.org/\0foo"), "");
+        assert_eq!(resolve_event_link("", "", "https://"), "");
+        assert_eq!(
+            resolve_event_link("", "", "  https://calendar.example.org/event  "),
+            "https://calendar.example.org/event"
+        );
+    }
 }

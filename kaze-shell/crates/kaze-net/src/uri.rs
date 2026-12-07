@@ -47,14 +47,22 @@ pub fn encode_component(text: impl AsRef<[u8]>) -> String {
 }
 
 pub fn is_remote_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
 pub fn normalize_file_url(url: &str) -> PathBuf {
     if is_remote_url(url) {
         return PathBuf::new();
     }
-    let Some(path) = url.strip_prefix("file://") else {
+    let Some(path) = url
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &url[7..])
+    else {
         return PathBuf::from(url);
     };
     let path = path.find('/').map_or("", |slash| &path[slash..]);
@@ -89,10 +97,17 @@ mod tests {
             ("", ""),
             ("http://example.invalid/icon.png", ""),
             ("https://example.invalid/icon.png", ""),
+            ("HTTPS://example.invalid/icon.png", ""),
+            (
+                "FILE://localhost/tmp/upper%20case.png",
+                "/tmp/upper case.png",
+            ),
         ];
         for (input, expected) in cases {
             assert_eq!(normalize_file_url(input), Path::new(expected));
         }
+        assert!(is_remote_url("HTTP://example.invalid"));
+        assert!(is_remote_url("HTTPS://example.invalid"));
         let decoded = normalize_file_url("file:///tmp/%Ff%00");
         assert_eq!(decoded.as_os_str().as_bytes(), b"/tmp/\xff\x00");
     }
