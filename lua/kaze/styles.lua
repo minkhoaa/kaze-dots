@@ -312,7 +312,7 @@ M.PRESETS = {
                 capsule_border_width = 1.0,
                 start = { "launcher", "ws" },
                 center = { "vclock" },
-                ["end"] = { "record", "tray", "display", "mirror", "net", "vol", "bat", "theme", "notifications", "control-center", "session" },
+                ["end"] = { "record", "tray", "display", "mirror", "vm", "net", "vol", "bat", "theme", "notifications", "control-center", "session" },
             },
             drop = {
                 capsule_group = true,
@@ -548,7 +548,7 @@ M.PRESETS = {
             },
             {
                 id = "corner_right",
-                members = { "record", "present", "tray", "display", "mirror", "net", "vol", "bat", "theme", "notifications", "hclock", "control-center", "session" },
+                members = { "record", "present", "tray", "display", "mirror", "vm", "net", "vol", "bat", "theme", "notifications", "hclock", "control-center", "session" },
                 fill = "surface_container",
                 border = "outline_variant",
                 border_width = 1.5,
@@ -637,7 +637,7 @@ M.PRESETS = {
             radius = 0,
             start = { "launcher", "ws" },
             center = { "hclock" },
-            ["end"] = { "record", "present", "tray", "display", "mirror", "net", "vol", "bat", "theme", "notifications", "control-center", "session" },
+            ["end"] = { "record", "present", "tray", "display", "mirror", "vm", "net", "vol", "bat", "theme", "notifications", "control-center", "session" },
         }),
         capsule_groups = {},
         dock = {
@@ -742,7 +742,7 @@ M.PRESETS = {
             },
             {
                 id = "island_right",
-                members = { "tray", "display", "mirror", "net", "bt", "vol", "bat", "session" },
+                members = { "tray", "display", "mirror", "vm", "net", "bt", "vol", "bat", "session" },
                 fill = "surface_container",
                 border = "outline_variant",
                 border_width = 1.0,
@@ -1571,6 +1571,24 @@ local EXTRA_WIDGETS = {
             "[widget.mirror.actions]",
             'left = "exec kaze-mirror --menu"',
             'right = "exec kaze-mirror --tui-window"',
+        },
+    },
+    {
+        name = "widget.vm",
+        lines = {
+            "[widget.vm]",
+            'type = "custom_button"',
+            'glyph = "cpu"',
+            'icon_color = "on_surface_variant"',
+            'tooltip = "Virtual Machines (Left: VM Hub, Right: Quick Menu)"',
+        },
+    },
+    {
+        name = "widget.vm.actions",
+        lines = {
+            "[widget.vm.actions]",
+            'left = "panel-toggle vm"',
+            'right = "exec kaze-vm --menu"',
         },
     },
     {

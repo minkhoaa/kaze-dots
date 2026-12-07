@@ -833,10 +833,16 @@ if fs.file_exists("/etc/sysctl.d/90-kaze-tune.conf") then
     report_ok(string.format("kaze-tune: active (cc=%s, qdisc=%s, rmem_max=%s)", cc, qd, rm))
 end
 
+if fs.command_exists("qemu-system-x86_64") then
+    local kvm_ok = fs.file_exists("/dev/kvm")
+    report_ok(string.format("kaze-vm: ready (qemu-system-x86_64, kvm=%s)", kvm_ok and "ok" or "missing"))
+end
+
 io.stdout:write("\nOpt-in user integrations (user-managed, not auto-enabled by Kaze):\n")
 io.stdout:write("  - Secret Service keyring: gnome-keyring or keepassxc\n")
 io.stdout:write("  - Bluetooth media keys:   mpris-proxy (bluez-utils)\n")
 io.stdout:write("  - USB automounting:       udisks2 / udiskie\n")
+io.stdout:write("  - Fast KVM virtual machines: qemu-desktop + xorriso (kaze-vm)\n")
 io.stdout:write(string.format("\nDoctor summary: %d OK, %d WARN, %d FAIL\n", ok_count, warn_count, fail_count))
 
 if fail_count > 0 then

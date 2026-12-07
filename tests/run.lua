@@ -150,8 +150,9 @@ end)
 
 test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini validate cleanly", function()
     local kshell_src = assert(fs.read_file(repo_dir .. "/config/kaze-shell/config.toml"))
-    assert_contains(kshell_src, "offline_mode = true\n", "offline mode enabled")
-    assert_contains(kshell_src, "telemetry_enabled = false\n", "telemetry disabled")
+    assert_true(not kshell_src:find("offline_mode", 1, true), "config.toml must not contain offline_mode")
+    assert_true(not kshell_src:find("telemetry_enabled", 1, true), "config.toml must not contain telemetry_enabled")
+    assert_true(not kshell_src:find("external_ip_enabled", 1, true), "config.toml must not contain external_ip_enabled")
     assert_contains(kshell_src, '[shell.animation]\nenabled = true\n', "shell animation config present")
     assert_contains(kshell_src, '[theme]\nmode = "dark"\nsource = "builtin"\nbuiltin = "Kanagawa"\n', "default Kanagawa dark theme")
     assert_contains(kshell_src, 'builtin_ids = [ "hyprland", "foot", "gtk3", "gtk4", "btop" ]\n', "kaze-shell templates enabled")
@@ -1042,6 +1043,7 @@ end)
 dofile(repo_dir .. "/tests/unit/keybinds.lua")(test, assert_eq, assert_true, assert_contains, repo_dir)
 dofile(repo_dir .. "/tests/unit/system.lua")(test, assert_eq, assert_true, assert_contains, repo_dir)
 dofile(repo_dir .. "/tests/unit/tune.lua")(test, assert_eq, assert_true, assert_contains, repo_dir)
+dofile(repo_dir .. "/tests/unit/vm.lua")(test, assert_eq, assert_true, assert_contains, repo_dir)
 
 -- Modular integration & behavioral suites (one file per functional domain)
 for _, suite in ipairs({
@@ -1053,6 +1055,7 @@ for _, suite in ipairs({
     "session_foot_tui.lua",
     "projects_keys_thunar.lua",
     "apply_doctor_hypr.lua",
+    "vm.lua",
 }) do
     dofile(repo_dir .. "/tests/integration/" .. suite)(test, assert_eq, assert_true, assert_contains, repo_dir)
 end

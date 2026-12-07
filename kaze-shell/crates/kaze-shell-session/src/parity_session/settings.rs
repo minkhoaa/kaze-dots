@@ -1,5 +1,5 @@
 use kaze_config::Config;
-use kaze_render::core::styles::{ColorF, Radii, ShadowStyle};
+use kaze_render::core::styles::{ColorF, Radii};
 use kaze_render::scene::graph::{TextAlign, TextWrap};
 use kaze_render::PaintOp;
 use kaze_theme::builtin_palettes::{builtin_palettes, find_builtin_palette};
@@ -12,42 +12,57 @@ use kaze_ui::kit_layout::{OverlayScrollbar, ScrollbarGeometry, Style};
 use kaze_ui::{Axis, ColorRole, Palette, Point, Rect};
 use serde_json::Value;
 
-use super::{frame, label, rect, shadow, surface, Surface, ORACLE_FONT};
+use super::{frame, label, rect, surface, Surface, ORACLE_FONT};
 
-pub const SETTINGS_TABS: [(&str, &str); 23] = [
-    ("Appearance", "adjustments-horizontal"),
-    ("Wallpaper", "paint"),
-    ("Templates", "color-swatch"),
-    ("Desktop", "layout-board"),
-    ("Lock Screen", "lock"),
-    ("Dock", "layout-bottombar-inactive"),
-    ("Panels", "layout-bottombar"),
-    ("Launcher", "rocket"),
-    ("Control Center", "adjustments"),
-    ("Notifications", "bell"),
-    ("OSD", "message-circle"),
-    ("Screenshot", "screenshot"),
-    ("Shell", "app-window"),
-    ("Keybinds", "keyboard"),
-    ("Privacy & Security", "shield-lock"),
-    ("System", "activity-heartbeat"),
-    ("Services", "stack-2"),
-    ("Location", "map-pin"),
-    ("Calendar", "calendar"),
-    ("Power", "bolt"),
+pub const SETTINGS_RAIL_WIDTH: f32 = 224.0;
+pub const SETTINGS_BAR_TAB: usize = 2;
+pub const SETTINGS_HOOKS_TAB: usize = 10;
+pub const SETTINGS_PLUGINS_TAB: usize = 11;
+pub const APPEARANCE_GROUP_COUNT: usize = 5;
+
+const HEADER_HEIGHT: f32 = 60.0;
+const RAIL_HEADER_HEIGHT: f32 = 24.0;
+const RAIL_ITEM_HEIGHT: f32 = 34.0;
+const RAIL_ITEM_STEP: f32 = 37.0;
+const CARD_HEADER_HEIGHT: f32 = 44.0;
+
+pub const SETTINGS_TABS: [(&str, &str); 12] = [
+    ("Appearance", "palette"),
+    ("Wallpaper & Templates", "photo"),
+    ("Bar: default", "layout"),
+    ("Dock & Desktop", "widgets"),
+    ("Panels & Launcher", "rocket"),
+    ("Notifications & OSD", "bell"),
+    ("Display & Night Light", "sun"),
+    ("Lock & Session", "lock"),
+    ("Screenshot & Clipboard", "screenshot"),
+    ("System & Input", "sliders"),
     ("Hooks", "link"),
     ("Plugins", "puzzle"),
-    ("Bar: default", "crop-3-2"),
 ];
 
-const APPEARANCE: [&str; 6] = [
-    "Theme",
-    "Interface",
-    "Accessibility",
-    "Motion",
-    "Borders",
-    "Effects",
-];
+const SIDEBAR_GROUPS: [(usize, &str); 3] = [(0, "INTERFACE"), (5, "EXPERIENCE"), (9, "SYSTEM")];
+
+const APPEARANCE: [&str; APPEARANCE_GROUP_COUNT] =
+    ["Theme", "Interface", "Motion", "Borders", "Accessibility"];
+
+fn tab_group_titles(tab: usize) -> &'static [&'static str] {
+    match tab {
+        0 => &APPEARANCE,
+        1 => &["Wallpaper", "App Templates"],
+        2 => &["Layout & Geometry", "Behavior"],
+        3 => &["Dock", "Desktop Canvas", "Hot Corners"],
+        4 => &["Launcher", "Control Center", "Floating Panels"],
+        5 => &["Notifications", "On-Screen Display"],
+        6 => &["Night Light"],
+        7 => &["Lock Screen", "Session Menu"],
+        8 => &["Screenshot", "Clipboard History"],
+        9 => &["System Services", "Input & Tracking"],
+        10 => &["Event Hooks"],
+        11 => &["Local Plugins"],
+        _ => &["Settings"],
+    }
+}
 
 type Choices = &'static [(&'static str, &'static str)];
 const MODE: Choices = &[("dark", "Dark"), ("light", "Light"), ("auto", "Auto")];
@@ -68,11 +83,9 @@ const HOT_CORNER_ACTIONS: Choices = &[
     ("settings", "Settings"),
     ("lock", "Lock"),
 ];
-const PLUGIN_AUTO_UPDATE: Choices = &[("none", "Off"), ("notify", "Notify"), ("auto", "Auto")];
 const SOURCE: Choices = &[
     ("builtin", "Built-In"),
     ("wallpaper", "Wallpaper"),
-    ("community", "Community"),
     ("custom", "Custom"),
 ];
 
@@ -209,15 +222,6 @@ const DESCRIPTORS: &[Descriptor] = &[
     row!(
         0,
         0,
-        "theme.community_palette",
-        "Community Palette",
-        "Choose a palette from the community catalog",
-        Text("Oxocarbon"),
-        source = Some("community")
-    ),
-    row!(
-        0,
-        0,
         "theme.custom_palette",
         "Custom Palette",
         "Choose a custom palette",
@@ -231,15 +235,6 @@ const DESCRIPTORS: &[Descriptor] = &[
         "Font Family",
         "Typeface used by the shell",
         Text("System default")
-    ),
-    row!(
-        0,
-        1,
-        "shell.lang",
-        "Language",
-        "Override the system language used in the shell",
-        Select(&[("", "Auto"), ("en", "English")]),
-        advanced = true
     ),
     row!(
         0,
@@ -259,31 +254,25 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         0,
-        2,
-        "accessibility.ui_scale",
-        "UI Scale",
-        "Scale the size of shell panels and controls",
-        Slider(0.5, 3.0, 0.05)
+        1,
+        "shell.settings_window_translucent",
+        "Translucent Settings Window",
+        "Let the backdrop show through the window",
+        Toggle,
+        advanced = true
+    ),
+    row!(
+        0,
+        1,
+        "shell.lang",
+        "Language",
+        "Override the system language used in the shell",
+        Select(&[("", "Auto"), ("en", "English")]),
+        advanced = true
     ),
     row!(
         0,
         2,
-        "accessibility.font_scale",
-        "Font Scale",
-        "Adjust the size of text independently",
-        Slider(0.5, 3.0, 0.05)
-    ),
-    row!(
-        0,
-        2,
-        "accessibility.high_contrast",
-        "High Contrast",
-        "Increase contrast to make text easier to read",
-        Toggle
-    ),
-    row!(
-        0,
-        3,
         "shell.animation.enabled",
         "Animations",
         "Animate shell surfaces and controls",
@@ -291,7 +280,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         0,
-        3,
+        2,
         "shell.animation.speed",
         "Animation Speed",
         "Change how quickly animations play",
@@ -299,7 +288,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         0,
-        4,
+        3,
         "shell.button_borders",
         "Button Borders",
         "Draw borders around buttons",
@@ -307,7 +296,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         0,
-        4,
+        3,
         "shell.input_borders",
         "Input Borders",
         "Draw borders around text inputs",
@@ -315,7 +304,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         0,
-        4,
+        3,
         "shell.card_borders",
         "Card Borders",
         "Draw borders around cards",
@@ -323,7 +312,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         0,
-        4,
+        3,
         "shell.popup_borders",
         "Popup Borders",
         "Draw borders around popups",
@@ -331,7 +320,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         0,
-        5,
+        3,
         "shell.popup_shadows",
         "Popup Shadows",
         "Draw shadows behind popups",
@@ -339,12 +328,27 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         0,
-        5,
-        "shell.settings_window_translucent",
-        "Translucent Settings Window",
-        "Let the backdrop show through the window",
-        Toggle,
-        advanced = true
+        4,
+        "accessibility.ui_scale",
+        "UI Scale",
+        "Scale the size of shell panels and controls",
+        Slider(0.5, 3.0, 0.05)
+    ),
+    row!(
+        0,
+        4,
+        "accessibility.font_scale",
+        "Font Scale",
+        "Adjust the size of text independently",
+        Slider(0.5, 3.0, 0.05)
+    ),
+    row!(
+        0,
+        4,
+        "accessibility.high_contrast",
+        "High Contrast",
+        "Increase contrast to make text easier to read",
+        Toggle
     ),
     row!(
         1,
@@ -363,8 +367,8 @@ const DESCRIPTORS: &[Descriptor] = &[
         Text("Pictures")
     ),
     row!(
-        2,
-        0,
+        1,
+        1,
         "theme.templates.enable_builtin_templates",
         "Built-In Templates",
         "Apply bundled color templates to supported applications",
@@ -373,14 +377,94 @@ const DESCRIPTORS: &[Descriptor] = &[
     row!(
         2,
         0,
-        "theme.templates.enable_community_templates",
-        "Community Templates",
-        "Enable community color templates",
+        "bar.default.enabled",
+        "Enable Bar",
+        "Show the default bar",
+        Toggle
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.thickness",
+        "Bar Thickness",
+        "Height or width of the bar in pixels",
+        Stepper(24, 96)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.margin_edge",
+        "Edge Margin",
+        "Gap between the bar and screen edge in pixels",
+        Stepper(0, 48)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.background_opacity",
+        "Bar Background Opacity",
+        "Opacity of the bar container surface",
+        Slider(0.0, 1.0, 0.05)
+    ),
+    row!(
+        2,
+        0,
+        "bar.default.font_scale",
+        "Font Scale",
+        "Scale text on the default bar",
+        Slider(0.5, 3.0, 0.05)
+    ),
+    row!(
+        2,
+        1,
+        "bar.default.auto_hide",
+        "Auto-Hide Bar",
+        "Hide the bar when not in use",
+        Toggle
+    ),
+    row!(
+        2,
+        1,
+        "bar.default.smart_auto_hide",
+        "Smart Auto-Hide",
+        "Hide the bar only when windows approach the edge",
+        Toggle
+    ),
+    row!(
+        2,
+        1,
+        "bar.default.reserve_space",
+        "Reserve Exclusive Zone",
+        "Prevent tiled windows from overlapping the bar",
         Toggle
     ),
     row!(
         3,
         0,
+        "dock.enabled",
+        "Dock",
+        "Show the application dock",
+        Toggle
+    ),
+    row!(
+        3,
+        0,
+        "dock.show_running",
+        "Show Running Apps",
+        "Show running applications even when they are not pinned",
+        Toggle
+    ),
+    row!(
+        3,
+        0,
+        "dock.auto_hide",
+        "Auto-Hide Dock",
+        "Hide the dock automatically when not hovered",
+        Toggle
+    ),
+    row!(
+        3,
+        1,
         "desktop_widgets.enabled",
         "Desktop Widgets",
         "Show widgets directly on the desktop canvas",
@@ -388,7 +472,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         3,
-        0,
+        1,
         "shell.screen_corners.enabled",
         "Screen Corners",
         "Draw rounded concave corners around the display edges",
@@ -396,7 +480,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         3,
-        0,
+        1,
         "shell.screen_corners.size",
         "Screen Corner Radius",
         "Corner radius in pixels",
@@ -404,7 +488,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         3,
-        0,
+        2,
         "hot_corners.enabled",
         "Hot Corners",
         "Trigger actions by moving to a screen corner",
@@ -412,7 +496,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         3,
-        0,
+        2,
         "hot_corners.delay_ms",
         "Activation Delay",
         "Wait before triggering a corner action (ms)",
@@ -420,7 +504,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         3,
-        0,
+        2,
         "hot_corners.top_left.action",
         "Top-Left Corner",
         "Action when pointer enters top-left corner",
@@ -428,7 +512,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         3,
-        0,
+        2,
         "hot_corners.top_right.action",
         "Top-Right Corner",
         "Action when pointer enters top-right corner",
@@ -436,7 +520,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         3,
-        0,
+        2,
         "hot_corners.bottom_left.action",
         "Bottom-Left Corner",
         "Action when pointer enters bottom-left corner",
@@ -444,7 +528,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     ),
     row!(
         3,
-        0,
+        2,
         "hot_corners.bottom_right.action",
         "Bottom-Right Corner",
         "Action when pointer enters bottom-right corner",
@@ -453,77 +537,13 @@ const DESCRIPTORS: &[Descriptor] = &[
     row!(
         4,
         0,
-        "lockscreen.enabled",
-        "Lock Screen",
-        "Protect your desktop when the session is locked",
-        Toggle
-    ),
-    row!(
-        4,
-        0,
-        "lockscreen.lock_before_suspend",
-        "Lock Before Suspend",
-        "Lock the screen automatically before system sleep",
-        Toggle
-    ),
-    row!(
-        5,
-        0,
-        "dock.enabled",
-        "Dock",
-        "Show the application dock",
-        Toggle
-    ),
-    row!(
-        5,
-        0,
-        "dock.show_running",
-        "Show Running Apps",
-        "Show running applications even when they are not pinned",
-        Toggle
-    ),
-    row!(
-        5,
-        0,
-        "dock.auto_hide",
-        "Auto-Hide Dock",
-        "Hide the dock automatically when not hovered",
-        Toggle
-    ),
-    row!(
-        6,
-        0,
-        "shell.panel.borders",
-        "Panel Borders",
-        "Draw an outline around shell panels",
-        Toggle
-    ),
-    row!(
-        6,
-        0,
-        "shell.panel.shadow",
-        "Panel Shadows",
-        "Draw shadows behind shell panels",
-        Toggle
-    ),
-    row!(
-        6,
-        0,
-        "shell.panel.floating_offset",
-        "Floating Offset",
-        "Gap between floating panels and screen edge in pixels",
-        Stepper(0, 64)
-    ),
-    row!(
-        7,
-        0,
         "shell.launcher.width",
         "Launcher Width",
         "Set the width of the launcher in pixels",
         Stepper(320, 1600)
     ),
     row!(
-        7,
+        4,
         0,
         "shell.launcher.compact",
         "Compact Mode",
@@ -531,7 +551,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        7,
+        4,
         0,
         "shell.launcher.categories",
         "Show Categories",
@@ -539,7 +559,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        7,
+        4,
         0,
         "shell.launcher.show_icons",
         "Show Icons",
@@ -547,31 +567,55 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        8,
-        0,
+        4,
+        1,
         "control_center.width",
         "Panel Width",
         "Set the width of the control center in pixels",
         Stepper(600, 1600)
     ),
     row!(
-        8,
-        0,
+        4,
+        1,
         "control_center.show_shortcut_labels",
         "Shortcut Labels",
         "Show labels below shortcuts",
         Toggle
     ),
     row!(
-        8,
-        0,
+        4,
+        1,
         "control_center.show_avatar_border",
         "Avatar Border",
         "Draw a border around the profile avatar",
         Toggle
     ),
     row!(
-        9,
+        4,
+        2,
+        "shell.panel.borders",
+        "Panel Borders",
+        "Draw an outline around shell panels",
+        Toggle
+    ),
+    row!(
+        4,
+        2,
+        "shell.panel.shadow",
+        "Panel Shadows",
+        "Draw shadows behind shell panels",
+        Toggle
+    ),
+    row!(
+        4,
+        2,
+        "shell.panel.floating_offset",
+        "Floating Offset",
+        "Gap between floating panels and screen edge in pixels",
+        Stepper(0, 64)
+    ),
+    row!(
+        5,
         0,
         "notification.enable_daemon",
         "Notification Daemon",
@@ -579,7 +623,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        9,
+        5,
         0,
         "notification.show_app_name",
         "Show Application Name",
@@ -587,7 +631,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        9,
+        5,
         0,
         "notification.width",
         "Notification Width",
@@ -595,7 +639,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Stepper(240, 1000)
     ),
     row!(
-        9,
+        5,
         0,
         "notification.background_opacity",
         "Background Opacity",
@@ -603,159 +647,23 @@ const DESCRIPTORS: &[Descriptor] = &[
         Slider(0.0, 1.0, 0.05)
     ),
     row!(
-        10,
-        0,
+        5,
+        1,
         "osd.enabled",
         "On-Screen Display",
         "Show feedback for volume and brightness changes",
         Toggle
     ),
     row!(
-        10,
-        0,
+        5,
+        1,
         "osd.background_opacity",
         "OSD Opacity",
         "Opacity of the OSD overlay",
         Slider(0.0, 1.0, 0.05)
     ),
     row!(
-        11,
-        0,
-        "shell.screenshot.directory",
-        "Screenshot Directory",
-        "Choose where screenshots are stored",
-        Text("Pictures")
-    ),
-    row!(
-        11,
-        0,
-        "shell.screenshot.show_cursor",
-        "Show Cursor",
-        "Include the pointer in screenshots",
-        Toggle
-    ),
-    row!(
-        12,
-        0,
-        "shell.setup_wizard_enabled",
-        "Setup Wizard",
-        "Show the welcome setup wizard on startup",
-        Toggle
-    ),
-    row!(
-        12,
-        0,
-        "shell.clipboard_enabled",
-        "Clipboard History",
-        "Record copied text items in shell history",
-        Toggle
-    ),
-    row!(
-        12,
-        0,
-        "shell.clipboard_history_max_entries",
-        "Clipboard Max Entries",
-        "Maximum items kept in clipboard history",
-        Stepper(10, 1000)
-    ),
-    row!(
-        12,
-        0,
-        "shell.session.grid",
-        "Session Grid",
-        "Use a fixed number of columns for session actions",
-        Toggle
-    ),
-    row!(
-        12,
-        0,
-        "shell.session.grid_columns",
-        "Session Columns",
-        "Number of action cards per row",
-        Stepper(1, 12)
-    ),
-    row!(
-        12,
-        0,
-        "shell.session.show_shortcuts",
-        "Session Shortcuts",
-        "Show shortcut keycaps on action cards",
-        Toggle
-    ),
-    row!(
-        13,
-        0,
-        "shell.readline_shortcuts",
-        "Readline Shortcuts",
-        "Use readline-style editing keys in text inputs",
-        Toggle
-    ),
-    row!(
-        14,
-        0,
-        "shell.offline_mode",
-        "Offline Mode",
-        "Stop shell services from making external network requests",
-        Toggle
-    ),
-    row!(
-        14,
-        0,
-        "shell.telemetry_enabled",
-        "Telemetry",
-        "Allow anonymous usage telemetry",
-        Toggle
-    ),
-    row!(
-        14,
-        0,
-        "shell.external_ip_enabled",
-        "External IP Lookup",
-        "Allow external IP resolution for network widgets",
-        Toggle
-    ),
-    row!(
-        14,
-        0,
-        "shell.screen_time_enabled",
-        "Screen Time Tracking",
-        "Record active window usage locally",
-        Toggle
-    ),
-    row!(
-        15,
-        0,
-        "shell.time_format",
-        "Time Format",
-        "Format string used for the clock",
-        Text("{:%H:%M}")
-    ),
-    row!(
-        16,
-        0,
-        "shell.polkit_agent",
-        "Authentication Agent",
-        "Handle system authentication requests in the shell",
-        Toggle
-    ),
-    row!(
-        17,
-        0,
-        "shell.show_location",
-        "Show Location",
-        "Display the configured location where applicable",
-        Toggle
-    ),
-    row!(
-        18,
-        0,
-        "calendar.enabled",
-        "Calendar",
-        "Enable the calendar service",
-        Toggle
-    ),
-    row!(
-        19,
+        6,
         0,
         "nightlight.enabled",
         "Night Light",
@@ -763,7 +671,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Toggle
     ),
     row!(
-        19,
+        6,
         0,
         "nightlight.temperature_day",
         "Day Temperature",
@@ -771,7 +679,7 @@ const DESCRIPTORS: &[Descriptor] = &[
         Stepper(2500, 10000)
     ),
     row!(
-        19,
+        6,
         0,
         "nightlight.temperature_night",
         "Night Temperature",
@@ -779,7 +687,119 @@ const DESCRIPTORS: &[Descriptor] = &[
         Stepper(1500, 6500)
     ),
     row!(
-        20,
+        7,
+        0,
+        "lockscreen.enabled",
+        "Lock Screen",
+        "Protect your desktop when the session is locked",
+        Toggle
+    ),
+    row!(
+        7,
+        0,
+        "lockscreen.lock_before_suspend",
+        "Lock Before Suspend",
+        "Lock the screen automatically before system sleep",
+        Toggle
+    ),
+    row!(
+        7,
+        1,
+        "shell.session.grid",
+        "Session Grid",
+        "Use a fixed number of columns for session actions",
+        Toggle
+    ),
+    row!(
+        7,
+        1,
+        "shell.session.grid_columns",
+        "Session Columns",
+        "Number of action cards per row",
+        Stepper(1, 12)
+    ),
+    row!(
+        7,
+        1,
+        "shell.session.show_shortcuts",
+        "Session Shortcuts",
+        "Show shortcut keycaps on action cards",
+        Toggle
+    ),
+    row!(
+        8,
+        0,
+        "shell.screenshot.directory",
+        "Screenshot Directory",
+        "Choose where screenshots are stored",
+        Text("Pictures")
+    ),
+    row!(
+        8,
+        0,
+        "shell.screenshot.show_cursor",
+        "Show Cursor",
+        "Include the pointer in screenshots",
+        Toggle
+    ),
+    row!(
+        8,
+        1,
+        "shell.clipboard_enabled",
+        "Clipboard History",
+        "Record copied text items in shell history",
+        Toggle
+    ),
+    row!(
+        8,
+        1,
+        "shell.clipboard_history_max_entries",
+        "Clipboard Max Entries",
+        "Maximum items kept in clipboard history",
+        Stepper(10, 1000)
+    ),
+    row!(
+        9,
+        0,
+        "shell.time_format",
+        "Time Format",
+        "Format string used for the clock",
+        Text("{:%H:%M}")
+    ),
+    row!(
+        9,
+        0,
+        "shell.polkit_agent",
+        "Authentication Agent",
+        "Handle system authentication requests in the shell",
+        Toggle
+    ),
+    row!(
+        9,
+        0,
+        "calendar.enabled",
+        "Calendar",
+        "Enable the calendar service",
+        Toggle
+    ),
+    row!(
+        9,
+        1,
+        "shell.readline_shortcuts",
+        "Readline Shortcuts",
+        "Use readline-style editing keys in text inputs",
+        Toggle
+    ),
+    row!(
+        9,
+        1,
+        "shell.screen_time_enabled",
+        "Screen Time Tracking",
+        "Record active window usage locally",
+        Toggle
+    ),
+    row!(
+        10,
         0,
         "",
         "Hooks",
@@ -787,84 +807,12 @@ const DESCRIPTORS: &[Descriptor] = &[
         Action("Manage Hooks", "link", "action:hooks")
     ),
     row!(
-        21,
-        0,
-        "plugins.auto_update",
-        "Auto-Update Plugins",
-        "Check or update installed plugins automatically",
-        Segmented(PLUGIN_AUTO_UPDATE)
-    ),
-    row!(
-        21,
+        11,
         0,
         "",
-        "Plugin Store",
-        "Browse available shell plugins",
-        Action("Open Store", "puzzle", "action:plugin-store")
-    ),
-    row!(
-        22,
-        0,
-        "bar.default.enabled",
-        "Enable Bar",
-        "Show the default bar",
-        Toggle
-    ),
-    row!(
-        22,
-        0,
-        "bar.default.thickness",
-        "Bar Thickness",
-        "Height or width of the bar in pixels",
-        Stepper(24, 96)
-    ),
-    row!(
-        22,
-        0,
-        "bar.default.margin_edge",
-        "Edge Margin",
-        "Gap between the bar and screen edge in pixels",
-        Stepper(0, 48)
-    ),
-    row!(
-        22,
-        0,
-        "bar.default.background_opacity",
-        "Bar Background Opacity",
-        "Opacity of the bar container surface",
-        Slider(0.0, 1.0, 0.05)
-    ),
-    row!(
-        22,
-        0,
-        "bar.default.auto_hide",
-        "Auto-Hide Bar",
-        "Hide the bar when not in use",
-        Toggle
-    ),
-    row!(
-        22,
-        0,
-        "bar.default.smart_auto_hide",
-        "Smart Auto-Hide",
-        "Hide the bar only when windows approach the edge",
-        Toggle
-    ),
-    row!(
-        22,
-        0,
-        "bar.default.reserve_space",
-        "Reserve Exclusive Zone",
-        "Prevent tiled windows from overlapping the bar",
-        Toggle
-    ),
-    row!(
-        22,
-        0,
-        "bar.default.font_scale",
-        "Font Scale",
-        "Scale text on the default bar",
-        Slider(0.5, 3.0, 0.05)
+        "Plugins",
+        "Inspect and toggle installed local plugins",
+        Action("Manage Plugins", "puzzle", "action:plugins")
     ),
 ];
 
@@ -892,37 +840,33 @@ pub fn setting_path(index: usize) -> Option<&'static str> {
 }
 
 pub fn settings_tab_paths(tab: usize, config: &Config) -> Vec<String> {
-    let bar_name = config
-        .bars
-        .first()
-        .map(|b| b.name.as_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("default");
+    let bar_name = primary_bar_name(config);
     DESCRIPTORS
         .iter()
         .filter(|d| d.tab == tab && !d.path.is_empty())
-        .map(|d| {
-            if let Some(rest) = d.path.strip_prefix("bar.default.") {
-                format!("bar.{bar_name}.{rest}")
-            } else {
-                d.path.to_owned()
-            }
-        })
+        .map(|d| resolve_descriptor_path(d.path, bar_name))
         .collect()
 }
 
 pub fn setting_resolved_path(index: usize, config: &Config) -> Option<String> {
     let raw = setting_path(index)?;
-    if let Some(rest) = raw.strip_prefix("bar.default.") {
-        let bar_name = config
-            .bars
-            .first()
-            .map(|b| b.name.as_str())
-            .filter(|n| !n.is_empty())
-            .unwrap_or("default");
-        Some(format!("bar.{bar_name}.{rest}"))
+    Some(resolve_descriptor_path(raw, primary_bar_name(config)))
+}
+
+fn primary_bar_name(config: &Config) -> &str {
+    config
+        .bars
+        .first()
+        .map(|b| b.name.as_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("default")
+}
+
+fn resolve_descriptor_path(path: &str, bar_name: &str) -> String {
+    if let Some(rest) = path.strip_prefix("bar.default.") {
+        format!("bar.{bar_name}.{rest}")
     } else {
-        Some(raw.to_owned())
+        path.to_owned()
     }
 }
 
@@ -932,19 +876,43 @@ pub enum SettingsSubview<'a> {
     None,
     PaletteInspector,
     Hooks,
-    PluginStore,
+    Plugins,
     WidgetInspector(&'a str),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SettingsParityExtras<'a> {
     pub search_caret: Option<usize>,
     pub focused_text_caret: Option<usize>,
     pub now_ms: u64,
     pub menu_open: bool,
+    pub menu_progress: Option<f32>,
     pub subview: SettingsSubview<'a>,
     pub scrollbar_hovered: bool,
     pub sidebar_scrollbar_hovered: bool,
+    pub sidebar_indicator_y: Option<f32>,
+    pub content_offset_x: f32,
+    pub content_offset_y: f32,
+    pub content_fade: f32,
+}
+
+impl Default for SettingsParityExtras<'_> {
+    fn default() -> Self {
+        Self {
+            search_caret: None,
+            focused_text_caret: None,
+            now_ms: 0,
+            menu_open: false,
+            menu_progress: None,
+            subview: SettingsSubview::None,
+            scrollbar_hovered: false,
+            sidebar_scrollbar_hovered: false,
+            sidebar_indicator_y: None,
+            content_offset_x: 0.0,
+            content_offset_y: 0.0,
+            content_fade: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1160,6 +1128,24 @@ fn get_value<'a>(config: &'a Value, path: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
+fn radius_scale(config: &Config) -> f32 {
+    config.shell.corner_radius_scale.clamp(0.0, 2.0)
+}
+
+fn scaled_r(config: &Config, base: f32) -> f32 {
+    base * radius_scale(config)
+}
+
+fn scaled_radii(config: &Config, tl: f32, tr: f32, br: f32, bl: f32) -> Radii {
+    let s = radius_scale(config);
+    Radii {
+        tl: tl * s,
+        tr: tr * s,
+        br: br * s,
+        bl: bl * s,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn input(
     canvas: &mut ControlCanvas<'_>,
@@ -1283,6 +1269,7 @@ fn segment_width(text: &str) -> f32 {
 
 fn segmented(
     canvas: &mut ControlCanvas<'_>,
+    config: &Config,
     id: &str,
     bounds: Rect,
     options: Choices,
@@ -1293,7 +1280,8 @@ fn segmented(
         .iter()
         .position(|(option, _)| *option == value)
         .unwrap_or(0);
-    canvas.rect(bounds, 6.0, canvas.color(ColorRole::SurfaceContainer));
+    let r = scaled_r(config, 6.0);
+    canvas.rect(bounds, r, canvas.color(ColorRole::SurfaceContainer));
     canvas.hit(id, bounds, ControlState::default());
     let rule = Separator::new(Axis::Vertical);
     let scale = (bounds.width - rule.thickness * options.len().saturating_sub(1) as f32)
@@ -1311,15 +1299,15 @@ fn segmented(
             (scale * segment_width(title)).round()
         };
         let area = rect(x, bounds.y, width, bounds.height);
-        let left = if index == 0 { 6.0 } else { 0.0 };
-        let right = if last { 6.0 } else { 0.0 };
+        let left = if index == 0 { r } else { 0.0 };
+        let right = if last { r } else { 0.0 };
         let variant = if selected == index {
             ButtonVariant::TabActive
         } else {
             ButtonVariant::Tab
         };
-        let state = state.control_state(&id);
-        let colors = variant.colors(canvas.palette, canvas.theme, state, None);
+        let ctrl_state = state.control_state(&id);
+        let colors = variant.colors(canvas.palette, canvas.theme, ctrl_state, None);
         canvas.frame(
             area,
             Radii {
@@ -1331,20 +1319,21 @@ fn segmented(
             colors.fill,
             None,
         );
-        label(title, 14.0, colors.content, 400, TextAlign::Center).draw(canvas, area);
+        label(title, 13.0, colors.content, 500, TextAlign::Center).draw(canvas, area);
         if !last {
             rule.draw(
                 canvas,
                 rect(x + width, bounds.y, rule.thickness, bounds.height),
             );
         }
-        canvas.hit(&id, area, state);
+        canvas.hit(&id, area, ctrl_state);
         x += width + rule.thickness;
     }
 }
 
 fn select(
     canvas: &mut ControlCanvas<'_>,
+    config: &Config,
     id: &str,
     bounds: Rect,
     name: &str,
@@ -1354,7 +1343,7 @@ fn select(
     let paint = ButtonVariant::Tonal.colors(canvas.palette, canvas.theme, state, Some(true));
     canvas.frame(
         bounds,
-        Radii::uniform(6.0),
+        Radii::uniform(scaled_r(config, 6.0)),
         paint.fill,
         Some((paint.border, paint.border_width)),
     );
@@ -1367,7 +1356,7 @@ fn select(
         preview.draw(canvas, rect(left, bounds.y, size.width, bounds.height));
         left += size.width + 8.0;
     }
-    let mut text = label(name, 14.0, paint.content, 400, TextAlign::Start);
+    let mut text = label(name, 13.0, paint.content, 500, TextAlign::Start);
     text.ellipsis = true;
     text.draw(
         canvas,
@@ -1394,26 +1383,27 @@ fn select(
 fn row_width(kind: Kind) -> f32 {
     match kind {
         Segmented(options) => options.iter().map(|(_, title)| segment_width(title)).sum(),
-        Palette => 240.0,
-        Select(_) | Text(_) => 220.0,
+        Palette => 228.0,
+        Select(_) | Text(_) => 216.0,
         Action(text, _, _) => 56.0 + text.len() as f32 * 8.0,
         Toggle => 40.0,
-        Slider(..) => 180.0,
+        Slider(..) => 176.0,
         Stepper(..) => 120.0,
     }
 }
 
 fn row_height(row: &Descriptor, width: f32) -> f32 {
-    if row.description.len() as f32 * 7.0 > width - 38.0 - row_width(row.kind) {
-        68.0
+    if row.description.len() as f32 * 6.8 > width - 56.0 - row_width(row.kind) {
+        70.0
     } else {
-        51.0
+        54.0
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_row(
     canvas: &mut ControlCanvas<'_>,
+    config_raw: &Config,
     state: &SettingsParity<'_>,
     extras: &SettingsParityExtras<'_>,
     config: &Value,
@@ -1425,11 +1415,7 @@ fn draw_row(
     use ColorRole::*;
     let id = format!("setting:{i}");
     let control_state = state.control_state(&id);
-    let resolved_path: String = if let Some(rest) = desc.path.strip_prefix("bar.default.") {
-        format!("bar.{bar_name}.{rest}")
-    } else {
-        desc.path.to_owned()
-    };
+    let resolved_path = resolve_descriptor_path(desc.path, bar_name);
     let value = get_value(config, &resolved_path);
     let text = value.as_str().unwrap_or_default();
     let is_overridden = !resolved_path.is_empty()
@@ -1459,15 +1445,26 @@ fn draw_row(
             },
         );
     }
-    let left = right - area.x - 12.0;
+    let left = (right - area.x - 14.0).max(80.0);
+    let mut title_x = area.x;
+    let mut title_w = left;
+    if is_overridden {
+        canvas.rect(
+            rect(area.x, area.y + 11.0, 6.0, 6.0),
+            3.0,
+            canvas.color(Primary),
+        );
+        title_x += 12.0;
+        title_w = (left - 12.0).max(40.0);
+    }
     label(
         desc.title,
         14.0,
         canvas.color(OnSurface),
-        700,
+        600,
         TextAlign::Start,
     )
-    .draw(canvas, rect(area.x, area.y + 3.0, left, 22.0));
+    .draw(canvas, rect(title_x, area.y + 4.0, title_w, 22.0));
     let hint = label(
         desc.description,
         12.0,
@@ -1475,24 +1472,32 @@ fn draw_row(
         400,
         TextAlign::Start,
     );
-    if area.height > 51.0 {
+    if area.height > 54.0 {
         hint.multiline(TextWrap::Word, 2, true)
             .draw(canvas, rect(area.x, area.y + 28.0, left, 36.0));
     } else {
-        hint.draw(canvas, rect(area.x, area.y + 25.0, left, 20.0));
+        hint.draw(canvas, rect(area.x, area.y + 26.0, left, 20.0));
     }
     match desc.kind {
-        Segmented(options) => segmented(canvas, &id, control, options, text, state),
+        Segmented(options) => segmented(canvas, config_raw, &id, control, options, text, state),
         Palette => {
             let preview = palette_preview(canvas, config, text);
-            select(canvas, &id, control, text, Some(preview), control_state);
+            select(
+                canvas,
+                config_raw,
+                &id,
+                control,
+                text,
+                Some(preview),
+                control_state,
+            );
         }
         Select(options) => {
             let title = options
                 .iter()
                 .find(|(key, _)| *key == text)
                 .map_or(text, |(_, label)| label);
-            select(canvas, &id, control, title, None, control_state);
+            select(canvas, config_raw, &id, control, title, None, control_state);
         }
         Action(text, glyph, action_id) => button(
             canvas,
@@ -1594,58 +1599,164 @@ fn scrollbar(
     canvas.hit(thumb_id, geom.thumb_hit, ControlState::default());
 }
 
+enum SidebarSlot {
+    Heading(&'static str),
+    Tab(usize),
+}
+
+fn sidebar_slots() -> Vec<SidebarSlot> {
+    let mut slots = Vec::with_capacity(SIDEBAR_GROUPS.len() + SETTINGS_TABS.len());
+    for index in 0..SETTINGS_TABS.len() {
+        if let Some((_, heading)) = SIDEBAR_GROUPS.iter().find(|(start, _)| *start == index) {
+            slots.push(SidebarSlot::Heading(heading));
+        }
+        slots.push(SidebarSlot::Tab(index));
+    }
+    slots
+}
+
+pub fn settings_sidebar_extent() -> f32 {
+    20.0 + SIDEBAR_GROUPS.len() as f32 * RAIL_HEADER_HEIGHT
+        + SETTINGS_TABS.len() as f32 * RAIL_ITEM_STEP
+}
+
+pub fn settings_tab_rail_y(tab: usize) -> f32 {
+    let mut y = 0.0;
+    for slot in sidebar_slots() {
+        match slot {
+            SidebarSlot::Heading(_) => y += RAIL_HEADER_HEIGHT,
+            SidebarSlot::Tab(index) => {
+                if index == tab {
+                    return y;
+                }
+                y += RAIL_ITEM_STEP;
+            }
+        }
+    }
+    0.0
+}
+
 fn sidebar(
     canvas: &mut ControlCanvas<'_>,
+    config: &Config,
     state: &SettingsParity<'_>,
     extras: &SettingsParityExtras<'_>,
     tab: usize,
-    bar: &str,
+    bar_label: &str,
     height: f32,
-    reduced_motion: bool,
 ) {
-    let bounds = rect(16.0, 110.0, 200.0, (height - 126.0).max(200.0));
-    let extent = 826.0;
+    let reduced_motion = !config.shell.animation.enabled;
+    let rail_y = HEADER_HEIGHT + 1.0;
+    let rail_h = (height - rail_y).max(160.0);
+    canvas.frame(
+        rect(0.0, rail_y, SETTINGS_RAIL_WIDTH, rail_h),
+        scaled_radii(config, 0.0, 0.0, 0.0, 12.0),
+        canvas.color(ColorRole::SurfaceContainerLow),
+        None,
+    );
+    let viewport = rect(8.0, rail_y + 8.0, SETTINGS_RAIL_WIDTH - 16.0, rail_h - 16.0);
+    let extent = settings_sidebar_extent();
     let offset = state
         .sidebar_scroll
-        .clamp(0.0, (extent - bounds.height).max(0.0));
-    canvas.clipped(bounds, 0.0, |canvas| {
-        for (index, (title, icon)) in SETTINGS_TABS.iter().enumerate() {
-            let area = rect(22.0, 116.0 + index as f32 * 34.0 - offset, 177.0, 32.0);
-            let id = format!("tab:{index}");
-            let selected = index == tab && state.query.trim().is_empty();
-            let variant = if selected {
-                ButtonVariant::TabActive
-            } else {
-                ButtonVariant::Tab
-            };
-            let ctrl = state.control_state(&id);
-            let colors = variant.colors(canvas.palette, canvas.theme, ctrl, None);
-            canvas.rect(area, 6.0, colors.fill);
-            canvas.glyph(
-                rect(area.x + 10.0, area.y, 18.0, area.height),
-                icon,
-                18.0,
-                colors.content,
+        .clamp(0.0, (extent - viewport.height).max(0.0));
+    let item_w = if extent > viewport.height {
+        viewport.width - 14.0
+    } else {
+        viewport.width
+    };
+    let glide_y = extras
+        .sidebar_indicator_y
+        .filter(|_| state.query.trim().is_empty());
+    canvas.clipped(viewport, 0.0, |canvas| {
+        if let Some(ind_y) = glide_y {
+            let ind_area = rect(
+                viewport.x + 2.0,
+                viewport.y + 4.0 + ind_y - offset,
+                item_w - 4.0,
+                RAIL_ITEM_HEIGHT,
             );
-            label(
-                if index == 22 { bar } else { title },
-                13.0,
-                colors.content,
-                if index == 22 { 400 } else { 700 },
-                TextAlign::Start,
-            )
-            .draw(
-                canvas,
-                rect(area.x + 34.0, area.y, area.width - 42.0, area.height),
+            let active_colors = ButtonVariant::TabActive.colors(
+                canvas.palette,
+                canvas.theme,
+                ControlState::default(),
+                None,
             );
-            canvas.hit(&id, area, ctrl);
+            canvas.rect(ind_area, scaled_r(config, 8.0), active_colors.fill);
+        }
+        let mut y = viewport.y + 4.0 - offset;
+        for slot in sidebar_slots() {
+            match slot {
+                SidebarSlot::Heading(heading) => {
+                    if y + RAIL_HEADER_HEIGHT > viewport.y && y < viewport.y + viewport.height {
+                        label(
+                            heading,
+                            10.5,
+                            canvas.color(ColorRole::OnSurfaceVariant),
+                            700,
+                            TextAlign::Start,
+                        )
+                        .draw(
+                            canvas,
+                            rect(viewport.x + 10.0, y, item_w - 12.0, RAIL_HEADER_HEIGHT),
+                        );
+                    }
+                    y += RAIL_HEADER_HEIGHT;
+                }
+                SidebarSlot::Tab(index) => {
+                    let (title, icon) = SETTINGS_TABS[index];
+                    let area = rect(viewport.x + 2.0, y, item_w - 4.0, RAIL_ITEM_HEIGHT);
+                    let id = format!("tab:{index}");
+                    let selected = index == tab && state.query.trim().is_empty();
+                    let variant = if selected {
+                        ButtonVariant::TabActive
+                    } else {
+                        ButtonVariant::Tab
+                    };
+                    let ctrl = state.control_state(&id);
+                    let colors = variant.colors(canvas.palette, canvas.theme, ctrl, None);
+                    if (selected && glide_y.is_none())
+                        || (!selected && (ctrl.hovered || ctrl.focused))
+                    {
+                        canvas.rect(area, scaled_r(config, 8.0), colors.fill);
+                    }
+                    canvas.glyph(
+                        rect(area.x + 10.0, area.y, 17.0, area.height),
+                        icon,
+                        17.0,
+                        colors.content,
+                    );
+                    let mut text_lbl = label(
+                        if index == SETTINGS_BAR_TAB {
+                            bar_label
+                        } else {
+                            title
+                        },
+                        13.0,
+                        colors.content,
+                        if selected { 700 } else { 500 },
+                        TextAlign::Start,
+                    );
+                    text_lbl.ellipsis = true;
+                    text_lbl.draw(
+                        canvas,
+                        rect(area.x + 33.0, area.y, area.width - 40.0, area.height),
+                    );
+                    canvas.hit(&id, area, ctrl);
+                    y += RAIL_ITEM_STEP;
+                }
+            }
         }
     });
     scrollbar(
         canvas,
         "sidebar-scroll",
         "sidebar-scrollbar",
-        rect(200.0, bounds.y, 16.0, bounds.height),
+        rect(
+            SETTINGS_RAIL_WIDTH - 16.0,
+            viewport.y,
+            16.0,
+            viewport.height,
+        ),
         extent,
         offset,
         extras.sidebar_scrollbar_hovered
@@ -1667,15 +1778,30 @@ fn header(
 ) {
     let on = canvas.color(ColorRole::OnSurface);
     let muted = canvas.color(ColorRole::OnSurfaceVariant);
+    let primary = canvas.color(ColorRole::Primary);
+    canvas.frame(
+        rect(0.0, 0.0, width, HEADER_HEIGHT),
+        scaled_radii(config, 12.0, 12.0, 0.0, 0.0),
+        canvas.color(ColorRole::SurfaceContainerLow),
+        None,
+    );
     canvas.hit(
         "header-drag",
-        rect(0.0, 0.0, (width - 96.0).max(160.0), 54.0),
+        rect(0.0, 0.0, width, HEADER_HEIGHT),
         ControlState::default(),
     );
-    label("Settings", 16.0, on, 700, TextAlign::Start).draw(canvas, rect(16.0, 16.0, 160.0, 32.0));
+    canvas.glyph(rect(18.0, 14.0, 20.0, 32.0), "settings", 18.0, primary);
+    label("Settings", 16.0, on, 700, TextAlign::Start).draw(canvas, rect(44.0, 14.0, 160.0, 32.0));
+
+    let show_close = config.shell.show_close_buttons;
+    let menu_x = if show_close {
+        width - 82.0
+    } else {
+        width - 44.0
+    };
     button(
         canvas,
-        rect(width - 88.0, 16.0, 32.0, 32.0),
+        rect(menu_x, 14.0, 32.0, 32.0),
         Button {
             leading: Some("dots-vertical"),
             glyph_size: Some(14.0),
@@ -1686,10 +1812,10 @@ fn header(
             ..Button::new("menu", "", ButtonVariant::Ghost)
         },
     );
-    if config.shell.show_close_buttons {
+    if show_close {
         button(
             canvas,
-            rect(width - 48.0, 16.0, 32.0, 32.0),
+            rect(width - 44.0, 14.0, 32.0, 32.0),
             Button {
                 leading: Some("x"),
                 glyph_size: Some(14.0),
@@ -1698,11 +1824,41 @@ fn header(
             },
         );
     }
-    let search_w = (width - 308.0).clamp(160.0, 320.0);
+
+    let compact = width < 820.0;
+    let right_edge = menu_x - 10.0;
+    let over_toggle_x = right_edge - 40.0;
+    let over_lbl = if compact { "Mod." } else { "Modified" };
+    let over_lbl_w = if compact { 38.0 } else { 58.0 };
+    let over_lbl_x = over_toggle_x - over_lbl_w - 6.0;
+    let adv_toggle_x = over_lbl_x - 52.0;
+    let adv_lbl = if compact { "Adv." } else { "Advanced" };
+    let adv_lbl_w = if compact { 36.0 } else { 66.0 };
+    let adv_lbl_x = adv_toggle_x - adv_lbl_w - 6.0;
+
+    label(adv_lbl, 13.0, muted, 500, TextAlign::End)
+        .draw(canvas, rect(adv_lbl_x, 11.0, adv_lbl_w, 38.0));
+    label(over_lbl, 13.0, muted, 500, TextAlign::End)
+        .draw(canvas, rect(over_lbl_x, 11.0, over_lbl_w, 38.0));
+    for (id, x, checked) in [
+        ("advanced-toggle", adv_toggle_x, advanced),
+        ("overridden-toggle", over_toggle_x, state.overridden_only),
+    ] {
+        toggle(
+            canvas,
+            id,
+            rect(x, 18.0, 40.0, 24.0),
+            checked,
+            state.control_state(id),
+        );
+    }
+
+    let search_x = SETTINGS_RAIL_WIDTH + 16.0;
+    let search_w = (adv_lbl_x - search_x - 12.0).clamp(110.0, 360.0);
     input(
         canvas,
         "search",
-        rect(16.0, 60.0, search_w, 38.0),
+        rect(search_x, 11.0, search_w, 38.0),
         state.query,
         "Search settings...",
         ControlState {
@@ -1717,43 +1873,7 @@ fn header(
         },
         extras.now_ms,
     );
-    label("Advanced", 14.0, muted, 400, TextAlign::Start)
-        .draw(canvas, rect(width - 276.0, 60.0, 75.0, 38.0));
-    label("Overridden", 14.0, muted, 400, TextAlign::Start)
-        .draw(canvas, rect(width - 148.0, 60.0, 91.0, 38.0));
-    for (id, x, checked) in [
-        ("advanced-toggle", width - 200.0, advanced),
-        ("overridden-toggle", width - 56.0, state.overridden_only),
-    ] {
-        toggle(
-            canvas,
-            id,
-            rect(x, 67.0, 40.0, 24.0),
-            checked,
-            state.control_state(id),
-        );
-    }
-}
-
-fn banner(canvas: &mut ControlCanvas<'_>, area: Rect) {
-    let error = canvas.color(ColorRole::Error);
-    let tint = error.lerp_srgb(canvas.color(ColorRole::OnSurface), 0.55);
-    canvas.frame(
-        area,
-        Radii::uniform(6.0),
-        canvas.color(ColorRole::Surface).lerp_srgb(error, 0.3),
-        Some((error, 1.0)),
-    );
-    let line = |top, height| rect(area.x + 8.0, area.y + top, area.width - 16.0, height);
-    label("Offline Mode", 14.0, tint, 700, TextAlign::Start).draw(canvas, line(4.0, 26.0));
-    label(
-        "Community palette downloads will not work. Disable Offline Mode in the Security section.",
-        12.0,
-        tint,
-        400,
-        TextAlign::Start,
-    )
-    .draw(canvas, line(28.0, 20.0));
+    Separator::new(Axis::Horizontal).draw(canvas, rect(0.0, HEADER_HEIGHT, width, 1.0));
 }
 
 pub fn settings_window_size(monitor_w: u32, monitor_h: u32) -> (u32, u32) {
@@ -1763,6 +1883,195 @@ pub fn settings_window_size(monitor_w: u32, monitor_h: u32) -> (u32, u32) {
         .min(max_w)
         .clamp(640, 1080);
     (width, height)
+}
+
+struct SettingsLayout<'a> {
+    tab: usize,
+    active_subtab: usize,
+    advanced: bool,
+    query: String,
+    value: Value,
+    bar_name: &'a str,
+    groups: Vec<Vec<(usize, &'a Descriptor)>>,
+    heads: Vec<&'static str>,
+    subtabs: bool,
+    viewport: Rect,
+    expand_all_groups: bool,
+}
+
+fn prepare_settings_layout<'a>(
+    config: &'a Config,
+    state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
+    width: u32,
+    height: u32,
+) -> SettingsLayout<'a> {
+    let w = width as f32;
+    let h = height as f32;
+    let tab = state.tab.min(SETTINGS_TABS.len() - 1);
+    let active_subtab = state
+        .active_subtab
+        .min(if tab == 0 { APPEARANCE.len() - 1 } else { 0 });
+    let advanced = state
+        .advanced
+        .unwrap_or(config.shell.settings_show_advanced);
+    let query = state.query.trim().to_lowercase();
+    let value = serde_json::to_value(config).unwrap_or(Value::Null);
+    let head_titles = if query.is_empty() {
+        tab_group_titles(tab).to_vec()
+    } else {
+        vec!["Search Results"]
+    };
+    let mut raw_groups: Vec<Vec<(usize, &Descriptor)>> = vec![Vec::new(); head_titles.len()];
+    let bar_name = primary_bar_name(config);
+    let source = get_value(&value, "theme.source").as_str();
+    for (index, desc) in DESCRIPTORS.iter().enumerate() {
+        let resolved_path = resolve_descriptor_path(desc.path, bar_name);
+        let is_overridden = state
+            .overridden_paths
+            .iter()
+            .any(|p| *p == resolved_path || *p == desc.path);
+        if (!advanced && desc.advanced)
+            || (state.overridden_only && !is_overridden)
+            || (desc.source.is_some() && desc.source != source)
+        {
+            continue;
+        }
+        if query.is_empty() {
+            if tab == desc.tab && desc.group < raw_groups.len() {
+                raw_groups[desc.group].push((index, desc));
+            }
+        } else if [
+            desc.title,
+            desc.description,
+            desc.path,
+            SETTINGS_TABS[desc.tab].0,
+        ]
+        .iter()
+        .any(|text| text.to_lowercase().contains(&query))
+        {
+            raw_groups[0].push((index, desc));
+        }
+    }
+
+    let has_subview = !matches!(extras.subview, SettingsSubview::None);
+    let subtabs = tab == 0 && query.is_empty() && !has_subview;
+    let vp_y = if subtabs { 166.0 } else { 122.0 };
+    let viewport = rect(
+        SETTINGS_RAIL_WIDTH + 24.0,
+        vp_y,
+        (w - SETTINGS_RAIL_WIDTH - 60.0).max(340.0),
+        (h - vp_y - 12.0).max(160.0),
+    );
+
+    let (groups, heads) = if tab > 0 && query.is_empty() && !has_subview {
+        let mut filtered_groups = Vec::new();
+        let mut filtered_heads = Vec::new();
+        for (title, rows) in head_titles.into_iter().zip(raw_groups) {
+            if !rows.is_empty() {
+                filtered_heads.push(title);
+                filtered_groups.push(rows);
+            }
+        }
+        if filtered_groups.is_empty() {
+            (vec![Vec::new()], vec![SETTINGS_TABS[tab].0])
+        } else {
+            (filtered_groups, filtered_heads)
+        }
+    } else {
+        (raw_groups, head_titles)
+    };
+
+    SettingsLayout {
+        tab,
+        active_subtab,
+        advanced,
+        query,
+        value,
+        bar_name,
+        groups,
+        heads,
+        subtabs,
+        viewport,
+        expand_all_groups: config.shell.settings_expand_all_groups,
+    }
+}
+
+fn group_is_expanded(
+    layout: &SettingsLayout<'_>,
+    state: &SettingsParity<'_>,
+    group: usize,
+) -> bool {
+    !layout.subtabs
+        || state.expanded_groups.map_or(
+            group == layout.active_subtab || layout.expand_all_groups,
+            |groups| groups.contains(&group),
+        )
+}
+
+fn group_card_height(layout: &SettingsLayout<'_>, state: &SettingsParity<'_>, group: usize) -> f32 {
+    if group_is_expanded(layout, state, group) {
+        if layout.groups[group].is_empty() {
+            CARD_HEADER_HEIGHT + 44.0
+        } else {
+            CARD_HEADER_HEIGHT
+                + 8.0
+                + layout.groups[group]
+                    .iter()
+                    .map(|(_, desc)| row_height(desc, layout.viewport.width))
+                    .sum::<f32>()
+        }
+    } else {
+        50.0
+    }
+}
+
+fn compute_content_extent(
+    config: &Config,
+    layout: &SettingsLayout<'_>,
+    state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
+) -> f32 {
+    match extras.subview {
+        SettingsSubview::None => {
+            let cards: f32 = (0..layout.heads.len())
+                .map(|i| group_card_height(layout, state, i) + 10.0)
+                .sum();
+            (20.0 + cards - 10.0).max(64.0)
+        }
+        SettingsSubview::PaletteInspector => 24.0 + 21.0 * 52.0,
+        SettingsSubview::Hooks => {
+            let count = config
+                .hooks
+                .commands
+                .values()
+                .map(Vec::len)
+                .sum::<usize>()
+                .max(1);
+            24.0 + count as f32 * 56.0 + 64.0
+        }
+        SettingsSubview::Plugins => {
+            let count = config.plugins.enabled.len().max(1);
+            24.0 + count as f32 * 64.0 + 16.0
+        }
+        SettingsSubview::WidgetInspector(widget_name) => {
+            let fields = widget_inspector_fields(config, widget_name);
+            24.0 + (fields.len() + 2) as f32 * 58.0
+        }
+    }
+}
+
+pub fn settings_content_extent(
+    config: &Config,
+    state: &SettingsParity<'_>,
+    extras: &SettingsParityExtras<'_>,
+    surface_w: u32,
+    surface_h: u32,
+) -> f32 {
+    let width = surface_w.max(640);
+    let height = surface_h.max(480);
+    let layout = prepare_settings_layout(config, state, extras, width, height);
+    compute_content_extent(config, &layout, state, extras)
 }
 
 pub fn render_settings_parity(
@@ -1803,169 +2112,67 @@ pub fn render_settings_parity_with_extras(
     let w = width as f32;
     let h = height as f32;
     let reduced_motion = !config.shell.animation.enabled;
-    let tab = state.tab.min(SETTINGS_TABS.len() - 1);
-    let active_subtab = state
-        .active_subtab
-        .min(if tab == 0 { APPEARANCE.len() - 1 } else { 0 });
-    let advanced = state
-        .advanced
-        .unwrap_or(config.shell.settings_show_advanced);
-    let query = state.query.trim().to_lowercase();
-    let value = serde_json::to_value(config).unwrap_or(Value::Null);
-    let mut groups = vec![
-        Vec::new();
-        if tab == 0 && query.is_empty() {
-            APPEARANCE.len()
-        } else {
-            1
-        }
-    ];
-    let bar_name = config
-        .bars
-        .first()
-        .map(|b| b.name.as_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("default");
-    let source = get_value(&value, "theme.source").as_str();
-    for (index, desc) in DESCRIPTORS.iter().enumerate() {
-        let resolved_path: String = if let Some(rest) = desc.path.strip_prefix("bar.default.") {
-            format!("bar.{bar_name}.{rest}")
-        } else {
-            desc.path.to_owned()
-        };
-        let is_overridden = state
-            .overridden_paths
-            .iter()
-            .any(|p| *p == resolved_path || *p == desc.path);
-        if (!advanced && desc.advanced)
-            || (state.overridden_only && !is_overridden)
-            || (desc.source.is_some() && desc.source != source)
-        {
-            continue;
-        }
-        if query.is_empty() {
-            if tab == desc.tab {
-                groups[desc.group].push((index, desc));
-            }
-        } else if [
-            desc.title,
-            desc.description,
-            desc.path,
-            SETTINGS_TABS[desc.tab].0,
-        ]
-        .iter()
-        .any(|text| text.to_lowercase().contains(&query))
-        {
-            groups[0].push((index, desc));
-        }
-    }
-    let has_subview = !matches!(extras.subview, SettingsSubview::None);
-    let offline = config.shell.offline_mode && tab == 0 && query.is_empty() && !has_subview;
-    let subtabs = tab == 0 && query.is_empty() && !has_subview;
-    let viewport = rect(
-        257.0,
-        if subtabs { 218.0 } else { 161.0 },
-        (w - 300.0).max(340.0),
-        if subtabs {
-            (h - 234.0).max(200.0)
-        } else {
-            (h - 177.0).max(200.0)
-        },
-    );
-    let heads: Vec<_> = if subtabs {
-        APPEARANCE.to_vec()
-    } else if query.is_empty() {
-        vec![SETTINGS_TABS[tab].0]
-    } else {
-        vec!["Search Results"]
-    };
-    let expanded = |group| {
-        !subtabs
-            || state.expanded_groups.map_or(
-                group == active_subtab || config.shell.settings_expand_all_groups,
-                |groups| groups.contains(&group),
-            )
-    };
-    let block_height = |group: usize| {
-        if expanded(group) && !groups[group].is_empty() {
-            57.0 + groups[group]
-                .iter()
-                .map(|(_, desc)| row_height(desc, viewport.width))
-                .sum::<f32>()
-        } else {
-            57.0
-        }
-    };
-    let banner_space = if offline { 63.0 } else { 0.0 };
-    let extent = match extras.subview {
-        SettingsSubview::None => {
-            24.0 + banner_space + (0..heads.len()).map(|i| block_height(i) + 8.0).sum::<f32>() - 8.0
-        }
-        SettingsSubview::PaletteInspector => 24.0 + 20.0 * 52.0,
-        SettingsSubview::Hooks => {
-            let count = config
-                .hooks
-                .commands
-                .values()
-                .map(Vec::len)
-                .sum::<usize>()
-                .max(1);
-            24.0 + count as f32 * 56.0 + 64.0
-        }
-        SettingsSubview::PluginStore => {
-            let count = config
-                .plugins
-                .enabled
-                .len()
-                .max(config.plugins.sources.len())
-                .max(1);
-            24.0 + count as f32 * 64.0 + 64.0
-        }
-        SettingsSubview::WidgetInspector(widget_name) => {
-            let fields = widget_inspector_fields(config, widget_name);
-            24.0 + (fields.len() + 2) as f32 * 58.0
-        }
-    };
+    let layout = prepare_settings_layout(config, state, extras, width, height);
+    let extent = compute_content_extent(config, &layout, state, extras);
     let offset = state
         .content_scroll
-        .clamp(0.0, (extent - viewport.height).max(0.0));
+        .clamp(0.0, (extent - layout.viewport.height).max(0.0));
     surface((width, height), palette, Vec::new(), |canvas| {
         canvas.theme.button_borders = config.shell.button_borders;
         canvas.theme.input_borders = config.shell.input_borders;
         canvas.theme.card_borders = config.shell.card_borders;
+        canvas.theme.popup_borders = config.shell.popup_borders;
+        canvas.theme.corner_radius_scale = config.shell.corner_radius_scale;
         let base = canvas.color(ColorRole::Surface).multiply_alpha(
             if config.shell.settings_window_translucent {
-                0.8
+                0.88
             } else {
                 1.0
             },
         );
-        canvas.rect(rect(0.0, 0.0, w, h), 12.0, base);
-        header(canvas, state, extras, config, advanced, w);
-        let bar = config.bars.first().map_or_else(
-            || "Bar: default".to_owned(),
-            |bar| format!("Bar: {}", bar.name),
+        let win_radii = Radii::uniform(scaled_r(config, 12.0));
+        canvas.frame(
+            rect(0.0, 0.0, w, h),
+            win_radii,
+            base,
+            Some((canvas.color(ColorRole::OutlineVariant), 1.0)),
         );
-        sidebar(canvas, state, extras, tab, &bar, h, reduced_motion);
-        Separator::new(Axis::Vertical)
-            .draw(canvas, rect(228.0, 110.0, 1.0, (h - 126.0).max(200.0)));
+        header(canvas, state, extras, config, layout.advanced, w);
+        let bar = format!("Bar: {}", layout.bar_name);
+        sidebar(canvas, config, state, extras, layout.tab, &bar, h);
+        Separator::new(Axis::Vertical).draw(
+            canvas,
+            rect(
+                SETTINGS_RAIL_WIDTH,
+                HEADER_HEIGHT + 1.0,
+                1.0,
+                (h - HEADER_HEIGHT - 1.0).max(160.0),
+            ),
+        );
         let primary = canvas.color(ColorRole::Primary);
-        match extras.subview {
+        let content_opacity = (1.0 - extras.content_fade.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let content_clip = rect(
+            SETTINGS_RAIL_WIDTH + 1.0,
+            HEADER_HEIGHT + 1.0,
+            (w - SETTINGS_RAIL_WIDTH - 2.0).max(1.0),
+            (h - HEADER_HEIGHT - 2.0).max(1.0),
+        );
+        let draw_body = |canvas: &mut ControlCanvas<'_>| match extras.subview {
             SettingsSubview::None => {
-                let (title, icon) = if query.is_empty() {
-                    SETTINGS_TABS[tab]
+                let (title, icon) = if layout.query.is_empty() {
+                    let raw = SETTINGS_TABS[layout.tab];
+                    if layout.tab == SETTINGS_BAR_TAB {
+                        (bar.as_str(), raw.1)
+                    } else {
+                        raw
+                    }
                 } else {
                     ("Search Results", "search")
                 };
-                let has_tab_overrides = if query.is_empty() {
+                let has_tab_overrides = if layout.query.is_empty() {
                     DESCRIPTORS.iter().any(|desc| {
-                        desc.tab == tab && !desc.path.is_empty() && {
-                            let resolved: String =
-                                if let Some(rest) = desc.path.strip_prefix("bar.default.") {
-                                    format!("bar.{bar_name}.{rest}")
-                                } else {
-                                    desc.path.to_owned()
-                                };
+                        desc.tab == layout.tab && !desc.path.is_empty() && {
+                            let resolved = resolve_descriptor_path(desc.path, layout.bar_name);
                             state
                                 .overridden_paths
                                 .iter()
@@ -1973,14 +2180,9 @@ pub fn render_settings_parity_with_extras(
                         }
                     })
                 } else {
-                    groups[0].iter().any(|(_, desc)| {
+                    layout.groups[0].iter().any(|(_, desc)| {
                         !desc.path.is_empty() && {
-                            let resolved: String =
-                                if let Some(rest) = desc.path.strip_prefix("bar.default.") {
-                                    format!("bar.{bar_name}.{rest}")
-                                } else {
-                                    desc.path.to_owned()
-                                };
+                            let resolved = resolve_descriptor_path(desc.path, layout.bar_name);
                             state
                                 .overridden_paths
                                 .iter()
@@ -1988,18 +2190,30 @@ pub fn render_settings_parity_with_extras(
                         }
                     })
                 };
-                canvas.glyph(rect(257.0, 117.0, 20.0, 36.0), icon, 20.0, primary);
+                let badge = rect(layout.viewport.x, 75.0, 32.0, 32.0);
+                canvas.rect(
+                    badge,
+                    scaled_r(config, 8.0),
+                    canvas.color(ColorRole::PrimaryContainer),
+                );
+                canvas.glyph(badge, icon, 18.0, primary);
                 let title_w = if has_tab_overrides {
-                    (w - 445.0).max(200.0)
+                    (w - layout.viewport.x - 180.0).max(180.0)
                 } else {
-                    (w - 430.0).max(200.0)
+                    (w - layout.viewport.x - 52.0).max(180.0)
                 };
-                label(title, 20.0, primary, 700, TextAlign::Start)
-                    .draw(canvas, rect(285.0, 117.0, title_w, 36.0));
+                label(
+                    title,
+                    19.0,
+                    canvas.color(ColorRole::OnSurface),
+                    700,
+                    TextAlign::Start,
+                )
+                .draw(canvas, rect(layout.viewport.x + 42.0, 74.0, title_w, 34.0));
                 if has_tab_overrides {
                     button(
                         canvas,
-                        rect(w - 150.0, 117.0, 120.0, 34.0),
+                        rect(w - 148.0, 74.0, 120.0, 34.0),
                         Button {
                             leading: Some("refresh"),
                             glyph_size: Some(14.0),
@@ -2008,135 +2222,139 @@ pub fn render_settings_parity_with_extras(
                         },
                     );
                 }
-                if subtabs {
-                    let mut x = viewport.x;
-                    for (i, (title, width)) in APPEARANCE
-                        .iter()
-                        .zip([59.0, 87.0, 115.0, 66.0, 73.0, 73.0])
-                        .enumerate()
-                    {
+                if layout.subtabs {
+                    let mut x = layout.viewport.x;
+                    for (i, group_title) in APPEARANCE.iter().enumerate() {
+                        let pill_w = 28.0 + group_title.len() as f32 * 7.2;
                         let id = format!("subtab:{i}");
                         let ctrl = state.control_state(&id);
-                        let variant = if i == active_subtab {
+                        let variant = if i == layout.active_subtab {
                             ButtonVariant::TabActive
                         } else {
                             ButtonVariant::Tonal
                         };
                         let paint = variant.colors(canvas.palette, canvas.theme, ctrl, None);
-                        let area = rect(x, 164.0, width, 38.0);
+                        let area = rect(x, 120.0, pill_w, 34.0);
                         canvas.frame(
                             area,
-                            Radii::uniform(6.0),
+                            Radii::uniform(scaled_r(config, 8.0)),
                             paint.fill,
                             Some((paint.border, paint.border_width)),
                         );
-                        label(title, 12.0, paint.content, 400, TextAlign::Center)
+                        label(group_title, 12.5, paint.content, 500, TextAlign::Center)
                             .draw(canvas, area);
                         canvas.hit(&id, area, ctrl);
-                        x += width + 4.0;
+                        x += pill_w + 6.0;
                     }
                 }
-                canvas.clipped(viewport, 0.0, |canvas| {
-                    let mut y = viewport.y + 16.0 - offset;
-                    if offline {
-                        banner(canvas, rect(viewport.x, y, viewport.width, 55.0));
-                        y += banner_space;
-                    }
-                    for (group, heading) in heads.iter().enumerate() {
-                        let height = block_height(group);
-                        let area = rect(viewport.x, y, viewport.width, height);
-                        if area.y + area.height > viewport.y
-                            && area.y < viewport.y + viewport.height
+                let card_r = scaled_r(config, 10.0);
+                let divider_col = canvas.color(ColorRole::OutlineVariant).multiply_alpha(0.45);
+                canvas.clipped(layout.viewport, 0.0, |canvas| {
+                    let mut y = layout.viewport.y + 8.0 - offset;
+                    for (group, heading) in layout.heads.iter().enumerate() {
+                        let height = group_card_height(&layout, state, group);
+                        let area = rect(layout.viewport.x, y, layout.viewport.width, height);
+                        if area.y + area.height > layout.viewport.y
+                            && area.y < layout.viewport.y + layout.viewport.height
                         {
                             if canvas.theme.card_borders {
-                                frame(canvas, area, 12.0, ColorRole::SurfaceContainerLow);
+                                frame(canvas, area, card_r, ColorRole::SurfaceContainerLow);
                             } else {
                                 canvas.rect(
                                     area,
-                                    12.0,
+                                    card_r,
                                     canvas.color(ColorRole::SurfaceContainerLow),
                                 );
                             }
                             let id = format!("group:{group}");
-                            let title = rect(area.x + 14.0, y + 10.0, area.width - 28.0, 37.0);
+                            let header_h = if group_is_expanded(&layout, state, group) {
+                                CARD_HEADER_HEIGHT
+                            } else {
+                                height
+                            };
+                            let header_title = rect(area.x + 16.0, y, area.width - 52.0, header_h);
                             label(
                                 heading,
-                                16.0,
+                                15.0,
                                 canvas.color(ColorRole::OnSurface),
                                 700,
                                 TextAlign::Start,
                             )
-                            .draw(canvas, title);
-                            if subtabs {
-                                let glyph = if expanded(group) {
+                            .draw(canvas, header_title);
+                            if layout.subtabs {
+                                let glyph = if group_is_expanded(&layout, state, group) {
                                     "chevron-up"
                                 } else {
                                     "chevron-down"
                                 };
                                 canvas.glyph(
-                                    rect(area.x + area.width - 28.0, title.y, 14.0, title.height),
+                                    rect(area.x + area.width - 30.0, y, 14.0, header_h),
                                     glyph,
                                     14.0,
                                     canvas.color(ColorRole::OnSurfaceVariant),
                                 );
                                 canvas.hit(
                                     &id,
-                                    rect(
-                                        area.x,
-                                        y,
-                                        area.width,
-                                        if expanded(group) { 47.0 } else { 57.0 },
-                                    ),
+                                    rect(area.x, y, area.width, header_h),
                                     state.control_state(&id),
                                 );
                             }
-                            if expanded(group) {
-                                let mut row_y = y + 47.0;
-                                if groups[group].is_empty() {
+                            if group_is_expanded(&layout, state, group) {
+                                let mut row_y = y + CARD_HEADER_HEIGHT;
+                                if layout.groups[group].is_empty() {
                                     label(
                                         "No matching settings",
                                         13.0,
                                         canvas.color(ColorRole::OnSurfaceVariant),
                                         400,
-                                        TextAlign::End,
+                                        TextAlign::Start,
                                     )
                                     .draw(
                                         canvas,
-                                        rect(title.x, title.y, title.width - 20.0, title.height),
+                                        rect(area.x + 16.0, row_y + 4.0, area.width - 32.0, 28.0),
                                     );
                                 }
-                                for &(i, desc) in &groups[group] {
+                                for (row_idx, &(i, desc)) in layout.groups[group].iter().enumerate()
+                                {
                                     let h = row_height(desc, area.width);
-                                    if row_y + h > viewport.y
-                                        && row_y < viewport.y + viewport.height
+                                    if row_y + h > layout.viewport.y
+                                        && row_y < layout.viewport.y + layout.viewport.height
                                     {
+                                        if row_idx > 0 {
+                                            canvas.rect(
+                                                rect(area.x + 16.0, row_y, area.width - 32.0, 1.0),
+                                                0.0,
+                                                divider_col,
+                                            );
+                                        }
                                         draw_row(
                                             canvas,
+                                            config,
                                             state,
                                             extras,
-                                            &value,
-                                            bar_name,
+                                            &layout.value,
+                                            layout.bar_name,
                                             i,
                                             desc,
-                                            rect(area.x + 14.0, row_y, area.width - 28.0, h),
+                                            rect(area.x + 16.0, row_y, area.width - 32.0, h),
                                         );
                                     }
                                     row_y += h;
                                 }
                             }
                         }
-                        y += height + 8.0;
+                        y += height + 10.0;
                     }
                 });
             }
             SettingsSubview::PaletteInspector => {
-                draw_palette_inspector_subview(canvas, state, viewport, offset, w);
+                draw_palette_inspector_subview(canvas, config, state, layout.viewport, offset, w);
             }
             SettingsSubview::Hooks => {
-                draw_hooks_subview(canvas, state, config, viewport, offset, w);
+                draw_hooks_subview(canvas, state, config, layout.viewport, offset, w);
             }
-            SettingsSubview::PluginStore => {
-                draw_plugin_store_subview(canvas, state, config, viewport, offset, w);
+            SettingsSubview::Plugins => {
+                draw_plugins_subview(canvas, state, config, layout.viewport, offset, w);
             }
             SettingsSubview::WidgetInspector(widget_name) => {
                 draw_widget_inspector_subview(
@@ -2145,18 +2363,35 @@ pub fn render_settings_parity_with_extras(
                     extras,
                     config,
                     widget_name,
-                    viewport,
+                    layout.viewport,
                     offset,
                     w,
                 );
             }
+        };
+        if content_opacity < 0.999
+            || extras.content_offset_x.abs() > 0.01
+            || extras.content_offset_y.abs() > 0.01
+        {
+            canvas.clipped(content_clip, 0.0, |canvas| {
+                canvas.opacity(content_opacity, |canvas| {
+                    canvas.translated(extras.content_offset_x, extras.content_offset_y, draw_body);
+                });
+            });
+        } else {
+            draw_body(canvas);
         }
         scrollbar(
             canvas,
             "content-scroll",
             "settings-scrollbar",
-            rect(w - 28.0, viewport.y, 16.0, viewport.height - 8.0),
-            extent - 8.0,
+            rect(
+                w - 28.0,
+                layout.viewport.y,
+                16.0,
+                layout.viewport.height - 8.0,
+            ),
+            extent,
             offset,
             extras.scrollbar_hovered
                 || matches!(
@@ -2165,8 +2400,22 @@ pub fn render_settings_parity_with_extras(
                 ),
             reduced_motion,
         );
-        if extras.menu_open {
-            draw_header_menu_popup(canvas, state, config, palette, w);
+        let menu_p = extras
+            .menu_progress
+            .unwrap_or(if extras.menu_open { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0);
+        if extras.menu_open || menu_p > 0.015 {
+            if menu_p < 0.999 {
+                let alpha = kaze_render::animation::Easing::EmphasizedDecel
+                    .sample((menu_p * 1.3).clamp(0.0, 1.0));
+                canvas.opacity(alpha, |canvas| {
+                    canvas.translated(0.0, -12.0 * (1.0 - menu_p), |canvas| {
+                        draw_header_menu_popup(canvas, state, config, w, extras.menu_open);
+                    });
+                });
+            } else {
+                draw_header_menu_popup(canvas, state, config, w, extras.menu_open);
+            }
         }
     })
 }
@@ -2175,14 +2424,16 @@ fn draw_header_menu_popup(
     canvas: &mut ControlCanvas<'_>,
     state: &SettingsParity<'_>,
     config: &Config,
-    palette: &Palette,
     width: f32,
+    interactive: bool,
 ) {
-    let menu = rect(width - 248.0, 52.0, 232.0, 168.0);
-    for op in shadow(palette, menu, 10.0, ShadowStyle::default(), 0.9) {
-        canvas.ops.push(op);
-    }
-    frame(canvas, menu, 10.0, ColorRole::SurfaceContainerHigh);
+    let menu = rect(width - 236.0, 56.0, 220.0, 128.0);
+    frame(
+        canvas,
+        menu,
+        scaled_r(config, 10.0),
+        ColorRole::SurfaceContainerHigh,
+    );
     let expand_label = if config.shell.settings_expand_all_groups {
         "Collapse All"
     } else {
@@ -2195,7 +2446,6 @@ fn draw_header_menu_popup(
     };
     for (idx, (id, title, icon)) in [
         ("menu:export-config", "Export Config", "download"),
-        ("menu:support-report", "Support Report", "file"),
         ("menu:reset-defaults", "Reset Defaults", "refresh"),
         ("menu:expand-collapse-all", expand_label, expand_icon),
     ]
@@ -2215,7 +2465,10 @@ fn draw_header_menu_popup(
                 leading: Some(icon),
                 glyph_size: Some(15.0),
                 align: TextAlign::Start,
-                state: state.control_state(id),
+                state: ControlState {
+                    disabled: !interactive,
+                    ..state.control_state(id)
+                },
                 ..Button::new(id, title, ButtonVariant::Ghost)
             },
         );
@@ -2231,9 +2484,10 @@ fn draw_subview_header(
     width: f32,
 ) {
     let primary = canvas.color(ColorRole::Primary);
+    let left = SETTINGS_RAIL_WIDTH + 24.0;
     button(
         canvas,
-        rect(257.0, 117.0, 86.0, 34.0),
+        rect(left, 74.0, 86.0, 34.0),
         Button {
             leading: Some("chevron-left"),
             glyph_size: Some(16.0),
@@ -2241,9 +2495,18 @@ fn draw_subview_header(
             ..Button::new(back_id, "Back", ButtonVariant::Tonal)
         },
     );
-    canvas.glyph(rect(353.0, 117.0, 20.0, 34.0), icon, 20.0, primary);
-    label(title, 20.0, primary, 700, TextAlign::Start)
-        .draw(canvas, rect(381.0, 117.0, (width - 410.0).max(160.0), 34.0));
+    canvas.glyph(rect(left + 96.0, 74.0, 20.0, 34.0), icon, 20.0, primary);
+    label(
+        title,
+        19.0,
+        canvas.color(ColorRole::OnSurface),
+        700,
+        TextAlign::Start,
+    )
+    .draw(
+        canvas,
+        rect(left + 124.0, 74.0, (width - left - 270.0).max(160.0), 34.0),
+    );
 }
 
 fn format_color_hex(c: ColorF) -> String {
@@ -2253,6 +2516,7 @@ fn format_color_hex(c: ColorF) -> String {
 
 fn draw_palette_inspector_subview(
     canvas: &mut ControlCanvas<'_>,
+    config: &Config,
     state: &SettingsParity<'_>,
     viewport: Rect,
     offset: f32,
@@ -2289,16 +2553,18 @@ fn draw_palette_inspector_subview(
         ("m3Hover", ColorRole::Hover),
         ("m3Shadow", ColorRole::Shadow),
     ];
+    let card_r = scaled_r(config, 10.0);
+    let swatch_r = scaled_r(config, 6.0);
     canvas.clipped(viewport, 0.0, |canvas| {
-        let mut y = viewport.y + 12.0 - offset;
+        let mut y = viewport.y + 8.0 - offset;
         for (name, role) in tokens {
             let row = rect(viewport.x, y, viewport.width, 46.0);
             if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
                 let c = canvas.color(role);
-                frame(canvas, row, 10.0, ColorRole::SurfaceContainerLow);
+                frame(canvas, row, card_r, ColorRole::SurfaceContainerLow);
                 canvas.frame(
                     rect(row.x + 12.0, row.y + 9.0, 28.0, 28.0),
-                    Radii::uniform(6.0),
+                    Radii::uniform(swatch_r),
                     c,
                     Some((canvas.color(ColorRole::OutlineVariant), 1.0)),
                 );
@@ -2341,7 +2607,7 @@ fn draw_hooks_subview(
     draw_subview_header(canvas, state, "subview:back", "Hooks", "link", width);
     button(
         canvas,
-        rect(width - 150.0, 117.0, 120.0, 34.0),
+        rect(width - 148.0, 74.0, 120.0, 34.0),
         Button {
             leading: Some("plus"),
             glyph_size: Some(14.0),
@@ -2349,14 +2615,15 @@ fn draw_hooks_subview(
             ..Button::new("hook:add", "Add Hook", ButtonVariant::Primary)
         },
     );
+    let card_r = scaled_r(config, 10.0);
     canvas.clipped(viewport, 0.0, |canvas| {
-        let mut y = viewport.y + 12.0 - offset;
+        let mut y = viewport.y + 8.0 - offset;
         let mut idx = 0usize;
         for (kind, cmds) in &config.hooks.commands {
             for cmd in cmds {
                 let row = rect(viewport.x, y, viewport.width, 50.0);
                 if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
-                    frame(canvas, row, 10.0, ColorRole::SurfaceContainerLow);
+                    frame(canvas, row, card_r, ColorRole::SurfaceContainerLow);
                     label(
                         kind.as_str(),
                         13.0,
@@ -2400,7 +2667,7 @@ fn draw_hooks_subview(
         }
         if idx == 0 {
             let empty = rect(viewport.x, y, viewport.width, 64.0);
-            frame(canvas, empty, 10.0, ColorRole::SurfaceContainerLow);
+            frame(canvas, empty, card_r, ColorRole::SurfaceContainerLow);
             label(
                 "No hooks configured. Add a hook command for shell events.",
                 13.0,
@@ -2413,7 +2680,7 @@ fn draw_hooks_subview(
     });
 }
 
-fn draw_plugin_store_subview(
+fn draw_plugins_subview(
     canvas: &mut ControlCanvas<'_>,
     state: &SettingsParity<'_>,
     config: &Config,
@@ -2425,67 +2692,30 @@ fn draw_plugin_store_subview(
         canvas,
         state,
         "subview:back",
-        "Plugin Store",
+        "Local Plugins",
         "puzzle",
         width,
     );
-    button(
-        canvas,
-        rect(width - 150.0, 117.0, 120.0, 34.0),
-        Button {
-            leading: Some("refresh"),
-            glyph_size: Some(14.0),
-            state: state.control_state("plugin-store:refresh"),
-            ..Button::new("plugin-store:refresh", "Refresh", ButtonVariant::Tonal)
-        },
-    );
+    let card_r = scaled_r(config, 10.0);
     canvas.clipped(viewport, 0.0, |canvas| {
-        let mut y = viewport.y + 12.0 - offset;
-        for source in &config.plugins.sources {
-            let row = rect(viewport.x, y, viewport.width, 56.0);
-            if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
-                frame(canvas, row, 10.0, ColorRole::SurfaceContainerLow);
-                label(
-                    &source.name,
-                    14.0,
-                    canvas.color(ColorRole::OnSurface),
-                    700,
-                    TextAlign::Start,
-                )
-                .draw(canvas, rect(row.x + 12.0, row.y + 6.0, 260.0, 22.0));
-                let mut url_lbl = label(
-                    &source.location,
-                    12.0,
-                    canvas.color(ColorRole::OnSurfaceVariant),
-                    400,
-                    TextAlign::Start,
-                );
-                url_lbl.ellipsis = true;
-                url_lbl.draw(
-                    canvas,
-                    rect(
-                        row.x + 12.0,
-                        row.y + 28.0,
-                        (row.width - 140.0).max(80.0),
-                        20.0,
-                    ),
-                );
-                let id = format!("plugin-source:{}", source.name);
-                button(
-                    canvas,
-                    rect(row.x + row.width - 104.0, row.y + 12.0, 92.0, 32.0),
-                    Button {
-                        state: state.control_state(&id),
-                        ..Button::new(&id, "Browse", ButtonVariant::Tonal)
-                    },
-                );
-            }
-            y += 64.0;
+        let mut y = viewport.y + 8.0 - offset;
+        if config.plugins.enabled.is_empty() {
+            let empty = rect(viewport.x, y, viewport.width, 64.0);
+            frame(canvas, empty, card_r, ColorRole::SurfaceContainerLow);
+            label(
+                "No local plugins enabled. Use kaze-shell plugin enable <id> to enable one.",
+                13.0,
+                canvas.color(ColorRole::OnSurfaceVariant),
+                400,
+                TextAlign::Center,
+            )
+            .draw(canvas, empty);
+            return;
         }
         for plugin_id in &config.plugins.enabled {
             let row = rect(viewport.x, y, viewport.width, 56.0);
             if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
-                frame(canvas, row, 10.0, ColorRole::SurfaceContainerLow);
+                frame(canvas, row, card_r, ColorRole::SurfaceContainerLow);
                 label(
                     plugin_id,
                     14.0,
@@ -2543,7 +2773,7 @@ fn draw_widget_inspector_subview(
     );
     button(
         canvas,
-        rect(width - 150.0, 117.0, 120.0, 34.0),
+        rect(width - 148.0, 74.0, 120.0, 34.0),
         Button {
             leading: Some("refresh"),
             glyph_size: Some(14.0),
@@ -2556,13 +2786,15 @@ fn draw_widget_inspector_subview(
         .get(widget_name)
         .is_none_or(|widget| widget.get_bool("enabled", true));
     let fields = widget_inspector_fields(config, widget_name);
+    let card_r = scaled_r(config, 10.0);
+    let ctrl_r = scaled_r(config, 6.0);
     canvas.clipped(viewport, 0.0, |canvas| {
-        let mut y = viewport.y + 12.0 - offset;
+        let mut y = viewport.y + 8.0 - offset;
         let enable_row = rect(viewport.x, y, viewport.width, 52.0);
         if enable_row.y + enable_row.height > viewport.y
             && enable_row.y < viewport.y + viewport.height
         {
-            frame(canvas, enable_row, 10.0, ColorRole::SurfaceContainerLow);
+            frame(canvas, enable_row, card_r, ColorRole::SurfaceContainerLow);
             label(
                 "Enabled",
                 14.0,
@@ -2594,7 +2826,7 @@ fn draw_widget_inspector_subview(
             }
             let row = rect(viewport.x, y, viewport.width, 52.0);
             if row.y + row.height > viewport.y && row.y < viewport.y + viewport.height {
-                frame(canvas, row, 10.0, ColorRole::SurfaceContainerLow);
+                frame(canvas, row, card_r, ColorRole::SurfaceContainerLow);
                 label(
                     &key,
                     14.0,
@@ -2643,8 +2875,8 @@ fn draw_widget_inspector_subview(
                             let formatted = format_widget_float(float_val);
                             let side = 34.0;
                             let rule = 1.0;
-                            canvas.rect(bounds, 6.0, canvas.color(ColorRole::SurfaceContainer));
-                            canvas.clipped(bounds, 6.0, |canvas| {
+                            canvas.rect(bounds, ctrl_r, canvas.color(ColorRole::SurfaceContainer));
+                            canvas.clipped(bounds, ctrl_r, |canvas| {
                                 button(
                                     canvas,
                                     rect(bounds.x, bounds.y, side, bounds.height),

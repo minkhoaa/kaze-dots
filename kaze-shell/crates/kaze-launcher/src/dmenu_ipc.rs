@@ -172,10 +172,7 @@ impl PollSource for DmenuIpc {
 
     fn dispatch(&mut self, fds: &[PollFd], start: usize) {
         let now = Instant::now();
-        let mut choosing = self
-            .sessions
-            .iter()
-            .any(|s| matches!(s.state, State::Choosing));
+        let mut latest_new_choosing: Option<u64> = None;
         let mut at = start + 1;
         self.sessions.retain_mut(|s| {
             let ready = fds
@@ -197,7 +194,7 @@ impl PollSource for DmenuIpc {
                         for _ in 0..IO_BUDGET / buf.len() {
                             match s.stream.read(&mut buf) {
                                 Ok(0) => {
-                                    if frame.is_empty() || choosing {
+                                    if frame.is_empty() {
                                         return false;
                                     }
                                     let Ok(text) = std::str::from_utf8(frame) else {
@@ -215,7 +212,7 @@ impl PollSource for DmenuIpc {
                                         provider,
                                     });
                                     s.state = State::Choosing;
-                                    choosing = true;
+                                    latest_new_choosing = Some(s.token);
                                     return true;
                                 }
                                 Ok(n) if frame.len() + n <= MAX_FRAME => {
@@ -248,6 +245,11 @@ impl PollSource for DmenuIpc {
                 }
             }
         });
+        if let Some(newest_token) = latest_new_choosing {
+            self.sessions
+                .retain(|s| !matches!(s.state, State::Choosing) || s.token == newest_token);
+            self.requests.retain(|req| req.token == newest_token);
+        }
         if fds
             .get(start)
             .is_some_and(|fd| fd.revents & libc::POLLIN != 0)

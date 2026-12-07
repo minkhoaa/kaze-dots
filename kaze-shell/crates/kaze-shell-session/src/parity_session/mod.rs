@@ -16,8 +16,10 @@ pub use self::settings::{
     render_settings_parity, render_settings_parity_sized, render_settings_parity_with_extras,
     setting_action_id, setting_action_title, setting_choice_keys, setting_is_text, setting_path,
     setting_resolved_path, setting_slider_bounds, setting_slider_value_for_x,
-    setting_stepper_bounds, settings_tab_paths, settings_window_size, widget_inspector_fields,
-    SettingsParity, SettingsParityExtras, SettingsScrollbarDrag, SettingsSubview, SETTINGS_TABS,
+    setting_stepper_bounds, settings_content_extent, settings_sidebar_extent, settings_tab_paths,
+    settings_tab_rail_y, settings_window_size, widget_inspector_fields, SettingsParity,
+    SettingsParityExtras, SettingsScrollbarDrag, SettingsSubview, APPEARANCE_GROUP_COUNT,
+    SETTINGS_BAR_TAB, SETTINGS_HOOKS_TAB, SETTINGS_PLUGINS_TAB, SETTINGS_RAIL_WIDTH, SETTINGS_TABS,
 };
 
 use kaze_render::core::styles::{ColorF, Radii, RectCutout, ShadowStyle};

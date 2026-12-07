@@ -623,6 +623,10 @@ pub struct RenderTelemetry {
     pub p95_frame_us: u64,
 }
 
+fn is_wallpaper_surface_id(id: &str) -> bool {
+    id == "kaze-wallpaper" || id.starts_with("kaze-wallpaper:")
+}
+
 type BlurRect = (i32, i32, i32, i32, f32);
 type AppliedBlurKey = (Option<BlurRect>, u32, u32);
 
@@ -742,6 +746,7 @@ struct WaylandState {
     last_frame_us: u64,
     pending_redraws: Vec<String>,
     pending_lock_redraws: Vec<u32>,
+    wallpaper_redraw_needed: bool,
 }
 
 impl WaylandState {
@@ -873,6 +878,7 @@ impl WaylandPresenter {
         self.state.render_backend_mode = mode;
         let next = self.state.effective_render_backend();
         if prev != next {
+            let mut wp_redraw = false;
             let ids: Vec<String> = self
                 .state
                 .surfaces
@@ -880,8 +886,16 @@ impl WaylandPresenter {
                 .filter(|(id, live)| {
                     live.configured && (live.using_gpu || self.state.gpu_surface_filter.allows(id))
                 })
-                .map(|(id, _)| id.clone())
+                .map(|(id, live)| {
+                    if is_wallpaper_surface_id(id) && live.scene.is_none() {
+                        wp_redraw = true;
+                    }
+                    id.clone()
+                })
                 .collect();
+            if wp_redraw {
+                self.state.wallpaper_redraw_needed = true;
+            }
             for id in ids {
                 self.state.queue_redraw(&id);
             }
@@ -1025,6 +1039,40 @@ impl WaylandPresenter {
     }
     pub fn outputs_changed(&mut self) -> bool {
         std::mem::take(&mut self.state.outputs_changed)
+    }
+    pub fn take_wallpaper_redraw_needed(&mut self) -> bool {
+        std::mem::take(&mut self.state.wallpaper_redraw_needed)
+    }
+    pub fn is_idle_for_trim(&self) -> bool {
+        !self.has_pending_frames()
+            && self.state.pending_redraws.is_empty()
+            && self
+                .state
+                .surfaces
+                .values()
+                .all(|s| s.configured && !s.pending_configure)
+    }
+    pub fn trim_idle_caches(&mut self) {
+        for (id, live) in &mut self.state.surfaces {
+            if is_wallpaper_surface_id(id)
+                && live.configured
+                && !live.pending_configure
+                && !live.frame_pending
+            {
+                live.scene = None;
+            }
+        }
+        #[cfg(feature = "gpu-gles")]
+        if let Some(egl) = self.state.egl.as_mut() {
+            if let Some(win) = self
+                .state
+                .surfaces
+                .values_mut()
+                .find_map(|s| s.egl_window.as_mut())
+            {
+                let _ = egl.trim_idle_caches(win);
+            }
+        }
     }
     pub fn supports_session_lock(&self) -> bool {
         self.state.lock_manager.is_some()
@@ -1191,9 +1239,13 @@ impl WaylandPresenter {
     pub fn request_frame(&mut self) {
         let target_id = [
             "kaze-panel",
+            "kaze-panel-closing",
             "kaze-osd",
             "kaze-bar",
             "kaze-toast",
+            "kaze-tooltip",
+            "kaze-tray-menu",
+            "kaze-tray-menu-closing",
             "kaze-wallpaper",
         ]
         .into_iter()
@@ -1867,6 +1919,14 @@ impl WaylandPresenter {
         Ok(())
     }
     pub fn upsert_popup(&mut self, spec: PopupSpec, scene: &Scene) -> Result<(), String> {
+        self.upsert_popup_with_frame(spec, scene, false)
+    }
+    pub fn upsert_popup_with_frame(
+        &mut self,
+        spec: PopupSpec,
+        scene: &Scene,
+        wants_frame: bool,
+    ) -> Result<(), String> {
         spec.validate()?;
         let can_reuse = self.state.surfaces.get(&spec.id).is_some_and(|live| {
             matches!(
@@ -1923,6 +1983,7 @@ impl WaylandPresenter {
                     live.spec.width = spec.size.0;
                     live.spec.height = spec.size.1;
                     live.scene = Some(scene.clone());
+                    live.wants_frame = wants_frame;
                     let should_render = live.configured && !size_changed;
                     if size_changed && !should_render {
                         live.pending_configure = true;
@@ -2089,7 +2150,7 @@ impl WaylandPresenter {
                 frame_callback: None,
                 frame_pending: false,
                 frame_ready: false,
-                wants_frame: false,
+                wants_frame,
             },
         );
         self.connection.flush().map_err(|error| error.to_string())?;
@@ -2779,7 +2840,16 @@ fn handle_fatal_egl_error(
     egl.shutdown();
     state.egl_unavailable = true;
     for other_id in other_gpu_ids {
-        state.queue_redraw(&other_id);
+        if is_wallpaper_surface_id(&other_id)
+            && state
+                .surfaces
+                .get(&other_id)
+                .is_some_and(|s| s.scene.is_none())
+        {
+            state.wallpaper_redraw_needed = true;
+        } else {
+            state.queue_redraw(&other_id);
+        }
     }
     for global_name in other_lock_globals {
         state.queue_lock_redraw(global_name);
@@ -3680,8 +3750,12 @@ impl Dispatch<WlOutput, ()> for WaylandState {
                             live.scale = next_scale;
                             if live.fractional_scale_120.is_none() {
                                 live.surface.set_buffer_scale(live.scale);
-                                if live.configured && live.scene.is_some() {
-                                    redraw_ids.push(sid.clone());
+                                if live.configured {
+                                    if live.scene.is_some() {
+                                        redraw_ids.push(sid.clone());
+                                    } else if is_wallpaper_surface_id(sid) {
+                                        state.wallpaper_redraw_needed = true;
+                                    }
                                 }
                             }
                         }
@@ -4280,6 +4354,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, String> for WaylandState {
                     }
                     if live.scene.is_some() {
                         should_redraw = true;
+                    } else if is_wallpaper_surface_id(id) {
+                        state.wallpaper_redraw_needed = true;
                     }
                     if should_redraw {
                         state.queue_redraw(id);
@@ -4586,11 +4662,19 @@ impl Dispatch<WpFractionalScaleV1, String> for WaylandState {
             let next = scale.max(1);
             if let Some(live) = state.surfaces.get_mut(id) {
                 let mut should_redraw = false;
+                let mut need_wp_redraw = false;
                 if live.fractional_scale_120 != Some(next) {
                     live.fractional_scale_120 = Some(next);
-                    if live.configured && live.scene.is_some() {
-                        should_redraw = true;
+                    if live.configured {
+                        if live.scene.is_some() {
+                            should_redraw = true;
+                        } else if is_wallpaper_surface_id(id) {
+                            need_wp_redraw = true;
+                        }
                     }
+                }
+                if need_wp_redraw {
+                    state.wallpaper_redraw_needed = true;
                 }
                 if should_redraw {
                     state.queue_redraw(id);
@@ -4641,6 +4725,7 @@ impl Dispatch<WlSurface, ()> for WaylandState {
             .unwrap_or(1);
         if let Some(id) = state.surface_ids_by_object.get(&surface.id()).cloned() {
             let mut should_redraw = false;
+            let mut need_wp_redraw = false;
             if let Some(live) = state.surfaces.get_mut(&id) {
                 if enter {
                     if !live.entered_outputs.contains(&oid) {
@@ -4650,8 +4735,12 @@ impl Dispatch<WlSurface, ()> for WaylandState {
                     if live.fractional_scale_120.is_none() && live.scale != out_scale {
                         live.scale = out_scale;
                         live.surface.set_buffer_scale(out_scale);
-                        if live.configured && live.scene.is_some() {
-                            should_redraw = true;
+                        if live.configured {
+                            if live.scene.is_some() {
+                                should_redraw = true;
+                            } else if is_wallpaper_surface_id(&id) {
+                                need_wp_redraw = true;
+                            }
                         }
                     }
                 } else {
@@ -4667,12 +4756,19 @@ impl Dispatch<WlSurface, ()> for WaylandState {
                             if live.fractional_scale_120.is_none() && live.scale != fallback_scale {
                                 live.scale = fallback_scale;
                                 live.surface.set_buffer_scale(fallback_scale);
-                                if live.configured && live.scene.is_some() {
-                                    should_redraw = true;
+                                if live.configured {
+                                    if live.scene.is_some() {
+                                        should_redraw = true;
+                                    } else if is_wallpaper_surface_id(&id) {
+                                        need_wp_redraw = true;
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                if need_wp_redraw {
+                    state.wallpaper_redraw_needed = true;
                 }
                 if should_redraw {
                     state.queue_redraw(&id);

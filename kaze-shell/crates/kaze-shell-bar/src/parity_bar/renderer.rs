@@ -39,6 +39,9 @@ pub struct BarMotion {
     pub workspace_progress: f32,
     pub hover_alpha: f32,
     pub hover_pill: Option<(Rect, f32)>,
+    pub hover_stretch_x: f32,
+    pub hover_stretch_y: f32,
+    pub hover_scale: f32,
 }
 
 impl Default for BarMotion {
@@ -48,6 +51,9 @@ impl Default for BarMotion {
             workspace_progress: 1.0,
             hover_alpha: 1.0,
             hover_pill: None,
+            hover_stretch_x: 0.0,
+            hover_stretch_y: 0.0,
+            hover_scale: 1.0,
         }
     }
 }
@@ -247,6 +253,9 @@ impl ParityBarCache {
                     alpha,
                     tint,
                     radius,
+                    motion.hover_stretch_x,
+                    motion.hover_stretch_y,
+                    motion.hover_scale,
                 );
             }
         }
@@ -543,6 +552,7 @@ fn build_cached_bar_layout(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_hover_pill(
     ops: &mut Vec<PaintOp>,
     body: Rect,
@@ -551,13 +561,19 @@ fn emit_hover_pill(
     alpha: f32,
     tint: ColorF,
     radius: f32,
+    stretch_x: f32,
+    stretch_y: f32,
+    scale: f32,
 ) {
     let a = (HOVER_ALPHA * alpha).clamp(0.0, 1.0);
     if a <= 0.001 || hover_rect.width <= 1.0 || hover_rect.height <= 1.0 {
         return;
     }
+    let scale = scale.clamp(0.75, 1.08);
+    let sx = stretch_x.abs().min(12.0);
+    let sy = stretch_y.abs().min(12.0);
     let inset = GROUP_HOVER_CROSS_INSET.max(3.0);
-    let h_rect = if vertical {
+    let base_rect = if vertical {
         Rect {
             x: hover_rect.x + inset,
             y: hover_rect.y + 2.0,
@@ -572,11 +588,24 @@ fn emit_hover_pill(
             height: (hover_rect.height - 2.0 * inset).max(2.0),
         }
     };
+    let squeeze_x = 1.0 - 0.08 * (sy / 12.0).min(1.0);
+    let squeeze_y = 1.0 - 0.08 * (sx / 12.0).min(1.0);
+    let dw = (base_rect.width * scale * squeeze_x + sx).max(2.0);
+    let dh = (base_rect.height * scale * squeeze_y + sy).max(2.0);
+    let cx = base_rect.x + base_rect.width * 0.5 + stretch_x * 0.15;
+    let cy = base_rect.y + base_rect.height * 0.5 + stretch_y * 0.15;
+    let h_rect = Rect {
+        x: cx - dw * 0.5,
+        y: cy - dh * 0.5,
+        width: dw,
+        height: dh,
+    };
     ops.push(PaintOp::PushClip {
         rect: render_rect(body),
         radius: 0.0,
     });
-    pill(ops, h_rect, radius, tint.with_alpha(a), None);
+    let border = Some((tint.with_alpha((0.14 * alpha).clamp(0.0, 1.0)), 1.0));
+    pill(ops, h_rect, radius, tint.with_alpha(a), border);
     ops.push(PaintOp::PopClip);
 }
 
@@ -776,6 +805,9 @@ pub fn paint_configured_bar_scene_with_resources_and_motion(
                     alpha,
                     tint,
                     radius,
+                    motion.hover_stretch_x,
+                    motion.hover_stretch_y,
+                    motion.hover_scale,
                 );
             }
         }

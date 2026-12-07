@@ -1,4 +1,5 @@
 use kaze_config::config_types::BarConfig;
+use kaze_render::animation::Easing;
 
 use crate::widget::BarSnapshot;
 use crate::widgets_shell::window_matches_workspace;
@@ -191,7 +192,11 @@ impl AutoHideController {
             self.slide_progress = target;
         } else {
             let t = self.slide_linear.clamp(0.0, 1.0);
-            self.slide_progress = t * t * (3.0 - 2.0 * t);
+            self.slide_progress = if target_visible {
+                Easing::EmphasizedDecel.sample(t)
+            } else {
+                1.0 - Easing::EmphasizedAccel.sample(1.0 - t)
+            };
         }
         true
     }
@@ -240,5 +245,30 @@ mod tests {
         assert_eq!(ctrl.slide_progress, 0.0);
         assert!(!ctrl.is_slide_animating(false));
         assert!(!ctrl.tick_slide(false, 16.0, 180.0));
+    }
+
+    #[test]
+    fn asymmetric_m3_curves_are_monotonic_and_hit_endpoints() {
+        let mut ctrl = AutoHideController::new(false);
+        let mut prev = ctrl.slide_progress;
+        for _ in 0..20 {
+            if !ctrl.tick_slide(true, 15.0, 220.0) {
+                break;
+            }
+            assert!(ctrl.slide_progress >= prev);
+            assert!(ctrl.slide_progress <= 1.0);
+            prev = ctrl.slide_progress;
+        }
+        assert_eq!(ctrl.slide_progress, 1.0);
+        let mut prev_hide = ctrl.slide_progress;
+        for _ in 0..20 {
+            if !ctrl.tick_slide(false, 15.0, 220.0) {
+                break;
+            }
+            assert!(ctrl.slide_progress <= prev_hide);
+            assert!(ctrl.slide_progress >= 0.0);
+            prev_hide = ctrl.slide_progress;
+        }
+        assert_eq!(ctrl.slide_progress, 0.0);
     }
 }

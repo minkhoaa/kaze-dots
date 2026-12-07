@@ -338,5 +338,5 @@ fn exact_text_engine_cache_distinguishes_keys_and_bounds_eviction() {
     for i in 0..80 {
         let _ = engine.measure_font("sans-serif", 8.0 + i as f32 * 0.25, 400, false, 1.0);
     }
-    assert_eq!(engine.cache_lengths(), (512, 256, 64));
+    assert_eq!(engine.cache_lengths(), (256, 128, 64));
 }

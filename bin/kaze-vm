@@ -1,0 +1,2952 @@
+#!/usr/bin/env lua
+
+local function setup_path()
+    local home = os.getenv("HOME") or ""
+    local xdg_data = os.getenv("XDG_DATA_HOME")
+    if not xdg_data or xdg_data == "" then
+        xdg_data = home .. "/.local/share"
+    end
+    local paths = {}
+    local script = arg and arg[0] or ""
+    local q = "'" .. script:gsub("'", "'\\''") .. "'"
+    local p = io.popen("(readlink -f -- " .. q .. " || /usr/bin/readlink -f -- " .. q .. ") 2>/dev/null")
+    local resolved = p and p:read("*l") or nil
+    if p then
+        p:close()
+    end
+    local base = (resolved or script):match("^(.*)/[^/]+$")
+    if base then
+        local repo_lua = base .. "/../lua"
+        local f = io.open(repo_lua .. "/kaze/fs.lua", "r")
+        if f then
+            f:close()
+            paths[#paths + 1] = repo_lua .. "/?.lua"
+            paths[#paths + 1] = repo_lua .. "/?/init.lua"
+        end
+    end
+    paths[#paths + 1] = xdg_data .. "/kaze-dots/lua/?.lua"
+    paths[#paths + 1] = xdg_data .. "/kaze-dots/lua/?/init.lua"
+    paths[#paths + 1] = package.path
+    package.path = table.concat(paths, ";")
+    return resolved or script
+end
+
+local SELF_PATH = setup_path()
+
+local fs = require("kaze.fs")
+local json = require("kaze.json")
+local popups = require("kaze.popups")
+local vm = require("kaze.vm")
+
+local function die(code, msg)
+    io.stderr:write("kaze-vm: " .. tostring(msg) .. "\n")
+    os.exit(code or 1)
+end
+
+local function usage(out)
+    out:write([[Usage: kaze-vm <command> [options]
+
+Commands:
+  up <name> [options]         Create (if needed), boot, and wait for SSH
+  create <name> [options]     Provision VM disk and cloud-init seed without booting
+  start <name> [options]      Start a stopped VM
+  ssh <name> [-- <cmd...>]    Connect via SSH (interactive or run command)
+  exec <name> -- <cmd...>     Run non-interactive command via SSH (BatchMode=yes)
+  stop <name> [options]       Graceful QMP/SSH shutdown (--force, --timeout SEC)
+  rm <name> [--force]         Remove VM instance (preserves cached base images)
+  list [--json]               List VM instances
+  images [subcmd] [options]   Manage cached base images (list, pull, rm, prune)
+  doctor [--json]             Check KVM, QEMU, firmware, and helper tools
+  ssh-window <name>           Open interactive SSH session in a Foot window
+  up-window <name|auto> [...] Create/boot VM and open SSH in a Foot window
+  doctor-window               Open kaze-vm doctor in a floating Foot window
+  --menu                      Open interactive dmenu VM picker
+  -h, --help                  Show this help message
+
+Create / Up Options:
+  --distro <id>               alpine, arch, debian, ubuntu, fedora, custom
+  --image <path>              Local qcow2/raw/compressed image path
+  --url <url>                 Override image download URL
+  --sha256 <hex>              Explicit SHA-256 checksum
+  --sha512 <hex>              Explicit SHA-512 checksum
+  --cpus <n>                  Number of vCPUs
+  --mem <mb>                  Memory in MiB (e.g. 512, 1024, or 2G)
+  --disk <size>               Overlay disk size (<N>M or <N>G, e.g. 12G)
+  --user <name>               Guest login user (default kaze)
+  --machine <q35|microvm>     QEMU machine type
+  --uefi                      Use UEFI firmware (OVMF)
+  --bios                      Use fast BIOS firmware (default on q35)
+  --kernel <path>             Direct kernel path (required for microvm)
+  --initrd <path>             Direct initrd path
+  --append <cmdline>          Kernel command line
+  --share <dir>               Share host directory at /mnt/host via 9p (q35 only)
+  --share-ro                  Mount shared host directory read-only
+  --copy-disk                 Copy base image instead of CoW backing overlay
+
+Start / Up Options:
+  --wait                      Wait for SSH readiness (default)
+  --no-wait                   Return immediately after launching QEMU
+  --ssh                       Connect via SSH once ready
+  --display <mode>            none, console, egl-headless, gtk, sdl
+  --reseed                    Reattach cloud-init seed volume on boot
+  --tcg                       Allow software TCG fallback when KVM is unavailable
+  --notify                    Send desktop notification and sync kaze-shell status
+  --timeout <sec>             Readiness/shutdown timeout in seconds
+  --json                      Emit machine-readable JSON output
+]])
+end
+
+local function env_snapshot()
+    return {
+        home = os.getenv("HOME"),
+        xdg_cache_home = os.getenv("XDG_CACHE_HOME"),
+        xdg_data_home = os.getenv("XDG_DATA_HOME"),
+        xdg_config_home = os.getenv("XDG_CONFIG_HOME"),
+        xdg_runtime_dir = os.getenv("XDG_RUNTIME_DIR"),
+    }
+end
+
+local PATHS, PATHS_ERR = vm.paths(env_snapshot())
+if not PATHS then
+    die(1, PATHS_ERR)
+end
+
+local function load_distro_overrides()
+    local path = PATHS.distros_override_file
+    if not path or not fs.file_exists(path) then
+        return nil
+    end
+    local raw, err = fs.read_file(path)
+    if not raw then
+        die(1, "cannot read " .. path .. ": " .. tostring(err))
+    end
+    if not raw:find("%S") then
+        return nil
+    end
+    local ok, decoded = pcall(json.decode, raw)
+    if not ok or type(decoded) ~= "table" then
+        die(1, "invalid JSON in " .. path)
+    end
+    return decoded
+end
+
+local function run_cmd_status(cmd)
+    local ok, why, code = os.execute(cmd)
+    return fs.exit_status(ok, why, code)
+end
+
+local function capture_with_status(cmd)
+    local proc = io.popen(cmd, "r")
+    if not proc then
+        return nil, 1
+    end
+    local out = proc:read("*a") or ""
+    local ok, why, code = proc:close()
+    return out, fs.exit_status(ok, why, code)
+end
+
+local function run_locked_subcmd(lock_path, wait_secs, env_var, argv, capture_stdout)
+    if os.getenv(env_var) == "1" then
+        return nil, nil
+    end
+    fs.mkdir_p(fs.dirname(lock_path))
+    if not fs.command_exists("flock") then
+        return nil, nil
+    end
+    local q = fs.shell_quote
+    local flock_mode = wait_secs and ("-w " .. tostring(wait_secs)) or "-n"
+    local parts = {
+        "umask 077; exec flock",
+        flock_mode,
+        "--close",
+        "-E 75",
+        q(lock_path),
+        "/usr/bin/env",
+        env_var .. "=1",
+        q(SELF_PATH),
+    }
+    for i = 1, #(argv or {}) do
+        parts[#parts + 1] = q(argv[i])
+    end
+    local cmdline = table.concat(parts, " ")
+    if capture_stdout then
+        local out, rc = capture_with_status(cmdline)
+        return rc, out or ""
+    end
+    local rc = run_cmd_status(cmdline)
+    return rc, nil
+end
+
+local sync_shell_vm_status
+
+local function sibling_or_path(bin)
+    local dir = SELF_PATH:match("^(.*)/[^/]+$")
+    if dir and dir ~= "" and fs.file_exists(dir .. "/" .. bin) then
+        return dir .. "/" .. bin
+    end
+    if fs.command_exists(bin) then
+        return bin
+    end
+    return nil
+end
+
+local function resolve_terminal_cmd()
+    if fs.command_exists("kaze-footclient") then
+        return "kaze-footclient", true
+    end
+    local fc = sibling_or_path("kaze-footclient")
+    if fc then
+        return fc, true
+    end
+    if fs.command_exists("foot") then
+        return "foot", false
+    end
+    return nil, false
+end
+
+local function send_desktop_notify(summary, body)
+    local q = fs.shell_quote
+    if fs.command_exists("kaze-shell") then
+        run_cmd_status("kaze-shell msg notification-show " .. q(summary) .. " " .. q(body or "") .. " >/dev/null 2>&1 || true")
+    elseif fs.command_exists("notify-send") then
+        run_cmd_status("notify-send -a kaze-vm -t 3500 " .. q(summary) .. " " .. q(body or "") .. " >/dev/null 2>&1 || true")
+    end
+end
+
+local function launch_foot_window(app_id, title, shell_script)
+    local term_bin, is_footclient = resolve_terminal_cmd()
+    if not term_bin then
+        die(1, "no terminal found (expected kaze-footclient or foot)")
+    end
+    local q = fs.shell_quote
+    local parts = { q(term_bin) }
+    if is_footclient then
+        parts[#parts + 1] = "-N"
+        parts[#parts + 1] = "-o"
+        parts[#parts + 1] = "main.locked-title=yes"
+    end
+    parts[#parts + 1] = "-a"
+    parts[#parts + 1] = q(app_id)
+    parts[#parts + 1] = "-T"
+    parts[#parts + 1] = q(title)
+    parts[#parts + 1] = "/bin/sh"
+    parts[#parts + 1] = "-c"
+    parts[#parts + 1] = q(shell_script)
+    if not popups.exec_detached(table.concat(parts, " ")) then
+        die(1, "failed to launch terminal window")
+    end
+    return 0
+end
+
+local function wrap_window_cmd(inner_cmd)
+    return "rc=0; " .. inner_cmd .. " || rc=$?; if [ \"$rc\" -ne 0 ]; then printf '\\nkaze-vm exited with status %s. Press Enter to close...\\n' \"$rc\"; read -r _; fi"
+end
+
+local function list_dir_entries(dir)
+    if not dir or dir == "" then
+        return {}
+    end
+    local out, rc = capture_with_status("ls -1A -- " .. fs.shell_quote(dir) .. " 2>/dev/null")
+    if rc ~= 0 or not out then
+        return {}
+    end
+    local items = {}
+    for line in out:gmatch("[^\r\n]+") do
+        if line ~= "" then
+            items[#items + 1] = line
+        end
+    end
+    table.sort(items)
+    return items
+end
+
+local function canonicalize_path(p)
+    local q = fs.shell_quote(p)
+    local out, rc = capture_with_status("(realpath -e -- " .. q .. " || readlink -f -- " .. q .. ") 2>/dev/null")
+    if rc == 0 and out then
+        local trimmed = out:gsub("[\r\n]+$", "")
+        if trimmed ~= "" then
+            return trimmed
+        end
+    end
+    return p
+end
+
+local function first_existing(candidates)
+    for i = 1, #candidates do
+        if fs.file_exists(candidates[i]) then
+            return candidates[i]
+        end
+    end
+    return nil
+end
+
+local function is_rw_path(path)
+    if type(path) ~= "string" or path == "" then
+        return false
+    end
+    local q = fs.shell_quote(path)
+    return run_cmd_status("test -r " .. q .. " && test -w " .. q .. " >/dev/null 2>&1") == 0
+end
+
+local function probe_nc_unix()
+    if not fs.command_exists("nc") then
+        return false, false, false
+    end
+    local help_out = capture_with_status("(nc -h 2>&1 || true)") or ""
+    local has_u = help_out:find("%-U") ~= nil
+    local has_w = help_out:find("%-w") ~= nil
+    local has_q = help_out:find("%-q") ~= nil
+    return has_u, has_w, has_q
+end
+
+local function probe_host_caps()
+    local caps_file = os.getenv("KAZE_VM_CAPS_FILE")
+    local kvm_env = os.getenv("KAZE_VM_KVM_PATH")
+    local kvm_path = (kvm_env and kvm_env ~= "") and kvm_env or "/dev/kvm"
+
+    if caps_file and caps_file ~= "" then
+        local raw, err = fs.read_file(caps_file)
+        if not raw then
+            die(1, "failed to read KAZE_VM_CAPS_FILE: " .. tostring(err))
+        end
+        local ok, decoded = pcall(json.decode, raw)
+        if not ok or type(decoded) ~= "table" then
+            die(1, "invalid JSON in KAZE_VM_CAPS_FILE")
+        end
+        if kvm_env and kvm_env ~= "" then
+            decoded.kvm = is_rw_path(kvm_path)
+        elseif decoded.kvm == nil then
+            decoded.kvm = is_rw_path(kvm_path)
+        end
+        return decoded, kvm_path
+    end
+
+    local aio_io_uring = false
+    if fs.command_exists("qemu-system-x86_64") then
+        local qhelp = capture_with_status("qemu-system-x86_64 -help 2>&1 || true") or ""
+        if qhelp:find("io_uring", 1, true) then
+            aio_io_uring = true
+        end
+    end
+
+    local ovmf_code = first_existing({
+        "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
+        "/usr/share/OVMF/OVMF_CODE_4M.fd",
+        "/usr/share/OVMF/OVMF_CODE.fd",
+        "/usr/share/edk2/ovmf/OVMF_CODE.fd",
+    })
+    local ovmf_vars = first_existing({
+        "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+        "/usr/share/OVMF/OVMF_VARS_4M.fd",
+        "/usr/share/OVMF/OVMF_VARS.fd",
+        "/usr/share/edk2/ovmf/OVMF_VARS.fd",
+    })
+    local bios_256k = first_existing({
+        "/usr/share/qemu/bios-256k.bin",
+        "/usr/share/seabios/bios-256k.bin",
+    })
+    local qboot_rom = first_existing({
+        "/usr/share/qemu/qboot.rom",
+        "/usr/share/seabios/qboot.rom",
+    })
+    local egl_render_node = first_existing({
+        "/dev/dri/renderD128",
+        "/dev/dri/renderD129",
+    })
+
+    return {
+        kvm = is_rw_path(kvm_path),
+        aio_io_uring = aio_io_uring,
+        ovmf_code = ovmf_code,
+        ovmf_vars = ovmf_vars,
+        bios_256k = bios_256k,
+        qboot_rom = qboot_rom,
+        egl_render_node = egl_render_node,
+    }, kvm_path
+end
+
+local function is_vm_alive(name, ip)
+    local raw = fs.read_file(ip.pid)
+    if not raw then
+        return false, nil
+    end
+    local pid_str = raw:match("^%s*(%d+)%s*$")
+    local pid = pid_str and tonumber(pid_str) or nil
+    if not pid or pid < 2 or math.floor(pid) ~= pid then
+        os.remove(ip.pid)
+        return false, nil
+    end
+    if run_cmd_status("kill -0 " .. tostring(pid) .. " >/dev/null 2>&1") ~= 0 then
+        os.remove(ip.pid)
+        return false, nil
+    end
+    local comm = fs.read_file("/proc/" .. tostring(pid) .. "/comm")
+    if not comm then
+        os.remove(ip.pid)
+        return false, nil
+    end
+    local clean_comm = comm:gsub("[\r\n]+$", "")
+    if clean_comm:sub(1, 15) ~= "qemu-system-x86" then
+        os.remove(ip.pid)
+        return false, nil
+    end
+    local cmdline = fs.read_file("/proc/" .. tostring(pid) .. "/cmdline")
+    if not cmdline or cmdline == "" then
+        os.remove(ip.pid)
+        return false, nil
+    end
+    local padded = "\0" .. cmdline .. "\0"
+    local matched = padded:find("\0kaze-vm-" .. name .. "\0", 1, true) ~= nil
+    if not matched and ip.disk and ip.disk ~= "" then
+        matched = cmdline:find(ip.disk .. ",", 1, true) ~= nil or cmdline:find(ip.disk .. "\0", 1, true) ~= nil
+    end
+    if not matched and ip.qmp and ip.qmp ~= "" then
+        matched = cmdline:find(ip.qmp .. ",", 1, true) ~= nil or cmdline:find(ip.qmp .. "\0", 1, true) ~= nil
+    end
+    if not matched then
+        os.remove(ip.pid)
+        return false, nil
+    end
+    return true, pid
+end
+
+local function read_meta(ip)
+    local raw = fs.read_file(ip.meta)
+    if not raw or not raw:find("%S") then
+        return nil
+    end
+    local ok, tbl = pcall(json.decode, raw)
+    if ok and type(tbl) == "table" then
+        return tbl
+    end
+    return nil
+end
+
+local function write_meta(ip, meta)
+    fs.write_atomic(ip.meta, json.encode(meta) .. "\n")
+end
+
+local function collect_listening_ports()
+    local used = {}
+    for _, proc_file in ipairs({ "/proc/net/tcp", "/proc/net/tcp6" }) do
+        local raw = fs.read_file(proc_file)
+        if raw then
+            for line in raw:gmatch("[^\r\n]+") do
+                local port_hex, st = line:match("^%s*%d+:%s*[0-9A-Fa-f]+:([0-9A-Fa-f]+)%s+[0-9A-Fa-f]+:[0-9A-Fa-f]+%s+([0-9A-Fa-f]+)")
+                if port_hex and st == "0A" then
+                    local p = tonumber(port_hex, 16)
+                    if p and p > 0 then
+                        used[p] = true
+                    end
+                end
+            end
+        end
+    end
+    if fs.command_exists("ss") then
+        local out, rc = capture_with_status("ss -H -l -t -n 2>/dev/null")
+        if rc == 0 and out then
+            for line in out:gmatch("[^\r\n]+") do
+                local fields = {}
+                for tok in line:gmatch("%S+") do
+                    fields[#fields + 1] = tok
+                end
+                local local_col = (#fields >= 4) and fields[4] or fields[1]
+                if local_col then
+                    local p_str = local_col:match(":(%d+)$")
+                    if p_str then
+                        local p = tonumber(p_str)
+                        if p and p > 0 then
+                            used[p] = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return used
+end
+
+local function collect_used_ports(exclude_name)
+    local used = collect_listening_ports()
+    for _, entry in ipairs(list_dir_entries(PATHS.instances_dir)) do
+        if entry ~= exclude_name then
+            local ok_n = vm.validate_name(entry)
+            if ok_n then
+                local ip = vm.instance_paths(PATHS, entry)
+                local meta = ip and read_meta(ip) or nil
+                if meta and type(meta.ssh_port) == "number" then
+                    used[meta.ssh_port] = true
+                end
+            end
+        end
+    end
+    return used
+end
+
+local function allocate_port_locked(exclude_name)
+    local used = collect_used_ports(exclude_name)
+    local port, err = vm.allocate_ssh_port(used, 22300)
+    if not port then
+        die(1, err)
+    end
+    return port
+end
+
+local function is_hex(s, len)
+    return type(s) == "string" and #s == len and s:match("^[0-9a-fA-F]+$") ~= nil
+end
+
+local function parse_mem_mb(val)
+    if type(val) ~= "string" or val == "" then
+        return nil
+    end
+    local num, unit = val:match("^([1-9][0-9]*)([MG]?)$")
+    if not num then
+        return nil
+    end
+    local n = tonumber(num)
+    if not n then
+        return nil
+    end
+    if unit == "G" then
+        n = n * 1024
+    end
+    if n < 64 or math.floor(n) ~= n then
+        return nil
+    end
+    return n
+end
+
+local function format_disk_spec_from_bytes(bytes)
+    local mib = 1024 * 1024
+    local gib = 1024 * mib
+    if bytes % gib == 0 then
+        return tostring(math.floor(bytes / gib)) .. "G"
+    end
+    local mb = math.ceil(bytes / mib)
+    if mb < 1 then
+        mb = 1
+    end
+    return tostring(mb) .. "M"
+end
+
+local function infer_format_from_path(p)
+    if type(p) ~= "string" then
+        return "qcow2"
+    end
+    local clean = p:gsub("%?.*$", ""):lower()
+    if clean:match("%.qcow2%.xz$") then return "qcow2.xz" end
+    if clean:match("%.qcow2%.zst$") then return "qcow2.zst" end
+    if clean:match("%.qcow2%.gz$") then return "qcow2.gz" end
+    if clean:match("%.raw%.xz$") or clean:match("%.img%.xz$") then return "raw.xz" end
+    if clean:match("%.raw%.zst$") or clean:match("%.img%.zst$") then return "raw.zst" end
+    if clean:match("%.raw%.gz$") or clean:match("%.img%.gz$") then return "raw.gz" end
+    if clean:match("%.raw$") then return "raw" end
+    return "qcow2"
+end
+
+local function qemu_img_info(path)
+    if not fs.command_exists("qemu-img") then
+        return nil, "qemu-img not found in PATH"
+    end
+    local out, rc = capture_with_status("qemu-img info --output=json " .. fs.shell_quote(path) .. " 2>/dev/null")
+    if rc ~= 0 or not out or not out:find("%S") then
+        return nil, "qemu-img info failed for " .. path
+    end
+    local ok, info = pcall(json.decode, out)
+    if not ok or type(info) ~= "table" then
+        return nil, "invalid JSON from qemu-img info for " .. path
+    end
+    return info
+end
+
+local function file_size_bytes(path)
+    local f = io.open(path, "rb")
+    if not f then
+        return 0
+    end
+    local sz = f:seek("end") or 0
+    f:close()
+    return sz
+end
+
+local function verify_file_checksum(path, alg, expected_hex)
+    local tool = (alg == "sha512") and "sha512sum" or "sha256sum"
+    if not fs.command_exists(tool) then
+        return false, tool .. " not found in PATH"
+    end
+    local out, rc = capture_with_status(tool .. " " .. fs.shell_quote(path) .. " 2>/dev/null")
+    if rc ~= 0 or not out then
+        return false, tool .. " failed for " .. path
+    end
+    local actual = out:match("^([0-9a-fA-F]+)")
+    if not actual then
+        return false, "could not parse " .. tool .. " output"
+    end
+    if actual:lower() ~= expected_hex:lower() then
+        return false, string.format("checksum mismatch (%s): expected %s, got %s", alg, expected_hex:lower(), actual:lower())
+    end
+    return true
+end
+
+local function decompress_to(src_path, dst_path, format_str)
+    local ext = format_str:match("%.([a-z0-9]+)$")
+    if not ext then
+        local src_l = src_path:lower()
+        if src_l:match("%.xz$") then ext = "xz"
+        elseif src_l:match("%.zst$") then ext = "zst"
+        elseif src_l:match("%.gz$") then ext = "gz"
+        end
+    end
+    if not ext then
+        return src_path, false
+    end
+    local cmd
+    if ext == "xz" then
+        if not fs.command_exists("xz") then
+            return nil, false, "xz not found in PATH"
+        end
+        cmd = "xz -dc -- " .. fs.shell_quote(src_path) .. " > " .. fs.shell_quote(dst_path)
+    elseif ext == "zst" then
+        if not fs.command_exists("zstd") then
+            return nil, false, "zstd not found in PATH"
+        end
+        cmd = "zstd -dc -- " .. fs.shell_quote(src_path) .. " > " .. fs.shell_quote(dst_path)
+    elseif ext == "gz" then
+        if not fs.command_exists("gzip") then
+            return nil, false, "gzip not found in PATH"
+        end
+        cmd = "gzip -dc -- " .. fs.shell_quote(src_path) .. " > " .. fs.shell_quote(dst_path)
+    else
+        return src_path, false
+    end
+    if run_cmd_status(cmd) ~= 0 then
+        os.remove(dst_path)
+        return nil, false, "decompression failed (" .. ext .. ")"
+    end
+    return dst_path, true
+end
+
+local function clean_stale_tmp_for_key(images_dir, key)
+    local prefix = ".tmp-" .. key .. "."
+    for _, name in ipairs(list_dir_entries(images_dir)) do
+        if name:sub(1, #prefix) == prefix then
+            os.remove(images_dir .. "/" .. name)
+        end
+    end
+end
+
+local function resolve_image_request(opts, overrides)
+    local distro_id = opts.distro
+    if not distro_id or distro_id == "" then
+        if opts.image or opts.url or opts.kernel then
+            distro_id = "custom"
+        else
+            distro_id = "alpine"
+        end
+    end
+    local entry, err = vm.resolve_distro(distro_id, overrides)
+    if not entry then
+        die(2, err)
+    end
+    local source_kind, source_id, url, checksum_url, checksum_alg, checksum, checksum_single, source_format
+    if opts.image then
+        local q = fs.shell_quote(opts.image)
+        if run_cmd_status("test -f " .. q .. " && test -r " .. q .. " >/dev/null 2>&1") ~= 0 then
+            die(1, "image file not found or unreadable: " .. opts.image)
+        end
+        local canon = canonicalize_path(opts.image)
+        source_kind = "local"
+        source_id = canon
+        url = canon
+        source_format = infer_format_from_path(canon)
+        checksum_alg = opts.sha512 and "sha512" or "sha256"
+        checksum = opts.sha512 or opts.sha256
+        checksum_single = false
+    else
+        url = opts.url or entry.url
+        if not url or url == "" then
+            return {
+                diskless = true,
+                distro_entry = entry,
+            }
+        end
+        source_kind = "remote"
+        source_id = url
+        if opts.url and opts.url ~= entry.url then
+            checksum_url = nil
+            checksum = opts.sha512 or opts.sha256
+            checksum_alg = opts.sha512 and "sha512" or (opts.sha256 and "sha256" or entry.checksum_alg)
+            checksum_single = false
+            source_format = infer_format_from_path(url)
+        else
+            checksum_url = entry.checksum_url
+            checksum_alg = opts.sha512 and "sha512" or (opts.sha256 and "sha256" or entry.checksum_alg)
+            checksum = opts.sha512 or opts.sha256 or entry.checksum
+            checksum_single = (opts.sha512 == nil and opts.sha256 == nil) and (entry.checksum_single == true) or false
+            source_format = entry.format
+        end
+    end
+    local img_key = vm.image_key(entry.id, source_id)
+    return {
+        diskless = false,
+        distro_entry = entry,
+        image_key = img_key,
+        source_kind = source_kind,
+        source_id = source_id,
+        url = url,
+        checksum_url = checksum_url,
+        checksum_alg = checksum_alg,
+        checksum = checksum,
+        checksum_single = checksum_single,
+        source_format = source_format,
+        qcow2_path = PATHS.images_dir .. "/" .. img_key .. ".qcow2",
+        meta_path = PATHS.images_dir .. "/" .. img_key .. ".meta.json",
+        lock_path = PATHS.images_dir .. "/" .. img_key .. ".lock",
+    }
+end
+
+local function fetch_image_under_lock(req)
+    fs.mkdir_p(PATHS.images_dir)
+    clean_stale_tmp_for_key(PATHS.images_dir, req.image_key)
+
+    if fs.file_exists(req.qcow2_path) and fs.file_exists(req.meta_path) then
+        local raw = fs.read_file(req.meta_path)
+        local ok, meta = pcall(json.decode, raw or "")
+        if ok and type(meta) == "table" and meta.image_key == req.image_key then
+            if not req.checksum or not meta.checksum or meta.checksum:lower() == req.checksum:lower() then
+                return meta
+            end
+        end
+    end
+
+    if not fs.command_exists("qemu-img") then
+        die(1, "qemu-img not found in PATH")
+    end
+
+    local tmp_prefix = PATHS.images_dir .. "/.tmp-" .. req.image_key .. "." .. tostring(os.time())
+    local tmp_dl = tmp_prefix .. ".dl"
+    local tmp_dec = tmp_prefix .. ".dec"
+    local tmp_qcow = tmp_prefix .. ".qcow2"
+    local function cleanup_tmp()
+        os.remove(tmp_dl)
+        os.remove(tmp_dec)
+        os.remove(tmp_qcow)
+    end
+
+    local src_for_qemu
+    local expected_hex = req.checksum
+    if req.source_kind == "local" then
+        if expected_hex then
+            local ok_chk, chk_err = verify_file_checksum(req.url, req.checksum_alg, expected_hex)
+            if not ok_chk then
+                cleanup_tmp()
+                die(1, chk_err)
+            end
+        end
+        local dec_path, created_dec, dec_err = decompress_to(req.url, tmp_dec, req.source_format)
+        if not dec_path then
+            cleanup_tmp()
+            die(1, dec_err)
+        end
+        src_for_qemu = dec_path
+    else
+        if not fs.command_exists("curl") then
+            cleanup_tmp()
+            die(1, "curl not found in PATH")
+        end
+        if req.url:sub(1, 1) == "-" then
+            cleanup_tmp()
+            die(2, "invalid image URL: " .. req.url)
+        end
+        if not expected_hex and req.checksum_url and req.checksum_url ~= "" then
+            if req.checksum_url:sub(1, 1) == "-" then
+                cleanup_tmp()
+                die(2, "invalid checksum URL: " .. req.checksum_url)
+            end
+            local chk_text, chk_rc = capture_with_status("curl -fsSL --retry 2 --connect-timeout 10 " .. fs.shell_quote(req.checksum_url))
+            if chk_rc ~= 0 or not chk_text then
+                cleanup_tmp()
+                die(1, "failed to download checksum from " .. req.checksum_url)
+            end
+            local filename = req.url:gsub("%?.*$", ""):match("([^/]+)$") or ""
+            local parsed, parse_err = vm.parse_checksum(chk_text, filename, req.checksum_alg, req.checksum_single)
+            if not parsed then
+                cleanup_tmp()
+                die(1, "checksum parse error: " .. tostring(parse_err))
+            end
+            expected_hex = parsed
+        elseif not expected_hex then
+            io.stderr:write("kaze-vm: warning: downloading custom image without checksum verification\n")
+        end
+
+        local dl_rc = run_cmd_status("curl -fSL --retry 2 --connect-timeout 10 -o " .. fs.shell_quote(tmp_dl) .. " " .. fs.shell_quote(req.url))
+        if dl_rc ~= 0 or not fs.file_exists(tmp_dl) then
+            cleanup_tmp()
+            die(1, "failed to download image from " .. req.url)
+        end
+        if expected_hex then
+            local ok_chk, chk_err = verify_file_checksum(tmp_dl, req.checksum_alg, expected_hex)
+            if not ok_chk then
+                cleanup_tmp()
+                die(1, chk_err)
+            end
+        end
+        local dec_path, created_dec, dec_err = decompress_to(tmp_dl, tmp_dec, req.source_format)
+        if not dec_path then
+            cleanup_tmp()
+            die(1, dec_err)
+        end
+        if created_dec then
+            os.remove(tmp_dl)
+        end
+        src_for_qemu = dec_path
+    end
+
+    local conv_rc = run_cmd_status("qemu-img convert -O qcow2 " .. fs.shell_quote(src_for_qemu) .. " " .. fs.shell_quote(tmp_qcow))
+    os.remove(tmp_dl)
+    os.remove(tmp_dec)
+    if conv_rc ~= 0 or not fs.file_exists(tmp_qcow) then
+        cleanup_tmp()
+        die(1, "qemu-img convert failed for " .. req.image_key)
+    end
+
+    local info = qemu_img_info(tmp_qcow)
+    local vsize = info and tonumber(info["virtual-size"]) or file_size_bytes(tmp_qcow)
+    local asize = info and tonumber(info["actual-size"]) or file_size_bytes(tmp_qcow)
+
+    if run_cmd_status("chmod 0444 -- " .. fs.shell_quote(tmp_qcow)) ~= 0 then
+        cleanup_tmp()
+        die(1, "chmod 0444 failed on " .. tmp_qcow)
+    end
+
+    local meta = {
+        image_key = req.image_key,
+        distro = req.distro_entry.id,
+        url = req.url,
+        checksum_alg = req.checksum_alg,
+        checksum = expected_hex,
+        source_format = req.source_format,
+        virtual_size_bytes = vsize,
+        actual_size_bytes = asize,
+        cached_at = os.time(),
+    }
+    fs.write_atomic(req.meta_path, json.encode(meta) .. "\n")
+    local ren_ok, ren_err = os.rename(tmp_qcow, req.qcow2_path)
+    if not ren_ok then
+        cleanup_tmp()
+        die(1, "failed to move image into cache: " .. tostring(ren_err))
+    end
+    return meta
+end
+
+local function ensure_image(opts, overrides)
+    local req = resolve_image_request(opts, overrides)
+    if req.diskless then
+        return req, nil
+    end
+    local pull_args = { "_fetch-image", "--distro", req.distro_entry.id }
+    if opts.image then
+        pull_args[#pull_args + 1] = "--image"
+        pull_args[#pull_args + 1] = opts.image
+    elseif opts.url then
+        pull_args[#pull_args + 1] = "--url"
+        pull_args[#pull_args + 1] = opts.url
+    end
+    if opts.sha256 then
+        pull_args[#pull_args + 1] = "--sha256"
+        pull_args[#pull_args + 1] = opts.sha256
+    elseif opts.sha512 then
+        pull_args[#pull_args + 1] = "--sha512"
+        pull_args[#pull_args + 1] = opts.sha512
+    end
+    local rc = run_locked_subcmd(req.lock_path, 300, "KAZE_VM_LOCK_IMG", pull_args, false)
+    if rc == nil then
+        local meta = fetch_image_under_lock(req)
+        return req, meta
+    elseif rc ~= 0 then
+        if rc == 75 then
+            die(75, "lock timeout waiting for image cache: " .. req.image_key)
+        end
+        os.exit(rc)
+    end
+    local raw = fs.read_file(req.meta_path)
+    local ok, meta = pcall(json.decode, raw or "")
+    if not ok or type(meta) ~= "table" then
+        die(1, "missing image metadata after fetch: " .. req.meta_path)
+    end
+    return req, meta
+end
+
+local function ensure_ssh_keypair_unlocked()
+    fs.mkdir_p(PATHS.data_dir)
+    if fs.file_exists(PATHS.ssh_key) and fs.file_exists(PATHS.ssh_pubkey) then
+        local pub = fs.read_file(PATHS.ssh_pubkey)
+        if pub and pub:find("%S") then
+            return pub:gsub("[\r\n]+$", "")
+        end
+    end
+    if not fs.command_exists("ssh-keygen") then
+        die(1, "ssh-keygen not found in PATH")
+    end
+    local tmp_key = PATHS.data_dir .. "/.tmp-id_ed25519." .. tostring(os.time()) .. "." .. tostring(math.random(1000, 9999))
+    local rc = run_cmd_status("ssh-keygen -q -t ed25519 -N '' -C 'kaze-vm' -f " .. fs.shell_quote(tmp_key) .. " >/dev/null 2>&1")
+    if rc ~= 0 or not fs.file_exists(tmp_key) or not fs.file_exists(tmp_key .. ".pub") then
+        os.remove(tmp_key)
+        os.remove(tmp_key .. ".pub")
+        die(1, "ssh-keygen failed")
+    end
+    run_cmd_status("chmod 0600 -- " .. fs.shell_quote(tmp_key))
+    run_cmd_status("chmod 0644 -- " .. fs.shell_quote(tmp_key .. ".pub"))
+    if not fs.file_exists(PATHS.ssh_key) then
+        os.rename(tmp_key, PATHS.ssh_key)
+        os.rename(tmp_key .. ".pub", PATHS.ssh_pubkey)
+    else
+        os.remove(tmp_key)
+        os.remove(tmp_key .. ".pub")
+    end
+    local pub = fs.read_file(PATHS.ssh_pubkey)
+    if not pub or not pub:find("%S") then
+        die(1, "failed to read generated SSH public key")
+    end
+    return pub:gsub("[\r\n]+$", "")
+end
+
+local function ensure_ssh_keypair()
+    if fs.file_exists(PATHS.ssh_key) and fs.file_exists(PATHS.ssh_pubkey) then
+        local pub = fs.read_file(PATHS.ssh_pubkey)
+        if pub and pub:find("%S") then
+            return pub:gsub("[\r\n]+$", "")
+        end
+    end
+    local rc, out = run_locked_subcmd(PATHS.port_lock, 10, "KAZE_VM_LOCK_PORT", { "_ensure-ssh-key" }, true)
+    if rc == nil then
+        return ensure_ssh_keypair_unlocked()
+    elseif rc ~= 0 then
+        if rc == 75 then
+            die(75, "lock timeout on " .. PATHS.port_lock)
+        end
+        os.exit(rc)
+    end
+    local pub = fs.read_file(PATHS.ssh_pubkey)
+    if not pub or not pub:find("%S") then
+        die(1, "failed to read generated SSH public key")
+    end
+    return pub:gsub("[\r\n]+$", "")
+end
+
+local function build_seed_media(ip, spec)
+    local rendered, err = vm.render_seed(spec)
+    if not rendered then
+        return nil, err
+    end
+    local seed_dir = ip.dir .. "/.seed-tmp"
+    run_cmd_status("rm -rf -- " .. fs.shell_quote(seed_dir))
+    fs.mkdir_p(seed_dir)
+    run_cmd_status("chmod 0700 -- " .. fs.shell_quote(seed_dir))
+    fs.write_atomic(seed_dir .. "/meta-data", rendered.meta_data)
+    fs.write_atomic(seed_dir .. "/user-data", rendered.user_data)
+    fs.write_atomic(seed_dir .. "/network-config", rendered.network_config)
+
+    local out_path = nil
+    local build_err = nil
+    if fs.command_exists("xorriso") then
+        local tmp_iso = ip.seed_iso .. ".tmp"
+        os.remove(tmp_iso)
+        local cmd = string.format(
+            "xorriso -as mkisofs -o %s -V cidata -J -R %s >/dev/null 2>&1",
+            fs.shell_quote(tmp_iso),
+            fs.shell_quote(seed_dir)
+        )
+        if run_cmd_status(cmd) == 0 and fs.file_exists(tmp_iso) then
+            os.remove(ip.seed_img)
+            local ok, rerr = os.rename(tmp_iso, ip.seed_iso)
+            if ok then
+                out_path = ip.seed_iso
+            else
+                os.remove(tmp_iso)
+                build_err = "failed to rename seed.iso: " .. tostring(rerr)
+            end
+        else
+            os.remove(tmp_iso)
+            build_err = "xorriso failed to build seed.iso"
+        end
+    end
+    if not out_path and fs.command_exists("mkfs.vfat") and fs.command_exists("mcopy") then
+        local tmp_img = ip.seed_img .. ".tmp"
+        os.remove(tmp_img)
+        local q_img = fs.shell_quote(tmp_img)
+        local ok_trunc = run_cmd_status("truncate -s 2M " .. q_img .. " >/dev/null 2>&1") == 0
+        local ok_mkfs = ok_trunc and run_cmd_status("mkfs.vfat -n cidata " .. q_img .. " >/dev/null 2>&1") == 0
+        local ok_mcopy = ok_mkfs and run_cmd_status(string.format(
+            "MTOOLS_SKIP_CHECK=1 mcopy -i %s %s %s %s ::/ >/dev/null 2>&1",
+            q_img,
+            fs.shell_quote(seed_dir .. "/meta-data"),
+            fs.shell_quote(seed_dir .. "/user-data"),
+            fs.shell_quote(seed_dir .. "/network-config")
+        )) == 0
+        if ok_mcopy and fs.file_exists(tmp_img) then
+            os.remove(ip.seed_iso)
+            local ok, rerr = os.rename(tmp_img, ip.seed_img)
+            if ok then
+                out_path = ip.seed_img
+                build_err = nil
+            else
+                os.remove(tmp_img)
+                build_err = "failed to rename seed.img: " .. tostring(rerr)
+            end
+        else
+            os.remove(tmp_img)
+            build_err = "mkfs.vfat/mcopy failed to build seed.img"
+        end
+    elseif not out_path and not build_err then
+        build_err = "neither xorriso nor mkfs.vfat+mcopy found in PATH"
+    end
+
+    run_cmd_status("rm -rf -- " .. fs.shell_quote(seed_dir))
+    return out_path, build_err
+end
+
+local function instance_summary(name, ip, meta)
+    local alive, pid = is_vm_alive(name, ip)
+    return {
+        name = meta.name or name,
+        distro = meta.distro,
+        state = alive and "running" or "stopped",
+        pid = alive and pid or nil,
+        ssh_port = meta.ssh_port,
+        user = meta.user,
+        cpus = meta.cpus,
+        mem_mb = meta.mem_mb,
+        disk_size = meta.disk_size,
+        machine = meta.machine,
+        firmware = meta.firmware,
+        seeded = meta.seeded == true,
+        image_key = meta.image_key,
+        backing = meta.backing,
+        disk = meta.disk,
+    }
+end
+
+local function allocate_port_for_vm(name, ip, update_existing_meta)
+    local rc, out = run_locked_subcmd(PATHS.port_lock, 10, "KAZE_VM_LOCK_PORT", { "_alloc-port", name, update_existing_meta and "1" or "0" }, true)
+    if rc == nil then
+        local port = allocate_port_locked(name)
+        if update_existing_meta then
+            local meta = read_meta(ip)
+            if meta then
+                meta.ssh_port = port
+                write_meta(ip, meta)
+            end
+        end
+        return port
+    elseif rc ~= 0 then
+        if rc == 75 then
+            die(75, "lock timeout on " .. PATHS.port_lock)
+        end
+        os.exit(rc)
+    end
+    local port = out and tonumber(out:match("^(%d+)")) or nil
+    if not port then
+        die(1, "failed to allocate SSH port")
+    end
+    return port
+end
+
+local function provision_vm(name, opts, overrides)
+    local ip, ip_err = vm.instance_paths(PATHS, name)
+    if not ip then
+        die(2, ip_err)
+    end
+    if fs.file_exists(ip.meta) then
+        die(2, "vm already exists: " .. name)
+    end
+    if fs.file_exists(ip.disk) then
+        die(2, "vm disk already exists: " .. ip.disk)
+    end
+
+    local created_dir = false
+    local function fail_provision(code, msg)
+        if created_dir then
+            run_cmd_status("rm -rf -- " .. fs.shell_quote(ip.dir))
+        end
+        die(code, msg)
+    end
+
+    local img_req, img_meta = ensure_image(opts, overrides)
+    local entry = img_req.distro_entry
+
+    local machine = opts.machine or entry.default_machine or "q35"
+    local firmware = opts.firmware
+    if not firmware then
+        firmware = (machine == "microvm") and "direct" or (entry.default_firmware or "bios-fast")
+    end
+    if machine == "microvm" and firmware == "uefi" then
+        die(2, "--uefi cannot be combined with --machine microvm")
+    end
+    if machine == "microvm" and (not opts.kernel or opts.kernel == "") then
+        die(2, "--machine microvm requires --kernel")
+    end
+    if machine == "microvm" and opts.share_dir then
+        die(2, "--share is not supported with --machine microvm")
+    end
+    if firmware == "direct" and (not opts.kernel or opts.kernel == "") then
+        die(2, "direct firmware requires --kernel")
+    end
+
+    if opts.share_dir then
+        local q_sh = fs.shell_quote(opts.share_dir)
+        if run_cmd_status("test -d " .. q_sh .. " >/dev/null 2>&1") ~= 0 then
+            die(2, "share directory does not exist: " .. opts.share_dir)
+        end
+    end
+
+    local cpus = opts.cpus or entry.default_cpus or 2
+    local mem_mb = opts.mem_mb or entry.default_mem_mb or 1024
+    local user = opts.user or entry.default_user or "kaze"
+    local disk_spec = opts.disk_size or entry.default_disk or "10G"
+    local disk_bytes, disk_err = vm.parse_size_bytes(disk_spec)
+    if not disk_bytes then
+        die(2, disk_err)
+    end
+
+    local backing_path = nil
+    local disk_path = nil
+    local image_key = nil
+    if not img_req.diskless then
+        backing_path = img_req.qcow2_path
+        image_key = img_req.image_key
+        local base_vsize = img_meta and tonumber(img_meta.virtual_size_bytes) or nil
+        if not base_vsize then
+            local info = qemu_img_info(backing_path)
+            base_vsize = info and tonumber(info["virtual-size"]) or nil
+        end
+        if base_vsize and disk_bytes < base_vsize then
+            if opts.explicit_disk then
+                die(2, string.format("--disk %s (%d bytes) is smaller than base image virtual-size (%d bytes)", disk_spec, disk_bytes, base_vsize))
+            end
+            disk_bytes = base_vsize
+            disk_spec = format_disk_spec_from_bytes(base_vsize)
+        end
+        disk_path = ip.disk
+    elseif machine ~= "microvm" then
+        die(2, "distro 'custom' requires --image, --url, or --machine microvm --kernel")
+    end
+
+    local host_caps = probe_host_caps()
+    if firmware == "uefi" then
+        if type(host_caps.ovmf_code) ~= "string" or host_caps.ovmf_code == "" then
+            die(1, "UEFI firmware requested but host OVMF_CODE was not found")
+        end
+        if type(host_caps.ovmf_vars) ~= "string" or host_caps.ovmf_vars == "" then
+            die(1, "UEFI firmware requested but host OVMF_VARS was not found")
+        end
+    end
+
+    fs.mkdir_p(ip.dir)
+    run_cmd_status("chmod 0700 -- " .. fs.shell_quote(ip.dir))
+    created_dir = true
+
+    if firmware == "uefi" then
+        local cp_rc = run_cmd_status("cp -- " .. fs.shell_quote(host_caps.ovmf_vars) .. " " .. fs.shell_quote(ip.ovmf_vars))
+        if cp_rc ~= 0 then
+            fail_provision(1, "failed to copy OVMF_VARS to " .. ip.ovmf_vars)
+        end
+        run_cmd_status("chmod 0600 -- " .. fs.shell_quote(ip.ovmf_vars))
+    end
+
+    if disk_path then
+        if opts.copy_disk then
+            local cp_rc = run_cmd_status("qemu-img convert -O qcow2 " .. fs.shell_quote(backing_path) .. " " .. fs.shell_quote(disk_path))
+            if cp_rc ~= 0 then
+                fail_provision(1, "qemu-img convert failed for standalone disk")
+            end
+            run_cmd_status("chmod 0600 -- " .. fs.shell_quote(disk_path))
+            local info = qemu_img_info(disk_path)
+            local cur_vsize = info and tonumber(info["virtual-size"]) or 0
+            if disk_bytes > cur_vsize then
+                local r_rc = run_cmd_status("qemu-img resize " .. fs.shell_quote(disk_path) .. " " .. fs.shell_quote(disk_spec) .. " >/dev/null 2>&1")
+                if r_rc ~= 0 then
+                    fail_provision(1, "qemu-img resize failed")
+                end
+            end
+        else
+            local c_rc = run_cmd_status(string.format(
+                "qemu-img create -q -f qcow2 -F qcow2 -b %s %s %s",
+                fs.shell_quote(backing_path),
+                fs.shell_quote(disk_path),
+                fs.shell_quote(disk_spec)
+            ))
+            if c_rc ~= 0 then
+                fail_provision(1, "qemu-img create overlay failed")
+            end
+            run_cmd_status("chmod 0600 -- " .. fs.shell_quote(disk_path))
+        end
+    end
+
+    local created_at = os.time()
+    local seed_path = nil
+    if disk_path or fs.command_exists("xorriso") or (fs.command_exists("mkfs.vfat") and fs.command_exists("mcopy")) then
+        local pubkey = ensure_ssh_keypair()
+        local sp, serr = build_seed_media(ip, {
+            name = name,
+            user = user,
+            ssh_pubkey = pubkey,
+            share_dir = opts.share_dir and canonicalize_path(opts.share_dir) or nil,
+            share_readonly = opts.share_readonly == true,
+            cloud_init_style = entry.cloud_init_style,
+            created_at = created_at,
+        })
+        if not sp then
+            if disk_path then
+                fail_provision(1, serr)
+            end
+        else
+            seed_path = sp
+        end
+    end
+
+    local ssh_port = allocate_port_for_vm(name, ip, false)
+    local meta = {
+        name = name,
+        distro = entry.id,
+        cloud_init_style = entry.cloud_init_style,
+        image_key = image_key,
+        backing = backing_path,
+        source_path = opts.image and canonicalize_path(opts.image) or nil,
+        url = (not opts.image and img_req.url) or nil,
+        disk = disk_path,
+        disk_size = disk_path and disk_spec or nil,
+        copy_disk = opts.copy_disk == true,
+        seed = seed_path,
+        seeded = false,
+        ovmf_vars = (firmware == "uefi") and ip.ovmf_vars or nil,
+        machine = machine,
+        firmware = firmware,
+        cpus = cpus,
+        mem_mb = mem_mb,
+        user = user,
+        ssh_port = ssh_port,
+        kernel = opts.kernel and canonicalize_path(opts.kernel) or nil,
+        initrd = opts.initrd and canonicalize_path(opts.initrd) or nil,
+        append = opts.append,
+        share_dir = opts.share_dir and canonicalize_path(opts.share_dir) or nil,
+        share_readonly = opts.share_readonly == true,
+        qmp = ip.qmp,
+        pid = ip.pid,
+        serial = ip.serial,
+        created_at = created_at,
+    }
+
+    local test_plan = {
+        name = meta.name,
+        cpus = meta.cpus,
+        mem_mb = meta.mem_mb,
+        machine = meta.machine,
+        firmware = meta.firmware,
+        ssh_port = meta.ssh_port,
+        disk = meta.disk,
+        seed = meta.seed,
+        seeded = meta.seeded,
+        ovmf_vars = meta.ovmf_vars,
+        qmp = meta.qmp,
+        pid = meta.pid,
+        serial = meta.serial,
+        kernel = meta.kernel,
+        initrd = meta.initrd,
+        append = meta.append,
+        share_dir = meta.share_dir,
+        share_readonly = meta.share_readonly,
+    }
+    local plan, plan_err = vm.plan_qemu(test_plan, host_caps, { allow_tcg = true })
+    if not plan then
+        fail_provision(2, plan_err)
+    end
+
+    write_meta(ip, meta)
+    sync_shell_vm_status()
+    return ip, meta
+end
+
+local function ssh_probe(port, user)
+    local cmd = string.format(
+        "ssh -i %s -p %d -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2 %s true >/dev/null 2>&1",
+        fs.shell_quote(PATHS.ssh_key),
+        port,
+        fs.shell_quote(user .. "@127.0.0.1")
+    )
+    return run_cmd_status(cmd) == 0
+end
+
+local function ssh_probe_cold(port, user)
+    local remote = 'if [ -d /run/cloud-init ] && command -v cloud-init >/dev/null 2>&1; then s=$(cloud-init status 2>/dev/null || true); case "$s" in *running*) exit 1 ;; esac; fi; true'
+    local cmd = string.format(
+        "ssh -i %s -p %d -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2 %s %s >/dev/null 2>&1",
+        fs.shell_quote(PATHS.ssh_key),
+        port,
+        fs.shell_quote(user .. "@127.0.0.1"),
+        fs.shell_quote(remote)
+    )
+    return run_cmd_status(cmd) == 0
+end
+
+local function tail_file(path, max_lines)
+    local raw = fs.read_file(path)
+    if not raw or raw == "" then
+        return ""
+    end
+    local lines = {}
+    for line in (raw .. "\n"):gmatch("([^\n]*)\n") do
+        lines[#lines + 1] = line
+    end
+    local start = math.max(1, #lines - (max_lines or 40) + 1)
+    local out = {}
+    for i = start, #lines do
+        out[#out + 1] = lines[i]
+    end
+    return table.concat(out, "\n")
+end
+
+local function start_vm_locked(name, opts)
+    local ip, ip_err = vm.instance_paths(PATHS, name)
+    if not ip then
+        die(2, ip_err)
+    end
+    local meta = read_meta(ip)
+    if not meta then
+        if ip.lock == ip.dir .. "/vm.lock" and not fs.file_exists(ip.disk) then
+            run_cmd_status("rm -rf -- " .. fs.shell_quote(ip.dir))
+        end
+        die(1, "vm not found: " .. name)
+    end
+
+    local alive = is_vm_alive(name, ip)
+    if alive then
+        if opts.json then
+            io.stdout:write(json.encode(instance_summary(name, ip, meta)) .. "\n")
+        elseif not opts.quiet_if_running then
+            io.stdout:write(string.format("vm %s is already running (ssh port %d)\n", name, meta.ssh_port))
+        end
+        return ip, meta
+    end
+
+    local listening = collect_listening_ports()
+    local port_conflict = (type(meta.ssh_port) ~= "number") or listening[meta.ssh_port] == true
+    if not port_conflict then
+        for _, other in ipairs(list_dir_entries(PATHS.instances_dir)) do
+            if other ~= name and vm.validate_name(other) then
+                local oip = vm.instance_paths(PATHS, other)
+                local ometa = oip and read_meta(oip) or nil
+                if ometa and ometa.ssh_port == meta.ssh_port and is_vm_alive(other, oip) then
+                    port_conflict = true
+                    break
+                end
+            end
+        end
+    end
+    if port_conflict then
+        meta.ssh_port = allocate_port_for_vm(name, ip, true)
+    end
+
+    local host_caps = probe_host_caps()
+    if meta.firmware == "uefi" and not fs.file_exists(ip.ovmf_vars) then
+        if type(host_caps.ovmf_vars) ~= "string" or host_caps.ovmf_vars == "" then
+            die(1, "UEFI firmware requested but host OVMF_VARS was not found")
+        end
+        if run_cmd_status("cp -- " .. fs.shell_quote(host_caps.ovmf_vars) .. " " .. fs.shell_quote(ip.ovmf_vars)) ~= 0 then
+            die(1, "failed to copy OVMF_VARS")
+        end
+        run_cmd_status("chmod 0600 -- " .. fs.shell_quote(ip.ovmf_vars))
+    end
+
+    if opts.reseed then
+        local pubkey = ensure_ssh_keypair()
+        local sp, serr = build_seed_media(ip, {
+            name = name,
+            user = meta.user or "kaze",
+            ssh_pubkey = pubkey,
+            share_dir = meta.share_dir,
+            share_readonly = meta.share_readonly == true,
+            cloud_init_style = meta.cloud_init_style or "generic",
+            created_at = os.time(),
+        })
+        if not sp then
+            die(1, serr)
+        end
+        meta.seed = sp
+        meta.seeded = false
+        write_meta(ip, meta)
+    end
+
+    local plan_inst = {
+        name = name,
+        cpus = meta.cpus,
+        mem_mb = meta.mem_mb,
+        machine = meta.machine,
+        firmware = meta.firmware,
+        ssh_port = meta.ssh_port,
+        disk = meta.disk,
+        seed = meta.seed,
+        seeded = meta.seeded == true,
+        ovmf_vars = meta.ovmf_vars,
+        qmp = ip.qmp,
+        pid = ip.pid,
+        serial = ip.serial,
+        kernel = meta.kernel,
+        initrd = meta.initrd,
+        append = meta.append,
+        share_dir = meta.share_dir,
+        share_readonly = meta.share_readonly == true,
+    }
+    local display_mode = opts.display or "none"
+    local plan, plan_err = vm.plan_qemu(plan_inst, host_caps, {
+        display = display_mode,
+        allow_tcg = opts.allow_tcg == true,
+        reseed = opts.reseed == true,
+    })
+    if not plan then
+        die(1, plan_err)
+    end
+
+    for i = 1, #(plan.warnings or {}) do
+        io.stderr:write("kaze-vm: warning: " .. plan.warnings[i] .. "\n")
+    end
+
+    if not fs.command_exists("qemu-system-x86_64") then
+        die(1, "qemu-system-x86_64 not found in PATH")
+    end
+
+    os.remove(ip.qmp)
+    os.remove(ip.pid)
+
+    local parts = { "qemu-system-x86_64" }
+    for i = 1, #plan.argv do
+        parts[#parts + 1] = fs.shell_quote(plan.argv[i])
+    end
+    local qemu_cmd = table.concat(parts, " ")
+
+    if display_mode == "console" then
+        local rc = run_cmd_status(qemu_cmd)
+        if rc ~= 0 then
+            os.exit(rc)
+        end
+        return ip, meta
+    end
+
+    local launch_rc = run_cmd_status(qemu_cmd .. " </dev/null >>" .. fs.shell_quote(ip.qemu_log) .. " 2>&1")
+    if launch_rc ~= 0 then
+        local qtail = tail_file(ip.qemu_log, 20)
+        if qtail ~= "" then
+            io.stderr:write(qtail .. "\n")
+        end
+        die(1, "qemu-system-x86_64 exited with status " .. tostring(launch_rc))
+    end
+
+    if opts.wait == false then
+        sync_shell_vm_status()
+        if opts.notify then
+            send_desktop_notify("VM Started", string.format("%s (%s) ssh:%d", name, tostring(meta.distro or "custom"), meta.ssh_port))
+        end
+        if opts.json then
+            io.stdout:write(json.encode(instance_summary(name, ip, meta)) .. "\n")
+        else
+            io.stdout:write(string.format("started %s (ssh port %d)\n", name, meta.ssh_port))
+        end
+        return ip, meta
+    end
+
+    local timeout_sec = opts.timeout or 60
+    local deadline = os.time() + timeout_sec
+    local ssh_ready = false
+    local cold_boot = not meta.seeded
+    local cold_confirmed = 0
+    while true do
+        local still_alive = is_vm_alive(name, ip)
+        if not still_alive then
+            local qtail = tail_file(ip.qemu_log, 20)
+            local stail = tail_file(ip.serial, 20)
+            if qtail ~= "" then
+                io.stderr:write(qtail .. "\n")
+            end
+            if stail ~= "" then
+                io.stderr:write(stail .. "\n")
+            end
+            die(1, "vm process exited before SSH became ready")
+        end
+        local ok_probe
+        if cold_boot then
+            ok_probe = ssh_probe_cold(meta.ssh_port, meta.user or "kaze")
+        else
+            ok_probe = ssh_probe(meta.ssh_port, meta.user or "kaze")
+        end
+        if ok_probe then
+            if not cold_boot then
+                ssh_ready = true
+                break
+            end
+            cold_confirmed = cold_confirmed + 1
+            if cold_confirmed >= 2 then
+                ssh_ready = true
+                break
+            end
+            if os.time() >= deadline then
+                break
+            end
+            run_cmd_status("sleep 0.3 >/dev/null 2>&1 || sleep 1")
+        else
+            cold_confirmed = 0
+            if os.time() >= deadline then
+                break
+            end
+            run_cmd_status("sleep 0.25 >/dev/null 2>&1 || sleep 1")
+        end
+    end
+
+    if not ssh_ready then
+        local stail = tail_file(ip.serial, 40)
+        if stail ~= "" then
+            io.stderr:write(stail .. "\n")
+        else
+            local qtail = tail_file(ip.qemu_log, 20)
+            if qtail ~= "" then
+                io.stderr:write(qtail .. "\n")
+            end
+        end
+        die(1, string.format("timed out after %ds waiting for SSH on %s (port %d)", timeout_sec, name, meta.ssh_port))
+    end
+
+    if not meta.seeded then
+        meta.seeded = true
+        write_meta(ip, meta)
+    end
+
+    sync_shell_vm_status()
+    if opts.notify then
+        send_desktop_notify("VM Ready", string.format("%s (%s) ssh:%d", name, tostring(meta.distro or "custom"), meta.ssh_port))
+    end
+
+    if opts.json then
+        io.stdout:write(json.encode(instance_summary(name, ip, meta)) .. "\n")
+    else
+        io.stdout:write(string.format("ready %s (ssh port %d)\n", name, meta.ssh_port))
+    end
+    return ip, meta
+end
+
+local function exec_ssh_cmd(name, cmd_args, batch_mode)
+    local ip, ip_err = vm.instance_paths(PATHS, name)
+    if not ip then
+        die(2, ip_err)
+    end
+    local meta = read_meta(ip)
+    if not meta then
+        if ip.lock == ip.dir .. "/vm.lock" and not fs.file_exists(ip.disk) then
+            run_cmd_status("rm -rf -- " .. fs.shell_quote(ip.dir))
+        end
+        die(1, "vm not found: " .. name)
+    end
+    local alive = is_vm_alive(name, ip)
+    if not alive then
+        die(1, "vm is not running: " .. name)
+    end
+    if not fs.command_exists("ssh") then
+        die(1, "ssh not found in PATH")
+    end
+    local parts = {
+        "ssh",
+        "-i", fs.shell_quote(PATHS.ssh_key),
+        "-p", tostring(meta.ssh_port),
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+    }
+    if batch_mode then
+        parts[#parts + 1] = "-o"
+        parts[#parts + 1] = "BatchMode=yes"
+    end
+    parts[#parts + 1] = fs.shell_quote((meta.user or "kaze") .. "@127.0.0.1")
+    for i = 1, #(cmd_args or {}) do
+        parts[#parts + 1] = fs.shell_quote(cmd_args[i])
+    end
+    return run_cmd_status(table.concat(parts, " "))
+end
+
+local function send_qmp_powerdown(qmp_sock)
+    if not qmp_sock or qmp_sock == "" then
+        return false
+    end
+    if run_cmd_status("test -S " .. fs.shell_quote(qmp_sock) .. " >/dev/null 2>&1") ~= 0 then
+        return false
+    end
+    local payload = '{"execute":"qmp_capabilities"}\n{"execute":"system_powerdown"}\n'
+    local has_u, has_w, has_q = probe_nc_unix()
+    if has_u then
+        local nc_parts = { "nc", "-U" }
+        if has_w then
+            nc_parts[#nc_parts + 1] = "-w"
+            nc_parts[#nc_parts + 1] = "2"
+        end
+        if has_q then
+            nc_parts[#nc_parts + 1] = "-q"
+            nc_parts[#nc_parts + 1] = "1"
+        end
+        nc_parts[#nc_parts + 1] = fs.shell_quote(qmp_sock)
+        local cmd = "printf %s " .. fs.shell_quote(payload) .. " | " .. table.concat(nc_parts, " ") .. " >/dev/null 2>&1"
+        return run_cmd_status(cmd) == 0
+    end
+    if fs.command_exists("socat") then
+        local cmd = "printf %s " .. fs.shell_quote(payload) .. " | socat -t2 - UNIX-CONNECT:" .. fs.shell_quote(qmp_sock) .. " >/dev/null 2>&1"
+        return run_cmd_status(cmd) == 0
+    end
+    if fs.command_exists("nc") then
+        local cmd = "printf %s " .. fs.shell_quote(payload) .. " | nc -U " .. fs.shell_quote(qmp_sock) .. " >/dev/null 2>&1"
+        return run_cmd_status(cmd) == 0
+    end
+    return false
+end
+
+local function ssh_poweroff(meta)
+    if not fs.command_exists("ssh") or not meta or type(meta.ssh_port) ~= "number" then
+        return false
+    end
+    local remote = "if command -v sudo >/dev/null 2>&1; then sudo -n poweroff || sudo -n systemctl poweroff; elif command -v doas >/dev/null 2>&1; then doas poweroff; else poweroff; fi"
+    local cmd = string.format(
+        "ssh -i %s -p %d -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=2 %s %s >/dev/null 2>&1 || true",
+        fs.shell_quote(PATHS.ssh_key),
+        meta.ssh_port,
+        fs.shell_quote((meta.user or "kaze") .. "@127.0.0.1"),
+        fs.shell_quote(remote)
+    )
+    run_cmd_status(cmd)
+    return true
+end
+
+local function stop_vm_locked(name, opts)
+    local ip, ip_err = vm.instance_paths(PATHS, name)
+    if not ip then
+        die(2, ip_err)
+    end
+    local meta = read_meta(ip)
+    if not meta then
+        if ip.lock == ip.dir .. "/vm.lock" and not fs.file_exists(ip.disk) then
+            run_cmd_status("rm -rf -- " .. fs.shell_quote(ip.dir))
+        end
+        die(1, "vm not found: " .. name)
+    end
+    local alive, pid = is_vm_alive(name, ip)
+    if not alive then
+        os.remove(ip.qmp)
+        os.remove(ip.pid)
+        sync_shell_vm_status()
+        if opts.notify then
+            send_desktop_notify("VM Stopped", name)
+        end
+        if opts.json then
+            io.stdout:write(json.encode(instance_summary(name, ip, meta)) .. "\n")
+        else
+            io.stdout:write(string.format("stopped %s\n", name))
+        end
+        return 0
+    end
+
+    local timeout_sec = opts.timeout or 20
+    local start_ts = os.time()
+    local qmp_sent = send_qmp_powerdown(ip.qmp)
+    local ssh_tried = false
+    if not qmp_sent then
+        ssh_poweroff(meta)
+        ssh_tried = true
+    end
+
+    while is_vm_alive(name, ip) do
+        local elapsed = os.time() - start_ts
+        if not ssh_tried and elapsed >= math.floor(timeout_sec / 2) then
+            ssh_poweroff(meta)
+            ssh_tried = true
+        end
+        if elapsed >= timeout_sec then
+            break
+        end
+        run_cmd_status("sleep 0.25 >/dev/null 2>&1 || sleep 1")
+    end
+
+    local still_alive, live_pid = is_vm_alive(name, ip)
+    if still_alive then
+        if not opts.force then
+            die(1, string.format("vm %s did not stop within %ds (use --force)", name, timeout_sec))
+        end
+        run_cmd_status("kill -TERM " .. tostring(live_pid) .. " >/dev/null 2>&1 || true")
+        local term_deadline = os.time() + 3
+        while is_vm_alive(name, ip) and os.time() < term_deadline do
+            run_cmd_status("sleep 0.25 >/dev/null 2>&1 || sleep 1")
+        end
+        local rem_alive, rem_pid = is_vm_alive(name, ip)
+        if rem_alive then
+            run_cmd_status("kill -KILL " .. tostring(rem_pid) .. " >/dev/null 2>&1 || true")
+            run_cmd_status("sleep 0.2 >/dev/null 2>&1 || true")
+        end
+        is_vm_alive(name, ip)
+    end
+
+    os.remove(ip.qmp)
+    os.remove(ip.pid)
+    sync_shell_vm_status()
+    if opts.notify then
+        send_desktop_notify("VM Stopped", name)
+    end
+    if opts.json then
+        io.stdout:write(json.encode(instance_summary(name, ip, meta)) .. "\n")
+    else
+        io.stdout:write(string.format("stopped %s\n", name))
+    end
+    return 0
+end
+
+local function rm_vm_locked(name, opts)
+    local ip, ip_err = vm.instance_paths(PATHS, name)
+    if not ip then
+        die(2, ip_err)
+    end
+    local meta = read_meta(ip)
+    if not meta and not fs.file_exists(ip.disk) then
+        if ip.lock == ip.dir .. "/vm.lock" then
+            run_cmd_status("rm -rf -- " .. fs.shell_quote(ip.dir))
+        end
+        die(1, "vm not found: " .. name)
+    end
+    local alive = is_vm_alive(name, ip)
+    if alive then
+        if not opts.force then
+            die(1, "vm is running: " .. name .. " (stop first or pass --force)")
+        end
+        stop_vm_locked(name, { force = true, timeout = 20, json = false })
+    end
+    if run_cmd_status("rm -rf -- " .. fs.shell_quote(ip.dir)) ~= 0 then
+        die(1, "failed to remove vm directory: " .. ip.dir)
+    end
+    sync_shell_vm_status()
+    if opts.notify then
+        send_desktop_notify("VM Removed", name)
+    end
+    if opts.json then
+        io.stdout:write(json.encode({ removed = name }) .. "\n")
+    else
+        io.stdout:write("removed " .. name .. "\n")
+    end
+    return 0
+end
+
+local function list_vms()
+    local items = {}
+    for _, name in ipairs(list_dir_entries(PATHS.instances_dir)) do
+        if vm.validate_name(name) then
+            local ip = vm.instance_paths(PATHS, name)
+            local meta = ip and read_meta(ip) or nil
+            if meta then
+                items[#items + 1] = instance_summary(name, ip, meta)
+            end
+        end
+    end
+    return items
+end
+
+sync_shell_vm_status = function()
+    if os.getenv("KAZE_VM_NO_SHELL_SYNC") == "1" or not fs.command_exists("kaze-shell") then
+        return
+    end
+    local vms = list_vms()
+    local running_names = {}
+    for i = 1, #vms do
+        if vms[i].state == "running" then
+            running_names[#running_names + 1] = vms[i].name
+        end
+    end
+    local count = #running_names
+    local detail = table.concat(running_names, ",")
+    local q = fs.shell_quote
+    local status_cmd = "kaze-shell msg vm-status " .. tostring(count)
+    if detail ~= "" then
+        status_cmd = status_cmd .. " " .. q(detail)
+    end
+    run_cmd_status(status_cmd .. " >/dev/null 2>&1 || true")
+    if count > 0 then
+        local payload = json.encode({ count = count, names = running_names })
+        run_cmd_status("kaze-shell msg island-activity vm " .. q(payload) .. " >/dev/null 2>&1 || true")
+    else
+        run_cmd_status("kaze-shell msg island-clear vm >/dev/null 2>&1 || true")
+    end
+end
+
+local function pick_auto_vm_name(distro)
+    local used = {}
+    local vms = list_vms()
+    for i = 1, #vms do
+        used[vms[i].name] = true
+    end
+    local base = (type(distro) == "string" and distro ~= "") and distro or "vm"
+    local candidate = base
+    local n = 1
+    while used[candidate] do
+        n = n + 1
+        candidate = base .. "-" .. tostring(n)
+    end
+    return candidate
+end
+
+local function cmd_list(args)
+    local json_out = false
+    for i = 1, #args do
+        local a = args[i]
+        if a == "--json" then
+            json_out = true
+        elseif a == "-h" or a == "--help" then
+            usage(io.stdout)
+            os.exit(0)
+        else
+            die(2, "unknown option for list: " .. a)
+        end
+    end
+    local vms = list_vms()
+    if json_out then
+        if #vms == 0 then
+            io.stdout:write('{"vms":[]}\n')
+        else
+            io.stdout:write(json.encode({ vms = vms }) .. "\n")
+        end
+        return 0
+    end
+    if #vms == 0 then
+        io.stdout:write("No VMs found.\n")
+        return 0
+    end
+    io.stdout:write(string.format("%-16s %-8s %-9s %-6s %-4s %-7s %-6s\n", "NAME", "DISTRO", "STATE", "SSH", "CPUS", "MEM", "DISK"))
+    for i = 1, #vms do
+        local v = vms[i]
+        io.stdout:write(string.format(
+            "%-16s %-8s %-9s %-6s %-4s %-7s %-6s\n",
+            v.name,
+            tostring(v.distro or "-"),
+            v.state,
+            tostring(v.ssh_port or "-"),
+            tostring(v.cpus or "-"),
+            tostring(v.mem_mb and (tostring(v.mem_mb) .. "M") or "-"),
+            tostring(v.disk_size or "-")
+        ))
+    end
+    return 0
+end
+
+local function collect_image_references()
+    local refs = {}
+    local function add_ref(key_or_path, vm_name)
+        if not key_or_path or key_or_path == "" then
+            return
+        end
+        refs[key_or_path] = refs[key_or_path] or {}
+        local list = refs[key_or_path]
+        for i = 1, #list do
+            if list[i] == vm_name then
+                return
+            end
+        end
+        list[#list + 1] = vm_name
+    end
+    for _, name in ipairs(list_dir_entries(PATHS.instances_dir)) do
+        if vm.validate_name(name) then
+            local ip = vm.instance_paths(PATHS, name)
+            local meta = ip and read_meta(ip) or nil
+            if meta then
+                if meta.image_key then
+                    add_ref(meta.image_key, name)
+                end
+                if meta.backing then
+                    add_ref(meta.backing, name)
+                    local bkey = meta.backing:match("([^/]+)%.qcow2$")
+                    if bkey then
+                        add_ref(bkey, name)
+                    end
+                end
+            end
+            if ip and fs.file_exists(ip.disk) and fs.command_exists("qemu-img") then
+                local info = qemu_img_info(ip.disk)
+                local bfile = info and info["backing-filename"] or nil
+                if type(bfile) == "string" and bfile ~= "" then
+                    add_ref(bfile, name)
+                    local bkey = bfile:match("([^/]+)%.qcow2$")
+                    if bkey then
+                        add_ref(bkey, name)
+                    end
+                end
+            end
+        end
+    end
+    return refs
+end
+
+local function list_images()
+    local refs = collect_image_references()
+    local keys = {}
+    local seen = {}
+    for _, entry in ipairs(list_dir_entries(PATHS.images_dir)) do
+        if entry:sub(1, 5) ~= ".tmp-" then
+            local key = entry:match("^(.+)%.qcow2$") or entry:match("^(.+)%.meta%.json$")
+            if key and not seen[key] then
+                seen[key] = true
+                keys[#keys + 1] = key
+            end
+        end
+    end
+    table.sort(keys)
+    local out = {}
+    for i = 1, #keys do
+        local key = keys[i]
+        local qpath = PATHS.images_dir .. "/" .. key .. ".qcow2"
+        local mpath = PATHS.images_dir .. "/" .. key .. ".meta.json"
+        local meta = {}
+        local raw = fs.read_file(mpath)
+        if raw and raw:find("%S") then
+            local ok, tbl = pcall(json.decode, raw)
+            if ok and type(tbl) == "table" then
+                meta = tbl
+            end
+        end
+        local ref_list = refs[key] or refs[qpath] or {}
+        table.sort(ref_list)
+        out[#out + 1] = {
+            image_key = key,
+            path = fs.file_exists(qpath) and qpath or nil,
+            distro = meta.distro,
+            url = meta.url,
+            checksum_alg = meta.checksum_alg,
+            checksum = meta.checksum,
+            source_format = meta.source_format,
+            virtual_size_bytes = meta.virtual_size_bytes,
+            actual_size_bytes = meta.actual_size_bytes or (fs.file_exists(qpath) and file_size_bytes(qpath) or nil),
+            cached_at = meta.cached_at,
+            referenced_by = ref_list,
+        }
+    end
+    return out
+end
+
+local function remove_image_locked(key, force)
+    local qpath = PATHS.images_dir .. "/" .. key .. ".qcow2"
+    local mpath = PATHS.images_dir .. "/" .. key .. ".meta.json"
+    if not fs.file_exists(qpath) and not fs.file_exists(mpath) then
+        die(1, "image not found: " .. key)
+    end
+    local refs = collect_image_references()
+    local ref_list = refs[key] or refs[qpath] or {}
+    if #ref_list > 0 and not force then
+        die(1, "image " .. key .. " is referenced by VM(s): " .. table.concat(ref_list, ", ") .. " (use --force to override)")
+    end
+    os.remove(qpath)
+    os.remove(mpath)
+end
+
+local function cmd_images(args, overrides)
+    local sub = "list"
+    local idx = 1
+    if args[1] and args[1]:sub(1, 1) ~= "-" then
+        sub = args[1]
+        idx = 2
+    end
+    local json_out = false
+    local force = false
+    local target = nil
+    local url = nil
+    local sha256 = nil
+    local sha512 = nil
+    local image_path = nil
+
+    while idx <= #args do
+        local a = args[idx]
+        if a == "--json" then
+            json_out = true
+        elseif a == "--force" then
+            force = true
+        elseif a == "--url" then
+            idx = idx + 1
+            url = args[idx]
+            if not url or url == "" then die(2, "--url requires a value") end
+        elseif a:sub(1, 6) == "--url=" then
+            url = a:sub(7)
+        elseif a == "--image" then
+            idx = idx + 1
+            image_path = args[idx]
+            if not image_path or image_path == "" then die(2, "--image requires a value") end
+        elseif a:sub(1, 8) == "--image=" then
+            image_path = a:sub(9)
+        elseif a == "--sha256" then
+            idx = idx + 1
+            sha256 = args[idx]
+            if not is_hex(sha256, 64) then die(2, "--sha256 requires 64 hex chars") end
+        elseif a:sub(1, 9) == "--sha256=" then
+            sha256 = a:sub(10)
+            if not is_hex(sha256, 64) then die(2, "--sha256 requires 64 hex chars") end
+        elseif a == "--sha512" then
+            idx = idx + 1
+            sha512 = args[idx]
+            if not is_hex(sha512, 128) then die(2, "--sha512 requires 128 hex chars") end
+        elseif a:sub(1, 9) == "--sha512=" then
+            sha512 = a:sub(10)
+            if not is_hex(sha512, 128) then die(2, "--sha512 requires 128 hex chars") end
+        elseif a == "-h" or a == "--help" then
+            usage(io.stdout)
+            os.exit(0)
+        elseif a:sub(1, 1) == "-" then
+            die(2, "unknown option for images: " .. a)
+        elseif not target then
+            target = a
+        else
+            die(2, "unexpected argument for images: " .. a)
+        end
+        idx = idx + 1
+    end
+
+    if sha256 and sha512 then
+        die(2, "--sha256 and --sha512 cannot be combined")
+    end
+
+    if sub == "list" then
+        local imgs = list_images()
+        if json_out then
+            if #imgs == 0 then
+                io.stdout:write('{"images":[]}\n')
+            else
+                local encoded = json.encode({ images = imgs })
+                encoded = encoded:gsub('"referenced_by": {}', '"referenced_by": []')
+                io.stdout:write(encoded .. "\n")
+            end
+            return 0
+        end
+        if #imgs == 0 then
+            io.stdout:write("No cached images found.\n")
+            return 0
+        end
+        io.stdout:write(string.format("%-18s %-8s %-12s %-12s %s\n", "KEY", "DISTRO", "ACTUAL", "VIRTUAL", "REFS"))
+        for i = 1, #imgs do
+            local im = imgs[i]
+            local actual_mb = im.actual_size_bytes and string.format("%dM", math.floor(im.actual_size_bytes / (1024 * 1024))) or "-"
+            local virt_mb = im.virtual_size_bytes and string.format("%dM", math.floor(im.virtual_size_bytes / (1024 * 1024))) or "-"
+            local ref_str = (#im.referenced_by > 0) and table.concat(im.referenced_by, ",") or "-"
+            io.stdout:write(string.format("%-18s %-8s %-12s %-12s %s\n", im.image_key, tostring(im.distro or "-"), actual_mb, virt_mb, ref_str))
+        end
+        return 0
+    elseif sub == "pull" then
+        if not target then
+            die(2, "images pull requires a distro id")
+        end
+        local req, meta = ensure_image({
+            distro = target,
+            url = url,
+            image = image_path,
+            sha256 = sha256,
+            sha512 = sha512,
+        }, overrides)
+        if req.diskless then
+            die(2, "distro '" .. target .. "' has no image URL (pass --url or --image)")
+        end
+        if json_out then
+            io.stdout:write(json.encode(meta) .. "\n")
+        else
+            io.stdout:write("cached " .. req.image_key .. " -> " .. req.qcow2_path .. "\n")
+        end
+        return 0
+    elseif sub == "rm" then
+        if not target then
+            die(2, "images rm requires an image key")
+        end
+        if target:find("/", 1, true) or target == "." or target == ".." then
+            die(2, "invalid image key: " .. target)
+        end
+        local lock_path = PATHS.images_dir .. "/" .. target .. ".lock"
+        local rc = run_locked_subcmd(lock_path, 300, "KAZE_VM_LOCK_IMG", { "_images-rm", target, force and "1" or "0" }, false)
+        if rc == nil then
+            remove_image_locked(target, force)
+        elseif rc ~= 0 then
+            if rc == 75 then
+                die(75, "lock timeout on " .. lock_path)
+            end
+            os.exit(rc)
+        end
+        if json_out then
+            io.stdout:write(json.encode({ removed = target }) .. "\n")
+        else
+            io.stdout:write("removed image " .. target .. "\n")
+        end
+        return 0
+    elseif sub == "prune" then
+        local removed_tmp = 0
+        for _, entry in ipairs(list_dir_entries(PATHS.images_dir)) do
+            if entry:sub(1, 5) == ".tmp-" then
+                os.remove(PATHS.images_dir .. "/" .. entry)
+                removed_tmp = removed_tmp + 1
+            end
+        end
+        local imgs = list_images()
+        local removed_keys = {}
+        for i = 1, #imgs do
+            local im = imgs[i]
+            if #im.referenced_by == 0 then
+                local lock_path = PATHS.images_dir .. "/" .. im.image_key .. ".lock"
+                local rc = run_locked_subcmd(lock_path, 300, "KAZE_VM_LOCK_IMG", { "_images-rm", im.image_key, force and "1" or "0" }, false)
+                if rc == nil then
+                    remove_image_locked(im.image_key, force)
+                    removed_keys[#removed_keys + 1] = im.image_key
+                elseif rc == 0 then
+                    removed_keys[#removed_keys + 1] = im.image_key
+                end
+            end
+        end
+        if json_out then
+            local payload = json.encode({ removed_images = removed_keys, removed_tmp = removed_tmp })
+            payload = payload:gsub('"removed_images": {}', '"removed_images": []')
+            io.stdout:write(payload .. "\n")
+        else
+            io.stdout:write(string.format("pruned %d image(s) and %d temp file(s)\n", #removed_keys, removed_tmp))
+        end
+        return 0
+    else
+        die(2, "unknown images subcommand: " .. sub)
+    end
+end
+
+local function cmd_doctor(args)
+    local json_out = false
+    for i = 1, #args do
+        if args[i] == "--json" then
+            json_out = true
+        elseif args[i] == "-h" or args[i] == "--help" then
+            usage(io.stdout)
+            os.exit(0)
+        else
+            die(2, "unknown option for doctor: " .. args[i])
+        end
+    end
+
+    local caps, kvm_path = probe_host_caps()
+    local nc_unix = probe_nc_unix()
+    local tools = {}
+    for _, bin in ipairs({
+        "qemu-system-x86_64",
+        "qemu-img",
+        "curl",
+        "sha256sum",
+        "sha512sum",
+        "xorriso",
+        "mkfs.vfat",
+        "mcopy",
+        "nc",
+        "socat",
+        "zstd",
+        "xz",
+        "gzip",
+        "ssh",
+        "ssh-keygen",
+        "flock",
+    }) do
+        tools[bin] = fs.command_exists(bin)
+    end
+    local seed_capable = tools["xorriso"] or (tools["mkfs.vfat"] and tools["mcopy"])
+    local qmp_capable = nc_unix or tools["socat"]
+    local ok = caps.kvm and tools["qemu-system-x86_64"] and tools["qemu-img"] and tools["curl"] and tools["ssh"] and tools["ssh-keygen"] and tools["flock"] and seed_capable
+
+    local report = {
+        ok = ok == true,
+        kvm_path = kvm_path,
+        host_caps = caps,
+        nc_unix = nc_unix,
+        seed_capable = seed_capable == true,
+        qmp_capable = qmp_capable == true,
+        tools = tools,
+        paths = PATHS,
+    }
+    if json_out then
+        io.stdout:write(json.encode(report) .. "\n")
+        return 0
+    end
+    io.stdout:write(string.format("kvm (%s): %s\n", kvm_path, caps.kvm and "ok" or "unavailable"))
+    io.stdout:write(string.format("aio=io_uring: %s\n", caps.aio_io_uring and "yes" or "no"))
+    io.stdout:write(string.format("ovmf_code: %s\n", tostring(caps.ovmf_code or "missing")))
+    io.stdout:write(string.format("ovmf_vars: %s\n", tostring(caps.ovmf_vars or "missing")))
+    io.stdout:write(string.format("bios_256k: %s\n", tostring(caps.bios_256k or "missing")))
+    io.stdout:write(string.format("qboot_rom: %s\n", tostring(caps.qboot_rom or "missing")))
+    io.stdout:write(string.format("seed_capable: %s\n", seed_capable and "yes" or "no"))
+    io.stdout:write(string.format("qmp_capable: %s (nc -U=%s, socat=%s)\n", qmp_capable and "yes" or "no", tostring(nc_unix), tostring(tools["socat"])))
+    for bin, present in pairs(tools) do
+        io.stdout:write(string.format("tool %-20s %s\n", bin .. ":", present and "ok" or "missing"))
+    end
+    return 0
+end
+
+local function parse_vm_options(args, mode)
+    local name = nil
+    local opts = {
+        wait = true,
+        explicit_creation = false,
+    }
+    local i = 1
+    local function need_val(flag)
+        i = i + 1
+        local v = args[i]
+        if not v or v == "" then
+            die(2, flag .. " requires a value")
+        end
+        return v
+    end
+    local function split_eq(a, prefix)
+        if a:sub(1, #prefix) == prefix then
+            local v = a:sub(#prefix + 1)
+            if v == "" then
+                die(2, prefix:sub(1, #prefix - 1) .. " requires a non-empty value")
+            end
+            return v
+        end
+        return nil
+    end
+
+    while i <= #args do
+        local a = args[i]
+        if a == "-h" or a == "--help" then
+            usage(io.stdout)
+            os.exit(0)
+        elseif a == "--distro" or a:sub(1, 9) == "--distro=" then
+            opts.distro = split_eq(a, "--distro=") or need_val("--distro")
+            opts.explicit_distro = opts.distro
+            opts.explicit_creation = true
+        elseif a == "--image" or a:sub(1, 8) == "--image=" then
+            opts.image = split_eq(a, "--image=") or need_val("--image")
+            opts.explicit_image = opts.image
+            opts.explicit_creation = true
+        elseif a == "--url" or a:sub(1, 6) == "--url=" then
+            opts.url = split_eq(a, "--url=") or need_val("--url")
+            opts.explicit_url = opts.url
+            opts.explicit_creation = true
+        elseif a == "--sha256" or a:sub(1, 9) == "--sha256=" then
+            local v = split_eq(a, "--sha256=") or need_val("--sha256")
+            if not is_hex(v, 64) then die(2, "--sha256 requires 64 hex chars") end
+            opts.sha256 = v:lower()
+        elseif a == "--sha512" or a:sub(1, 9) == "--sha512=" then
+            local v = split_eq(a, "--sha512=") or need_val("--sha512")
+            if not is_hex(v, 128) then die(2, "--sha512 requires 128 hex chars") end
+            opts.sha512 = v:lower()
+        elseif a == "--cpus" or a:sub(1, 7) == "--cpus=" then
+            local v = split_eq(a, "--cpus=") or need_val("--cpus")
+            local n = tonumber(v)
+            if not n or n < 1 or math.floor(n) ~= n then die(2, "--cpus must be a positive integer") end
+            opts.cpus = n
+            opts.explicit_cpus = n
+            opts.explicit_creation = true
+        elseif a == "--mem" or a:sub(1, 6) == "--mem=" then
+            local v = split_eq(a, "--mem=") or need_val("--mem")
+            local mb = parse_mem_mb(v)
+            if not mb then die(2, "--mem must be an integer >= 64 (or <N>G)") end
+            opts.mem_mb = mb
+            opts.explicit_mem_mb = mb
+            opts.explicit_creation = true
+        elseif a == "--disk" or a:sub(1, 7) == "--disk=" then
+            local v = split_eq(a, "--disk=") or need_val("--disk")
+            local ok, err = vm.validate_disk_size(v)
+            if not ok then die(2, err) end
+            opts.disk_size = v
+            opts.explicit_disk = v
+            opts.explicit_creation = true
+        elseif a == "--user" or a:sub(1, 7) == "--user=" then
+            opts.user = split_eq(a, "--user=") or need_val("--user")
+            opts.explicit_user = opts.user
+            opts.explicit_creation = true
+        elseif a == "--machine" or a:sub(1, 10) == "--machine=" then
+            local v = split_eq(a, "--machine=") or need_val("--machine")
+            if v ~= "q35" and v ~= "microvm" then die(2, "--machine must be q35 or microvm") end
+            opts.machine = v
+            opts.explicit_machine = v
+            opts.explicit_creation = true
+        elseif a == "--uefi" then
+            if opts.firmware == "bios-fast" then die(2, "--uefi and --bios cannot be combined") end
+            opts.firmware = "uefi"
+            opts.explicit_firmware = "uefi"
+            opts.explicit_creation = true
+        elseif a == "--bios" then
+            if opts.firmware == "uefi" then die(2, "--uefi and --bios cannot be combined") end
+            opts.firmware = "bios-fast"
+            opts.explicit_firmware = "bios-fast"
+            opts.explicit_creation = true
+        elseif a == "--kernel" or a:sub(1, 9) == "--kernel=" then
+            opts.kernel = split_eq(a, "--kernel=") or need_val("--kernel")
+            opts.explicit_kernel = opts.kernel
+            opts.explicit_creation = true
+        elseif a == "--initrd" or a:sub(1, 9) == "--initrd=" then
+            opts.initrd = split_eq(a, "--initrd=") or need_val("--initrd")
+            opts.explicit_initrd = opts.initrd
+            opts.explicit_creation = true
+        elseif a == "--append" or a:sub(1, 9) == "--append=" then
+            opts.append = split_eq(a, "--append=") or need_val("--append")
+            opts.explicit_append = opts.append
+            opts.explicit_creation = true
+        elseif a == "--share" or a:sub(1, 8) == "--share=" then
+            opts.share_dir = split_eq(a, "--share=") or need_val("--share")
+            opts.explicit_share_dir = opts.share_dir
+            opts.explicit_creation = true
+        elseif a == "--share-ro" then
+            opts.share_readonly = true
+            opts.explicit_share_readonly = true
+            opts.explicit_creation = true
+        elseif a == "--copy-disk" then
+            opts.copy_disk = true
+            opts.explicit_creation = true
+        elseif a == "--wait" then
+            if opts.explicit_no_wait then die(2, "--wait and --no-wait cannot be combined") end
+            opts.wait = true
+            opts.explicit_wait = true
+        elseif a == "--no-wait" then
+            if opts.explicit_wait then die(2, "--wait and --no-wait cannot be combined") end
+            opts.wait = false
+            opts.explicit_no_wait = true
+        elseif a == "--ssh" then
+            opts.ssh = true
+        elseif a == "--display" or a:sub(1, 10) == "--display=" then
+            local v = split_eq(a, "--display=") or need_val("--display")
+            if v ~= "none" and v ~= "console" and v ~= "egl-headless" and v ~= "gtk" and v ~= "sdl" then
+                die(2, "unsupported display mode: " .. v)
+            end
+            opts.display = v
+        elseif a == "--reseed" then
+            opts.reseed = true
+        elseif a == "--tcg" then
+            opts.allow_tcg = true
+        elseif a == "--notify" then
+            opts.notify = true
+        elseif a == "--timeout" or a:sub(1, 10) == "--timeout=" then
+            local v = split_eq(a, "--timeout=") or need_val("--timeout")
+            local n = tonumber(v)
+            if not n or n < 1 or math.floor(n) ~= n then die(2, "--timeout must be a positive integer") end
+            opts.timeout = n
+        elseif a == "--json" then
+            opts.json = true
+        elseif a:sub(1, 1) == "-" then
+            die(2, "unknown option: " .. a)
+        elseif not name then
+            name = a
+        else
+            die(2, "unexpected positional argument: " .. a)
+        end
+        i = i + 1
+    end
+
+    if not name then
+        die(2, mode .. " requires a VM name")
+    end
+    local ok_n, err_n = vm.validate_name(name)
+    if not ok_n then
+        die(2, err_n)
+    end
+
+    if opts.sha256 and opts.sha512 then
+        die(2, "--sha256 and --sha512 cannot be combined")
+    end
+    if opts.image and opts.url then
+        die(2, "--image and --url cannot be combined")
+    end
+    if opts.ssh and opts.json then
+        die(2, "--ssh cannot be combined with --json")
+    end
+    if opts.ssh and opts.explicit_no_wait then
+        die(2, "--ssh cannot be combined with --no-wait")
+    end
+    if opts.display == "console" and opts.explicit_no_wait then
+        die(2, "--display console cannot be combined with --no-wait")
+    end
+    if opts.display == "console" and opts.ssh then
+        die(2, "--display console cannot be combined with --ssh")
+    end
+    if opts.firmware == "uefi" and opts.machine == "microvm" then
+        die(2, "--uefi cannot be combined with --machine microvm")
+    end
+
+    if mode == "create" then
+        if opts.ssh or opts.explicit_no_wait or opts.explicit_wait or opts.display or opts.reseed or opts.allow_tcg then
+            die(2, "runtime boot flags are not valid for create")
+        end
+    elseif mode == "start" then
+        if opts.explicit_creation then
+            die(2, "creation flags are not valid for start")
+        end
+    end
+
+    return name, opts
+end
+
+local function check_existing_config_match(meta, opts)
+    if opts.explicit_distro and opts.explicit_distro ~= meta.distro then
+        return false
+    end
+    if opts.explicit_cpus and opts.explicit_cpus ~= meta.cpus then
+        return false
+    end
+    if opts.explicit_mem_mb and opts.explicit_mem_mb ~= meta.mem_mb then
+        return false
+    end
+    if opts.explicit_disk and opts.explicit_disk ~= meta.disk_size then
+        return false
+    end
+    if opts.explicit_image and canonicalize_path(opts.explicit_image) ~= meta.source_path then
+        return false
+    end
+    if opts.explicit_url and opts.explicit_url ~= meta.url then
+        return false
+    end
+    if opts.explicit_kernel and canonicalize_path(opts.explicit_kernel) ~= meta.kernel then
+        return false
+    end
+    if opts.explicit_initrd and canonicalize_path(opts.explicit_initrd) ~= meta.initrd then
+        return false
+    end
+    if opts.explicit_append and opts.explicit_append ~= meta.append then
+        return false
+    end
+    if opts.explicit_machine and opts.explicit_machine ~= meta.machine then
+        return false
+    end
+    if opts.explicit_firmware and opts.explicit_firmware ~= meta.firmware then
+        return false
+    end
+    if opts.explicit_user and opts.explicit_user ~= meta.user then
+        return false
+    end
+    if opts.explicit_share_dir and canonicalize_path(opts.explicit_share_dir) ~= meta.share_dir then
+        return false
+    end
+    if opts.explicit_share_readonly and not meta.share_readonly then
+        return false
+    end
+    return true
+end
+
+local function strip_ssh_flag(argv)
+    local out = {}
+    for i = 1, #argv do
+        if argv[i] ~= "--ssh" then
+            out[#out + 1] = argv[i]
+        end
+    end
+    return out
+end
+
+local function open_ssh_window(name)
+    local ok_n, err_n = vm.validate_name(name)
+    if not ok_n then
+        die(2, err_n)
+    end
+    local ip = assert(vm.instance_paths(PATHS, name))
+    local meta = read_meta(ip)
+    if not meta then
+        die(1, "vm not found: " .. name)
+    end
+    local q = fs.shell_quote
+    local inner_cmd
+    if is_vm_alive(name, ip) then
+        inner_cmd = q(SELF_PATH) .. " ssh " .. q(name)
+    else
+        inner_cmd = q(SELF_PATH) .. " start " .. q(name) .. " --ssh --notify"
+    end
+    return launch_foot_window("kaze-vm-ssh", "VM: " .. name, wrap_window_cmd(inner_cmd))
+end
+
+local function open_up_window(rest)
+    local distro_hint = nil
+    local i = 1
+    while i <= #rest do
+        local a = rest[i]
+        if a == "-h" or a == "--help" then
+            usage(io.stdout)
+            os.exit(0)
+        elseif a == "--distro" then
+            i = i + 1
+            distro_hint = rest[i]
+        elseif a:sub(1, 9) == "--distro=" then
+            distro_hint = a:sub(10)
+        elseif a == "--image" or a == "--url" or a == "--sha256" or a == "--sha512"
+            or a == "--cpus" or a == "--mem" or a == "--disk" or a == "--user"
+            or a == "--machine" or a == "--kernel" or a == "--initrd" or a == "--append"
+            or a == "--share" or a == "--display" or a == "--timeout" then
+            i = i + 1
+        end
+        i = i + 1
+    end
+
+    local resolved_rest = {}
+    local replaced_auto = false
+    for j = 1, #rest do
+        local a = rest[j]
+        if not replaced_auto and a == "auto" then
+            local prev = rest[j - 1]
+            local is_flag_val = prev == "--distro" or prev == "--image" or prev == "--url"
+                or prev == "--sha256" or prev == "--sha512" or prev == "--cpus"
+                or prev == "--mem" or prev == "--disk" or prev == "--user"
+                or prev == "--machine" or prev == "--kernel" or prev == "--initrd"
+                or prev == "--append" or prev == "--share" or prev == "--display"
+                or prev == "--timeout"
+            if not is_flag_val then
+                resolved_rest[#resolved_rest + 1] = pick_auto_vm_name(distro_hint or "alpine")
+                replaced_auto = true
+            else
+                resolved_rest[#resolved_rest + 1] = a
+            end
+        else
+            resolved_rest[#resolved_rest + 1] = a
+        end
+    end
+
+    local name, opts = parse_vm_options(resolved_rest, "up")
+    if opts.json or opts.explicit_no_wait or opts.display == "console" then
+        die(2, "up-window cannot be combined with --json, --no-wait, or --display console")
+    end
+
+    local q = fs.shell_quote
+    local parts = { q(SELF_PATH), "up" }
+    local has_ssh = false
+    local has_notify = false
+    for j = 1, #resolved_rest do
+        local a = resolved_rest[j]
+        if a == "--ssh" then
+            has_ssh = true
+        elseif a == "--notify" then
+            has_notify = true
+        end
+        parts[#parts + 1] = q(a)
+    end
+    if not has_ssh then
+        parts[#parts + 1] = "--ssh"
+    end
+    if not has_notify then
+        parts[#parts + 1] = "--notify"
+    end
+    return launch_foot_window("kaze-vm-ssh", "VM: " .. name, wrap_window_cmd(table.concat(parts, " ")))
+end
+
+local function open_doctor_window()
+    local q = fs.shell_quote
+    local script = q(SELF_PATH) .. " doctor; printf '\\nPress Enter to close...\\n'; read -r _"
+    return launch_foot_window("kaze-vm-tui", "VM Doctor", script)
+end
+
+local function cmd_menu(overrides)
+    local vms = list_vms()
+    local labels = {}
+    local by_label = {}
+    for i = 1, #vms do
+        local v = vms[i]
+        if v.state == "running" then
+            local lbl = string.format("[running] %s (%s, ssh:%s) - stop", v.name, tostring(v.distro or "custom"), tostring(v.ssh_port or "-"))
+            labels[#labels + 1] = lbl
+            by_label[lbl] = { kind = "stop", name = v.name }
+            local ssh_lbl = string.format("ssh: %s (%s, port %s)", v.name, tostring(v.distro or "custom"), tostring(v.ssh_port or "-"))
+            labels[#labels + 1] = ssh_lbl
+            by_label[ssh_lbl] = { kind = "ssh_window", name = v.name }
+        else
+            local lbl = string.format("[stopped] %s (%s) - start", v.name, tostring(v.distro or "custom"))
+            labels[#labels + 1] = lbl
+            by_label[lbl] = { kind = "start", name = v.name }
+            local ssh_lbl = string.format("ssh: %s (%s, start + ssh)", v.name, tostring(v.distro or "custom"))
+            labels[#labels + 1] = ssh_lbl
+            by_label[ssh_lbl] = { kind = "ssh_window", name = v.name }
+            local rm_lbl = string.format("rm: %s (%s)", v.name, tostring(v.distro or "custom"))
+            labels[#labels + 1] = rm_lbl
+            by_label[rm_lbl] = { kind = "rm", name = v.name }
+        end
+    end
+    local ids = vm.distro_ids(overrides) or {}
+    local catalog = vm.distros(overrides) or {}
+    for i = 1, #ids do
+        local id = ids[i]
+        if id ~= "custom" and catalog[id] then
+            local lbl = string.format("new: %s (%s)", id, catalog[id].label or id)
+            labels[#labels + 1] = lbl
+            by_label[lbl] = { kind = "new", distro = id }
+            local launch_lbl = string.format("launch: %s (terminal + ssh)", id)
+            labels[#labels + 1] = launch_lbl
+            by_label[launch_lbl] = { kind = "launch_window", distro = id }
+        end
+    end
+    if fs.command_exists("kaze-shell") then
+        local hub_lbl = "hub: Virtual Machines (kaze-shell)"
+        labels[#labels + 1] = hub_lbl
+        by_label[hub_lbl] = { kind = "hub" }
+    end
+
+    local choice, dmenu_err = popups.run_dmenu(labels, { prompt = "VM > " })
+    if choice == nil then
+        die(1, dmenu_err or "dmenu failed")
+    end
+    if choice == "" then
+        return 0
+    end
+    local act = by_label[choice]
+    if not act then
+        die(1, "unrecognized menu selection")
+    end
+    if act.kind == "stop" then
+        local ip = vm.instance_paths(PATHS, act.name)
+        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", { "stop", act.name, "--notify" }, false)
+        if rc == nil then
+            return stop_vm_locked(act.name, { timeout = 20, notify = true })
+        end
+        return rc
+    elseif act.kind == "start" then
+        local ip = vm.instance_paths(PATHS, act.name)
+        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", { "start", act.name, "--notify" }, false)
+        if rc == nil then
+            start_vm_locked(act.name, { wait = true, notify = true })
+            return 0
+        end
+        return rc
+    elseif act.kind == "rm" then
+        local ip = vm.instance_paths(PATHS, act.name)
+        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", { "rm", act.name, "--notify" }, false)
+        if rc == nil then
+            return rm_vm_locked(act.name, { notify = true })
+        end
+        return rc
+    elseif act.kind == "ssh_window" then
+        return open_ssh_window(act.name)
+    elseif act.kind == "launch_window" then
+        return open_up_window({ "auto", "--distro", act.distro })
+    elseif act.kind == "hub" then
+        run_cmd_status("kaze-shell msg panel-open vm >/dev/null 2>&1 || true")
+        return 0
+    else
+        local candidate = pick_auto_vm_name(act.distro)
+        local ip = vm.instance_paths(PATHS, candidate)
+        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", { "up", candidate, "--distro", act.distro, "--notify" }, false)
+        if rc == nil then
+            provision_vm(candidate, { distro = act.distro }, overrides)
+            start_vm_locked(candidate, { wait = true, notify = true })
+            return 0
+        end
+        return rc
+    end
+end
+
+local function main()
+    if not arg or #arg == 0 then
+        usage(io.stdout)
+        os.exit(0)
+    end
+
+    local cmd = arg[1]
+    local rest = {}
+    for i = 2, #arg do
+        rest[#rest + 1] = arg[i]
+    end
+
+    if cmd == "-h" or cmd == "--help" then
+        usage(io.stdout)
+        os.exit(0)
+    elseif cmd == "--menu" then
+        local overrides = load_distro_overrides()
+        os.exit(cmd_menu(overrides))
+    elseif cmd == "list" then
+        os.exit(cmd_list(rest))
+    elseif cmd == "images" then
+        local overrides = load_distro_overrides()
+        os.exit(cmd_images(rest, overrides))
+    elseif cmd == "doctor" then
+        os.exit(cmd_doctor(rest))
+    elseif cmd == "doctor-window" then
+        if rest[1] == "-h" or rest[1] == "--help" then
+            usage(io.stdout)
+            os.exit(0)
+        elseif #rest > 0 then
+            die(2, "unexpected argument for doctor-window: " .. rest[1])
+        end
+        os.exit(open_doctor_window())
+    elseif cmd == "ssh-window" then
+        local target_name = nil
+        for i = 1, #rest do
+            local a = rest[i]
+            if a == "-h" or a == "--help" then
+                usage(io.stdout)
+                os.exit(0)
+            elseif a:sub(1, 1) == "-" then
+                die(2, "unknown option for ssh-window: " .. a)
+            elseif not target_name then
+                target_name = a
+            else
+                die(2, "unexpected argument for ssh-window: " .. a)
+            end
+        end
+        if not target_name then
+            die(2, "ssh-window requires a VM name")
+        end
+        os.exit(open_ssh_window(target_name))
+    elseif cmd == "up-window" then
+        os.exit(open_up_window(rest))
+    elseif cmd == "_fetch-image" then
+        local overrides = load_distro_overrides()
+        local fopts = {}
+        local i = 1
+        while i <= #rest do
+            local a = rest[i]
+            if a == "--distro" then
+                i = i + 1; fopts.distro = rest[i]
+            elseif a == "--image" then
+                i = i + 1; fopts.image = rest[i]
+            elseif a == "--url" then
+                i = i + 1; fopts.url = rest[i]
+            elseif a == "--sha256" then
+                i = i + 1; fopts.sha256 = rest[i]
+            elseif a == "--sha512" then
+                i = i + 1; fopts.sha512 = rest[i]
+            end
+            i = i + 1
+        end
+        local req = resolve_image_request(fopts, overrides)
+        if not req.diskless then
+            fetch_image_under_lock(req)
+        end
+        os.exit(0)
+    elseif cmd == "_alloc-port" then
+        local name = rest[1]
+        local persist = rest[2] == "1"
+        local port = allocate_port_locked(name)
+        if persist and name and vm.validate_name(name) then
+            local ip = vm.instance_paths(PATHS, name)
+            local meta = ip and read_meta(ip) or nil
+            if meta then
+                meta.ssh_port = port
+                write_meta(ip, meta)
+            end
+        end
+        io.stdout:write(tostring(port) .. "\n")
+        os.exit(0)
+    elseif cmd == "_ensure-ssh-key" then
+        ensure_ssh_keypair_unlocked()
+        os.exit(0)
+    elseif cmd == "_images-rm" then
+        local key = rest[1]
+        local force = rest[2] == "1"
+        remove_image_locked(key, force)
+        os.exit(0)
+    elseif cmd == "create" then
+        local name, opts = parse_vm_options(rest, "create")
+        local overrides = load_distro_overrides()
+        local ip = assert(vm.instance_paths(PATHS, name))
+        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", arg, false)
+        if rc ~= nil then
+            if rc == 75 then
+                die(75, "lock timeout on " .. ip.lock)
+            end
+            os.exit(rc)
+        end
+        local _, meta = provision_vm(name, opts, overrides)
+        if opts.notify then
+            send_desktop_notify("VM Created", string.format("%s (%s) ssh:%d", name, tostring(meta.distro or "custom"), meta.ssh_port))
+        end
+        if opts.json then
+            io.stdout:write(json.encode(instance_summary(name, ip, meta)) .. "\n")
+        else
+            io.stdout:write(string.format("created %s (distro %s, ssh port %d)\n", name, meta.distro, meta.ssh_port))
+        end
+        os.exit(0)
+    elseif cmd == "start" then
+        local name, opts = parse_vm_options(rest, "start")
+        local ip = assert(vm.instance_paths(PATHS, name))
+        local locked_argv = opts.ssh and strip_ssh_flag(arg) or arg
+        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", locked_argv, false)
+        if rc ~= nil then
+            if rc == 75 then
+                die(75, "lock timeout on " .. ip.lock)
+            end
+            if rc ~= 0 then
+                os.exit(rc)
+            end
+            if opts.ssh then
+                os.exit(exec_ssh_cmd(name, nil, false))
+            end
+            os.exit(0)
+        end
+        start_vm_locked(name, opts)
+        if opts.ssh then
+            os.exit(exec_ssh_cmd(name, nil, false))
+        end
+        os.exit(0)
+    elseif cmd == "up" then
+        local name, opts = parse_vm_options(rest, "up")
+        local overrides = load_distro_overrides()
+        local ip = assert(vm.instance_paths(PATHS, name))
+        local locked_argv = opts.ssh and strip_ssh_flag(arg) or arg
+        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", locked_argv, false)
+        if rc ~= nil then
+            if rc == 75 then
+                die(75, "lock timeout on " .. ip.lock)
+            end
+            if rc ~= 0 then
+                os.exit(rc)
+            end
+            if opts.ssh then
+                os.exit(exec_ssh_cmd(name, nil, false))
+            end
+            os.exit(0)
+        end
+        local existing_meta = read_meta(ip)
+        if existing_meta then
+            if not check_existing_config_match(existing_meta, opts) then
+                die(2, "vm already exists with different config; rm first or omit creation flags")
+            end
+            opts.quiet_if_running = opts.ssh == true
+            start_vm_locked(name, opts)
+        else
+            provision_vm(name, opts, overrides)
+            opts.quiet_if_running = opts.ssh == true
+            start_vm_locked(name, opts)
+        end
+        if opts.ssh then
+            os.exit(exec_ssh_cmd(name, nil, false))
+        end
+        os.exit(0)
+    elseif cmd == "ssh" then
+        local name = nil
+        local cmd_args = {}
+        local after_sep = false
+        for i = 1, #rest do
+            local a = rest[i]
+            if after_sep then
+                cmd_args[#cmd_args + 1] = a
+            elseif a == "--" then
+                after_sep = true
+            elseif not name and (a == "-h" or a == "--help") then
+                usage(io.stdout)
+                os.exit(0)
+            elseif not name and a:sub(1, 1) == "-" then
+                die(2, "unknown option for ssh: " .. a)
+            elseif not name then
+                name = a
+            else
+                cmd_args[#cmd_args + 1] = a
+            end
+        end
+        if not name then
+            die(2, "ssh requires a VM name")
+        end
+        os.exit(exec_ssh_cmd(name, cmd_args, false))
+    elseif cmd == "exec" then
+        local name = nil
+        local cmd_args = {}
+        local after_sep = false
+        for i = 1, #rest do
+            local a = rest[i]
+            if after_sep then
+                cmd_args[#cmd_args + 1] = a
+            elseif a == "--" then
+                after_sep = true
+            elseif not name and (a == "-h" or a == "--help") then
+                usage(io.stdout)
+                os.exit(0)
+            elseif not name and a:sub(1, 1) == "-" then
+                die(2, "unknown option for exec: " .. a)
+            elseif not name then
+                name = a
+            else
+                cmd_args[#cmd_args + 1] = a
+            end
+        end
+        if not name then
+            die(2, "exec requires a VM name")
+        end
+        if #cmd_args == 0 then
+            die(2, "exec requires a command after --")
+        end
+        os.exit(exec_ssh_cmd(name, cmd_args, true))
+    elseif cmd == "stop" then
+        local name = nil
+        local stop_opts = { timeout = 20, force = false, json = false }
+        local i = 1
+        while i <= #rest do
+            local a = rest[i]
+            if a == "-h" or a == "--help" then
+                usage(io.stdout)
+                os.exit(0)
+            elseif a == "--force" then
+                stop_opts.force = true
+            elseif a == "--notify" then
+                stop_opts.notify = true
+            elseif a == "--json" then
+                stop_opts.json = true
+            elseif a == "--timeout" or a:sub(1, 10) == "--timeout=" then
+                local v
+                if a:sub(1, 10) == "--timeout=" then
+                    v = a:sub(11)
+                else
+                    i = i + 1
+                    v = rest[i]
+                end
+                local n = tonumber(v)
+                if not n or n < 1 or math.floor(n) ~= n then
+                    die(2, "--timeout must be a positive integer")
+                end
+                stop_opts.timeout = n
+            elseif a:sub(1, 1) == "-" then
+                die(2, "unknown option for stop: " .. a)
+            elseif not name then
+                name = a
+            else
+                die(2, "unexpected argument for stop: " .. a)
+            end
+            i = i + 1
+        end
+        if not name then
+            die(2, "stop requires a VM name")
+        end
+        local ip, ip_err = vm.instance_paths(PATHS, name)
+        if not ip then die(2, ip_err) end
+        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", arg, false)
+        if rc ~= nil then
+            if rc == 75 then
+                die(75, "lock timeout on " .. ip.lock)
+            end
+            os.exit(rc)
+        end
+        os.exit(stop_vm_locked(name, stop_opts))
+    elseif cmd == "rm" then
+        local name = nil
+        local rm_opts = { force = false, json = false }
+        for i = 1, #rest do
+            local a = rest[i]
+            if a == "-h" or a == "--help" then
+                usage(io.stdout)
+                os.exit(0)
+            elseif a == "--force" then
+                rm_opts.force = true
+            elseif a == "--notify" then
+                rm_opts.notify = true
+            elseif a == "--json" then
+                rm_opts.json = true
+            elseif a:sub(1, 1) == "-" then
+                die(2, "unknown option for rm: " .. a)
+            elseif not name then
+                name = a
+            else
+                die(2, "unexpected argument for rm: " .. a)
+            end
+        end
+        if not name then
+            die(2, "rm requires a VM name")
+        end
+        local ip, ip_err = vm.instance_paths(PATHS, name)
+        if not ip then die(2, ip_err) end
+        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", arg, false)
+        if rc ~= nil then
+            if rc == 75 then
+                die(75, "lock timeout on " .. ip.lock)
+            end
+            os.exit(rc)
+        end
+        os.exit(rm_vm_locked(name, rm_opts))
+    else
+        die(2, "unknown command: " .. cmd)
+    end
+end
+
+main()

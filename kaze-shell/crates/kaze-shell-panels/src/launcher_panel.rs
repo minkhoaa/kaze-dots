@@ -124,6 +124,8 @@ impl LauncherPanel {
             "Panels"
         } else if trimmed.starts_with("/session") {
             "Session"
+        } else if trimmed.starts_with("/vm") {
+            "VMs"
         } else if trimmed == "/" || trimmed.starts_with('/') {
             "Providers"
         } else {

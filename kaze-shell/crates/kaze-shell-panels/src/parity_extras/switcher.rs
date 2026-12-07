@@ -26,6 +26,7 @@ pub struct SwitcherState<'a> {
     pub mode: SwitcherMode,
     pub items: &'a [SwitcherItem<'a>],
     pub selected: usize,
+    pub selection_glide: Option<f32>,
     pub grid_first_row: usize,
     pub show_count: bool,
     pub show_caption: bool,
@@ -40,6 +41,7 @@ impl Default for SwitcherState<'_> {
             mode: SwitcherMode::Carousel,
             items: &[],
             selected: 0,
+            selection_glide: None,
             grid_first_row: 0,
             show_count: true,
             show_caption: true,
@@ -448,21 +450,36 @@ pub fn render_switcher_parity(
             layout
                 .cards
                 .sort_by_key(|card| std::cmp::Reverse(card.depth));
+            let strip_glide_dx = state
+                .selection_glide
+                .filter(|_| state.items.len() > 1 && state.mode != SwitcherMode::Grid)
+                .map_or(0.0, |glide| {
+                    let n = state.items.len() as f32;
+                    let mut diff = selected as f32 - glide;
+                    if diff > n * 0.5 {
+                        diff -= n;
+                    } else if diff < -n * 0.5 {
+                        diff += n;
+                    }
+                    diff.clamp(-1.5, 1.5) * 22.0 * layout.px
+                });
             let paint = |canvas: &mut ControlCanvas<'_>| {
-                for card in layout.cards {
-                    paint_switcher_card(
-                        canvas,
-                        draw,
-                        state.mode,
-                        Card {
-                            bounds: translate(card.bounds, host),
-                            ..card
-                        },
-                        &state.items[card.index],
-                    );
-                }
+                canvas.translated(strip_glide_dx, 0.0, |canvas| {
+                    for card in layout.cards {
+                        paint_switcher_card(
+                            canvas,
+                            draw,
+                            state.mode,
+                            Card {
+                                bounds: translate(card.bounds, host),
+                                ..card
+                            },
+                            &state.items[card.index],
+                        );
+                    }
+                });
             };
-            if state.mode == SwitcherMode::Grid {
+            if state.mode == SwitcherMode::Grid || strip_glide_dx.abs() > 0.05 {
                 canvas.clipped(translate(layout.strip, host), 0.0, paint);
             } else {
                 paint(canvas);

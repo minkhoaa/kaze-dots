@@ -103,3 +103,12 @@ kaze-shell-bar = { path = "crates/kaze-shell-bar" }
 kaze-shell-panels = { path = "crates/kaze-shell-panels" }
 kaze-shell-session = { path = "crates/kaze-shell-session" }
 kaze-shell-wayland = { path = "crates/kaze-shell-wayland" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.kaze-render]
+opt-level = 3

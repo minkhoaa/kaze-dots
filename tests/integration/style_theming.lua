@@ -416,7 +416,10 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       end
 
       assert_eq(sb:run("bin/kaze-style", { "dynamic-island", "--no-reload" }).code, 0)
-      local broken = assert(read_file(sb:config_toml_path()))
+      local cfg_txt = assert(read_file(sb:config_toml_path()))
+      assert_contains(cfg_txt, "[widget.vm]")
+      assert_contains(cfg_txt, 'left = "panel-toggle vm"')
+      local broken = cfg_txt
         :gsub("%[widget%.mirror%][^\n]*\n.-\n\n", "")
       write_file(sb:config_toml_path(), broken)
       local drifted = sb:run("bin/kaze-doctor", { "--diff", "--template", tpl })

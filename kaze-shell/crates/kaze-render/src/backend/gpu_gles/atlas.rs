@@ -10,7 +10,7 @@ use super::loader::{
 };
 
 pub const ALPHA_ATLAS_SIZE: u32 = 1024;
-pub const MAX_RGBA_CACHE_BYTES: usize = 18 * 1024 * 1024;
+pub const MAX_RGBA_CACHE_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AtlasStats {
@@ -154,7 +154,7 @@ pub fn texture_fingerprint(texture: &Texture) -> u64 {
     };
     mix(&mut hash, u64::from(texture.width));
     mix(&mut hash, u64::from(texture.height));
-    let pixels = &texture.pixels;
+    let pixels = texture.pixels.as_slice();
     let len = pixels.len();
     mix(&mut hash, len as u64);
     if len == 0 {
@@ -470,6 +470,38 @@ impl GpuResourceCache {
             rgba_bytes: self.rgba_bytes,
             alpha_resets: self.alpha_resets,
         }
+    }
+
+    pub fn has_large_rgba(&self, min_bytes: usize) -> bool {
+        self.rgba_entries
+            .values()
+            .any(|entry| entry.bytes >= min_bytes)
+    }
+
+    pub fn trim_large_rgba(&mut self, gl: &GlesApi, min_bytes: usize) -> usize {
+        if !self.has_large_rgba(min_bytes) {
+            return 0;
+        }
+        let keys: Vec<u64> = self
+            .rgba_entries
+            .iter()
+            .filter(|(_, entry)| entry.bytes >= min_bytes)
+            .map(|(&k, _)| k)
+            .collect();
+        let mut freed = 0usize;
+        for key in keys {
+            if let Some(entry) = self.rgba_entries.remove(&key) {
+                self.rgba_bytes = self.rgba_bytes.saturating_sub(entry.bytes);
+                freed = freed.saturating_add(entry.bytes);
+                if entry.tex != 0 {
+                    unsafe {
+                        (gl.delete_textures)(1, &entry.tex);
+                    }
+                }
+            }
+        }
+        self.rgba_entries.shrink_to_fit();
+        freed
     }
 
     pub fn destroy(&mut self, gl: &GlesApi) {

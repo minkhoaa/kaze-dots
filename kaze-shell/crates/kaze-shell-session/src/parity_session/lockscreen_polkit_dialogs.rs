@@ -1017,7 +1017,6 @@ pub enum DialogParity<'a> {
     },
     SetupWizard {
         wallpaper: &'a str,
-        telemetry: bool,
         theme: &'a str,
         use_wallpaper_colors: bool,
         selected_palette: &'a str,
@@ -1114,7 +1113,6 @@ pub fn render_dialog_parity(state: &DialogParity<'_>, palette: &Palette) -> Surf
             } => glyph_picker(canvas, content, glyphs, query, *selected, *scroll),
             DialogParity::SetupWizard {
                 wallpaper,
-                telemetry,
                 theme,
                 use_wallpaper_colors,
                 selected_palette,
@@ -1123,7 +1121,6 @@ pub fn render_dialog_parity(state: &DialogParity<'_>, palette: &Palette) -> Surf
                 content,
                 SetupStep::Welcome,
                 wallpaper,
-                *telemetry,
                 theme,
                 *use_wallpaper_colors,
                 selected_palette,
@@ -2455,7 +2452,6 @@ fn glyph_picker(
 #[derive(Clone, Debug)]
 pub struct SetupWizardParity<'a> {
     pub wallpaper: &'a str,
-    pub telemetry: bool,
     pub theme: &'a str,
     pub use_wallpaper_colors: bool,
     pub selected_palette: &'a str,
@@ -2471,7 +2467,6 @@ impl Default for SetupWizardParity<'_> {
     fn default() -> Self {
         Self {
             wallpaper: "",
-            telemetry: false,
             theme: "dark",
             use_wallpaper_colors: false,
             selected_palette: "Kanagawa",
@@ -2507,7 +2502,6 @@ pub fn render_setup_wizard_parity(state: &SetupWizardParity<'_>, palette: &Palet
             content,
             state.step,
             state.wallpaper,
-            state.telemetry,
             state.theme,
             state.use_wallpaper_colors,
             state.selected_palette,
@@ -2614,7 +2608,6 @@ fn setup_wizard_with_palette(
     area: Rect,
     step: SetupStep,
     wallpaper: &str,
-    telemetry: bool,
     theme: &str,
     wallpaper_colors: bool,
     selected_palette: &str,
@@ -2633,10 +2626,7 @@ fn setup_wizard_with_palette(
             "Choose your wallpaper, theme mode, and palette.",
         ),
         SetupStep::Bar => ("Panel & Bar", "Review your panel and theme selections."),
-        SetupStep::Plugins => (
-            "Plugins & Telemetry",
-            "Configure optional telemetry and extensions.",
-        ),
+        SetupStep::Plugins => ("Extensions", "Manage local extensions in Settings."),
         SetupStep::Complete => ("Setup Complete", "Kaze Shell is ready to use."),
     };
     canvas.glyph(
@@ -2662,14 +2652,12 @@ fn setup_wizard_with_palette(
     )
     .draw(canvas, rect(x + 56.0, y + 26.0, width - 56.0, 24.0));
     let visible_indices: &[usize] = match step {
-        SetupStep::Welcome => &[0, 1, 2, 3, 4],
-        SetupStep::Appearance => &[0, 1, 2, 3],
+        SetupStep::Welcome | SetupStep::Appearance => &[0, 1, 2, 3],
         SetupStep::Bar => &[1, 2],
-        SetupStep::Plugins => &[4],
-        SetupStep::Complete => &[],
+        SetupStep::Plugins | SetupStep::Complete => &[],
     };
     if visible_indices.is_empty() {
-        let card = rect(x, y + 64.0, width, 160.0);
+        let card = rect(x, y + 64.0, width, 136.0);
         frame(canvas, card, 9.0, SurfaceContainer);
         label(
             "Configuration Summary",
@@ -2698,10 +2686,6 @@ fn setup_wizard_with_palette(
             wp_line.to_owned(),
             format!("Theme Mode: {theme}"),
             pal_line.to_owned(),
-            format!(
-                "Telemetry: {}",
-                if telemetry { "Enabled" } else { "Disabled" }
-            ),
         ]
         .into_iter()
         .enumerate()
@@ -2739,7 +2723,6 @@ fn setup_wizard_with_palette(
             "Wallpaper Colors",
             "Generate the palette from your wallpaper",
         ),
-        ("Telemetry", "Share anonymous usage statistics"),
     ];
     let mut row_cursor_y = y + 64.0;
     for &index in visible_indices {
@@ -2872,21 +2855,9 @@ fn setup_wizard_with_palette(
                     );
                 }
             }
-            _ => Toggle::new(
-                ToggleSize::Md,
-                if index == 3 {
-                    wallpaper_colors
-                } else {
-                    telemetry
-                },
-            )
-            .draw(
+            _ => Toggle::new(ToggleSize::Md, wallpaper_colors).draw(
                 canvas,
-                if index == 3 {
-                    "wallpaper-colors"
-                } else {
-                    "telemetry"
-                },
+                "wallpaper-colors",
                 Point {
                     x: right - 40.0,
                     y: row.y + 23.0,

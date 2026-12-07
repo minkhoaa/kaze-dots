@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use crate::backend::paint_scene::{scene_commands_to_paint_scene, with_exact_text};
 use crate::core::styles::{
     ColorF, CornerShape, CornerShapes, FillStyle, Gradient4, ImageFitMode, ImageStyle, Mat3, Radii,
-    RectCutout, RectStyle, RingStyle, SpinnerStyle,
+    RectCutout, RectInsets, RectStyle, RingStyle, SpinnerStyle,
 };
 use crate::core::{Rect, Texture};
 use crate::scene::graph::{
@@ -221,6 +221,14 @@ impl GlesPaintRenderer {
 
     pub fn stats(&self) -> AtlasStats {
         self.cache.stats()
+    }
+
+    pub fn has_idle_trim_work(&self) -> bool {
+        self.cache.has_large_rgba(512 * 1024)
+    }
+
+    pub fn trim_idle_caches(&mut self) -> usize {
+        self.cache.trim_large_rgba(&self.gl, 512 * 1024)
     }
 
     pub fn destroy(&mut self) {
@@ -464,6 +472,72 @@ impl GlesPaintRenderer {
                     self.destroy_offscreen_fbo(fbo, tex);
                     res?;
                 }
+            }
+        }
+        if let Some(mask) = transition.clip_rect {
+            let full_w = viewport_w as f32 / scale;
+            let full_h = viewport_h as f32 / scale;
+            let radii = Radii {
+                tl: transition.clip_radii[0],
+                tr: transition.clip_radii[1],
+                br: transition.clip_radii[2],
+                bl: transition.clip_radii[3],
+            };
+            let insets = RectInsets {
+                left: mask.x.clamp(0.0, full_w),
+                top: mask.y.clamp(0.0, full_h),
+                right: (full_w - mask.right()).clamp(0.0, full_w),
+                bottom: (full_h - mask.bottom()).clamp(0.0, full_h),
+            };
+            unsafe {
+                (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                (self.gl.viewport)(0, 0, viewport_w as GLsizei, viewport_h as GLsizei);
+                (self.gl.disable)(GL_SCISSOR_TEST);
+                (self.gl.enable)(GL_BLEND);
+                (self.gl.blend_func)(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+            }
+            self.draw_rect(
+                Rect::new(0.0, 0.0, full_w, full_h),
+                RectStyle {
+                    fill: FillStyle::Inverted(ColorF::white()),
+                    radii,
+                    insets,
+                    ..RectStyle::default()
+                },
+                Mat3::identity(),
+                1.0,
+                scale,
+                viewport_w,
+                viewport_h,
+            );
+            if let Some(bc) = transition.clip_border_color {
+                if transition.clip_border_width > 0.0
+                    && bc.a > 0.001
+                    && !mask.is_empty()
+                    && opacity > 0.001
+                {
+                    unsafe {
+                        (self.gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    }
+                    self.draw_rect(
+                        mask,
+                        RectStyle {
+                            fill: FillStyle::None,
+                            border_color: bc,
+                            border_width: transition.clip_border_width,
+                            radii,
+                            ..RectStyle::default()
+                        },
+                        Mat3::identity(),
+                        opacity,
+                        scale,
+                        viewport_w,
+                        viewport_h,
+                    );
+                }
+            }
+            unsafe {
+                (self.gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             }
         }
         Ok(())

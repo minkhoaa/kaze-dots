@@ -15,7 +15,6 @@ pub mod plugin_manager;
 pub mod plugin_manifest;
 pub mod plugin_manifest_table;
 pub mod plugin_panel_shell;
-pub mod plugin_recommendations;
 pub mod plugin_registry;
 pub mod plugin_runtime_context;
 pub mod plugin_script_watcher;

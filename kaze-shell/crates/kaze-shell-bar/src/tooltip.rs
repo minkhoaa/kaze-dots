@@ -292,7 +292,7 @@ impl Tooltip {
                 fill: FillStyle::Solid(ColorF::rgba(bg.r, bg.g, bg.b, 0.96 * opacity)),
                 border_color: ColorF::rgba(border.r, border.g, border.b, border.a * opacity),
                 border_width: 1.0,
-                radii: Radii::uniform(8.0),
+                radii: Radii::uniform(10.0),
                 ..RectStyle::default()
             },
             transform: Mat3::identity(),

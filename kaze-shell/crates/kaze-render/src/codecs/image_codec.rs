@@ -3,6 +3,7 @@ use crate::core::Texture;
 use image::{GenericImageView, ImageDecoder, ImageReader};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
+use std::hash::Hash;
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -889,14 +890,81 @@ pub fn load_icon_texture(path: &str, width: u32, height: u32) -> Option<Texture>
     };
     if let Ok(mut cache) = cache.lock() {
         cache.0.insert(key.clone(), texture.clone());
+        cache.1.retain(|entry| entry != &key);
         cache.1.push_back(key);
-        while cache.0.len() > 128 {
-            if let Some(oldest) = cache.1.pop_front() {
-                cache.0.remove(&oldest);
-            }
-        }
+        let (ref mut map, ref mut order) = *cache;
+        trim_lru_map(
+            map,
+            order,
+            ICON_CACHE_MAX_ENTRIES,
+            ICON_CACHE_MAX_BYTES,
+            1,
+            |tex| tex.pixels.len(),
+        );
     }
     Some(texture)
+}
+
+const ICON_CACHE_MAX_ENTRIES: usize = 64;
+const ICON_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const SCALED_CACHE_MAX_ENTRIES: usize = 64;
+const SCALED_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
+const PROCESSED_CACHE_MAX_ENTRIES: usize = 1;
+const PROCESSED_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
+
+fn trim_glibc_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+fn trim_lru_map<K: Eq + Hash, V>(
+    map: &mut HashMap<K, V>,
+    order: &mut VecDeque<K>,
+    max_entries: usize,
+    max_bytes: usize,
+    min_entries: usize,
+    bytes_of: impl Fn(&V) -> usize,
+) {
+    let mut total_bytes: usize = map.values().map(&bytes_of).sum();
+    while map.len() > max_entries || (map.len() > min_entries && total_bytes > max_bytes) {
+        let Some(oldest) = order.pop_front() else {
+            break;
+        };
+        if let Some(removed) = map.remove(&oldest) {
+            total_bytes = total_bytes.saturating_sub(bytes_of(&removed));
+        }
+    }
+}
+
+pub fn trim_image_caches() {
+    if let Some(cache) = PROCESSED_IMAGE_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.0.clear();
+            guard.1.clear();
+            guard.0.shrink_to_fit();
+            guard.1.shrink_to_fit();
+        }
+    }
+    if let Some(cache) = SCALED_IMAGE_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            let (ref mut map, ref mut order) = *guard;
+            trim_lru_map(map, order, 32, 4 * 1024 * 1024, 0, |opt| {
+                opt.as_ref().map_or(0, |t| t.pixels.len())
+            });
+            map.shrink_to_fit();
+            order.shrink_to_fit();
+        }
+    }
+    if let Some(cache) = ICON_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            let (ref mut map, ref mut order) = *guard;
+            trim_lru_map(map, order, 32, 2 * 1024 * 1024, 0, |tex| tex.pixels.len());
+            map.shrink_to_fit();
+            order.shrink_to_fit();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -920,12 +988,18 @@ static PROCESSED_IMAGE_CACHE: OnceLock<ProcessedImageCache> = OnceLock::new();
 
 type AsyncWakeup = Arc<dyn Fn() + Send + Sync>;
 type ProcessImageFn = Box<dyn FnOnce(&Texture) -> Option<Texture> + Send + 'static>;
+type ProcessDynamicImageFn =
+    Box<dyn FnOnce(&image::DynamicImage) -> Option<Texture> + Send + 'static>;
 
 enum AsyncJob {
     Scaled(ScaledCacheKey),
     Processed {
         key: ProcessedCacheKey,
         process: ProcessImageFn,
+    },
+    ProcessedDynamic {
+        key: ProcessedCacheKey,
+        process: ProcessDynamicImageFn,
     },
 }
 
@@ -963,7 +1037,7 @@ pub fn set_async_image_wakeup(wakeup: Option<AsyncWakeup>) {
     }
 }
 
-pub fn decode_image_file_oriented(path: &Path) -> Option<Texture> {
+pub fn decode_dynamic_image_oriented(path: &Path) -> Option<image::DynamicImage> {
     let mut decoder = ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -975,7 +1049,11 @@ pub fn decode_image_file_oriented(path: &Path) -> Option<Texture> {
     if let Some(orientation) = orientation {
         image.apply_orientation(orientation);
     }
-    let rgba = image.into_rgba8();
+    Some(image)
+}
+
+pub fn decode_image_file_oriented(path: &Path) -> Option<Texture> {
+    let rgba = decode_dynamic_image_oriented(path)?.into_rgba8();
     let (w, h) = rgba.dimensions();
     Texture::new(w, h, rgba.into_raw())
 }
@@ -1072,11 +1150,15 @@ fn store_scaled_cache(key: ScaledCacheKey, texture: Option<Texture>) {
         guard.0.insert(key.clone(), texture);
         guard.1.retain(|entry| entry != &key);
         guard.1.push_back(key);
-        while guard.0.len() > 96 {
-            if let Some(oldest) = guard.1.pop_front() {
-                guard.0.remove(&oldest);
-            }
-        }
+        let (ref mut map, ref mut order) = *guard;
+        trim_lru_map(
+            map,
+            order,
+            SCALED_CACHE_MAX_ENTRIES,
+            SCALED_CACHE_MAX_BYTES,
+            1,
+            |opt| opt.as_ref().map_or(0, |t| t.pixels.len()),
+        );
     }
 }
 
@@ -1086,11 +1168,15 @@ fn store_processed_cache(key: ProcessedCacheKey, texture: Option<Texture>) {
         guard.0.insert(key.clone(), texture);
         guard.1.retain(|entry| entry != &key);
         guard.1.push_back(key);
-        while guard.0.len() > 2 {
-            if let Some(oldest) = guard.1.pop_front() {
-                guard.0.remove(&oldest);
-            }
-        }
+        let (ref mut map, ref mut order) = *guard;
+        trim_lru_map(
+            map,
+            order,
+            PROCESSED_CACHE_MAX_ENTRIES,
+            PROCESSED_CACHE_MAX_BYTES,
+            1,
+            |opt| opt.as_ref().map_or(0, |t| t.pixels.len()),
+        );
     }
 }
 
@@ -1144,6 +1230,34 @@ where
     Ok(())
 }
 
+fn enqueue_async_processed_dynamic<F>(key: ProcessedCacheKey, process: F) -> Result<(), F>
+where
+    F: FnOnce(&image::DynamicImage) -> Option<Texture> + Send + 'static,
+{
+    let dec = async_decoder();
+    let Ok(mut guard) = dec.state.lock() else {
+        return Err(process);
+    };
+    if guard.wakeup.is_none() {
+        return Err(process);
+    }
+    if guard.in_flight_processed.insert(key.clone()) {
+        guard.queue.push_back(AsyncJob::ProcessedDynamic {
+            key,
+            process: Box::new(process),
+        });
+        if !guard.worker_running {
+            guard.worker_running = true;
+            let _ = std::thread::Builder::new()
+                .name("kaze-img-dec".to_owned())
+                .spawn(run_async_decode_worker);
+        } else {
+            dec.cv.notify_one();
+        }
+    }
+    Ok(())
+}
+
 fn run_async_decode_worker() {
     let dec = async_decoder();
     loop {
@@ -1162,6 +1276,8 @@ fn run_async_decode_worker() {
                 Some(job) => job,
                 None => {
                     guard.worker_running = false;
+                    drop(guard);
+                    trim_glibc_heap();
                     return;
                 }
             }
@@ -1177,9 +1293,25 @@ fn run_async_decode_worker() {
                 guard.wakeup.clone()
             }
             AsyncJob::Processed { key, process } => {
-                let texture = decode_image_file_oriented(Path::new(&key.0))
-                    .and_then(|source| process(&source));
+                let texture = {
+                    decode_image_file_oriented(Path::new(&key.0))
+                        .and_then(|source| process(&source))
+                };
                 store_processed_cache(key.clone(), texture);
+                trim_glibc_heap();
+                let Ok(mut guard) = dec.state.lock() else {
+                    return;
+                };
+                guard.in_flight_processed.remove(&key);
+                guard.wakeup.clone()
+            }
+            AsyncJob::ProcessedDynamic { key, process } => {
+                let texture = {
+                    decode_dynamic_image_oriented(Path::new(&key.0))
+                        .and_then(|image| process(&image))
+                };
+                store_processed_cache(key.clone(), texture);
+                trim_glibc_heap();
                 let Ok(mut guard) = dec.state.lock() else {
                     return;
                 };
@@ -1282,6 +1414,35 @@ where
     texture
 }
 
+pub fn load_processed_dynamic_image_async<F>(
+    path: &str,
+    tag: u64,
+    width: u32,
+    height: u32,
+    process: F,
+) -> Option<Texture>
+where
+    F: FnOnce(&image::DynamicImage) -> Option<Texture> + Send + 'static,
+{
+    let (modified, len) = file_stat_key(path)?;
+    let key = ProcessedCacheKey(path.to_owned(), modified, len, width, height, tag);
+    let cache = PROCESSED_IMAGE_CACHE.get_or_init(|| Mutex::new((HashMap::new(), VecDeque::new())));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(entry) = guard.0.get(&key).cloned() {
+            guard.1.retain(|item| item != &key);
+            guard.1.push_back(key);
+            return entry;
+        }
+    }
+    let process = match enqueue_async_processed_dynamic(key.clone(), process) {
+        Ok(()) => return None,
+        Err(process) => process,
+    };
+    let texture = decode_dynamic_image_oriented(Path::new(path)).and_then(|image| process(&image));
+    store_processed_cache(key, texture.clone());
+    texture
+}
+
 pub fn load_image_async(path: &str) -> Option<Texture> {
     load_processed_image_async(path, 0, 0, 0, |texture| Some(texture.clone()))
 }
@@ -1290,6 +1451,8 @@ pub fn load_image_async(path: &str) -> Option<Texture> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_ASYNC_LOCK: Mutex<()> = Mutex::new(());
 
     fn crc32_ieee(bytes: &[u8]) -> u32 {
         let mut crc = !0_u32;
@@ -1320,6 +1483,9 @@ mod tests {
 
     #[test]
     fn svgz_and_async_icon_decode_wake_callback() {
+        let _test_guard = TEST_ASYNC_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().expect("tempdir");
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#00ff00\"/></svg>";
         let svgz_path = dir.path().join("icon.svgz");
@@ -1400,5 +1566,46 @@ mod tests {
         assert_eq!(px[1], 0);
         assert_eq!(px[2], 0);
         assert!((126..=129).contains(&px[3]));
+    }
+
+    #[test]
+    fn processed_dynamic_cache_evicts_to_cap_and_trims() {
+        let _test_guard = TEST_ASYNC_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p1 = dir.path().join("one.jpg");
+        let p2 = dir.path().join("two.jpg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([12, 34, 56]))
+            .save(&p1)
+            .expect("save p1");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([78, 90, 12]))
+            .save(&p2)
+            .expect("save p2");
+        set_async_image_wakeup(None);
+        let t1 =
+            load_processed_dynamic_image_async(p1.to_str().expect("p1 str"), 11, 8, 8, |img| {
+                let rgb = img.as_rgb8()?;
+                let px = rgb.get_pixel(0, 0).0;
+                Texture::new(1, 1, vec![px[0], px[1], px[2], 255])
+            })
+            .expect("dynamic sync p1");
+        assert_eq!((t1.width, t1.height, t1.pixels[3]), (1, 1, 255));
+        let _t2 =
+            load_processed_dynamic_image_async(p2.to_str().expect("p2 str"), 12, 8, 8, |img| {
+                let rgb = img.as_rgb8()?;
+                let px = rgb.get_pixel(0, 0).0;
+                Texture::new(1, 1, vec![px[0], px[1], px[2], 255])
+            })
+            .expect("dynamic sync p2");
+        if let Some(cache) = PROCESSED_IMAGE_CACHE.get() {
+            let guard = cache.lock().expect("lock processed");
+            assert!(guard.0.len() <= PROCESSED_CACHE_MAX_ENTRIES);
+        }
+        trim_image_caches();
+        if let Some(cache) = PROCESSED_IMAGE_CACHE.get() {
+            let guard = cache.lock().expect("lock processed after trim");
+            assert_eq!(guard.0.len(), 0);
+        }
     }
 }

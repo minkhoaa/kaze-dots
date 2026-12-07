@@ -193,6 +193,8 @@ pub struct BarSnapshot {
     pub app_icon_paths: BTreeMap<String, String>,
     pub marquee_time_ms: u64,
     pub passive_tray_ids: Vec<String>,
+    pub vm_running_count: u32,
+    pub vm_status_detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -269,8 +269,8 @@ fn strip_pango_style_tokens(raw: &str) -> &str {
 }
 
 const FONT_METRICS_CACHE_CAP: usize = 64;
-const MEASURE_CACHE_CAP: usize = 512;
-const RASTER_CACHE_CAP: usize = 256;
+const MEASURE_CACHE_CAP: usize = 256;
+const RASTER_CACHE_CAP: usize = 128;
 
 struct LruCache<K, V> {
     capacity: usize,
@@ -324,6 +324,17 @@ impl<K: Clone + Eq + Hash, V> LruCache<K, V> {
         }
         self.order.push_back(key.clone());
         self.map.insert(key, value);
+    }
+
+    fn trim_to(&mut self, max_len: usize) {
+        while self.map.len() > max_len {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        self.map.shrink_to_fit();
+        self.order.shrink_to_fit();
     }
 }
 
@@ -422,6 +433,15 @@ impl ExactTextEngine {
             self.raster_cache.len(),
             self.font_metrics.len(),
         )
+    }
+
+    pub fn trim_idle(&mut self) {
+        self.raster_cache.trim_to(48);
+        self.measure_cache.trim_to(128);
+        if self.swash_ops >= 128 {
+            self.swash_cache = SwashCache::new();
+            self.swash_ops = 0;
+        }
     }
 
     fn system_font_sig(&self, family: &str) -> Option<(String, Option<u32>)> {
@@ -712,7 +732,7 @@ impl ExactTextEngine {
         mut visit: impl FnMut(i32, i32, Color),
     ) {
         self.swash_ops = self.swash_ops.wrapping_add(1);
-        if self.swash_ops >= 4096 {
+        if self.swash_ops >= 1024 {
             self.swash_cache = SwashCache::new();
             self.swash_ops = 0;
         }
@@ -1084,7 +1104,10 @@ mod tests {
         for i in 0..80 {
             let _ = engine.measure_font("sans-serif", 10.0 + i as f32 * 0.25, 400, false, 1.0);
         }
-        assert_eq!(engine.cache_lengths(), (512, 256, 64));
+        assert_eq!(
+            engine.cache_lengths(),
+            (MEASURE_CACHE_CAP, RASTER_CACHE_CAP, FONT_METRICS_CACHE_CAP)
+        );
 
         let hot = TextSpec {
             text: "measure-40".to_owned(),
@@ -1109,7 +1132,36 @@ mod tests {
             .order
             .iter()
             .any(|k| k.text == "measure-40"));
-        assert_eq!(engine.cache_lengths().0, 512);
+        assert_eq!(engine.cache_lengths().0, MEASURE_CACHE_CAP);
+    }
+
+    #[test]
+    fn trim_idle_trims_caches_and_preserves_subsequent_rasterization() {
+        let mut engine = ExactTextEngine::new();
+        let white = crate::core::styles::ColorF::white();
+        for i in 0..200 {
+            let spec = TextSpec {
+                text: format!("idle-trim-{i}"),
+                font_size: 12.0,
+                ..TextSpec::default()
+            };
+            let _ = engine.measure_text(&spec);
+            let _ = engine.rasterize_text(&spec, 120.0, 24.0, 0, 0, white);
+        }
+        assert!(engine.cache_lengths().0 > 128);
+        assert!(engine.cache_lengths().1 > 48);
+        engine.trim_idle();
+        assert!(engine.cache_lengths().0 <= 128);
+        assert!(engine.cache_lengths().1 <= 48);
+        let check = TextSpec {
+            text: "AfterTrim".to_owned(),
+            font_size: 12.0,
+            ..TextSpec::default()
+        };
+        let measured = engine.measure_text(&check);
+        assert!(measured.width > 0.0);
+        let raster = engine.rasterize_text(&check, 120.0, 24.0, 0, 0, white);
+        assert!(raster.data.iter().any(|a| *a > 0));
     }
 
     #[test]

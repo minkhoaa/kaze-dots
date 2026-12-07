@@ -5,19 +5,23 @@ use std::sync::{Arc, RwLock};
 pub struct Texture {
     pub width: u32,
     pub height: u32,
-    pub pixels: Arc<[u8]>,
+    pub pixels: Arc<Vec<u8>>,
 }
 
 impl Texture {
-    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
+    pub fn new(width: u32, height: u32, mut pixels: Vec<u8>) -> Option<Self> {
         let expected = usize::try_from(width)
             .ok()?
             .checked_mul(usize::try_from(height).ok()?)?
             .checked_mul(4)?;
-        (pixels.len() == expected).then(|| Self {
+        if pixels.len() != expected {
+            return None;
+        }
+        pixels.shrink_to_fit();
+        Some(Self {
             width,
             height,
-            pixels: pixels.into(),
+            pixels: Arc::new(pixels),
         })
     }
 }

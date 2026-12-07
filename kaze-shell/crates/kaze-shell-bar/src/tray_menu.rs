@@ -156,6 +156,7 @@ pub struct TrayMenu {
     entry_has_children: Vec<bool>,
     rows: Vec<RenderRow>,
     hovered: Option<usize>,
+    hover_pill: Option<(f32, f32, f32)>,
     scroll_offset: f32,
     content_height: f32,
 }
@@ -708,9 +709,15 @@ impl TrayMenu {
             entry_has_children,
             rows,
             hovered,
+            hover_pill: None,
             scroll_offset: clamped_scroll,
             content_height,
         }
+    }
+
+    pub fn with_hover_motion(mut self, pill: Option<(f32, f32, f32)>) -> Self {
+        self.hover_pill = pill;
+        self
     }
 
     pub fn entry_has_children(&self, entry_idx: usize) -> bool {
@@ -724,6 +731,12 @@ impl TrayMenu {
         self.entries
             .get(entry_idx)
             .map(|(rect, _, _)| (rect.y - self.scroll_offset).max(0.0))
+    }
+
+    pub fn entry_visual_band(&self, entry_idx: usize) -> Option<(f32, f32)> {
+        self.entries
+            .get(entry_idx)
+            .map(|(rect, _, _)| (rect.y - self.scroll_offset, rect.height))
     }
 
     pub fn children_at(items: &[TrayMenuItem], entry_idx: usize) -> Option<&[TrayMenuItem]> {
@@ -837,6 +850,27 @@ impl TrayMenu {
             ),
             radius: 10.0,
         });
+        if let Some((pill_y, pill_h, alpha)) = self.hover_pill {
+            let alpha = alpha.clamp(0.0, 1.0);
+            if alpha > 0.005 && pill_h > 1.0 {
+                paint.ops.push(PaintOp::Rect {
+                    rect: RenderRect::new(6.0, pill_y, (w as f32 - 12.0).max(1.0), pill_h),
+                    style: RectStyle {
+                        fill: FillStyle::Solid(ColorF::rgba(
+                            hover_bg.r,
+                            hover_bg.g,
+                            hover_bg.b,
+                            hover_bg.a * alpha,
+                        )),
+                        border_color: ColorF::rgba(primary.r, primary.g, primary.b, 0.22 * alpha),
+                        border_width: 1.0,
+                        radii: Radii::uniform(8.0),
+                        ..RectStyle::default()
+                    },
+                    transform: Mat3::identity(),
+                });
+            }
+        }
         let mut entry_idx = 0_usize;
         for row in &self.rows {
             let y = row.rect.y - self.scroll_offset;
@@ -859,7 +893,7 @@ impl TrayMenu {
             }
             let is_hovered = row.enabled && self.hovered == Some(entry_idx);
             entry_idx += 1;
-            if is_hovered {
+            if is_hovered && self.hover_pill.is_none() {
                 paint.ops.push(PaintOp::Rect {
                     rect: RenderRect::new(row.rect.x, y, row.rect.width, row.rect.height),
                     style: RectStyle {
@@ -1178,5 +1212,40 @@ mod tests {
         );
         let vis_mid = menu_mid.entry_visual_y(18).expect("mid visual y");
         assert!(vis_mid >= 0.0 && vis_mid + 30.0 <= menu_mid.size.1 as f32);
+    }
+
+    #[test]
+    fn gliding_hover_pill_replaces_static_row_highlight_rect() {
+        let items = vec![
+            TrayMenuItem::Entry {
+                id: 1,
+                label: "First".to_owned(),
+                enabled: true,
+                checked: None,
+                children: Vec::new(),
+            },
+            TrayMenuItem::Entry {
+                id: 2,
+                label: "Second".to_owned(),
+                enabled: true,
+                checked: None,
+                children: Vec::new(),
+            },
+        ];
+        let style = test_style();
+        let mut menu = TrayMenu::level_with_interaction(&items, 220, &style, Some(1), 0.0)
+            .with_hover_motion(Some((21.0, 30.0, 0.85)));
+        let scene = menu.scene(&style);
+        let ops = &scene.paint_scene.expect("paint scene").ops;
+        let rect_ops: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                PaintOp::Rect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rect_ops.len(), 2);
+        assert!((rect_ops[1].y - 21.0).abs() < 0.01);
+        assert!((rect_ops[1].height - 30.0).abs() < 0.01);
     }
 }

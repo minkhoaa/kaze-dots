@@ -120,6 +120,7 @@ migrations! {
     18 => migrate_workspaces_monitors, Always, "widget: replace workspaces show_all_outputs with monitors";
     19 => migrate_app_icon_colorization, Always, "icons: split global app icon colorization into component settings";
     20 => migrate_circular_avatar, Always, "shell: move circular_avatar from Control Center to shared avatar settings";
+    21 => migrate_drop_removed_cloud_flags, Always, "shell: drop removed offline_mode, telemetry_enabled, and external_ip_enabled settings";
 }
 
 pub fn config_migrations() -> &'static [ConfigMigration] {
@@ -915,6 +916,19 @@ fn migrate_circular_avatar(root: &mut Table, _: Option<&Table>, report: &mut Rep
     }
 }
 
+fn migrate_drop_removed_cloud_flags(root: &mut Table, _: Option<&Table>, report: &mut Report<'_>) {
+    if root.remove("offline_mode").is_some() {
+        report.change("offline_mode", "removed deprecated offline_mode");
+    }
+    if let Some(shell) = root.get_mut("shell").and_then(Value::as_table_mut) {
+        for key in ["offline_mode", "telemetry_enabled", "external_ip_enabled"] {
+            if shell.remove(key).is_some() {
+                report.change(format!("shell.{key}"), format!("removed deprecated {key}"));
+            }
+        }
+    }
+}
+
 fn stable_issue_hash(version: i32, path: &str) -> u64 {
     const OFFSET: u64 = 14695981039346656037;
     const PRIME: u64 = 1099511628211;
@@ -1023,7 +1037,7 @@ mod tests {
         let mut diag = Diagnostics::default();
         let version = stored_config_version(&sidecar, &mut diag).unwrap_or_default();
         let applied = apply_pending_config_migrations(&mut sidecar, &base, version, &mut diag);
-        assert_eq!(applied, 20);
+        assert_eq!(applied, 21);
         assert_eq!(
             table_at(&sidecar, &["location"]).and_then(|table| table.get("custom_schedule")),
             Some(&Value::Boolean(true))
@@ -1038,6 +1052,28 @@ mod tests {
         apply_pending_config_migrations(&mut sidecar, &base, 16, &mut diag);
         assert!(table_at(&sidecar, &["location"])
             .is_some_and(|table| !table.contains_key("custom_schedule")));
+        Ok(())
+    }
+
+    #[test]
+    fn drops_removed_cloud_flags_on_migration() -> Result<(), toml::de::Error> {
+        let mut root: Table = r#"
+            [shell]
+            offline_mode = true
+            telemetry_enabled = false
+            external_ip_enabled = false
+        "#
+        .parse()?;
+        let mut issues = Vec::new();
+        normalize_legacy_config(&mut root, &mut issues, None);
+        assert_eq!(issues.len(), 3);
+        let shell = table_at(&root, &["shell"]).expect("shell table");
+        assert!(!shell.contains_key("offline_mode"));
+        assert!(!shell.contains_key("telemetry_enabled"));
+        assert!(!shell.contains_key("external_ip_enabled"));
+        issues.clear();
+        normalize_legacy_config(&mut root, &mut issues, None);
+        assert!(issues.is_empty());
         Ok(())
     }
 }

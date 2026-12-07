@@ -229,6 +229,79 @@ fn format_duration_short(d: Duration) -> String {
     }
 }
 
+fn is_bar_dmenu_exec_command(command: &str) -> bool {
+    command.contains("--menu") || command.contains("kaze-record --bar")
+}
+
+fn is_same_bar_dmenu_command(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta == tb {
+        return true;
+    }
+    if ta.contains("kaze-display")
+        && ta.contains("--menu")
+        && tb.contains("kaze-display")
+        && tb.contains("--menu")
+    {
+        return true;
+    }
+    if ta.contains("kaze-record")
+        && (ta.contains("--bar") || ta.contains("--menu"))
+        && tb.contains("kaze-record")
+        && (tb.contains("--bar") || tb.contains("--menu"))
+    {
+        return true;
+    }
+    if ta.contains("kaze-mirror")
+        && ta.contains("--menu")
+        && tb.contains("kaze-mirror")
+        && tb.contains("--menu")
+    {
+        return true;
+    }
+    false
+}
+
+fn bar_exec_matches_dmenu_prompt(command: &str, prompt: Option<&str>) -> bool {
+    let Some(raw_prompt) = prompt else {
+        return false;
+    };
+    let p = raw_prompt.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if command.contains("kaze-record") && p.starts_with("record") {
+        return true;
+    }
+    if command.contains("kaze-display")
+        && (p.starts_with("display")
+            || p.starts_with("layout")
+            || p.starts_with("scale")
+            || p.starts_with("workspace"))
+    {
+        return true;
+    }
+    if command.contains("kaze-mirror") && p.starts_with("mirror") {
+        return true;
+    }
+    if command.contains("kaze-vm") && p.starts_with("vm") {
+        return true;
+    }
+    if command.contains("kaze-style")
+        && (p.starts_with("style") || p.starts_with("theme") || p.starts_with("palette"))
+    {
+        return true;
+    }
+    if command.contains("kaze-keys") && p.starts_with("key") {
+        return true;
+    }
+    if command.contains("kaze-project") && p.starts_with("project") {
+        return true;
+    }
+    false
+}
+
 fn drive_text_input(input: &mut TextInput, event: &InputEvent, now_ms: u64) -> Option<bool> {
     match event {
         InputEvent::TextInput(TextEvent::Preedit(text)) => {
@@ -665,6 +738,11 @@ pub struct ShellGuiState {
     request_shutdown: bool,
     dmenu_active: bool,
     dmenu_finished: Option<Option<String>>,
+    last_bar_exec_anchor: Option<(f32, f32, Instant)>,
+    last_bar_exec_command: Option<(String, Instant)>,
+    active_dmenu_source_command: Option<String>,
+    pending_bar_exec_commands: Vec<String>,
+    suppress_bar_exec_dmenu_until: Option<Instant>,
     polkit_cookie: Option<String>,
     polkit_uids: Vec<u32>,
     pending_volume: Option<u8>,
@@ -697,7 +775,6 @@ pub struct ShellGuiState {
     hot_corner_armed: Option<(HotCornerEdge, Instant)>,
     hot_corner_triggered: Option<HotCornerEdge>,
     setup_wizard: SetupWizard,
-    wizard_telemetry: bool,
     wizard_wallpaper_colors: bool,
     plugin_layer_title: String,
     plugin_layer_tree: Option<UiTreeNode>,
@@ -707,6 +784,7 @@ pub struct ShellGuiState {
     keyboard_layout: String,
     caps_lock: bool,
     tooltip_candidate: Option<(String, Rect, Instant)>,
+    tooltip_hide_deadline: Option<Instant>,
     tooltip_shown: Option<(String, Rect)>,
     tooltip_from_dock: bool,
     cc_scroll: f32,
@@ -854,7 +932,6 @@ pub struct ShellGuiState {
     dock_drag_press: Option<DockDragPress>,
     dock_context_menu: Option<(String, Vec<DockContextMenuEntry>)>,
     tooltip_output: Option<String>,
-    tooltip_fade_until: Option<(String, Rect, Instant)>,
     panel_keyboard_relax_at: Option<(PanelId, Instant)>,
     panel_keyboard_relaxed: bool,
     panel_blur_rect: Option<(i32, i32, i32, i32, f32)>,
@@ -896,7 +973,6 @@ pub struct ShellGuiState {
     cc_screen_time_refresh: bool,
     cc_last_focused_app: Option<(String, String)>,
     modems: Vec<LiveModem>,
-    external_ip: String,
     bluetooth_scan_started_at: Option<Instant>,
     network_scanning: bool,
     network_scan_started_at: Option<Instant>,
@@ -947,6 +1023,17 @@ pub struct ShellGuiState {
     keybinds_items: Vec<(String, String, String)>,
     keybinds_input: TextInput,
     keybinds_scroll: f32,
+    vm_running_count: u32,
+    vm_status_detail: String,
+    vm_hub_tab: extras::VmHubTab,
+    vm_hub_items: Vec<crate::live_features::VmLauncherEntry>,
+    vm_hub_kvm_ready: bool,
+    vm_hub_cli_available: bool,
+    vm_hub_status: String,
+    vm_hub_armed_delete: Option<String>,
+    vm_hub_preset: extras::VmSizePreset,
+    vm_hub_name_input: TextInput,
+    vm_hub_scroll: f32,
     avatar_file_dialog: Option<kaze_shell_session::dialogs::FileDialog>,
     audio_sinks: Vec<LiveAudioDevice>,
     audio_sources: Vec<LiveAudioDevice>,
@@ -1165,6 +1252,11 @@ impl ShellGuiState {
             request_shutdown: false,
             dmenu_active: false,
             dmenu_finished: None,
+            last_bar_exec_anchor: None,
+            last_bar_exec_command: None,
+            active_dmenu_source_command: None,
+            pending_bar_exec_commands: Vec::new(),
+            suppress_bar_exec_dmenu_until: None,
             polkit_cookie: None,
             polkit_uids: Vec::new(),
             pending_volume: None,
@@ -1197,7 +1289,6 @@ impl ShellGuiState {
             hot_corner_armed: None,
             hot_corner_triggered: None,
             setup_wizard: SetupWizard::default(),
-            wizard_telemetry: false,
             wizard_wallpaper_colors: false,
             plugin_layer_title: String::new(),
             plugin_layer_tree: None,
@@ -1207,6 +1298,7 @@ impl ShellGuiState {
             keyboard_layout: String::new(),
             caps_lock: false,
             tooltip_candidate: None,
+            tooltip_hide_deadline: None,
             tooltip_shown: None,
             tooltip_from_dock: false,
             cc_scroll: 0.0,
@@ -1353,7 +1445,6 @@ impl ShellGuiState {
             dock_drag_press: None,
             dock_context_menu: None,
             tooltip_output: None,
-            tooltip_fade_until: None,
             panel_keyboard_relax_at: None,
             panel_keyboard_relaxed: false,
             panel_blur_rect: None,
@@ -1395,7 +1486,6 @@ impl ShellGuiState {
             cc_screen_time_refresh: false,
             cc_last_focused_app: None,
             modems: Vec::new(),
-            external_ip: String::new(),
             bluetooth_scan_started_at: None,
             network_scanning: false,
             network_scan_started_at: None,
@@ -1446,6 +1536,17 @@ impl ShellGuiState {
             keybinds_items: Vec::new(),
             keybinds_input: TextInput::new(""),
             keybinds_scroll: 0.0,
+            vm_running_count: 0,
+            vm_status_detail: String::new(),
+            vm_hub_tab: extras::VmHubTab::Instances,
+            vm_hub_items: Vec::new(),
+            vm_hub_kvm_ready: Path::new("/dev/kvm").exists(),
+            vm_hub_cli_available: false,
+            vm_hub_status: String::new(),
+            vm_hub_armed_delete: None,
+            vm_hub_preset: extras::VmSizePreset::Balanced,
+            vm_hub_name_input: TextInput::new(""),
+            vm_hub_scroll: 0.0,
             avatar_file_dialog: None,
             audio_sinks: Vec::new(),
             audio_sources: Vec::new(),
@@ -1699,6 +1800,7 @@ impl ShellGuiState {
 
     fn mark_tray_dirty(&mut self) {
         self.mark_dirty("kaze-tray-menu");
+        self.mark_dirty("kaze-tray-menu-closing");
         self.mark_dirty("kaze-tray-shield");
         for i in 1..=8 {
             self.mark_dirty(&format!("kaze-tray-submenu-{i}"));
@@ -2776,6 +2878,56 @@ impl ShellGuiState {
         }
     }
 
+    fn populate_vm_hub(&mut self) {
+        self.vm_hub_kvm_ready = Path::new("/dev/kvm").exists();
+        let (cli_ok, items) = crate::live_features::query_kaze_vm_list();
+        self.vm_hub_cli_available = cli_ok;
+        let mut running_names: Vec<String> = items
+            .iter()
+            .filter(|v| v.state == "running")
+            .map(|v| v.name.clone())
+            .collect();
+        running_names.sort();
+        self.vm_running_count = running_names.len() as u32;
+        self.vm_status_detail = running_names.join(",");
+        self.vm_hub_items = items;
+        self.mark_bar_dirty();
+    }
+
+    fn vm_hub_max_scroll(&self) -> f32 {
+        let scale = self.settings.config.accessibility.ui_scale.max(1.0);
+        let px = |n: f32| n * scale;
+        let panel_h = px(580.0).min(640.0);
+        let pad = px(14.0);
+        let gap = px(8.0);
+        let toolbar = px(32.0);
+        let sub_h = px(20.0);
+        let footer_h = px(20.0);
+        let body_top = pad + toolbar + px(4.0) + sub_h + gap;
+        let body_bottom = panel_h - pad - footer_h - px(6.0);
+        match self.vm_hub_tab {
+            extras::VmHubTab::Instances => {
+                let body_h = (body_bottom - body_top).max(1.0);
+                let card_h = px(78.0);
+                let row_gap = px(10.0);
+                let count = self.vm_hub_items.len();
+                let extent = count as f32 * card_h + count.saturating_sub(1) as f32 * row_gap;
+                (extent - body_h).max(0.0)
+            }
+            extras::VmHubTab::Create => {
+                let search_h = px(38.0);
+                let preset_h = px(32.0);
+                let grid_y = body_top + search_h + gap + preset_h + gap;
+                let body_h = (body_bottom - grid_y).max(1.0);
+                let card_h = px(124.0);
+                let col_gap = px(12.0);
+                let rows = extras::DEFAULT_VM_DISTROS.len().div_ceil(2);
+                let extent = rows as f32 * card_h + rows.saturating_sub(1) as f32 * col_gap;
+                (extent - body_h).max(0.0)
+            }
+        }
+    }
+
     fn theme_hub_max_scroll(&self) -> f32 {
         let scale = self.settings.config.accessibility.ui_scale.max(1.0);
         let px = |n: f32| n * scale;
@@ -3308,8 +3460,25 @@ impl ShellGuiState {
         if let Some(selection) = self.dmenu_finished.take() {
             features.finish_dmenu(selection.as_deref());
             self.dmenu_active = false;
+            if selection.is_some() {
+                if let Some((ax, ay, _)) = self.last_bar_exec_anchor {
+                    self.last_bar_exec_anchor = Some((ax, ay, Instant::now()));
+                }
+                if let Some((cmd, _)) = self.last_bar_exec_command.take() {
+                    self.last_bar_exec_command = Some((cmd, Instant::now()));
+                }
+            } else {
+                self.active_dmenu_source_command = None;
+                if self.pending_bar_exec_commands.is_empty() {
+                    self.last_bar_exec_anchor = None;
+                    self.last_bar_exec_command = None;
+                }
+            }
             self.sync_launcher_from_config();
             self.mark_panel_dirty();
+        }
+        for cmd in std::mem::take(&mut self.pending_bar_exec_commands) {
+            let _ = crate::live_features::spawn_detached_shell_command(&cmd);
         }
         if let Some((generated, dark)) = self.pending_theme_templates.take() {
             features.sync_theme(&self.settings.config, self.wallpaper_path.as_deref());
@@ -3653,11 +3822,8 @@ impl ShellGuiState {
 
     fn clear_tooltip(&mut self) {
         self.tooltip_candidate = None;
-        if let Some((text, rect)) = self.tooltip_shown.take() {
-            if self.live_mode {
-                self.tooltip_fade_until =
-                    Some((text, rect, Instant::now() + Duration::from_millis(120)));
-            }
+        self.tooltip_hide_deadline = None;
+        if self.tooltip_shown.take().is_some() {
             self.mark_tooltip_dirty();
         }
     }
@@ -3665,10 +3831,10 @@ impl ShellGuiState {
     fn update_tooltip_candidate(&mut self, target: Option<(String, Rect)>, from_dock: bool) {
         match target {
             Some((text, rect)) if !text.is_empty() => {
-                self.tooltip_fade_until = None;
                 self.tooltip_from_dock = from_dock;
-                if let Some((shown_text, _)) = &self.tooltip_shown {
-                    if shown_text != &text {
+                self.tooltip_hide_deadline = None;
+                if let Some((shown_text, shown_rect)) = &self.tooltip_shown {
+                    if shown_text != &text || *shown_rect != rect {
                         self.tooltip_shown = Some((text.clone(), rect));
                         self.mark_tooltip_dirty();
                     }
@@ -3676,23 +3842,30 @@ impl ShellGuiState {
                 } else if self
                     .tooltip_candidate
                     .as_ref()
-                    .is_none_or(|(cand, _, _)| cand != &text)
+                    .is_none_or(|(cand, cand_rect, _)| cand != &text || *cand_rect != rect)
                 {
                     self.tooltip_candidate =
-                        Some((text, rect, Instant::now() + Duration::from_millis(450)));
+                        Some((text, rect, Instant::now() + Duration::from_millis(180)));
                 }
             }
             _ => {
-                self.clear_tooltip();
+                if self.tooltip_shown.is_some() {
+                    self.tooltip_candidate = None;
+                    if self.tooltip_hide_deadline.is_none() {
+                        self.tooltip_hide_deadline =
+                            Some(Instant::now() + Duration::from_millis(140));
+                    }
+                } else {
+                    self.clear_tooltip();
+                }
             }
         }
     }
 
     fn tick_tooltip(&mut self, now: Instant) -> bool {
-        if let Some((_, _, deadline)) = self.tooltip_fade_until {
-            if now >= deadline {
-                self.tooltip_fade_until = None;
-                self.mark_tooltip_dirty();
+        if let Some(hide_at) = self.tooltip_hide_deadline {
+            if now >= hide_at {
+                self.clear_tooltip();
                 return true;
             }
         }
@@ -3701,7 +3874,7 @@ impl ShellGuiState {
         }
         if let Some((text, rect, deadline)) = &self.tooltip_candidate {
             if now >= *deadline {
-                self.tooltip_fade_until = None;
+                self.tooltip_hide_deadline = None;
                 self.tooltip_shown = Some((text.clone(), *rect));
                 self.mark_tooltip_dirty();
                 return true;
@@ -3834,6 +4007,32 @@ impl ShellGuiState {
         self.sync_panel_lifecycle(prev.as_ref());
     }
 
+    fn open_panel_with_context_and_sync(&mut self, panel: PanelId, context: PanelContext) {
+        let prev = self.panel_manager.active().cloned();
+        self.panel_manager.open_with_context(panel, context);
+        self.sync_panel_lifecycle(prev.as_ref());
+    }
+
+    fn fresh_bar_exec_anchor(&self) -> Option<(f32, f32)> {
+        self.last_bar_exec_anchor
+            .filter(|(_, _, at)| at.elapsed() <= Duration::from_millis(2500))
+            .map(|(x, y, _)| (x, y))
+    }
+
+    fn take_fresh_bar_exec_anchor(&mut self) -> Option<(f32, f32)> {
+        self.last_bar_exec_anchor
+            .take()
+            .filter(|(_, _, at)| at.elapsed() <= Duration::from_millis(2500))
+            .map(|(x, y, _)| (x, y))
+    }
+
+    fn fresh_bar_exec_command(&self) -> Option<String> {
+        self.last_bar_exec_command
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() <= Duration::from_millis(2500))
+            .map(|(cmd, _)| cmd.clone())
+    }
+
     fn sync_panel_lifecycle(&mut self, prev: Option<&PanelId>) {
         let curr = self.panel_manager.active().cloned();
         if prev == curr.as_ref() {
@@ -3861,6 +4060,10 @@ impl ShellGuiState {
             _ => None,
         };
         if prev == Some(&PanelId::Launcher) && curr != Some(PanelId::Launcher) {
+            if self.dmenu_active && self.dmenu_finished.is_none() {
+                self.dmenu_finished = Some(None);
+            }
+            self.active_dmenu_source_command = None;
             self.launcher.reset();
             self.launcher_section = 0;
             self.launcher_context_menu_index = None;
@@ -3913,6 +4116,16 @@ impl ShellGuiState {
             self.keybinds_input.set_value("");
             self.keybinds_input.set_preedit("");
             self.keybinds_items.clear();
+        }
+        if matches!(prev, Some(PanelId::Custom(name)) if name == "vm")
+            && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "vm")
+        {
+            self.vm_hub_scroll = 0.0;
+            self.vm_hub_status.clear();
+            self.vm_hub_armed_delete = None;
+            self.vm_hub_name_input.set_value("");
+            self.vm_hub_name_input.set_preedit("");
+            self.vm_hub_items.clear();
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "annotate")
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "annotate")
@@ -4147,7 +4360,6 @@ impl ShellGuiState {
             ));
         self.motion.invalidate_panel_cache();
         self.bar_caches.clear();
-        self.wizard_telemetry = config.shell.telemetry_enabled;
         self.wizard_wallpaper_colors =
             config.theme.source == kaze_config::config_types::PaletteSource::Wallpaper;
         if config.shell.polkit_agent != self.polkit_agent_enabled {
@@ -4599,6 +4811,20 @@ impl ShellGuiState {
         ));
     }
 
+    fn finalize_panel_open_anchor(
+        &mut self,
+        id: &PanelId,
+        prev_active: Option<&PanelId>,
+        prev_anchor: (Option<f32>, Option<f32>),
+        anchor: Option<(f32, f32)>,
+    ) {
+        if prev_active == Some(id) {
+            self.motion.invalidate_panel_cache();
+            self.motion
+                .retrigger_panel_open_from_anchor(prev_anchor, anchor);
+        }
+    }
+
     fn open_or_toggle_panel(
         &mut self,
         toggle: bool,
@@ -4609,6 +4835,11 @@ impl ShellGuiState {
         if self.active_tray_menu.is_some() {
             self.close_tray_menu();
         }
+        let prev_active = self.panel_manager.active().cloned();
+        let prev_anchor = (
+            self.panel_manager.context().anchor_x,
+            self.panel_manager.context().anchor_y,
+        );
         let id = parse_panel_id(target);
         let mut context = PanelContext::default();
         if let Some((x, y)) = anchor {
@@ -4631,6 +4862,12 @@ impl ShellGuiState {
             if opened {
                 self.control_center.active_tab = tab;
                 self.on_cc_tab_entered(tab);
+                self.finalize_panel_open_anchor(
+                    &PanelId::ControlCenter,
+                    prev_active.as_ref(),
+                    prev_anchor,
+                    anchor,
+                );
             }
             return;
         }
@@ -4662,6 +4899,12 @@ impl ShellGuiState {
                     self.launcher.search(prefix);
                     self.update_launcher_extras();
                 }
+                self.finalize_panel_open_anchor(
+                    &PanelId::Launcher,
+                    prev_active.as_ref(),
+                    prev_anchor,
+                    anchor,
+                );
             }
             return;
         }
@@ -4693,8 +4936,26 @@ impl ShellGuiState {
                     self.keybinds_input.set_preedit("");
                     self.populate_keybinds();
                 }
+                PanelId::Custom(name) if name == "vm" => {
+                    if let Some(p) = page {
+                        if p.eq_ignore_ascii_case("create") {
+                            self.vm_hub_tab = extras::VmHubTab::Create;
+                        } else {
+                            self.vm_hub_tab = extras::VmHubTab::Instances;
+                        }
+                    } else {
+                        self.vm_hub_tab = extras::VmHubTab::Instances;
+                    }
+                    self.vm_hub_scroll = 0.0;
+                    self.vm_hub_status.clear();
+                    self.vm_hub_armed_delete = None;
+                    self.vm_hub_name_input.set_value("");
+                    self.vm_hub_name_input.set_preedit("");
+                    self.populate_vm_hub();
+                }
                 _ => {}
             }
+            self.finalize_panel_open_anchor(&id, prev_active.as_ref(), prev_anchor, anchor);
         }
     }
 
@@ -5014,7 +5275,8 @@ impl ShellGuiState {
                             let r = r.trim();
                             (p, (!r.is_empty()).then_some(r))
                         });
-                self.open_or_toggle_panel(false, panel, page, None);
+                let anchor = self.take_fresh_bar_exec_anchor();
+                self.open_or_toggle_panel(false, panel, page, anchor);
             }
             "panel-toggle" => {
                 let (panel, page) =
@@ -5023,32 +5285,38 @@ impl ShellGuiState {
                             let r = r.trim();
                             (p, (!r.is_empty()).then_some(r))
                         });
-                self.open_or_toggle_panel(true, panel, page, None);
+                let anchor = self.take_fresh_bar_exec_anchor();
+                self.open_or_toggle_panel(true, panel, page, anchor);
             }
             "launcher" => {
+                let anchor = self.take_fresh_bar_exec_anchor();
                 self.open_or_toggle_panel(
                     true,
                     "launcher",
                     (!rest.is_empty()).then_some(rest),
-                    None,
+                    anchor,
                 );
             }
             "launcher-open" => {
+                let anchor = self.take_fresh_bar_exec_anchor();
                 self.open_or_toggle_panel(
                     false,
                     "launcher",
                     (!rest.is_empty()).then_some(rest),
-                    None,
+                    anchor,
                 );
             }
             "control-center" => {
-                self.panel_manager.toggle(PanelId::ControlCenter);
+                let anchor = self.take_fresh_bar_exec_anchor();
+                self.open_or_toggle_panel(true, "control-center", None, anchor);
             }
             "notifications" => {
-                self.panel_manager.toggle(PanelId::Notifications);
+                let anchor = self.take_fresh_bar_exec_anchor();
+                self.open_or_toggle_panel(true, "notifications", None, anchor);
             }
             "calendar" => {
-                self.panel_manager.toggle(PanelId::Calendar);
+                let anchor = self.take_fresh_bar_exec_anchor();
+                self.open_or_toggle_panel(true, "calendar", None, anchor);
             }
             "settings" | "settings-toggle" => {
                 self.panel_manager
@@ -5075,7 +5343,8 @@ impl ShellGuiState {
                 self.settings_target_widget = widget_target;
                 if let Some(widget_name) = self.settings_target_widget.as_deref() {
                     self.settings.open_widget(widget_name);
-                    self.settings_page = Some((self.settings.active_tab(), 22));
+                    self.settings_page =
+                        Some((self.settings.active_tab(), parity_session::SETTINGS_BAR_TAB));
                     self.settings_subview = 4;
                     self.settings_scroll = 0.0;
                     self.settings_text_input = None;
@@ -5194,7 +5463,8 @@ impl ShellGuiState {
                 self.run_session_action(SessionAction::Logout)?;
             }
             "session" if target.is_empty() || target == "menu" => {
-                self.panel_manager.toggle(PanelId::Custom("session".into()));
+                let anchor = self.take_fresh_bar_exec_anchor();
+                self.open_or_toggle_panel(true, "session", None, anchor);
             }
             "session" => {
                 return Err(format!("invalid session action: {target}"));
@@ -5964,6 +6234,29 @@ impl ShellGuiState {
                 }
                 self.mark_bar_dirty();
             }
+            "vm-status" => {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let count = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let detail = if count == 0 {
+                    String::new()
+                } else {
+                    parts.next().unwrap_or("").trim().to_owned()
+                };
+                self.vm_running_count = count;
+                self.vm_status_detail = detail;
+                self.mark_bar_dirty();
+                if matches!(
+                    self.panel_manager.active(),
+                    Some(PanelId::Custom(name)) if name == "vm"
+                ) {
+                    self.vm_hub_status.clear();
+                    self.populate_vm_hub();
+                    self.mark_panel_dirty();
+                }
+            }
             "island-activity" => {
                 let mut parts = rest.splitn(2, char::is_whitespace);
                 let id = parts.next().unwrap_or("").trim();
@@ -6000,7 +6293,10 @@ impl ShellGuiState {
                 self.mark_bar_dirty();
             }
             "settings-open-plugin" => {
-                self.settings_page = Some((self.settings.active_tab(), 21));
+                self.settings_page = Some((
+                    self.settings.active_tab(),
+                    parity_session::SETTINGS_PLUGINS_TAB,
+                ));
                 self.panel_manager.open(PanelId::Custom("settings".into()));
             }
             "effects-profile-set" => {
@@ -6052,7 +6348,10 @@ impl ShellGuiState {
                         return self.handle_action(&format!("plugin-layer-open {pid}"));
                     }
                     "" => {
-                        self.settings_page = Some((self.settings.active_tab(), 21));
+                        self.settings_page = Some((
+                            self.settings.active_tab(),
+                            parity_session::SETTINGS_PLUGINS_TAB,
+                        ));
                         self.panel_manager.open(PanelId::Custom("settings".into()));
                     }
                     entry if kaze_scripting::plugin_id::is_valid_plugin_entry_id(entry) => {
@@ -6577,6 +6876,8 @@ impl ShellGuiState {
                 .and_then(|p| Path::new(p).file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            vm_running_count: self.vm_running_count,
+            vm_status_detail: self.vm_status_detail.clone(),
             ..BarSnapshot::default()
         }
     }
@@ -6884,7 +7185,7 @@ impl ShellGuiState {
             now.saturating_duration_since(prev).as_secs_f32() * 1000.0
         });
         let duration_ms = if self.motion.is_active_mode() {
-            180.0
+            150.0 / self.motion.speed().clamp(0.5, 2.2)
         } else {
             0.0
         };
@@ -7208,6 +7509,12 @@ impl ShellGuiState {
         if let Some(position) = hover_pos {
             dock.set_pointer_pos(Some(position));
         }
+        if dock_cfg.magnification {
+            let (ptr_main, strength) = self.motion.dock_motion();
+            if hover_pos.is_some() || (ptr_main.is_some() && strength > 0.01) {
+                dock.set_magnification_motion(ptr_main, strength);
+            }
+        }
         let _ = dock.draw_list(&self.style);
         if let Some(position) = hover_pos {
             dock.set_hover(position);
@@ -7275,11 +7582,15 @@ impl ShellGuiState {
                 if base_id == "sidebar-scrollbar" {
                     Some((
                         track_rect,
-                        track_rect.height + 2500.0,
+                        parity_session::settings_sidebar_extent(),
                         self.settings_sidebar_scroll,
                     ))
                 } else {
-                    Some((track_rect, track_rect.height + 2500.0, self.settings_scroll))
+                    Some((
+                        track_rect,
+                        self.settings_content_extent(),
+                        self.settings_scroll,
+                    ))
                 }
             }
             PanelId::Clipboard => {
@@ -7326,6 +7637,11 @@ impl ShellGuiState {
                 track_rect,
                 track_rect.height + self.keybinds_max_scroll(),
                 self.keybinds_scroll,
+            )),
+            PanelId::Custom(name) if name == "vm" => Some((
+                track_rect,
+                track_rect.height + self.vm_hub_max_scroll(),
+                self.vm_hub_scroll,
             )),
             _ => None,
         }
@@ -7375,7 +7691,7 @@ impl ShellGuiState {
             }
             Some(PanelId::Custom(name)) if name == "settings" => {
                 if base_id == "sidebar-scrollbar" {
-                    let clamped = next.clamp(0.0, 2500.0);
+                    let clamped = next.clamp(0.0, self.settings_sidebar_max_scroll());
                     let changed = (clamped - self.settings_sidebar_scroll).abs() > 0.05;
                     self.settings_sidebar_scroll = clamped;
                     if changed {
@@ -7383,7 +7699,7 @@ impl ShellGuiState {
                     }
                     changed
                 } else {
-                    let clamped = next.clamp(0.0, 2500.0);
+                    let clamped = next.clamp(0.0, self.settings_content_max_scroll());
                     let changed = (clamped - self.settings_scroll).abs() > 0.05;
                     self.settings_scroll = clamped;
                     if changed {
@@ -7449,6 +7765,15 @@ impl ShellGuiState {
                 let clamped = next.clamp(0.0, self.keybinds_max_scroll());
                 let changed = (clamped - self.keybinds_scroll).abs() > 0.05;
                 self.keybinds_scroll = clamped;
+                if changed {
+                    self.mark_panel_dirty();
+                }
+                changed
+            }
+            Some(PanelId::Custom(name)) if name == "vm" => {
+                let clamped = next.clamp(0.0, self.vm_hub_max_scroll());
+                let changed = (clamped - self.vm_hub_scroll).abs() > 0.05;
+                self.vm_hub_scroll = clamped;
                 if changed {
                     self.mark_panel_dirty();
                 }
@@ -7527,7 +7852,10 @@ impl ShellGuiState {
         }
         let position = match *event {
             InputEvent::Move(position) => Some(position),
-            InputEvent::Leave => None,
+            InputEvent::Leave => {
+                self.motion.notify_panel_press(false);
+                None
+            }
             _ => return None,
         };
         if let (Some(drag), Some(position)) = (self.active_scrollbar.as_ref(), position) {
@@ -7546,9 +7874,13 @@ impl ShellGuiState {
             self.mark_panel_dirty();
             return Some(true);
         }
-        let hovered = position
-            .and_then(|position| self.panel_hit(position))
-            .map(|hit| hit.id.clone());
+        let hovered_hit = position.and_then(|position| self.panel_hit(position));
+        let hovered = hovered_hit.map(|hit| hit.id.clone());
+        let glidable = hovered_hit
+            .filter(|hit| is_glidable_panel_hit(hit))
+            .map(|hit| (hit.id.clone(), hit.rect));
+        self.motion
+            .notify_panel_hover(glidable.as_ref().map(|(id, rect)| (id.as_str(), *rect)));
         let changed = self.panel_hover != hovered;
         self.panel_hover = hovered;
         if changed {
@@ -7562,6 +7894,34 @@ impl ShellGuiState {
             .iter()
             .rev()
             .find(|hit| hit.rect.contains(position))
+    }
+
+    fn estimate_panel_target_center(
+        &self,
+        active: Option<&PanelId>,
+        monitor_w: u32,
+        monitor_h: u32,
+    ) -> Option<(f32, f32)> {
+        let active = active?;
+        let ctx = self.panel_manager.context();
+        let (fallback_x, fallback_y) = match active {
+            PanelId::Switcher | PanelId::Overview => {
+                (monitor_w as f32 * 0.5, monitor_h as f32 * 0.5)
+            }
+            PanelId::Custom(name)
+                if matches!(
+                    name.as_str(),
+                    "settings" | "polkit" | "confirm" | "setup-wizard" | "color-picker"
+                ) =>
+            {
+                (monitor_w as f32 * 0.5, monitor_h as f32 * 0.5)
+            }
+            _ => (monitor_w as f32 * 0.5, monitor_h as f32 * 0.25),
+        };
+        Some((
+            ctx.anchor_x.unwrap_or(fallback_x),
+            ctx.anchor_y.unwrap_or(fallback_y),
+        ))
     }
 
     fn set_panel_slider(&mut self, hit: &HitRegion, position: Point) -> bool {
@@ -8319,6 +8679,9 @@ impl ShellGuiState {
                                 "kaze-mirror --tui-window",
                             );
                         }
+                        "vm" => {
+                            self.open_or_toggle_panel(false, "vm", Some("instances"), None);
+                        }
                         "theme-hub" => {
                             self.open_or_toggle_panel(false, "theme-hub", Some("styles"), None);
                         }
@@ -8698,6 +9061,7 @@ impl ShellGuiState {
                 "wallpaper" | "wallpapers" => "/wall ",
                 "panel" | "panels" => "/pan ",
                 "session" => "/session ",
+                "vm" | "vms" => "/vm ",
                 other => {
                     if let Some((_, _, pfx, _, _)) = self
                         .launcher_dmenu_overview
@@ -9742,20 +10106,22 @@ impl ShellGuiState {
         match event {
             InputEvent::Move(position) => {
                 if self.settings_scrollbar_drag.active_id.is_some() {
+                    let max_scroll = self.settings_content_max_scroll();
                     if let Some(next) = self
                         .settings_scrollbar_drag
                         .drag(position.y)
-                        .map(|v| v.clamp(0.0, 2500.0))
+                        .map(|v| v.clamp(0.0, max_scroll))
                     {
                         self.settings_scroll = next;
                         return true;
                     }
                 }
                 if self.settings_sidebar_drag.active_id.is_some() {
+                    let max_scroll = self.settings_sidebar_max_scroll();
                     if let Some(next) = self
                         .settings_sidebar_drag
                         .drag(position.y)
-                        .map(|v| v.clamp(0.0, 2500.0))
+                        .map(|v| v.clamp(0.0, max_scroll))
                     {
                         self.settings_sidebar_scroll = next;
                         return true;
@@ -9775,12 +10141,14 @@ impl ShellGuiState {
             }
             InputEvent::Scroll { position, dy, .. } => {
                 let delta = Self::scroll_step_px(*dy, scroll_meta, 54.0);
-                let offset = if position.x < 220.0 {
-                    &mut self.settings_sidebar_scroll
+                if position.x < parity_session::SETTINGS_RAIL_WIDTH {
+                    let max_scroll = self.settings_sidebar_max_scroll();
+                    self.settings_sidebar_scroll =
+                        (self.settings_sidebar_scroll + delta).clamp(0.0, max_scroll);
                 } else {
-                    &mut self.settings_scroll
-                };
-                *offset = (*offset + delta).clamp(0.0, 2500.0);
+                    let max_scroll = self.settings_content_max_scroll();
+                    self.settings_scroll = (self.settings_scroll + delta).clamp(0.0, max_scroll);
+                }
             }
             InputEvent::KeyPress { key, modifiers }
                 if modifiers.control && matches!(key.as_str(), "f" | "F") =>
@@ -9935,29 +10303,65 @@ impl ShellGuiState {
             }
             return true;
         }
-        if id == "menu:support-report" {
+        if id == "action:palette-inspector" {
             self.settings_menu_open = false;
-            let cache_dir = std::env::var_os("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-                .unwrap_or_else(std::env::temp_dir)
-                .join("kaze-shell");
-            let _ = fs::create_dir_all(&cache_dir);
-            let target = cache_dir.join("support-report.txt");
-            let report = format!(
-                "version={}\nhostname={}\noutputs={}\n",
-                env!("CARGO_PKG_VERSION"),
-                self.hostname,
-                self.all_output_rects.len(),
-            );
-            if fs::write(&target, report.as_bytes()).is_ok() {
-                self.push_notification(
-                    9904,
-                    "Kaze Shell".to_owned(),
-                    "Support Report Saved".to_owned(),
-                    target.to_string_lossy().into_owned(),
-                );
+            self.settings_subview = 1;
+            self.settings_scroll = 0.0;
+            self.settings_text_input = None;
+            return true;
+        }
+        if id == "action:hooks" {
+            self.settings_menu_open = false;
+            self.settings_subview = 2;
+            self.settings_scroll = 0.0;
+            self.settings_text_input = None;
+            return true;
+        }
+        if id == "action:plugins" {
+            self.settings_menu_open = false;
+            self.settings_subview = 3;
+            self.settings_scroll = 0.0;
+            self.settings_text_input = None;
+            return true;
+        }
+        if let Some(plugin_id) = id
+            .strip_prefix("plugin:")
+            .and_then(|s| s.strip_suffix(":toggle"))
+        {
+            let currently = self
+                .settings
+                .config
+                .plugins
+                .enabled
+                .iter()
+                .any(|p| p == plugin_id);
+            if currently {
+                self.settings
+                    .config
+                    .plugins
+                    .enabled
+                    .retain(|p| p != plugin_id);
+            } else {
+                self.settings
+                    .config
+                    .plugins
+                    .enabled
+                    .push(plugin_id.to_owned());
             }
+            self.pending_settings_patches.push(SettingsPatch {
+                path: "plugins.enabled".to_owned(),
+                value: serde_json::Value::Array(
+                    self.settings
+                        .config
+                        .plugins
+                        .enabled
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            });
+            self.pending_config_reload = true;
             return true;
         }
         if id == "menu:reset-defaults" {
@@ -9978,6 +10382,8 @@ impl ShellGuiState {
         }
         if id == "settings-scrollbar" || id == "content-scroll" {
             let reduced = !self.settings.config.shell.animation.enabled;
+            let extent = self.settings_content_extent();
+            let max_scroll = self.settings_content_max_scroll();
             let vp = Rect {
                 x: hit.rect.x - 900.0,
                 y: hit.rect.y,
@@ -9988,31 +10394,33 @@ impl ShellGuiState {
                 id,
                 position.y,
                 vp,
-                2800.0,
+                extent,
                 self.settings_scroll,
                 reduced,
             ) {
-                self.settings_scroll = next.clamp(0.0, 2500.0);
+                self.settings_scroll = next.clamp(0.0, max_scroll);
                 return true;
             }
         }
         if id == "settings-sidebar-scrollbar" || id == "sidebar-scroll" {
             let reduced = !self.settings.config.shell.animation.enabled;
+            let extent = parity_session::settings_sidebar_extent();
+            let max_scroll = self.settings_sidebar_max_scroll();
             let vp = Rect {
                 x: 0.0,
                 y: hit.rect.y,
-                width: 240.0,
+                width: parity_session::SETTINGS_RAIL_WIDTH,
                 height: hit.rect.height.max(100.0),
             };
             if let Some(next) = self.settings_sidebar_drag.press(
                 id,
                 position.y,
                 vp,
-                1200.0,
+                extent,
                 self.settings_sidebar_scroll,
                 reduced,
             ) {
-                self.settings_sidebar_scroll = next.clamp(0.0, 2500.0);
+                self.settings_sidebar_scroll = next.clamp(0.0, max_scroll);
                 return true;
             }
         }
@@ -10020,11 +10428,26 @@ impl ShellGuiState {
             let pal = kaze_ui::Palette::from_theme_style(&self.style);
             let role_col = match tok_name {
                 "m3Primary" => pal.primary,
+                "m3OnPrimary" => pal.on_primary,
+                "m3PrimaryContainer" => pal.primary_container,
+                "m3OnPrimaryContainer" => pal.on_primary_container,
                 "m3Secondary" => pal.secondary,
+                "m3OnSecondary" => pal.on_secondary,
+                "m3SecondaryContainer" => pal.secondary_container,
+                "m3OnSecondaryContainer" => pal.on_secondary_container,
                 "m3Tertiary" => pal.tertiary,
+                "m3OnTertiary" => pal.on_tertiary,
                 "m3Error" => pal.error,
+                "m3OnError" => pal.on_error,
                 "m3Surface" => pal.surface,
+                "m3OnSurface" => pal.on_surface,
                 "m3SurfaceContainer" => pal.surface_container,
+                "m3SurfaceContainerLow" => pal.surface_container_low,
+                "m3SurfaceContainerHigh" => pal.surface_container_high,
+                "m3OnSurfaceVariant" => pal.on_surface_variant,
+                "m3OutlineVariant" => pal.outline_variant,
+                "m3Hover" => pal.hover,
+                "m3Shadow" => pal.shadow,
                 _ => pal.primary,
             };
             let hex = parity_session::format_hex_color(ColorF::rgba(
@@ -10139,7 +10562,7 @@ impl ShellGuiState {
         } else if let Some(group) = hit_index(id, "group:") {
             let mut groups = self.settings_expanded_groups.clone().unwrap_or_else(|| {
                 if self.settings.config.shell.settings_expand_all_groups {
-                    (0..6).collect()
+                    (0..parity_session::APPEARANCE_GROUP_COUNT).collect()
                 } else {
                     vec![self.settings_subtab]
                 }
@@ -10202,7 +10625,7 @@ impl ShellGuiState {
                     "Hooks" => {
                         self.settings_subview = 2;
                     }
-                    "Plugin Store" => {
+                    "Plugins" => {
                         self.settings_subview = 3;
                     }
                     _ => {}
@@ -11055,6 +11478,11 @@ impl ShellGuiState {
             Some(PanelId::Custom(name)) if name == "keybinds" => {
                 (true, false, Some((24, 60, 420, 36)))
             }
+            Some(PanelId::Custom(name))
+                if name == "vm" && self.vm_hub_tab == extras::VmHubTab::Create =>
+            {
+                (true, false, Some((24, 96, 420, 36)))
+            }
             Some(PanelId::Custom(name)) if name == "polkit" => {
                 (true, true, Some((40, 140, 280, 36)))
             }
@@ -11366,6 +11794,7 @@ impl ShellGuiState {
                     }
                     InputEvent::Leave => {
                         self.clear_tooltip();
+                        self.motion.notify_bar_press(false);
                         let now_ms = self.motion_elapsed_ms();
                         let delay_ms = effective_auto_hide_delay_ms(&bar_cfg);
                         let left = self
@@ -11400,25 +11829,27 @@ impl ShellGuiState {
                         };
                         let bar_event =
                             gesture.and_then(|g| bar.dispatch_gesture(position.x, position.y, g));
+                        let clicked_rect = bar
+                            .hits()
+                            .iter()
+                            .rev()
+                            .find(|h| h.rect.contains(position))
+                            .map(|h| h.rect);
                         if self.click_on_release && bar_event.is_some() {
-                            let rect = bar
-                                .hits()
-                                .iter()
-                                .rev()
-                                .find(|h| h.rect.contains(position))
-                                .map(|h| h.rect)
-                                .unwrap_or(Rect {
-                                    x: position.x - 12.0,
-                                    y: position.y - 12.0,
-                                    width: 24.0,
-                                    height: 24.0,
-                                });
+                            let rect = clicked_rect.unwrap_or(Rect {
+                                x: position.x - 12.0,
+                                y: position.y - 12.0,
+                                width: 24.0,
+                                height: 24.0,
+                            });
                             self.pressed_target = Some(PressedTarget {
                                 surface_id: id.to_owned(),
                                 button,
                                 hit_id: "bar".to_owned(),
                                 rect,
                             });
+                            self.motion.notify_bar_press(true);
+                            self.mark_dirty(id);
                             return true;
                         }
                         if let Some(bar_event) = bar_event {
@@ -11428,6 +11859,7 @@ impl ShellGuiState {
                                 &bar_cfg,
                                 (!out_name.is_empty()).then_some(out_name),
                                 bar_event,
+                                clicked_rect,
                             );
                             true
                         } else if self.panel_manager.active().is_some()
@@ -11449,16 +11881,20 @@ impl ShellGuiState {
                         }
                     }
                     InputEvent::Release { position, button } if self.click_on_release => {
+                        self.motion.notify_bar_press(false);
                         let Some(target) = self
                             .pressed_target
                             .take()
                             .filter(|t| t.surface_id == id && t.button == button)
                         else {
+                            self.mark_dirty(id);
                             return false;
                         };
                         if !target.rect.contains(position) {
+                            self.mark_dirty(id);
                             return false;
                         }
+                        self.mark_dirty(id);
                         let hover_pos = self.bar_hover_by_output.get(out_key).copied();
                         let (mut bar, _snapshot) =
                             self.build_bar_with_config(&bar_cfg, width, height, hover_pos, true);
@@ -11474,12 +11910,19 @@ impl ShellGuiState {
                         if let Some(bar_event) =
                             gesture.and_then(|g| bar.dispatch_gesture(position.x, position.y, g))
                         {
+                            let clicked_rect = bar
+                                .hits()
+                                .iter()
+                                .rev()
+                                .find(|h| h.rect.contains(position))
+                                .map(|h| h.rect);
                             self.tooltip_output =
                                 (!out_name.is_empty()).then(|| out_name.to_owned());
                             self.apply_bar_event_for(
                                 &bar_cfg,
                                 (!out_name.is_empty()).then_some(out_name),
                                 bar_event,
+                                clicked_rect,
                             );
                             true
                         } else {
@@ -11521,10 +11964,17 @@ impl ShellGuiState {
                         if let Some(bar_event) =
                             bar.dispatch_gesture(position.x, position.y, gesture)
                         {
+                            let clicked_rect = bar
+                                .hits()
+                                .iter()
+                                .rev()
+                                .find(|h| h.rect.contains(position))
+                                .map(|h| h.rect);
                             self.apply_bar_event_for(
                                 &bar_cfg,
                                 (!out_name.is_empty()).then_some(out_name),
                                 bar_event,
+                                clicked_rect,
                             );
                             true
                         } else {
@@ -11672,6 +12122,18 @@ impl ShellGuiState {
                     let prev_pos = self
                         .dock_hover_by_output
                         .insert(out_key.to_owned(), position);
+                    if dock_cfg.magnification {
+                        let ptr_main = if matches!(
+                            dock_cfg.position,
+                            kaze_config::config_types::DockEdge::Left
+                                | kaze_config::config_types::DockEdge::Right
+                        ) {
+                            position.y
+                        } else {
+                            position.x
+                        };
+                        self.motion.notify_dock_hover(Some(ptr_main));
+                    }
                     self.tooltip_output = (!out_name.is_empty()).then(|| out_name.to_owned());
                     let mut dock = self.build_dock_for_output(Some(out_key));
                     let mut drag_changed = false;
@@ -11727,7 +12189,8 @@ impl ShellGuiState {
                         .or_default()
                         .on_leave(now_ms, delay_ms);
                     let hover_taken = self.dock_hover_by_output.remove(out_key).is_some();
-                    let changed = hover_taken || left;
+                    self.motion.notify_dock_hover(None);
+                    let changed = hover_taken || left || self.motion.has_dock_animations();
                     if changed {
                         self.mark_dirty(id);
                     }
@@ -11968,6 +12431,19 @@ impl ShellGuiState {
                         self.panel_manager.active(),
                         Some(PanelId::Custom(name)) if name == "settings"
                     ) {
+                        if self.settings_menu_open {
+                            self.settings_menu_open = false;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if self.settings_subview != 0 {
+                            self.settings_subview = 0;
+                            self.settings_target_widget = None;
+                            self.settings_text_input = None;
+                            self.settings_scroll = 0.0;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
                         if !self.settings.query().is_empty() {
                             self.settings.set_query("");
                             self.settings_scroll = 0.0;
@@ -12138,6 +12614,8 @@ impl ShellGuiState {
                                         hit_id: hit.id,
                                         rect: hit.rect,
                                     });
+                                    self.motion.notify_panel_press(true);
+                                    self.mark_panel_dirty();
                                     return true;
                                 }
                                 (Some((hit, position)), true)
@@ -12162,6 +12640,8 @@ impl ShellGuiState {
                                         hit_id: hit.id,
                                         rect: hit.rect,
                                     });
+                                    self.motion.notify_panel_press(true);
+                                    self.mark_panel_dirty();
                                     return true;
                                 }
                                 (None, true)
@@ -12179,6 +12659,8 @@ impl ShellGuiState {
                                     if name == "color-picker" || name == "confirm"
                             ) =>
                         {
+                            self.motion.notify_panel_press(false);
+                            self.mark_panel_dirty();
                             let target = self
                                 .pressed_target
                                 .take()
@@ -12208,6 +12690,8 @@ impl ShellGuiState {
                                     if name == "color-picker" || name == "confirm"
                             ) =>
                         {
+                            self.motion.notify_panel_press(false);
+                            self.mark_panel_dirty();
                             let target = self
                                 .pressed_target
                                 .take()
@@ -13594,6 +14078,346 @@ impl ShellGuiState {
                             _ => {}
                         }
                     }
+                    Some(PanelId::Custom(name)) if name == "vm" => {
+                        let now_ms = self.motion_elapsed_ms();
+                        if parity_press {
+                            match hit_id {
+                                "close" => {
+                                    self.panel_manager.close();
+                                    self.dirty = true;
+                                    return true;
+                                }
+                                "vm-tab:instances" => {
+                                    self.vm_hub_tab = extras::VmHubTab::Instances;
+                                    self.vm_hub_scroll = 0.0;
+                                    self.vm_hub_armed_delete = None;
+                                    self.populate_vm_hub();
+                                }
+                                "vm-tab:create" => {
+                                    self.vm_hub_tab = extras::VmHubTab::Create;
+                                    self.vm_hub_scroll = 0.0;
+                                    self.vm_hub_armed_delete = None;
+                                    self.vm_hub_status.clear();
+                                }
+                                "vm-refresh" => {
+                                    self.vm_hub_armed_delete = None;
+                                    self.vm_hub_status = "Refreshed".to_owned();
+                                    self.populate_vm_hub();
+                                }
+                                "vm-doctor" => {
+                                    if crate::live_features::spawn_detached_kaze_vm(&[
+                                        "doctor-window",
+                                    ])
+                                    .is_ok()
+                                    {
+                                        self.panel_manager.close();
+                                    } else {
+                                        self.vm_hub_status = "kaze-vm CLI not found".to_owned();
+                                    }
+                                }
+                                "filter/clear" => {
+                                    self.vm_hub_name_input.set_value("");
+                                    self.vm_hub_name_input.set_preedit("");
+                                    self.vm_hub_status.clear();
+                                }
+                                other => {
+                                    if let Some(pid) = other.strip_prefix("vm-preset:") {
+                                        if let Some(preset) = extras::VmSizePreset::parse(pid) {
+                                            self.vm_hub_preset = preset;
+                                            self.vm_hub_status.clear();
+                                        }
+                                    } else if let Some(vm_name) = other.strip_prefix("vm-ssh:") {
+                                        if is_valid_vm_name(vm_name) {
+                                            let _ =
+                                                crate::live_features::spawn_detached_kaze_vm(&[
+                                                    "ssh-window",
+                                                    vm_name,
+                                                ]);
+                                            self.panel_manager.close();
+                                        }
+                                    } else if let Some(vm_name) = other.strip_prefix("vm-start:") {
+                                        if is_valid_vm_name(vm_name) {
+                                            self.vm_hub_armed_delete = None;
+                                            let _ =
+                                                crate::live_features::spawn_detached_kaze_vm(&[
+                                                    "start", vm_name, "--notify",
+                                                ]);
+                                            self.vm_hub_status = format!("Starting {vm_name}...");
+                                        }
+                                    } else if let Some(vm_name) = other.strip_prefix("vm-stop:") {
+                                        if is_valid_vm_name(vm_name) {
+                                            self.vm_hub_armed_delete = None;
+                                            let _ =
+                                                crate::live_features::spawn_detached_kaze_vm(&[
+                                                    "stop", vm_name, "--notify",
+                                                ]);
+                                            self.vm_hub_status = format!("Stopping {vm_name}...");
+                                        }
+                                    } else if let Some(vm_name) = other.strip_prefix("vm-rm:") {
+                                        if is_valid_vm_name(vm_name) {
+                                            if self.vm_hub_armed_delete.as_deref() == Some(vm_name)
+                                            {
+                                                self.vm_hub_armed_delete = None;
+                                                let _ =
+                                                    crate::live_features::spawn_detached_kaze_vm(
+                                                        &["rm", "--force", vm_name, "--notify"],
+                                                    );
+                                                self.vm_hub_status =
+                                                    format!("Removing {vm_name}...");
+                                            } else {
+                                                self.vm_hub_armed_delete = Some(vm_name.to_owned());
+                                                self.vm_hub_status =
+                                                    format!("Click Confirm? to delete {vm_name}");
+                                            }
+                                        }
+                                    } else if let Some(distro) = other.strip_prefix("vm-launch:") {
+                                        if is_supported_vm_distro(distro) {
+                                            let raw_name = self.vm_hub_name_input.value().trim();
+                                            let target = if raw_name.is_empty() {
+                                                "auto"
+                                            } else if is_valid_vm_name(raw_name) {
+                                                raw_name
+                                            } else {
+                                                self.vm_hub_status = "Name must use lowercase letters, digits, hyphens (start with a-z0-9)".to_owned();
+                                                self.dirty = true;
+                                                self.mark_panel_dirty();
+                                                return true;
+                                            };
+                                            let cpus_s = self.vm_hub_preset.cpus().to_string();
+                                            let mem_s = self.vm_hub_preset.mem_mb().to_string();
+                                            let disk_s = self.vm_hub_preset.disk();
+                                            if crate::live_features::spawn_detached_kaze_vm(&[
+                                                "up-window",
+                                                target,
+                                                "--distro",
+                                                distro,
+                                                "--cpus",
+                                                &cpus_s,
+                                                "--mem",
+                                                &mem_s,
+                                                "--disk",
+                                                disk_s,
+                                            ])
+                                            .is_ok()
+                                            {
+                                                self.panel_manager.close();
+                                            } else {
+                                                self.vm_hub_status =
+                                                    "kaze-vm CLI not found".to_owned();
+                                            }
+                                        }
+                                    } else if let Some(distro) = other.strip_prefix("vm-bg:") {
+                                        if is_supported_vm_distro(distro) {
+                                            let raw_name = self.vm_hub_name_input.value().trim();
+                                            let target_owned = if raw_name.is_empty() {
+                                                let mut cand = distro.to_owned();
+                                                let mut idx = 1usize;
+                                                while self
+                                                    .vm_hub_items
+                                                    .iter()
+                                                    .any(|v| v.name == cand)
+                                                {
+                                                    idx += 1;
+                                                    cand = format!("{distro}-{idx}");
+                                                }
+                                                cand
+                                            } else if is_valid_vm_name(raw_name) {
+                                                raw_name.to_owned()
+                                            } else {
+                                                self.vm_hub_status = "Name must use lowercase letters, digits, hyphens (start with a-z0-9)".to_owned();
+                                                self.dirty = true;
+                                                self.mark_panel_dirty();
+                                                return true;
+                                            };
+                                            let cpus_s = self.vm_hub_preset.cpus().to_string();
+                                            let mem_s = self.vm_hub_preset.mem_mb().to_string();
+                                            let disk_s = self.vm_hub_preset.disk();
+                                            if crate::live_features::spawn_detached_kaze_vm(&[
+                                                "up",
+                                                &target_owned,
+                                                "--distro",
+                                                distro,
+                                                "--cpus",
+                                                &cpus_s,
+                                                "--mem",
+                                                &mem_s,
+                                                "--disk",
+                                                disk_s,
+                                                "--notify",
+                                            ])
+                                            .is_ok()
+                                            {
+                                                self.vm_hub_tab = extras::VmHubTab::Instances;
+                                                self.vm_hub_scroll = 0.0;
+                                                self.vm_hub_name_input.set_value("");
+                                                self.vm_hub_name_input.set_preedit("");
+                                                self.vm_hub_status =
+                                                    format!("Provisioning {target_owned}...");
+                                            } else {
+                                                self.vm_hub_status =
+                                                    "kaze-vm CLI not found".to_owned();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        match &event {
+                            InputEvent::Scroll { dy, .. } => {
+                                let delta = Self::scroll_step_px(*dy, scroll_meta, 56.0);
+                                let max = self.vm_hub_max_scroll();
+                                self.vm_hub_scroll = (self.vm_hub_scroll + delta).clamp(0.0, max);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                            InputEvent::TextInput(TextEvent::Preedit(text))
+                                if self.vm_hub_tab == extras::VmHubTab::Create =>
+                            {
+                                self.vm_hub_name_input.set_preedit(text);
+                                self.dirty = true;
+                                self.mark_panel_dirty();
+                                return true;
+                            }
+                            InputEvent::TextInput(
+                                TextEvent::Commit(text) | TextEvent::Paste(text),
+                            ) if self.vm_hub_tab == extras::VmHubTab::Create => {
+                                self.vm_hub_name_input.set_preedit("");
+                                let res = self.vm_hub_name_input.handle_key(
+                                    TextKey::Text(text),
+                                    TextModifiers::default(),
+                                    now_ms,
+                                );
+                                if res.changed || res.handled {
+                                    self.vm_hub_status.clear();
+                                    self.dirty = true;
+                                    self.mark_panel_dirty();
+                                    return true;
+                                }
+                            }
+                            InputEvent::KeyPress { key, modifiers } => {
+                                let mods = TextModifiers {
+                                    shift: modifiers.shift,
+                                    ctrl: modifiers.control,
+                                    alt: modifiers.alt,
+                                    logo: modifiers.super_key,
+                                };
+                                match key.as_str() {
+                                    "Escape" => {
+                                        if self.vm_hub_tab == extras::VmHubTab::Create
+                                            && !self.vm_hub_name_input.value().is_empty()
+                                        {
+                                            self.vm_hub_name_input.set_value("");
+                                            self.vm_hub_name_input.set_preedit("");
+                                            self.vm_hub_status.clear();
+                                        } else {
+                                            self.panel_manager.close();
+                                        }
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "Tab" | "ISO_Left_Tab" => {
+                                        self.vm_hub_tab = match self.vm_hub_tab {
+                                            extras::VmHubTab::Instances => extras::VmHubTab::Create,
+                                            extras::VmHubTab::Create => {
+                                                self.populate_vm_hub();
+                                                extras::VmHubTab::Instances
+                                            }
+                                        };
+                                        self.vm_hub_scroll = 0.0;
+                                        self.vm_hub_armed_delete = None;
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "BackSpace" | "Backspace"
+                                        if self.vm_hub_tab == extras::VmHubTab::Create =>
+                                    {
+                                        let _ = self.vm_hub_name_input.handle_key(
+                                            TextKey::Backspace,
+                                            mods,
+                                            now_ms,
+                                        );
+                                        self.vm_hub_status.clear();
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "Delete" if self.vm_hub_tab == extras::VmHubTab::Create => {
+                                        let _ = self.vm_hub_name_input.handle_key(
+                                            TextKey::Delete,
+                                            mods,
+                                            now_ms,
+                                        );
+                                        self.vm_hub_status.clear();
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "Left" | "ArrowLeft" | "Right" | "ArrowRight" | "Home"
+                                    | "End"
+                                        if self.vm_hub_tab == extras::VmHubTab::Create =>
+                                    {
+                                        let tkey = match key.as_str() {
+                                            "Left" | "ArrowLeft" => TextKey::Left,
+                                            "Right" | "ArrowRight" => TextKey::Right,
+                                            "Home" => TextKey::Home,
+                                            _ => TextKey::End,
+                                        };
+                                        let _ =
+                                            self.vm_hub_name_input.handle_key(tkey, mods, now_ms);
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "Up" | "ArrowUp" | "Down" | "ArrowDown" | "Page_Up"
+                                    | "Page_Down" => {
+                                        let step = match key.as_str() {
+                                            "Up" | "ArrowUp" => -56.0,
+                                            "Down" | "ArrowDown" => 56.0,
+                                            "Page_Up" => -240.0,
+                                            _ => 240.0,
+                                        };
+                                        let max = self.vm_hub_max_scroll();
+                                        self.vm_hub_scroll =
+                                            (self.vm_hub_scroll + step).clamp(0.0, max);
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "a" | "A"
+                                        if modifiers.control
+                                            && self.vm_hub_tab == extras::VmHubTab::Create =>
+                                    {
+                                        let _ = self.vm_hub_name_input.handle_key(
+                                            TextKey::SelectAll,
+                                            mods,
+                                            now_ms,
+                                        );
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "u" | "U"
+                                        if modifiers.control
+                                            && self.vm_hub_tab == extras::VmHubTab::Create =>
+                                    {
+                                        self.vm_hub_name_input.set_value("");
+                                        self.vm_hub_status.clear();
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     Some(PanelId::Custom(name)) if name == "avatar-picker" => {
                         if let Some((hit, _)) = pressed.as_ref() {
                             match hit.id.as_str() {
@@ -13883,15 +14707,6 @@ impl ShellGuiState {
                                     self.pending_settings_patches.push(SettingsPatch {
                                         path: "theme.source".to_owned(),
                                         value: serde_json::Value::String(src.to_owned()),
-                                    });
-                                }
-                                "telemetry" => {
-                                    self.wizard_telemetry = !self.wizard_telemetry;
-                                    self.settings.config.shell.telemetry_enabled =
-                                        self.wizard_telemetry;
-                                    self.pending_settings_patches.push(SettingsPatch {
-                                        path: "shell.telemetry_enabled".to_owned(),
-                                        value: serde_json::Value::Bool(self.wizard_telemetry),
                                     });
                                 }
                                 "apply" => {
@@ -14198,6 +15013,53 @@ impl ShellGuiState {
                                 } else if let Some(session_act) = id.strip_prefix("session:") {
                                     let _ = self.handle_action(&format!("session {session_act}"));
                                     self.panel_manager.close();
+                                } else if let Some(vm_act) = id.strip_prefix("vm:") {
+                                    if vm_act == "hub" {
+                                        self.open_or_toggle_panel(
+                                            false,
+                                            "vm",
+                                            Some("instances"),
+                                            None,
+                                        );
+                                    } else if let Some(vm_name) = vm_act.strip_prefix("ssh:") {
+                                        if is_valid_vm_name(vm_name) {
+                                            let _ =
+                                                crate::live_features::spawn_detached_kaze_vm(&[
+                                                    "ssh-window",
+                                                    vm_name,
+                                                ]);
+                                        }
+                                        self.panel_manager.close();
+                                    } else if let Some(vm_name) = vm_act.strip_prefix("start:") {
+                                        if is_valid_vm_name(vm_name) {
+                                            let _ =
+                                                crate::live_features::spawn_detached_kaze_vm(&[
+                                                    "start", vm_name, "--notify",
+                                                ]);
+                                        }
+                                        self.panel_manager.close();
+                                    } else if let Some(vm_name) = vm_act.strip_prefix("stop:") {
+                                        if is_valid_vm_name(vm_name) {
+                                            let _ =
+                                                crate::live_features::spawn_detached_kaze_vm(&[
+                                                    "stop", vm_name, "--notify",
+                                                ]);
+                                        }
+                                        self.panel_manager.close();
+                                    } else if let Some(distro) = vm_act.strip_prefix("new:") {
+                                        if is_supported_vm_distro(distro) {
+                                            let _ =
+                                                crate::live_features::spawn_detached_kaze_vm(&[
+                                                    "up-window",
+                                                    "auto",
+                                                    "--distro",
+                                                    distro,
+                                                ]);
+                                        }
+                                        self.panel_manager.close();
+                                    } else {
+                                        self.panel_manager.close();
+                                    }
                                 } else if let Some(entry) = self
                                     .desktop_entries
                                     .iter()
@@ -14283,6 +15145,9 @@ impl ShellGuiState {
                 }
                 if let InputEvent::KeyPress { key, .. } = &event {
                     if key == "Escape" {
+                        if self.dmenu_active && self.dmenu_finished.is_none() {
+                            self.dmenu_finished = Some(None);
+                        }
                         self.panel_manager.close();
                         self.dirty = true;
                         return true;
@@ -14882,11 +15747,198 @@ impl ShellGuiState {
             });
     }
 
+    fn apply_bar_widget_action(
+        &mut self,
+        bar_cfg: &kaze_config::config_types::BarConfig,
+        output_name: Option<&str>,
+        widget_name: &str,
+        action: WidgetAction,
+        screen_anchor: (f32, f32),
+        popup_rect: Rect,
+    ) {
+        match action {
+            WidgetAction::Ipc { verb, args } => {
+                self.last_bar_exec_anchor = None;
+                self.last_bar_exec_command = None;
+                self.suppress_bar_exec_dmenu_until = None;
+                if verb == "taskbar-context-menu" {
+                    let snap = self.build_bar_snapshot();
+                    let pinned = if let Some(app_id) = args.strip_prefix("pinned:") {
+                        self.taskbar_pinned_apps
+                            .iter()
+                            .any(|p| p.eq_ignore_ascii_case(app_id))
+                    } else {
+                        self.running_windows
+                            .iter()
+                            .find(|w| w.id == args)
+                            .is_some_and(|w| {
+                                self.taskbar_pinned_apps
+                                    .iter()
+                                    .any(|p| p.eq_ignore_ascii_case(&w.app_id))
+                            })
+                    };
+                    let entries = taskbar_context_menu_entries(&snap, &args, pinned);
+                    if !entries.is_empty() {
+                        self.panel_manager.close();
+                        self.dock_context_menu = None;
+                        self.tray_menu_hovered = None;
+                        self.tray_menu_scroll = 0.0;
+                        self.tray_submenu_path.clear();
+                        self.tray_submenu_hovered.clear();
+                        self.tray_submenu_scroll.clear();
+                        let output = output_name
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| self.tooltip_output.clone())
+                            .or_else(|| self.focused_output.clone())
+                            .or_else(|| Some(self.default_output_name()));
+                        self.active_tray_menu = Some(ActiveTrayMenu {
+                            item_id: format!("__taskbar__:{args}"),
+                            menu_path: String::new(),
+                            anchor_x: screen_anchor.0.round() as i32,
+                            anchor_y: screen_anchor.1.round() as i32,
+                            local_anchor_rect: Some(popup_rect),
+                            output,
+                            serial: self.last_input_serial.take(),
+                            from_dock: false,
+                            view: TrayMenuView { items: entries },
+                        });
+                        self.mark_tray_dirty();
+                    }
+                    return;
+                }
+                if verb == "panel-toggle" || verb == "panel-open" {
+                    let (panel, page) = args.split_once(char::is_whitespace).map_or(
+                        (args.as_str(), None),
+                        |(p, r)| {
+                            let r = r.trim();
+                            (p, (!r.is_empty()).then_some(r))
+                        },
+                    );
+                    self.open_or_toggle_panel(
+                        verb == "panel-toggle",
+                        panel,
+                        page,
+                        Some(screen_anchor),
+                    );
+                    self.mark_panel_dirty();
+                    return;
+                }
+                if matches!(verb.as_str(), "launcher" | "launcher-open")
+                    || (args.is_empty()
+                        && matches!(
+                            verb.as_str(),
+                            "control-center" | "notifications" | "calendar" | "session"
+                        ))
+                    || (verb == "session" && args == "menu")
+                {
+                    let toggle = verb != "launcher-open";
+                    let target = if verb == "launcher-open" {
+                        "launcher"
+                    } else {
+                        verb.as_str()
+                    };
+                    let page = (matches!(verb.as_str(), "launcher" | "launcher-open")
+                        && !args.is_empty())
+                    .then_some(args.as_str());
+                    self.open_or_toggle_panel(toggle, target, page, Some(screen_anchor));
+                    self.mark_panel_dirty();
+                    return;
+                }
+                let mapped = match (verb.as_str(), args.as_str()) {
+                    ("volume-mute", _) => "audio-mute-toggle".to_owned(),
+                    ("volume-up", rest) => {
+                        if rest.is_empty() {
+                            "audio-volume-up".to_owned()
+                        } else {
+                            format!("audio-volume-up {rest}")
+                        }
+                    }
+                    ("volume-down", rest) => {
+                        if rest.is_empty() {
+                            "audio-volume-down".to_owned()
+                        } else {
+                            format!("audio-volume-down {rest}")
+                        }
+                    }
+                    ("settings-open-widget", "") if !widget_name.is_empty() => {
+                        let bar_name = if !bar_cfg.name.is_empty() {
+                            bar_cfg.name.as_str()
+                        } else {
+                            "main"
+                        };
+                        format!("settings-open-widget {bar_name} {widget_name}")
+                    }
+                    (_, "") => verb,
+                    (_, rest) => format!("{verb} {rest}"),
+                };
+                let _ = self.handle_action(&mapped);
+            }
+            WidgetAction::Exec(command) => {
+                let same_active_dmenu = self.dmenu_active
+                    && self.panel_manager.active() == Some(&PanelId::Launcher)
+                    && (self
+                        .active_dmenu_source_command
+                        .as_deref()
+                        .is_some_and(|src| is_same_bar_dmenu_command(src, &command))
+                        || bar_exec_matches_dmenu_prompt(
+                            &command,
+                            self.launcher.prompt_title.as_deref(),
+                        ));
+                if same_active_dmenu {
+                    self.dmenu_finished = Some(None);
+                    self.active_dmenu_source_command = None;
+                    self.last_bar_exec_command = None;
+                    self.last_bar_exec_anchor = None;
+                    self.suppress_bar_exec_dmenu_until = None;
+                    self.panel_manager.close();
+                    self.mark_panel_dirty();
+                    return;
+                }
+                let rapid_repeat = !self.dmenu_active
+                    && is_bar_dmenu_exec_command(&command)
+                    && self
+                        .last_bar_exec_command
+                        .as_ref()
+                        .is_some_and(|(prev, at)| {
+                            at.elapsed() <= Duration::from_millis(600)
+                                && is_same_bar_dmenu_command(prev, &command)
+                        });
+                if rapid_repeat {
+                    self.last_bar_exec_command = None;
+                    self.last_bar_exec_anchor = None;
+                    self.suppress_bar_exec_dmenu_until =
+                        Some(Instant::now() + Duration::from_millis(800));
+                    return;
+                }
+                if self.dmenu_active {
+                    self.dmenu_finished = Some(None);
+                    self.active_dmenu_source_command = None;
+                    self.panel_manager.close();
+                    self.mark_panel_dirty();
+                    self.last_bar_exec_anchor =
+                        Some((screen_anchor.0, screen_anchor.1, Instant::now()));
+                    self.last_bar_exec_command = Some((command.clone(), Instant::now()));
+                    self.suppress_bar_exec_dmenu_until = None;
+                    self.pending_bar_exec_commands.push(command);
+                    return;
+                }
+                self.last_bar_exec_anchor =
+                    Some((screen_anchor.0, screen_anchor.1, Instant::now()));
+                self.last_bar_exec_command = Some((command.clone(), Instant::now()));
+                self.suppress_bar_exec_dmenu_until = None;
+                let _ = crate::live_features::spawn_detached_shell_command(&command);
+            }
+            WidgetAction::None => {}
+        }
+    }
+
     fn apply_bar_event_for(
         &mut self,
         bar_cfg: &kaze_config::config_types::BarConfig,
         output_name: Option<&str>,
         event: BarEvent,
+        clicked_rect: Option<Rect>,
     ) {
         if !matches!(
             event,
@@ -14916,10 +15968,40 @@ impl ShellGuiState {
             bar_cfg.thickness.clamp(28, 72) as u32
         };
         let adjust_bar_anchor = |ax: f32, ay: f32| -> (f32, f32) {
+            match bar_cfg.position.as_str() {
+                "bottom" => (
+                    ax + bar_margin_ends as f32,
+                    (oh as i32 - bar_margin_edge - bar_height as i32) as f32 + ay,
+                ),
+                "left" => (ax + bar_margin_edge as f32, ay + bar_margin_ends as f32),
+                "right" => (
+                    (ow as i32 - bar_margin_edge - bar_height as i32) as f32 + ax,
+                    ay + bar_margin_ends as f32,
+                ),
+                _ => (ax + bar_margin_ends as f32, ay + bar_margin_edge as f32),
+            }
+        };
+        let popup_anchor_rect = |fallback_x: f32, fallback_y: f32| -> Rect {
+            let r = clicked_rect.unwrap_or(Rect {
+                x: (fallback_x - 14.0).max(0.0),
+                y: (fallback_y - 14.0).max(0.0),
+                width: 28.0,
+                height: 28.0,
+            });
             if vertical_bar {
-                (ax, ay + bar_margin_ends as f32)
+                Rect {
+                    x: 0.0,
+                    y: r.y.max(0.0),
+                    width: bar_height.max(24) as f32,
+                    height: r.height.max(24.0),
+                }
             } else {
-                (ax + bar_margin_ends as f32, ay)
+                Rect {
+                    x: r.x.max(0.0),
+                    y: 0.0,
+                    width: r.width.max(24.0),
+                    height: bar_height.max(24) as f32,
+                }
             }
         };
         match event {
@@ -14928,212 +16010,37 @@ impl ShellGuiState {
                 action,
                 anchor_x,
                 anchor_y,
-            } => match action {
-                WidgetAction::Ipc { verb, args } => {
-                    if verb == "taskbar-context-menu" {
-                        let snap = self.build_bar_snapshot();
-                        let pinned = if let Some(app_id) = args.strip_prefix("pinned:") {
-                            self.taskbar_pinned_apps
-                                .iter()
-                                .any(|p| p.eq_ignore_ascii_case(app_id))
-                        } else {
-                            self.running_windows
-                                .iter()
-                                .find(|w| w.id == args)
-                                .is_some_and(|w| {
-                                    self.taskbar_pinned_apps
-                                        .iter()
-                                        .any(|p| p.eq_ignore_ascii_case(&w.app_id))
-                                })
-                        };
-                        let entries = taskbar_context_menu_entries(&snap, &args, pinned);
-                        if !entries.is_empty() {
-                            self.panel_manager.close();
-                            self.dock_context_menu = None;
-                            self.tray_menu_hovered = None;
-                            self.tray_menu_scroll = 0.0;
-                            self.tray_submenu_path.clear();
-                            self.tray_submenu_hovered.clear();
-                            self.tray_submenu_scroll.clear();
-                            let (ax, ay) = adjust_bar_anchor(anchor_x, anchor_y);
-                            let output = output_name
-                                .filter(|n| !n.is_empty())
-                                .map(str::to_owned)
-                                .or_else(|| self.tooltip_output.clone())
-                                .or_else(|| self.focused_output.clone())
-                                .or_else(|| Some(self.default_output_name()));
-                            self.active_tray_menu = Some(ActiveTrayMenu {
-                                item_id: format!("__taskbar__:{args}"),
-                                menu_path: String::new(),
-                                anchor_x: ax.round() as i32,
-                                anchor_y: (ay
-                                    + if vertical_bar {
-                                        0.0
-                                    } else {
-                                        bar_margin_edge as f32
-                                    })
-                                .round() as i32,
-                                local_anchor_rect: Some(Rect {
-                                    x: anchor_x.max(0.0),
-                                    y: anchor_y.max(0.0),
-                                    width: 28.0,
-                                    height: bar_height.max(24) as f32,
-                                }),
-                                output,
-                                serial: self.last_input_serial.take(),
-                                from_dock: false,
-                                view: TrayMenuView { items: entries },
-                            });
-                            self.mark_tray_dirty();
-                        }
-                        return;
-                    }
-                    if verb == "panel-toggle" || verb == "panel-open" {
-                        let (panel, page) = args.split_once(char::is_whitespace).map_or(
-                            (args.as_str(), None),
-                            |(p, r)| {
-                                let r = r.trim();
-                                (p, (!r.is_empty()).then_some(r))
-                            },
-                        );
-                        let (ax, ay) = adjust_bar_anchor(anchor_x, anchor_y);
-                        self.open_or_toggle_panel(
-                            verb == "panel-toggle",
-                            panel,
-                            page,
-                            Some((ax, ay)),
-                        );
-                        self.mark_panel_dirty();
-                        return;
-                    }
-                    let mapped = match (verb.as_str(), args.as_str()) {
-                        ("volume-mute", _) => "audio-mute-toggle".to_owned(),
-                        ("volume-up", rest) => {
-                            if rest.is_empty() {
-                                "audio-volume-up".to_owned()
-                            } else {
-                                format!("audio-volume-up {rest}")
-                            }
-                        }
-                        ("volume-down", rest) => {
-                            if rest.is_empty() {
-                                "audio-volume-down".to_owned()
-                            } else {
-                                format!("audio-volume-down {rest}")
-                            }
-                        }
-                        ("settings-open-widget", "") if !widget_name.is_empty() => {
-                            let bar_name = if !bar_cfg.name.is_empty() {
-                                bar_cfg.name.as_str()
-                            } else {
-                                "main"
-                            };
-                            format!("settings-open-widget {bar_name} {widget_name}")
-                        }
-                        (_, "") => verb,
-                        (_, rest) => format!("{verb} {rest}"),
-                    };
-                    let _ = self.handle_action(&mapped);
-                }
-                WidgetAction::Exec(command) => {
-                    let _ = crate::live_features::spawn_detached_shell_command(&command);
-                }
-                WidgetAction::None => {}
-            },
+            } => {
+                let screen_anchor = adjust_bar_anchor(anchor_x, anchor_y);
+                let popup_rect = popup_anchor_rect(anchor_x, anchor_y);
+                self.apply_bar_widget_action(
+                    bar_cfg,
+                    output_name,
+                    &widget_name,
+                    action,
+                    screen_anchor,
+                    popup_rect,
+                );
+            }
             BarEvent::DeadZoneAction {
                 action,
                 anchor_x,
                 anchor_y,
-            } => match action {
-                WidgetAction::Ipc { verb, args } => {
-                    if verb == "taskbar-context-menu" {
-                        let snap = self.build_bar_snapshot();
-                        let pinned = if let Some(app_id) = args.strip_prefix("pinned:") {
-                            self.taskbar_pinned_apps
-                                .iter()
-                                .any(|p| p.eq_ignore_ascii_case(app_id))
-                        } else {
-                            self.running_windows
-                                .iter()
-                                .find(|w| w.id == args)
-                                .is_some_and(|w| {
-                                    self.taskbar_pinned_apps
-                                        .iter()
-                                        .any(|p| p.eq_ignore_ascii_case(&w.app_id))
-                                })
-                        };
-                        let entries = taskbar_context_menu_entries(&snap, &args, pinned);
-                        if !entries.is_empty() {
-                            self.panel_manager.close();
-                            self.dock_context_menu = None;
-                            self.tray_menu_hovered = None;
-                            self.tray_menu_scroll = 0.0;
-                            self.tray_submenu_path.clear();
-                            self.tray_submenu_hovered.clear();
-                            self.tray_submenu_scroll.clear();
-                            let (ax, ay) = adjust_bar_anchor(anchor_x, anchor_y);
-                            let output = output_name
-                                .filter(|n| !n.is_empty())
-                                .map(str::to_owned)
-                                .or_else(|| self.tooltip_output.clone())
-                                .or_else(|| self.focused_output.clone())
-                                .or_else(|| Some(self.default_output_name()));
-                            self.active_tray_menu = Some(ActiveTrayMenu {
-                                item_id: format!("__taskbar__:{args}"),
-                                menu_path: String::new(),
-                                anchor_x: ax.round() as i32,
-                                anchor_y: (ay
-                                    + if vertical_bar {
-                                        0.0
-                                    } else {
-                                        bar_margin_edge as f32
-                                    })
-                                .round() as i32,
-                                local_anchor_rect: Some(Rect {
-                                    x: anchor_x.max(0.0),
-                                    y: anchor_y.max(0.0),
-                                    width: 28.0,
-                                    height: bar_height.max(24) as f32,
-                                }),
-                                output,
-                                serial: self.last_input_serial.take(),
-                                from_dock: false,
-                                view: TrayMenuView { items: entries },
-                            });
-                            self.mark_tray_dirty();
-                        }
-                        return;
-                    }
-                    if verb == "panel-toggle" || verb == "panel-open" {
-                        let (panel, page) = args.split_once(char::is_whitespace).map_or(
-                            (args.as_str(), None),
-                            |(p, r)| {
-                                let r = r.trim();
-                                (p, (!r.is_empty()).then_some(r))
-                            },
-                        );
-                        let (ax, ay) = adjust_bar_anchor(anchor_x, anchor_y);
-                        self.open_or_toggle_panel(
-                            verb == "panel-toggle",
-                            panel,
-                            page,
-                            Some((ax, ay)),
-                        );
-                        self.mark_panel_dirty();
-                        return;
-                    }
-                    let mapped = match (verb.as_str(), args.as_str()) {
-                        (_, "") => verb,
-                        (_, rest) => format!("{verb} {rest}"),
-                    };
-                    let _ = self.handle_action(&mapped);
-                }
-                WidgetAction::Exec(command) => {
-                    let _ = crate::live_features::spawn_detached_shell_command(&command);
-                }
-                WidgetAction::None => {}
-            },
+            } => {
+                let screen_anchor = adjust_bar_anchor(anchor_x, anchor_y);
+                let popup_rect = popup_anchor_rect(anchor_x, anchor_y);
+                self.apply_bar_widget_action(
+                    bar_cfg,
+                    output_name,
+                    "",
+                    action,
+                    screen_anchor,
+                    popup_rect,
+                );
+            }
             BarEvent::SwitchWorkspace(id) => {
+                self.last_bar_exec_anchor = None;
+                self.last_bar_exec_command = None;
                 self.active_workspace = id;
                 self.motion.notify_workspace(id);
                 self.trigger_bar_workspace_peek();
@@ -15141,6 +16048,8 @@ impl ShellGuiState {
                 self.mark_bar_dirty();
             }
             BarEvent::FocusWindow(id) => {
+                self.last_bar_exec_anchor = None;
+                self.last_bar_exec_command = None;
                 let snap = self.build_bar_snapshot();
                 match resolve_taskbar_click(&snap, &id) {
                     Some(TaskbarClickAction::LaunchPinned(app_id)) => {
@@ -15165,10 +16074,15 @@ impl ShellGuiState {
                 }
             }
             BarEvent::CloseWindow(id) => {
+                self.last_bar_exec_anchor = None;
                 self.pending_close_window = Some(id);
             }
             BarEvent::TrayActivate(id) => {
+                self.last_bar_exec_anchor = None;
                 self.close_tray_menu();
+                let local_cx = clicked_rect.map_or(0.0, |r| r.x + r.width * 0.5);
+                let local_cy = clicked_rect.map_or(0.0, |r| r.y + r.height * 0.5);
+                let (ax, ay) = adjust_bar_anchor(local_cx, local_cy);
                 if id == "__tray_drawer__" {
                     let tray_cfg_raw = self.settings.config.widgets.get("tray");
                     let tray_cfg = kaze_shell_bar::widgets_rich::resolve_tray_config(tray_cfg_raw);
@@ -15221,12 +16135,13 @@ impl ShellGuiState {
                             .or_else(|| self.tooltip_output.clone())
                             .or_else(|| self.focused_output.clone())
                             .or_else(|| Some(self.default_output_name()));
+                        let rect = popup_anchor_rect(local_cx, local_cy);
                         self.active_tray_menu = Some(ActiveTrayMenu {
                             item_id: "__tray_drawer__".to_owned(),
                             menu_path: String::new(),
-                            anchor_x: bar_margin_ends,
-                            anchor_y: bar_margin_edge + bar_height as i32,
-                            local_anchor_rect: None,
+                            anchor_x: ax.round() as i32,
+                            anchor_y: ay.round() as i32,
+                            local_anchor_rect: Some(rect),
                             output,
                             serial: self.last_input_serial.take(),
                             from_dock: false,
@@ -15237,12 +16152,13 @@ impl ShellGuiState {
                 } else {
                     self.pending_tray_commands.push(LiveTrayCommand::Activate {
                         id,
-                        x: bar_margin_ends,
-                        y: bar_margin_edge + bar_height as i32,
+                        x: ax.round() as i32,
+                        y: ay.round() as i32,
                     });
                 }
             }
             BarEvent::TrayContextMenu { id, x, y } => {
+                self.last_bar_exec_anchor = None;
                 if self
                     .active_tray_menu
                     .as_ref()
@@ -15252,21 +16168,16 @@ impl ShellGuiState {
                 } else {
                     self.panel_manager.close();
                     let (ax, ay) = adjust_bar_anchor(x, y);
+                    let rect = popup_anchor_rect(x, y);
                     self.pending_tray_commands.push(LiveTrayCommand::OpenMenu {
                         id,
                         x: ax.round() as i32,
-                        y: (ay
-                            + if vertical_bar {
-                                0.0
-                            } else {
-                                bar_margin_edge as f32
-                            })
-                        .round() as i32,
+                        y: ay.round() as i32,
                         local_anchor_rect: Some((
-                            x.max(0.0).round() as i32,
-                            y.max(0.0).round() as i32,
-                            28,
-                            bar_height.max(24) as i32,
+                            rect.x.round() as i32,
+                            rect.y.round() as i32,
+                            rect.width.round() as i32,
+                            rect.height.round() as i32,
                         )),
                         serial: self.last_input_serial.take(),
                     });
@@ -15274,6 +16185,7 @@ impl ShellGuiState {
             }
             BarEvent::ScreenshotMenu { x, y } => {
                 use kaze_shell_bar::tray_menu::TrayMenuItem;
+                self.last_bar_exec_anchor = None;
                 self.panel_manager.close();
                 self.dock_context_menu = None;
                 self.tray_menu_hovered = None;
@@ -15282,6 +16194,7 @@ impl ShellGuiState {
                 self.tray_submenu_hovered.clear();
                 self.tray_submenu_scroll.clear();
                 let (ax, ay) = adjust_bar_anchor(x, y);
+                let rect = popup_anchor_rect(x, y);
                 let output = output_name
                     .filter(|n| !n.is_empty())
                     .map(str::to_owned)
@@ -15292,19 +16205,8 @@ impl ShellGuiState {
                     item_id: "__screenshot__".to_owned(),
                     menu_path: String::new(),
                     anchor_x: ax.round() as i32,
-                    anchor_y: (ay
-                        + if vertical_bar {
-                            0.0
-                        } else {
-                            bar_margin_edge as f32
-                        })
-                    .round() as i32,
-                    local_anchor_rect: Some(Rect {
-                        x: x.max(0.0),
-                        y: y.max(0.0),
-                        width: 28.0,
-                        height: bar_height.max(24) as f32,
-                    }),
+                    anchor_y: ay.round() as i32,
+                    local_anchor_rect: Some(rect),
                     output,
                     serial: self.last_input_serial.take(),
                     from_dock: false,
@@ -16022,12 +16924,18 @@ impl ShellGuiState {
             ("Hyprland", is_hyprland_compositor()),
         ];
         let min_brightness = f32::from(min_brightness_percent(&config.brightness)) / 100.0;
+        let smooth_scroll = self.motion.sync_cc_scroll(self.cc_scroll);
+        let smooth_sidebar_scroll = self.motion.sync_cc_sidebar_scroll(self.cc_sidebar_scroll);
+        let popup_open = model.active_tab == ControlCenterTab::Audio && audio_device_menu.is_some()
+            || (model.active_tab == ControlCenterTab::Network && network_password_prompt.is_some())
+            || (model.active_tab == ControlCenterTab::Bluetooth && bluetooth_pairing.is_some());
+        let popup_progress = self.motion.sync_cc_popup(popup_open);
         let state = ControlCenterRenderState {
             model,
             unavailable_tabs: &unavailable_tabs,
             interaction,
-            scroll_offset: self.cc_scroll,
-            sidebar_scroll_offset: self.cc_sidebar_scroll,
+            scroll_offset: smooth_scroll,
+            sidebar_scroll_offset: smooth_sidebar_scroll,
             time_text: &self.clock_text,
             media_art: self.media_art_path.as_deref().map(Path::new),
             media_players: &media_players,
@@ -16060,7 +16968,6 @@ impl ShellGuiState {
             calendar_event_days: &calendar_event_days,
             network_available: self.wifi_enabled || self.network_connected,
             network_details: &self.network_status,
-            external_ip: &self.external_ip,
             network_scanning: self.network_scanning,
             access_points: &access_points,
             vpns: &vpns,
@@ -16127,6 +17034,7 @@ impl ShellGuiState {
             tab_offset_y,
             tab_fade,
             sidebar_indicator,
+            popup_progress,
             now_ms: ui_now_ms,
         };
         let metadata = ControlCenterMetadata {
@@ -16423,6 +17331,11 @@ impl ShellGuiState {
     ) -> Option<RenderedPanel> {
         self.last_panel_monitor = (monitor_w, monitor_h);
         let max_body_size = Some(self.panel_max_body_size(monitor_w, monitor_h));
+        let pressed_panel_hit = self
+            .pressed_target
+            .as_ref()
+            .filter(|t| t.surface_id == "kaze-panel")
+            .map(|t| t.hit_id.clone());
         let bar = BarGeometry {
             bar_height: self.bar_height,
             bar_margin_edge: self.bar_margin_edge,
@@ -16452,6 +17365,7 @@ impl ShellGuiState {
                     self.motion.sync_launcher(selected, target_scroll);
                 let panel_input = panels::PanelInteraction {
                     hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
                     ..panels::PanelInteraction::default()
                 };
                 let now_ms = self.ui_started_at.elapsed().as_millis() as u64;
@@ -16500,6 +17414,13 @@ impl ShellGuiState {
                         "/session".to_owned(),
                         "Lock, suspend, reboot, or shut down".to_owned(),
                         "power".to_owned(),
+                    ),
+                    (
+                        "vm".to_owned(),
+                        "Virtual Machines".to_owned(),
+                        "/vm".to_owned(),
+                        "Launch, SSH, and manage KVM virtual machines".to_owned(),
+                        "cpu".to_owned(),
                     ),
                 ];
                 overview_providers.extend(self.launcher_dmenu_overview.iter().cloned());
@@ -16571,6 +17492,7 @@ impl ShellGuiState {
                     can_move_down: d.5,
                     anchor_rect: d.6,
                 });
+                let popup_progress = self.motion.sync_launcher_ctx(context_menu.is_some());
                 let state = panels::LauncherRenderState {
                     query: &display_query,
                     input: Some(&search_input),
@@ -16593,6 +17515,7 @@ impl ShellGuiState {
                         .position(|name| Some(name.as_str()) == self.launcher.category())
                         .unwrap_or(0),
                     context_menu,
+                    popup_progress,
                     providers_overview: &providers_overview,
                     drag_source_index: self.launcher_drag_source,
                     reorder_target: self.launcher_reorder_target,
@@ -16613,8 +17536,8 @@ impl ShellGuiState {
                 let focused = self.cc_keyboard_focused_hit.clone();
                 let panel_input = panels::PanelInteraction {
                     hovered: hovered.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
                     focused: focused.as_deref(),
-                    ..panels::PanelInteraction::default()
                 };
                 self.render_control_center_parity(
                     bar,
@@ -16693,6 +17616,7 @@ impl ShellGuiState {
                     .collect();
                 let extra_input = extras::Interaction {
                     hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
                     ..extras::Interaction::default()
                 };
                 let display_clip_query = if self.clipboard_preedit.is_empty() {
@@ -16787,8 +17711,12 @@ impl ShellGuiState {
                     .collect();
                 let extra_input = extras::Interaction {
                     hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
                     ..extras::Interaction::default()
                 };
+                let (month_offset_x, month_fade, agenda_offset) =
+                    self.motion
+                        .sync_calendar(year, month, self.calendar_agenda_scroll);
                 parity_bridge::render_calendar_panel_parity(
                     &self.settings.config,
                     &self.style,
@@ -16801,7 +17729,9 @@ impl ShellGuiState {
                             .flatten(),
                         selected: Some(self.calendar.selected_day),
                         events: &events,
-                        agenda_offset: self.calendar_agenda_scroll,
+                        agenda_offset,
+                        month_offset_x,
+                        month_fade,
                         hide_passed: self
                             .settings
                             .config
@@ -16869,6 +17799,7 @@ impl ShellGuiState {
                     .collect();
                 let extra_input = extras::Interaction {
                     hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
                     ..extras::Interaction::default()
                 };
                 let mode = match sw_cfg.style {
@@ -16885,6 +17816,12 @@ impl ShellGuiState {
                         extras::SwitcherMode::Icons
                     }
                 };
+                let selection_glide = (!items.is_empty())
+                    .then(|| {
+                        self.motion
+                            .sync_switcher(self.switcher.selected % items.len())
+                    })
+                    .flatten();
                 parity_bridge::render_switcher_panel_parity(
                     &self.settings.config,
                     &self.style,
@@ -16894,6 +17831,7 @@ impl ShellGuiState {
                         mode,
                         items: &items,
                         selected: self.switcher.selected,
+                        selection_glide,
                         grid_first_row: self.switcher_grid_row,
                         show_count: sw_cfg.show_count,
                         show_caption: sw_cfg.show_caption,
@@ -16910,6 +17848,7 @@ impl ShellGuiState {
                 let style = &self.style;
                 let extra_input = extras::Interaction {
                     hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
                     ..extras::Interaction::default()
                 };
                 let tiles: Vec<_> = self
@@ -16966,6 +17905,11 @@ impl ShellGuiState {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let popup_progress = self.motion.sync_wp_menu(
+                    self.wallpaper_monitor_menu_open
+                        || self.wallpaper_palette_menu_open
+                        || self.wallpaper_color_picker_open,
+                );
                 parity_bridge::render_wallpaper_panel_parity(
                     config,
                     style,
@@ -16993,6 +17937,7 @@ impl ShellGuiState {
                         palette_menu_open: self.wallpaper_palette_menu_open,
                         palette_options: &palette_opts,
                         color_picker_open: self.wallpaper_color_picker_open,
+                        popup_progress,
                         interaction: extra_input,
                         ..extras::WallpaperState::default()
                     },
@@ -17050,21 +17995,39 @@ impl ShellGuiState {
                 )
             }
             PanelId::Custom(name) if name == "settings" => {
-                let content_scroll = self.motion.sync_settings_scroll(self.settings_scroll);
                 let active_tab = self.settings.active_tab();
                 let page = self.settings_page.filter(|(tab, _)| *tab == active_tab);
+                let tab_idx = page.map_or_else(|| settings_page(active_tab), |(_, index)| index);
+                let subtab_idx = if page.is_some() {
+                    self.settings_subtab
+                } else {
+                    0
+                };
+                let (
+                    sidebar_indicator_y,
+                    content_offset_x,
+                    content_offset_y,
+                    content_fade,
+                    menu_progress,
+                    content_scroll,
+                    sidebar_scroll,
+                ) = self.motion.sync_settings_motion(
+                    tab_idx,
+                    parity_session::settings_tab_rail_y(tab_idx),
+                    subtab_idx,
+                    self.settings_subview,
+                    self.settings_menu_open,
+                    self.settings_scroll,
+                    self.settings_sidebar_scroll,
+                );
                 let overridden_refs: Vec<&str> = self
                     .settings_overridden_paths
                     .iter()
                     .map(String::as_str)
                     .collect();
                 let state = SettingsParity {
-                    tab: page.map_or_else(|| settings_page(active_tab), |(_, index)| index),
-                    active_subtab: if page.is_some() {
-                        self.settings_subtab
-                    } else {
-                        0
-                    },
+                    tab: tab_idx,
+                    active_subtab: subtab_idx,
                     expanded_groups: self.settings_expanded_groups.as_deref(),
                     query: self.settings.query(),
                     advanced: self.settings_advanced,
@@ -17074,12 +18037,12 @@ impl ShellGuiState {
                     focused_hit: self.settings_focus.as_deref(),
                     hovered_hit: self.panel_hover.as_deref(),
                     content_scroll,
-                    sidebar_scroll: self.settings_sidebar_scroll,
+                    sidebar_scroll,
                 };
                 let subview = match self.settings_subview {
                     1 => parity_session::SettingsSubview::PaletteInspector,
                     2 => parity_session::SettingsSubview::Hooks,
-                    3 => parity_session::SettingsSubview::PluginStore,
+                    3 => parity_session::SettingsSubview::Plugins,
                     4 => self
                         .settings_target_widget
                         .as_deref()
@@ -17097,6 +18060,7 @@ impl ShellGuiState {
                     focused_text_caret,
                     now_ms: self.motion_elapsed_ms(),
                     menu_open: self.settings_menu_open,
+                    menu_progress,
                     subview,
                     scrollbar_hovered: matches!(
                         self.panel_hover.as_deref(),
@@ -17106,6 +18070,10 @@ impl ShellGuiState {
                         self.panel_hover.as_deref(),
                         Some("settings-sidebar-scrollbar" | "sidebar-scroll")
                     ),
+                    sidebar_indicator_y,
+                    content_offset_x,
+                    content_offset_y,
+                    content_fade,
                 };
                 let (w, h) = self
                     .settings_window_size
@@ -17283,8 +18251,14 @@ impl ShellGuiState {
                     .collect();
                 let hub_input = extras::Interaction {
                     hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
                     ..extras::Interaction::default()
                 };
+                let hub_tab_idx =
+                    usize::from(self.theme_hub_tab == extras::ThemeHubTab::Palettes) as u8;
+                let (tab_offset_x, tab_fade, scroll_offset) = self
+                    .motion
+                    .sync_theme_hub(hub_tab_idx, self.theme_hub_scroll);
                 parity_bridge::render_theme_hub_panel_parity(
                     &self.settings.config,
                     &self.style,
@@ -17296,7 +18270,9 @@ impl ShellGuiState {
                         dark_mode,
                         presets: &presets,
                         palettes: &palettes,
-                        scroll_offset: self.theme_hub_scroll,
+                        scroll_offset,
+                        tab_offset_x,
+                        tab_fade,
                         interaction: hub_input,
                     },
                 )
@@ -17321,8 +18297,10 @@ impl ShellGuiState {
                     .collect();
                 let kb_interaction = extras::Interaction {
                     hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
                     ..extras::Interaction::default()
                 };
+                let scroll_offset = self.motion.sync_keybinds_scroll(self.keybinds_scroll);
                 parity_bridge::render_keybinds_panel_parity(
                     &self.settings.config,
                     &self.style,
@@ -17333,8 +18311,65 @@ impl ShellGuiState {
                         input: Some(&kb_input),
                         cursor: Some(cursor_chars),
                         now_ms,
-                        scroll_offset: self.keybinds_scroll,
+                        scroll_offset,
                         interaction: kb_interaction,
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "vm" => {
+                let now_ms = self.motion_elapsed_ms();
+                let mut name_input = self.vm_hub_name_input.clone();
+                if self.vm_hub_tab == extras::VmHubTab::Create {
+                    name_input.focus(true, now_ms);
+                }
+                let cursor_chars = {
+                    let val = name_input.value();
+                    let byte_at = name_input.cursor().min(val.len());
+                    val[..byte_at].chars().count()
+                };
+                let items: Vec<extras::VmHubItem<'_>> = self
+                    .vm_hub_items
+                    .iter()
+                    .map(|v| extras::VmHubItem {
+                        name: v.name.as_str(),
+                        distro: v.distro.as_str(),
+                        state: v.state.as_str(),
+                        ssh_port: v.ssh_port,
+                        cpus: v.cpus,
+                        mem_mb: v.mem_mb,
+                        disk: v.disk_size.as_str(),
+                        firmware: v.firmware.as_str(),
+                    })
+                    .collect();
+                let vm_interaction = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    ..extras::Interaction::default()
+                };
+                let vm_tab_idx = usize::from(self.vm_hub_tab == extras::VmHubTab::Create) as u8;
+                let (tab_offset_x, tab_fade, scroll_offset) =
+                    self.motion.sync_vm_hub(vm_tab_idx, self.vm_hub_scroll);
+                parity_bridge::render_vm_hub_panel_parity(
+                    &self.settings.config,
+                    &self.style,
+                    monitor_h,
+                    &extras::VmHubState {
+                        tab: self.vm_hub_tab,
+                        kvm_ready: self.vm_hub_kvm_ready,
+                        cli_available: self.vm_hub_cli_available,
+                        status_message: &self.vm_hub_status,
+                        items: &items,
+                        distros: extras::DEFAULT_VM_DISTROS,
+                        armed_delete: self.vm_hub_armed_delete.as_deref(),
+                        selected_preset: self.vm_hub_preset,
+                        name_query: name_input.value(),
+                        name_input: Some(&name_input),
+                        name_cursor: Some(cursor_chars),
+                        now_ms,
+                        scroll_offset,
+                        tab_offset_x,
+                        tab_fade,
+                        interaction: vm_interaction,
                     },
                 )
             }
@@ -17392,7 +18427,6 @@ impl ShellGuiState {
                 let surface = parity_session::render_setup_wizard_parity(
                     &parity_session::SetupWizardParity {
                         wallpaper: self.wallpaper_path.as_deref().unwrap_or(""),
-                        telemetry: self.wizard_telemetry,
                         theme: theme_str,
                         use_wallpaper_colors: self.wizard_wallpaper_colors,
                         selected_palette: &self.setup_palette,
@@ -17590,6 +18624,7 @@ impl ShellGuiState {
                         now_ms: self.motion_elapsed_ms(),
                         interaction: extras::Interaction {
                             hovered: self.panel_hover.as_deref(),
+                            pressed: pressed_panel_hit.as_deref(),
                             ..extras::Interaction::default()
                         },
                     },
@@ -18843,11 +19878,36 @@ impl ShellGuiState {
         self.append_hot_corners_for_output(None, host_bar_layer, &mut surfaces);
         self.append_dock_for_output(primary_out.as_deref(), true, &mut surfaces);
 
+        let panel_anchor_x = self.panel_manager.context().anchor_x;
+        let panel_anchor_y = self.panel_manager.context().anchor_y;
+        let primary_bar =
+            self.primary_bar_config_for_output(primary_out.as_deref(), monitor_w, monitor_h);
+        let bar_edge = primary_bar.position.as_str();
+        let panel_palette = Palette::from_theme_style(&self.style);
+        let outline = panel_palette.color(kaze_ui::ColorRole::OutlineVariant);
+        let accent = panel_palette.color(kaze_ui::ColorRole::Primary);
+        let panel_radius = 16.0
+            * self
+                .settings
+                .config
+                .shell
+                .corner_radius_scale
+                .clamp(0.0, 2.0);
+        self.motion.set_panel_bar_theme(
+            bar_edge,
+            panel_radius,
+            kaze_render::core::styles::ColorF::rgba(outline.r, outline.g, outline.b, outline.a),
+            kaze_render::core::styles::ColorF::rgba(accent.r, accent.g, accent.b, accent.a),
+        );
+        let next_center = self.estimate_panel_target_center(active.as_ref(), monitor_w, monitor_h);
+        self.motion.set_panel_target_center(next_center);
         self.motion.notify_panel_change(
             active.as_ref(),
             self.last_panel_spec.clone(),
             self.last_panel_scene.as_ref(),
         );
+        self.motion
+            .set_panel_anchor_xy(panel_anchor_x, panel_anchor_y);
         let fallback_shield_kb = if is_hyprland_compositor() {
             KeyboardMode::Exclusive
         } else {
@@ -18919,19 +19979,35 @@ impl ShellGuiState {
                         self.render_fallback_panel(&active, monitor_w)
                     };
                 self.last_panel_hits = panel.hits;
+                if let Some(ref hover_id) = self.panel_hover {
+                    if let Some(hit) = self
+                        .last_panel_hits
+                        .iter()
+                        .rev()
+                        .find(|h| &h.id == hover_id && is_glidable_panel_hit(h))
+                    {
+                        self.motion.reanchor_panel_hover_rect(hit.rect);
+                    }
+                }
                 let (panel_anchor, panel_margins) = if !is_settings_toplevel {
+                    let has_bar_anchor = self.panel_manager.context().anchor_x.is_some()
+                        || self.panel_manager.context().anchor_y.is_some();
                     let is_dropdown = matches!(
                         active,
                         PanelId::ControlCenter | PanelId::Calendar | PanelId::Notifications
                     ) || matches!(
                         &active,
-                        PanelId::Custom(name) if matches!(name.as_str(), "wallpaper" | "session" | "color-picker")
+                        PanelId::Custom(name)
+                            if matches!(name.as_str(), "wallpaper" | "session" | "color-picker")
+                                || (has_bar_anchor
+                                    && matches!(name.as_str(), "vm" | "theme-hub" | "keybinds"))
                     );
                     let panel_cfg = &self.settings.config.shell.panel;
                     let (screen_pos, open_near_click) = match &active {
                         PanelId::Launcher => (
                             panel_cfg.launcher_position.as_str(),
-                            panel_cfg.open_near_click_launcher,
+                            panel_cfg.open_near_click_launcher
+                                || (self.dmenu_active && has_bar_anchor),
                         ),
                         PanelId::Clipboard => (
                             panel_cfg.clipboard_position.as_str(),
@@ -18954,14 +20030,12 @@ impl ShellGuiState {
                         }
                         _ => ("auto", false),
                     };
-                    let bar_pos = self
-                        .settings
-                        .config
-                        .bars
-                        .first()
-                        .map(|bar| bar.position.as_str())
-                        .unwrap_or("top");
-                    let strip = self.bar_height as i32 + self.bar_margin_edge + 6;
+                    let bar_pos = primary_bar.position.as_str();
+                    let strip = if primary_out.is_none() {
+                        self.bar_height as i32 + self.bar_margin_edge + 6
+                    } else {
+                        primary_bar.thickness.clamp(28, 72) + primary_bar.margin_edge.max(0) + 6
+                    };
                     let anchor_x = self.panel_manager.context().anchor_x;
                     let anchor_y = self.panel_manager.context().anchor_y;
                     if is_dropdown
@@ -19031,6 +20105,25 @@ impl ShellGuiState {
                         .map(|(bx, by, bw, bh)| (bx, by, bw, bh, self.style.radius))
                 };
                 let mut panel_scene = panel.scene;
+                let hover_overlay_excluded = matches!(
+                    &active,
+                    PanelId::Custom(name)
+                        if matches!(
+                            name.as_str(),
+                            "eyedropper" | "region-capture" | "annotate" | "color-picker" | "plugin-layer"
+                        )
+                );
+                if !hover_overlay_excluded {
+                    if let Some((hover_rect, alpha, _press)) = self.motion.panel_hover_overlay() {
+                        paint_panel_hover_overlay(
+                            &mut panel_scene,
+                            &panel_spec,
+                            &self.style,
+                            hover_rect,
+                            alpha,
+                        );
+                    }
+                }
                 if !is_settings_toplevel {
                     self.last_panel_spec = Some(panel_spec.clone());
                     self.last_panel_scene = Some(panel_scene.clone());
@@ -19059,6 +20152,10 @@ impl ShellGuiState {
                 }
                 surfaces.push((panel_spec, panel_scene));
             }
+            if let Some((handoff_spec, handoff_scene)) = self.motion.handoff_closing_panel_surface()
+            {
+                surfaces.push((handoff_spec, handoff_scene));
+            }
         } else {
             self.rendered_panel = None;
             self.last_panel_hits.clear();
@@ -19071,6 +20168,38 @@ impl ShellGuiState {
             }
         }
 
+        let tray_sync_edge = if self.active_tray_menu.as_ref().is_some_and(|m| m.from_dock) {
+            match self.settings.config.dock.position {
+                kaze_config::config_types::DockEdge::Top => "top",
+                kaze_config::config_types::DockEdge::Left => "left",
+                kaze_config::config_types::DockEdge::Right => "right",
+                kaze_config::config_types::DockEdge::Bottom => "bottom",
+            }
+        } else {
+            match self
+                .settings
+                .config
+                .bars
+                .first()
+                .map(|bar| bar.position.as_str())
+                .unwrap_or("top")
+            {
+                "bottom" => "bottom",
+                "left" => "left",
+                "right" => "right",
+                _ => "top",
+            }
+        };
+        let tray_key = (!self.locked)
+            .then(|| self.active_tray_menu.as_ref().map(|m| m.item_id.as_str()))
+            .flatten();
+        let tray_depth = if tray_key.is_some() {
+            self.tray_submenu_path.len()
+        } else {
+            0
+        };
+        self.motion
+            .sync_tray_menu(tray_key, tray_sync_edge, tray_depth);
         if !self.locked {
             if let Some(active_menu) = &self.active_tray_menu {
                 let menu_width = if active_menu.item_id == "__tray_drawer__" {
@@ -19087,14 +20216,20 @@ impl ShellGuiState {
                 } else {
                     220
                 };
+                let root_scroll = self.motion.sync_tray_scroll(0, self.tray_menu_scroll);
                 let mut menu = TrayMenu::level_with_interaction(
                     &active_menu.view.items,
                     menu_width,
                     &self.style,
                     self.tray_menu_hovered,
-                    self.tray_menu_scroll,
+                    root_scroll,
                 );
-                let scene = menu.scene(&self.style);
+                let root_band = self
+                    .tray_menu_hovered
+                    .and_then(|idx| menu.entry_visual_band(idx));
+                let root_pill = self.motion.sync_tray_hover(0, root_band);
+                menu = menu.with_hover_motion(root_pill);
+                let mut scene = menu.scene(&self.style);
                 let bar_pos = self
                     .settings
                     .config
@@ -19161,21 +20296,21 @@ impl ShellGuiState {
                         Scene::new(monitor_w, monitor_h),
                     ));
                 }
-                surfaces.push((
-                    SurfaceSpec {
-                        id: "kaze-tray-menu".to_owned(),
-                        namespace: "kaze-panel".to_owned(),
-                        role: LayerRole::Overlay,
-                        anchor: Anchor::TOP | Anchor::LEFT,
-                        width: menu.size.0,
-                        height: menu.size.1,
-                        exclusive_zone: -1,
-                        margins: (top, 0, 0, left),
-                        keyboard_mode: KeyboardMode::OnDemand,
-                        input_rect: None,
-                    },
-                    scene,
-                ));
+                let tray_spec = SurfaceSpec {
+                    id: "kaze-tray-menu".to_owned(),
+                    namespace: "kaze-panel".to_owned(),
+                    role: LayerRole::Overlay,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: menu.size.0,
+                    height: menu.size.1,
+                    exclusive_zone: -1,
+                    margins: (top, 0, 0, left),
+                    keyboard_mode: KeyboardMode::OnDemand,
+                    input_rect: None,
+                };
+                self.motion
+                    .apply_tray_menu_transition(&tray_spec, &mut scene);
+                surfaces.push((tray_spec, scene));
                 let mut cur_items = active_menu.view.items.as_slice();
                 let mut parent_rect = (left, top, menu.size.0, menu.size.1);
                 let mut parent_menu = menu;
@@ -19188,11 +20323,12 @@ impl ShellGuiState {
                         .unwrap_or(0.0)
                         .round() as i32;
                     let sub_hovered = self.tray_submenu_hovered.get(level_idx).copied().flatten();
-                    let sub_scroll = self
+                    let raw_sub_scroll = self
                         .tray_submenu_scroll
                         .get(level_idx)
                         .copied()
                         .unwrap_or(0.0);
+                    let sub_scroll = self.motion.sync_tray_scroll(level_idx + 1, raw_sub_scroll);
                     let mut sub_menu = TrayMenu::level_with_interaction(
                         children,
                         220,
@@ -19200,32 +20336,41 @@ impl ShellGuiState {
                         sub_hovered,
                         sub_scroll,
                     );
-                    let sub_scene = sub_menu.scene(&self.style);
+                    let sub_band = sub_hovered.and_then(|idx| sub_menu.entry_visual_band(idx));
+                    let sub_pill = self.motion.sync_tray_hover(level_idx + 1, sub_band);
+                    sub_menu = sub_menu.with_hover_motion(sub_pill);
+                    let mut sub_scene = sub_menu.scene(&self.style);
                     let (sub_left, sub_top, sub_w, sub_h) = TrayMenu::submenu_layer_rect(
                         parent_rect,
                         row_y,
                         sub_menu.size,
                         (monitor_w, monitor_h),
                     );
-                    surfaces.push((
-                        SurfaceSpec {
-                            id: format!("kaze-tray-submenu-{}", level_idx + 1),
-                            namespace: "kaze-panel".to_owned(),
-                            role: LayerRole::Overlay,
-                            anchor: Anchor::TOP | Anchor::LEFT,
-                            width: sub_w,
-                            height: sub_h,
-                            exclusive_zone: -1,
-                            margins: (sub_top, 0, 0, sub_left),
-                            keyboard_mode: KeyboardMode::OnDemand,
-                            input_rect: None,
-                        },
-                        sub_scene,
-                    ));
+                    let sub_spec = SurfaceSpec {
+                        id: format!("kaze-tray-submenu-{}", level_idx + 1),
+                        namespace: "kaze-panel".to_owned(),
+                        role: LayerRole::Overlay,
+                        anchor: Anchor::TOP | Anchor::LEFT,
+                        width: sub_w,
+                        height: sub_h,
+                        exclusive_zone: -1,
+                        margins: (sub_top, 0, 0, sub_left),
+                        keyboard_mode: KeyboardMode::OnDemand,
+                        input_rect: None,
+                    };
+                    self.motion.apply_tray_submenu_transition(
+                        level_idx,
+                        sub_left < parent_rect.0,
+                        &sub_spec,
+                        &mut sub_scene,
+                    );
+                    surfaces.push((sub_spec, sub_scene));
                     cur_items = children;
                     parent_rect = (sub_left, sub_top, sub_w, sub_h);
                     parent_menu = sub_menu;
                 }
+            } else if let Some((exit_spec, exit_scene)) = self.motion.exiting_tray_menu_surface() {
+                surfaces.push((exit_spec, exit_scene));
             }
         }
 
@@ -19246,92 +20391,97 @@ impl ShellGuiState {
             self.render_toasts(primary_out.as_deref(), monitor_w, monitor_h, &mut surfaces);
         }
 
+        let raw_tip = (!self.locked
+            && self.panel_manager.active().is_none()
+            && self.active_tray_menu.is_none())
+        .then(|| self.tooltip_shown.clone())
+        .flatten();
+        if let Some((text, rect)) = raw_tip {
+            let tip_edge = if self.tooltip_from_dock {
+                match self.settings.config.dock.position {
+                    kaze_config::config_types::DockEdge::Top => "top",
+                    kaze_config::config_types::DockEdge::Left => "left",
+                    kaze_config::config_types::DockEdge::Right => "right",
+                    kaze_config::config_types::DockEdge::Bottom => "bottom",
+                }
+            } else {
+                let bar_cfg = self.primary_bar_config_for_output(
+                    self.tooltip_output.as_deref(),
+                    monitor_w,
+                    monitor_h,
+                );
+                match bar_cfg.position.as_str() {
+                    "bottom" => "bottom",
+                    "left" => "left",
+                    "right" => "right",
+                    _ => "top",
+                }
+            };
+            self.motion.sync_tooltip(Some((
+                &text,
+                rect,
+                tip_edge,
+                self.tooltip_from_dock,
+                self.tooltip_output.as_deref(),
+            )));
+        } else {
+            self.motion.sync_tooltip(None);
+        }
+
         if !self.locked && self.panel_manager.active().is_none() && self.active_tray_menu.is_none()
         {
-            let active_tip = self
-                .tooltip_shown
-                .clone()
-                .map(|(t, r)| (t, r, 1.0_f32))
-                .or_else(|| {
-                    self.tooltip_fade_until
-                        .as_ref()
-                        .and_then(|(t, r, deadline)| {
-                            let rem = deadline
-                                .saturating_duration_since(Instant::now())
-                                .as_secs_f32();
-                            (rem > 0.0).then(|| (t.clone(), *r, (rem / 0.12).clamp(0.0, 1.0)))
-                        })
-                });
-            if let Some((text, anchor_rect, opacity)) = active_tip {
-                let mut tip = Tooltip::new(text, 0.0, 0.0, &self.style).with_opacity(opacity);
+            if let Some(snap) = self.motion.active_tooltip_snapshot() {
+                let mut tip = Tooltip::new(snap.text, 0.0, 0.0, &self.style);
                 let (tw, th) = tip.size;
-                let scene = tip.scene(&self.style);
-                let (edge, origin) = if self.tooltip_from_dock {
+                let mut scene = tip.scene(&self.style);
+                let origin = if snap.from_dock {
                     let dock_cfg = &self.settings.config.dock;
-                    let dock = self.build_dock_for_output(self.tooltip_output.as_deref());
-                    let edge = match dock_cfg.position {
-                        kaze_config::config_types::DockEdge::Top => "top",
-                        kaze_config::config_types::DockEdge::Left => "left",
-                        kaze_config::config_types::DockEdge::Right => "right",
-                        kaze_config::config_types::DockEdge::Bottom => "bottom",
-                    };
-                    (
-                        edge,
-                        Tooltip::dock_surface_origin(
-                            edge,
-                            (monitor_w, monitor_h),
-                            dock.size,
-                            dock_cfg.margin_edge.max(6),
-                            0,
-                        ),
+                    let dock = self.build_dock_for_output(snap.output.as_deref());
+                    Tooltip::dock_surface_origin(
+                        &snap.edge,
+                        (monitor_w, monitor_h),
+                        dock.size,
+                        dock_cfg.margin_edge.max(6),
+                        0,
                     )
                 } else {
                     let bar_cfg = self.primary_bar_config_for_output(
-                        self.tooltip_output.as_deref(),
+                        snap.output.as_deref(),
                         monitor_w,
                         monitor_h,
                     );
-                    let edge = match bar_cfg.position.as_str() {
-                        "bottom" => "bottom",
-                        "left" => "left",
-                        "right" => "right",
-                        _ => "top",
-                    };
                     let bar_size = self.bar_surface_dims(&bar_cfg, monitor_w, monitor_h);
-                    (
-                        edge,
-                        Tooltip::bar_surface_origin(
-                            edge,
-                            (monitor_w, monitor_h),
-                            bar_size,
-                            self.bar_margin_edge,
-                            self.bar_margin_ends,
-                        ),
+                    Tooltip::bar_surface_origin(
+                        &snap.edge,
+                        (monitor_w, monitor_h),
+                        bar_size,
+                        self.bar_margin_edge,
+                        self.bar_margin_ends,
                     )
                 };
-                let screen_anchor = Tooltip::screen_anchor_rect(origin, anchor_rect);
+                let screen_anchor = Tooltip::screen_anchor_rect(origin, snap.anchor_rect);
                 let (left, top) = Tooltip::layer_position(
-                    edge,
+                    &snap.edge,
                     (monitor_w, monitor_h),
                     screen_anchor,
                     tip.size,
                     6,
                 );
-                surfaces.push((
-                    SurfaceSpec {
-                        id: "kaze-tooltip".to_owned(),
-                        namespace: "kaze-tooltip".to_owned(),
-                        role: LayerRole::OverlayPassthrough,
-                        anchor: Anchor::TOP | Anchor::LEFT,
-                        width: tw,
-                        height: th,
-                        exclusive_zone: -1,
-                        margins: (top, 0, 0, left),
-                        keyboard_mode: KeyboardMode::None,
-                        input_rect: None,
-                    },
-                    scene,
-                ));
+                let tip_spec = SurfaceSpec {
+                    id: "kaze-tooltip".to_owned(),
+                    namespace: "kaze-tooltip".to_owned(),
+                    role: LayerRole::OverlayPassthrough,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: tw,
+                    height: th,
+                    exclusive_zone: -1,
+                    margins: (top, 0, 0, left),
+                    keyboard_mode: KeyboardMode::None,
+                    input_rect: None,
+                };
+                self.motion
+                    .apply_tooltip_transition(&snap.edge, &tip_spec, &mut scene);
+                surfaces.push((tip_spec, scene));
             }
         }
 
@@ -19851,16 +21001,14 @@ fn settings_page(tab: SettingsTab) -> usize {
     match tab {
         SettingsTab::Appearance => 0,
         SettingsTab::Wallpaper => 1,
-        SettingsTab::LockScreen | SettingsTab::Idle => 4,
-        SettingsTab::Dock => 5,
-        SettingsTab::Panels => 6,
-        SettingsTab::Launcher => 7,
-        SettingsTab::ControlCenter => 8,
-        SettingsTab::Notifications => 9,
-        SettingsTab::Shortcuts => 13,
-        SettingsTab::Plugins => 21,
-        SettingsTab::Bar | SettingsTab::Widgets => 22,
-        _ => 15,
+        SettingsTab::Bar | SettingsTab::Widgets => parity_session::SETTINGS_BAR_TAB,
+        SettingsTab::Dock => 3,
+        SettingsTab::Panels | SettingsTab::Launcher | SettingsTab::ControlCenter => 4,
+        SettingsTab::Notifications => 5,
+        SettingsTab::LockScreen | SettingsTab::Idle => 7,
+        SettingsTab::Shortcuts | SettingsTab::General | SettingsTab::About => 9,
+        SettingsTab::Plugins => parity_session::SETTINGS_PLUGINS_TAB,
+        _ => 9,
     }
 }
 
@@ -19874,33 +21022,94 @@ fn resolve_settings_context(raw: &str) -> Option<(usize, usize)> {
     match norm.as_str() {
         "appearance" | "theme" => Some((0, 0)),
         "interface" => Some((0, 1)),
-        "accessibility" => Some((0, 2)),
-        "motion" => Some((0, 3)),
-        "borders" => Some((0, 4)),
-        "effects" => Some((0, 5)),
-        "wallpaper" | "wallpapers" => Some((1, 0)),
-        "templates" | "template" => Some((2, 0)),
-        "desktop" | "canvas" => Some((3, 0)),
-        "lockscreen" | "lock" | "idle" => Some((4, 0)),
-        "dock" => Some((5, 0)),
-        "panels" | "panel" | "island" => Some((6, 0)),
-        "launcher" => Some((7, 0)),
-        "controlcenter" | "cc" => Some((8, 0)),
-        "notifications" | "notification" => Some((9, 0)),
-        "osd" => Some((10, 0)),
-        "screenshot" | "capture" => Some((11, 0)),
-        "shell" => Some((12, 0)),
-        "keybinds" | "shortcuts" => Some((13, 0)),
-        "privacy" | "security" | "privacysecurity" => Some((14, 0)),
-        "system" | "general" | "display" => Some((15, 0)),
-        "services" | "service" => Some((16, 0)),
-        "location" | "weather" => Some((17, 0)),
-        "calendar" => Some((18, 0)),
-        "power" => Some((19, 0)),
-        "hooks" | "hook" => Some((20, 0)),
-        "plugins" | "plugin" => Some((21, 0)),
-        "bar" | "bars" | "widgets" | "widget" => Some((22, 0)),
+        "motion" => Some((0, 2)),
+        "borders" | "effects" => Some((0, 3)),
+        "accessibility" => Some((0, 4)),
+        "wallpaper" | "wallpapers" | "templates" | "template" => Some((1, 0)),
+        "bar" | "bars" | "widgets" | "widget" => Some((parity_session::SETTINGS_BAR_TAB, 0)),
+        "dock" | "desktop" | "canvas" => Some((3, 0)),
+        "panels" | "panel" | "island" | "launcher" | "controlcenter" | "cc" => Some((4, 0)),
+        "notifications" | "notification" | "osd" => Some((5, 0)),
+        "display" | "nightlight" | "power" => Some((6, 0)),
+        "lockscreen" | "lock" | "idle" | "session" => Some((7, 0)),
+        "screenshot" | "capture" | "clipboard" => Some((8, 0)),
+        "system" | "general" | "shell" | "services" | "service" | "keybinds" | "shortcuts"
+        | "calendar" | "privacy" | "security" => Some((9, 0)),
+        "hooks" | "hook" => Some((parity_session::SETTINGS_HOOKS_TAB, 0)),
+        "plugins" | "plugin" => Some((parity_session::SETTINGS_PLUGINS_TAB, 0)),
         _ => None,
+    }
+}
+
+impl ShellGuiState {
+    fn settings_window_dims(&self) -> (u32, u32) {
+        self.settings_window_size.unwrap_or_else(|| {
+            parity_session::settings_window_size(self.monitor_w.max(640), self.monitor_h.max(480))
+        })
+    }
+
+    fn settings_content_extent(&self) -> f32 {
+        let (w, h) = self.settings_window_dims();
+        let active_tab = self.settings.active_tab();
+        let page = self.settings_page.filter(|(tab, _)| *tab == active_tab);
+        let overridden_refs: Vec<&str> = self
+            .settings_overridden_paths
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let state = SettingsParity {
+            tab: page.map_or_else(|| settings_page(active_tab), |(_, index)| index),
+            active_subtab: if page.is_some() {
+                self.settings_subtab
+            } else {
+                0
+            },
+            expanded_groups: self.settings_expanded_groups.as_deref(),
+            query: self.settings.query(),
+            advanced: self.settings_advanced,
+            overridden_only: self.settings_overridden_only,
+            overridden_paths: &overridden_refs,
+            search_focused: self.settings_focus.as_deref() == Some("search"),
+            focused_hit: self.settings_focus.as_deref(),
+            hovered_hit: self.panel_hover.as_deref(),
+            content_scroll: self.settings_scroll,
+            sidebar_scroll: self.settings_sidebar_scroll,
+        };
+        let subview = match self.settings_subview {
+            1 => parity_session::SettingsSubview::PaletteInspector,
+            2 => parity_session::SettingsSubview::Hooks,
+            3 => parity_session::SettingsSubview::Plugins,
+            4 => self
+                .settings_target_widget
+                .as_deref()
+                .map_or(parity_session::SettingsSubview::None, |w_name| {
+                    parity_session::SettingsSubview::WidgetInspector(w_name)
+                }),
+            _ => parity_session::SettingsSubview::None,
+        };
+        let extras = parity_session::SettingsParityExtras {
+            subview,
+            ..parity_session::SettingsParityExtras::default()
+        };
+        parity_session::settings_content_extent(&self.settings.config, &state, &extras, w, h)
+    }
+
+    fn settings_content_max_scroll(&self) -> f32 {
+        let (_, h) = self.settings_window_dims();
+        let active_tab = self.settings.active_tab();
+        let page = self.settings_page.filter(|(tab, _)| *tab == active_tab);
+        let tab = page.map_or_else(|| settings_page(active_tab), |(_, index)| index);
+        let subtabs =
+            tab == 0 && self.settings.query().trim().is_empty() && self.settings_subview == 0;
+        let vp_y = if subtabs { 166.0 } else { 122.0 };
+        let vp_h = ((h as f32) - vp_y - 12.0).max(160.0);
+        (self.settings_content_extent() - vp_h).max(0.0)
+    }
+
+    fn settings_sidebar_max_scroll(&self) -> f32 {
+        let (_, h) = self.settings_window_dims();
+        let vp_h = ((h as f32) - 61.0 - 16.0).max(144.0);
+        (parity_session::settings_sidebar_extent() - vp_h).max(0.0)
     }
 }
 
@@ -20355,6 +21564,23 @@ fn parse_keybind_list_line(line: &str) -> Option<(String, String, String)> {
     Some((group, chord, desc))
 }
 
+fn is_valid_vm_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn is_supported_vm_distro(distro: &str) -> bool {
+    matches!(distro, "alpine" | "arch" | "debian" | "ubuntu" | "fedora")
+}
+
 fn panel_keyboard_mode(panel: &PanelId) -> KeyboardMode {
     match panel {
         PanelId::Launcher | PanelId::Clipboard | PanelId::Switcher | PanelId::Overview => {
@@ -20371,6 +21597,7 @@ fn panel_keyboard_mode(panel: &PanelId) -> KeyboardMode {
                     | "region-capture"
                     | "theme-hub"
                     | "keybinds"
+                    | "vm"
             ) =>
         {
             KeyboardMode::Exclusive
@@ -20461,6 +21688,12 @@ impl UiSurfaceHost for SharedGuiHost {
         if state.motion.has_panel_animations() {
             animating_surfaces += 1;
         }
+        if state.motion.has_tooltip_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_tray_animations() {
+            animating_surfaces += 1;
+        }
         if state.motion.has_osd_animations() {
             animating_surfaces += 1;
         }
@@ -20476,7 +21709,7 @@ impl UiSurfaceHost for SharedGuiHost {
         if state.motion.has_idle_grace_animations() {
             animating_surfaces += 1;
         }
-        if state.has_dock_auto_hide_slide_animating() {
+        if state.motion.has_dock_animations() || state.has_dock_auto_hide_slide_animating() {
             animating_surfaces += 1;
         }
         let mut outputs: Vec<String> = state
@@ -20830,6 +22063,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         }
     }
     let mut prev_mod_bits: u32 = 0;
+    let mut idle_trim_needed = true;
     reconcile_surfaces(
         &mut presenter,
         &gui,
@@ -21027,6 +22261,11 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     timeout_ms = timeout_ms.min(clamped);
                 }
             }
+            if let Some(deadline) = state.tooltip_hide_deadline {
+                let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                let clamped = rem.max(1).min(i32::MAX as u128) as i32;
+                timeout_ms = timeout_ms.min(clamped);
+            }
             if let Some(deadline) = state.wallpaper_next_slide_at {
                 let rem = deadline.saturating_duration_since(loop_now).as_millis();
                 let clamped = rem.max(1).min(i32::MAX as u128) as i32;
@@ -21051,11 +22290,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     let clamped = rem.max(1).min(i32::MAX as u128) as i32;
                     timeout_ms = timeout_ms.min(clamped);
                 }
-            }
-            if let Some((_, _, deadline)) = state.tooltip_fade_until {
-                let rem = deadline.saturating_duration_since(loop_now).as_millis();
-                let clamped = rem.max(1).min(i32::MAX as u128) as i32;
-                timeout_ms = timeout_ms.min(clamped);
             }
             let now_ms = state.motion_elapsed_ms();
             for ctrl in state
@@ -21245,6 +22479,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
             if presenter.outputs_changed() {
+                wallpaper_key = None;
                 let rects: Vec<(String, OutputRect)> = presenter
                     .outputs()
                     .into_iter()
@@ -21272,6 +22507,15 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     state.pending_monitor_refresh = true;
                     state.motion.set_scale(presenter.primary_scale());
                     state.mark_all_dirty();
+                }
+            }
+            if presenter.take_wallpaper_redraw_needed() {
+                wallpaper_key = None;
+                if let Ok(mut state) = gui.lock() {
+                    state.mark_dirty("kaze-wallpaper");
+                    for (name, _) in state.all_output_rects.clone() {
+                        state.mark_dirty(&format!("kaze-wallpaper:{name}"));
+                    }
                 }
             }
             let dismissed_popups = presenter.drain_dismissed_popups();
@@ -21774,6 +23018,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         if img_idx.is_some_and(|index| poll_fds[index].revents != 0) {
+            idle_trim_needed = true;
             if let Some((img_r, _)) = img_pipe {
                 drain_wakeup_pipe(img_r);
             }
@@ -21944,6 +23189,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                     if state.dmenu_active {
                                         state.dmenu_active = false;
                                         state.dmenu_finished = None;
+                                        state.active_dmenu_source_command = None;
+                                        state.last_bar_exec_command = None;
+                                        state.suppress_bar_exec_dmenu_until = None;
+                                        state.last_bar_exec_anchor = None;
                                         cancel_dmenu_now = true;
                                     }
                                     sleep_cycle_to_lock = Some(cycle_id);
@@ -22108,6 +23357,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                         if state.dmenu_active {
                                             state.dmenu_active = false;
                                             state.dmenu_finished = None;
+                                            state.active_dmenu_source_command = None;
+                                            state.last_bar_exec_command = None;
+                                            state.suppress_bar_exec_dmenu_until = None;
+                                            state.last_bar_exec_anchor = None;
                                             cancel_dmenu_now = true;
                                         }
                                         state.close_panel_and_sync();
@@ -22278,6 +23531,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 if state.dmenu_active {
                                     state.dmenu_active = false;
                                     state.dmenu_finished = None;
+                                    state.active_dmenu_source_command = None;
+                                    state.last_bar_exec_command = None;
+                                    state.suppress_bar_exec_dmenu_until = None;
+                                    state.last_bar_exec_anchor = None;
                                     cancel_dmenu_now = true;
                                 }
                                 state.polkit_cookie = Some(cookie);
@@ -22541,22 +23798,44 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 .is_some_and(|slice| slice.iter().any(|fd| fd.revents != 0));
             if dmenu_ready || dmenu_timeout == 0 {
                 if let Some(prompt) = live_features.dispatch_dmenu_poll(&poll_fds, dmenu_start) {
-                    let mut reject_locked = false;
+                    let mut reject_dmenu = false;
                     if let Ok(mut state) = gui.lock() {
-                        if state.locked {
-                            reject_locked = true;
+                        let suppressed = state
+                            .suppress_bar_exec_dmenu_until
+                            .take()
+                            .is_some_and(|until| Instant::now() <= until);
+                        if state.locked || suppressed {
+                            reject_dmenu = true;
                         } else {
+                            let prev_active = state.panel_manager.active().cloned();
+                            let prev_anchor = (
+                                state.panel_manager.context().anchor_x,
+                                state.panel_manager.context().anchor_y,
+                            );
                             state.dmenu_active = true;
+                            state.active_dmenu_source_command = state.fresh_bar_exec_command();
                             state.launcher.prompt_title =
                                 (!prompt.prompt.is_empty()).then_some(prompt.prompt);
                             state.launcher.set_results(prompt.items);
                             state.launcher.search("");
-                            state.open_panel_and_sync(PanelId::Launcher);
+                            let mut context = PanelContext::default();
+                            let anchor = state.fresh_bar_exec_anchor();
+                            if let Some((ax, ay)) = anchor {
+                                context.anchor_x = Some(ax);
+                                context.anchor_y = Some(ay);
+                            }
+                            state.open_panel_with_context_and_sync(PanelId::Launcher, context);
+                            state.finalize_panel_open_anchor(
+                                &PanelId::Launcher,
+                                prev_active.as_ref(),
+                                prev_anchor,
+                                anchor,
+                            );
                             state.cancel_polkit_if_inactive();
                             state.dirty = true;
                         }
                     }
-                    if reject_locked {
+                    if reject_dmenu {
                         live_features.finish_dmenu(None);
                     }
                 }
@@ -23327,6 +24606,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 state.mark_bar_dirty();
             }
             let had_bar = state.motion.has_bar_animations();
+            let had_dock = state.motion.has_dock_animations();
+            let had_tooltip = state.motion.has_tooltip_animations();
+            let had_tray = state.motion.has_tray_animations();
             let had_panel = state.motion.has_panel_animations();
             let had_osd = state.motion.has_osd_animations();
             let had_toast = state.motion.has_toast_animations();
@@ -23337,8 +24619,18 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 if had_bar || state.motion.has_bar_animations() {
                     state.mark_bar_dirty();
                 }
+                if had_dock || state.motion.has_dock_animations() {
+                    state.mark_dock_dirty();
+                }
+                if had_tooltip || state.motion.has_tooltip_animations() {
+                    state.mark_tooltip_dirty();
+                }
+                if had_tray || state.motion.has_tray_animations() {
+                    state.mark_tray_dirty();
+                }
                 if had_panel || state.motion.has_panel_animations() {
                     state.mark_dirty("kaze-panel");
+                    state.mark_dirty("kaze-panel-closing");
                     state.mark_dirty("kaze-panel-shield");
                 }
                 if had_osd || state.motion.has_osd_animations() {
@@ -23366,6 +24658,26 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             .map(|state| state.dirty || state.dirty_all || !state.dirty_surfaces.is_empty())
             .unwrap_or(false);
         if needs_draw {
+            let had_heavy_state = gui
+                .lock()
+                .map(|state| {
+                    state.panel_manager.active().is_some()
+                        || state.active_tray_menu.is_some()
+                        || state.locked
+                        || state.wallpaper_pending
+                        || state.last_panel_scene.is_some()
+                        || state.last_wallpaper_scene.is_some()
+                        || !state.clipboard_tex_cache.is_empty()
+                        || !state.switcher_thumbnails.is_empty()
+                        || state.motion.has_panel_animations()
+                        || state.motion.has_wallpaper_animations()
+                        || state.motion.has_tray_animations()
+                        || state.motion.has_lock_animations()
+                })
+                .unwrap_or(false);
+            if had_heavy_state {
+                idle_trim_needed = true;
+            }
             let was_locked = session_lock_active;
             let fp_initially_sleeping = pending_sleep_cycle.is_some()
                 || gui
@@ -23438,6 +24750,38 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 presenter.request_frame();
             }
         }
+        if idle_trim_needed && presenter.is_idle_for_trim() {
+            let should_trim = gui
+                .lock()
+                .map(|mut state| {
+                    let idle = !state.motion.has_active_animations()
+                        && !state.wallpaper_pending
+                        && state.panel_manager.active().is_none()
+                        && state.active_tray_menu.is_none()
+                        && !state.locked
+                        && !state.dirty
+                        && !state.dirty_all
+                        && state.dirty_surfaces.is_empty();
+                    if idle {
+                        state.last_panel_scene = None;
+                        state.last_panel_spec = None;
+                        state.last_wallpaper_scene = None;
+                        state.clipboard_tex_cache.clear();
+                        state.clipboard_tex_cache.shrink_to_fit();
+                        state.switcher_thumbnails.clear();
+                        state.switcher_thumbnails.shrink_to_fit();
+                    }
+                    idle
+                })
+                .unwrap_or(false);
+            if should_trim {
+                presenter.trim_idle_caches();
+                kaze_render::trim_image_caches();
+                kaze_render::trim_exact_text_caches();
+                trim_process_heap();
+                idle_trim_needed = false;
+            }
+        }
     }
 
     kaze_render::set_async_image_wakeup(None);
@@ -23455,6 +24799,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     }
     let _ = presenter.flush();
     Ok(())
+}
+
+fn trim_process_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 fn create_wakeup_pipe() -> Option<(libc::c_int, libc::c_int)> {
@@ -24185,27 +25536,12 @@ fn reconcile_surfaces(
                 state.tray_submenu_path.clone(),
             )
         });
-        let tooltip_meta = state.tooltip_shown.as_ref().map(|(_, rect)| {
-            let edge = if state.tooltip_from_dock {
-                match state.settings.config.dock.position {
-                    kaze_config::config_types::DockEdge::Top => "top",
-                    kaze_config::config_types::DockEdge::Left => "left",
-                    kaze_config::config_types::DockEdge::Right => "right",
-                    kaze_config::config_types::DockEdge::Bottom => "bottom",
-                }
-            } else {
-                match bar_cfg.position.as_str() {
-                    "bottom" => "bottom",
-                    "left" => "left",
-                    "right" => "right",
-                    _ => "top",
-                }
-            };
+        let tooltip_meta = state.motion.active_tooltip_snapshot().map(|snap| {
             (
-                state.tooltip_from_dock,
-                state.tooltip_output.clone(),
-                *rect,
-                edge.to_owned(),
+                snap.from_dock,
+                snap.output.clone(),
+                snap.anchor_rect,
+                snap.edge.clone(),
             )
         });
         let anim_flags = (
@@ -24216,8 +25552,10 @@ fn reconcile_surfaces(
             state.motion.has_osd_animations(),
             state.motion.has_toast_animations(),
             state.motion.has_wallpaper_animations(),
-            state.has_dock_auto_hide_slide_animating(),
+            state.motion.has_dock_animations() || state.has_dock_auto_hide_slide_animating(),
             state.motion.has_idle_grace_animations(),
+            state.motion.has_tooltip_animations(),
+            state.motion.has_tray_animations(),
         );
         (
             desired,
@@ -24424,7 +25762,15 @@ fn reconcile_surfaces(
             None
         };
         if let Some(p_spec) = positioned_spec {
-            if presenter.upsert_popup(p_spec, &scene).is_ok() {
+            let popup_wants_frame = if popup_id == "kaze-tooltip" {
+                anim_flags.7
+            } else {
+                anim_flags.8
+            };
+            if presenter
+                .upsert_popup_with_frame(p_spec, &scene, popup_wants_frame)
+                .is_ok()
+            {
                 desired_popup_ids.insert(popup_id);
                 continue;
             }
@@ -24500,7 +25846,7 @@ fn reconcile_surfaces(
         if is_dirty {
             let wants_frame = if surface_id == "kaze-bar" || surface_id.starts_with("kaze-bar:") {
                 anim_flags.0
-            } else if surface_id == "kaze-panel" {
+            } else if surface_id == "kaze-panel" || surface_id == "kaze-panel-closing" {
                 anim_flags.1
             } else if surface_id == "kaze-osd" || surface_id.starts_with("kaze-osd:") {
                 anim_flags.2
@@ -24510,6 +25856,13 @@ fn reconcile_surfaces(
                 anim_flags.4
             } else if surface_id == "kaze-dock" || surface_id.starts_with("kaze-dock:") {
                 anim_flags.5
+            } else if surface_id == "kaze-tooltip" {
+                anim_flags.7
+            } else if surface_id == "kaze-tray-menu"
+                || surface_id == "kaze-tray-menu-closing"
+                || surface_id.starts_with("kaze-tray-submenu-")
+            {
+                anim_flags.8
             } else {
                 surface_id == "kaze-idle-grace" && anim_flags.6
             };
@@ -24537,7 +25890,9 @@ fn reconcile_surfaces(
         if supports_blur && !blur_prepared_before_draw {
             if let Some(rect) = blur_rect_for_surface {
                 presenter.set_surface_blur_rect(&surface_id, rect);
-            } else if surface_id == "kaze-tray-menu" || surface_id.starts_with("kaze-tray-submenu-")
+            } else if surface_id == "kaze-tray-menu"
+                || surface_id == "kaze-tray-menu-closing"
+                || surface_id.starts_with("kaze-tray-submenu-")
             {
                 presenter.set_surface_blur(&surface_id, panel_blur);
             } else {
@@ -24587,6 +25942,92 @@ fn reconcile_surfaces(
     *active_ids = desired_layer_ids;
     *active_popups = desired_popup_ids;
     presenter.flush()
+}
+
+fn is_glidable_panel_hit(hit: &HitRegion) -> bool {
+    let id = hit.id.as_str();
+    if id.is_empty()
+        || id.contains("scrollbar")
+        || id.ends_with("-scroll")
+        || id.starts_with("slider:")
+        || id.starts_with("text:")
+        || matches!(
+            id,
+            "search"
+                | "input"
+                | "filter"
+                | "password"
+                | "hex"
+                | "network-identity-input"
+                | "network-password-input"
+                | "bluetooth-pair-input"
+                | "notification-reply-input"
+        )
+    {
+        return false;
+    }
+    !(hit.rect.width > 520.0 && hit.rect.height > 180.0)
+}
+
+fn paint_panel_hover_overlay(
+    scene: &mut Scene,
+    spec: &SurfaceSpec,
+    style: &ThemeStyle,
+    hover_rect: Rect,
+    alpha: f32,
+) {
+    let Some(paint) = scene.paint_scene.as_mut() else {
+        return;
+    };
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.005 || hover_rect.width <= 2.0 || hover_rect.height <= 2.0 {
+        return;
+    }
+    let palette = Palette::from_theme_style(style);
+    let primary = palette.color(kaze_ui::ColorRole::Primary);
+    let clip_rect = match spec.input_rect {
+        Some((ix, iy, iw, ih)) if iw > 2 && ih > 2 => kaze_render::core::Rect::new(
+            ix as f32 + 1.0,
+            iy as f32 + 1.0,
+            (iw as f32 - 2.0).max(1.0),
+            (ih as f32 - 2.0).max(1.0),
+        ),
+        _ => kaze_render::core::Rect::new(
+            1.0,
+            1.0,
+            (spec.width as f32 - 2.0).max(1.0),
+            (spec.height as f32 - 2.0).max(1.0),
+        ),
+    };
+    let radius = (hover_rect.width.min(hover_rect.height) * 0.35).clamp(6.0, 12.0);
+    paint.ops.push(kaze_render::PaintOp::PushClip {
+        rect: clip_rect,
+        radius: 0.0,
+    });
+    paint.ops.push(kaze_render::PaintOp::Rect {
+        rect: kaze_render::core::Rect::new(
+            hover_rect.x,
+            hover_rect.y,
+            hover_rect.width,
+            hover_rect.height,
+        ),
+        style: kaze_render::core::styles::RectStyle {
+            fill: kaze_render::core::styles::FillStyle::Solid(
+                kaze_render::core::styles::ColorF::rgba(primary.r, primary.g, primary.b, 0.08 * a),
+            ),
+            border_color: kaze_render::core::styles::ColorF::rgba(
+                primary.r,
+                primary.g,
+                primary.b,
+                0.32 * a,
+            ),
+            border_width: 1.25,
+            radii: kaze_render::core::styles::Radii::uniform(radius),
+            ..kaze_render::core::styles::RectStyle::default()
+        },
+        transform: kaze_render::core::styles::Mat3::identity(),
+    });
+    paint.ops.push(kaze_render::PaintOp::PopClip);
 }
 
 #[cfg(test)]
@@ -25204,5 +26645,430 @@ mod tests {
         state.settings.config.accessibility.ui_scale = 2.0;
         let max_2x = state.theme_hub_max_scroll();
         assert!(max_2x > max_1x * 2.0);
+    }
+
+    #[test]
+    fn vm_hub_panel_and_vm_status_ipc_stay_event_driven() {
+        let mut state = ShellGuiState::new();
+        assert!(state.handle_action("vm-status 2 alpine,debian").is_ok());
+        assert_eq!(state.vm_running_count, 2);
+        assert_eq!(state.vm_status_detail, "alpine,debian");
+        let snap = state.build_bar_snapshot();
+        assert_eq!(snap.vm_running_count, 2);
+        assert_eq!(snap.vm_status_detail, "alpine,debian");
+
+        assert!(state.handle_action("vm-status 0").is_ok());
+        assert_eq!(state.vm_running_count, 0);
+        assert!(state.vm_status_detail.is_empty());
+
+        assert!(state.handle_action("panel-open vm").is_ok());
+        assert_eq!(state.vm_hub_tab, extras::VmHubTab::Instances);
+        assert!(!state.needs_system_monitor());
+        let inst_panel = state
+            .render_parity_panel(&PanelId::Custom("vm".into()), 1920, 1080)
+            .expect("vm hub instances renders");
+        assert!(inst_panel.hits.iter().any(|h| h.id == "vm-tab:create"));
+        assert!(inst_panel.hits.iter().any(|h| h.id == "vm-doctor"));
+
+        assert!(state.handle_action("panel-open vm create").is_ok());
+        assert_eq!(state.vm_hub_tab, extras::VmHubTab::Create);
+        let create_panel = state
+            .render_parity_panel(&PanelId::Custom("vm".into()), 1920, 1080)
+            .expect("vm hub create renders");
+        assert!(create_panel.hits.iter().any(|h| h.id == "vm-launch:alpine"));
+        assert!(create_panel.hits.iter().any(|h| h.id == "vm-preset:dev"));
+
+        assert!(state.handle_action("panel-close").is_ok());
+        let mut features = crate::live_features::LiveFeatures::new_headless();
+        let vm_results = features.search_providers("/vm", &[], &[]);
+        assert!(vm_results.iter().any(|r| r.id == "vm:hub"));
+        assert!(vm_results.iter().any(|r| r.id == "vm:new:alpine"));
+        assert!(state.parity_control_action("sys-tool:vm").is_none());
+        assert_eq!(
+            state.panel_manager.active(),
+            Some(&PanelId::Custom("vm".into()))
+        );
+        assert!(state.handle_action("panel-close").is_ok());
+        assert!(is_valid_vm_name("alpine-1"));
+        assert!(!is_valid_vm_name("-bad"));
+        assert!(!is_valid_vm_name("BAD"));
+    }
+
+    #[test]
+    fn settings_redesign_context_subviews_escape_and_plugin_toggle() {
+        assert_eq!(resolve_settings_context("appearance"), Some((0, 0)));
+        assert_eq!(resolve_settings_context("motion"), Some((0, 2)));
+        assert_eq!(resolve_settings_context("accessibility"), Some((0, 4)));
+        assert_eq!(
+            resolve_settings_context("bar"),
+            Some((parity_session::SETTINGS_BAR_TAB, 0))
+        );
+        assert_eq!(
+            resolve_settings_context("plugins:demo"),
+            Some((parity_session::SETTINGS_PLUGINS_TAB, 0))
+        );
+
+        let mut state = ShellGuiState::new();
+        assert!(state.handle_action("settings-open").is_ok());
+
+        for (action_id, expected_subview) in [
+            ("action:palette-inspector", 1u8),
+            ("action:hooks", 2u8),
+            ("action:plugins", 3u8),
+        ] {
+            let hit = HitRegion {
+                id: action_id.to_owned(),
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 34.0,
+                },
+            };
+            assert!(state.parity_settings_press(hit, Point { x: 10.0, y: 10.0 }));
+            assert_eq!(state.settings_subview, expected_subview);
+            assert!(state.handle_input(
+                "kaze-panel",
+                InputEvent::KeyPress {
+                    key: "Escape".into(),
+                    modifiers: kaze_ui::input::Modifiers::default(),
+                },
+            ));
+            assert_eq!(state.settings_subview, 0);
+            assert_eq!(
+                state.panel_manager.active(),
+                Some(&PanelId::Custom("settings".into()))
+            );
+        }
+
+        state.settings.config.plugins.enabled = vec!["local-demo".to_owned()];
+        let toggle_hit = HitRegion {
+            id: "plugin:local-demo:toggle".to_owned(),
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 24.0,
+            },
+        };
+        assert!(state.parity_settings_press(toggle_hit, Point { x: 10.0, y: 10.0 }));
+        assert!(state.settings.config.plugins.enabled.is_empty());
+        assert!(state.pending_config_reload);
+        assert!(state
+            .pending_settings_patches
+            .iter()
+            .any(|p| p.path == "plugins.enabled"));
+    }
+
+    #[test]
+    fn left_bar_exec_dmenu_and_theme_hub_anchor_to_clicked_widget() {
+        let mut state = ShellGuiState::new();
+        state.monitor_w = 1920;
+        state.monitor_h = 1080;
+        state.bar_height = 42;
+        state.bar_margin_edge = 0;
+        state.bar_margin_ends = 0;
+        state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+            position: "left".to_owned(),
+            thickness: 42,
+            ..kaze_config::config_types::BarConfig::default()
+        }];
+
+        let bar_cfg = state.settings.config.bars[0].clone();
+        let clicked_rect = Rect {
+            x: 0.0,
+            y: 826.0,
+            width: 42.0,
+            height: 28.0,
+        };
+        state.apply_bar_event_for(
+            &bar_cfg,
+            None,
+            BarEvent::WidgetAction {
+                widget_name: "display".to_owned(),
+                action: WidgetAction::Exec("true".to_owned()),
+                anchor_x: 21.0,
+                anchor_y: 840.0,
+            },
+            Some(clicked_rect),
+        );
+
+        let anchor = state.fresh_bar_exec_anchor().expect("exec bar anchor");
+        assert!((anchor.1 - 840.0).abs() < 0.5);
+
+        state.dmenu_active = true;
+        let dmenu_ctx = PanelContext {
+            anchor_x: Some(anchor.0),
+            anchor_y: Some(anchor.1),
+            ..PanelContext::default()
+        };
+        state.open_panel_with_context_and_sync(PanelId::Launcher, dmenu_ctx);
+
+        let surfaces = state.render_surface_specs(1920, 1080);
+        let dmenu_panel = surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .map(|(spec, _)| spec)
+            .expect("dmenu panel");
+        assert_eq!(dmenu_panel.anchor, Anchor::TOP | Anchor::LEFT);
+        assert!(dmenu_panel.margins.0 > 400);
+
+        state.dmenu_active = false;
+        assert!(state.handle_action("panel-toggle theme-hub").is_ok());
+        let theme_surfaces = state.render_surface_specs(1920, 1080);
+        let theme_panel = theme_surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .map(|(spec, _)| spec)
+            .expect("theme-hub panel");
+        assert_eq!(theme_panel.anchor, Anchor::TOP | Anchor::LEFT);
+        assert!(theme_panel.margins.0 > 300);
+    }
+
+    #[test]
+    fn right_and_bottom_bar_clicks_anchor_panels_against_bar_edge() {
+        let mut right_state = ShellGuiState::new();
+        right_state.monitor_w = 1920;
+        right_state.monitor_h = 1080;
+        right_state.bar_height = 42;
+        right_state.bar_margin_edge = 0;
+        right_state.bar_margin_ends = 0;
+        right_state
+            .settings
+            .config
+            .shell
+            .panel
+            .open_near_click_launcher = true;
+        right_state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+            position: "right".to_owned(),
+            thickness: 42,
+            ..kaze_config::config_types::BarConfig::default()
+        }];
+        let right_cfg = right_state.settings.config.bars[0].clone();
+        right_state.apply_bar_event_for(
+            &right_cfg,
+            None,
+            BarEvent::WidgetAction {
+                widget_name: "launcher".to_owned(),
+                action: WidgetAction::Ipc {
+                    verb: "panel-toggle".to_owned(),
+                    args: "launcher".to_owned(),
+                },
+                anchor_x: 21.0,
+                anchor_y: 860.0,
+            },
+            Some(Rect {
+                x: 0.0,
+                y: 846.0,
+                width: 42.0,
+                height: 28.0,
+            }),
+        );
+        let right_surfaces = right_state.render_surface_specs(1920, 1080);
+        let right_panel = right_surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .map(|(spec, _)| spec)
+            .expect("right bar panel");
+        assert_eq!(right_panel.anchor, Anchor::TOP | Anchor::RIGHT);
+        assert!(right_panel.margins.0 > 350);
+
+        let mut bottom_state = ShellGuiState::new();
+        bottom_state.monitor_w = 1920;
+        bottom_state.monitor_h = 1080;
+        bottom_state.bar_height = 42;
+        bottom_state.bar_margin_edge = 0;
+        bottom_state.bar_margin_ends = 0;
+        bottom_state
+            .settings
+            .config
+            .shell
+            .panel
+            .open_near_click_launcher = true;
+        bottom_state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+            position: "bottom".to_owned(),
+            thickness: 42,
+            ..kaze_config::config_types::BarConfig::default()
+        }];
+        let bottom_cfg = bottom_state.settings.config.bars[0].clone();
+        bottom_state.apply_bar_event_for(
+            &bottom_cfg,
+            None,
+            BarEvent::WidgetAction {
+                widget_name: "launcher".to_owned(),
+                action: WidgetAction::Ipc {
+                    verb: "panel-toggle".to_owned(),
+                    args: "launcher".to_owned(),
+                },
+                anchor_x: 1520.0,
+                anchor_y: 21.0,
+            },
+            Some(Rect {
+                x: 1506.0,
+                y: 0.0,
+                width: 28.0,
+                height: 42.0,
+            }),
+        );
+        let bottom_surfaces = bottom_state.render_surface_specs(1920, 1080);
+        let bottom_panel = bottom_surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .map(|(spec, _)| spec)
+            .expect("bottom bar panel");
+        assert_eq!(bottom_panel.anchor, Anchor::BOTTOM | Anchor::LEFT);
+        assert!(bottom_panel.margins.3 > 900);
+    }
+
+    #[test]
+    fn left_bar_tray_drawer_anchors_at_clicked_icon_y() {
+        let mut state = ShellGuiState::new();
+        state.monitor_w = 1920;
+        state.monitor_h = 1080;
+        state.bar_height = 42;
+        state.bar_margin_edge = 0;
+        state.bar_margin_ends = 0;
+        state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+            position: "left".to_owned(),
+            thickness: 42,
+            ..kaze_config::config_types::BarConfig::default()
+        }];
+        state.tray_meta = vec![LiveTrayItem {
+            id: "passive-app".to_owned(),
+            title: "Passive App".to_owned(),
+            icon_name: "application-x-executable".to_owned(),
+            icon_theme_path: String::new(),
+            icon_rgba: None,
+            attention: false,
+            attention_icon_rgba: None,
+            overlay_icon_rgba: None,
+            tooltip: String::new(),
+            has_menu: true,
+            item_is_menu: false,
+        }];
+        state.settings.config.widgets.insert(
+            "tray".to_owned(),
+            kaze_config::config_types::WidgetConfig::default(),
+        );
+
+        let bar_cfg = state.settings.config.bars[0].clone();
+        state.apply_bar_event_for(
+            &bar_cfg,
+            None,
+            BarEvent::TrayActivate("__tray_drawer__".to_owned()),
+            Some(Rect {
+                x: 0.0,
+                y: 766.0,
+                width: 42.0,
+                height: 28.0,
+            }),
+        );
+
+        let active_menu = state.active_tray_menu.as_ref().expect("tray drawer menu");
+        assert_eq!(active_menu.anchor_y, 780);
+        let anchor_rect = active_menu.local_anchor_rect.expect("local anchor rect");
+        assert!((anchor_rect.y - 766.0).abs() < 0.5);
+        assert!((anchor_rect.width - 42.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn bar_exec_dmenu_buttons_retract_on_second_click_and_switch_cleanly() {
+        let mut state = ShellGuiState::new();
+        let bar_cfg = kaze_config::config_types::BarConfig::default();
+
+        for (widget, cmd, prompt) in [
+            ("record", "kaze-record --bar", "Record > "),
+            ("display", "kaze-display --menu", "Display > "),
+            ("mirror", "kaze-mirror --menu", "Mirror > "),
+        ] {
+            state.dmenu_active = true;
+            state.dmenu_finished = None;
+            state.pending_bar_exec_commands.clear();
+            state.active_dmenu_source_command = Some(cmd.to_owned());
+            state.last_bar_exec_command = Some((cmd.to_owned(), Instant::now()));
+            state.last_bar_exec_anchor = Some((21.0, 720.0, Instant::now()));
+            state.launcher.prompt_title = Some(prompt.to_owned());
+            state.open_panel_with_context_and_sync(PanelId::Launcher, PanelContext::default());
+
+            state.apply_bar_widget_action(
+                &bar_cfg,
+                None,
+                widget,
+                WidgetAction::Exec(cmd.to_owned()),
+                (21.0, 720.0),
+                Rect {
+                    x: 0.0,
+                    y: 706.0,
+                    width: 42.0,
+                    height: 28.0,
+                },
+            );
+
+            assert_eq!(state.panel_manager.active(), None);
+            assert_eq!(state.dmenu_finished, Some(None));
+            assert!(state.active_dmenu_source_command.is_none());
+            assert!(state.pending_bar_exec_commands.is_empty());
+        }
+
+        state.dmenu_active = true;
+        state.dmenu_finished = None;
+        state.active_dmenu_source_command = Some("kaze-display --menu".to_owned());
+        state.launcher.prompt_title = Some("Display > ".to_owned());
+        state.open_panel_with_context_and_sync(PanelId::Launcher, PanelContext::default());
+        state.apply_bar_widget_action(
+            &bar_cfg,
+            None,
+            "mirror",
+            WidgetAction::Exec("kaze-mirror --menu".to_owned()),
+            (21.0, 620.0),
+            Rect {
+                x: 0.0,
+                y: 606.0,
+                width: 42.0,
+                height: 28.0,
+            },
+        );
+        assert_eq!(state.panel_manager.active(), None);
+        assert_eq!(state.dmenu_finished, Some(None));
+        assert_eq!(
+            state.pending_bar_exec_commands,
+            vec!["kaze-mirror --menu".to_owned()]
+        );
+        assert_eq!(
+            state
+                .fresh_bar_exec_anchor()
+                .map(|(x, y)| (x.round() as i32, y.round() as i32)),
+            Some((21, 620))
+        );
+
+        state.dmenu_active = true;
+        state.dmenu_finished = None;
+        state.pending_bar_exec_commands.clear();
+        state.open_panel_with_context_and_sync(PanelId::Launcher, PanelContext::default());
+        let prev = state.panel_manager.active().cloned();
+        state.panel_manager.open(PanelId::ControlCenter);
+        state.sync_panel_lifecycle(prev.as_ref());
+        assert_eq!(state.dmenu_finished, Some(None));
+
+        state.dmenu_active = false;
+        state.dmenu_finished = None;
+        state.last_bar_exec_command = Some(("kaze-record --bar".to_owned(), Instant::now()));
+        state.suppress_bar_exec_dmenu_until = None;
+        state.apply_bar_widget_action(
+            &bar_cfg,
+            None,
+            "record",
+            WidgetAction::Exec("kaze-record --bar".to_owned()),
+            (21.0, 520.0),
+            Rect {
+                x: 0.0,
+                y: 506.0,
+                width: 42.0,
+                height: 28.0,
+            },
+        );
+        assert!(state
+            .suppress_bar_exec_dmenu_until
+            .is_some_and(|until| until > Instant::now()));
     }
 }

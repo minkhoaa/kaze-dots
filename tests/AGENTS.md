@@ -6,6 +6,8 @@
   Register new Lua suites in [run.lua](run.lua); placing a file under `integration/` does not execute it.
 - Use a disposable home, XDG dirs and stubbed commands for compositor, package and service operations.
   Keep Lua tests independent of the operator's display, user bus and installed dotfiles.
+  `lua tests/run.lua` also runs [VM planner unit tests](unit/vm.lua) and [stubbed VM CLI integration tests](integration/vm.lua)
+  (using `KAZE_VM_KVM_PATH` / `KAZE_VM_CAPS_FILE` seams plus plain-ASCII, zero-comment and lightweight-stack audits).
 - Test sampler classification and thresholds with [synthetic process data](vm/test_idle_sampler.py).
   A passing sampler unit test is not an idle measurement.
 - Run `python3 -B tests/check_kds_chrome.py` for the [KDS chrome guard](check_kds_chrome.py).
@@ -51,6 +53,20 @@
 | --- | --- | --- |
 | Nested | `scripts/dev-nested.sh [--headless]` | Isolated nested Hyprland for live blur, springs & `grim` |
 | Warm VM | `scripts/dev-vm-warm.sh up\|push\|msg\|shot\|down` | Keep 1 disposable CoW overlay warm for ~2s binary pushes |
+
+## Live KVM multi-OS VM verification (verify-kaze-vm.sh)
+
+- Run [the multi-OS VM verifier](vm/verify-kaze-vm.sh) from the repository root on a KVM-capable host (never runs in CI).
+  Report Gate 1 headless results separately from live KVM results, stating whether targets ran via live download or `--image-map` / `--microvm-fixture`.
+- Supported flags: `--distros LIST` (default `alpine,debian`; subset of `alpine,arch,debian,ubuntu,fedora`),
+  `--image-map DISTRO=PATH[,...]` (read-only CoW backing without mutating source images),
+  `--microvm-fixture KERNEL,INITRD[,CMDLINE]`, `--iterations N`, `--timeout SEC`, `--json` and `--out PATH`.
+- Isolation: stages all XDG cache/data/config/runtime dirs inside `/tmp/kaze-vm-verify.XXXXXX` (`chmod 700`) and cleans up started VMs on `EXIT`/`INT`/`TERM`;
+  never touches host `~/.cache/kaze`, `~/.local/share/kaze` or `shell-bench-vm` (port `22222`).
+- Recorded metrics per target: `provision_cold_ms`, `provision_cached_ms`, `cold_boot_ssh_ms`, `warm_boot_ssh_ms`,
+  guest `/etc/os-release` identity check, `base_disk_bytes`, `cow_disk_bytes_pre`, `cow_disk_bytes_post`,
+  `host_qemu_rss_kib`, `host_qemu_pss_kib` (from `/proc/<pid>/smaps_rollup`), `host_stopped_procs = 0`,
+  `host_stopped_pss_kib = 0` and clean `kaze-vm rm`. Uses strictly Bash + POSIX/coreutils + `bin/kaze-vm` + `/proc` + `stat`/`du`/`date`.
 
 ## Manual installer testing
 

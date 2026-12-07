@@ -386,6 +386,21 @@ impl EglRuntime {
         &self.renderer_name
     }
 
+    pub fn trim_idle_caches(&mut self, win: &mut EglWindow) -> usize {
+        if self.terminated
+            || !self
+                .renderer
+                .as_ref()
+                .is_some_and(GlesPaintRenderer::has_idle_trim_work)
+        {
+            return 0;
+        }
+        match self.ensure_current_renderer(win) {
+            Ok(renderer) => renderer.trim_idle_caches(),
+            Err(_) => 0,
+        }
+    }
+
     pub(crate) unsafe fn create_window(
         &self,
         wl_surface_ptr: *mut c_void,

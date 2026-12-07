@@ -147,6 +147,52 @@ pub enum PaintOp {
     },
 }
 
+impl PaintOp {
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        match self {
+            Self::PushClip { rect, .. } | Self::BlurRegion { rect, .. } => {
+                rect.x += dx;
+                rect.y += dy;
+            }
+            Self::Rect {
+                rect, transform, ..
+            }
+            | Self::Text {
+                rect, transform, ..
+            }
+            | Self::Glyph {
+                rect, transform, ..
+            }
+            | Self::Image {
+                rect, transform, ..
+            }
+            | Self::Ring {
+                rect, transform, ..
+            }
+            | Self::Spinner {
+                rect, transform, ..
+            } => {
+                if *transform == Mat3::identity() {
+                    rect.x += dx;
+                    rect.y += dy;
+                } else {
+                    *transform = Mat3::translate(dx, dy).mul(*transform);
+                }
+            }
+            Self::PopClip | Self::PushOpacity(_) | Self::PopOpacity | Self::SetBlend(_) => {}
+        }
+    }
+}
+
+pub fn translate_paint_ops(ops: &mut [PaintOp], dx: f32, dy: f32) {
+    if dx.abs() <= 0.001 && dy.abs() <= 0.001 {
+        return;
+    }
+    for op in ops {
+        op.translate(dx, dy);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PaintScene {
     pub width: u32,

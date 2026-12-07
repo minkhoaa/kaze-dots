@@ -118,32 +118,34 @@ fn session_confirmation_has_one_ring_and_cancel_hit() {
 #[test]
 fn settings_default_matches_window_and_controls() {
     let mut config = Config::default();
-    config.shell.offline_mode = true;
     config.theme.builtin_palette = "Kanagawa".to_owned();
     let (scene, hits) = render_settings_parity(&config, &SettingsParity::default(), &palette());
     assert_eq!((scene.width, scene.height), (1080, 918));
     assert_eq!(
         hits.iter().filter(|hit| hit.id.starts_with("tab:")).count(),
-        23
+        12
     );
     assert_eq!(
         hits.iter()
             .filter(|hit| hit.id.starts_with("subtab:"))
             .count(),
-        6
+        5
     );
     for id in [
         "advanced-toggle",
         "overridden-toggle",
         "close",
-        "content-scroll",
         "setting:3",
-        "setting:6",
+        "setting:5",
     ] {
         hit(&hits, id);
     }
-    assert_eq!(hit(&hits, "tab:0").rect, rect(22.0, 116.0, 177.0, 32.0));
-    assert_eq!(hit(&hits, "subtab:0").rect, rect(257.0, 164.0, 59.0, 38.0));
+    let (_, compact_hits) =
+        render_settings_parity_sized(&config, &SettingsParity::default(), &palette(), 1080, 520);
+    hit(&compact_hits, "content-scroll");
+    hit(&compact_hits, "settings-scrollbar");
+    assert!(hit(&hits, "tab:0").rect.width > 150.0);
+    assert!(hit(&hits, "subtab:0").rect.height >= 32.0);
     paint(&scene, Some("settings.png"));
 }
 
@@ -264,7 +266,6 @@ fn all_dialog_variants_rasterize_and_publish_apply_state() {
             "wizard.png",
             DialogParity::SetupWizard {
                 wallpaper: "",
-                telemetry: false,
                 theme: "dark",
                 use_wallpaper_colors: false,
                 selected_palette: "Kanagawa",
@@ -412,12 +413,14 @@ fn settings_actions_menu_widget_inspector_scrollbar_and_slider_work() {
         render_settings_parity(&config, &SettingsParity::default(), &palette());
     assert_eq!(scene_default.width, 1080);
     hit(&hits_default, "action:palette-inspector");
-    hit(&hits_default, "settings-scrollbar");
+    let (_, hits_compact) =
+        render_settings_parity_sized(&config, &SettingsParity::default(), &palette(), 1080, 520);
+    hit(&hits_compact, "settings-scrollbar");
 
     let (_, hits_hooks) = render_settings_parity(
         &config,
         &SettingsParity {
-            tab: 20,
+            tab: SETTINGS_HOOKS_TAB,
             ..SettingsParity::default()
         },
         &palette(),
@@ -427,12 +430,12 @@ fn settings_actions_menu_widget_inspector_scrollbar_and_slider_work() {
     let (_, hits_plugins) = render_settings_parity(
         &config,
         &SettingsParity {
-            tab: 21,
+            tab: SETTINGS_PLUGINS_TAB,
             ..SettingsParity::default()
         },
         &palette(),
     );
-    hit(&hits_plugins, "action:plugin-store");
+    hit(&hits_plugins, "action:plugins");
 
     let (_, hits_menu) = render_settings_parity_with_extras(
         &config,
@@ -447,12 +450,28 @@ fn settings_actions_menu_widget_inspector_scrollbar_and_slider_work() {
     );
     for id in [
         "menu:export-config",
-        "menu:support-report",
         "menu:reset-defaults",
         "menu:expand-collapse-all",
     ] {
         hit(&hits_menu, id);
     }
+    assert!(hits_menu.iter().all(|h| h.id != "menu:support-report"));
+
+    let (_, hits_plugins_subview) = render_settings_parity_with_extras(
+        &config,
+        &SettingsParity::default(),
+        &SettingsParityExtras {
+            subview: SettingsSubview::Plugins,
+            ..SettingsParityExtras::default()
+        },
+        &palette(),
+        1080,
+        918,
+    );
+    hit(&hits_plugins_subview, "subview:back");
+    assert!(hits_plugins_subview
+        .iter()
+        .all(|h| h.id != "plugin-store:refresh"));
 
     let (_, hits_inspector) = render_settings_parity_with_extras(
         &config,
@@ -501,7 +520,7 @@ fn settings_actions_menu_widget_inspector_scrollbar_and_slider_work() {
         },
         &palette(),
         1080,
-        918,
+        520,
     );
     let sb_hit = hit(&hovered_scroll_hits, "settings-scrollbar");
     let Some(paint_scene) = &hovered_scroll_scene.paint_scene else {
@@ -555,6 +574,33 @@ fn settings_actions_menu_widget_inspector_scrollbar_and_slider_work() {
     )
     .expect("slider value computed");
     assert!((mid - 0.5).abs() < 0.06);
+
+    for index in 0..256 {
+        if let Some(path) = setting_path(index) {
+            for forbidden in [
+                "offline_mode",
+                "telemetry",
+                "external_ip",
+                "community_palette",
+                "enable_community_templates",
+                "setup_wizard",
+            ] {
+                assert!(!path.contains(forbidden), "unexpected removed path {path}");
+            }
+        } else if setting_action_title(index).is_none() {
+            break;
+        }
+    }
+    assert!(settings_sidebar_extent() > 300.0);
+    assert!(
+        settings_content_extent(
+            &config,
+            &SettingsParity::default(),
+            &SettingsParityExtras::default(),
+            1080,
+            918
+        ) > 100.0
+    );
 }
 
 #[test]
@@ -603,14 +649,7 @@ fn setup_wizard_parity_exposes_palette_chips_and_file_dialog() {
             .map(|h| h.id.as_str());
         assert_eq!(blocked, Some("file-dialog:scrim"));
     }
-    for underlying in [
-        "apply",
-        "cancel",
-        "browse",
-        "telemetry",
-        "wallpaper-colors",
-        "mode:dark",
-    ] {
+    for underlying in ["apply", "cancel", "browse", "wallpaper-colors", "mode:dark"] {
         let target = hit(&hits, underlying).rect;
         let top = hits
             .iter()
@@ -634,8 +673,10 @@ fn setup_wizard_parity_exposes_palette_chips_and_file_dialog() {
         &palette(),
     );
     paint(&plugins_scene, None);
-    hit(&plugins_hits, "telemetry");
-    assert!(plugins_hits.iter().all(|h| h.id != "browse"));
+    hit(&plugins_hits, "apply");
+    assert!(plugins_hits
+        .iter()
+        .all(|h| h.id != "browse" && h.id != "telemetry"));
 }
 
 #[test]

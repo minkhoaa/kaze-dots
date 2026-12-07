@@ -46,6 +46,7 @@ pub struct WallpaperState<'a> {
     pub palette_options: &'a [&'a str],
     pub color_picker_open: bool,
     pub color_presets: &'a [&'a str],
+    pub popup_progress: Option<f32>,
     pub interaction: Interaction<'a>,
 }
 
@@ -76,6 +77,7 @@ impl Default for WallpaperState<'_> {
             palette_options: &[],
             color_picker_open: false,
             color_presets: &[],
+            popup_progress: None,
             interaction: Interaction::default(),
         }
     }
@@ -255,59 +257,73 @@ pub fn render_wallpaper_parity(
                 rect(inner.x, top, inner.width, bottom(inner) - top),
                 state,
             );
-            if state.monitor_menu_open {
-                let items = if state.monitor_options.is_empty() {
-                    &["ALL"][..]
-                } else {
-                    state.monitor_options
-                };
-                paint_dropdown_popover(
-                    canvas,
-                    draw,
-                    inner,
-                    rect(
-                        right(inner) - px(260.0),
-                        inner.y + side + gap,
-                        px(200.0),
-                        px(220.0),
-                    ),
-                    "Target Monitor",
-                    items,
-                    state.monitor,
-                    "monitor-select",
-                );
-            } else if state.palette_menu_open {
-                paint_dropdown_popover(
-                    canvas,
-                    draw,
-                    inner,
-                    rect(inner.x, y + side + gap, px(220.0), px(260.0)),
-                    "Color Palette",
-                    state.palette_options,
-                    state.palette_name,
-                    "palette-select",
-                );
-            } else if state.color_picker_open {
-                let presets = if state.color_presets.is_empty() {
-                    &[
-                        "#1E1E2E", "#1F1F28", "#282828", "#2E3440", "#0F172A", "#1E293B",
-                        "#18181B", "#262626", "#312E81", "#14532D", "#7F1D1D", "#0C4A6E",
-                    ][..]
-                } else {
-                    state.color_presets
-                };
-                paint_color_popover(
-                    canvas,
-                    draw,
-                    inner,
-                    rect(
-                        right(inner) - px(240.0),
-                        inner.y + side + gap,
-                        px(220.0),
-                        px(180.0),
-                    ),
-                    presets,
-                );
+            let popup_p = state.popup_progress.unwrap_or(1.0).clamp(0.0, 1.0);
+            let draw_wp_popup = |canvas: &mut ControlCanvas<'_>| {
+                if state.monitor_menu_open {
+                    let items = if state.monitor_options.is_empty() {
+                        &["ALL"][..]
+                    } else {
+                        state.monitor_options
+                    };
+                    paint_dropdown_popover(
+                        canvas,
+                        draw,
+                        inner,
+                        rect(
+                            right(inner) - px(260.0),
+                            inner.y + side + gap,
+                            px(200.0),
+                            px(220.0),
+                        ),
+                        "Target Monitor",
+                        items,
+                        state.monitor,
+                        "monitor-select",
+                    );
+                } else if state.palette_menu_open {
+                    paint_dropdown_popover(
+                        canvas,
+                        draw,
+                        inner,
+                        rect(inner.x, y + side + gap, px(220.0), px(260.0)),
+                        "Color Palette",
+                        state.palette_options,
+                        state.palette_name,
+                        "palette-select",
+                    );
+                } else if state.color_picker_open {
+                    let presets = if state.color_presets.is_empty() {
+                        &[
+                            "#1E1E2E", "#1F1F28", "#282828", "#2E3440", "#0F172A", "#1E293B",
+                            "#18181B", "#262626", "#312E81", "#14532D", "#7F1D1D", "#0C4A6E",
+                        ][..]
+                    } else {
+                        state.color_presets
+                    };
+                    paint_color_popover(
+                        canvas,
+                        draw,
+                        inner,
+                        rect(
+                            right(inner) - px(240.0),
+                            inner.y + side + gap,
+                            px(220.0),
+                            px(180.0),
+                        ),
+                        presets,
+                    );
+                }
+            };
+            if (state.monitor_menu_open || state.palette_menu_open || state.color_picker_open)
+                && popup_p < 0.999
+            {
+                let alpha = kaze_render::animation::Easing::EmphasizedDecel
+                    .sample((popup_p * 1.3).clamp(0.0, 1.0));
+                canvas.opacity(alpha, |canvas| {
+                    canvas.translated(0.0, -12.0 * (1.0 - popup_p), draw_wp_popup);
+                });
+            } else {
+                draw_wp_popup(canvas);
             }
         },
     )

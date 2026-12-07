@@ -1,6 +1,16 @@
 use std::process::ExitCode;
 
+fn configure_allocator() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+    }
+}
+
 fn main() -> ExitCode {
+    configure_allocator();
     kaze_app::shell_identity::shell_application_identity();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {

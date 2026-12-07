@@ -28,6 +28,16 @@ pub fn with_exact_text<T>(f: impl FnOnce(&mut ExactTextEngine) -> T) -> T {
     f(&mut guard)
 }
 
+pub fn trim_exact_text_caches() {
+    if let Some(lock) = EXACT_TEXT.get() {
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.trim_idle();
+    }
+}
+
 fn intersect_rect(a: Rect, b: Rect) -> Rect {
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);
@@ -1062,5 +1072,33 @@ mod tests {
         let center = pm.pixel(20, 20).expect("center");
         assert_eq!(center.red(), 255);
         assert_eq!(center.blue(), 0);
+    }
+
+    #[test]
+    fn surface_transition_droplet_clip_masks_exterior_and_preserves_interior() {
+        use crate::backend::SoftwareRenderer;
+        use crate::scene::SurfaceTransition;
+
+        let mut scene = Scene::new(100, 100);
+        scene.push(RenderCommand::Rect {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            color: Color::rgba(40, 140, 220, 255),
+        });
+        scene.transition = Some(SurfaceTransition {
+            clip_rect: Some(Rect::new(0.0, 20.0, 40.0, 60.0)),
+            clip_radii: [6.0, 20.0, 20.0, 6.0],
+            clip_border_color: Some(ColorF::rgba(1.0, 1.0, 1.0, 0.8)),
+            clip_border_width: 1.5,
+            ..SurfaceTransition::default()
+        });
+        let pm = SoftwareRenderer::new(1.0)
+            .render(&scene, None)
+            .expect("droplet mask render");
+        assert_eq!(pm.pixel(80, 50).expect("right exterior").alpha(), 0);
+        assert_eq!(pm.pixel(10, 5).expect("top exterior").alpha(), 0);
+        assert_eq!(pm.pixel(39, 21).expect("curved tip corner").alpha(), 0);
+        let inside = pm.pixel(18, 50).expect("droplet interior");
+        assert_eq!(inside.alpha(), 255);
+        assert!(inside.blue() > 180);
     }
 }

@@ -1,7 +1,4 @@
 [shell]
-offline_mode = true
-telemetry_enabled = false
-external_ip_enabled = false
 screen_time_enabled = false
 setup_wizard_enabled = false
 show_location = false
@@ -139,7 +136,7 @@ accordion = false
 
 [[bar.default.capsule_group]]
 id = "island_right"
-members = [ "tray", "display", "mirror", "net", "bt", "vol", "bat", "session" ]
+members = [ "tray", "display", "mirror", "vm", "net", "bt", "vol", "bat", "session" ]
 fill = "surface_container"
 border = "outline_variant"
 border_width = 1.0
@@ -210,6 +207,16 @@ tooltip = "Mirror Optimizer (Left: Menu, Right: TUI)"
 [widget.mirror.actions]
 left = "exec kaze-mirror --menu"
 right = "exec kaze-mirror --tui-window"
+
+[widget.vm]
+type = "custom_button"
+glyph = "cpu"
+icon_color = "on_surface_variant"
+tooltip = "Virtual Machines (Left: VM Hub, Right: Quick Menu)"
+
+[widget.vm.actions]
+left = "panel-toggle vm"
+right = "exec kaze-vm --menu"
 
 [widget.theme]
 type = "custom_button"

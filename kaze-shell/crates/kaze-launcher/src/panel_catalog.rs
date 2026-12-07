@@ -9,6 +9,7 @@ const BUILTIN: &[(&str, &str, &str)] = &[
     ("setup-wizard", "Setup wizard", "wand"),
     ("test", "Test", "bug"),
     ("tray-drawer", "Tray drawer", "apps"),
+    ("vm", "Virtual Machines", "cpu"),
     ("wallpaper", "Wallpaper", "wallpaper-selector"),
 ];
 

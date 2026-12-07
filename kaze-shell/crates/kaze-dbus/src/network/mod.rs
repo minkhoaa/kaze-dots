@@ -1,5 +1,4 @@
 pub mod enterprise_credentials;
-pub mod external_ip_service;
 pub mod inetwork_service;
 pub mod iwd_diagnostics;
 pub mod iwd_secret_agent;

@@ -14,6 +14,12 @@
 - Keep [mirror ranking](kaze/mirror.lua) and [kaze-mirror](../bin/kaze-mirror) free of hardcoded probe caps,
   fixed egress IPs or static `ParallelDownloads` grids: scale stream counts, byte caps, canonical workloads and
   benchmark candidates from measured link throughput, CPU cores and available storage space.
+- Keep the [VM planner](kaze/vm.lua) free of I/O (`no io.*`, `os.execute`, `os.getenv` or `os.time`), and keep it Lua 5.4/5.5 compatible:
+  pass environment snapshots, host capabilities, timestamps and used ports explicitly; return deterministic paths,
+  NoCloud `cidata` seeds and fast-boot QEMU/KVM plans (`q35` `bios-fast`/`uefi`, `microvm`, `romfile=` PXE bypass,
+  `discard=unmap`/`detect-zeroes=unmap`, `9p` shares). Run image fetch/checksum/conversion, `xorriso`/`mkfs.vfat` seed creation,
+  `flock --close` lock hierarchy (per-VM -> image cache -> port allocation), PID-verified QMP/SSH shutdown, `popups.run_dmenu`
+  selection, Foot window helpers (`ssh-window`, `up-window`, `doctor-window`), `--notify`, and event-driven `kaze-shell msg vm-status` sync in [kaze-vm](../bin/kaze-vm).
 - Release the menu lock before taking the display mutation lock. Waiting for input must not block disconnect recovery.
 - Tie external-only auto-revert to the staged generation so an old timeout cannot undo a newer layout.
 - Use [kaze.fs](kaze/fs.lua): `fs.private_runtime_dir` for session state, `fs.write_atomic` for replacement,
@@ -43,4 +49,6 @@
 - Run the [per-file `luac -p` check](../AGENTS.md#local-verification) from the root; extensionless CLIs count too.
 - Run `lua tests/run.lua` from the root. Test planner changes with supplied monitor/workspace data;
   stub the shell and compositor commands for CLI side effects.
+  This includes [the VM planner tests](../tests/unit/vm.lua) and [stubbed VM CLI tests](../tests/integration/vm.lua)
+  using `KAZE_VM_KVM_PATH` / `KAZE_VM_CAPS_FILE` and stubbed host binaries.
 - Assert stdout and exit status separately: several callers consume the selection or path, not a human-readable message.

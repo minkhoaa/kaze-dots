@@ -766,7 +766,6 @@ mod tests {
         let net_state = ControlCenterRenderState {
             model: net_model,
             network_available: true,
-            external_ip: "203.0.113.5",
             access_points: &aps,
             vpns: &vpns,
             modems: &modems,

@@ -192,6 +192,7 @@ impl ApplicationIpc {
             "wifi-status",
             "wifi-toggle",
             "display-status",
+            "vm-status",
             "island-activity",
             "island-clear",
             "island-toggle",
@@ -869,7 +870,7 @@ impl ApplicationIpc {
                             devices.sort();
                             Ok(json!({"devices": devices}))
                         }
-                        "panel-open" | "panel-close" | "panel-toggle" | "bar-show" | "bar-hide" | "bar-toggle" | "dock-show" | "dock-hide" | "dock-toggle" | "dock-reload" | "bar-auto-hide-set" | "bar-layer-set" | "bar-reserve-toggle" | "desktop-widgets-hide" | "desktop-widgets-show" | "desktop-widgets-toggle" | "desktop-widgets-edit" | "desktop-widgets-toggle-edit" | "desktop-widgets-exit" | "lockscreen-widgets-edit" | "lockscreen-widgets-toggle-edit" | "lockscreen-widgets-exit" | "dpms-off" | "osd-enable" | "osd-disable" | "osd-toggle" | "settings-open" | "settings-close" | "settings-toggle" | "settings-open-widget" | "window-switcher" | "volume-down" | "volume-mute" | "volume-set" | "volume-up" | "brightness-down" | "brightness-set" | "brightness-up" | "workspace-switch" | "power-cycle" | "network-toggle" | "media" | "taskbar-cycle" | "keyboard-layout-cycle" | "color-pick" | "nightlight-toggle" | "nightlight-force-toggle" | "display-status" | "island-activity" | "island-clear" | "island-toggle" | "layout-next" => {
+                        "panel-open" | "panel-close" | "panel-toggle" | "bar-show" | "bar-hide" | "bar-toggle" | "dock-show" | "dock-hide" | "dock-toggle" | "dock-reload" | "bar-auto-hide-set" | "bar-layer-set" | "bar-reserve-toggle" | "desktop-widgets-hide" | "desktop-widgets-show" | "desktop-widgets-toggle" | "desktop-widgets-edit" | "desktop-widgets-toggle-edit" | "desktop-widgets-exit" | "lockscreen-widgets-edit" | "lockscreen-widgets-toggle-edit" | "lockscreen-widgets-exit" | "dpms-off" | "osd-enable" | "osd-disable" | "osd-toggle" | "settings-open" | "settings-close" | "settings-toggle" | "settings-open-widget" | "window-switcher" | "volume-down" | "volume-mute" | "volume-set" | "volume-up" | "brightness-down" | "brightness-set" | "brightness-up" | "workspace-switch" | "power-cycle" | "network-toggle" | "media" | "taskbar-cycle" | "keyboard-layout-cycle" | "color-pick" | "nightlight-toggle" | "nightlight-force-toggle" | "display-status" | "vm-status" | "island-activity" | "island-clear" | "island-toggle" | "layout-next" => {
                             let blocked_when_locked = matches!(
                                 name,
                                 "panel-open"

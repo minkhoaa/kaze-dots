@@ -846,6 +846,8 @@ pub struct CalendarState<'a> {
     pub show_week_numbers: bool,
     pub show_today_button: bool,
     pub agenda_offset: f32,
+    pub month_offset_x: f32,
+    pub month_fade: f32,
     pub interaction: Interaction<'a>,
 }
 
@@ -864,6 +866,8 @@ impl Default for CalendarState<'_> {
             show_week_numbers: false,
             show_today_button: true,
             agenda_offset: 0.0,
+            month_offset_x: 0.0,
+            month_fade: 0.0,
             interaction: Interaction::default(),
         }
     }
@@ -1018,115 +1022,129 @@ pub fn render_calendar_parity(
                 ))
                 .draw(canvas, rect(x, weekdays_y, col_width, px(24.0)));
             }
-            for slot in 0..42 {
-                let (shift, day) = if slot < offset {
-                    (-1, usize::from(prev) + slot + 1 - offset)
-                } else if slot >= offset + usize::from(last) {
-                    (1, slot + 1 - offset - usize::from(last))
-                } else {
-                    (0, slot + 1 - offset)
-                };
-                if slot % 7 == 0 && state.show_week_numbers {
-                    let (wy, wm, wd) = if shift < 0 {
-                        if month == 1 {
-                            (state.year.saturating_sub(1), 12, day as u8)
-                        } else {
-                            (state.year, month - 1, day as u8)
-                        }
-                    } else if shift > 0 {
-                        if month == 12 {
-                            (state.year.saturating_add(1), 1, day as u8)
-                        } else {
-                            (state.year, month + 1, day as u8)
-                        }
+            let month_opacity = (1.0 - state.month_fade.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let grid_clip = rect(inner.x, date_y, inner.width, 6.0 * day_stride);
+            let draw_days = |canvas: &mut ControlCanvas<'_>| {
+                for slot in 0..42 {
+                    let (shift, day) = if slot < offset {
+                        (-1, usize::from(prev) + slot + 1 - offset)
+                    } else if slot >= offset + usize::from(last) {
+                        (1, slot + 1 - offset - usize::from(last))
                     } else {
-                        (state.year, month, day as u8)
+                        (0, slot + 1 - offset)
                     };
-                    let wk = cal_iso_week(wy, wm, wd);
-                    let wk_str = wk.to_string();
-                    centered(draw.label(
-                        canvas,
-                        &wk_str,
-                        Style::FONT_SIZE_MINI,
-                        400,
-                        OnSurfaceVariant,
-                    ))
-                    .draw(
-                        canvas,
-                        rect(
-                            inner.x,
-                            date_y + (slot / 7) as f32 * day_stride,
-                            wk_w,
-                            day_stride,
-                        ),
-                    );
-                }
-                let cell = rect(
-                    grid_x + (slot % 7) as f32 * col_width,
-                    date_y + (slot / 7) as f32 * day_stride,
-                    col_width,
-                    day_stride,
-                );
-                let button = center(cell, day_size, day_size);
-                let id = if shift == 0 {
-                    format!("day:{day}")
-                } else {
-                    format!("day:{shift}:{day}")
-                };
-                let control = draw.input.control(&id);
-                let today = shift == 0 && state.today == Some(day as u8);
-                let selected = shift == 0 && state.selected == Some(day as u8);
-                let role = if selected {
-                    canvas.rect(button, button.height * 0.5, canvas.color(Primary));
-                    OnPrimary
-                } else if control.hovered || control.focused {
-                    canvas.rect(
-                        button,
-                        canvas.theme.radius(Style::RADIUS_MD),
-                        canvas.color(Hover),
-                    );
-                    OnHover
-                } else if today {
-                    Primary
-                } else if shift == 0 {
-                    OnSurface
-                } else {
-                    OnSurfaceVariant
-                };
-                let label = day.to_string();
-                let mut label = centered(draw.label(
-                    canvas,
-                    &label,
-                    Style::FONT_SIZE_BODY,
-                    if today || selected { 700 } else { 400 },
-                    role,
-                ));
-                if shift != 0 {
-                    label.color = label.color.map(|color| color.multiply_alpha(0.75));
-                }
-                label.draw(canvas, button);
-                if shift == 0 {
-                    let events: Vec<_> = state
-                        .events
-                        .iter()
-                        .filter(|ev| (ev.days.0..=ev.days.1).contains(&(day as u8)))
-                        .take(3)
-                        .collect();
-                    let d = px(3.0);
-                    let spacing = px(2.0);
-                    let width = (d + spacing) * events.len() as f32 - spacing;
-                    for (i, ev) in events.into_iter().enumerate() {
-                        let x = button.x + (button.width - width) * 0.5 + i as f32 * (d + spacing);
-                        let color = ev
-                            .color
-                            .unwrap_or_else(|| {
-                                canvas.color(if selected { OnPrimary } else { Primary })
-                            })
-                            .multiply_alpha(if ev.passed { 0.55 } else { 1.0 });
-                        canvas.rect(rect(x, bottom(button) - xs - d, d, d), d * 0.5, color);
+                    if slot % 7 == 0 && state.show_week_numbers {
+                        let (wy, wm, wd) = if shift < 0 {
+                            if month == 1 {
+                                (state.year.saturating_sub(1), 12, day as u8)
+                            } else {
+                                (state.year, month - 1, day as u8)
+                            }
+                        } else if shift > 0 {
+                            if month == 12 {
+                                (state.year.saturating_add(1), 1, day as u8)
+                            } else {
+                                (state.year, month + 1, day as u8)
+                            }
+                        } else {
+                            (state.year, month, day as u8)
+                        };
+                        let wk = cal_iso_week(wy, wm, wd);
+                        let wk_str = wk.to_string();
+                        centered(draw.label(
+                            canvas,
+                            &wk_str,
+                            Style::FONT_SIZE_MINI,
+                            400,
+                            OnSurfaceVariant,
+                        ))
+                        .draw(
+                            canvas,
+                            rect(
+                                inner.x,
+                                date_y + (slot / 7) as f32 * day_stride,
+                                wk_w,
+                                day_stride,
+                            ),
+                        );
                     }
+                    let cell = rect(
+                        grid_x + (slot % 7) as f32 * col_width,
+                        date_y + (slot / 7) as f32 * day_stride,
+                        col_width,
+                        day_stride,
+                    );
+                    let button = center(cell, day_size, day_size);
+                    let id = if shift == 0 {
+                        format!("day:{day}")
+                    } else {
+                        format!("day:{shift}:{day}")
+                    };
+                    let control = draw.input.control(&id);
+                    let today = shift == 0 && state.today == Some(day as u8);
+                    let selected = shift == 0 && state.selected == Some(day as u8);
+                    let role = if selected {
+                        canvas.rect(button, button.height * 0.5, canvas.color(Primary));
+                        OnPrimary
+                    } else if control.hovered || control.focused {
+                        canvas.rect(
+                            button,
+                            canvas.theme.radius(Style::RADIUS_MD),
+                            canvas.color(Hover),
+                        );
+                        OnHover
+                    } else if today {
+                        Primary
+                    } else if shift == 0 {
+                        OnSurface
+                    } else {
+                        OnSurfaceVariant
+                    };
+                    let label = day.to_string();
+                    let mut label = centered(draw.label(
+                        canvas,
+                        &label,
+                        Style::FONT_SIZE_BODY,
+                        if today || selected { 700 } else { 400 },
+                        role,
+                    ));
+                    if shift != 0 {
+                        label.color = label.color.map(|color| color.multiply_alpha(0.75));
+                    }
+                    label.draw(canvas, button);
+                    if shift == 0 {
+                        let events: Vec<_> = state
+                            .events
+                            .iter()
+                            .filter(|ev| (ev.days.0..=ev.days.1).contains(&(day as u8)))
+                            .take(3)
+                            .collect();
+                        let d = px(3.0);
+                        let spacing = px(2.0);
+                        let width = (d + spacing) * events.len() as f32 - spacing;
+                        for (i, ev) in events.into_iter().enumerate() {
+                            let x =
+                                button.x + (button.width - width) * 0.5 + i as f32 * (d + spacing);
+                            let color = ev
+                                .color
+                                .unwrap_or_else(|| {
+                                    canvas.color(if selected { OnPrimary } else { Primary })
+                                })
+                                .multiply_alpha(if ev.passed { 0.55 } else { 1.0 });
+                            canvas.rect(rect(x, bottom(button) - xs - d, d, d), d * 0.5, color);
+                        }
+                    }
+                    canvas.hit(&id, cell, control);
                 }
-                canvas.hit(&id, cell, control);
+            };
+            if month_opacity < 0.999 || state.month_offset_x.abs() > 0.01 {
+                canvas.clipped(grid_clip, 0.0, |canvas| {
+                    canvas.opacity(month_opacity, |canvas| {
+                        canvas.translated(state.month_offset_x, 0.0, draw_days);
+                    });
+                });
+            } else {
+                draw_days(canvas);
             }
             let agenda_y = date_y + 6.0 * day_stride + gap;
             draw.label(canvas, "Agenda", Style::FONT_SIZE_TITLE, 700, Primary)

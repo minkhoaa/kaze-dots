@@ -4,6 +4,7 @@ pub mod gpu_gles;
 pub mod paint_scene;
 
 use crate::codecs::rasterize_svg;
+use crate::core::styles::{CornerShapes, FillStyle, Radii, RectInsets, RectStyle};
 use crate::core::{Color, DamageRegion, Point, Rect};
 use crate::scene::{FramePixmap, RenderCommand, Scene, SurfaceTransition};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -233,6 +234,74 @@ fn composite_transition(
             transform,
             None,
         );
+    }
+    if let Some(mask) = transition.clip_rect {
+        let safe_scale = scale.max(0.01);
+        let full_w = width as f32 / safe_scale;
+        let full_h = height as f32 / safe_scale;
+        let full_rect = Rect::new(0.0, 0.0, full_w, full_h);
+        let radii = Radii {
+            tl: transition.clip_radii[0],
+            tr: transition.clip_radii[1],
+            br: transition.clip_radii[2],
+            bl: transition.clip_radii[3],
+        };
+        let insets = RectInsets {
+            left: mask.x.clamp(0.0, full_w),
+            top: mask.y.clamp(0.0, full_h),
+            right: (full_w - mask.right()).clamp(0.0, full_w),
+            bottom: (full_h - mask.bottom()).clamp(0.0, full_h),
+        };
+        let corners = CornerShapes::default();
+        let data = out.data_mut();
+        for py in 0..height {
+            let ly = (py as f32 + 0.5) / safe_scale;
+            for px in 0..width {
+                let lx = (px as f32 + 0.5) / safe_scale;
+                let d = analytic::rounded_box_sdf(lx, ly, full_rect, radii, corners, insets);
+                let cov = (0.5 - d * safe_scale).clamp(0.0, 1.0);
+                if cov < 1.0 {
+                    let off = ((py * width + px) * 4) as usize;
+                    if cov <= 0.001 {
+                        data[off] = 0;
+                        data[off + 1] = 0;
+                        data[off + 2] = 0;
+                        data[off + 3] = 0;
+                    } else {
+                        data[off] = (f32::from(data[off]) * cov).round() as u8;
+                        data[off + 1] = (f32::from(data[off + 1]) * cov).round() as u8;
+                        data[off + 2] = (f32::from(data[off + 2]) * cov).round() as u8;
+                        data[off + 3] = (f32::from(data[off + 3]) * cov).round() as u8;
+                    }
+                }
+            }
+        }
+        if let Some(bc) = transition.clip_border_color {
+            if transition.clip_border_width > 0.0
+                && bc.a > 0.001
+                && !mask.is_empty()
+                && opacity > 0.001
+            {
+                let border_style = RectStyle {
+                    fill: FillStyle::None,
+                    border_color: bc,
+                    border_width: transition.clip_border_width,
+                    radii,
+                    ..RectStyle::default()
+                };
+                analytic::draw_rect_sdf(
+                    out.data_mut(),
+                    width,
+                    height,
+                    safe_scale,
+                    mask,
+                    border_style,
+                    crate::core::styles::Mat3::identity(),
+                    None,
+                    opacity,
+                );
+            }
+        }
     }
     Ok(out)
 }

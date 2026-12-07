@@ -27,8 +27,8 @@ pub struct CacheLimits {
 impl Default for CacheLimits {
     fn default() -> Self {
         Self {
-            max_entries: 128,
-            max_bytes: 64 * 1024 * 1024,
+            max_entries: 48,
+            max_bytes: 12 * 1024 * 1024,
         }
     }
 }
@@ -345,7 +345,7 @@ mod tests {
         Texture {
             width: 1,
             height: 1,
-            pixels: vec![value; 4].into(),
+            pixels: std::sync::Arc::new(vec![value; 4]),
         }
     }
 

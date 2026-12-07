@@ -126,8 +126,10 @@ impl ConfiguredBar {
         if let Some(hit) = self.hits.iter().rev().find(|hit| contains(hit.rect, x, y)) {
             let widgets = self.widgets();
             let widget = widgets.get(hit.widget)?;
+            let cx = hit.rect.x + hit.rect.width * 0.5;
+            let cy = hit.rect.y + hit.rect.height * 0.5;
             if let Some(id) = &hit.sub_item {
-                if let Some(event) = widget.on_sub_item_gesture(id, gesture, x, y) {
+                if let Some(event) = widget.on_sub_item_gesture(id, gesture, cx, cy) {
                     return Some(event);
                 }
             }
@@ -137,8 +139,8 @@ impl ConfiguredBar {
                 .map(|action| BarEvent::WidgetAction {
                     widget_name: widget.config_name().to_owned(),
                     action: action.clone(),
-                    anchor_x: x,
-                    anchor_y: y,
+                    anchor_x: cx,
+                    anchor_y: cy,
                 });
         }
         if !self.config.dead_zone.click_through {

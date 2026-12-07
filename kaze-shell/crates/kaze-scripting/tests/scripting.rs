@@ -1,7 +1,7 @@
 #![deny(clippy::unwrap_used)]
 
 use kaze_config::{
-    config_types::{default_plugin_sources, PluginSourceConfig, PluginSourceKind, PluginsConfig},
+    config_types::{PluginSourceConfig, PluginSourceKind, PluginsConfig},
     widget_setting_value::WidgetSettingValue,
 };
 use kaze_ipc::ipc_service::IpcService;
@@ -14,9 +14,6 @@ use kaze_scripting::{
     plugin_lint::{lint_plugin_dir, FindingKind},
     plugin_manager::PluginManager,
     plugin_manifest::{parse_manifest, PanelExtent, PluginEntryKind},
-    plugin_recommendations::{
-        voter_token, PluginRecommendations, RecommendationError, RecommendationResponse,
-    },
     plugin_runtime_context::PluginRuntimeContext,
     plugin_source_paths::PluginPaths,
     plugin_state_store::PluginStateStore,
@@ -588,62 +585,6 @@ fn catalog_selects_compatible_release_and_manager_respects_local_precedence() {
     manager.disable("test/demo");
     assert!(manager.registry().resolve("test/demo:core").is_none());
     assert!(source.join("demo").exists());
-}
-
-#[test]
-fn recommendation_is_explicit_persistent_and_rate_limited() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let state = tmp.path().join("state.toml");
-    let now = Instant::now();
-    let mut recommendations = PluginRecommendations::load(state.clone()).expect("new state");
-    let sources = default_plugin_sources();
-    let source = sources
-        .iter()
-        .find(|s| s.name == "official")
-        .expect("official");
-    assert!(matches!(
-        recommendations.begin_vote(source, "test/demo", true, false, now),
-        Err(RecommendationError::NotRecommendable)
-    ));
-    let (key, request) = recommendations
-        .begin_vote(source, "test/demo", true, true, now)
-        .expect("request");
-    assert_eq!(request.method, "PUT");
-    assert!(!recommendations.state(&key).recommended);
-    recommendations
-        .finish_vote(
-            &key,
-            RecommendationResponse {
-                status: Some(200),
-                body: r#"{"recommended":true,"recommendations":9}"#.into(),
-                ..RecommendationResponse::default()
-            },
-            now,
-        )
-        .expect("vote");
-    assert_eq!(recommendations.count(&key), Some(9));
-    let restored = PluginRecommendations::load(state).expect("saved state");
-    assert!(restored.state(&key).recommended);
-    recommendations
-        .begin_vote(source, "test/demo", false, false, now)
-        .expect("unvote");
-    assert_eq!(
-        recommendations.finish_vote(
-            &key,
-            RecommendationResponse {
-                status: Some(429),
-                ..RecommendationResponse::default()
-            },
-            now
-        ),
-        Err(RecommendationError::RateLimited)
-    );
-    assert!(matches!(
-        recommendations.begin_vote(source, "test/demo", false, true, now),
-        Err(RecommendationError::RateLimited)
-    ));
-    assert!(voter_token(&"A".repeat(43), &key).is_some());
-    assert!(voter_token(&"A".repeat(43), "local:test/demo").is_none());
 }
 
 #[test]

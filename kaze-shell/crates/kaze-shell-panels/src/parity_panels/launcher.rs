@@ -137,6 +137,7 @@ pub struct LauncherRenderState<'a> {
     pub ignore_mouse: bool,
     pub now_ms: u64,
     pub context_menu: Option<LauncherContextMenu<'a>>,
+    pub popup_progress: Option<f32>,
     pub providers_overview: &'a [LauncherProviderOverviewItem<'a>],
     pub drag_source_index: Option<usize>,
     pub reorder_target: Option<usize>,
@@ -161,6 +162,7 @@ impl Default for LauncherRenderState<'_> {
             ignore_mouse: false,
             now_ms: 750,
             context_menu: None,
+            popup_progress: None,
             providers_overview: &[],
             drag_source_index: None,
             reorder_target: None,
@@ -383,7 +385,18 @@ pub fn render_launcher(
             }
             search_bar(canvas, painter, config, state, search, search_card);
             if let Some(menu) = &state.context_menu {
-                draw_context_menu(canvas, painter, panel, menu);
+                let p = state.popup_progress.unwrap_or(1.0).clamp(0.0, 1.0);
+                if p < 0.999 {
+                    let alpha = kaze_render::animation::Easing::EmphasizedDecel
+                        .sample((p * 1.3).clamp(0.0, 1.0));
+                    canvas.opacity(alpha, |canvas| {
+                        canvas.translated(0.0, -12.0 * (1.0 - p), |canvas| {
+                            draw_context_menu(canvas, painter, panel, menu);
+                        });
+                    });
+                } else {
+                    draw_context_menu(canvas, painter, panel, menu);
+                }
             }
         },
     )

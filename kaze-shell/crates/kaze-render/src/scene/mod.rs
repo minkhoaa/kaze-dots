@@ -1,5 +1,6 @@
 pub mod graph;
 
+use crate::core::styles::ColorF;
 use crate::core::{Color, CornerRadius, Point, Rect, Texture};
 use std::sync::Arc;
 
@@ -18,6 +19,10 @@ pub struct SurfaceTransition {
     pub crossfade_from: Option<FramePixmap>,
     pub crossfade_from_scene: Option<Arc<Scene>>,
     pub crossfade_alpha: f32,
+    pub clip_rect: Option<Rect>,
+    pub clip_radii: [f32; 4],
+    pub clip_border_color: Option<ColorF>,
+    pub clip_border_width: f32,
 }
 
 impl Default for SurfaceTransition {
@@ -34,6 +39,10 @@ impl Default for SurfaceTransition {
             crossfade_from: None,
             crossfade_from_scene: None,
             crossfade_alpha: 0.0,
+            clip_rect: None,
+            clip_radii: [0.0; 4],
+            clip_border_color: None,
+            clip_border_width: 0.0,
         }
     }
 }
@@ -43,6 +52,7 @@ impl SurfaceTransition {
         self.cached_frame.is_none()
             && self.crossfade_from.is_none()
             && self.crossfade_from_scene.is_none()
+            && self.clip_rect.is_none()
             && self.translate_x.abs() < 0.01
             && self.translate_y.abs() < 0.01
             && (self.scale_x - 1.0).abs() < 0.0005

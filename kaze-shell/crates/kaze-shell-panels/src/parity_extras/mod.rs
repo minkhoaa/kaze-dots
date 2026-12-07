@@ -5,6 +5,7 @@ mod keybinds;
 mod osd_toast_cal_switcher;
 mod overview;
 mod theme_hub;
+mod vm_hub;
 mod wallpaper;
 
 pub use clipboard::{render_clipboard_parity, ClipboardEntry, ClipboardState};
@@ -20,6 +21,10 @@ pub use overview::{
 };
 pub use theme_hub::{
     render_theme_hub_parity, ThemeHubPalette, ThemeHubPreset, ThemeHubState, ThemeHubTab,
+};
+pub use vm_hub::{
+    render_vm_hub_parity, VmHubDistro, VmHubItem, VmHubState, VmHubTab, VmSizePreset,
+    DEFAULT_VM_DISTROS,
 };
 pub use wallpaper::{render_wallpaper_parity, WallpaperState, WallpaperTile};
 

@@ -337,6 +337,22 @@ function M.build(cfg)
             kind = "exec",
             cmd = "kaze-mirror --tui-window",
         },
+        {
+            group = "Tools",
+            chord = "SUPER + ALT + V",
+            display = "Super + Alt + V",
+            desc = "Virtual Machines Hub (KVM)",
+            kind = "exec",
+            cmd = "kaze-shell msg panel-toggle vm",
+        },
+        {
+            group = "Tools",
+            chord = "SUPER + SHIFT + V",
+            display = "Super + Shift + V",
+            desc = "Virtual Machines quick menu (dmenu)",
+            kind = "exec",
+            cmd = "kaze-vm --menu",
+        },
 
         -- Screenshots, Recording & Color Picker
         {

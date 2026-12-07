@@ -207,6 +207,31 @@ impl<'a> ControlCanvas<'a> {
         }
     }
 
+    pub fn translated(&mut self, dx: f32, dy: f32, draw: impl FnOnce(&mut Self)) {
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
+        if dx.abs() <= 0.01 && dy.abs() <= 0.01 {
+            draw(self);
+            return;
+        }
+        let op_start = self.ops.len();
+        let hit_start = self.hits.len();
+        let prev_clip = self.hit_clip;
+        self.hit_clip = prev_clip.map(|clip| Rect {
+            x: clip.x - dx,
+            y: clip.y - dy,
+            width: clip.width,
+            height: clip.height,
+        });
+        draw(self);
+        self.hit_clip = prev_clip;
+        kaze_render::scene::graph::translate_paint_ops(&mut self.ops[op_start..], dx, dy);
+        for hit in &mut self.hits[hit_start..] {
+            hit.rect.x += dx;
+            hit.rect.y += dy;
+        }
+    }
+
     pub fn text(&mut self, rect: Rect, payload: TextPayload) {
         if valid(rect) && !payload.text.is_empty() && payload.color.a > 0.0 {
             self.ops.push(PaintOp::Text {

@@ -347,7 +347,6 @@ pub struct ControlCenterRenderState<'a> {
     pub calendar_event_days: &'a [u8],
     pub network_available: bool,
     pub network_details: &'a str,
-    pub external_ip: &'a str,
     pub network_scanning: bool,
     pub access_points: &'a [NetworkAccessPoint<'a>],
     pub vpns: &'a [VpnConnection<'a>],
@@ -414,6 +413,7 @@ pub struct ControlCenterRenderState<'a> {
     pub tab_offset_y: f32,
     pub tab_fade: f32,
     pub sidebar_indicator: Option<f32>,
+    pub popup_progress: Option<f32>,
     pub now_ms: u64,
 }
 
@@ -1550,98 +1550,112 @@ fn audio(
     }
     let mut y = body.y + card_h + pad;
     if let Some(target) = state.audio_device_menu {
-        let menu_area = rect(body.x, y, body.width, (bottom(body) - y).max(0.0));
-        let (title, devices, is_input, stream_id) = match target {
-            AudioMenuTarget::Output => ("Select Output Device", state.output_devices, false, None),
-            AudioMenuTarget::Input => ("Select Input Device", state.input_devices, true, None),
-            AudioMenuTarget::Stream(sid) => (
-                "Route Stream To Output",
-                state.output_devices,
-                false,
-                Some(sid),
-            ),
-        };
-        painter.card(canvas, menu_area);
-        let inner = inset(menu_area, pad, pad);
-        let btn_h = painter.px(Style::CONTROL_HEIGHT_SM);
-        painter
-            .label(
-                canvas,
-                title,
-                Style::FONT_SIZE_TITLE,
-                700,
-                ColorRole::OnSurface,
-            )
-            .draw(
-                canvas,
-                rect(
-                    inner.x,
-                    inner.y,
-                    (inner.width - btn_h - gap).max(0.0),
-                    btn_h,
+        let menu_p = state.popup_progress.unwrap_or(1.0).clamp(0.0, 1.0);
+        let draw_audio_menu = |canvas: &mut ControlCanvas<'_>| {
+            let menu_area = rect(body.x, y, body.width, (bottom(body) - y).max(0.0));
+            let (title, devices, is_input, stream_id) = match target {
+                AudioMenuTarget::Output => {
+                    ("Select Output Device", state.output_devices, false, None)
+                }
+                AudioMenuTarget::Input => ("Select Input Device", state.input_devices, true, None),
+                AudioMenuTarget::Stream(sid) => (
+                    "Route Stream To Output",
+                    state.output_devices,
+                    false,
+                    Some(sid),
                 ),
-            );
-        painter.icon(
-            canvas,
-            "audio-menu-close",
-            "x",
-            rect(right(inner) - btn_h, inner.y, btn_h, btn_h),
-            ButtonVariant::Ghost,
-        );
-        let list = rect(
-            inner.x,
-            inner.y + btn_h + gap,
-            inner.width,
-            (bottom(inner) - inner.y - btn_h - gap).max(0.0),
-        );
-        if devices.is_empty() {
-            line_label(
+            };
+            painter.card(canvas, menu_area);
+            let inner = inset(menu_area, pad, pad);
+            let btn_h = painter.px(Style::CONTROL_HEIGHT_SM);
+            painter
+                .label(
+                    canvas,
+                    title,
+                    Style::FONT_SIZE_TITLE,
+                    700,
+                    ColorRole::OnSurface,
+                )
+                .draw(
+                    canvas,
+                    rect(
+                        inner.x,
+                        inner.y,
+                        (inner.width - btn_h - gap).max(0.0),
+                        btn_h,
+                    ),
+                );
+            painter.icon(
                 canvas,
-                painter,
-                "No audio devices available",
-                rect(list.x, list.y, list.width, btn_h),
-                ColorRole::OnSurfaceVariant,
+                "audio-menu-close",
+                "x",
+                rect(right(inner) - btn_h, inner.y, btn_h, btn_h),
+                ButtonVariant::Ghost,
             );
+            let list = rect(
+                inner.x,
+                inner.y + btn_h + gap,
+                inner.width,
+                (bottom(inner) - inner.y - btn_h - gap).max(0.0),
+            );
+            if devices.is_empty() {
+                line_label(
+                    canvas,
+                    painter,
+                    "No audio devices available",
+                    rect(list.x, list.y, list.width, btn_h),
+                    ColorRole::OnSurfaceVariant,
+                );
+            } else {
+                let row_h = painter.px(Style::CONTROL_HEIGHT);
+                painter.scroll(
+                    canvas,
+                    "audio-menu-scrollbar",
+                    list,
+                    rows_extent(row_h, gap, devices.len()),
+                    state.scroll_offset,
+                    |canvas, offset| {
+                        for (idx, dev) in devices.iter().enumerate() {
+                            let Some(row) = visible_row(list, row_h, gap, idx, offset) else {
+                                continue;
+                            };
+                            let id = if let Some(sid) = stream_id {
+                                format!("audio-route:{sid}:{}", dev.id)
+                            } else if is_input {
+                                format!("audio-select:input:{}", dev.id)
+                            } else {
+                                format!("audio-select:output:{}", dev.id)
+                            };
+                            let glyph = if dev.is_default {
+                                "check"
+                            } else if is_input {
+                                "microphone"
+                            } else {
+                                "volume"
+                            };
+                            list_row(
+                                canvas,
+                                painter,
+                                row,
+                                &id,
+                                glyph,
+                                dev.name,
+                                if dev.is_default { "Default" } else { "" },
+                                dev.is_default,
+                            );
+                        }
+                    },
+                );
+            }
+        };
+        if menu_p < 0.999 {
+            let alpha = kaze_render::animation::Easing::EmphasizedDecel
+                .sample((menu_p * 1.3).clamp(0.0, 1.0));
+            canvas.opacity(alpha, |canvas| {
+                canvas.translated(0.0, -12.0 * (1.0 - menu_p), draw_audio_menu);
+            });
         } else {
-            let row_h = painter.px(Style::CONTROL_HEIGHT);
-            painter.scroll(
-                canvas,
-                "audio-menu-scrollbar",
-                list,
-                rows_extent(row_h, gap, devices.len()),
-                state.scroll_offset,
-                |canvas, offset| {
-                    for (idx, dev) in devices.iter().enumerate() {
-                        let Some(row) = visible_row(list, row_h, gap, idx, offset) else {
-                            continue;
-                        };
-                        let id = if let Some(sid) = stream_id {
-                            format!("audio-route:{sid}:{}", dev.id)
-                        } else if is_input {
-                            format!("audio-select:input:{}", dev.id)
-                        } else {
-                            format!("audio-select:output:{}", dev.id)
-                        };
-                        let glyph = if dev.is_default {
-                            "check"
-                        } else if is_input {
-                            "microphone"
-                        } else {
-                            "volume"
-                        };
-                        list_row(
-                            canvas,
-                            painter,
-                            row,
-                            &id,
-                            glyph,
-                            dev.name,
-                            if dev.is_default { "Default" } else { "" },
-                            dev.is_default,
-                        );
-                    }
-                },
-            );
+            draw_audio_menu(canvas);
         }
         return;
     }
@@ -1903,11 +1917,8 @@ fn network(
         || !state.access_points.is_empty()
         || !state.vpns.is_empty()
         || !state.modems.is_empty();
-    let has_ext_ip = !state.external_ip.is_empty();
     let any_connected = state.access_points.iter().any(|ap| ap.connected);
-    let height = title_h
-        + if available { button } else { 0.0 }
-        + if has_ext_ip { button * 0.75 } else { 0.0 };
+    let height = title_h + if available { button } else { 0.0 };
     let details = section(canvas, painter, "Current Connection", body, height);
     if available {
         let message = nonempty(&state.model.network_status, "Not connected");
@@ -1943,21 +1954,6 @@ fn network(
                 canvas,
                 rect(right(details) - disc_w, details.y, disc_w, button),
             );
-        }
-        if has_ext_ip {
-            let ext_text = format!("External IP: {}", state.external_ip);
-            painter
-                .label(
-                    canvas,
-                    &ext_text,
-                    Style::FONT_SIZE_CAPTION,
-                    400,
-                    ColorRole::OnSurfaceVariant,
-                )
-                .draw(
-                    canvas,
-                    rect(details.x, details.y + button, details.width, button * 0.75),
-                );
         }
     }
     let mut y = body.y + height + pad;
@@ -2054,119 +2050,131 @@ fn network(
             + err_h
             + button;
         let card = rect(body.x, y, body.width, card_h);
-        painter.card(canvas, card);
-        let inner = inset(card, pad, pad);
-        let mut cy = inner.y;
-        let title_h = painter.px(Style::FONT_SIZE_TITLE + Style::SPACE_XS);
-        painter
-            .label(
-                canvas,
-                nonempty(prompt.title, "Enter Password"),
-                Style::FONT_SIZE_TITLE,
-                700,
-                ColorRole::OnSurface,
-            )
-            .draw(canvas, rect(inner.x, cy, inner.width, title_h));
-        cy += title_h;
-        if !prompt.subtitle.is_empty() {
+        let prompt_p = state.popup_progress.unwrap_or(1.0).clamp(0.0, 1.0);
+        let draw_prompt = |canvas: &mut ControlCanvas<'_>| {
+            painter.card(canvas, card);
+            let inner = inset(card, pad, pad);
+            let mut cy = inner.y;
+            let title_h = painter.px(Style::FONT_SIZE_TITLE + Style::SPACE_XS);
             painter
                 .label(
                     canvas,
-                    prompt.subtitle,
-                    Style::FONT_SIZE_CAPTION,
-                    400,
-                    ColorRole::OnSurfaceVariant,
+                    nonempty(prompt.title, "Enter Password"),
+                    Style::FONT_SIZE_TITLE,
+                    700,
+                    ColorRole::OnSurface,
                 )
-                .draw(canvas, rect(inner.x, cy, inner.width, sub_h));
-            cy += sub_h;
-        }
-        cy += gap;
-        let identity_focused = prompt.identity_input.is_some_and(TextInput::focused)
-            || painter.interaction.focused == Some("network-identity-input");
-        if prompt.is_enterprise {
-            let mut user_input = prompt
-                .identity_input
-                .cloned()
-                .unwrap_or_else(|| TextInput::new(prompt.username));
-            if user_input.placeholder.is_empty() {
-                user_input.placeholder = "Identity / Username".to_owned();
+                .draw(canvas, rect(inner.x, cy, inner.width, title_h));
+            cy += title_h;
+            if !prompt.subtitle.is_empty() {
+                painter
+                    .label(
+                        canvas,
+                        prompt.subtitle,
+                        Style::FONT_SIZE_CAPTION,
+                        400,
+                        ColorRole::OnSurfaceVariant,
+                    )
+                    .draw(canvas, rect(inner.x, cy, inner.width, sub_h));
+                cy += sub_h;
             }
-            user_input.set_password(false);
-            user_input.draw(
+            cy += gap;
+            let identity_focused = prompt.identity_input.is_some_and(TextInput::focused)
+                || painter.interaction.focused == Some("network-identity-input");
+            if prompt.is_enterprise {
+                let mut user_input = prompt
+                    .identity_input
+                    .cloned()
+                    .unwrap_or_else(|| TextInput::new(prompt.username));
+                if user_input.placeholder.is_empty() {
+                    user_input.placeholder = "Identity / Username".to_owned();
+                }
+                user_input.set_password(false);
+                user_input.draw(
+                    canvas,
+                    "network-identity-input",
+                    rect(inner.x, cy, inner.width, input_h),
+                    TextInputStyle {
+                        font_family: &painter.style.font_family,
+                        surface_opacity: painter.style.card_opacity,
+                        ..TextInputStyle::default()
+                    },
+                    painter.interaction.state("network-identity-input"),
+                    state.now_ms,
+                );
+                cy += input_h + gap;
+            }
+            let mut pass_input = prompt.input.cloned().unwrap_or_else(|| {
+                let mut ti = TextInput::new(prompt.password);
+                ti.set_password(!prompt.revealed);
+                if !identity_focused {
+                    ti.focus(true, state.now_ms);
+                }
+                ti
+            });
+            if pass_input.placeholder.is_empty() {
+                pass_input.placeholder = "Password".to_owned();
+            }
+            pass_input.set_password(!prompt.revealed);
+            let eye_w = input_h;
+            let pass_ctrl = painter.interaction.state("network-password-input");
+            pass_input.draw(
                 canvas,
-                "network-identity-input",
-                rect(inner.x, cy, inner.width, input_h),
+                "network-password-input",
+                rect(inner.x, cy, (inner.width - eye_w - gap).max(1.0), input_h),
                 TextInputStyle {
                     font_family: &painter.style.font_family,
                     surface_opacity: painter.style.card_opacity,
                     ..TextInputStyle::default()
                 },
-                painter.interaction.state("network-identity-input"),
+                ControlState {
+                    focused: pass_ctrl.focused || (!identity_focused && prompt.input.is_none()),
+                    ..pass_ctrl
+                },
                 state.now_ms,
             );
+            painter.icon(
+                canvas,
+                "network-password-reveal",
+                if prompt.revealed { "eye-off" } else { "eye" },
+                rect(right(inner) - eye_w, cy, eye_w, input_h),
+                ButtonVariant::Tonal,
+            );
             cy += input_h + gap;
-        }
-        let mut pass_input = prompt.input.cloned().unwrap_or_else(|| {
-            let mut ti = TextInput::new(prompt.password);
-            ti.set_password(!prompt.revealed);
-            if !identity_focused {
-                ti.focus(true, state.now_ms);
+            if !prompt.error.is_empty() {
+                let eh = painter.px(Style::FONT_SIZE_CAPTION + Style::SPACE_XS);
+                painter
+                    .label(
+                        canvas,
+                        prompt.error,
+                        Style::FONT_SIZE_CAPTION,
+                        400,
+                        ColorRole::Error,
+                    )
+                    .draw(canvas, rect(inner.x, cy, inner.width, eh));
+                cy += eh + gap;
             }
-            ti
-        });
-        if pass_input.placeholder.is_empty() {
-            pass_input.placeholder = "Password".to_owned();
+            let btn_w = ((inner.width - gap) * 0.5).max(1.0);
+            Button {
+                state: painter.interaction.state("network-password-cancel"),
+                ..Button::new("network-password-cancel", "Cancel", ButtonVariant::Tonal)
+            }
+            .draw(canvas, rect(inner.x, cy, btn_w, button));
+            Button {
+                state: painter.interaction.state("network-password-submit"),
+                ..Button::new("network-password-submit", "Connect", ButtonVariant::Primary)
+            }
+            .draw(canvas, rect(inner.x + btn_w + gap, cy, btn_w, button));
+        };
+        if prompt_p < 0.999 {
+            let alpha = kaze_render::animation::Easing::EmphasizedDecel
+                .sample((prompt_p * 1.3).clamp(0.0, 1.0));
+            canvas.opacity(alpha, |canvas| {
+                canvas.translated(0.0, -12.0 * (1.0 - prompt_p), draw_prompt);
+            });
+        } else {
+            draw_prompt(canvas);
         }
-        pass_input.set_password(!prompt.revealed);
-        let eye_w = input_h;
-        let pass_ctrl = painter.interaction.state("network-password-input");
-        pass_input.draw(
-            canvas,
-            "network-password-input",
-            rect(inner.x, cy, (inner.width - eye_w - gap).max(1.0), input_h),
-            TextInputStyle {
-                font_family: &painter.style.font_family,
-                surface_opacity: painter.style.card_opacity,
-                ..TextInputStyle::default()
-            },
-            ControlState {
-                focused: pass_ctrl.focused || (!identity_focused && prompt.input.is_none()),
-                ..pass_ctrl
-            },
-            state.now_ms,
-        );
-        painter.icon(
-            canvas,
-            "network-password-reveal",
-            if prompt.revealed { "eye-off" } else { "eye" },
-            rect(right(inner) - eye_w, cy, eye_w, input_h),
-            ButtonVariant::Tonal,
-        );
-        cy += input_h + gap;
-        if !prompt.error.is_empty() {
-            let eh = painter.px(Style::FONT_SIZE_CAPTION + Style::SPACE_XS);
-            painter
-                .label(
-                    canvas,
-                    prompt.error,
-                    Style::FONT_SIZE_CAPTION,
-                    400,
-                    ColorRole::Error,
-                )
-                .draw(canvas, rect(inner.x, cy, inner.width, eh));
-            cy += eh + gap;
-        }
-        let btn_w = ((inner.width - gap) * 0.5).max(1.0);
-        Button {
-            state: painter.interaction.state("network-password-cancel"),
-            ..Button::new("network-password-cancel", "Cancel", ButtonVariant::Tonal)
-        }
-        .draw(canvas, rect(inner.x, cy, btn_w, button));
-        Button {
-            state: painter.interaction.state("network-password-submit"),
-            ..Button::new("network-password-submit", "Connect", ButtonVariant::Primary)
-        }
-        .draw(canvas, rect(inner.x + btn_w + gap, cy, btn_w, button));
         y = bottom(card) + pad;
     }
     let list = rect(body.x, y, body.width, (bottom(body) - y).max(0.0));
@@ -2444,74 +2452,86 @@ fn bluetooth(
         let field_h = if needs_input { input_h + gap } else { 0.0 };
         let pair_h = 2.0 * pad + title_h + gap + pin_h + field_h + side;
         let pair_card = rect(body.x, y, body.width, pair_h);
-        painter.card(canvas, pair_card);
-        let inner = inset(pair_card, pad, pad);
-        let mut cy = inner.y;
-        let prompt_title = match pair.kind {
-            BluetoothPairingKind::ConfirmPin => format!("Pair with {}?", pair.device_name),
-            BluetoothPairingKind::DisplayPin => format!("Enter PIN on {}", pair.device_name),
-            BluetoothPairingKind::RequestPin => format!("PIN for {}", pair.device_name),
-            BluetoothPairingKind::RequestPasskey => format!("Passkey for {}", pair.device_name),
-            BluetoothPairingKind::Authorize => format!("Authorize {}?", pair.device_name),
-        };
-        painter
-            .label(
-                canvas,
-                &prompt_title,
-                Style::FONT_SIZE_BODY,
-                700,
-                ColorRole::OnSurface,
-            )
-            .draw(canvas, rect(inner.x, cy, inner.width, title_h));
-        cy += title_h + gap;
-        if show_pin {
-            centered_label(painter.label(
-                canvas,
-                pair.pin,
-                Style::FONT_SIZE_HEADER,
-                700,
-                ColorRole::Primary,
-            ))
-            .draw(canvas, rect(inner.x, cy, inner.width, pin_h));
-            cy += pin_h;
-        }
-        if needs_input {
-            let mut input = pair.input.cloned().unwrap_or_else(|| {
-                let mut ti = TextInput::new(pair.response);
-                ti.focus(true, state.now_ms);
-                ti
-            });
-            if input.placeholder.is_empty() {
-                input.placeholder = "Enter PIN / Passkey".to_owned();
+        let pair_p = state.popup_progress.unwrap_or(1.0).clamp(0.0, 1.0);
+        let draw_pair = |canvas: &mut ControlCanvas<'_>| {
+            painter.card(canvas, pair_card);
+            let inner = inset(pair_card, pad, pad);
+            let mut cy = inner.y;
+            let prompt_title = match pair.kind {
+                BluetoothPairingKind::ConfirmPin => format!("Pair with {}?", pair.device_name),
+                BluetoothPairingKind::DisplayPin => format!("Enter PIN on {}", pair.device_name),
+                BluetoothPairingKind::RequestPin => format!("PIN for {}", pair.device_name),
+                BluetoothPairingKind::RequestPasskey => format!("Passkey for {}", pair.device_name),
+                BluetoothPairingKind::Authorize => format!("Authorize {}?", pair.device_name),
+            };
+            painter
+                .label(
+                    canvas,
+                    &prompt_title,
+                    Style::FONT_SIZE_BODY,
+                    700,
+                    ColorRole::OnSurface,
+                )
+                .draw(canvas, rect(inner.x, cy, inner.width, title_h));
+            cy += title_h + gap;
+            if show_pin {
+                centered_label(painter.label(
+                    canvas,
+                    pair.pin,
+                    Style::FONT_SIZE_HEADER,
+                    700,
+                    ColorRole::Primary,
+                ))
+                .draw(canvas, rect(inner.x, cy, inner.width, pin_h));
+                cy += pin_h;
             }
-            input.draw(
-                canvas,
-                "bluetooth-pair-input",
-                rect(inner.x, cy, inner.width, input_h),
-                TextInputStyle {
-                    font_family: &painter.style.font_family,
-                    surface_opacity: painter.style.card_opacity,
-                    ..TextInputStyle::default()
-                },
-                ControlState {
-                    focused: true,
-                    ..painter.interaction.state("bluetooth-pair-input")
-                },
-                state.now_ms,
-            );
-            cy += input_h + gap;
+            if needs_input {
+                let mut input = pair.input.cloned().unwrap_or_else(|| {
+                    let mut ti = TextInput::new(pair.response);
+                    ti.focus(true, state.now_ms);
+                    ti
+                });
+                if input.placeholder.is_empty() {
+                    input.placeholder = "Enter PIN / Passkey".to_owned();
+                }
+                input.draw(
+                    canvas,
+                    "bluetooth-pair-input",
+                    rect(inner.x, cy, inner.width, input_h),
+                    TextInputStyle {
+                        font_family: &painter.style.font_family,
+                        surface_opacity: painter.style.card_opacity,
+                        ..TextInputStyle::default()
+                    },
+                    ControlState {
+                        focused: true,
+                        ..painter.interaction.state("bluetooth-pair-input")
+                    },
+                    state.now_ms,
+                );
+                cy += input_h + gap;
+            }
+            let btn_w = ((inner.width - gap) * 0.5).max(1.0);
+            Button {
+                state: painter.interaction.state("bluetooth-pair-reject"),
+                ..Button::new("bluetooth-pair-reject", "Reject", ButtonVariant::Tonal)
+            }
+            .draw(canvas, rect(inner.x, cy, btn_w, side));
+            Button {
+                state: painter.interaction.state("bluetooth-pair-accept"),
+                ..Button::new("bluetooth-pair-accept", "Pair", ButtonVariant::Primary)
+            }
+            .draw(canvas, rect(inner.x + btn_w + gap, cy, btn_w, side));
+        };
+        if pair_p < 0.999 {
+            let alpha = kaze_render::animation::Easing::EmphasizedDecel
+                .sample((pair_p * 1.3).clamp(0.0, 1.0));
+            canvas.opacity(alpha, |canvas| {
+                canvas.translated(0.0, -12.0 * (1.0 - pair_p), draw_pair);
+            });
+        } else {
+            draw_pair(canvas);
         }
-        let btn_w = ((inner.width - gap) * 0.5).max(1.0);
-        Button {
-            state: painter.interaction.state("bluetooth-pair-reject"),
-            ..Button::new("bluetooth-pair-reject", "Reject", ButtonVariant::Tonal)
-        }
-        .draw(canvas, rect(inner.x, cy, btn_w, side));
-        Button {
-            state: painter.interaction.state("bluetooth-pair-accept"),
-            ..Button::new("bluetooth-pair-accept", "Pair", ButtonVariant::Primary)
-        }
-        .draw(canvas, rect(inner.x + btn_w + gap, cy, btn_w, side));
         y = bottom(pair_card) + pad;
     }
     let list = rect(body.x, y, body.width, (bottom(body) - y).max(0.0));
@@ -4018,6 +4038,7 @@ fn extra_tab(
                     let tools = [
                         ("sys-tool:btop", "btop", "terminal"),
                         ("sys-tool:mirror", "Mirrors", "server"),
+                        ("sys-tool:vm", "VMs", "cpu"),
                         ("sys-tool:theme-hub", "Themes", "palette"),
                         ("sys-tool:keybinds", "Keys", "keyboard"),
                     ];

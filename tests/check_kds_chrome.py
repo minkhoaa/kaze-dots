@@ -9,7 +9,10 @@ FORBIDDEN_DIRS = [
     ROOT / "tests" / "noctalia-conformance",
     SHELL / "kaze-app" / "src" / "bin" / "kaze_conformance_probe",
 ]
-FORBIDDEN_TERMS = re.compile(r"noctalia|tabler_glyph|kaze-tabler|emoji\.json", re.IGNORECASE)
+FORBIDDEN_TERMS = re.compile(
+    r"noctalia|tabler_glyph|kaze-tabler|emoji\.json|telemetry_service|external_ip_service|plugin_recommendations|api\.kaze-shell\.dev/ping|api\.kaze-shell\.dev/ip",
+    re.IGNORECASE,
+)
 SURFACE_SHADOW_BLUR = re.compile(r"SURFACE_SHADOW_BLUR\s*:\s*f32\s*=\s*([0-9.]+)")
 
 

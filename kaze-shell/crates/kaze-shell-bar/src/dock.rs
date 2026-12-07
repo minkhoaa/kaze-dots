@@ -260,6 +260,8 @@ pub struct Dock {
     pointer_pos: Option<Point>,
     app_meta: HashMap<String, DockAppMeta>,
     drag: Option<DockDragState>,
+    animated_pointer_main: Option<f32>,
+    magnification_strength: f32,
 }
 
 impl Dock {
@@ -294,6 +296,8 @@ impl Dock {
             pointer_pos: None,
             app_meta: HashMap::new(),
             drag: None,
+            animated_pointer_main: None,
+            magnification_strength: 1.0,
         }
     }
 
@@ -335,6 +339,15 @@ impl Dock {
             None => self.state.hovered.take().is_some(),
         };
         pos_changed || hover_changed
+    }
+
+    pub fn set_magnification_motion(&mut self, pointer_main: Option<f32>, strength: f32) {
+        self.animated_pointer_main = pointer_main.filter(|v| v.is_finite());
+        self.magnification_strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
     }
 
     pub fn drag_state(&self) -> Option<&DockDragState> {
@@ -509,7 +522,10 @@ impl Dock {
         let (_, first_center) = self.rest_layout_geometry(slots.len());
         let pitch = self.item_pitch();
         let vertical = self.is_vertical();
-        let pointer_main = self.pointer_pos.map(|p| if vertical { p.y } else { p.x });
+        let pointer_main = self
+            .animated_pointer_main
+            .or_else(|| self.pointer_pos.map(|p| if vertical { p.y } else { p.x }));
+        let strength = self.magnification_strength.clamp(0.0, 1.0);
         slots
             .iter()
             .enumerate()
@@ -519,10 +535,16 @@ impl Dock {
                 } else {
                     self.layout.inactive_scale
                 };
-                let hover_mult = if self.layout.magnification {
+                let hover_mult = if self.layout.magnification && strength > 0.001 {
                     if let Some(pm) = pointer_main {
                         let center = first_center + i as f32 * pitch;
-                        dock_magnification_scale(pm, center, pitch, self.layout.magnification_scale)
+                        let raw = dock_magnification_scale(
+                            pm,
+                            center,
+                            pitch,
+                            self.layout.magnification_scale,
+                        );
+                        1.0 + (raw - 1.0) * strength
                     } else {
                         1.0
                     }

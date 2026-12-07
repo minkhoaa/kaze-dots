@@ -10,7 +10,7 @@
 - Keep the idle event loop in [shell_gui.rs](crates/kaze-app/src/shell_gui.rs) strictly event-driven.
   Drive animations in [motion.rs](crates/kaze-app/src/motion.rs) with Material 3 Expressive curves and `wl_surface::frame` callbacks only while active; stop requesting frames immediately at rest so idle CPU and context switches stay near zero.
 - Use `KAZE_SHELL_ASSET_DIR` (falling back to `~/.local/share/kaze-shell` and `/usr/share/kaze-shell`) for bundled templates, translations, and icons.
-- Support both native `kaze-shell msg ...` commands and `kaze-dots` CLI compatibility aliases (`kaze-shell daemon`, `kaze-shell capture`, `kaze-shell doctor`, `launcher-toggle`, `cc-toggle`, `lock`, `dnd-*`, `reload`, `switcher-open`) via [cli_dispatch.rs](crates/kaze-app/src/cli_dispatch.rs).
+- Support both native `kaze-shell msg ...` commands (including `vm-status`, `panel-toggle vm`, and `/vm` launcher provider) and `kaze-dots` CLI compatibility aliases (`kaze-shell daemon`, `kaze-shell capture`, `kaze-shell doctor`, `launcher-toggle`, `cc-toggle`, `lock`, `dnd-*`, `reload`, `switcher-open`) via [cli_dispatch.rs](crates/kaze-app/src/cli_dispatch.rs).
 
 ## Headless checks
 

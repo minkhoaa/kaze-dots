@@ -442,6 +442,112 @@ pub struct LiveFeatures {
     ignored_panels: Vec<String>,
 }
 
+pub fn resolve_kaze_vm_bin() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("kaze-vm");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let local = PathBuf::from(home).join(".local/bin/kaze-vm");
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    None
+}
+
+pub fn spawn_detached_kaze_vm(args: &[&str]) -> std::io::Result<()> {
+    let bin = resolve_kaze_vm_bin()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "kaze-vm not found"))?;
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct VmLauncherEntry {
+    pub name: String,
+    pub distro: String,
+    pub state: String,
+    pub ssh_port: Option<u16>,
+    pub cpus: u32,
+    pub mem_mb: u32,
+    pub disk_size: String,
+    pub firmware: String,
+}
+
+pub fn query_kaze_vm_list() -> (bool, Vec<VmLauncherEntry>) {
+    let Some(bin) = resolve_kaze_vm_bin() else {
+        return (false, Vec::new());
+    };
+    let Ok(out) = Command::new(bin).args(["list", "--json"]).output() else {
+        return (true, Vec::new());
+    };
+    if !out.status.success() {
+        return (true, Vec::new());
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return (true, Vec::new());
+    };
+    let mut entries = Vec::new();
+    if let Some(arr) = val.get("vms").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            entries.push(VmLauncherEntry {
+                name: name.to_owned(),
+                distro: item
+                    .get("distro")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("custom")
+                    .to_owned(),
+                state: item
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("stopped")
+                    .to_owned(),
+                ssh_port: item
+                    .get("ssh_port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok()),
+                cpus: item
+                    .get("cpus")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(2),
+                mem_mb: item
+                    .get("mem_mb")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(1024),
+                disk_size: item
+                    .get("disk_size")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-")
+                    .to_owned(),
+                firmware: item
+                    .get("firmware")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("bios-fast")
+                    .to_owned(),
+            });
+        }
+    }
+    (true, entries)
+}
+
 pub fn spawn_detached_shell_command(cmd: &str) -> std::io::Result<()> {
     let mut child = Command::new("sh")
         .arg("-c")
@@ -592,7 +698,14 @@ impl LiveFeatures {
         ipc.dispatch(&converted, start);
         let mut requests = ipc.take_requests();
         let request = requests.pop()?;
-        self.pending_dmenu = Some(request.token);
+        for old in requests {
+            ipc.complete(old.token, None);
+        }
+        if let Some(prev_token) = self.pending_dmenu.replace(request.token) {
+            if prev_token != request.token {
+                ipc.complete(prev_token, None);
+            }
+        }
         let prompt = dmenu_prompt(&request);
         self.active_dmenu_provider = Some(request.provider);
         Some(prompt)
@@ -624,7 +737,14 @@ impl LiveFeatures {
         }
         let mut requests = ipc.take_requests();
         let request = requests.pop()?;
-        self.pending_dmenu = Some(request.token);
+        for old in requests {
+            ipc.complete(old.token, None);
+        }
+        if let Some(prev_token) = self.pending_dmenu.replace(request.token) {
+            if prev_token != request.token {
+                ipc.complete(prev_token, None);
+            }
+        }
         let prompt = dmenu_prompt(&request);
         self.active_dmenu_provider = Some(request.provider);
         Some(prompt)
@@ -814,6 +934,7 @@ impl LiveFeatures {
                 "calendar",
                 "notifications",
                 "wallpaper",
+                "vm",
                 "session",
                 "switcher",
                 "overview",
@@ -856,6 +977,108 @@ impl LiveFeatures {
             .collect(),
             lock_enabled: true,
         };
+        if trimmed == "/vm" || trimmed.starts_with("/vm ") {
+            let sub = trimmed
+                .strip_prefix("/vm")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let (_, vms) = query_kaze_vm_list();
+            let mut out = Vec::new();
+            let mut push_vm_item = |id: String,
+                                    title: String,
+                                    subtitle: String,
+                                    icon: &str,
+                                    badge: &str,
+                                    base_score: f64| {
+                let hay = format!("{} {} {}", title, subtitle, id).to_ascii_lowercase();
+                if sub.is_empty() || hay.contains(&sub) {
+                    let score = if sub.is_empty() {
+                        base_score
+                    } else if title.to_ascii_lowercase().starts_with(&sub) {
+                        base_score + 100.0
+                    } else {
+                        base_score
+                    };
+                    out.push(LauncherResult {
+                        id,
+                        provider_id: "vm".to_owned(),
+                        title,
+                        subtitle,
+                        glyph_name: icon.to_owned(),
+                        badge: badge.to_owned(),
+                        score,
+                        ..LauncherResult::default()
+                    });
+                }
+            };
+            push_vm_item(
+                "vm:hub".to_owned(),
+                "Open Virtual Machines Hub".to_owned(),
+                "Manage and launch KVM virtual machines".to_owned(),
+                "cpu",
+                "Hub",
+                900.0,
+            );
+            for vm in &vms {
+                if vm.state == "running" {
+                    let port_txt = vm
+                        .ssh_port
+                        .map_or_else(|| "-".to_owned(), |p| p.to_string());
+                    push_vm_item(
+                        format!("vm:ssh:{}", vm.name),
+                        format!("SSH: {}", vm.name),
+                        format!("{} - running on port {}", vm.distro, port_txt),
+                        "terminal",
+                        "Running",
+                        850.0,
+                    );
+                    push_vm_item(
+                        format!("vm:stop:{}", vm.name),
+                        format!("Stop: {}", vm.name),
+                        format!("Graceful shutdown ({})", vm.distro),
+                        "player-stop",
+                        "Stop",
+                        800.0,
+                    );
+                } else {
+                    push_vm_item(
+                        format!("vm:start:{}", vm.name),
+                        format!("Start: {}", vm.name),
+                        format!("{} - boot KVM instance", vm.distro),
+                        "play",
+                        "Start",
+                        820.0,
+                    );
+                    push_vm_item(
+                        format!("vm:ssh:{}", vm.name),
+                        format!("Start + SSH: {}", vm.name),
+                        format!("{} - boot and open Foot terminal", vm.distro),
+                        "terminal",
+                        "SSH",
+                        810.0,
+                    );
+                }
+            }
+            for (distro_id, label, desc) in [
+                ("alpine", "Alpine Linux", "Fastest minimal cloud image"),
+                ("debian", "Debian 12", "Bookworm cloud image"),
+                ("arch", "Arch Linux", "Rolling cloud-init image"),
+                ("ubuntu", "Ubuntu 24.04", "Noble LTS cloud image"),
+                ("fedora", "Fedora Cloud", "Fedora cloud base image"),
+            ] {
+                push_vm_item(
+                    format!("vm:new:{distro_id}"),
+                    format!("New {label} VM"),
+                    format!("{desc} - boot + SSH in Foot"),
+                    "plus",
+                    "New",
+                    700.0,
+                );
+            }
+            out.sort_by(|a, b| b.score.total_cmp(&a.score));
+            return out;
+        }
         if trimmed == "/session" || trimmed.starts_with("/session ") {
             let sub = trimmed.strip_prefix("/session").unwrap_or("").trim();
             return session_provider

@@ -22,23 +22,25 @@ pub struct MathProvider {
     definitions: PathBuf,
     inotify: Option<Inotify>,
     watch: Option<WatchDescriptor>,
+    initialized: bool,
 }
 
 impl MathProvider {
     pub fn new() -> Self {
-        let mut path = [0; 4096];
-        let len = unsafe { kaze_qalculate_data_dir(path.as_mut_ptr().cast(), path.len()) };
-        let mut provider = Self::default();
-        if let Some(bytes) = path.get(..len).filter(|p| !p.is_empty()) {
-            provider.definitions =
-                PathBuf::from(OsString::from_vec(bytes.to_vec())).join("definitions");
-            provider.inotify = Inotify::new().ok();
-            provider.on_launcher_opened();
-        }
-        provider
+        Self::default()
     }
 
     pub fn on_launcher_opened(&mut self) {
+        if !self.initialized {
+            self.initialized = true;
+            let mut path = [0; 4096];
+            let len = unsafe { kaze_qalculate_data_dir(path.as_mut_ptr().cast(), path.len()) };
+            if let Some(bytes) = path.get(..len).filter(|p| !p.is_empty()) {
+                self.definitions =
+                    PathBuf::from(OsString::from_vec(bytes.to_vec())).join("definitions");
+                self.inotify = Inotify::new().ok();
+            }
+        }
         let Some(inotify) = &mut self.inotify else {
             return;
         };

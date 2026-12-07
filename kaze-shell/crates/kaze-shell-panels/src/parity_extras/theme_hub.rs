@@ -35,6 +35,8 @@ pub struct ThemeHubState<'a> {
     pub presets: &'a [ThemeHubPreset<'a>],
     pub palettes: &'a [ThemeHubPalette<'a>],
     pub scroll_offset: f32,
+    pub tab_offset_x: f32,
+    pub tab_fade: f32,
     pub interaction: Interaction<'a>,
 }
 
@@ -632,8 +634,8 @@ pub fn render_theme_hub_parity(
             let gutter = OverlayScrollbar::gutter(px(1.0));
             let grid_w = (body.width - gutter).max(1.0);
             let col_w = ((grid_w - col_gap) * 0.5).floor().max(1.0);
-
-            match state.tab {
+            let tab_opacity = (1.0 - state.tab_fade.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let draw_hub_tab = |canvas: &mut ControlCanvas<'_>| match state.tab {
                 ThemeHubTab::Styles => {
                     let card_h = px(152.0);
                     let rows = state.presets.len().div_ceil(2);
@@ -882,6 +884,15 @@ pub fn render_theme_hub_parity(
                         },
                     );
                 }
+            };
+            if tab_opacity < 0.999 || state.tab_offset_x.abs() > 0.01 {
+                canvas.clipped(body, 0.0, |canvas| {
+                    canvas.opacity(tab_opacity, |canvas| {
+                        canvas.translated(state.tab_offset_x, 0.0, draw_hub_tab);
+                    });
+                });
+            } else {
+                draw_hub_tab(canvas);
             }
 
             draw.label(

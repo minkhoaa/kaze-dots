@@ -99,6 +99,21 @@ hl.window_rule({
 })
 
 hl.window_rule({
+    name = "kaze-vm-tui",
+    match = { class = "^kaze-vm-tui$" },
+    float = true,
+    center = true,
+    size = "(monitor_w*0.58) (monitor_h*0.66)",
+})
+
+hl.window_rule({
+    name = "kaze-vm-qemu",
+    match = { class = "^qemu-system-x86_64$" },
+    opaque = true,
+    no_blur = true,
+})
+
+hl.window_rule({
     name = "kaze-top-dropdown",
     match = { class = "^kaze-dropdown$" },
     float = true,
@@ -166,7 +181,7 @@ hl.window_rule({
 hl.layer_rule({
     name = "kaze-shell-no-anim",
     match = {
-        namespace = "^(kaze-bar(-.+)?|kaze-dock(-.*)?|kaze-edge-trigger-.*|kaze-switcher|kaze-hot-corner(-.*)?|kaze-screen-corners?|kaze-screen-corner-.*|kaze-desktop-widgets|kaze-greeter|kaze-canvas-.*|kaze-window-menu|kaze-island|kaze-osd|kaze-toast|kaze-notify(-group)?|kaze-launcher|kaze-cc|kaze-tray-menu|kaze-clipboard|kaze-polkit|kaze-session-menu|kaze-capture-.*|kaze-pin|kaze-submap|kaze-color-picker|kaze-backdrop|kaze-overview-backdrop|kaze-lock|kaze-lockscreen|kaze-panel|kaze-panel-shield|kaze-wallpaper(-.+)?)$",
+        namespace = "^(kaze-bar(-.+)?|kaze-dock(-.*)?|kaze-edge-trigger-.*|kaze-switcher|kaze-hot-corner(-.*)?|kaze-screen-corners?|kaze-screen-corner-.*|kaze-desktop-widgets|kaze-greeter|kaze-canvas-.*|kaze-window-menu|kaze-island|kaze-osd|kaze-toast|kaze-notify(-group)?|kaze-launcher|kaze-cc|kaze-tray-menu|kaze-tray-submenu-.*|kaze-tray-menu-closing|kaze-tray-shield|kaze-tooltip|kaze-clipboard|kaze-polkit|kaze-session-menu|kaze-capture-.*|kaze-pin|kaze-submap|kaze-color-picker|kaze-backdrop|kaze-overview-backdrop|kaze-lock|kaze-lockscreen|kaze-panel|kaze-panel-closing|kaze-panel-shield|kaze-idle-grace|kaze-wallpaper(-.+)?)$",
     },
     no_anim = true,
 })
@@ -175,7 +190,7 @@ hl.layer_rule({
 hl.layer_rule({
     name = "kaze-shell-blur",
     match = {
-        namespace = "^(kaze-bar(-.+)?|kaze-island|kaze-cc|kaze-launcher|kaze-clipboard|kaze-notify(-group)?|kaze-toast|kaze-osd|kaze-tray-menu|kaze-polkit|kaze-session-menu|kaze-switcher|kaze-panel|kaze-dock(-.+)?)$",
+        namespace = "^(kaze-bar(-.+)?|kaze-island|kaze-cc|kaze-launcher|kaze-clipboard|kaze-notify(-group)?|kaze-toast|kaze-osd|kaze-tray-menu|kaze-tray-submenu-.*|kaze-tray-menu-closing|kaze-polkit|kaze-session-menu|kaze-switcher|kaze-panel|kaze-panel-closing|kaze-dock(-.+)?)$",
     },
     blur = true,
     ignore_alpha = 0.25,

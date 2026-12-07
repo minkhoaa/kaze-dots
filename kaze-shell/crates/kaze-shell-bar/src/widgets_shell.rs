@@ -1,3 +1,4 @@
+use kaze_config::color_spec::{ColorRole, ColorSpec};
 use kaze_config::config_types::{BarConfig, WidgetConfig};
 
 use crate::{
@@ -515,6 +516,22 @@ impl BarWidget for ShellWidget {
                 view.tooltip = config
                     .map_or("", |c| c.get_string("tooltip", ""))
                     .to_owned();
+                if self.name == "vm" && snapshot.vm_running_count > 0 {
+                    view.active = true;
+                    view.label = Some(snapshot.vm_running_count.to_string());
+                    view.accent_override = Some(ColorSpec::Role(ColorRole::Primary));
+                    view.tooltip = if snapshot.vm_status_detail.is_empty() {
+                        format!(
+                            "Virtual Machines ({} running) - Left: VM Hub, Right: Quick Menu",
+                            snapshot.vm_running_count
+                        )
+                    } else {
+                        format!(
+                            "Virtual Machines ({} running: {}) - Left: VM Hub, Right: Quick Menu",
+                            snapshot.vm_running_count, snapshot.vm_status_detail
+                        )
+                    };
+                }
             }
             _ => view.visible = false,
         }
@@ -1015,5 +1032,42 @@ mod tests {
             fallback_taskbar.view(&snap).sub_items[0].label,
             "Long Task..."
         );
+    }
+
+    #[test]
+    fn vm_custom_button_reflects_running_vm_snapshot() {
+        let cfg = config(&[
+            ("glyph", WidgetSettingValue::String("cpu".into())),
+            (
+                "tooltip",
+                WidgetSettingValue::String(
+                    "Virtual Machines (Left: VM Hub, Right: Quick Menu)".into(),
+                ),
+            ),
+        ]);
+        let vm_widget =
+            create_shell_widget("vm", "custom_button", &BarConfig::default(), Some(&cfg))
+                .expect("vm widget missing");
+        let idle_view = vm_widget.view(&BarSnapshot::default());
+        assert!(!idle_view.active);
+        assert_eq!(idle_view.label, None);
+        assert_eq!(
+            idle_view.tooltip,
+            "Virtual Machines (Left: VM Hub, Right: Quick Menu)"
+        );
+
+        let running_snap = BarSnapshot {
+            vm_running_count: 2,
+            vm_status_detail: "alpine,debian".into(),
+            ..BarSnapshot::default()
+        };
+        let active_view = vm_widget.view(&running_snap);
+        assert!(active_view.active);
+        assert_eq!(active_view.label.as_deref(), Some("2"));
+        assert_eq!(
+            active_view.accent_override,
+            Some(ColorSpec::Role(ColorRole::Primary))
+        );
+        assert!(active_view.tooltip.contains("2 running: alpine,debian"));
     }
 }

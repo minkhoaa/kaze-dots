@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kaze_render::animation::{Easing, SpringAnimation};
+use kaze_render::core::styles::ColorF;
+use kaze_render::core::Rect as RenderRect;
 use kaze_render::{FramePixmap, Scene, SoftwareRenderer, SurfaceTransition};
 use kaze_shell_bar::parity_bar::BarMotion;
 use kaze_shell_panels::control_center::ControlCenterTab;
@@ -22,6 +24,21 @@ enum PanelPhase {
 pub enum CachedTransitionSource {
     Pixmap(FramePixmap),
     Scene(Arc<Scene>),
+}
+
+#[derive(Clone)]
+pub struct TooltipSnapshot {
+    pub text: String,
+    pub anchor_rect: Rect,
+    pub edge: String,
+    pub from_dock: bool,
+    pub output: Option<String>,
+}
+
+fn px_spring(value: f32, stiffness: f32, damping: f32) -> SpringAnimation {
+    let mut spring = SpringAnimation::new(value, stiffness, damping);
+    spring.set_rest_threshold(0.05);
+    spring
 }
 
 fn strip_transition(scene: &Scene) -> Arc<Scene> {
@@ -49,11 +66,428 @@ fn build_transition_scene(
     }
 }
 
+fn sync_scroll_spring(
+    live_active: bool,
+    spring: &mut SpringAnimation,
+    last_tick: &mut Instant,
+    target_scroll: f32,
+) -> f32 {
+    if !live_active {
+        spring.snap(target_scroll);
+        return target_scroll;
+    }
+    if (spring.target() - target_scroll).abs() > 0.1 {
+        spring.set_target(target_scroll);
+        *last_tick = Instant::now();
+    }
+    spring.value()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn droplet_mask_for_edge(
+    edge: &str,
+    dest_x: f32,
+    dest_y: f32,
+    dest_w: f32,
+    dest_h: f32,
+    anchor_x: f32,
+    anchor_y: f32,
+    p: f32,
+    rest_radius: f32,
+    outline: ColorF,
+    accent: ColorF,
+) -> (Option<RenderRect>, [f32; 4], Option<ColorF>, f32) {
+    let p = p.clamp(0.0, 1.0);
+    let safe_w = dest_w.max(1.0);
+    let safe_h = dest_h.max(1.0);
+    let rest_r = rest_radius.clamp(2.0, safe_w.min(safe_h) * 0.5);
+    if p >= 0.996 {
+        return (None, [rest_r; 4], None, 0.0);
+    }
+    let s = p * p * (3.0 - 2.0 * p);
+    let p_lead = (0.35 * s + 0.65 * p).clamp(0.0, 1.0);
+    let p_cross = p.powf(1.55).clamp(0.0, 1.0);
+    let min_lead = 22.0_f32.min(safe_w.min(safe_h));
+    let min_cross = 32.0_f32.min(safe_w.min(safe_h));
+    let (cur_w, cur_h, mx, my) = match edge {
+        "left" => {
+            let cw = (min_lead + (safe_w - min_lead) * p_lead).clamp(min_lead, safe_w);
+            let ch = (min_cross + (safe_h - min_cross) * p_cross).clamp(min_cross, safe_h);
+            let ratio = ((anchor_y - dest_y) / safe_h).clamp(0.08, 0.92);
+            let y = (anchor_y - ch * ratio).clamp(dest_y, (dest_y + safe_h - ch).max(dest_y));
+            (cw, ch, dest_x, y)
+        }
+        "right" => {
+            let cw = (min_lead + (safe_w - min_lead) * p_lead).clamp(min_lead, safe_w);
+            let ch = (min_cross + (safe_h - min_cross) * p_cross).clamp(min_cross, safe_h);
+            let ratio = ((anchor_y - dest_y) / safe_h).clamp(0.08, 0.92);
+            let x = (dest_x + safe_w - cw).max(dest_x);
+            let y = (anchor_y - ch * ratio).clamp(dest_y, (dest_y + safe_h - ch).max(dest_y));
+            (cw, ch, x, y)
+        }
+        "bottom" => {
+            let cw = (min_cross + (safe_w - min_cross) * p_cross).clamp(min_cross, safe_w);
+            let ch = (min_lead + (safe_h - min_lead) * p_lead).clamp(min_lead, safe_h);
+            let ratio = ((anchor_x - dest_x) / safe_w).clamp(0.08, 0.92);
+            let x = (anchor_x - cw * ratio).clamp(dest_x, (dest_x + safe_w - cw).max(dest_x));
+            let y = (dest_y + safe_h - ch).max(dest_y);
+            (cw, ch, x, y)
+        }
+        "center" => {
+            let cw = (min_cross + (safe_w - min_cross) * p_lead).clamp(min_cross, safe_w);
+            let ch = (min_cross + (safe_h - min_cross) * p_lead).clamp(min_cross, safe_h);
+            let x = dest_x + (safe_w - cw) * 0.5;
+            let y = dest_y + (safe_h - ch) * 0.5;
+            (cw, ch, x, y)
+        }
+        _ => {
+            let cw = (min_cross + (safe_w - min_cross) * p_cross).clamp(min_cross, safe_w);
+            let ch = (min_lead + (safe_h - min_lead) * p_lead).clamp(min_lead, safe_h);
+            let ratio = ((anchor_x - dest_x) / safe_w).clamp(0.08, 0.92);
+            let x = (anchor_x - cw * ratio).clamp(dest_x, (dest_x + safe_w - cw).max(dest_x));
+            (cw, ch, x, dest_y)
+        }
+    };
+    let max_r = (cur_w.min(cur_h) * 0.5).max(rest_r);
+    let lead_r = (rest_r + (max_r - rest_r) * (1.0 - p).powf(1.25)).min(max_r);
+    let base_r = (rest_r + (max_r * 0.7 - rest_r).max(0.0) * (1.0 - p).powf(1.55)).min(max_r);
+    let radii = match edge {
+        "left" => [base_r, lead_r, lead_r, base_r],
+        "right" => [lead_r, base_r, base_r, lead_r],
+        "bottom" => [lead_r, lead_r, base_r, base_r],
+        "center" => [lead_r; 4],
+        _ => [base_r, base_r, lead_r, lead_r],
+    };
+    let mix = 0.38 * (1.0 - p);
+    let border_a = (outline.a.max(0.45) + 0.35 * (1.0 - p)).min(0.95);
+    let border_color = ColorF::rgba(
+        outline.r + (accent.r - outline.r) * mix,
+        outline.g + (accent.g - outline.g) * mix,
+        outline.b + (accent.b - outline.b) * mix,
+        border_a,
+    );
+    (
+        Some(RenderRect::new(mx, my, cur_w, cur_h)),
+        radii,
+        Some(border_color),
+        1.5,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn panel_surface_transform(
+    spec: &SurfaceSpec,
+    anchor_xy: (Option<f32>, Option<f32>),
+    progress: f32,
+    closing: bool,
+    handoff_offset: (f32, f32),
+    bar_edge: &str,
+    rest_radius: f32,
+    outline: ColorF,
+    accent: ColorF,
+) -> SurfaceTransition {
+    let p = progress.clamp(0.0, 1.0);
+    let w = spec.width.max(1) as f32;
+    let h = spec.height.max(1) as f32;
+    let (content_x, content_y, content_w, content_h) = match spec.input_rect {
+        Some((ix, iy, iw, ih)) if iw > 0 && ih > 0 => (ix as f32, iy as f32, iw as f32, ih as f32),
+        _ => (0.0, 0.0, w, h),
+    };
+    let edge = if spec.anchor.is_empty() {
+        "center"
+    } else if matches!(bar_edge, "left" | "right" | "top" | "bottom") {
+        bar_edge
+    } else if spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP) {
+        "bottom"
+    } else if spec.anchor.contains(Anchor::LEFT) && !spec.anchor.contains(Anchor::RIGHT) {
+        "left"
+    } else if spec.anchor.contains(Anchor::RIGHT) && !spec.anchor.contains(Anchor::LEFT) {
+        "right"
+    } else {
+        "top"
+    };
+    let s = p * p * (3.0 - 2.0 * p);
+    let p_lead = (0.35 * s + 0.65 * p).clamp(0.0, 1.0);
+    let p_cross = p.powf(1.55).clamp(0.0, 1.0);
+    let (pivot_x, pivot_y, sx, sy, tx, ty) = match edge {
+        "left" => {
+            let py = anchor_xy.1.map_or(content_y + content_h * 0.5, |ay| {
+                (ay - spec.margins.0 as f32).clamp(
+                    content_y + 24.0_f32.min(content_h * 0.4),
+                    content_y + content_h - 24.0_f32.min(content_h * 0.4),
+                )
+            });
+            (
+                content_x,
+                py,
+                0.94 + 0.06 * p_lead,
+                0.94 + 0.06 * p_cross,
+                0.0,
+                handoff_offset.1 * (1.0 - p),
+            )
+        }
+        "right" => {
+            let py = anchor_xy.1.map_or(content_y + content_h * 0.5, |ay| {
+                (ay - spec.margins.0 as f32).clamp(
+                    content_y + 24.0_f32.min(content_h * 0.4),
+                    content_y + content_h - 24.0_f32.min(content_h * 0.4),
+                )
+            });
+            (
+                content_x + content_w,
+                py,
+                0.94 + 0.06 * p_lead,
+                0.94 + 0.06 * p_cross,
+                0.0,
+                handoff_offset.1 * (1.0 - p),
+            )
+        }
+        "bottom" => {
+            let px = anchor_xy.0.map_or(content_x + content_w * 0.5, |ax| {
+                (ax - spec.margins.3 as f32).clamp(
+                    content_x + 24.0_f32.min(content_w * 0.4),
+                    content_x + content_w - 24.0_f32.min(content_w * 0.4),
+                )
+            });
+            (
+                px,
+                content_y + content_h,
+                0.94 + 0.06 * p_cross,
+                0.94 + 0.06 * p_lead,
+                handoff_offset.0 * (1.0 - p),
+                0.0,
+            )
+        }
+        "center" => {
+            let slide = if closing { 8.0 } else { 14.0 };
+            (
+                content_x + content_w * 0.5,
+                content_y + content_h * 0.5,
+                0.94 + 0.06 * p_lead,
+                0.94 + 0.06 * p_lead,
+                handoff_offset.0 * (1.0 - p),
+                (handoff_offset.1 + slide) * (1.0 - p),
+            )
+        }
+        _ => {
+            let px = anchor_xy.0.map_or(content_x + content_w * 0.5, |ax| {
+                (ax - spec.margins.3 as f32).clamp(
+                    content_x + 24.0_f32.min(content_w * 0.4),
+                    content_x + content_w - 24.0_f32.min(content_w * 0.4),
+                )
+            });
+            (
+                px,
+                content_y,
+                0.94 + 0.06 * p_cross,
+                0.94 + 0.06 * p_lead,
+                handoff_offset.0 * (1.0 - p),
+                0.0,
+            )
+        }
+    };
+    let sx = sx.min(1.0);
+    let sy = sy.min(1.0);
+    let dest_x = tx + pivot_x * (1.0 - sx) + content_x * sx;
+    let dest_y = ty + pivot_y * (1.0 - sy) + content_y * sy;
+    let dest_w = content_w * sx;
+    let dest_h = content_h * sy;
+    let (clip_rect, clip_radii, clip_border_color, clip_border_width) = droplet_mask_for_edge(
+        edge,
+        dest_x,
+        dest_y,
+        dest_w,
+        dest_h,
+        tx + pivot_x,
+        ty + pivot_y,
+        p,
+        rest_radius,
+        outline,
+        accent,
+    );
+    let opacity = if closing {
+        (p * 1.4).clamp(0.0, 1.0).powf(0.85).clamp(0.0, 1.0)
+    } else {
+        Easing::EmphasizedDecel
+            .sample((p * 1.8).clamp(0.0, 1.0))
+            .clamp(0.0, 1.0)
+    };
+    SurfaceTransition {
+        translate_x: tx,
+        translate_y: ty,
+        scale_x: sx,
+        scale_y: sy,
+        pivot_x,
+        pivot_y,
+        opacity,
+        clip_rect,
+        clip_radii,
+        clip_border_color,
+        clip_border_width,
+        ..SurfaceTransition::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn directional_popup_transition(
+    edge: &str,
+    p: f32,
+    travel: f32,
+    min_scale: f32,
+    w: u32,
+    h: u32,
+    exiting: bool,
+    rest_radius: f32,
+    outline: ColorF,
+    accent: ColorF,
+) -> SurfaceTransition {
+    let p = p.clamp(0.0, 1.0);
+    let fw = w.max(1) as f32;
+    let fh = h.max(1) as f32;
+    let (tx, ty, px, py) = match edge {
+        "bottom" => (0.0, travel * (1.0 - p), fw * 0.5, fh),
+        "left" => (-travel * (1.0 - p), 0.0, 0.0, fh * 0.5),
+        "right" => (travel * (1.0 - p), 0.0, fw, fh * 0.5),
+        _ => (0.0, -travel * (1.0 - p), fw * 0.5, 0.0),
+    };
+    let scale = (min_scale + (1.0 - min_scale) * p).min(1.0);
+    let dest_x = tx + px * (1.0 - scale);
+    let dest_y = ty + py * (1.0 - scale);
+    let dest_w = fw * scale;
+    let dest_h = fh * scale;
+    let (clip_rect, clip_radii, clip_border_color, clip_border_width) = droplet_mask_for_edge(
+        edge,
+        dest_x,
+        dest_y,
+        dest_w,
+        dest_h,
+        tx + px,
+        ty + py,
+        p,
+        rest_radius,
+        outline,
+        accent,
+    );
+    let opacity = if exiting {
+        (p * 1.4).clamp(0.0, 1.0).powf(0.85).clamp(0.0, 1.0)
+    } else {
+        Easing::EmphasizedDecel
+            .sample((p * 1.75).clamp(0.0, 1.0))
+            .clamp(0.0, 1.0)
+    };
+    SurfaceTransition {
+        translate_x: tx,
+        translate_y: ty,
+        scale_x: scale,
+        scale_y: scale,
+        pivot_x: px,
+        pivot_y: py,
+        opacity,
+        clip_rect,
+        clip_radii,
+        clip_border_color,
+        clip_border_width,
+        ..SurfaceTransition::default()
+    }
+}
+
+fn anchor_toast_transform(
+    spec: &SurfaceSpec,
+    p: f32,
+    offset_y: f32,
+    exiting: bool,
+) -> SurfaceTransition {
+    let p = p.clamp(0.0, 1.0);
+    let w = spec.width.max(1) as f32;
+    let h = spec.height.max(1) as f32;
+    let is_left = spec.anchor.contains(Anchor::LEFT) && !spec.anchor.contains(Anchor::RIGHT);
+    let is_right = spec.anchor.contains(Anchor::RIGHT) && !spec.anchor.contains(Anchor::LEFT);
+    let is_bottom = spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP);
+    let (tx, ty, px, py) = if is_left {
+        (-36.0 * (1.0 - p), offset_y, 0.0, h * 0.5)
+    } else if is_right {
+        (36.0 * (1.0 - p), offset_y, w, h * 0.5)
+    } else if is_bottom {
+        (0.0, offset_y + 24.0 * (1.0 - p), w * 0.5, h)
+    } else {
+        (0.0, offset_y - 24.0 * (1.0 - p), w * 0.5, 0.0)
+    };
+    let scale = (0.94 + 0.06 * p).min(1.0);
+    let opacity = if exiting {
+        p.powf(0.85).clamp(0.0, 1.0)
+    } else {
+        Easing::ExpressiveFastEffects.sample(p).clamp(0.0, 1.0)
+    };
+    SurfaceTransition {
+        translate_x: tx,
+        translate_y: ty,
+        scale_x: scale,
+        scale_y: scale,
+        pivot_x: px,
+        pivot_y: py,
+        opacity,
+        ..SurfaceTransition::default()
+    }
+}
+
+fn anchor_osd_transform(spec: &SurfaceSpec, p: f32, exiting: bool) -> SurfaceTransition {
+    let p = p.clamp(0.0, 1.0);
+    let w = spec.width.max(1) as f32;
+    let h = spec.height.max(1) as f32;
+    let is_top = spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM);
+    let is_bottom = spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP);
+    let is_left = spec.anchor.contains(Anchor::LEFT) && !spec.anchor.contains(Anchor::RIGHT);
+    let is_right = spec.anchor.contains(Anchor::RIGHT) && !spec.anchor.contains(Anchor::LEFT);
+    let (tx, ty, px, py) = if is_top {
+        (0.0, -20.0 * (1.0 - p), w * 0.5, 0.0)
+    } else if is_bottom {
+        (0.0, 20.0 * (1.0 - p), w * 0.5, h)
+    } else if is_left {
+        (-20.0 * (1.0 - p), 0.0, 0.0, h * 0.5)
+    } else if is_right {
+        (20.0 * (1.0 - p), 0.0, w, h * 0.5)
+    } else {
+        (0.0, 0.0, w * 0.5, h * 0.5)
+    };
+    let sx = (0.92 + 0.08 * p).min(1.0);
+    let sy = (0.92 + 0.08 * p).min(1.0);
+    let opacity = if exiting {
+        p.powf(0.85).clamp(0.0, 1.0)
+    } else {
+        Easing::ExpressiveFastEffects.sample(p).clamp(0.0, 1.0)
+    };
+    SurfaceTransition {
+        translate_x: tx,
+        translate_y: ty,
+        scale_x: sx,
+        scale_y: sy,
+        pivot_x: px,
+        pivot_y: py,
+        opacity,
+        ..SurfaceTransition::default()
+    }
+}
+
 #[derive(Clone)]
 pub struct ClosingPanelSnapshot {
     pub spec: SurfaceSpec,
     pub source: CachedTransitionSource,
     pub base_margins: (i32, i32, i32, i32),
+}
+
+struct HandoffClosingPanel {
+    snapshot: ClosingPanelSnapshot,
+    spring: SpringAnimation,
+    anchor_xy: (Option<f32>, Option<f32>),
+    handoff_offset: (f32, f32),
+    bar_edge: String,
+}
+
+struct TrayHoverTrack {
+    y: SpringAnimation,
+    h: SpringAnimation,
+    alpha: SpringAnimation,
+    active: bool,
 }
 
 #[derive(Clone)]
@@ -75,11 +509,29 @@ pub struct ShellMotion {
 
     panel_id: Option<PanelId>,
     panel_phase: PanelPhase,
-    panel_started: Instant,
-    panel_progress: f32,
+    panel_presence: SpringAnimation,
+    panel_anchor_xy: (Option<f32>, Option<f32>),
+    panel_bar_edge: String,
+    panel_corner_radius: f32,
+    panel_outline_color: ColorF,
+    panel_accent_color: ColorF,
+    panel_center_xy: Option<(f32, f32)>,
+    panel_next_center_xy: Option<(f32, f32)>,
+    panel_enter_offset: (f32, f32),
+    panel_hover_id: Option<String>,
+    panel_hover_x: SpringAnimation,
+    panel_hover_y: SpringAnimation,
+    panel_hover_w: SpringAnimation,
+    panel_hover_h: SpringAnimation,
+    panel_hover_alpha: SpringAnimation,
+    panel_press: SpringAnimation,
     panel_cached: Option<(PanelId, u32, u32, CachedTransitionSource)>,
     panel_cached_spec: Option<(PanelId, SurfaceSpec)>,
     closing_panel: Option<ClosingPanelSnapshot>,
+    closing_panel_id: Option<PanelId>,
+    closing_anchor_xy: (Option<f32>, Option<f32>),
+    closing_bar_edge: String,
+    handoff_closing: Option<HandoffClosingPanel>,
 
     ws_prev: Option<i32>,
     ws_active: i32,
@@ -91,6 +543,29 @@ pub struct ShellMotion {
     hover_w: SpringAnimation,
     hover_h: SpringAnimation,
     hover_alpha: SpringAnimation,
+    bar_press: SpringAnimation,
+
+    dock_hover_active: bool,
+    dock_hover_strength: SpringAnimation,
+    dock_pointer_main: SpringAnimation,
+
+    tooltip_presence: SpringAnimation,
+    tooltip_active: bool,
+    tooltip_meta: Option<TooltipSnapshot>,
+    tooltip_ax: SpringAnimation,
+    tooltip_ay: SpringAnimation,
+    tooltip_aw: SpringAnimation,
+    tooltip_ah: SpringAnimation,
+
+    tray_presence: SpringAnimation,
+    tray_active_key: Option<String>,
+    tray_edge: String,
+    tray_exiting: bool,
+    tray_last_spec: Option<SurfaceSpec>,
+    tray_last_frame: Option<CachedTransitionSource>,
+    tray_submenu_springs: Vec<SpringAnimation>,
+    tray_hovers: Vec<TrayHoverTrack>,
+    tray_scrolls: Vec<SpringAnimation>,
 
     osd_presence: SpringAnimation,
     osd_level: SpringAnimation,
@@ -103,9 +578,45 @@ pub struct ShellMotion {
     launcher_sel: SpringAnimation,
     launcher_sel_init: bool,
     launcher_scroll: SpringAnimation,
+    launcher_ctx_presence: SpringAnimation,
+    launcher_ctx_active: bool,
     clipboard_scroll: SpringAnimation,
     settings_scroll: SpringAnimation,
+    settings_sidebar_scroll: SpringAnimation,
     wallpaper_scroll: SpringAnimation,
+    wp_menu_presence: SpringAnimation,
+    wp_menu_active: bool,
+    cc_scroll: SpringAnimation,
+    cc_sidebar_scroll: SpringAnimation,
+    vm_hub_scroll: SpringAnimation,
+    theme_hub_scroll: SpringAnimation,
+    keybinds_scroll: SpringAnimation,
+    calendar_scroll: SpringAnimation,
+
+    settings_tab_last: Option<usize>,
+    settings_subtab_last: usize,
+    settings_subview_last: u8,
+    settings_tab_y: SpringAnimation,
+    settings_tab_y_init: bool,
+    settings_view_progress: SpringAnimation,
+    settings_view_dir: (f32, f32),
+    settings_menu_presence: SpringAnimation,
+    settings_menu_active: bool,
+
+    vm_hub_tab_last: Option<u8>,
+    vm_hub_view: SpringAnimation,
+    vm_hub_dir: f32,
+
+    theme_hub_tab_last: Option<u8>,
+    theme_hub_view: SpringAnimation,
+    theme_hub_dir: f32,
+
+    cal_ym_last: Option<(i32, u8)>,
+    cal_month_view: SpringAnimation,
+    cal_month_dir: f32,
+
+    switcher_sel: SpringAnimation,
+    switcher_sel_init: bool,
 
     cc_tab: Option<ControlCenterTab>,
     cc_tab_index: SpringAnimation,
@@ -117,6 +628,8 @@ pub struct ShellMotion {
     cc_mic: SpringAnimation,
     cc_bright: SpringAnimation,
     cc_sliders_init: bool,
+    cc_popup_presence: SpringAnimation,
+    cc_popup_active: bool,
 
     wp_prev: Option<CachedTransitionSource>,
     wp_next: Option<CachedTransitionSource>,
@@ -144,6 +657,22 @@ impl Default for ShellMotion {
 impl ShellMotion {
     pub fn new() -> Self {
         let now = Instant::now();
+        let glide_k = 640.0_f32;
+        let glide_c = 1.72 * glide_k.sqrt();
+        let spatial_k = 520.0_f32;
+        let spatial_c = 1.66 * spatial_k.sqrt();
+        let hover_alpha_k = 620.0_f32;
+        let hover_alpha_c = 2.0 * hover_alpha_k.sqrt();
+        let press_k = 860.0_f32;
+        let press_c = 1.56 * press_k.sqrt();
+        let popup_k = 540.0_f32;
+        let popup_c = 1.92 * popup_k.sqrt();
+        let view_k = 540.0_f32;
+        let view_c = 1.88 * view_k.sqrt();
+        let osd_k = 560.0_f32;
+        let osd_c = 1.90 * osd_k.sqrt();
+        let crit_k = 720.0_f32;
+        let crit_c = 2.0 * crit_k.sqrt();
         Self {
             live: false,
             enabled: true,
@@ -153,42 +682,113 @@ impl ShellMotion {
             last_tick: now,
             panel_id: None,
             panel_phase: PanelPhase::Idle,
-            panel_started: now,
-            panel_progress: 1.0,
+            panel_presence: SpringAnimation::new(1.0, 280.0, 1.94 * 280.0_f32.sqrt()),
+            panel_anchor_xy: (None, None),
+            panel_bar_edge: "top".to_owned(),
+            panel_corner_radius: 16.0,
+            panel_outline_color: ColorF::rgba(0.6, 0.6, 0.65, 0.45),
+            panel_accent_color: ColorF::rgba(0.5, 0.65, 0.95, 0.85),
+            panel_center_xy: None,
+            panel_next_center_xy: None,
+            panel_enter_offset: (0.0, 0.0),
+            panel_hover_id: None,
+            panel_hover_x: px_spring(0.0, glide_k, glide_c),
+            panel_hover_y: px_spring(0.0, glide_k, glide_c),
+            panel_hover_w: px_spring(0.0, glide_k, glide_c),
+            panel_hover_h: px_spring(0.0, glide_k, glide_c),
+            panel_hover_alpha: SpringAnimation::new(0.0, hover_alpha_k, hover_alpha_c),
+            panel_press: SpringAnimation::new(0.0, press_k, press_c),
             panel_cached: None,
             panel_cached_spec: None,
             closing_panel: None,
+            closing_panel_id: None,
+            closing_anchor_xy: (None, None),
+            closing_bar_edge: "top".to_owned(),
+            handoff_closing: None,
             ws_prev: None,
             ws_active: 1,
-            ws_spring: SpringAnimation::expressive_spatial(1.0),
+            ws_spring: SpringAnimation::new(1.0, spatial_k, spatial_c),
             hover_active: false,
-            hover_x: SpringAnimation::expressive_fast(0.0),
-            hover_y: SpringAnimation::expressive_fast(0.0),
-            hover_w: SpringAnimation::expressive_fast(0.0),
-            hover_h: SpringAnimation::expressive_fast(0.0),
-            hover_alpha: SpringAnimation::critically_damped(0.0),
-            osd_presence: SpringAnimation::expressive_spatial(0.0),
-            osd_level: SpringAnimation::expressive_fast(0.0),
+            hover_x: px_spring(0.0, glide_k, glide_c),
+            hover_y: px_spring(0.0, glide_k, glide_c),
+            hover_w: px_spring(0.0, glide_k, glide_c),
+            hover_h: px_spring(0.0, glide_k, glide_c),
+            hover_alpha: SpringAnimation::new(0.0, hover_alpha_k, hover_alpha_c),
+            bar_press: SpringAnimation::new(0.0, press_k, press_c),
+            dock_hover_active: false,
+            dock_hover_strength: SpringAnimation::new(0.0, hover_alpha_k, hover_alpha_c),
+            dock_pointer_main: px_spring(0.0, glide_k, glide_c),
+            tooltip_presence: SpringAnimation::new(0.0, popup_k, popup_c),
+            tooltip_active: false,
+            tooltip_meta: None,
+            tooltip_ax: px_spring(0.0, glide_k, glide_c),
+            tooltip_ay: px_spring(0.0, glide_k, glide_c),
+            tooltip_aw: px_spring(0.0, glide_k, glide_c),
+            tooltip_ah: px_spring(0.0, glide_k, glide_c),
+            tray_presence: SpringAnimation::new(0.0, popup_k, popup_c),
+            tray_active_key: None,
+            tray_edge: "top".to_owned(),
+            tray_exiting: false,
+            tray_last_spec: None,
+            tray_last_frame: None,
+            tray_submenu_springs: Vec::new(),
+            tray_hovers: Vec::new(),
+            tray_scrolls: Vec::new(),
+            osd_presence: SpringAnimation::new(0.0, osd_k, osd_c),
+            osd_level: SpringAnimation::new(0.0, glide_k, glide_c),
             osd_active_last: false,
             osd_last_spec: None,
             osd_last_frame: None,
             toasts: HashMap::new(),
-            launcher_sel: SpringAnimation::expressive_fast(0.0),
+            launcher_sel: SpringAnimation::new(0.0, glide_k, glide_c),
             launcher_sel_init: false,
-            launcher_scroll: SpringAnimation::critically_damped(0.0),
-            clipboard_scroll: SpringAnimation::critically_damped(0.0),
-            settings_scroll: SpringAnimation::critically_damped(0.0),
-            wallpaper_scroll: SpringAnimation::critically_damped(0.0),
+            launcher_scroll: px_spring(0.0, crit_k, crit_c),
+            launcher_ctx_presence: SpringAnimation::new(0.0, popup_k, popup_c),
+            launcher_ctx_active: false,
+            clipboard_scroll: px_spring(0.0, crit_k, crit_c),
+            settings_scroll: px_spring(0.0, crit_k, crit_c),
+            settings_sidebar_scroll: px_spring(0.0, crit_k, crit_c),
+            wallpaper_scroll: px_spring(0.0, crit_k, crit_c),
+            wp_menu_presence: SpringAnimation::new(0.0, popup_k, popup_c),
+            wp_menu_active: false,
+            cc_scroll: px_spring(0.0, crit_k, crit_c),
+            cc_sidebar_scroll: px_spring(0.0, crit_k, crit_c),
+            vm_hub_scroll: px_spring(0.0, crit_k, crit_c),
+            theme_hub_scroll: px_spring(0.0, crit_k, crit_c),
+            keybinds_scroll: px_spring(0.0, crit_k, crit_c),
+            calendar_scroll: px_spring(0.0, crit_k, crit_c),
+            settings_tab_last: None,
+            settings_subtab_last: 0,
+            settings_subview_last: 0,
+            settings_tab_y: SpringAnimation::new(0.0, spatial_k, spatial_c),
+            settings_tab_y_init: false,
+            settings_view_progress: SpringAnimation::new(1.0, view_k, view_c),
+            settings_view_dir: (0.0, 0.0),
+            settings_menu_presence: SpringAnimation::new(0.0, popup_k, popup_c),
+            settings_menu_active: false,
+            vm_hub_tab_last: None,
+            vm_hub_view: SpringAnimation::new(1.0, view_k, view_c),
+            vm_hub_dir: 0.0,
+            theme_hub_tab_last: None,
+            theme_hub_view: SpringAnimation::new(1.0, view_k, view_c),
+            theme_hub_dir: 0.0,
+            cal_ym_last: None,
+            cal_month_view: SpringAnimation::new(1.0, view_k, view_c),
+            cal_month_dir: 0.0,
+            switcher_sel: SpringAnimation::new(0.0, glide_k, glide_c),
+            switcher_sel_init: false,
             cc_tab: None,
-            cc_tab_index: SpringAnimation::expressive_spatial(0.0),
+            cc_tab_index: SpringAnimation::new(0.0, spatial_k, spatial_c),
             cc_tab_init: false,
             cc_tab_started: now,
             cc_tab_dir: 1.0,
             cc_tab_animating: false,
-            cc_vol: SpringAnimation::expressive_fast(0.5),
-            cc_mic: SpringAnimation::expressive_fast(0.5),
-            cc_bright: SpringAnimation::expressive_fast(0.7),
+            cc_vol: SpringAnimation::new(0.5, glide_k, glide_c),
+            cc_mic: SpringAnimation::new(0.5, glide_k, glide_c),
+            cc_bright: SpringAnimation::new(0.7, glide_k, glide_c),
             cc_sliders_init: false,
+            cc_popup_presence: SpringAnimation::new(0.0, popup_k, popup_c),
+            cc_popup_active: false,
             wp_prev: None,
             wp_next: None,
             wp_started: now,
@@ -210,12 +810,18 @@ impl ShellMotion {
         self.last_tick = Instant::now();
     }
 
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
     pub fn set_scale(&mut self, scale: f32) {
         let clamped = scale.clamp(1.0, 4.0);
         if (self.scale - clamped).abs() > 0.01 {
             self.scale = clamped;
             self.panel_cached = None;
             self.panel_cached_spec = None;
+            self.tray_last_frame = None;
+            self.tray_last_spec = None;
             self.wp_prev = None;
             self.wp_next = None;
             self.wp_animating = false;
@@ -228,6 +834,8 @@ impl ShellMotion {
             self.panel_cached = None;
             self.panel_cached_spec = None;
             self.closing_panel = None;
+            self.handoff_closing = None;
+            self.tray_last_frame = None;
             self.osd_last_frame = None;
             for track in self.toasts.values_mut() {
                 track.last_frame = None;
@@ -253,6 +861,29 @@ impl ShellMotion {
         self.live && self.enabled
     }
 
+    pub fn set_panel_anchor_xy(&mut self, anchor_x: Option<f32>, anchor_y: Option<f32>) {
+        self.panel_anchor_xy = (anchor_x, anchor_y);
+    }
+
+    pub fn set_panel_target_center(&mut self, center: Option<(f32, f32)>) {
+        self.panel_next_center_xy = center;
+    }
+
+    pub fn set_panel_bar_theme(
+        &mut self,
+        bar_edge: &str,
+        corner_radius: f32,
+        outline: ColorF,
+        accent: ColorF,
+    ) {
+        self.panel_bar_edge = bar_edge.to_owned();
+        if corner_radius.is_finite() {
+            self.panel_corner_radius = corner_radius.clamp(2.0, 32.0);
+        }
+        self.panel_outline_color = outline;
+        self.panel_accent_color = accent;
+    }
+
     pub fn sync_config(&mut self, enabled: bool, speed: f32, reduced_motion: bool) {
         self.enabled = enabled && !reduced_motion;
         self.speed = if speed.is_finite() {
@@ -260,30 +891,102 @@ impl ShellMotion {
         } else {
             1.0
         };
-        let scale_k = self.speed.clamp(0.6, 2.2);
-        let spatial_k = 360.0 * scale_k;
-        let spatial_c = 25.5 * scale_k.sqrt();
-        let fast_k = 540.0 * scale_k;
-        let fast_c = 33.5 * scale_k.sqrt();
-        let crit_k = 440.0 * scale_k;
+        let scale_k = self.speed.clamp(0.5, 2.2);
+        let spatial_k = 520.0 * scale_k;
+        let spatial_c = 1.66 * spatial_k.sqrt();
+        let glide_k = 640.0 * scale_k;
+        let glide_c = 1.72 * glide_k.sqrt();
+        let hover_alpha_k = 620.0 * scale_k;
+        let hover_alpha_c = 2.0 * hover_alpha_k.sqrt();
+        let press_k = 860.0 * scale_k;
+        let press_c = 1.56 * press_k.sqrt();
+        let crit_k = 720.0 * scale_k;
         let crit_c = 2.0 * crit_k.sqrt();
+        let (panel_k, panel_c) = if self.panel_phase == PanelPhase::Closing {
+            let k = 495.0 * scale_k;
+            (k, 2.0 * k.sqrt())
+        } else {
+            let k = 280.0 * scale_k;
+            (k, 1.94 * k.sqrt())
+        };
+        let popup_k = 540.0 * scale_k;
+        let popup_c = 1.92 * popup_k.sqrt();
+        let view_k = 540.0 * scale_k;
+        let view_c = 1.88 * view_k.sqrt();
+        let osd_k = 560.0 * scale_k;
+        let osd_c = 1.90 * osd_k.sqrt();
+
+        self.panel_presence.set_params(panel_k, panel_c);
+        self.panel_hover_x.set_params(glide_k, glide_c);
+        self.panel_hover_y.set_params(glide_k, glide_c);
+        self.panel_hover_w.set_params(glide_k, glide_c);
+        self.panel_hover_h.set_params(glide_k, glide_c);
+        self.panel_hover_alpha
+            .set_params(hover_alpha_k, hover_alpha_c);
+        self.panel_press.set_params(press_k, press_c);
+        if let Some(ref mut handoff) = self.handoff_closing {
+            let hk = 495.0 * scale_k;
+            handoff.spring.set_params(hk, 2.0 * hk.sqrt());
+        }
         self.ws_spring.set_params(spatial_k, spatial_c);
-        self.osd_presence.set_params(spatial_k, spatial_c);
         self.cc_tab_index.set_params(spatial_k, spatial_c);
-        self.hover_x.set_params(fast_k, fast_c);
-        self.hover_y.set_params(fast_k, fast_c);
-        self.hover_w.set_params(fast_k, fast_c);
-        self.hover_h.set_params(fast_k, fast_c);
-        self.osd_level.set_params(fast_k, fast_c);
-        self.launcher_sel.set_params(fast_k, fast_c);
-        self.cc_vol.set_params(fast_k, fast_c);
-        self.cc_mic.set_params(fast_k, fast_c);
-        self.cc_bright.set_params(fast_k, fast_c);
-        self.hover_alpha.set_params(crit_k, crit_c);
+        self.settings_tab_y.set_params(spatial_k, spatial_c);
+        self.hover_x.set_params(glide_k, glide_c);
+        self.hover_y.set_params(glide_k, glide_c);
+        self.hover_w.set_params(glide_k, glide_c);
+        self.hover_h.set_params(glide_k, glide_c);
+        self.bar_press.set_params(press_k, press_c);
+        self.dock_pointer_main.set_params(glide_k, glide_c);
+        self.osd_level.set_params(glide_k, glide_c);
+        self.launcher_sel.set_params(glide_k, glide_c);
+        self.switcher_sel.set_params(glide_k, glide_c);
+        self.cc_vol.set_params(glide_k, glide_c);
+        self.cc_mic.set_params(glide_k, glide_c);
+        self.cc_bright.set_params(glide_k, glide_c);
+        self.hover_alpha.set_params(hover_alpha_k, hover_alpha_c);
+        self.dock_hover_strength
+            .set_params(hover_alpha_k, hover_alpha_c);
+        self.tooltip_presence.set_params(popup_k, popup_c);
+        self.tooltip_ax.set_params(glide_k, glide_c);
+        self.tooltip_ay.set_params(glide_k, glide_c);
+        self.tooltip_aw.set_params(glide_k, glide_c);
+        self.tooltip_ah.set_params(glide_k, glide_c);
+        self.tray_presence.set_params(popup_k, popup_c);
+        for sub in &mut self.tray_submenu_springs {
+            sub.set_params(popup_k, popup_c);
+        }
+        for track in &mut self.tray_hovers {
+            track.y.set_params(glide_k, glide_c);
+            track.h.set_params(glide_k, glide_c);
+            track.alpha.set_params(hover_alpha_k, hover_alpha_c);
+        }
+        for scroll in &mut self.tray_scrolls {
+            scroll.set_params(crit_k, crit_c);
+        }
+        self.launcher_ctx_presence.set_params(popup_k, popup_c);
+        self.wp_menu_presence.set_params(popup_k, popup_c);
+        self.cc_popup_presence.set_params(popup_k, popup_c);
+        self.settings_menu_presence.set_params(popup_k, popup_c);
+        self.osd_presence.set_params(osd_k, osd_c);
+        for track in self.toasts.values_mut() {
+            track.slide.set_params(osd_k, osd_c);
+            track.top.set_params(glide_k, glide_c);
+        }
         self.launcher_scroll.set_params(crit_k, crit_c);
         self.clipboard_scroll.set_params(crit_k, crit_c);
         self.settings_scroll.set_params(crit_k, crit_c);
+        self.settings_sidebar_scroll.set_params(crit_k, crit_c);
         self.wallpaper_scroll.set_params(crit_k, crit_c);
+        self.cc_scroll.set_params(crit_k, crit_c);
+        self.cc_sidebar_scroll.set_params(crit_k, crit_c);
+        self.vm_hub_scroll.set_params(crit_k, crit_c);
+        self.theme_hub_scroll.set_params(crit_k, crit_c);
+        self.keybinds_scroll.set_params(crit_k, crit_c);
+        self.calendar_scroll.set_params(crit_k, crit_c);
+        self.settings_view_progress.set_params(view_k, view_c);
+        self.vm_hub_view.set_params(view_k, view_c);
+        self.theme_hub_view.set_params(view_k, view_c);
+        self.cal_month_view.set_params(view_k, view_c);
         if !self.enabled {
             self.snap_all();
         }
@@ -295,14 +998,67 @@ impl ShellMotion {
         } else {
             PanelPhase::Idle
         };
-        self.panel_progress = 1.0;
+        self.panel_presence
+            .snap(if self.panel_id.is_some() { 1.0 } else { 0.0 });
+        self.panel_enter_offset = (0.0, 0.0);
+        if self.panel_id.is_none() {
+            self.panel_center_xy = None;
+        }
+        self.panel_hover_id = None;
+        self.panel_hover_x.snap(self.panel_hover_x.target());
+        self.panel_hover_y.snap(self.panel_hover_y.target());
+        self.panel_hover_w.snap(self.panel_hover_w.target());
+        self.panel_hover_h.snap(self.panel_hover_h.target());
+        self.panel_hover_alpha.snap(0.0);
+        self.panel_press.snap(0.0);
         self.panel_cached = None;
         self.panel_cached_spec = None;
         self.closing_panel = None;
+        self.closing_panel_id = None;
+        self.handoff_closing = None;
         self.ws_prev = None;
         self.ws_spring.snap(1.0);
         self.hover_alpha
             .snap(if self.hover_active { 1.0 } else { 0.0 });
+        self.bar_press.snap(0.0);
+        self.dock_hover_strength
+            .snap(if self.dock_hover_active { 1.0 } else { 0.0 });
+        self.dock_pointer_main.snap(self.dock_pointer_main.target());
+        self.tooltip_presence
+            .snap(if self.tooltip_active { 1.0 } else { 0.0 });
+        if let Some(ref meta) = self.tooltip_meta {
+            self.tooltip_ax.snap(meta.anchor_rect.x);
+            self.tooltip_ay.snap(meta.anchor_rect.y);
+            self.tooltip_aw.snap(meta.anchor_rect.width);
+            self.tooltip_ah.snap(meta.anchor_rect.height);
+        }
+        if !self.tooltip_active {
+            self.tooltip_meta = None;
+        }
+        self.tray_exiting = false;
+        self.tray_presence.snap(if self.tray_active_key.is_some() {
+            1.0
+        } else {
+            0.0
+        });
+        if self.tray_active_key.is_none() {
+            self.tray_last_spec = None;
+            self.tray_last_frame = None;
+            self.tray_hovers.clear();
+            self.tray_scrolls.clear();
+        } else {
+            for track in &mut self.tray_hovers {
+                track.y.snap(track.y.target());
+                track.h.snap(track.h.target());
+                track.alpha.snap(if track.active { 1.0 } else { 0.0 });
+            }
+            for scroll in &mut self.tray_scrolls {
+                scroll.snap(scroll.target());
+            }
+        }
+        for sub in &mut self.tray_submenu_springs {
+            sub.snap(1.0);
+        }
         self.osd_presence
             .snap(if self.osd_active_last { 1.0 } else { 0.0 });
         self.osd_level.snap(self.osd_level.target());
@@ -316,14 +1072,37 @@ impl ShellMotion {
         }
         self.launcher_sel.snap(self.launcher_sel.target());
         self.launcher_scroll.snap(self.launcher_scroll.target());
+        self.launcher_ctx_presence
+            .snap(if self.launcher_ctx_active { 1.0 } else { 0.0 });
         self.clipboard_scroll.snap(self.clipboard_scroll.target());
         self.settings_scroll.snap(self.settings_scroll.target());
+        self.settings_sidebar_scroll
+            .snap(self.settings_sidebar_scroll.target());
+        self.settings_tab_y.snap(self.settings_tab_y.target());
+        self.settings_view_progress.snap(1.0);
+        self.settings_view_dir = (0.0, 0.0);
+        self.settings_menu_presence
+            .snap(if self.settings_menu_active { 1.0 } else { 0.0 });
         self.wallpaper_scroll.snap(self.wallpaper_scroll.target());
+        self.wp_menu_presence
+            .snap(if self.wp_menu_active { 1.0 } else { 0.0 });
+        self.cc_scroll.snap(self.cc_scroll.target());
+        self.cc_sidebar_scroll.snap(self.cc_sidebar_scroll.target());
+        self.vm_hub_scroll.snap(self.vm_hub_scroll.target());
+        self.vm_hub_view.snap(1.0);
+        self.theme_hub_scroll.snap(self.theme_hub_scroll.target());
+        self.theme_hub_view.snap(1.0);
+        self.keybinds_scroll.snap(self.keybinds_scroll.target());
+        self.calendar_scroll.snap(self.calendar_scroll.target());
+        self.cal_month_view.snap(1.0);
+        self.switcher_sel.snap(self.switcher_sel.target());
         self.cc_tab_index.snap(self.cc_tab_index.target());
         self.cc_tab_animating = false;
         self.cc_vol.snap(self.cc_vol.target());
         self.cc_mic.snap(self.cc_mic.target());
         self.cc_bright.snap(self.cc_bright.target());
+        self.cc_popup_presence
+            .snap(if self.cc_popup_active { 1.0 } else { 0.0 });
         self.wp_prev = None;
         self.wp_next = None;
         self.wp_animating = false;
@@ -338,10 +1117,44 @@ impl ShellMotion {
         self.panel_cached_spec = None;
     }
 
+    pub fn retrigger_panel_open_from_anchor(
+        &mut self,
+        prev_anchor: (Option<f32>, Option<f32>),
+        next_anchor: Option<(f32, f32)>,
+    ) {
+        self.invalidate_panel_cache();
+        if !self.is_active_mode() {
+            return;
+        }
+        let Some((nx, ny)) = next_anchor else {
+            return;
+        };
+        if prev_anchor.0.is_none() && prev_anchor.1.is_none() {
+            return;
+        }
+        let dx = nx - prev_anchor.0.unwrap_or(nx);
+        let dy = ny - prev_anchor.1.unwrap_or(ny);
+        if dx.abs() + dy.abs() <= 24.0 {
+            return;
+        }
+        let scale_k = self.speed.clamp(0.5, 2.2);
+        let open_k = 280.0 * scale_k;
+        let open_c = 1.94 * open_k.sqrt();
+        self.panel_enter_offset = (
+            (-dx * 0.14).clamp(-56.0, 56.0),
+            (-dy * 0.14).clamp(-36.0, 36.0),
+        );
+        self.panel_phase = PanelPhase::Opening;
+        self.panel_presence.set_params(open_k, open_c);
+        self.panel_presence.snap(0.12);
+        self.panel_presence.set_target(1.0);
+        self.last_tick = Instant::now();
+    }
+
     pub fn opening_panel_surface(&self, panel_id: &PanelId) -> Option<(SurfaceSpec, Scene)> {
         if !self.is_active_mode()
             || self.panel_phase != PanelPhase::Opening
-            || self.panel_progress >= 0.999
+            || self.panel_presence.value() >= 0.998
         {
             return None;
         }
@@ -350,59 +1163,25 @@ impl ShellMotion {
         if cached_id != panel_id || spec_id != panel_id || spec.width != *w || spec.height != *h {
             return None;
         }
-        let t = self.panel_progress.clamp(0.0, 1.0);
-        let spatial = Easing::ExpressiveDefaultSpatial.sample(t);
-        let alpha = Easing::ExpressiveFastEffects.sample(t);
-        let is_top = spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM);
-        let is_bottom = spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP);
-        let spatial_unit = spatial.clamp(0.0, 1.0);
-        let (pivot_x, pivot_y, sx, sy, ty) = if is_top {
-            (
-                spec.width as f32 * 0.5,
-                0.0,
-                0.93 + 0.07 * spatial_unit,
-                0.86 + 0.14 * spatial_unit,
-                -14.0 * (1.0 - spatial),
-            )
-        } else if is_bottom {
-            (
-                spec.width as f32 * 0.5,
-                spec.height as f32,
-                0.93 + 0.07 * spatial_unit,
-                0.86 + 0.14 * spatial_unit,
-                14.0 * (1.0 - spatial),
-            )
-        } else {
-            (
-                spec.width as f32 * 0.5,
-                spec.height as f32 * 0.5,
-                0.90 + 0.10 * spatial_unit,
-                0.90 + 0.10 * spatial_unit,
-                18.0 * (1.0 - spatial),
-            )
-        };
-        let scene = build_transition_scene(
-            source,
-            spec.width,
-            spec.height,
-            SurfaceTransition {
-                translate_x: 0.0,
-                translate_y: ty,
-                scale_x: sx,
-                scale_y: sy,
-                pivot_x,
-                pivot_y,
-                opacity: alpha.clamp(0.0, 1.0),
-                ..SurfaceTransition::default()
-            },
+        let transition = panel_surface_transform(
+            spec,
+            self.panel_anchor_xy,
+            self.panel_presence.value(),
+            false,
+            self.panel_enter_offset,
+            &self.panel_bar_edge,
+            self.panel_corner_radius,
+            self.panel_outline_color,
+            self.panel_accent_color,
         );
+        let scene = build_transition_scene(source, spec.width, spec.height, transition);
         Some((spec.clone(), scene))
     }
 
     pub fn is_panel_opening(&self) -> bool {
         self.is_active_mode()
             && self.panel_phase == PanelPhase::Opening
-            && self.panel_progress < 0.999
+            && !self.panel_presence.is_idle()
     }
 
     pub fn cached_panel_size(&self, panel_id: &PanelId) -> Option<(u32, u32)> {
@@ -458,10 +1237,10 @@ impl ShellMotion {
         }
         match rect {
             Some(target) => {
-                let was_visible = self.hover_alpha.value() > 0.05;
+                let was_visible = self.hover_alpha.value() > 0.02;
                 let dist = (target.x - self.hover_x.value()).abs()
                     + (target.y - self.hover_y.value()).abs();
-                if !was_visible || dist > 420.0 {
+                if !was_visible || dist > 1200.0 {
                     self.hover_x.snap(target.x);
                     self.hover_y.snap(target.y);
                     self.hover_w.snap(target.width);
@@ -484,6 +1263,18 @@ impl ShellMotion {
         }
     }
 
+    pub fn notify_bar_press(&mut self, pressed: bool) {
+        if !self.is_active_mode() {
+            self.bar_press.snap(0.0);
+            return;
+        }
+        let target = if pressed { 1.0 } else { 0.0 };
+        if (self.bar_press.target() - target).abs() > 0.01 {
+            self.bar_press.set_target(target);
+            self.last_tick = Instant::now();
+        }
+    }
+
     pub fn bar_motion(&self) -> BarMotion {
         if !self.is_active_mode() {
             return BarMotion::default();
@@ -500,12 +1291,451 @@ impl ShellMotion {
                     },
                     hover_alpha,
                 ));
+        let stretch_x = (self.hover_x.velocity() * 0.012).clamp(-12.0, 12.0);
+        let stretch_y = (self.hover_y.velocity() * 0.012).clamp(-12.0, 12.0);
+        let bloom = 0.86 + 0.14 * hover_alpha;
+        let press_mod = 1.0 - 0.10 * self.bar_press.value().clamp(-0.35, 1.0);
+        let hover_scale = (bloom * press_mod).clamp(0.75, 1.06);
         BarMotion {
             prev_workspace: self.ws_prev,
             workspace_progress: self.ws_spring.value(),
             hover_alpha,
             hover_pill,
+            hover_stretch_x: stretch_x,
+            hover_stretch_y: stretch_y,
+            hover_scale,
         }
+    }
+
+    pub fn notify_dock_hover(&mut self, pointer_main: Option<f32>) {
+        let valid_ptr = pointer_main.filter(|v| v.is_finite());
+        if !self.is_active_mode() {
+            self.dock_hover_active = valid_ptr.is_some();
+            self.dock_hover_strength
+                .snap(if self.dock_hover_active { 1.0 } else { 0.0 });
+            if let Some(pm) = valid_ptr {
+                self.dock_pointer_main.snap(pm);
+            }
+            return;
+        }
+        match valid_ptr {
+            Some(pm) => {
+                let was_visible = self.dock_hover_strength.value() > 0.05;
+                if !was_visible {
+                    self.dock_pointer_main.snap(pm);
+                } else {
+                    self.dock_pointer_main.set_target(pm);
+                }
+                self.dock_hover_active = true;
+                self.dock_hover_strength.set_target(1.0);
+                self.last_tick = Instant::now();
+            }
+            None => {
+                self.dock_hover_active = false;
+                self.dock_hover_strength.set_target(0.0);
+                self.last_tick = Instant::now();
+            }
+        }
+    }
+
+    pub fn dock_motion(&self) -> (Option<f32>, f32) {
+        if !self.is_active_mode() {
+            return (None, 1.0);
+        }
+        let strength = self.dock_hover_strength.value().clamp(0.0, 1.0);
+        let ptr = (strength > 0.01).then_some(self.dock_pointer_main.value());
+        (ptr, strength)
+    }
+
+    pub fn has_dock_animations(&self) -> bool {
+        self.is_active_mode()
+            && (!self.dock_hover_strength.is_idle() || !self.dock_pointer_main.is_idle())
+    }
+
+    pub fn sync_tooltip(&mut self, shown: Option<(&str, Rect, &str, bool, Option<&str>)>) {
+        if !self.is_active_mode() {
+            self.tooltip_active = shown.is_some();
+            self.tooltip_presence
+                .snap(if shown.is_some() { 1.0 } else { 0.0 });
+            if let Some((_, rect, _, _, _)) = shown {
+                self.tooltip_ax.snap(rect.x);
+                self.tooltip_ay.snap(rect.y);
+                self.tooltip_aw.snap(rect.width);
+                self.tooltip_ah.snap(rect.height);
+            }
+            self.tooltip_meta = shown.map(|(text, rect, edge, from_dock, out)| TooltipSnapshot {
+                text: text.to_owned(),
+                anchor_rect: rect,
+                edge: edge.to_owned(),
+                from_dock,
+                output: out.map(str::to_owned),
+            });
+            return;
+        }
+        match shown {
+            Some((text, rect, edge, from_dock, out)) => {
+                let was_active = self.tooltip_active;
+                let changed_text = self.tooltip_meta.as_ref().is_some_and(|m| m.text != text);
+                let same_context = self.tooltip_meta.as_ref().is_some_and(|m| {
+                    m.from_dock == from_dock && m.edge == edge && m.output.as_deref() == out
+                });
+                let dist = (rect.x - self.tooltip_ax.value()).abs()
+                    + (rect.y - self.tooltip_ay.value()).abs();
+                if !was_active || !same_context || dist > 700.0 {
+                    self.tooltip_ax.snap(rect.x);
+                    self.tooltip_ay.snap(rect.y);
+                    self.tooltip_aw.snap(rect.width);
+                    self.tooltip_ah.snap(rect.height);
+                } else {
+                    self.tooltip_ax.set_target(rect.x);
+                    self.tooltip_ay.set_target(rect.y);
+                    self.tooltip_aw.set_target(rect.width);
+                    self.tooltip_ah.set_target(rect.height);
+                }
+                self.tooltip_active = true;
+                self.tooltip_meta = Some(TooltipSnapshot {
+                    text: text.to_owned(),
+                    anchor_rect: rect,
+                    edge: edge.to_owned(),
+                    from_dock,
+                    output: out.map(str::to_owned),
+                });
+                if !was_active {
+                    self.tooltip_presence.set_target(1.0);
+                    self.last_tick = Instant::now();
+                } else if changed_text && self.tooltip_presence.value() > 0.88 {
+                    self.tooltip_presence.snap(0.84);
+                    self.tooltip_presence.set_target(1.0);
+                    self.last_tick = Instant::now();
+                } else if !self.tooltip_ax.is_idle()
+                    || !self.tooltip_ay.is_idle()
+                    || !self.tooltip_aw.is_idle()
+                    || !self.tooltip_ah.is_idle()
+                {
+                    self.last_tick = Instant::now();
+                }
+            }
+            None => {
+                if self.tooltip_active {
+                    self.tooltip_active = false;
+                    self.tooltip_presence.set_target(0.0);
+                    if self.tooltip_presence.value() <= 0.015 {
+                        self.tooltip_presence.snap(0.0);
+                        self.tooltip_meta = None;
+                    } else {
+                        self.last_tick = Instant::now();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn active_tooltip_snapshot(&self) -> Option<TooltipSnapshot> {
+        let meta = self.tooltip_meta.as_ref().filter(|_| {
+            self.tooltip_active || (self.is_active_mode() && self.tooltip_presence.value() > 0.015)
+        })?;
+        let mut out = meta.clone();
+        if self.is_active_mode() {
+            out.anchor_rect = Rect {
+                x: self.tooltip_ax.value(),
+                y: self.tooltip_ay.value(),
+                width: self.tooltip_aw.value().max(1.0),
+                height: self.tooltip_ah.value().max(1.0),
+            };
+        }
+        Some(out)
+    }
+
+    pub fn apply_tooltip_transition(&self, edge: &str, spec: &SurfaceSpec, scene: &mut Scene) {
+        if !self.is_active_mode() {
+            return;
+        }
+        let p = self.tooltip_presence.value().clamp(0.0, 1.0);
+        if (p - 1.0).abs() < 0.002 && self.tooltip_active && self.tooltip_presence.is_idle() {
+            return;
+        }
+        scene.transition = Some(directional_popup_transition(
+            edge,
+            p,
+            10.0,
+            0.86,
+            spec.width,
+            spec.height,
+            !self.tooltip_active,
+            10.0,
+            self.panel_outline_color,
+            self.panel_accent_color,
+        ));
+    }
+
+    pub fn has_tooltip_animations(&self) -> bool {
+        self.is_active_mode()
+            && self.tooltip_meta.is_some()
+            && (!self.tooltip_presence.is_idle()
+                || !self.tooltip_active
+                || (self.tooltip_active
+                    && (!self.tooltip_ax.is_idle()
+                        || !self.tooltip_ay.is_idle()
+                        || !self.tooltip_aw.is_idle()
+                        || !self.tooltip_ah.is_idle())))
+    }
+
+    pub fn sync_tray_menu(&mut self, active_key: Option<&str>, edge: &str, submenu_depth: usize) {
+        let scale_k = self.speed.clamp(0.5, 2.2);
+        let popup_k = 540.0 * scale_k;
+        let popup_c = 1.92 * popup_k.sqrt();
+        if !self.is_active_mode() {
+            self.tray_active_key = active_key.map(str::to_owned);
+            self.tray_edge = edge.to_owned();
+            self.tray_exiting = false;
+            self.tray_presence
+                .snap(if active_key.is_some() { 1.0 } else { 0.0 });
+            if active_key.is_none() {
+                self.tray_last_frame = None;
+                self.tray_last_spec = None;
+                self.tray_submenu_springs.clear();
+                self.tray_hovers.clear();
+                self.tray_scrolls.clear();
+            } else {
+                self.tray_submenu_springs.resize_with(submenu_depth, || {
+                    SpringAnimation::new(1.0, popup_k, popup_c)
+                });
+                for s in &mut self.tray_submenu_springs {
+                    s.snap(1.0);
+                }
+                self.tray_hovers.truncate(submenu_depth + 1);
+                self.tray_scrolls.truncate(submenu_depth + 1);
+            }
+            return;
+        }
+        self.tray_edge = edge.to_owned();
+        match active_key {
+            Some(key) => {
+                let changed = self.tray_active_key.as_deref() != Some(key);
+                if self.tray_exiting || self.tray_active_key.is_none() {
+                    self.tray_presence.snap(0.0);
+                    self.tray_presence.set_target(1.0);
+                    self.last_tick = Instant::now();
+                } else if changed {
+                    self.tray_presence.snap(0.2);
+                    self.tray_presence.set_target(1.0);
+                    self.last_tick = Instant::now();
+                }
+                self.tray_active_key = Some(key.to_owned());
+                self.tray_exiting = false;
+                if self.tray_submenu_springs.len() > submenu_depth {
+                    self.tray_submenu_springs.truncate(submenu_depth);
+                }
+                while self.tray_submenu_springs.len() < submenu_depth {
+                    let mut spring = SpringAnimation::new(0.0, popup_k, popup_c);
+                    spring.set_target(1.0);
+                    self.tray_submenu_springs.push(spring);
+                    self.last_tick = Instant::now();
+                }
+                self.tray_hovers.truncate(submenu_depth + 1);
+                self.tray_scrolls.truncate(submenu_depth + 1);
+            }
+            None => {
+                self.tray_submenu_springs.clear();
+                self.tray_hovers.clear();
+                self.tray_scrolls.clear();
+                if self.tray_active_key.take().is_some() {
+                    if self.tray_last_spec.is_some() && self.tray_last_frame.is_some() {
+                        self.tray_exiting = true;
+                        self.tray_presence.set_target(0.0);
+                        self.last_tick = Instant::now();
+                    } else {
+                        self.tray_exiting = false;
+                        self.tray_presence.snap(0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn sync_tray_hover(
+        &mut self,
+        depth: usize,
+        row_band: Option<(f32, f32)>,
+    ) -> Option<(f32, f32, f32)> {
+        let live = self.is_active_mode();
+        let scale_k = self.speed.clamp(0.5, 2.2);
+        let glide_k = 640.0 * scale_k;
+        let glide_c = 1.72 * glide_k.sqrt();
+        let hover_alpha_k = 620.0 * scale_k;
+        let hover_alpha_c = 2.0 * hover_alpha_k.sqrt();
+        while self.tray_hovers.len() <= depth {
+            self.tray_hovers.push(TrayHoverTrack {
+                y: px_spring(0.0, glide_k, glide_c),
+                h: px_spring(0.0, glide_k, glide_c),
+                alpha: SpringAnimation::new(0.0, hover_alpha_k, hover_alpha_c),
+                active: false,
+            });
+        }
+        let track = &mut self.tray_hovers[depth];
+        if !live {
+            match row_band {
+                Some((y, h)) => {
+                    track.y.snap(y);
+                    track.h.snap(h);
+                    track.alpha.snap(1.0);
+                    track.active = true;
+                    return Some((y, h, 1.0));
+                }
+                None => {
+                    track.alpha.snap(0.0);
+                    track.active = false;
+                    return None;
+                }
+            }
+        }
+        match row_band {
+            Some((y, h)) => {
+                let was_visible = track.alpha.value() > 0.02;
+                if !was_visible || (y - track.y.value()).abs() > 360.0 {
+                    track.y.snap(y);
+                    track.h.snap(h);
+                } else {
+                    track.y.set_target(y);
+                    track.h.set_target(h);
+                }
+                track.alpha.set_target(1.0);
+                track.active = true;
+                self.last_tick = Instant::now();
+            }
+            None => {
+                if track.active || track.alpha.target() > 0.0 {
+                    track.active = false;
+                    track.alpha.set_target(0.0);
+                    if track.alpha.value() > 0.005 {
+                        self.last_tick = Instant::now();
+                    }
+                }
+            }
+        }
+        let a = track.alpha.value().clamp(0.0, 1.0);
+        let hh = track.h.value();
+        (a > 0.005 && hh > 1.0).then_some((track.y.value(), hh, a))
+    }
+
+    pub fn sync_tray_scroll(&mut self, depth: usize, target_scroll: f32) -> f32 {
+        let live = self.is_active_mode();
+        let scale_k = self.speed.clamp(0.5, 2.2);
+        let crit_k = 720.0 * scale_k;
+        let crit_c = 2.0 * crit_k.sqrt();
+        while self.tray_scrolls.len() <= depth {
+            self.tray_scrolls
+                .push(px_spring(target_scroll, crit_k, crit_c));
+        }
+        sync_scroll_spring(
+            live,
+            &mut self.tray_scrolls[depth],
+            &mut self.last_tick,
+            target_scroll,
+        )
+    }
+
+    pub fn apply_tray_menu_transition(&mut self, spec: &SurfaceSpec, scene: &mut Scene) {
+        if !self.is_active_mode() {
+            return;
+        }
+        self.tray_last_spec = Some(spec.clone());
+        self.tray_last_frame = self.capture_source(scene);
+        let p = self.tray_presence.value().clamp(0.0, 1.0);
+        if (p - 1.0).abs() < 0.002 && !self.tray_exiting && self.tray_presence.is_idle() {
+            return;
+        }
+        let mut tr = directional_popup_transition(
+            &self.tray_edge,
+            p,
+            14.0,
+            0.88,
+            spec.width,
+            spec.height,
+            self.tray_exiting,
+            12.0,
+            self.panel_outline_color,
+            self.panel_accent_color,
+        );
+        if let Some(CachedTransitionSource::Pixmap(ref frame)) = self.tray_last_frame {
+            tr.cached_frame = Some(frame.clone());
+        }
+        scene.transition = Some(tr);
+    }
+
+    pub fn apply_tray_submenu_transition(
+        &self,
+        level_idx: usize,
+        flipped_left: bool,
+        spec: &SurfaceSpec,
+        scene: &mut Scene,
+    ) {
+        if !self.is_active_mode() {
+            return;
+        }
+        let Some(spring) = self.tray_submenu_springs.get(level_idx) else {
+            return;
+        };
+        let p = spring.value().clamp(0.0, 1.0);
+        if (p - 1.0).abs() < 0.002 && spring.is_idle() {
+            return;
+        }
+        let edge = if flipped_left { "right" } else { "left" };
+        scene.transition = Some(directional_popup_transition(
+            edge,
+            p,
+            12.0,
+            0.88,
+            spec.width,
+            spec.height,
+            false,
+            12.0,
+            self.panel_outline_color,
+            self.panel_accent_color,
+        ));
+    }
+
+    pub fn exiting_tray_menu_surface(&self) -> Option<(SurfaceSpec, Scene)> {
+        if !self.is_active_mode() || !self.tray_exiting {
+            return None;
+        }
+        let p = self.tray_presence.value();
+        if p <= 0.015 {
+            return None;
+        }
+        let mut spec = self.tray_last_spec.clone()?;
+        let source = self.tray_last_frame.clone()?;
+        spec.id = "kaze-tray-menu-closing".to_owned();
+        spec.keyboard_mode = KeyboardMode::None;
+        spec.input_rect = Some((0, 0, 0, 0));
+        let tr = directional_popup_transition(
+            &self.tray_edge,
+            p,
+            14.0,
+            0.88,
+            spec.width,
+            spec.height,
+            true,
+            12.0,
+            self.panel_outline_color,
+            self.panel_accent_color,
+        );
+        Some((
+            spec.clone(),
+            build_transition_scene(&source, spec.width, spec.height, tr),
+        ))
+    }
+
+    pub fn has_tray_animations(&self) -> bool {
+        self.is_active_mode()
+            && (self.tray_exiting
+                || !self.tray_presence.is_idle()
+                || self.tray_submenu_springs.iter().any(|s| !s.is_idle())
+                || self
+                    .tray_hovers
+                    .iter()
+                    .any(|h| !h.y.is_idle() || !h.h.is_idle() || !h.alpha.is_idle())
+                || self.tray_scrolls.iter().any(|s| !s.is_idle()))
     }
 
     pub fn notify_panel_change(
@@ -518,6 +1748,16 @@ impl ShellMotion {
             return;
         }
         let now = Instant::now();
+        let scale_k = self.speed.clamp(0.5, 2.2);
+        let open_k = 280.0 * scale_k;
+        let open_c = 1.94 * open_k.sqrt();
+        let close_k = 495.0 * scale_k;
+        let close_c = 2.0 * close_k.sqrt();
+
+        self.panel_hover_id = None;
+        self.panel_hover_alpha.snap(0.0);
+        self.panel_press.snap(0.0);
+
         if !self.is_active_mode() {
             self.panel_id = active.cloned();
             self.panel_phase = if active.is_some() {
@@ -525,28 +1765,38 @@ impl ShellMotion {
             } else {
                 PanelPhase::Idle
             };
-            self.panel_progress = 1.0;
+            self.panel_presence
+                .snap(if active.is_some() { 1.0 } else { 0.0 });
+            self.panel_center_xy = active.and(self.panel_next_center_xy);
+            self.panel_enter_offset = (0.0, 0.0);
             self.panel_cached = None;
             self.panel_cached_spec = None;
             self.closing_panel = None;
+            self.closing_panel_id = None;
+            self.handoff_closing = None;
             return;
         }
+
+        let prev_id = self.panel_id.clone();
         match active {
             Some(next) => {
-                self.panel_id = Some(next.clone());
-                self.panel_phase = PanelPhase::Opening;
-                self.panel_started = now;
-                self.panel_progress = 0.0;
-                self.panel_cached = None;
-                self.panel_cached_spec = None;
-                self.closing_panel = None;
-                self.launcher_sel_init = false;
-                self.cc_tab_init = false;
-                self.cc_tab_animating = false;
-                self.last_tick = now;
-            }
-            None => {
-                if let Some(spec) = last_open_spec {
+                let reversing_same = self.panel_phase == PanelPhase::Closing
+                    && self.closing_panel_id.as_ref() == Some(next);
+                let switching = !reversing_same
+                    && (prev_id.as_ref().is_some_and(|p| p != next)
+                        || self.closing_panel.is_some());
+                let (dx, dy) = if switching {
+                    match (self.panel_center_xy, self.panel_next_center_xy) {
+                        (Some((px, py)), Some((nx, ny))) => (
+                            ((nx - px) * 0.14).clamp(-56.0, 56.0),
+                            ((ny - py) * 0.14).clamp(-36.0, 36.0),
+                        ),
+                        _ => (0.0, 0.0),
+                    }
+                } else {
+                    (0.0, 0.0)
+                };
+                if let (Some(prev), Some(spec)) = (prev_id.filter(|p| p != next), last_open_spec) {
                     let cached_source = self
                         .panel_cached
                         .take()
@@ -554,31 +1804,229 @@ impl ShellMotion {
                         .or_else(|| last_open_scene.and_then(|scene| self.capture_source(scene)));
                     if let Some(source) = cached_source {
                         let base_margins = spec.margins;
-                        self.closing_panel = Some(ClosingPanelSnapshot {
-                            spec: SurfaceSpec {
-                                keyboard_mode: KeyboardMode::None,
-                                input_rect: Some((0, 0, 0, 0)),
-                                ..spec
+                        let handoff_spec = SurfaceSpec {
+                            id: "kaze-panel-closing".to_owned(),
+                            namespace: "kaze-panel-closing".to_owned(),
+                            keyboard_mode: KeyboardMode::None,
+                            input_rect: Some((0, 0, 0, 0)),
+                            ..spec
+                        };
+                        let start_val = self.panel_presence.value().clamp(0.15, 1.0);
+                        let mut handoff_spring = SpringAnimation::new(start_val, close_k, close_c);
+                        handoff_spring.set_target(0.0);
+                        let _ = prev;
+                        self.handoff_closing = Some(HandoffClosingPanel {
+                            snapshot: ClosingPanelSnapshot {
+                                spec: handoff_spec,
+                                source,
+                                base_margins,
                             },
-                            source,
-                            base_margins,
+                            spring: handoff_spring,
+                            anchor_xy: self.panel_anchor_xy,
+                            handoff_offset: (dx * 0.65, dy * 0.65),
+                            bar_edge: self.panel_bar_edge.clone(),
                         });
-                        self.panel_id = None;
-                        self.panel_phase = PanelPhase::Closing;
-                        self.panel_started = now;
-                        self.panel_progress = 0.0;
-                        self.last_tick = now;
-                        return;
+                    }
+                } else if let Some(prev_closing) = self.closing_panel.take() {
+                    if !reversing_same {
+                        let handoff_spec = SurfaceSpec {
+                            id: "kaze-panel-closing".to_owned(),
+                            namespace: "kaze-panel-closing".to_owned(),
+                            keyboard_mode: KeyboardMode::None,
+                            input_rect: Some((0, 0, 0, 0)),
+                            ..prev_closing.spec
+                        };
+                        let start_val = self.panel_presence.value().clamp(0.05, 1.0);
+                        let mut handoff_spring = SpringAnimation::new(start_val, close_k, close_c);
+                        handoff_spring.set_target(0.0);
+                        self.handoff_closing = Some(HandoffClosingPanel {
+                            snapshot: ClosingPanelSnapshot {
+                                spec: handoff_spec,
+                                ..prev_closing
+                            },
+                            spring: handoff_spring,
+                            anchor_xy: self.closing_anchor_xy,
+                            handoff_offset: (dx * 0.65, dy * 0.65),
+                            bar_edge: self.closing_bar_edge.clone(),
+                        });
+                    }
+                }
+
+                self.panel_id = Some(next.clone());
+                self.panel_phase = PanelPhase::Opening;
+                self.panel_presence.set_params(open_k, open_c);
+                self.panel_center_xy = self.panel_next_center_xy;
+                self.panel_enter_offset = if switching { (-dx, -dy) } else { (0.0, 0.0) };
+                if !reversing_same {
+                    self.panel_presence.snap(0.0);
+                    self.panel_cached = None;
+                    self.panel_cached_spec = None;
+                }
+                self.panel_presence.set_target(1.0);
+                self.closing_panel = None;
+                self.closing_panel_id = None;
+                self.launcher_sel_init = false;
+                self.switcher_sel_init = false;
+                self.cc_tab_init = false;
+                self.cc_tab_animating = false;
+                self.last_tick = now;
+            }
+            None => {
+                self.panel_enter_offset = (0.0, 0.0);
+                if let Some(spec) = last_open_spec {
+                    let cached_source = self
+                        .panel_cached
+                        .take()
+                        .map(|(_, _, _, src)| src)
+                        .or_else(|| last_open_scene.and_then(|scene| self.capture_source(scene)));
+                    let current_p = self.panel_presence.value().clamp(0.0, 1.0);
+                    if current_p > 0.015 {
+                        if let Some(source) = cached_source {
+                            let base_margins = spec.margins;
+                            self.closing_panel = Some(ClosingPanelSnapshot {
+                                spec: SurfaceSpec {
+                                    keyboard_mode: KeyboardMode::None,
+                                    input_rect: Some((0, 0, 0, 0)),
+                                    ..spec
+                                },
+                                source,
+                                base_margins,
+                            });
+                            self.closing_panel_id = prev_id;
+                            self.closing_anchor_xy = self.panel_anchor_xy;
+                            self.closing_bar_edge = self.panel_bar_edge.clone();
+                            self.panel_id = None;
+                            self.panel_phase = PanelPhase::Closing;
+                            self.panel_presence.set_params(close_k, close_c);
+                            self.panel_presence.set_target(0.0);
+                            self.last_tick = now;
+                            return;
+                        }
                     }
                 }
                 self.panel_id = None;
                 self.panel_phase = PanelPhase::Idle;
-                self.panel_progress = 1.0;
+                self.panel_center_xy = None;
+                self.panel_presence.snap(0.0);
                 self.panel_cached = None;
                 self.panel_cached_spec = None;
                 self.closing_panel = None;
+                self.closing_panel_id = None;
             }
         }
+    }
+
+    pub fn notify_panel_hover(&mut self, target: Option<(&str, Rect)>) {
+        if !self.is_active_mode() {
+            match target {
+                Some((id, rect)) => {
+                    self.panel_hover_id = Some(id.to_owned());
+                    self.panel_hover_x.snap(rect.x);
+                    self.panel_hover_y.snap(rect.y);
+                    self.panel_hover_w.snap(rect.width);
+                    self.panel_hover_h.snap(rect.height);
+                    self.panel_hover_alpha.snap(1.0);
+                }
+                None => {
+                    self.panel_hover_id = None;
+                    self.panel_hover_alpha.snap(0.0);
+                }
+            }
+            return;
+        }
+        match target {
+            Some((id, rect)) => {
+                let same_id = self.panel_hover_id.as_deref() == Some(id);
+                let same_rect = (self.panel_hover_x.target() - rect.x).abs() <= 0.5
+                    && (self.panel_hover_y.target() - rect.y).abs() <= 0.5
+                    && (self.panel_hover_w.target() - rect.width).abs() <= 0.5
+                    && (self.panel_hover_h.target() - rect.height).abs() <= 0.5;
+                if same_id && same_rect && self.panel_hover_alpha.target() >= 0.99 {
+                    return;
+                }
+                let dist = (rect.x - self.panel_hover_x.value()).abs()
+                    + (rect.y - self.panel_hover_y.value()).abs();
+                if self.panel_hover_alpha.value() <= 0.02 || dist > 520.0 {
+                    self.panel_hover_x.snap(rect.x);
+                    self.panel_hover_y.snap(rect.y);
+                    self.panel_hover_w.snap(rect.width);
+                    self.panel_hover_h.snap(rect.height);
+                } else {
+                    self.panel_hover_x.set_target(rect.x);
+                    self.panel_hover_y.set_target(rect.y);
+                    self.panel_hover_w.set_target(rect.width);
+                    self.panel_hover_h.set_target(rect.height);
+                }
+                self.panel_hover_id = Some(id.to_owned());
+                self.panel_hover_alpha.set_target(1.0);
+                self.last_tick = Instant::now();
+            }
+            None => {
+                let had_id = self.panel_hover_id.take().is_some();
+                if had_id || self.panel_hover_alpha.target() > 0.0 {
+                    self.panel_hover_alpha.set_target(0.0);
+                    self.last_tick = Instant::now();
+                }
+            }
+        }
+    }
+
+    pub fn reanchor_panel_hover_rect(&mut self, rect: Rect) {
+        if self.panel_hover_id.is_none() {
+            return;
+        }
+        if (rect.x - self.panel_hover_x.target()).abs() > 0.5
+            || (rect.y - self.panel_hover_y.target()).abs() > 0.5
+            || (rect.width - self.panel_hover_w.target()).abs() > 0.5
+            || (rect.height - self.panel_hover_h.target()).abs() > 0.5
+        {
+            self.panel_hover_x.snap(rect.x);
+            self.panel_hover_y.snap(rect.y);
+            self.panel_hover_w.snap(rect.width);
+            self.panel_hover_h.snap(rect.height);
+        }
+    }
+
+    pub fn notify_panel_press(&mut self, pressed: bool) {
+        if !self.is_active_mode() {
+            self.panel_press.snap(0.0);
+            return;
+        }
+        let target = if pressed { 1.0 } else { 0.0 };
+        if (self.panel_press.target() - target).abs() > 0.01 {
+            self.panel_press.set_target(target);
+            self.last_tick = Instant::now();
+        }
+    }
+
+    pub fn panel_hover_overlay(&self) -> Option<(Rect, f32, f32)> {
+        if !self.is_active_mode() {
+            return None;
+        }
+        let alpha = self.panel_hover_alpha.value().clamp(0.0, 1.0);
+        let w = self.panel_hover_w.value();
+        let h = self.panel_hover_h.value();
+        if alpha <= 0.005 || w <= 2.0 || h <= 2.0 {
+            return None;
+        }
+        let press = self.panel_press.value().clamp(-0.35, 1.0);
+        let sx = (self.panel_hover_x.velocity().abs() * 0.008).min(8.0);
+        let sy = (self.panel_hover_y.velocity().abs() * 0.008).min(8.0);
+        let scale = 0.94 + 0.06 * alpha;
+        let dw = (w * scale + sx - 3.0 * press).max(2.0);
+        let dh = (h * scale + sy - 3.0 * press).max(2.0);
+        let cx = self.panel_hover_x.value() + w * 0.5;
+        let cy = self.panel_hover_y.value() + h * 0.5;
+        Some((
+            Rect {
+                x: cx - dw * 0.5,
+                y: cy - dh * 0.5,
+                width: dw,
+                height: dh,
+            },
+            alpha,
+            press,
+        ))
     }
 
     pub fn apply_panel_transition(
@@ -590,12 +2038,10 @@ impl ShellMotion {
         if !self.is_active_mode() || self.panel_phase != PanelPhase::Opening {
             return;
         }
-        let t = self.panel_progress.clamp(0.0, 1.0);
-        if t >= 0.999 {
+        let p = self.panel_presence.value();
+        if p >= 0.998 && self.panel_presence.is_idle() {
             return;
         }
-        let spatial = Easing::ExpressiveDefaultSpatial.sample(t);
-        let alpha = Easing::ExpressiveFastEffects.sample(t);
         let source = match &self.panel_cached {
             Some((id, w, h, src)) if id == panel_id && *w == spec.width && *h == spec.height => {
                 Some(src.clone())
@@ -614,45 +2060,19 @@ impl ShellMotion {
             Some(CachedTransitionSource::Pixmap(f)) => Some(f),
             _ => None,
         };
-        let is_top = spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM);
-        let is_bottom = spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP);
-        let spatial_unit = spatial.clamp(0.0, 1.0);
-        let (pivot_x, pivot_y, sx, sy, ty) = if is_top {
-            (
-                spec.width as f32 * 0.5,
-                0.0,
-                0.93 + 0.07 * spatial_unit,
-                0.86 + 0.14 * spatial_unit,
-                -14.0 * (1.0 - spatial),
-            )
-        } else if is_bottom {
-            (
-                spec.width as f32 * 0.5,
-                spec.height as f32,
-                0.93 + 0.07 * spatial_unit,
-                0.86 + 0.14 * spatial_unit,
-                14.0 * (1.0 - spatial),
-            )
-        } else {
-            (
-                spec.width as f32 * 0.5,
-                spec.height as f32 * 0.5,
-                0.90 + 0.10 * spatial_unit,
-                0.90 + 0.10 * spatial_unit,
-                18.0 * (1.0 - spatial),
-            )
-        };
-        scene.transition = Some(SurfaceTransition {
-            translate_x: 0.0,
-            translate_y: ty,
-            scale_x: sx,
-            scale_y: sy,
-            pivot_x,
-            pivot_y,
-            opacity: alpha.clamp(0.0, 1.0),
-            cached_frame: frame,
-            ..SurfaceTransition::default()
-        });
+        let mut tr = panel_surface_transform(
+            spec,
+            self.panel_anchor_xy,
+            p,
+            false,
+            self.panel_enter_offset,
+            &self.panel_bar_edge,
+            self.panel_corner_radius,
+            self.panel_outline_color,
+            self.panel_accent_color,
+        );
+        tr.cached_frame = frame;
+        scene.transition = Some(tr);
     }
 
     pub fn closing_panel_surface(&self) -> Option<(SurfaceSpec, Scene)> {
@@ -660,55 +2080,50 @@ impl ShellMotion {
             return None;
         }
         let snap = self.closing_panel.as_ref()?;
-        let t = self.panel_progress.clamp(0.0, 1.0);
-        if t >= 0.999 {
+        let p = self.panel_presence.value();
+        if p <= 0.015 {
             return None;
         }
-        let e = Easing::EmphasizedAccel.sample(t);
         let mut spec = snap.spec.clone();
         spec.margins = snap.base_margins;
-        let is_top = spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM);
-        let is_bottom = spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP);
-        let (pivot_x, pivot_y, sx, sy, ty) = if is_top {
-            (
-                spec.width as f32 * 0.5,
-                0.0,
-                1.0 - 0.04 * e,
-                1.0 - 0.08 * e,
-                -14.0 * e,
-            )
-        } else if is_bottom {
-            (
-                spec.width as f32 * 0.5,
-                spec.height as f32,
-                1.0 - 0.04 * e,
-                1.0 - 0.08 * e,
-                14.0 * e,
-            )
-        } else {
-            (
-                spec.width as f32 * 0.5,
-                spec.height as f32 * 0.5,
-                1.0 - 0.06 * e,
-                1.0 - 0.06 * e,
-                10.0 * e,
-            )
-        };
-        let scene = build_transition_scene(
-            &snap.source,
-            spec.width,
-            spec.height,
-            SurfaceTransition {
-                translate_x: 0.0,
-                translate_y: ty,
-                scale_x: sx,
-                scale_y: sy,
-                pivot_x,
-                pivot_y,
-                opacity: (1.0 - e).clamp(0.0, 1.0),
-                ..SurfaceTransition::default()
-            },
+        let tr = panel_surface_transform(
+            &spec,
+            self.closing_anchor_xy,
+            p,
+            true,
+            (0.0, 0.0),
+            &self.closing_bar_edge,
+            self.panel_corner_radius,
+            self.panel_outline_color,
+            self.panel_accent_color,
         );
+        let scene = build_transition_scene(&snap.source, spec.width, spec.height, tr);
+        Some((spec, scene))
+    }
+
+    pub fn handoff_closing_panel_surface(&self) -> Option<(SurfaceSpec, Scene)> {
+        if !self.is_active_mode() {
+            return None;
+        }
+        let handoff = self.handoff_closing.as_ref()?;
+        let p = handoff.spring.value();
+        if p <= 0.015 {
+            return None;
+        }
+        let mut spec = handoff.snapshot.spec.clone();
+        spec.margins = handoff.snapshot.base_margins;
+        let tr = panel_surface_transform(
+            &spec,
+            handoff.anchor_xy,
+            p,
+            true,
+            handoff.handoff_offset,
+            &handoff.bar_edge,
+            self.panel_corner_radius,
+            self.panel_outline_color,
+            self.panel_accent_color,
+        );
+        let scene = build_transition_scene(&handoff.snapshot.source, spec.width, spec.height, tr);
         Some((spec, scene))
     }
 
@@ -754,7 +2169,6 @@ impl ShellMotion {
             self.osd_last_spec = Some(spec.clone());
         }
         let p = self.osd_presence.value();
-        let p_unit = p.clamp(0.0, 1.0);
         if (p - 1.0).abs() < 0.002 && self.osd_presence.is_idle() {
             if active {
                 if let Some(captured) = self.capture_source(scene) {
@@ -763,13 +2177,6 @@ impl ShellMotion {
             }
             return;
         }
-        let ty = if spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM) {
-            -26.0 * (1.0 - p_unit)
-        } else if spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP) {
-            26.0 * (1.0 - p_unit)
-        } else {
-            0.0
-        };
         let cached_source = if !active {
             self.osd_last_frame.clone()
         } else {
@@ -777,21 +2184,11 @@ impl ShellMotion {
             self.osd_last_frame = captured.clone();
             captured
         };
-        let cached = match cached_source {
-            Some(CachedTransitionSource::Pixmap(f)) => Some(f),
-            _ => None,
-        };
-        scene.transition = Some(SurfaceTransition {
-            translate_x: 0.0,
-            translate_y: ty,
-            scale_x: 0.90 + 0.10 * p_unit,
-            scale_y: 0.88 + 0.12 * p_unit,
-            pivot_x: spec.width as f32 * 0.5,
-            pivot_y: spec.height as f32 * 0.5,
-            opacity: p_unit,
-            cached_frame: cached,
-            ..SurfaceTransition::default()
-        });
+        let mut tr = anchor_osd_transform(spec, p, !active);
+        if let Some(CachedTransitionSource::Pixmap(f)) = cached_source {
+            tr.cached_frame = Some(f);
+        }
+        scene.transition = Some(tr);
     }
 
     pub fn exiting_osd_surface(&self) -> Option<(SurfaceSpec, Scene)> {
@@ -804,29 +2201,8 @@ impl ShellMotion {
         }
         let spec = self.osd_last_spec.clone()?;
         let source = self.osd_last_frame.clone()?;
-        let p_unit = p.clamp(0.0, 1.0);
-        let ty = if spec.anchor.contains(Anchor::TOP) && !spec.anchor.contains(Anchor::BOTTOM) {
-            -26.0 * (1.0 - p_unit)
-        } else if spec.anchor.contains(Anchor::BOTTOM) && !spec.anchor.contains(Anchor::TOP) {
-            26.0 * (1.0 - p_unit)
-        } else {
-            0.0
-        };
-        let scene = build_transition_scene(
-            &source,
-            spec.width,
-            spec.height,
-            SurfaceTransition {
-                translate_x: 0.0,
-                translate_y: ty,
-                scale_x: 0.90 + 0.10 * p_unit,
-                scale_y: 0.88 + 0.12 * p_unit,
-                pivot_x: spec.width as f32 * 0.5,
-                pivot_y: spec.height as f32 * 0.5,
-                opacity: p_unit,
-                ..SurfaceTransition::default()
-            },
-        );
+        let tr = anchor_osd_transform(&spec, p, true);
+        let scene = build_transition_scene(&source, spec.width, spec.height, tr);
         Some((spec, scene))
     }
 
@@ -842,6 +2218,11 @@ impl ShellMotion {
         }
         let gpu_transitions = self.gpu_transitions;
         let scale = self.scale;
+        let scale_k = self.speed.clamp(0.5, 2.2);
+        let osd_k = 560.0 * scale_k;
+        let osd_c = 1.90 * osd_k.sqrt();
+        let glide_k = 640.0 * scale_k;
+        let glide_c = 1.72 * glide_k.sqrt();
         let capture = |s: &Scene| {
             if gpu_transitions {
                 Some(CachedTransitionSource::Scene(strip_transition(s)))
@@ -853,9 +2234,9 @@ impl ShellMotion {
             }
         };
         let track = self.toasts.entry(id).or_insert_with(|| {
-            let mut slide = SpringAnimation::expressive_spatial(0.0);
+            let mut slide = SpringAnimation::new(0.0, osd_k, osd_c);
             slide.set_target(1.0);
-            let top = SpringAnimation::expressive_fast(target_top as f32);
+            let top = px_spring(target_top as f32, glide_k, glide_c);
             ToastTrack {
                 slide,
                 top,
@@ -868,8 +2249,6 @@ impl ShellMotion {
         track.slide.set_target(1.0);
         track.top.set_target(target_top as f32);
         let p = track.slide.value();
-        let p_unit = p.clamp(0.0, 1.0);
-        let slide_x = 36.0 * (1.0 - p);
         let offset_y = (track.top.value() - target_top as f32).clamp(-64.0, 64.0);
         track.last_spec = Some(spec.clone());
         if (p - 1.0).abs() > 0.002
@@ -879,21 +2258,11 @@ impl ShellMotion {
         {
             let captured = capture(scene);
             track.last_frame = captured.clone();
-            let cached = match captured {
-                Some(CachedTransitionSource::Pixmap(f)) => Some(f),
-                _ => None,
-            };
-            scene.transition = Some(SurfaceTransition {
-                translate_x: slide_x,
-                translate_y: offset_y,
-                scale_x: 0.94 + 0.06 * p_unit,
-                scale_y: 0.94 + 0.06 * p_unit,
-                pivot_x: spec.width as f32,
-                pivot_y: spec.height as f32 * 0.5,
-                opacity: p_unit,
-                cached_frame: cached,
-                ..SurfaceTransition::default()
-            });
+            let mut tr = anchor_toast_transform(spec, p, offset_y, false);
+            if let Some(CachedTransitionSource::Pixmap(f)) = captured {
+                tr.cached_frame = Some(f);
+            }
+            scene.transition = Some(tr);
         } else if track.last_frame.is_none() {
             track.last_frame = capture(scene);
         }
@@ -907,13 +2276,18 @@ impl ShellMotion {
         if let Some(track) = self.toasts.get_mut(&id) {
             track.exiting = true;
             track.slide.set_target(0.0);
+            self.last_tick = Instant::now();
         }
     }
 
     pub fn toast_in_surface_progress(&self, id: u32) -> (f32, f32, bool) {
         if let Some(track) = self.toasts.get(&id) {
             let p = track.slide.value();
-            (p.clamp(0.0, 1.0), 36.0 * (1.0 - p), track.exiting)
+            (
+                p.clamp(0.0, 1.0),
+                36.0 * (1.0 - p.clamp(0.0, 1.0)),
+                track.exiting,
+            )
         } else {
             (1.0, 0.0, false)
         }
@@ -948,24 +2322,10 @@ impl ShellMotion {
         }
         let mut spec = track.last_spec.clone()?;
         let source = track.last_frame.clone()?;
-        let p_unit = p.clamp(0.0, 1.0);
         spec.keyboard_mode = KeyboardMode::None;
         spec.input_rect = Some((0, 0, 0, 0));
-        let scene = build_transition_scene(
-            &source,
-            spec.width,
-            spec.height,
-            SurfaceTransition {
-                translate_x: 36.0 * (1.0 - p),
-                translate_y: 0.0,
-                scale_x: 0.94 + 0.06 * p_unit,
-                scale_y: 0.94 + 0.06 * p_unit,
-                pivot_x: spec.width as f32,
-                pivot_y: spec.height as f32 * 0.5,
-                opacity: p_unit,
-                ..SurfaceTransition::default()
-            },
-        );
+        let tr = anchor_toast_transform(&spec, p, 0.0, true);
+        let scene = build_transition_scene(&source, spec.width, spec.height, tr);
         Some((spec, scene))
     }
 
@@ -984,6 +2344,7 @@ impl ShellMotion {
                 if !track.exiting {
                     track.exiting = true;
                     track.slide.set_target(0.0);
+                    self.last_tick = Instant::now();
                 }
                 let p = track.slide.value();
                 if p <= 0.015 {
@@ -992,24 +2353,10 @@ impl ShellMotion {
                     (track.last_spec.clone(), track.last_frame.clone())
                 {
                     if !surfaces.iter().any(|(existing, _)| existing.id == spec.id) {
-                        let p_unit = p.clamp(0.0, 1.0);
                         spec.keyboard_mode = KeyboardMode::None;
                         spec.input_rect = Some((0, 0, 0, 0));
-                        let scene = build_transition_scene(
-                            &source,
-                            spec.width,
-                            spec.height,
-                            SurfaceTransition {
-                                translate_x: 36.0 * (1.0 - p),
-                                translate_y: 0.0,
-                                scale_x: 0.94 + 0.06 * p_unit,
-                                scale_y: 0.94 + 0.06 * p_unit,
-                                pivot_x: spec.width as f32,
-                                pivot_y: spec.height as f32 * 0.5,
-                                opacity: p_unit,
-                                ..SurfaceTransition::default()
-                            },
-                        );
+                        let tr = anchor_toast_transform(&spec, p, 0.0, true);
+                        let scene = build_transition_scene(&source, spec.width, spec.height, tr);
                         surfaces.push((spec, scene));
                     }
                 }
@@ -1039,7 +2386,10 @@ impl ShellMotion {
                 self.launcher_sel_init = true;
             }
         } else {
-            self.launcher_scroll.set_target(target_scroll);
+            if (self.launcher_scroll.target() - target_scroll).abs() > 0.1 {
+                self.launcher_scroll.set_target(target_scroll);
+                self.last_tick = Instant::now();
+            }
             if let Some(idx) = selected {
                 let t = idx as f32;
                 if (self.launcher_sel.target() - t).abs() > 0.001 {
@@ -1053,40 +2403,370 @@ impl ShellMotion {
         (glide, self.launcher_scroll.value())
     }
 
-    pub fn sync_clipboard_scroll(&mut self, target_scroll: f32) -> f32 {
+    pub fn sync_switcher(&mut self, selected: usize) -> Option<f32> {
         if !self.is_active_mode() {
-            self.clipboard_scroll.snap(target_scroll);
-            return target_scroll;
+            self.switcher_sel.snap(selected as f32);
+            self.switcher_sel_init = true;
+            return None;
         }
-        if (self.clipboard_scroll.target() - target_scroll).abs() > 0.1 {
-            self.clipboard_scroll.set_target(target_scroll);
+        let t = selected as f32;
+        if !self.switcher_sel_init {
+            self.switcher_sel.snap(t);
+            self.switcher_sel_init = true;
+            return None;
+        }
+        if (self.switcher_sel.target() - t).abs() > 0.001 {
+            self.switcher_sel.set_target(t);
             self.last_tick = Instant::now();
         }
-        self.clipboard_scroll.value()
+        (!self.switcher_sel.is_idle()).then_some(self.switcher_sel.value())
+    }
+
+    pub fn sync_clipboard_scroll(&mut self, target_scroll: f32) -> f32 {
+        sync_scroll_spring(
+            self.is_active_mode(),
+            &mut self.clipboard_scroll,
+            &mut self.last_tick,
+            target_scroll,
+        )
     }
 
     pub fn sync_settings_scroll(&mut self, target_scroll: f32) -> f32 {
-        if !self.is_active_mode() {
-            self.settings_scroll.snap(target_scroll);
-            return target_scroll;
-        }
-        if (self.settings_scroll.target() - target_scroll).abs() > 0.1 {
-            self.settings_scroll.set_target(target_scroll);
-            self.last_tick = Instant::now();
-        }
-        self.settings_scroll.value()
+        sync_scroll_spring(
+            self.is_active_mode(),
+            &mut self.settings_scroll,
+            &mut self.last_tick,
+            target_scroll,
+        )
     }
 
     pub fn sync_wallpaper_scroll(&mut self, target_scroll: f32) -> f32 {
-        if !self.is_active_mode() {
-            self.wallpaper_scroll.snap(target_scroll);
-            return target_scroll;
+        sync_scroll_spring(
+            self.is_active_mode(),
+            &mut self.wallpaper_scroll,
+            &mut self.last_tick,
+            target_scroll,
+        )
+    }
+
+    pub fn sync_cc_scroll(&mut self, target_scroll: f32) -> f32 {
+        sync_scroll_spring(
+            self.is_active_mode(),
+            &mut self.cc_scroll,
+            &mut self.last_tick,
+            target_scroll,
+        )
+    }
+
+    pub fn sync_cc_sidebar_scroll(&mut self, target_scroll: f32) -> f32 {
+        sync_scroll_spring(
+            self.is_active_mode(),
+            &mut self.cc_sidebar_scroll,
+            &mut self.last_tick,
+            target_scroll,
+        )
+    }
+
+    pub fn sync_keybinds_scroll(&mut self, target_scroll: f32) -> f32 {
+        sync_scroll_spring(
+            self.is_active_mode(),
+            &mut self.keybinds_scroll,
+            &mut self.last_tick,
+            target_scroll,
+        )
+    }
+
+    pub fn sync_popup_presence(
+        active_flag: &mut bool,
+        spring: &mut SpringAnimation,
+        last_tick: &mut Instant,
+        live_active: bool,
+        open: bool,
+    ) -> Option<f32> {
+        if !live_active {
+            *active_flag = open;
+            spring.snap(if open { 1.0 } else { 0.0 });
+            return None;
         }
-        if (self.wallpaper_scroll.target() - target_scroll).abs() > 0.1 {
-            self.wallpaper_scroll.set_target(target_scroll);
+        if open && !*active_flag {
+            spring.snap(0.0);
+            spring.set_target(1.0);
+            *last_tick = Instant::now();
+        } else if !open && *active_flag {
+            spring.snap(0.0);
+        }
+        *active_flag = open;
+        (open && !spring.is_idle()).then(|| spring.value().clamp(0.0, 1.0))
+    }
+
+    pub fn sync_cc_popup(&mut self, open: bool) -> Option<f32> {
+        let live = self.is_active_mode();
+        Self::sync_popup_presence(
+            &mut self.cc_popup_active,
+            &mut self.cc_popup_presence,
+            &mut self.last_tick,
+            live,
+            open,
+        )
+    }
+
+    pub fn sync_launcher_ctx(&mut self, open: bool) -> Option<f32> {
+        let live = self.is_active_mode();
+        Self::sync_popup_presence(
+            &mut self.launcher_ctx_active,
+            &mut self.launcher_ctx_presence,
+            &mut self.last_tick,
+            live,
+            open,
+        )
+    }
+
+    pub fn sync_wp_menu(&mut self, open: bool) -> Option<f32> {
+        let live = self.is_active_mode();
+        Self::sync_popup_presence(
+            &mut self.wp_menu_active,
+            &mut self.wp_menu_presence,
+            &mut self.last_tick,
+            live,
+            open,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_settings_motion(
+        &mut self,
+        tab: usize,
+        rail_y: f32,
+        subtab: usize,
+        subview: u8,
+        menu_open: bool,
+        content_scroll: f32,
+        sidebar_scroll: f32,
+    ) -> (Option<f32>, f32, f32, f32, Option<f32>, f32, f32) {
+        let live = self.is_active_mode();
+        let smooth_content = sync_scroll_spring(
+            live,
+            &mut self.settings_scroll,
+            &mut self.last_tick,
+            content_scroll,
+        );
+        let smooth_sidebar = sync_scroll_spring(
+            live,
+            &mut self.settings_sidebar_scroll,
+            &mut self.last_tick,
+            sidebar_scroll,
+        );
+        if !live {
+            self.settings_tab_last = Some(tab);
+            self.settings_subtab_last = subtab;
+            self.settings_subview_last = subview;
+            self.settings_tab_y.snap(rail_y);
+            self.settings_tab_y_init = true;
+            self.settings_view_progress.snap(1.0);
+            self.settings_view_dir = (0.0, 0.0);
+            self.settings_menu_active = menu_open;
+            self.settings_menu_presence
+                .snap(if menu_open { 1.0 } else { 0.0 });
+            return (None, 0.0, 0.0, 0.0, None, smooth_content, smooth_sidebar);
+        }
+
+        if !self.settings_tab_y_init {
+            self.settings_tab_y.snap(rail_y);
+            self.settings_tab_y_init = true;
+        } else if (self.settings_tab_y.target() - rail_y).abs() > 0.1 {
+            self.settings_tab_y.set_target(rail_y);
             self.last_tick = Instant::now();
         }
-        self.wallpaper_scroll.value()
+
+        if let Some(prev_tab) = self.settings_tab_last {
+            if subview != self.settings_subview_last {
+                let dir_x = if subview > 0 { 28.0 } else { -28.0 };
+                self.settings_subview_last = subview;
+                self.settings_view_dir = (dir_x, 0.0);
+                self.settings_view_progress.snap(0.0);
+                self.settings_view_progress.set_target(1.0);
+                self.last_tick = Instant::now();
+            } else if tab != prev_tab {
+                let dir_y = if tab > prev_tab { 20.0 } else { -20.0 };
+                self.settings_tab_last = Some(tab);
+                self.settings_subtab_last = subtab;
+                self.settings_view_dir = (0.0, dir_y);
+                self.settings_view_progress.snap(0.0);
+                self.settings_view_progress.set_target(1.0);
+                self.last_tick = Instant::now();
+            } else if subtab != self.settings_subtab_last {
+                let dir_x = if subtab > self.settings_subtab_last {
+                    28.0
+                } else {
+                    -28.0
+                };
+                self.settings_subtab_last = subtab;
+                self.settings_view_dir = (dir_x, 0.0);
+                self.settings_view_progress.snap(0.0);
+                self.settings_view_progress.set_target(1.0);
+                self.last_tick = Instant::now();
+            }
+        } else {
+            self.settings_tab_last = Some(tab);
+            self.settings_subtab_last = subtab;
+            self.settings_subview_last = subview;
+        }
+
+        if menu_open && !self.settings_menu_active {
+            self.settings_menu_active = true;
+            self.settings_menu_presence.set_target(1.0);
+            self.last_tick = Instant::now();
+        } else if !menu_open && self.settings_menu_active {
+            self.settings_menu_active = false;
+            self.settings_menu_presence.set_target(0.0);
+            if self.settings_menu_presence.value() > 0.015 {
+                self.last_tick = Instant::now();
+            }
+        }
+
+        let vp = self.settings_view_progress.value().clamp(0.0, 1.0);
+        let (ox, oy, fade) = if !self.settings_view_progress.is_idle() && vp < 0.998 {
+            let rem = 1.0 - vp;
+            (
+                self.settings_view_dir.0 * rem,
+                self.settings_view_dir.1 * rem,
+                (1.0 - Easing::ExpressiveFastEffects.sample(vp)).clamp(0.0, 1.0) * 0.85,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let indicator_y = (!self.settings_tab_y.is_idle()).then(|| self.settings_tab_y.value());
+        let menu_p = if self.settings_menu_active {
+            (!self.settings_menu_presence.is_idle())
+                .then(|| self.settings_menu_presence.value().clamp(0.0, 1.0))
+        } else if self.settings_menu_presence.value() > 0.015 {
+            Some(self.settings_menu_presence.value().clamp(0.0, 1.0))
+        } else {
+            Some(0.0)
+        };
+        (
+            indicator_y,
+            ox,
+            oy,
+            fade,
+            menu_p,
+            smooth_content,
+            smooth_sidebar,
+        )
+    }
+
+    pub fn sync_vm_hub(&mut self, tab_idx: u8, scroll: f32) -> (f32, f32, f32) {
+        let live = self.is_active_mode();
+        let smooth_scroll =
+            sync_scroll_spring(live, &mut self.vm_hub_scroll, &mut self.last_tick, scroll);
+        if !live {
+            self.vm_hub_tab_last = Some(tab_idx);
+            self.vm_hub_view.snap(1.0);
+            self.vm_hub_dir = 0.0;
+            return (0.0, 0.0, smooth_scroll);
+        }
+        match self.vm_hub_tab_last {
+            Some(prev) if prev != tab_idx => {
+                self.vm_hub_dir = if tab_idx > prev { 28.0 } else { -28.0 };
+                self.vm_hub_tab_last = Some(tab_idx);
+                self.vm_hub_view.snap(0.0);
+                self.vm_hub_view.set_target(1.0);
+                self.last_tick = Instant::now();
+            }
+            None => {
+                self.vm_hub_tab_last = Some(tab_idx);
+            }
+            _ => {}
+        }
+        let p = self.vm_hub_view.value().clamp(0.0, 1.0);
+        let (ox, fade) = if !self.vm_hub_view.is_idle() && p < 0.998 {
+            (
+                self.vm_hub_dir * (1.0 - p),
+                (1.0 - Easing::ExpressiveFastEffects.sample(p)).clamp(0.0, 1.0) * 0.85,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        (ox, fade, smooth_scroll)
+    }
+
+    pub fn sync_theme_hub(&mut self, tab_idx: u8, scroll: f32) -> (f32, f32, f32) {
+        let live = self.is_active_mode();
+        let smooth_scroll = sync_scroll_spring(
+            live,
+            &mut self.theme_hub_scroll,
+            &mut self.last_tick,
+            scroll,
+        );
+        if !live {
+            self.theme_hub_tab_last = Some(tab_idx);
+            self.theme_hub_view.snap(1.0);
+            self.theme_hub_dir = 0.0;
+            return (0.0, 0.0, smooth_scroll);
+        }
+        match self.theme_hub_tab_last {
+            Some(prev) if prev != tab_idx => {
+                self.theme_hub_dir = if tab_idx > prev { 28.0 } else { -28.0 };
+                self.theme_hub_tab_last = Some(tab_idx);
+                self.theme_hub_view.snap(0.0);
+                self.theme_hub_view.set_target(1.0);
+                self.last_tick = Instant::now();
+            }
+            None => {
+                self.theme_hub_tab_last = Some(tab_idx);
+            }
+            _ => {}
+        }
+        let p = self.theme_hub_view.value().clamp(0.0, 1.0);
+        let (ox, fade) = if !self.theme_hub_view.is_idle() && p < 0.998 {
+            (
+                self.theme_hub_dir * (1.0 - p),
+                (1.0 - Easing::ExpressiveFastEffects.sample(p)).clamp(0.0, 1.0) * 0.85,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        (ox, fade, smooth_scroll)
+    }
+
+    pub fn sync_calendar(&mut self, year: i32, month: u8, agenda_scroll: f32) -> (f32, f32, f32) {
+        let live = self.is_active_mode();
+        let smooth_scroll = sync_scroll_spring(
+            live,
+            &mut self.calendar_scroll,
+            &mut self.last_tick,
+            agenda_scroll,
+        );
+        let ym = (year, month);
+        if !live {
+            self.cal_ym_last = Some(ym);
+            self.cal_month_view.snap(1.0);
+            self.cal_month_dir = 0.0;
+            return (0.0, 0.0, smooth_scroll);
+        }
+        match self.cal_ym_last {
+            Some(prev) if prev != ym => {
+                self.cal_month_dir = if ym > prev { 24.0 } else { -24.0 };
+                self.cal_ym_last = Some(ym);
+                self.cal_month_view.snap(0.0);
+                self.cal_month_view.set_target(1.0);
+                self.last_tick = Instant::now();
+            }
+            None => {
+                self.cal_ym_last = Some(ym);
+            }
+            _ => {}
+        }
+        let p = self.cal_month_view.value().clamp(0.0, 1.0);
+        let (ox, fade) = if !self.cal_month_view.is_idle() && p < 0.998 {
+            (
+                self.cal_month_dir * (1.0 - p),
+                (1.0 - Easing::ExpressiveFastEffects.sample(p)).clamp(0.0, 1.0) * 0.85,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        (ox, fade, smooth_scroll)
     }
 
     pub fn sync_control_center(
@@ -1154,18 +2834,18 @@ impl ShellMotion {
             }
         }
         let (tab_offset_y, tab_fade) = if self.cc_tab_animating {
-            let dur = 340.0 / self.speed;
+            let dur = 240.0 / self.speed;
             let raw = (Instant::now()
                 .duration_since(self.cc_tab_started)
                 .as_secs_f32()
                 * 1000.0
                 / dur)
                 .clamp(0.0, 1.0);
-            let spatial = Easing::ExpressiveDefaultSpatial.sample(raw);
+            let spatial = Easing::EmphasizedDecel.sample(raw);
             let alpha = Easing::ExpressiveFastEffects.sample(raw);
             (
-                self.cc_tab_dir * 24.0 * (1.0 - spatial),
-                (1.0 - alpha) * 0.7,
+                self.cc_tab_dir * 26.0 * (1.0 - spatial),
+                (1.0 - alpha) * 0.85,
             )
         } else {
             (0.0, 0.0)
@@ -1203,9 +2883,8 @@ impl ShellMotion {
             return;
         }
         let prev = prev_scene.and_then(|s| self.capture_source(s));
-        let next = self.capture_source(next_scene);
-        if let (Some(prev), Some(next)) = (prev, next) {
-            self.wp_prev = Some(prev);
+        if let Some(next) = self.capture_source(next_scene) {
+            self.wp_prev = prev;
             self.wp_next = Some(next);
             self.wp_started = Instant::now();
             self.wp_animating = true;
@@ -1217,14 +2896,13 @@ impl ShellMotion {
         if !self.is_active_mode() || !self.wp_animating {
             return None;
         }
-        let prev = self.wp_prev.as_ref()?;
         let next = self.wp_next.as_ref()?;
         let dur = (self.wp_duration_ms / self.speed).max(1.0);
         let raw = (Instant::now().duration_since(self.wp_started).as_secs_f32() * 1000.0 / dur)
             .clamp(0.0, 1.0);
         let fade = Easing::ExpressiveDefaultEffects.sample(raw);
         let zoom = Easing::EmphasizedDecel.sample(raw);
-        let scale = 1.032 - 0.032 * zoom;
+        let scale = 1.028 - 0.028 * zoom;
         let mut tr = SurfaceTransition {
             translate_x: 0.0,
             translate_y: 0.0,
@@ -1233,12 +2911,14 @@ impl ShellMotion {
             pivot_x: width as f32 * 0.5,
             pivot_y: height as f32 * 0.5,
             opacity: fade,
-            crossfade_alpha: 1.0,
+            crossfade_alpha: if self.wp_prev.is_some() { 1.0 } else { 0.0 },
             ..SurfaceTransition::default()
         };
-        match prev {
-            CachedTransitionSource::Pixmap(f) => tr.crossfade_from = Some(f.clone()),
-            CachedTransitionSource::Scene(s) => tr.crossfade_from_scene = Some(s.clone()),
+        if let Some(prev) = self.wp_prev.as_ref() {
+            match prev {
+                CachedTransitionSource::Pixmap(f) => tr.crossfade_from = Some(f.clone()),
+                CachedTransitionSource::Scene(s) => tr.crossfade_from_scene = Some(s.clone()),
+            }
         }
         Some(build_transition_scene(next, width, height, tr))
     }
@@ -1265,20 +2945,20 @@ impl ShellMotion {
         if !self.is_active_mode() || !self.lock_animating {
             return;
         }
-        let dur = 420.0 / self.speed;
+        let dur = 380.0 / self.speed;
         let raw = (Instant::now()
             .duration_since(self.lock_started)
             .as_secs_f32()
             * 1000.0
             / dur)
             .clamp(0.0, 1.0);
-        let spatial = Easing::ExpressiveDefaultSpatial.sample(raw).clamp(0.0, 1.0);
-        let alpha = Easing::ExpressiveFastEffects.sample(raw);
+        let spatial = Easing::EmphasizedDecel.sample(raw).clamp(0.0, 1.0);
+        let alpha = Easing::ExpressiveFastEffects.sample(raw).clamp(0.0, 1.0);
         scene.transition = Some(SurfaceTransition {
             translate_x: 0.0,
-            translate_y: 16.0 * (1.0 - spatial),
-            scale_x: 0.95 + 0.05 * spatial,
-            scale_y: 0.95 + 0.05 * spatial,
+            translate_y: 12.0 * (1.0 - spatial),
+            scale_x: 0.96 + 0.04 * spatial,
+            scale_y: 0.96 + 0.04 * spatial,
             pivot_x: width as f32 * 0.5,
             pivot_y: height as f32 * 0.5,
             opacity: alpha,
@@ -1293,17 +2973,43 @@ impl ShellMotion {
                 || !self.hover_y.is_idle()
                 || !self.hover_w.is_idle()
                 || !self.hover_h.is_idle()
-                || !self.hover_alpha.is_idle())
+                || !self.hover_alpha.is_idle()
+                || !self.bar_press.is_idle())
     }
 
     pub fn has_panel_animations(&self) -> bool {
         self.is_active_mode()
             && (matches!(self.panel_phase, PanelPhase::Opening | PanelPhase::Closing)
+                || self.handoff_closing.is_some()
+                || !self.panel_presence.is_idle()
+                || !self.panel_hover_x.is_idle()
+                || !self.panel_hover_y.is_idle()
+                || !self.panel_hover_w.is_idle()
+                || !self.panel_hover_h.is_idle()
+                || !self.panel_hover_alpha.is_idle()
+                || !self.panel_press.is_idle()
                 || !self.launcher_sel.is_idle()
                 || !self.launcher_scroll.is_idle()
+                || !self.launcher_ctx_presence.is_idle()
                 || !self.clipboard_scroll.is_idle()
                 || !self.settings_scroll.is_idle()
+                || !self.settings_sidebar_scroll.is_idle()
+                || !self.settings_tab_y.is_idle()
+                || !self.settings_view_progress.is_idle()
+                || !self.settings_menu_presence.is_idle()
                 || !self.wallpaper_scroll.is_idle()
+                || !self.wp_menu_presence.is_idle()
+                || !self.cc_scroll.is_idle()
+                || !self.cc_sidebar_scroll.is_idle()
+                || !self.cc_popup_presence.is_idle()
+                || !self.vm_hub_scroll.is_idle()
+                || !self.vm_hub_view.is_idle()
+                || !self.theme_hub_scroll.is_idle()
+                || !self.theme_hub_view.is_idle()
+                || !self.keybinds_scroll.is_idle()
+                || !self.calendar_scroll.is_idle()
+                || !self.cal_month_view.is_idle()
+                || !self.switcher_sel.is_idle()
                 || !self.cc_tab_index.is_idle()
                 || self.cc_tab_animating
                 || !self.cc_vol.is_idle()
@@ -1378,6 +3084,9 @@ impl ShellMotion {
 
     pub fn has_active_animations(&self) -> bool {
         self.has_bar_animations()
+            || self.has_dock_animations()
+            || self.has_tooltip_animations()
+            || self.has_tray_animations()
             || self.has_panel_animations()
             || self.has_osd_animations()
             || self.has_toast_animations()
@@ -1397,37 +3106,53 @@ impl ShellMotion {
             .clamp(0.001, 0.05);
         self.last_tick = now;
 
+        self.panel_presence.advance(dt);
         match self.panel_phase {
             PanelPhase::Opening => {
-                let dur = 200.0 / self.speed;
-                let p = (now
-                    .saturating_duration_since(self.panel_started)
-                    .as_secs_f32()
-                    * 1000.0
-                    / dur)
-                    .clamp(0.0, 1.0);
-                self.panel_progress = p;
-                if p >= 1.0 {
+                if self.panel_presence.is_idle()
+                    || (self.panel_presence.value() >= 0.998
+                        && self.panel_presence.velocity().abs() < 0.05)
+                {
+                    self.panel_presence.snap(1.0);
                     self.panel_phase = PanelPhase::Open;
+                    self.panel_enter_offset = (0.0, 0.0);
                     self.panel_cached = None;
                     self.panel_cached_spec = None;
                 }
             }
             PanelPhase::Closing => {
-                let dur = 150.0 / self.speed;
-                let p = (now
-                    .saturating_duration_since(self.panel_started)
-                    .as_secs_f32()
-                    * 1000.0
-                    / dur)
-                    .clamp(0.0, 1.0);
-                self.panel_progress = p;
-                if p >= 1.0 {
+                if self.panel_presence.is_idle() || self.panel_presence.value() <= 0.015 {
+                    self.panel_presence.snap(0.0);
                     self.panel_phase = PanelPhase::Idle;
+                    self.panel_center_xy = None;
                     self.closing_panel = None;
+                    self.closing_panel_id = None;
                 }
             }
             PanelPhase::Idle | PanelPhase::Open => {}
+        }
+
+        self.panel_hover_x.advance(dt);
+        self.panel_hover_y.advance(dt);
+        self.panel_hover_w.advance(dt);
+        self.panel_hover_h.advance(dt);
+        self.panel_hover_alpha.advance(dt);
+        if self.panel_hover_id.is_none()
+            && self.panel_hover_alpha.is_idle()
+            && self.panel_hover_alpha.value() <= 0.005
+        {
+            self.panel_hover_x.snap(self.panel_hover_x.target());
+            self.panel_hover_y.snap(self.panel_hover_y.target());
+            self.panel_hover_w.snap(self.panel_hover_w.target());
+            self.panel_hover_h.snap(self.panel_hover_h.target());
+        }
+        self.panel_press.advance(dt);
+
+        if let Some(ref mut handoff) = self.handoff_closing {
+            handoff.spring.advance(dt);
+            if handoff.spring.is_idle() || handoff.spring.value() <= 0.015 {
+                self.handoff_closing = None;
+            }
         }
 
         self.ws_spring.advance(dt);
@@ -1440,6 +3165,59 @@ impl ShellMotion {
         self.hover_w.advance(dt);
         self.hover_h.advance(dt);
         self.hover_alpha.advance(dt);
+        if !self.hover_active && self.hover_alpha.is_idle() && self.hover_alpha.value() <= 0.005 {
+            self.hover_x.snap(self.hover_x.target());
+            self.hover_y.snap(self.hover_y.target());
+            self.hover_w.snap(self.hover_w.target());
+            self.hover_h.snap(self.hover_h.target());
+        }
+        self.bar_press.advance(dt);
+
+        self.dock_hover_strength.advance(dt);
+        self.dock_pointer_main.advance(dt);
+
+        self.tooltip_presence.advance(dt);
+        if self.tooltip_active {
+            self.tooltip_ax.advance(dt);
+            self.tooltip_ay.advance(dt);
+            self.tooltip_aw.advance(dt);
+            self.tooltip_ah.advance(dt);
+        }
+        if !self.tooltip_active
+            && (self.tooltip_presence.is_idle() || self.tooltip_presence.value() <= 0.015)
+        {
+            self.tooltip_presence.snap(0.0);
+            self.tooltip_meta = None;
+            self.tooltip_ax.snap(self.tooltip_ax.target());
+            self.tooltip_ay.snap(self.tooltip_ay.target());
+            self.tooltip_aw.snap(self.tooltip_aw.target());
+            self.tooltip_ah.snap(self.tooltip_ah.target());
+        }
+
+        self.tray_presence.advance(dt);
+        if self.tray_exiting
+            && (self.tray_presence.is_idle() || self.tray_presence.value() <= 0.015)
+        {
+            self.tray_exiting = false;
+            self.tray_presence.snap(0.0);
+            self.tray_last_frame = None;
+            self.tray_last_spec = None;
+        }
+        for sub in &mut self.tray_submenu_springs {
+            sub.advance(dt);
+        }
+        for track in &mut self.tray_hovers {
+            track.y.advance(dt);
+            track.h.advance(dt);
+            track.alpha.advance(dt);
+            if !track.active && track.alpha.is_idle() && track.alpha.value() <= 0.005 {
+                track.y.snap(track.y.target());
+                track.h.snap(track.h.target());
+            }
+        }
+        for scroll in &mut self.tray_scrolls {
+            scroll.advance(dt);
+        }
 
         self.osd_presence.advance(dt);
         self.osd_level.advance(dt);
@@ -1458,13 +3236,33 @@ impl ShellMotion {
 
         self.launcher_sel.advance(dt);
         self.launcher_scroll.advance(dt);
+        self.launcher_ctx_presence.advance(dt);
         self.clipboard_scroll.advance(dt);
         self.settings_scroll.advance(dt);
+        self.settings_sidebar_scroll.advance(dt);
+        self.settings_tab_y.advance(dt);
+        self.settings_view_progress.advance(dt);
+        self.settings_menu_presence.advance(dt);
+        if !self.settings_menu_active && self.settings_menu_presence.value() <= 0.015 {
+            self.settings_menu_presence.snap(0.0);
+        }
         self.wallpaper_scroll.advance(dt);
+        self.wp_menu_presence.advance(dt);
+        self.cc_scroll.advance(dt);
+        self.cc_sidebar_scroll.advance(dt);
+        self.cc_popup_presence.advance(dt);
+        self.vm_hub_scroll.advance(dt);
+        self.vm_hub_view.advance(dt);
+        self.theme_hub_scroll.advance(dt);
+        self.theme_hub_view.advance(dt);
+        self.keybinds_scroll.advance(dt);
+        self.calendar_scroll.advance(dt);
+        self.cal_month_view.advance(dt);
+        self.switcher_sel.advance(dt);
 
         self.cc_tab_index.advance(dt);
         if self.cc_tab_animating {
-            let dur = 340.0 / self.speed;
+            let dur = 240.0 / self.speed;
             if now
                 .saturating_duration_since(self.cc_tab_started)
                 .as_secs_f32()
@@ -1488,7 +3286,7 @@ impl ShellMotion {
         }
 
         if self.lock_animating {
-            let dur = 420.0 / self.speed;
+            let dur = 380.0 / self.speed;
             if now
                 .saturating_duration_since(self.lock_started)
                 .as_secs_f32()
@@ -1508,6 +3306,30 @@ impl ShellMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dummy_spec(id: &str, anchor: Anchor, w: u32, h: u32) -> SurfaceSpec {
+        SurfaceSpec {
+            id: id.to_owned(),
+            namespace: id.to_owned(),
+            role: kaze_shell_wayland::layer_spec::LayerRole::Overlay,
+            anchor,
+            width: w,
+            height: h,
+            exclusive_zone: -1,
+            margins: (12, 12, 12, 12),
+            keyboard_mode: KeyboardMode::OnDemand,
+            input_rect: None,
+        }
+    }
+
+    fn dummy_scene(w: u32, h: u32) -> Scene {
+        let mut s = Scene::new(w, h);
+        s.push(kaze_render::RenderCommand::Rect {
+            rect: kaze_render::Rect::new(0.0, 0.0, w as f32, h as f32),
+            color: kaze_render::Color::rgba(30, 30, 40, 255),
+        });
+        s
+    }
 
     #[test]
     fn expressive_curves_produce_overshoot_and_settle() {
@@ -1554,6 +3376,23 @@ mod tests {
         motion.enable_live(1.0);
         motion.sync_config(true, 1.0, true);
         motion.notify_workspace(4);
+        motion.notify_dock_hover(Some(100.0));
+        motion.sync_tooltip(Some((
+            "Tip",
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            "top",
+            false,
+            None,
+        )));
+        let _ = motion.sync_settings_motion(3, 120.0, 1, 1, true, 50.0, 20.0);
+        let _ = motion.sync_vm_hub(1, 40.0);
+        let _ = motion.sync_theme_hub(1, 40.0);
+        let _ = motion.sync_calendar(2026, 2, 10.0);
         assert!(!motion.has_active_animations());
         assert_eq!(motion.bar_motion().prev_workspace, None);
     }
@@ -1585,5 +3424,531 @@ mod tests {
         assert!(tr.crossfade_from.is_none());
         assert!(tr.crossfade_from_scene.is_some());
         assert!(!scene.commands.is_empty());
+
+        let mut cc_spec = dummy_spec("kaze-panel", Anchor::TOP | Anchor::RIGHT, 420, 560);
+        let mut cc_scene = dummy_scene(420, 560);
+        motion.notify_panel_change(Some(&PanelId::ControlCenter), None, None);
+        motion.apply_panel_transition(&PanelId::ControlCenter, &mut cc_spec, &mut cc_scene);
+        let tr_panel = cc_scene.transition.as_ref().expect("panel transition");
+        assert!(tr_panel.cached_frame.is_none());
+        assert!(tr_panel.scale_x <= 1.0 && tr_panel.scale_y <= 1.0);
+    }
+
+    #[test]
+    fn panel_interruption_handoff_and_zero_clip_all_anchors() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.6, false);
+        motion.set_gpu_transitions(true);
+
+        let cc_spec = dummy_spec("kaze-panel", Anchor::TOP | Anchor::RIGHT, 420, 560);
+        let cc_scene = dummy_scene(420, 560);
+        motion.notify_panel_change(Some(&PanelId::ControlCenter), None, None);
+        let mut t = Instant::now();
+        for _ in 0..4 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        assert!(motion.has_panel_animations());
+
+        let mut closing_probe = dummy_spec("kaze-panel", Anchor::TOP | Anchor::RIGHT, 420, 560);
+        let mut closing_scene = dummy_scene(420, 560);
+        motion.apply_panel_transition(
+            &PanelId::ControlCenter,
+            &mut closing_probe,
+            &mut closing_scene,
+        );
+        let mid_open_p = motion.panel_presence.value();
+        assert!(mid_open_p > 0.05 && mid_open_p < 0.99);
+
+        motion.notify_panel_change(
+            Some(&PanelId::Launcher),
+            Some(cc_spec.clone()),
+            Some(&cc_scene),
+        );
+        let (handoff_spec, handoff_scene) = motion
+            .handoff_closing_panel_surface()
+            .expect("panel-to-panel handoff emits closing layer");
+        assert_eq!(handoff_spec.id, "kaze-panel-closing");
+        assert_eq!(handoff_spec.keyboard_mode, KeyboardMode::None);
+        assert_eq!(handoff_spec.input_rect, Some((0, 0, 0, 0)));
+        assert!(handoff_scene.transition.is_some());
+
+        for _ in 0..3 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        motion.notify_panel_change(None, Some(cc_spec), Some(&cc_scene));
+        t += Duration::from_millis(16);
+        motion.tick(t);
+        let mid_close_p = motion.panel_presence.value();
+        assert!(mid_close_p > 0.015);
+        motion.notify_panel_change(None, None, None);
+
+        for _ in 0..90 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        assert!(!motion.has_active_animations());
+        assert!(motion.handoff_closing_panel_surface().is_none());
+        assert!(motion.closing_panel_surface().is_none());
+
+        for anchor in [
+            Anchor::TOP,
+            Anchor::BOTTOM,
+            Anchor::LEFT,
+            Anchor::RIGHT,
+            Anchor::TOP | Anchor::LEFT,
+            Anchor::BOTTOM | Anchor::RIGHT,
+            Anchor::empty(),
+        ] {
+            let spec = dummy_spec("test", anchor, 320, 120);
+            for i in 0..=10 {
+                let p = i as f32 / 10.0;
+                let tr = panel_surface_transform(
+                    &spec,
+                    (Some(80.0), Some(60.0)),
+                    p,
+                    false,
+                    (0.0, 0.0),
+                    "top",
+                    16.0,
+                    ColorF::rgba(0.6, 0.6, 0.65, 0.45),
+                    ColorF::rgba(0.5, 0.65, 0.95, 0.85),
+                );
+                assert!(tr.scale_x <= 1.0 && tr.scale_x >= 0.80);
+                assert!(tr.scale_y <= 1.0 && tr.scale_y >= 0.80);
+                let toast_tr = anchor_toast_transform(&spec, p, 0.0, false);
+                assert!(toast_tr.scale_x <= 1.0 && toast_tr.scale_y <= 1.0);
+                let osd_tr = anchor_osd_transform(&spec, p, false);
+                assert!(osd_tr.scale_x <= 1.0 && osd_tr.scale_y <= 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn tooltip_tray_settings_vm_theme_cal_switcher_dock_settle_cleanly() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.6, false);
+        motion.set_gpu_transitions(true);
+
+        let anchor = Rect {
+            x: 100.0,
+            y: 6.0,
+            width: 32.0,
+            height: 28.0,
+        };
+        let mut t = Instant::now();
+        motion.sync_tooltip(Some(("Volume", anchor, "top", false, None)));
+        assert!(motion.has_tooltip_animations());
+        for _ in 0..3 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        motion.sync_tooltip(None);
+        assert!(motion.active_tooltip_snapshot().is_some());
+
+        motion.sync_tray_menu(Some("nm-applet"), "top", 1);
+        let tray_spec = dummy_spec("kaze-tray-menu", Anchor::TOP | Anchor::LEFT, 220, 180);
+        let mut tray_scene = dummy_scene(220, 180);
+        motion.apply_tray_menu_transition(&tray_spec, &mut tray_scene);
+        assert!(tray_scene.transition.is_some());
+        for _ in 0..3 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        motion.sync_tray_menu(None, "top", 0);
+        let (exit_spec, _) = motion
+            .exiting_tray_menu_surface()
+            .expect("exiting tray layer");
+        assert_eq!(exit_spec.id, "kaze-tray-menu-closing");
+        assert_eq!(exit_spec.keyboard_mode, KeyboardMode::None);
+
+        let _ = motion.sync_settings_motion(0, 0.0, 0, 0, false, 0.0, 0.0);
+        let (ind, _, oy, fade, _, _, _) =
+            motion.sync_settings_motion(4, 240.0, 0, 0, true, 120.0, 40.0);
+        assert!(ind.is_some());
+        assert!(oy.abs() > 0.1 || fade > 0.0);
+
+        let _ = motion.sync_vm_hub(0, 0.0);
+        let (vx, vf, _) = motion.sync_vm_hub(1, 50.0);
+        assert!(vx.abs() > 0.1 && vf > 0.0);
+
+        let _ = motion.sync_theme_hub(0, 0.0);
+        let (tx, tf, _) = motion.sync_theme_hub(1, 50.0);
+        assert!(tx.abs() > 0.1 && tf > 0.0);
+
+        let _ = motion.sync_calendar(2026, 5, 0.0);
+        let (cx, cf, _) = motion.sync_calendar(2026, 6, 30.0);
+        assert!(cx.abs() > 0.1 && cf > 0.0);
+
+        let _ = motion.sync_switcher(0);
+        assert!(motion.sync_switcher(2).is_some());
+
+        motion.notify_dock_hover(Some(240.0));
+        assert!(motion.has_dock_animations());
+        motion.notify_dock_hover(None);
+
+        for _ in 0..120 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        assert!(!motion.has_active_animations());
+        assert!(motion.active_tooltip_snapshot().is_none());
+        assert!(motion.exiting_tray_menu_surface().is_none());
+    }
+
+    #[test]
+    fn panel_handoff_computes_opposing_directional_offsets_and_settles() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.6, false);
+        motion.set_gpu_transitions(true);
+
+        let left_spec = dummy_spec("kaze-panel", Anchor::TOP | Anchor::LEFT, 420, 520);
+        let left_scene = dummy_scene(420, 520);
+        motion.set_panel_target_center(Some((120.0, 200.0)));
+        motion.notify_panel_change(Some(&PanelId::Launcher), None, None);
+
+        let mut t = Instant::now();
+        for _ in 0..5 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+
+        motion.set_panel_target_center(Some((1200.0, 200.0)));
+        motion.notify_panel_change(
+            Some(&PanelId::ControlCenter),
+            Some(left_spec),
+            Some(&left_scene),
+        );
+        let mut right_spec = dummy_spec("kaze-panel", Anchor::TOP | Anchor::RIGHT, 420, 520);
+        let mut right_scene = dummy_scene(420, 520);
+        motion.apply_panel_transition(&PanelId::ControlCenter, &mut right_spec, &mut right_scene);
+        let enter_tr = right_scene.transition.expect("entering transition");
+        let (_, handoff_scene) = motion
+            .handoff_closing_panel_surface()
+            .expect("handoff closing scene");
+        let handoff_tr = handoff_scene.transition.expect("handoff transition");
+
+        assert!(enter_tr.translate_x < 0.0);
+        assert!(handoff_tr.translate_x > 0.0);
+
+        for _ in 0..120 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        assert!(!motion.has_panel_animations());
+        assert!(motion.handoff_closing_panel_surface().is_none());
+    }
+
+    #[test]
+    fn bar_hover_pill_stretches_in_flight_and_rebounds_on_press() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.6, false);
+
+        let first = Rect {
+            x: 100.0,
+            y: 4.0,
+            width: 36.0,
+            height: 28.0,
+        };
+        let second = Rect {
+            x: 340.0,
+            y: 4.0,
+            width: 48.0,
+            height: 28.0,
+        };
+        motion.notify_bar_hover(Some(first));
+        let mut t = Instant::now();
+        for _ in 0..20 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+
+        motion.notify_bar_hover(Some(second));
+        t += Duration::from_millis(16);
+        motion.tick(t);
+        let flight = motion.bar_motion();
+        assert!(flight.hover_stretch_x > 0.5);
+
+        motion.notify_bar_press(true);
+        for _ in 0..6 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        let pressed = motion.bar_motion();
+        assert!(pressed.hover_scale < 0.99);
+
+        motion.notify_bar_press(false);
+        motion.notify_bar_hover(None);
+        for _ in 0..120 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        assert!(!motion.has_bar_animations());
+        assert!(motion.bar_motion().hover_pill.is_none());
+    }
+
+    #[test]
+    fn tooltip_glides_between_adjacent_bar_anchors_and_settles() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.6, false);
+
+        let first = Rect {
+            x: 100.0,
+            y: 4.0,
+            width: 30.0,
+            height: 28.0,
+        };
+        let second = Rect {
+            x: 260.0,
+            y: 4.0,
+            width: 40.0,
+            height: 28.0,
+        };
+        motion.sync_tooltip(Some(("Network", first, "top", false, None)));
+        let mut t = Instant::now();
+        for _ in 0..10 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        motion.sync_tooltip(Some(("Volume", second, "top", false, None)));
+        t += Duration::from_millis(16);
+        motion.tick(t);
+        let mid = motion.active_tooltip_snapshot().expect("gliding tooltip");
+        assert!(mid.anchor_rect.x > 100.0 && mid.anchor_rect.x < 260.0);
+
+        for _ in 0..80 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        let settled = motion.active_tooltip_snapshot().expect("settled tooltip");
+        assert!((settled.anchor_rect.x - 260.0).abs() < 0.2);
+
+        motion.sync_tooltip(None);
+        for _ in 0..80 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        assert!(!motion.has_tooltip_animations());
+        assert!(motion.active_tooltip_snapshot().is_none());
+    }
+
+    #[test]
+    fn tray_hover_pill_glides_between_rows_and_clears_idle() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.6, false);
+        motion.sync_tray_menu(Some("item-1"), "top", 0);
+
+        let _ = motion.sync_tray_hover(0, Some((10.0, 30.0)));
+        let mut t = Instant::now();
+        for _ in 0..10 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        let moved = motion.sync_tray_hover(0, Some((100.0, 30.0)));
+        assert!(moved.is_some());
+        t += Duration::from_millis(16);
+        motion.tick(t);
+        let mid = motion
+            .sync_tray_hover(0, Some((100.0, 30.0)))
+            .expect("mid hover band");
+        assert!(mid.0 > 10.0 && mid.0 < 100.0);
+
+        motion.sync_tray_menu(None, "top", 0);
+        for _ in 0..100 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        assert!(!motion.has_tray_animations());
+    }
+
+    #[test]
+    fn panel_hover_overlay_glides_reanchors_and_resets_on_panel_switch() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.6, false);
+        motion.notify_panel_change(Some(&PanelId::ControlCenter), None, None);
+
+        let a = Rect {
+            x: 16.0,
+            y: 20.0,
+            width: 140.0,
+            height: 44.0,
+        };
+        let b = Rect {
+            x: 16.0,
+            y: 120.0,
+            width: 140.0,
+            height: 44.0,
+        };
+        motion.notify_panel_hover(Some(("tile-a", a)));
+        let mut t = Instant::now();
+        for _ in 0..8 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        motion.notify_panel_hover(Some(("tile-b", b)));
+        t += Duration::from_millis(16);
+        motion.tick(t);
+        let (mid_rect, alpha, _) = motion.panel_hover_overlay().expect("gliding overlay");
+        assert!(alpha > 0.2);
+        assert!(mid_rect.y > 20.0 && mid_rect.y < 120.0);
+
+        let scrolled_b = Rect {
+            x: 16.0,
+            y: 80.0,
+            width: 140.0,
+            height: 44.0,
+        };
+        motion.reanchor_panel_hover_rect(scrolled_b);
+        let (reanchored, _, _) = motion.panel_hover_overlay().expect("reanchored overlay");
+        assert!((reanchored.y - 80.0).abs() < 4.0);
+
+        motion.notify_panel_change(Some(&PanelId::Launcher), None, None);
+        assert!(motion.panel_hover_overlay().is_none());
+
+        for _ in 0..120 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        assert!(!motion.has_panel_animations());
+    }
+
+    #[test]
+    fn reduced_motion_snaps_all_caelestia_springs_immediately() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.6, true);
+
+        motion.set_panel_target_center(Some((200.0, 100.0)));
+        motion.notify_panel_change(Some(&PanelId::Launcher), None, None);
+        motion.set_panel_target_center(Some((1000.0, 100.0)));
+        motion.notify_panel_change(Some(&PanelId::ControlCenter), None, None);
+        motion.notify_bar_hover(Some(Rect {
+            x: 50.0,
+            y: 4.0,
+            width: 40.0,
+            height: 28.0,
+        }));
+        motion.notify_bar_press(true);
+        motion.notify_panel_hover(Some((
+            "btn",
+            Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 80.0,
+                height: 36.0,
+            },
+        )));
+        motion.notify_panel_press(true);
+        let _ = motion.sync_tray_hover(0, Some((10.0, 30.0)));
+        assert!(!motion.has_active_animations());
+    }
+
+    #[test]
+    fn left_bar_panel_emits_water_droplet_mask_anchored_at_left_edge() {
+        let spec = dummy_spec("kaze-panel", Anchor::TOP | Anchor::LEFT, 460, 540);
+        let outline = ColorF::rgba(0.5, 0.5, 0.55, 0.5);
+        let accent = ColorF::rgba(0.4, 0.7, 1.0, 0.9);
+        let tr = panel_surface_transform(
+            &spec,
+            (Some(24.0), Some(280.0)),
+            0.2,
+            false,
+            (0.0, 0.0),
+            "left",
+            16.0,
+            outline,
+            accent,
+        );
+        let mask = tr.clip_rect.expect("droplet clip rect while emerging");
+        assert!(mask.x.abs() < 0.5);
+        assert!(mask.width < spec.width as f32 * 0.6);
+        assert!(mask.height < spec.height as f32 * 0.5);
+        assert!(tr.clip_radii[1] > tr.clip_radii[0]);
+        assert!(tr.scale_x <= 1.0 && tr.scale_y <= 1.0);
+        assert!(tr.clip_border_color.is_some());
+
+        let settled = panel_surface_transform(
+            &spec,
+            (Some(24.0), Some(280.0)),
+            1.0,
+            false,
+            (0.0, 0.0),
+            "left",
+            16.0,
+            outline,
+            accent,
+        );
+        assert!(settled.clip_rect.is_none());
+    }
+
+    #[test]
+    fn closing_panel_preserves_own_anchor_and_faster_springs_settle() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.6, false);
+        motion.set_gpu_transitions(true);
+        motion.set_panel_bar_theme(
+            "left",
+            16.0,
+            ColorF::rgba(0.5, 0.5, 0.55, 0.5),
+            ColorF::rgba(0.4, 0.7, 1.0, 0.9),
+        );
+
+        let mut spec = dummy_spec("kaze-panel", Anchor::TOP | Anchor::LEFT, 460, 540);
+        spec.margins = (480, 0, 0, 48);
+        let scene = dummy_scene(460, 540);
+
+        motion.notify_panel_change(Some(&PanelId::Launcher), None, None);
+        motion.set_panel_anchor_xy(Some(21.0), Some(840.0));
+
+        let mut t = Instant::now();
+        for _ in 0..13 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        assert!(motion.panel_presence.value() >= 0.90);
+
+        motion.notify_panel_change(None, Some(spec), Some(&scene));
+        motion.set_panel_anchor_xy(None, None);
+        assert_eq!(motion.closing_anchor_xy, (Some(21.0), Some(840.0)));
+
+        let (_, closing_scene) = motion.closing_panel_surface().expect("closing panel");
+        let closing_tr = closing_scene.transition.expect("closing transition");
+        assert!(closing_tr.pivot_y > 300.0);
+
+        for _ in 0..80 {
+            t += Duration::from_millis(16);
+            motion.tick(t);
+        }
+        assert!(!motion.has_active_animations());
+        assert!(motion.closing_panel_surface().is_none());
+    }
+
+    #[test]
+    fn wallpaper_transition_animates_even_when_prev_scene_trimmed() {
+        let mut motion = ShellMotion::new();
+        motion.enable_live(1.0);
+        motion.sync_config(true, 1.5, false);
+        motion.set_gpu_transitions(true);
+        let prev = dummy_scene(100, 60);
+        let next = dummy_scene(100, 60);
+        motion.begin_wallpaper_transition(Some("/one.jpg"), None, &prev);
+        motion.begin_wallpaper_transition(Some("/two.jpg"), None, &next);
+        assert!(motion.is_wallpaper_animating());
+        let scene = motion
+            .wallpaper_transition_scene(100, 60)
+            .expect("animated wallpaper scene");
+        let tr = scene.transition.expect("transition");
+        assert!((tr.crossfade_alpha - 0.0).abs() < 1e-6);
+        assert!(tr.crossfade_from_scene.is_none());
+        assert!(tr.scale_x >= 1.0);
     }
 }

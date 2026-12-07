@@ -19,7 +19,6 @@ pub enum SetupWizardAction {
     PaletteSelected(String),
     ThemeModeSelected(String),
     WallpaperColorsToggled(bool),
-    TelemetryToggled(bool),
     Finish,
     Cancel,
     None,
@@ -34,7 +33,6 @@ pub struct SetupWizard {
     pub theme_mode: String,
     pub color_scheme: String,
     pub use_wallpaper_colors: bool,
-    pub telemetry_enabled: bool,
     pub file_dialog: FileDialog,
 }
 
@@ -52,7 +50,6 @@ impl Default for SetupWizard {
             theme_mode: "dark".to_owned(),
             color_scheme: default_palette,
             use_wallpaper_colors: false,
-            telemetry_enabled: false,
             file_dialog: FileDialog::default(),
         }
     }
@@ -151,10 +148,6 @@ impl SetupWizard {
             "wallpaper-colors" => {
                 self.use_wallpaper_colors = !self.use_wallpaper_colors;
                 SetupWizardAction::WallpaperColorsToggled(self.use_wallpaper_colors)
-            }
-            "telemetry" => {
-                self.telemetry_enabled = !self.telemetry_enabled;
-                SetupWizardAction::TelemetryToggled(self.telemetry_enabled)
             }
             "apply" => {
                 while !self.completed {

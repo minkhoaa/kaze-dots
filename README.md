@@ -155,6 +155,7 @@ docs/specs/              Architecture, layout presets, theming, CLI/keybinds, an
 - `kaze-display` — multi-monitor layout picker, HDMI presentation, and Virtual Share 1080p (Meet/Discord)
 - `kaze-record` — full/region screen, audio & GIF recording (`wf-recorder` + `ffmpeg`, `kaze-shell dmenu`)
 - `kaze-mirror` — Arch/CachyOS HTTPS mirror ranker & `ParallelDownloads` benchmark (`--tui-window`, `--apply`, `--rollback`)
+- `kaze-vm` — lightweight QEMU/KVM fast VM provisioner & manager (`up`, `ssh-window`, `up-window`, `--menu`, `kaze-shell` VM Hub + `/vm` launcher)
 - `kaze-project` — `zoxide`/`fd` project switcher (Foot shell or Neovim + terminal split)
 - `kaze-keys` — searchable Hyprland shortcut list (`kaze-shell dmenu`)
 - `kaze-tui` — toggle floating `btop` window
@@ -182,6 +183,7 @@ Press `Super + /` anytime to search all bindings (`kaze-keys`).
 | `Ctrl + Shift` / `Ctrl + Space` | Toggle the configured input method (Fcitx5, `full` profile) |
 | `Ctrl + Shift + Esc` | Floating `btop` |
 | `Ctrl + Alt + M` | Mirror Optimizer TUI (`kaze-mirror --tui-window`) |
+| `Super + Alt + V` / `Super + Shift + V` | Virtual Machines Hub (`kaze-shell`) / Quick VM menu (`kaze-vm --menu`) |
 | `Print` / `Super + Shift + S` / `Super + Shift + Alt + S` | Full / Region / Window screenshot |
 | `Super + Shift + C` | Color picker (`kaze-shell msg color-picker`) |
 | `Ctrl + Alt + R` / `Super + Shift + Alt + R` / `Super + Shift + R` | Full / Region recording / Recording menu (`kaze-record`) |

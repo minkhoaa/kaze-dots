@@ -1118,7 +1118,7 @@ config_struct! {
         sort_by_usage: bool = true,
         ignore_mouse: bool,
         pinned: Vec<String>,
-        fetch_exchange_rates: bool = true,
+        fetch_exchange_rates: bool = false,
         provider_prefix: String = "/".into(),
         auto_paste: ClipboardAutoPasteMode,
         dmenu: DmenuConfig,
@@ -1200,12 +1200,9 @@ config_struct! {
         lang: String,
         time_format: String = "{:%H:%M}".into(),
         date_format: String = "%A, %x".into(),
-        offline_mode: bool,
         #[serde(skip_serializing_if = "String::is_empty")]
         panel_anchor_bar: String,
-        external_ip_enabled: bool,
-        telemetry_enabled: bool,
-        setup_wizard_enabled: bool = true,
+        setup_wizard_enabled: bool = false,
         niri_overview_type_to_launch_enabled: bool,
         umbriel_overview_type_to_launch_enabled: bool,
         umbriel_audio_provider_enabled: bool,
@@ -1563,7 +1560,7 @@ config_struct! {
     TemplatesConfig {
         enable_builtin_templates: bool = true,
         builtin_ids: Vec<String>,
-        enable_community_templates: bool = true,
+        enable_community_templates: bool = false,
         community_ids: Vec<String>,
         #[serde(with = "custom_colors_wire", skip_serializing_if = "Vec::is_empty")]
         custom_colors: Vec<TemplateColorConfig>,

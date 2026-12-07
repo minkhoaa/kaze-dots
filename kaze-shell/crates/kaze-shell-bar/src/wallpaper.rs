@@ -4,7 +4,8 @@ use kaze_config::config_types::{WallpaperConfig, WallpaperFillMode as CfgFillMod
 use kaze_render::core::styles::{ColorF, FillStyle, ImageFitMode, ImageStyle, Mat3, RectStyle};
 use kaze_render::core::Texture;
 use kaze_render::{
-    load_processed_image_async, load_scaled_image_texture, Color, PaintOp, PaintScene, Rect, Scene,
+    load_processed_dynamic_image_async, load_scaled_image_texture, Color, PaintOp, PaintScene,
+    Rect, Scene,
 };
 use kaze_ui::kit_controls::ControlPalette;
 use kaze_ui::kit_layout::{ColorRole as UiRole, Palette};
@@ -317,16 +318,8 @@ fn wallpaper_texture(
         return load_scaled_image_texture(path, size.0, size.1);
     }
     let tag = wallpaper_process_tag(mode, fallback, span);
-    load_processed_image_async(path, tag, size.0, size.1, move |source| {
-        sample_wallpaper_raw(
-            &source.pixels,
-            source.width,
-            source.height,
-            size,
-            mode,
-            fallback,
-            span,
-        )
+    load_processed_dynamic_image_async(path, tag, size.0, size.1, move |image| {
+        sample_wallpaper_dynamic_image(image, size, mode, fallback, span)
     })
 }
 
@@ -440,8 +433,47 @@ pub fn sample_wallpaper_span(
     )
 }
 
+fn sample_wallpaper_dynamic_image(
+    image: &image::DynamicImage,
+    size: (u32, u32),
+    mode: WallpaperFillMode,
+    fallback: Color,
+    span: Option<WallpaperSpanParams>,
+) -> Option<Texture> {
+    match image {
+        image::DynamicImage::ImageRgb8(rgb) => {
+            let (sw, sh) = rgb.dimensions();
+            sample_wallpaper_raw_channels(rgb.as_raw(), 3, sw, sh, size, mode, fallback, span)
+        }
+        image::DynamicImage::ImageRgba8(rgba) => {
+            let (sw, sh) = rgba.dimensions();
+            sample_wallpaper_raw_channels(rgba.as_raw(), 4, sw, sh, size, mode, fallback, span)
+        }
+        _ => {
+            let rgba = image.to_rgba8();
+            let (sw, sh) = rgba.dimensions();
+            sample_wallpaper_raw_channels(rgba.as_raw(), 4, sw, sh, size, mode, fallback, span)
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn sample_wallpaper_raw(
     source: &[u8],
+    sw: u32,
+    sh: u32,
+    size: (u32, u32),
+    mode: WallpaperFillMode,
+    fallback: Color,
+    span: Option<WallpaperSpanParams>,
+) -> Option<Texture> {
+    sample_wallpaper_raw_channels(source, 4, sw, sh, size, mode, fallback, span)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_wallpaper_raw_channels(
+    source: &[u8],
+    channels: usize,
     sw: u32,
     sh: u32,
     (width, height): (u32, u32),
@@ -449,10 +481,12 @@ fn sample_wallpaper_raw(
     fallback: Color,
     span: Option<WallpaperSpanParams>,
 ) -> Option<Texture> {
-    if sw == 0 || sh == 0 || width == 0 || height == 0 {
+    if sw == 0 || sh == 0 || width == 0 || height == 0 || (channels != 3 && channels != 4) {
         return None;
     }
-    let expected_len = (sw as usize).checked_mul(sh as usize)?.checked_mul(4)?;
+    let expected_len = (sw as usize)
+        .checked_mul(sh as usize)?
+        .checked_mul(channels)?;
     if source.len() < expected_len {
         return None;
     }
@@ -511,7 +545,7 @@ fn sample_wallpaper_raw(
         .checked_mul(4)?;
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(len).ok()?;
-    let stride = sw as usize * 4;
+    let stride = sw as usize * channels;
     let fallback = [fallback.r, fallback.g, fallback.b, fallback.a];
     for y in ys {
         for &x in &xs {
@@ -519,23 +553,33 @@ fn sample_wallpaper_raw(
                 pixels.extend_from_slice(&fallback);
                 continue;
             };
-            let a = y.first * stride + x.first * 4;
-            let b = y.first * stride + x.second * 4;
-            let c = y.second * stride + x.first * 4;
-            let d = y.second * stride + x.second * 4;
+            let a = y.first * stride + x.first * channels;
+            let b = y.first * stride + x.second * channels;
+            let c = y.second * stride + x.first * channels;
+            let d = y.second * stride + x.second * channels;
             let weights = [
                 (1.0 - x.fraction) * (1.0 - y.fraction),
                 x.fraction * (1.0 - y.fraction),
                 (1.0 - x.fraction) * y.fraction,
                 x.fraction * y.fraction,
             ];
-            pixels.extend(std::array::from_fn::<_, 4, _>(|ch| {
+            let rgb = std::array::from_fn::<_, 3, _>(|ch| {
                 let value = f64::from(source[a + ch]) * weights[0]
                     + f64::from(source[b + ch]) * weights[1]
                     + f64::from(source[c + ch]) * weights[2]
                     + f64::from(source[d + ch]) * weights[3];
                 value.round() as u8
-            }));
+            });
+            let alpha = if channels == 4 {
+                let value = f64::from(source[a + 3]) * weights[0]
+                    + f64::from(source[b + 3]) * weights[1]
+                    + f64::from(source[c + 3]) * weights[2]
+                    + f64::from(source[d + 3]) * weights[3];
+                value.round() as u8
+            } else {
+                255
+            };
+            pixels.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
         }
     }
     Texture::new(width, height, pixels)
@@ -679,5 +723,34 @@ mod tests {
             parse_solid_color("color:#123456"),
             Some(Color::rgba(0x12, 0x34, 0x56, 0xff))
         );
+    }
+
+    #[test]
+    fn dynamic_rgb8_sampling_matches_rgba_sampling() {
+        let rgb = image::RgbImage::from_fn(24, 18, |x, y| {
+            image::Rgb([
+                ((x * 31 + y * 17) % 256) as u8,
+                ((x * 13 + y * 43) % 256) as u8,
+                ((x * 59 + y * 7) % 256) as u8,
+            ])
+        });
+        let rgba = RgbaImage::from_fn(24, 18, |x, y| {
+            let px = rgb.get_pixel(x, y).0;
+            image::Rgba([px[0], px[1], px[2], 255])
+        });
+        let dyn_img = image::DynamicImage::ImageRgb8(rgb);
+        let from_dyn = sample_wallpaper_dynamic_image(
+            &dyn_img,
+            (16, 12),
+            WallpaperFillMode::Fill,
+            Color::BLACK,
+            None,
+        )
+        .expect("dynamic rgb8");
+        let from_rgba =
+            sample_wallpaper(&rgba, (16, 12), WallpaperFillMode::Fill, Color::BLACK).expect("rgba");
+        assert_eq!(from_dyn.width, from_rgba.width);
+        assert_eq!(from_dyn.height, from_rgba.height);
+        assert_eq!(*from_dyn.pixels, *from_rgba.pixels);
     }
 }

@@ -116,6 +116,8 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
         assert_eq(by_chord["SUPER + SHIFT + I"].cmd, "kaze-style --menu")
         assert_eq(by_chord["SUPER + O"].cmd, "kaze-project")
         assert_eq(by_chord["SUPER + SHIFT + O"].cmd, "kaze-project --split")
+        assert_eq(by_chord["SUPER + ALT + V"].cmd, "kaze-shell msg panel-toggle vm")
+        assert_eq(by_chord["SUPER + SHIFT + V"].cmd, "kaze-vm --menu")
         assert_eq(by_chord["SUPER + slash"].cmd, "kaze-shell msg panel-toggle keybinds")
         assert_eq(by_chord["SUPER + ALT + P"].cmd, "kaze-display toggle-window-share")
         assert_eq(by_chord["CTRL + SUPER + P"].cmd, "kaze-display toggle-control")

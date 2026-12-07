@@ -36,7 +36,6 @@ pub mod rfkill_helper;
 pub mod screen_time_service;
 pub mod sysmon_threshold_profile;
 pub mod system_monitor_service;
-pub mod telemetry_service;
 pub mod terminal_launch;
 pub mod v4l2_camera;
 pub mod weather_poll_source;

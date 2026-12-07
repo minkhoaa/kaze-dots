@@ -76,3 +76,68 @@ fn dmenu_tokens_are_substituted_once_and_plugin_results_reject_stale_generations
     assert_eq!(plugin.query("b").len(), 1);
     Ok(())
 }
+
+#[test]
+fn dmenu_ipc_newer_client_supersedes_active_choosing_session() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("supersede.sock");
+    let mut listener = DmenuIpc::bind(&path)?;
+
+    let path_a = path.clone();
+    let client_a = thread::spawn(move || -> io::Result<bool> {
+        let mut out = Vec::new();
+        dmenu_cli::run(&path_a, "Display >", "one\n".as_bytes(), &mut out)
+    });
+
+    let mut req_a = None;
+    for _ in 0..20 {
+        let mut fds = Vec::new();
+        let start = listener.add_poll_fds(&mut fds);
+        assert!(unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) } >= 0);
+        listener.dispatch(&fds, start);
+        if let Some(req) = listener.take_requests().pop() {
+            req_a = Some(req);
+            break;
+        }
+    }
+    let req_a = req_a.ok_or("client A request missing")?;
+    assert_eq!(req_a.prompt, "Display >");
+
+    let path_b = path.clone();
+    let client_b = thread::spawn(move || -> io::Result<(bool, Vec<u8>)> {
+        let mut out = Vec::new();
+        let ok = dmenu_cli::run(&path_b, "Mirror >", "Focus\nScan\n".as_bytes(), &mut out)?;
+        Ok((ok, out))
+    });
+
+    let mut req_b = None;
+    for _ in 0..20 {
+        let mut fds = Vec::new();
+        let start = listener.add_poll_fds(&mut fds);
+        assert!(unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) } >= 0);
+        listener.dispatch(&fds, start);
+        if let Some(req) = listener.take_requests().pop() {
+            req_b = Some(req);
+            break;
+        }
+    }
+    let req_b = req_b.ok_or("client B request missing")?;
+    assert_eq!(req_b.prompt, "Mirror >");
+    assert!(!client_a.join().map_err(|_| "client A panicked")??);
+
+    assert!(listener.complete(req_b.token, Some("Scan")));
+    for _ in 0..20 {
+        let mut fds = Vec::new();
+        let start = listener.add_poll_fds(&mut fds);
+        assert!(unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) } >= 0);
+        listener.dispatch(&fds, start);
+        if client_b.is_finished() {
+            break;
+        }
+    }
+    drop(listener);
+    let (ok_b, out_b) = client_b.join().map_err(|_| "client B panicked")??;
+    assert!(ok_b);
+    assert_eq!(out_b, b"Scan\n");
+    Ok(())
+}
