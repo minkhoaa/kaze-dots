@@ -99,8 +99,7 @@ impl ShellGuiState {
             )),
             PanelId::Custom(name) if name == "wallpaper" => {
                 let rows = self
-                    .wallpaper_panel
-                    .filtered_indices()
+                    .wallpaper_filtered_indices()
                     .len()
                     .div_ceil(5)
                     .saturating_sub(1) as f32;
@@ -130,7 +129,12 @@ impl ShellGuiState {
         }
     }
 
-    fn apply_scrollbar_offset(&mut self, base_id: &str, viewport_x: f32, next_offset: f32) -> bool {
+    pub(super) fn apply_scrollbar_offset(
+        &mut self,
+        base_id: &str,
+        viewport_x: f32,
+        next_offset: f32,
+    ) -> bool {
         let next = next_offset.max(0.0);
         match self.panel_manager.active().cloned() {
             Some(PanelId::Launcher) => {
@@ -222,8 +226,7 @@ impl ShellGuiState {
             }
             Some(PanelId::Custom(name)) if name == "wallpaper" => {
                 let rows = self
-                    .wallpaper_panel
-                    .filtered_indices()
+                    .wallpaper_filtered_indices()
                     .len()
                     .div_ceil(5)
                     .saturating_sub(1);

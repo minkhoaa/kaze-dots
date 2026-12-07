@@ -164,11 +164,7 @@ impl ShellGuiState {
                 let should_close = target.is_empty()
                     || self.panel_manager.active() == Some(&parse_panel_id(target));
                 if should_close {
-                    self.panel_manager.close();
-                    if self.dmenu_active {
-                        self.dmenu_finished = Some(None);
-                    }
-                    self.mark_panel_dirty();
+                    self.close_active_panel_with_cleanup();
                 }
             }
             "panel-open" => {

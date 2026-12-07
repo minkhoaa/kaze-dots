@@ -133,10 +133,12 @@ use kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind;
 
 mod actions;
 mod bar_dock;
+mod bar_dock_input;
 mod capture;
 mod hubs;
 mod input;
 mod panel_actions;
+mod panel_escape;
 mod render;
 mod system_helpers;
 #[cfg(test)]

@@ -3923,3 +3923,130 @@ fn actions_mark_exact_bar_dock_and_panel_dirty_flags() {
     assert!(state.panel_manager.active().is_none());
     assert!(state.dirty_surfaces.contains("kaze-panel"));
 }
+
+#[test]
+fn panel_close_cleanup_cancels_dbus_prompts_countdowns_annotations_and_dialogs() {
+    use kaze_capture::annotation_document::AnnotationRect;
+    use kaze_capture::annotation_overlay::{AnnotationMode, AnnotationOverlay};
+
+    let seed_dirty_state = |state: &mut ShellGuiState| {
+        state.panel_manager.open(PanelId::ControlCenter);
+        state.cc_network_prompt = Some(CcNetworkPrompt {
+            id: "net-cleanup".to_owned(),
+            title: "Corp".to_owned(),
+            subtitle: String::new(),
+            ap_path: None,
+            is_enterprise: false,
+            username: TextInput::new(""),
+            password: TextInput::new("pw"),
+            revealed: false,
+            error: String::new(),
+            focus_identity: false,
+        });
+        state.cc_bluetooth_pairing = Some(CcBluetoothPairing {
+            id: "bt-cleanup".to_owned(),
+            device_name: "Buds".to_owned(),
+            kind: 1,
+            pin: "654321".to_owned(),
+            input: TextInput::new(""),
+        });
+        state.session_countdown = Some((0, Instant::now(), 5.0));
+        state.session_menu.pending_confirm = Some(SessionAction::Reboot);
+        state.polkit_cookie = Some("cookie-cleanup".to_owned());
+        state.setup_file_dialog_open = true;
+        state.annotation_overlay = Some(AnnotationOverlay::new(
+            AnnotationMode::Frozen,
+            (16.0, 16.0),
+            None,
+            AnnotationRect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 16.0,
+            },
+        ));
+        state.pending_media_net.clear();
+    };
+
+    let assert_cleaned = |state: &ShellGuiState| {
+        assert!(state.panel_manager.active().is_none());
+        assert!(state.cc_network_prompt.is_none());
+        assert!(state.cc_bluetooth_pairing.is_none());
+        assert!(state.session_countdown.is_none());
+        assert!(!state.session_menu.confirming());
+        assert!(state.polkit_cookie.is_none());
+        assert!(!state.setup_file_dialog_open);
+        assert!(state.annotation_overlay.is_none());
+        assert!(state.pending_media_net.iter().any(|c| matches!(
+            c,
+            LiveMediaNetCommand::RespondNetworkSecret { id, password: None, .. } if id == "net-cleanup"
+        )));
+        assert!(state.pending_media_net.iter().any(|c| matches!(
+            c,
+            LiveMediaNetCommand::RespondBluetoothPairing { id, accepted: false, .. } if id == "bt-cleanup"
+        )));
+        assert!(state.pending_media_net.iter().any(|c| matches!(
+            c,
+            LiveMediaNetCommand::CancelPolkit { cookie } if cookie == "cookie-cleanup"
+        )));
+    };
+
+    let mut state = ShellGuiState::new();
+    seed_dirty_state(&mut state);
+    assert!(state.handle_input(
+        "kaze-panel-shield",
+        InputEvent::Press {
+            position: Point { x: 10.0, y: 10.0 },
+            button: 1,
+        },
+    ));
+    assert_cleaned(&state);
+
+    seed_dirty_state(&mut state);
+    assert!(state.handle_action("panel-close").is_ok());
+    assert_cleaned(&state);
+}
+
+#[test]
+fn wallpaper_scrollbar_clamps_to_favorites_only_visible_indices() {
+    let mut state = ShellGuiState::new();
+    state
+        .panel_manager
+        .open(PanelId::Custom("wallpaper".to_owned()));
+    state.wallpaper_panel.items = (0..16)
+        .map(|i| kaze_shell_panels::wallpaper_panel::WallpaperEntry {
+            path: format!("/tmp/kaze-wp-scroll/{i}.png"),
+            name: format!("{i}.png"),
+            active: i == 0,
+        })
+        .collect();
+    state.wallpaper_favorites = [
+        "/tmp/kaze-wp-scroll/0.png".to_owned(),
+        "/tmp/kaze-wp-scroll/1.png".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+
+    let track = Rect {
+        x: 800.0,
+        y: 80.0,
+        width: 8.0,
+        height: 400.0,
+    };
+
+    state.wallpaper_favorites_only = false;
+    let (_, extent_all, _) = state
+        .scrollbar_params_for("scrollbar", track)
+        .expect("wallpaper scrollbar all");
+    assert!((extent_all - (400.0 + 3.0 * 120.0)).abs() < 0.5);
+    assert!(state.apply_scrollbar_offset("scrollbar", 0.0, 360.0));
+    assert_eq!(state.wallpaper_panel.scroll_offset, 3);
+
+    state.wallpaper_favorites_only = true;
+    let (_, extent_fav, _) = state
+        .scrollbar_params_for("scrollbar", track)
+        .expect("wallpaper scrollbar favorites");
+    assert!((extent_fav - 400.0).abs() < 0.5);
+    assert!(state.apply_scrollbar_offset("scrollbar", 0.0, 360.0));
+    assert_eq!(state.wallpaper_panel.scroll_offset, 0);
+}
