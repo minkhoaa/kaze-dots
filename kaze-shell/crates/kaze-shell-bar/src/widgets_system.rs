@@ -81,10 +81,17 @@ pub fn format_unix_strftime(format: &str, unix_seconds: i64) -> String {
                 match spec {
                     'H' => out.push_str(&format!("{hour24:02}")),
                     'I' => out.push_str(&format!("{hour12:02}")),
+                    'k' => out.push_str(&format!("{hour24:2}")),
+                    'l' => out.push_str(&format!("{hour12:2}")),
                     'M' => out.push_str(&format!("{minute:02}")),
                     'S' => out.push_str(&format!("{second:02}")),
+                    'R' => out.push_str(&format!("{hour24:02}:{minute:02}")),
+                    'T' => out.push_str(&format!("{hour24:02}:{minute:02}:{second:02}")),
+                    'F' => out.push_str(&format!("{year:04}-{month:02}-{day:02}")),
                     'p' => out.push_str(ampm),
+                    'P' => out.push_str(if hour24 < 12 { "am" } else { "pm" }),
                     'Y' => out.push_str(&format!("{year:04}")),
+                    'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
                     'm' => out.push_str(&format!("{month:02}")),
                     'd' => out.push_str(&format!("{day:02}")),
                     'e' => out.push_str(&format!("{day:2}")),
@@ -93,18 +100,37 @@ pub fn format_unix_strftime(format: &str, unix_seconds: i64) -> String {
                     'b' => out.push_str(months_short[(month as usize).saturating_sub(1).min(11)]),
                     'B' => out.push_str(months_long[(month as usize).saturating_sub(1).min(11)]),
                     'n' => out.push('\n'),
+                    't' => out.push('\t'),
                     '%' => out.push('%'),
                     other => {
                         out.push('%');
                         out.push(other);
                     }
                 }
+            } else {
+                out.push('%');
             }
         } else {
             out.push(ch);
         }
     }
     out
+}
+
+fn format_net_rate_pair(rx_kbps: f32, tx_kbps: f32) -> String {
+    let rx = rx_kbps.max(0.0);
+    let tx = tx_kbps.max(0.0);
+    if rx < 1024.0 && tx < 1024.0 {
+        return format!("{rx:.0}/{tx:.0} KB/s");
+    }
+    let fmt_one = |kbps: f32| {
+        if kbps >= 1024.0 {
+            format!("{:.1} MB/s", kbps / 1024.0)
+        } else {
+            format!("{kbps:.0} KB/s")
+        }
+    };
+    format!("{} / {}", fmt_one(rx), fmt_one(tx))
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -228,27 +254,32 @@ impl BarWidget for SystemWidget {
                     };
                     v.wants_second_ticks = self.setting.show_seconds
                         || self.setting.format.contains("%S")
-                        || self.setting.vertical_format.contains("%S");
+                        || self.setting.format.contains("%T")
+                        || self.setting.vertical_format.contains("%S")
+                        || self.setting.vertical_format.contains("%T");
                 }
             }
             "sysmon" => {
-                let (value, icon, measured) = match self.setting.stat.as_str() {
+                let (value, icon, measured, tip_prefix) = match self.setting.stat.as_str() {
                     "ram" | "mem" => (
                         format!("{:.0}%", s.ram_percent),
                         "memory",
                         Some(s.ram_percent),
+                        "RAM",
                     ),
                     "temp" => (
                         s.temp_celsius
                             .map(|x| format!("{x:.0} C"))
                             .unwrap_or_default(),
                         "thermometer",
-                        None,
+                        s.temp_celsius,
+                        "Temp",
                     ),
                     "disk" => (
                         format!("{:.0}%", s.disk_percent),
                         "hard-drive",
                         Some(s.disk_percent),
+                        "Disk",
                     ),
                     "gpu" => (
                         s.gpu_percent
@@ -256,13 +287,20 @@ impl BarWidget for SystemWidget {
                             .unwrap_or_default(),
                         "cpu",
                         s.gpu_percent,
+                        "GPU",
                     ),
                     "net" => (
-                        format!("{:.0}/{:.0} KB/s", s.net_rx_kbps, s.net_tx_kbps),
+                        format_net_rate_pair(s.net_rx_kbps, s.net_tx_kbps),
                         "wifi-high",
                         None,
+                        "Net",
                     ),
-                    _ => (format!("{:.0}%", s.cpu_percent), "cpu", Some(s.cpu_percent)),
+                    _ => (
+                        format!("{:.0}%", s.cpu_percent),
+                        "cpu",
+                        Some(s.cpu_percent),
+                        "CPU",
+                    ),
                 };
                 if let Some(amount) = measured {
                     if amount >= self.setting.critical as f32 {
@@ -272,9 +310,13 @@ impl BarWidget for SystemWidget {
                         v.accent_override = Some(ColorSpec::Role(ColorRole::Tertiary));
                     }
                 }
+                v.tooltip = if value.is_empty() {
+                    tip_prefix.to_owned()
+                } else {
+                    format!("{tip_prefix} {value}")
+                };
                 v.icon = Some(icon.into());
                 v.label = Some(self.options.custom_label.clone().unwrap_or(value));
-                v.tooltip = self.setting.stat.clone();
             }
             "volume" => {
                 let input = self.setting.device == "input";
@@ -301,8 +343,19 @@ impl BarWidget for SystemWidget {
                     }
                     .into(),
                 );
+                if !muted && !input && pct > 100 {
+                    v.accent_override = Some(ColorSpec::Role(ColorRole::Error));
+                }
                 v.label = self.setting.show_percentage.then(|| format!("{pct}%"));
-                v.tooltip = format!("{} {}%", if input { "Input" } else { "Output" }, pct);
+                v.tooltip = if muted {
+                    format!(
+                        "{} {}% (Muted)",
+                        if input { "Input" } else { "Output" },
+                        pct
+                    )
+                } else {
+                    format!("{} {}%", if input { "Input" } else { "Output" }, pct)
+                };
             }
             "brightness" => {
                 if let Some(pct) = s.brightness_percent {
@@ -347,7 +400,11 @@ impl BarWidget for SystemWidget {
                         v.accent_override = Some(ColorSpec::Role(ColorRole::Error));
                     }
                     v.tooltip = if s.battery_time_remaining.is_empty() {
-                        format!("{pct}%")
+                        if charging {
+                            format!("{pct}% (Charging)")
+                        } else {
+                            format!("{pct}%")
+                        }
                     } else {
                         format!("{pct}% - {}", s.battery_time_remaining)
                     };
@@ -423,7 +480,16 @@ impl BarWidget for SystemWidget {
                         s.bluetooth_device_name.clone()
                     });
                 }
-                v.tooltip = format!("{} connected", s.bluetooth_connected_count);
+                v.tooltip = if !s.bluetooth_powered {
+                    "Bluetooth Off".to_owned()
+                } else if s.bluetooth_connected && !s.bluetooth_device_name.is_empty() {
+                    format!(
+                        "{} ({} connected)",
+                        s.bluetooth_device_name, s.bluetooth_connected_count
+                    )
+                } else {
+                    format!("{} connected", s.bluetooth_connected_count)
+                };
             }
             "privacy" => {
                 v.visible = s.privacy_mic || s.privacy_camera || s.privacy_screen;
@@ -750,5 +816,106 @@ mod tests {
         assert!(!widget("keyboard_layout", None).view(&snapshot).visible);
         assert!(!widget("lock_keys", None).view(&snapshot).visible);
         assert!(!widget("privacy", None).view(&snapshot).visible);
+    }
+
+    #[test]
+    fn clock_strftime_extensions_and_t_second_ticks() {
+        let ts = 1_704_100_145;
+        assert_eq!(format_unix_strftime("%F %T", ts), "2024-01-01 09:09:05");
+        assert_eq!(format_unix_strftime("%R %y %P", ts), "09:09 24 am");
+        assert_eq!(format_unix_strftime("%k|%l|%t|%", ts), " 9| 9|\t|%");
+
+        let snap = BarSnapshot {
+            unix_seconds: ts,
+            ..BarSnapshot::default()
+        };
+        let t_view = widget(
+            "clock",
+            Some(&config(&[(
+                "format",
+                WidgetSettingValue::String("%T".into()),
+            )])),
+        )
+        .view(&snap);
+        assert!(t_view.wants_second_ticks);
+        assert_eq!(t_view.label.as_deref(), Some("09:09:05"));
+
+        let r_view = widget(
+            "clock",
+            Some(&config(&[(
+                "format",
+                WidgetSettingValue::String("%R".into()),
+            )])),
+        )
+        .view(&snap);
+        assert!(!r_view.wants_second_ticks);
+        assert_eq!(r_view.label.as_deref(), Some("09:09"));
+    }
+
+    #[test]
+    fn volume_sysmon_battery_and_bluetooth_rich_states() {
+        let mut snap = BarSnapshot {
+            volume_percent: 125,
+            volume_muted: false,
+            net_rx_kbps: 2048.0,
+            net_tx_kbps: 512.0,
+            temp_celsius: Some(92.0),
+            battery_percent: Some(64),
+            battery_charging: true,
+            bluetooth_adapter_present: true,
+            bluetooth_powered: false,
+            ..BarSnapshot::default()
+        };
+
+        let overdrive = widget("volume", None).view(&snap);
+        assert_eq!(
+            overdrive.accent_override,
+            Some(ColorSpec::Role(ColorRole::Error))
+        );
+        assert_eq!(overdrive.tooltip, "Output 125%");
+
+        snap.volume_muted = true;
+        let muted = widget("volume", None).view(&snap);
+        assert_eq!(muted.accent_override, None);
+        assert_eq!(muted.tooltip, "Output 125% (Muted)");
+
+        let net_view = widget(
+            "sysmon",
+            Some(&config(&[(
+                "stat",
+                WidgetSettingValue::String("net".into()),
+            )])),
+        )
+        .view(&snap);
+        assert_eq!(net_view.label.as_deref(), Some("2.0 MB/s / 512 KB/s"));
+        assert_eq!(net_view.tooltip, "Net 2.0 MB/s / 512 KB/s");
+
+        let temp_view = widget(
+            "sysmon",
+            Some(&config(&[(
+                "stat",
+                WidgetSettingValue::String("temp".into()),
+            )])),
+        )
+        .view(&snap);
+        assert!(temp_view.urgent);
+        assert_eq!(
+            temp_view.accent_override,
+            Some(ColorSpec::Role(ColorRole::Error))
+        );
+        assert_eq!(temp_view.tooltip, "Temp 92 C");
+
+        let batt_view = widget("battery", None).view(&snap);
+        assert_eq!(batt_view.tooltip, "64% (Charging)");
+
+        let bt_off = widget("bluetooth", None).view(&snap);
+        assert_eq!(bt_off.tooltip, "Bluetooth Off");
+
+        snap.bluetooth_powered = true;
+        snap.bluetooth_connected = true;
+        snap.bluetooth_connected_count = 1;
+        snap.bluetooth_device_name = "WH-1000XM5".into();
+        let bt_named = widget("bluetooth", None).view(&snap);
+        assert_eq!(bt_named.tooltip, "WH-1000XM5 (1 connected)");
     }
 }
