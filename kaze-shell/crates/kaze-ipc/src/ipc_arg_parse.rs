@@ -9,6 +9,9 @@ pub fn parse_normalized_or_percent_default(token: &str) -> Option<f32> {
 }
 
 pub fn parse_normalized_or_percent(token: &str, max_percent: f32) -> Option<f32> {
+    if !max_percent.is_finite() || max_percent < 0.0 {
+        return None;
+    }
     let (value, is_percent) = match token.strip_suffix('%') {
         Some(stripped) => (stripped, true),
         None => (token, false),
@@ -18,8 +21,11 @@ pub fn parse_normalized_or_percent(token: &str, max_percent: f32) -> Option<f32>
     }
 
     let amount = parse_dot_decimal::<f32>(value)?;
+    if amount.is_sign_negative() {
+        return None;
+    }
     if is_percent || !value.contains('.') {
-        if amount < 0.0 || amount > max_percent {
+        if amount > max_percent {
             return None;
         }
         return Some(amount / 100.0);
@@ -70,12 +76,20 @@ mod tests {
             ["font\u{a0}name", "next", "word"]
         );
         assert_eq!(parse_normalized_or_percent_default(" 25 %"), Some(0.25));
-        for invalid in ["25% ", "25%%", "+25", "10,5", "NaN", "1e-100"] {
+        for invalid in [
+            "25% ", "25%%", "+25", "10,5", "NaN", "inf", "-inf", "infinity", "-0", "-0.0", "-0%",
+            "1e-100",
+        ] {
             assert_eq!(
                 parse_normalized_or_percent_default(invalid),
                 None,
                 "{invalid}"
             );
         }
+        assert_eq!(parse_normalized_or_percent("50%", f32::NAN), None);
+        assert_eq!(parse_normalized_or_percent("50%", f32::INFINITY), None);
+        assert_eq!(parse_normalized_or_percent("50%", -10.0), None);
+        assert_eq!(parse_normalized_or_percent("0.0", 0.0), Some(0.0));
+        assert_eq!(parse_normalized_or_percent("0%", 0.0), Some(0.0));
     }
 }

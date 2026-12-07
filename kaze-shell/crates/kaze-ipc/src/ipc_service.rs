@@ -194,7 +194,9 @@ impl Connection {
             clear_deferred_reply();
             let mut buffer = [0; 4096];
             let reply = loop {
-                let limit = buffer.len().min(MAX_COMMAND_BYTES - command.len());
+                let limit = buffer
+                    .len()
+                    .min((MAX_COMMAND_BYTES + 1).saturating_sub(command.len()));
                 if limit == 0 {
                     break "error: IPC command too large\n".to_owned();
                 }
@@ -215,7 +217,12 @@ impl Connection {
                         clear_deferred_reply();
                         break service.execute_socket(command);
                     }
-                    Ok(count) => command.extend_from_slice(&buffer[..count]),
+                    Ok(count) => {
+                        command.extend_from_slice(&buffer[..count]);
+                        if command.len() > MAX_COMMAND_BYTES {
+                            break "error: IPC command too large\n".to_owned();
+                        }
+                    }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
                     Err(_) => return false,
@@ -693,7 +700,7 @@ mod tests {
         assert_eq!(reply, "legacy\n");
         let mut large = UnixStream::connect(&path)?;
         large.set_read_timeout(Some(Duration::from_secs(1)))?;
-        large.write_all(&vec![b'a'; MAX_COMMAND_BYTES])?;
+        large.write_all(&vec![b'a'; MAX_COMMAND_BYTES + 1])?;
         large.shutdown(Shutdown::Write)?;
         service.dispatch();
         reply.clear();
@@ -912,6 +919,46 @@ mod tests {
         source.dispatch(&fds, 0);
         assert!(!service.has_deferred());
         assert_eq!(service.connections.borrow().len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_exact_max_command_bytes_and_rejects_one_byte_over() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ipc.sock");
+        let mut service = IpcService::new();
+        service.start_at(&path)?;
+        service.bind(
+            find_msg_command("clipboard-copy").expect("schema"),
+            |args| format!("{}\n", args.len()),
+            IpcHandlerOptions::default(),
+        );
+
+        let prefix = b"clipboard-copy ";
+        let arg_len = MAX_COMMAND_BYTES - prefix.len();
+        let mut exact_payload = Vec::with_capacity(MAX_COMMAND_BYTES);
+        exact_payload.extend_from_slice(prefix);
+        exact_payload.resize(MAX_COMMAND_BYTES, b'a');
+
+        let mut exact = UnixStream::connect(&path)?;
+        exact.set_read_timeout(Some(Duration::from_secs(1)))?;
+        exact.write_all(&exact_payload)?;
+        exact.shutdown(Shutdown::Write)?;
+        service.dispatch();
+        let mut reply = String::new();
+        exact.read_to_string(&mut reply)?;
+        assert_eq!(reply, format!("{arg_len}\n"));
+
+        let mut oversized_payload = exact_payload;
+        oversized_payload.push(b'b');
+        let mut oversized = UnixStream::connect(&path)?;
+        oversized.set_read_timeout(Some(Duration::from_secs(1)))?;
+        oversized.write_all(&oversized_payload)?;
+        oversized.shutdown(Shutdown::Write)?;
+        service.dispatch();
+        reply.clear();
+        oversized.read_to_string(&mut reply)?;
+        assert_eq!(reply, "error: IPC command too large\n");
         Ok(())
     }
 }

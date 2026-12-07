@@ -17,8 +17,8 @@ pub use ipc_arg_parse::{
     parse_normalized_or_percent, parse_normalized_or_percent_default, split_words,
 };
 pub use ipc_client::{
-    resolve_socket_path, IpcClient, IpcClientError, CALLER_CWD_SEPARATOR, DEFAULT_IPC_TIMEOUT,
-    HOOK_DEPTH_SEPARATOR,
+    resolve_socket_path, safe_runtime_dir, IpcClient, IpcClientError, CALLER_CWD_SEPARATOR,
+    DEFAULT_IPC_TIMEOUT, HOOK_DEPTH_SEPARATOR, MAX_IPC_RESPONSE_BYTES,
 };
 pub use ipc_invocation_context::IpcInvocationContext;
 pub use ipc_poll_source::IpcPollSource;

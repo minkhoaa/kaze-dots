@@ -12,6 +12,7 @@ use thiserror::Error;
 pub const CALLER_CWD_SEPARATOR: char = '\x1e';
 pub const HOOK_DEPTH_SEPARATOR: char = '\x1f';
 pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MAX_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum IpcClientError {
@@ -52,23 +53,50 @@ pub fn sanitize_wayland_display(display: &str) -> String {
     }
 }
 
-pub fn runtime_dir_or_uid_fallback() -> PathBuf {
+fn ensure_safe_runtime_dir(dir: &Path, uid: u32) -> Option<PathBuf> {
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    if !meta.file_type().is_dir() || meta.uid() != uid {
+        return None;
+    }
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    Some(dir.to_path_buf())
+}
+
+pub fn safe_runtime_dir() -> Option<PathBuf> {
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(runtime);
+        return Some(PathBuf::from(runtime));
     }
     let uid = unsafe { libc::geteuid() };
     let dir = PathBuf::from(format!("/tmp/kaze-runtime-{uid}"));
-    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
-    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-        if meta.file_type().is_dir() && meta.uid() == uid {
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    ensure_safe_runtime_dir(&dir, uid)
+}
+
+pub fn runtime_dir_or_uid_fallback() -> PathBuf {
+    if let Some(dir) = safe_runtime_dir() {
+        return dir;
+    }
+    let uid = unsafe { libc::geteuid() };
+    if let Some(base) = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })
+    {
+        let fallback = base.join(format!("kaze-runtime-{uid}"));
+        if let Some(dir) = ensure_safe_runtime_dir(&fallback, uid) {
+            return dir;
         }
     }
-    dir
+    let pid_fallback = PathBuf::from(format!("/tmp/kaze-runtime-{uid}-{}", std::process::id()));
+    ensure_safe_runtime_dir(&pid_fallback, uid).unwrap_or(pid_fallback)
 }
 
 pub fn resolve_socket_path() -> Option<PathBuf> {
-    let runtime = runtime_dir_or_uid_fallback();
+    let runtime = safe_runtime_dir()?;
     let display = std::env::var_os("WAYLAND_DISPLAY")
         .filter(|v| !v.is_empty())
         .map(|v| sanitize_wayland_display(&v.to_string_lossy()))
@@ -144,6 +172,28 @@ pub fn response_indicates_error(response: &str) -> bool {
         })
 }
 
+fn encode_ipc_payload(command: &str, hook_depth: Option<u32>, cwd: Option<&Path>) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(command.len() + 64);
+    if let Some(depth) = hook_depth {
+        if depth > 0 {
+            payload.extend_from_slice(depth.to_string().as_bytes());
+            payload.push(HOOK_DEPTH_SEPARATOR as u8);
+        }
+    }
+    if let Some(cwd) = cwd {
+        let bytes = cwd.as_os_str().as_bytes();
+        if cwd.is_absolute()
+            && !bytes.contains(&(CALLER_CWD_SEPARATOR as u8))
+            && !bytes.contains(&(HOOK_DEPTH_SEPARATOR as u8))
+        {
+            payload.extend_from_slice(bytes);
+            payload.push(CALLER_CWD_SEPARATOR as u8);
+        }
+    }
+    payload.extend_from_slice(command.as_bytes());
+    payload
+}
+
 pub struct IpcClient;
 
 impl IpcClient {
@@ -180,22 +230,11 @@ impl IpcClient {
         command: &str,
         timeout: Duration,
     ) -> Result<String, IpcClientError> {
-        let mut payload = Vec::with_capacity(command.len() + 64);
-        if let Ok(depth_raw) = std::env::var("KAZE_HOOK_DEPTH") {
-            if let Ok(depth) = depth_raw.trim().parse::<u32>() {
-                if depth > 0 {
-                    payload.extend_from_slice(depth.to_string().as_bytes());
-                    payload.push(HOOK_DEPTH_SEPARATOR as u8);
-                }
-            }
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            if cwd.is_absolute() {
-                payload.extend_from_slice(cwd.as_os_str().as_bytes());
-                payload.push(CALLER_CWD_SEPARATOR as u8);
-            }
-        }
-        payload.extend_from_slice(command.as_bytes());
+        let hook_depth = std::env::var("KAZE_HOOK_DEPTH")
+            .ok()
+            .and_then(|depth_raw| depth_raw.trim().parse::<u32>().ok());
+        let cwd = std::env::current_dir().ok();
+        let payload = encode_ipc_payload(command, hook_depth, cwd.as_deref());
         Self::send_raw(path, &payload, timeout)
     }
 
@@ -239,7 +278,15 @@ impl IpcClient {
                 .map_err(IpcClientError::ReadFailed)?;
             match stream.read(&mut buf) {
                 Ok(0) => break,
-                Ok(count) => response.extend_from_slice(&buf[..count]),
+                Ok(count) => {
+                    if response.len().saturating_add(count) > MAX_IPC_RESPONSE_BYTES {
+                        return Err(IpcClientError::ReadFailed(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "IPC response too large",
+                        )));
+                    }
+                    response.extend_from_slice(&buf[..count]);
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(IpcClientError::ReadFailed(error)),
             }
@@ -328,5 +375,70 @@ mod tests {
         assert_eq!(sanitize_wayland_display("a\\b/c"), "a_b_c");
         assert_eq!(sanitize_wayland_display("///"), "wayland-0");
         assert_eq!(sanitize_wayland_display(""), "wayland-0");
+    }
+
+    #[test]
+    fn rejects_oversized_ipc_response() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ipc.sock");
+        let listener = UnixListener::bind(&path)?;
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| -> io::Result<()> {
+                let (mut peer, _) = listener.accept()?;
+                let mut request = Vec::new();
+                peer.read_to_end(&mut request)?;
+                let chunk = vec![b'x'; 64 * 1024];
+                let mut remaining = MAX_IPC_RESPONSE_BYTES + 1024;
+                while remaining > 0 {
+                    let take = remaining.min(chunk.len());
+                    if peer.write_all(&chunk[..take]).is_err() {
+                        break;
+                    }
+                    remaining -= take;
+                }
+                Ok(())
+            });
+            let result = IpcClient::send_raw(&path, b"ping", DEFAULT_IPC_TIMEOUT);
+            server.join().expect("server")?;
+            assert!(matches!(
+                result,
+                Err(IpcClientError::ReadFailed(error)) if error.kind() == io::ErrorKind::InvalidData
+            ));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn encode_ipc_payload_skips_cwd_with_framing_separators() {
+        let bad_cwd_1e = PathBuf::from("/tmp/dir\x1ename");
+        assert_eq!(encode_ipc_payload("ping", None, Some(&bad_cwd_1e)), b"ping");
+        let bad_cwd_1f = PathBuf::from("/tmp/dir\x1fname");
+        assert_eq!(
+            encode_ipc_payload("ping", Some(2), Some(&bad_cwd_1f)),
+            b"2\x1fping"
+        );
+        let good_cwd = PathBuf::from("/tmp/clean");
+        assert_eq!(
+            encode_ipc_payload("ping", Some(2), Some(&good_cwd)),
+            b"2\x1f/tmp/clean\x1eping"
+        );
+    }
+
+    #[test]
+    fn ensure_safe_runtime_dir_rejects_symlinks_and_files() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let uid = unsafe { libc::geteuid() };
+        let valid = dir.path().join("valid");
+        assert_eq!(ensure_safe_runtime_dir(&valid, uid), Some(valid.clone()));
+        assert_eq!(ensure_safe_runtime_dir(&valid, uid.wrapping_add(1)), None);
+
+        let file = dir.path().join("regular");
+        std::fs::write(&file, b"x")?;
+        assert_eq!(ensure_safe_runtime_dir(&file, uid), None);
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&valid, &link)?;
+        assert_eq!(ensure_safe_runtime_dir(&link, uid), None);
+        Ok(())
     }
 }
