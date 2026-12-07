@@ -280,7 +280,9 @@ pub fn build_cli_action<S: AsRef<str>>(argv: &[S]) -> CliAction {
         let payload = json!({ "summary": summary.as_ref(), "body": body.join(" ") });
         return CliAction::Send(format!("{command} {payload}"));
     }
-    let quote = spec.is_some_and(|spec| !spec.flags.is_empty()) || command == "wallpaper-set";
+    let quote = spec.is_some_and(|spec| {
+        !spec.flags.is_empty() || spec.subcommands.iter().any(|sub| !sub.flags.is_empty())
+    }) || command == "wallpaper-set";
     let mut line = command.to_owned();
     for arg in args {
         let arg = arg.as_ref();

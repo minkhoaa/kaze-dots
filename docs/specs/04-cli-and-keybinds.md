@@ -2,7 +2,7 @@
 
 ## 1. Helper CLIs (`bin/kaze-*`)
 
-All 12 executables in `bin/` (`#!/usr/bin/env lua`, except `kaze-capture` POSIX `sh`) share `lua/kaze/*`, run strictly on demand (`0 MiB` resident background RAM), and follow POSIX exit codes (`0` success, `2` invalid CLI args, non-zero + `stderr` message on runtime errors).
+All 14 executables in `bin/` (`#!/usr/bin/env lua`, except `kaze-capture` POSIX `sh`) share `lua/kaze/*`, run strictly on demand (`0 MiB` resident background RAM), and follow POSIX exit codes (`0` success, `2` invalid CLI args, non-zero + `stderr` message on runtime errors).
 
 ### `kaze-session <start|stop|lock|wake-displays>`
 - `start`: renders `$XDG_RUNTIME_DIR/kaze/session.env` from `hypr_user.load()`, imports only `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`, and `HYPRLAND_INSTANCE_SIGNATURE` to `systemd --user` / D-Bus, and starts `kaze-session.target`.
@@ -46,9 +46,16 @@ All 12 executables in `bin/` (`#!/usr/bin/env lua`, except `kaze-capture` POSIX 
 - Updates `kaze-shell` live status (`display-status recording|idle`, `island-activity record ...` / `island-clear record`, reset cleanly via `ExecStopPost` in `kaze-record.service`).
 - Writes unique `.mp4` / `.gif` files under XDG Videos `Recordings/`, stops cleanly via `SIGINT` with `ffprobe` packet verification, and notifies on completion.
 
-### `kaze-doctor [--offline] [--profile minimal|full] [--diff [--template PATH]]`
+### `kaze-doctor [--offline] [--profile minimal|full] [--diff [--template PATH]] [--resources]`
 - Validates required `PATH` binaries for the active profile (`minimal` vs `full`), deployed XDG symlinks (zero broken links), `kaze-shell config validate`, `kaze-shell doctor --offline`, `kaze-shell plugin list`, `foot --check-config`, `zsh -n` across `~/.zshrc`/`~/.zprofile`/`conf.d/*.zsh`, UTF-8 locale, empty `hyprctl configerrors`, matching `systemd --user` Wayland env, passive `busctl --user --activatable` portal check (never wakes portals), active PipeWire/WirePlumber, singleton daemon counts (`kaze-shell`, `foot`, plus `fcitx5` on `full`), and `0` orphan `noctalia` processes.
 - `--diff`: pure-Lua drift check (`lua/kaze/toml_diff.lua`) comparing `~/.config/kaze-shell/config.toml` against `<repo>/config/kaze-shell/config.toml` to surface newly added upstream sections, keys, and list items without flagging user edits. Normal `kaze-doctor` runs also emit a `[WARN]` hint when drift exists.
+- `--resources`: standalone passive `/proc` snapshot printing `kaze-shell` PSS/threads, session process PSS, active render backend telemetry (`kaze-shell inspect`), and passive portal process scan (zero D-Bus activation).
+
+### `kaze-tune [status|apply|rollback] [--dry-run] [--json]`
+- Hardware-aware sysctl, udev I/O scheduler, and NetworkManager tuner powered by pure-Lua `lua/kaze/tune.lua` with atomic apply and reversible rollback.
+
+### `kaze-vm <up|create|start|ssh|exec|stop|rm|list|images|snapshot|sandbox|doctor|ssh-window|up-window|doctor-window|--menu>`
+- Lightweight QEMU/KVM fast VM provisioner & manager (`lua/kaze/vm.lua`) with multi-distro cloud images (`alpine`, `arch`, `debian`, `ubuntu`, `fedora`, `custom`), repeatable `--forward <host>:<guest>` localhost TCP forwarding, offline qcow2 `snapshot <save|restore|list|rm> <vm> [name] [--json]`, ephemeral `sandbox [distro]` (auto-cleaned on exit unless `--keep`), `kaze-shell` VM Hub (`Super + Alt + V`), and `/vm` launcher integration.
 
 ### `kaze-mirror [--dry-run|--apply] [--fast] [--bench] [--rollback] [--menu|--tui|--tui-window] [--json] [--force]`
 - Pure-Lua + `curl`/`bsdtar`/`pacman` Arch & CachyOS mirror optimizer (`lua/kaze/mirror.lua`, `lua/kaze/mirror_tui.lua`, `0` Python, `0` AUR, `0` background daemons).
@@ -68,9 +75,10 @@ All 12 executables in `bin/` (`#!/usr/bin/env lua`, except `kaze-capture` POSIX 
 | Group | Keybind | Action |
 |---|---|---|
 | **Launchers** | `Super` (tap) / `Super + Space` | Toggle `kaze-shell` app launcher |
-| **Launchers** | `Super + A` / `Super + N` / `Super + I` | Control Center (`kaze-shell msg cc-toggle`) |
-| **Launchers** | `Super + Alt + T` / `Super + Shift + I` | Open Appearance Settings (`kaze-shell msg settings-open appearance`) / Layout menu (`kaze-style --menu`) |
-| **Launchers** | `Super + /` | Search Hyprland shortcuts (`kaze-keys`) |
+| **Launchers** | `Super + A` / `Super + I` | Control Center (`kaze-shell msg cc-toggle`) |
+| **Launchers** | `Super + N` | Notifications panel (`kaze-shell msg panel-toggle notifications`) |
+| **Launchers** | `Super + Alt + T` / `Super + Shift + I` | Visual Style Hub (`kaze-style --hub`) / Layout menu (`kaze-style --menu`) |
+| **Launchers** | `Super + /` | Keybinds panel (`kaze-shell msg panel-toggle keybinds`) |
 | **Launchers** | `Super + Shift + T` / `Super + Alt + L` | Toggle Dark / Light mode / Cycle layout preset (`kaze-shell msg layout-next`) |
 | **Launchers** | `Super + Alt + I` | Toggle Dynamic Island (`kaze-shell msg island-toggle`) |
 | **Launchers** | `Super + Shift + W` | Open native wallpaper picker (`kaze-shell msg launcher-open /wall`) |
@@ -90,10 +98,11 @@ All 12 executables in `bin/` (`#!/usr/bin/env lua`, except `kaze-capture` POSIX 
 | **Apps** | `Super + Return` / `Super + T` | Terminal (`kaze-footclient -N`) |
 | **Apps** | `Super + W` / `Super + C` / `Super + E` | Browser / Editor (`codium`/`code`/`nvim`) / File manager (`thunar`, fallback `yazi`) |
 | **Apps** | `Super + O` / `Super + Shift + O` | Project switcher (`kaze-project`) / Neovim + terminal split |
-| **Tools** | `Super + Alt + W` / `Super + Alt + B` | Network / Bluetooth Control Center tab |
-| **Tools** | `Ctrl + Alt + V` / `Super + Alt + A` | Audio Control Center tab |
+| **Tools** | `Super + Alt + W` | Cycle next wallpaper (`kaze-shell msg wallpaper-next`) |
+| **Tools** | `Super + Alt + B` / `Ctrl + Alt + V` / `Super + Alt + A` | Bluetooth / Audio TUI drawer (`kaze-tui bluetooth` / `kaze-tui audio`) |
 | **Tools** | `Ctrl + Shift + Esc` | Floating `btop` drawer (`kaze-tui sysmon`) |
 | **Tools** | `Ctrl + Alt + M` | Mirror Optimizer TUI (`kaze-mirror --tui-window`) |
+| **Tools** | `Super + Alt + V` / `Super + Shift + V` | Virtual Machines Hub (`kaze-shell msg panel-toggle vm`) / Quick VM menu (`kaze-vm --menu`) |
 | **Capture** | `Print` / `Super + Shift + S` / `Super + Shift + Alt + S` | Full / Region / Window capture (`kaze-shell msg capture ...`) |
 | **Capture** | `Super + Shift + C` | Pick screen color (`kaze-shell msg color-picker`) |
 | **Capture** | `Ctrl + Alt + R` / `Super + Shift + Alt + R` / `Super + Shift + R` | Toggle Full / Region recording / Recording menu (`kaze-record`) |
@@ -101,8 +110,10 @@ All 12 executables in `bin/` (`#!/usr/bin/env lua`, except `kaze-capture` POSIX 
 | **Windows** | `Super + F` / `Super + Alt + F` | Toggle fullscreen / maximize |
 | **Windows** | `Super + Alt + Space` / `Super + P` | Toggle float / pin |
 | **Windows** | `Ctrl + Super + \` / `Ctrl + Super + Alt + \` / `Super + Alt + \` | Center / Normalize (55%×70%) / Pin as PiP |
-| **Windows** | `Super + Tab` / `Alt + Tab` | `kaze-shell` window switcher / Cycle next window |
-| **Windows** | `Super + ,` / `Super + Shift + ,` / `Super + U` / `Ctrl + Alt + Tab` | Toggle / Lock / Ungroup / Cycle window group |
+| **Windows** | `Super + Tab` / `Alt + Tab` (`Shift + Alt + Tab`) | Workspace Overview (`panel-toggle overview`) / Window Switcher (`switcher-open --hold next\|prev`) |
+| **Windows** | `Super + ,` / `Super + Alt + ,` | Kaze Settings (`settings-toggle`) / Reload plugins (`plugin reload all`) |
+| **Windows** | `Super + Ctrl + ,` / `Super + Shift + ,` / `Super + U` / `Ctrl + Alt + Tab` | Toggle / Lock / Ungroup / Cycle window group |
+| **Windows** | `Ctrl + Super + R` | Enter `resize` submap (`H/J/K/L`/Arrows ±5%, `Esc`/`Return` exit; shows `kaze-submap` HUD pill) |
 | **Windows** | `Super + -/=` / `Super + Shift + -/=` / `Super + Alt + Arrows` | Resize active window (±10%) |
 | **Windows** | `Super + Arrows / H J K` · `Super + Shift + Arrows` | Focus / Move window direction |
 | **Windows** | `Super + LMB / Z` · `Super + RMB / X` | Drag / Resize window |

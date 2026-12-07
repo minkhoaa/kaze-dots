@@ -516,21 +516,145 @@ impl BarWidget for ShellWidget {
                 view.tooltip = config
                     .map_or("", |c| c.get_string("tooltip", ""))
                     .to_owned();
-                if self.name == "vm" && snapshot.vm_running_count > 0 {
-                    view.active = true;
-                    view.label = Some(snapshot.vm_running_count.to_string());
-                    view.accent_override = Some(ColorSpec::Role(ColorRole::Primary));
-                    view.tooltip = if snapshot.vm_status_detail.is_empty() {
-                        format!(
-                            "Virtual Machines ({} running) - Left: VM Hub, Right: Quick Menu",
-                            snapshot.vm_running_count
-                        )
+                if self.name == "record" {
+                    let rec_act = snapshot.island_activities.iter().find(|a| a.id == "record");
+                    let recording =
+                        snapshot.display_status_mode == "recording" || rec_act.is_some();
+                    if recording {
+                        view.visible = true;
+                        view.active = true;
+                        view.urgent = true;
+                        view.accent_override = Some(ColorSpec::Role(ColorRole::Error));
+                        let prefix = if rec_act.is_some_and(|a| a.gif) {
+                            "GIF"
+                        } else {
+                            "REC"
+                        };
+                        let custom_lbl = rec_act.map(|a| a.label.as_str()).unwrap_or("");
+                        let text = if let Some(secs) = snapshot.recording_elapsed_secs {
+                            let mins = secs / 60;
+                            let rem = secs % 60;
+                            format!("{prefix} {mins:02}:{rem:02}")
+                        } else if !custom_lbl.is_empty() {
+                            truncate(custom_lbl, 24)
+                        } else {
+                            prefix.to_owned()
+                        };
+                        view.label = Some(text);
+                        view.tooltip = "Recording active (Left: Stop, Right: Menu)".to_owned();
+                    }
+                }
+                if self.name == "present" {
+                    let disp_act = snapshot
+                        .island_activities
+                        .iter()
+                        .find(|a| a.id == "display");
+                    let mode = if !snapshot.display_status_mode.is_empty()
+                        && snapshot.display_status_mode != "idle"
+                        && snapshot.display_status_mode != "recording"
+                    {
+                        snapshot.display_status_mode.as_str()
                     } else {
-                        format!(
-                            "Virtual Machines ({} running: {}) - Left: VM Hub, Right: Quick Menu",
-                            snapshot.vm_running_count, snapshot.vm_status_detail
-                        )
+                        disp_act.map_or("", |a| a.mode.as_str())
                     };
+                    let active = matches!(mode, "present" | "virtual-share" | "virtual-control")
+                        || disp_act.is_some();
+                    if active {
+                        view.visible = true;
+                        view.active = true;
+                        view.accent_override = Some(ColorSpec::Role(ColorRole::Primary));
+                        let custom_lbl = disp_act.map(|a| a.label.as_str()).unwrap_or("");
+                        let detail = if !snapshot.display_status_detail.is_empty() {
+                            snapshot.display_status_detail.as_str()
+                        } else {
+                            disp_act.map_or("", |a| a.detail.as_str())
+                        };
+                        let text = if !custom_lbl.is_empty() {
+                            truncate(custom_lbl, 24)
+                        } else {
+                            let prefix = match mode {
+                                "present" => "Present",
+                                "virtual-share" => "Share",
+                                "virtual-control" => "Control",
+                                _ => "Display",
+                            };
+                            if detail.is_empty() {
+                                prefix.to_owned()
+                            } else {
+                                truncate(&format!("{prefix} {detail}"), 24)
+                            }
+                        };
+                        view.label = Some(text);
+                        view.tooltip = "Display sharing active".to_owned();
+                    }
+                }
+                if self.name == "vm" {
+                    let vm_act = snapshot.island_activities.iter().find(|a| a.id == "vm");
+                    let count = if snapshot.vm_running_count > 0 {
+                        snapshot.vm_running_count
+                    } else {
+                        vm_act.map_or(0, |a| a.count)
+                    };
+                    let detail = if !snapshot.vm_status_detail.is_empty() {
+                        snapshot.vm_status_detail.as_str()
+                    } else {
+                        vm_act.map_or("", |a| a.detail.as_str())
+                    };
+                    if count > 0 {
+                        view.active = true;
+                        view.label = Some(count.to_string());
+                        view.accent_override = Some(ColorSpec::Role(ColorRole::Primary));
+                        view.tooltip = if detail.is_empty() {
+                            format!(
+                                "Virtual Machines ({count} running) - Left: VM Hub, Right: Quick Menu"
+                            )
+                        } else {
+                            format!(
+                                "Virtual Machines ({count} running: {detail}) - Left: VM Hub, Right: Quick Menu"
+                            )
+                        };
+                    }
+                }
+            }
+            "timer" => {
+                if snapshot.timer_active {
+                    view.visible = true;
+                    view.active = true;
+                    view.icon = Some("clock".to_owned());
+                    let mins = snapshot.timer_remaining_secs / 60;
+                    let secs = snapshot.timer_remaining_secs % 60;
+                    let clock_text = format!("{mins:02}:{secs:02}");
+                    let prefix = if snapshot.timer_paused {
+                        "PAUSE"
+                    } else if !snapshot.timer_label.is_empty() {
+                        snapshot.timer_label.as_str()
+                    } else {
+                        "FOCUS"
+                    };
+                    view.label = Some(truncate(&format!("{prefix} {clock_text}"), 24));
+                    view.accent_override = Some(ColorSpec::Role(if snapshot.timer_paused {
+                        ColorRole::Tertiary
+                    } else {
+                        ColorRole::Primary
+                    }));
+                    view.tooltip = format!("Focus timer: {prefix} ({clock_text})");
+                } else {
+                    view.visible = false;
+                }
+            }
+            "live_activity" => {
+                if let Some(act) = snapshot.island_activities.iter().find(|a| {
+                    !matches!(a.id.as_str(), "record" | "display" | "vm" | "timer")
+                        && !a.label.is_empty()
+                }) {
+                    view.visible = true;
+                    view.active = true;
+                    view.icon = Some("bell".to_owned());
+                    view.label = Some(truncate(&act.label, 24));
+                    view.accent_override = Some(ColorSpec::Role(ColorRole::Primary));
+                    view.tooltip = act.detail.clone();
+                } else {
+                    view.visible = false;
                 }
             }
             _ => view.visible = false,
@@ -643,6 +767,8 @@ pub fn build_shell_widget(
             | "spacer"
             | "text"
             | "custom_button"
+            | "timer"
+            | "live_activity"
     )
     .then(|| {
         Box::new(ShellWidget {

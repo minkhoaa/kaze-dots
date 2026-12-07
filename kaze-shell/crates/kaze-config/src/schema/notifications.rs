@@ -1,6 +1,15 @@
 use super::ranges::*;
 use super::{Field, Range};
 
+pub(super) const ISLAND: Field = Field::table(
+    "island",
+    &[
+        Field::bool("enabled"),
+        Field::bool("absorb_osd"),
+        Field::bool("absorb_notify"),
+    ],
+);
+
 pub(super) const OSD: Field = Field::table(
     "osd",
     &[

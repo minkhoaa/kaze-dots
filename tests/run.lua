@@ -155,7 +155,7 @@ test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini val
     assert_true(not kshell_src:find("external_ip_enabled", 1, true), "config.toml must not contain external_ip_enabled")
     assert_contains(kshell_src, '[shell.animation]\nenabled = true\n', "shell animation config present")
     assert_contains(kshell_src, '[theme]\nmode = "dark"\nsource = "builtin"\nbuiltin = "Kanagawa"\n', "default Kanagawa dark theme")
-    assert_contains(kshell_src, 'builtin_ids = [ "hyprland", "foot", "gtk3", "gtk4", "btop" ]\n', "kaze-shell templates enabled")
+    assert_contains(kshell_src, 'builtin_ids = [ "hyprland", "foot", "gtk3", "gtk4", "btop", "zathura", "imv" ]\n', "kaze-shell templates enabled")
     assert_contains(kshell_src, "[weather]\nenabled = false\n", "weather disabled")
     assert_contains(kshell_src, "[dock]\nenabled = false\n", "dock disabled")
     assert_contains(kshell_src, "[bar.default]\nenabled = true\nposition = \"top\"\nthickness = 38\n", "floating top bar default")
@@ -209,6 +209,7 @@ test("native configs: config/kaze-shell/config.toml and config/foot/foot.ini val
     local browser_flags = assert(fs.read_file(repo_dir .. "/config/browsers/chromium-flags.conf"))
     assert_contains(browser_flags, "--enable-features=ParallelDownloading\n", "chromium-flags enables parallel downloading")
     assert_contains(browser_flags, "--enable-quic\n", "chromium-flags enables QUIC/HTTP3")
+    assert_contains(browser_flags, "--ozone-platform-hint=auto\n", "chromium-flags enables Wayland ozone platform hint")
     assert_true(not browser_flags:find("#", 1, true), "chromium-flags must be comment-free for raw-cat wrappers like microsoft-edge-stable")
 
     local gtk_ini = assert(fs.read_file(repo_dir .. "/config/gtk-3.0/settings.ini"))

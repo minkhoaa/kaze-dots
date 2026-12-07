@@ -15,6 +15,7 @@ pub mod live_backends;
 pub mod live_compositor;
 pub mod live_features;
 pub mod live_media_net;
+pub mod live_runtime;
 pub mod live_services;
 pub mod live_session;
 pub mod main_loop;

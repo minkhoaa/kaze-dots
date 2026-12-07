@@ -1,0 +1,13 @@
+id = "kaze-examples/arch-updates"
+name = "Arch Updates"
+version = "0.1.0"
+plugin_api = 60
+author = "kaze-examples"
+license = "MIT"
+icon = "package"
+description = "Click-to-check Arch Linux pending updates bar widget with zero idle polling"
+
+[[widget]]
+id = "updates"
+entry = "main.luau"
+hover_highlight = true

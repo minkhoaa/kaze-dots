@@ -238,13 +238,24 @@ impl PolkitAgent {
         subject: AgentSubject,
         locale: &str,
     ) -> zbus::Result<(Self, mpsc::Receiver<AuthenticationRequest>)> {
-        let connection = builder.build().await?;
+        Self::start_on(builder.build().await?, subject, locale).await
+    }
+
+    pub async fn start_on(
+        connection: Connection,
+        subject: AgentSubject,
+        locale: &str,
+    ) -> zbus::Result<(Self, mpsc::Receiver<AuthenticationRequest>)> {
         let owner: OwnedUniqueName = DBusProxy::new(&connection)
             .await?
             .get_name_owner(NAME.try_into()?)
             .await?;
         let (requests, receiver) = mpsc::channel(4);
         let pending = Pending::default();
+        let _ = connection
+            .object_server()
+            .remove::<Interface, _>(PATH)
+            .await;
         connection
             .object_server()
             .at(
@@ -256,13 +267,29 @@ impl PolkitAgent {
                 },
             )
             .await?;
-        let authority = proxy(&connection, owner.as_str(), AUTHORITY_PATH, AUTHORITY).await?;
-        call::<_, ()>(
+        let authority = match proxy(&connection, owner.as_str(), AUTHORITY_PATH, AUTHORITY).await {
+            Ok(authority) => authority,
+            Err(error) => {
+                let _ = connection
+                    .object_server()
+                    .remove::<Interface, _>(PATH)
+                    .await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = call::<_, ()>(
             &authority,
             "RegisterAuthenticationAgent",
             &(wire_subject(&subject)?, locale, PATH),
         )
-        .await?;
+        .await
+        {
+            let _ = connection
+                .object_server()
+                .remove::<Interface, _>(PATH)
+                .await;
+            return Err(error);
+        }
         Ok((
             Self {
                 connection,
@@ -278,18 +305,29 @@ impl PolkitAgent {
         if let Some((_, cancel)) = self.pending.lock().await.as_ref() {
             cancel.send_replace(true);
         }
-        let authority = proxy(
+        let result = match proxy(
             &self.connection,
             self.owner.as_str(),
             AUTHORITY_PATH,
             AUTHORITY,
         )
-        .await?;
-        call(
-            &authority,
-            "UnregisterAuthenticationAgent",
-            &(wire_subject(&self.subject)?, PATH),
-        )
         .await
+        {
+            Ok(authority) => {
+                call(
+                    &authority,
+                    "UnregisterAuthenticationAgent",
+                    &(wire_subject(&self.subject)?, PATH),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        let _ = self
+            .connection
+            .object_server()
+            .remove::<Interface, _>(PATH)
+            .await;
+        result
     }
 }

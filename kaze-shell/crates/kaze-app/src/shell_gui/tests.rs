@@ -1,0 +1,1039 @@
+use super::*;
+
+#[test]
+fn workspace_switch_keeps_relative_targets() -> Result<(), String> {
+    for target in ["prev", "next"] {
+        let mut state = ShellGuiState::new();
+        state.handle_action(&format!("workspace-switch {target}"))?;
+        assert_eq!(state.pending_workspace_switch.as_deref(), Some(target));
+    }
+    Ok(())
+}
+
+#[test]
+fn panel_close_cancels_active_dmenu() -> Result<(), String> {
+    let mut state = ShellGuiState::new();
+    state.dmenu_active = true;
+    state.handle_action("panel-close")?;
+    assert_eq!(state.dmenu_finished, Some(None));
+    Ok(())
+}
+
+#[test]
+fn power_cycle_queues_requested_direction() -> Result<(), String> {
+    let mut state = ShellGuiState::new();
+    state.handle_action("power-cycle prev")?;
+    assert_eq!(
+        state.pending_power_commands,
+        [LivePowerCommand::CyclePowerProfile(-1)]
+    );
+    Ok(())
+}
+
+#[test]
+fn caffeine_toggle_updates_live_state_and_command() -> Result<(), String> {
+    let mut state = ShellGuiState::new();
+    state.handle_action("caffeine-toggle")?;
+    assert!(state.caffeine_active);
+    assert_eq!(
+        state.pending_power_commands,
+        [LivePowerCommand::SetCaffeine(true)]
+    );
+    Ok(())
+}
+
+#[test]
+fn theme_mode_toggle_updates_config_and_style() -> Result<(), String> {
+    let mut state = ShellGuiState::new();
+    state.dark_mode = false;
+    state.handle_action("theme-mode-toggle")?;
+    assert!(state.dark_mode);
+    assert_eq!(
+        state.settings.config.theme.mode,
+        kaze_config::config_types::ThemeMode::Dark
+    );
+    assert!(state.dirty);
+    Ok(())
+}
+
+#[test]
+fn nightlight_toggle_updates_state() -> Result<(), String> {
+    let mut state = ShellGuiState::new();
+    state.handle_action("nightlight-toggle")?;
+    assert!(state.nightlight_active);
+    Ok(())
+}
+
+#[test]
+fn dropdown_panels_use_on_demand_keyboard_mode() {
+    assert_eq!(
+        panel_keyboard_mode(&PanelId::ControlCenter),
+        KeyboardMode::OnDemand
+    );
+    assert_eq!(
+        panel_keyboard_mode(&PanelId::Calendar),
+        KeyboardMode::OnDemand
+    );
+    assert_eq!(
+        panel_keyboard_mode(&PanelId::Notifications),
+        KeyboardMode::OnDemand
+    );
+    assert_eq!(
+        panel_keyboard_mode(&PanelId::Launcher),
+        KeyboardMode::Exclusive
+    );
+    assert_eq!(
+        panel_keyboard_mode(&PanelId::Clipboard),
+        KeyboardMode::Exclusive
+    );
+    assert_eq!(
+        panel_keyboard_mode(&PanelId::Custom("polkit".to_owned())),
+        KeyboardMode::Exclusive
+    );
+}
+
+#[test]
+fn shield_excludes_bar_strip_and_panel_bleed_uses_input_rect() {
+    let mut state = ShellGuiState::new();
+    state.panel_manager.open(PanelId::ControlCenter);
+    let surfaces = state.render_surface_specs(1920, 1080);
+    let shield = surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel-shield")
+        .map(|(spec, _)| spec)
+        .expect("panel shield");
+    let panel = surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .map(|(spec, _)| spec)
+        .expect("panel");
+    let strip = state.bar_margin_edge + state.bar_height as i32;
+    assert_eq!(shield.input_rect, Some((0, strip, 1920, 1080 - strip)));
+    let (_, bleed_top, _, _) = panel.input_rect.expect("panel body input_rect");
+    assert!(panel.margins.0 + bleed_top >= strip);
+}
+
+#[test]
+fn focus_grab_keyboard_plan_starts_exclusive_and_relaxes() {
+    assert_eq!(
+        resolve_panel_keyboard_mode(&PanelId::ControlCenter, true, false),
+        KeyboardMode::Exclusive
+    );
+    assert_eq!(
+        resolve_panel_keyboard_mode(&PanelId::ControlCenter, true, true),
+        KeyboardMode::OnDemand
+    );
+    assert_eq!(
+        resolve_panel_keyboard_mode(&PanelId::Calendar, true, false),
+        KeyboardMode::Exclusive
+    );
+    assert_eq!(
+        resolve_panel_keyboard_mode(&PanelId::Notifications, true, true),
+        KeyboardMode::OnDemand
+    );
+    assert_eq!(
+        resolve_panel_keyboard_mode(&PanelId::Custom("settings".to_owned()), true, false),
+        KeyboardMode::OnDemand
+    );
+    let mut state = ShellGuiState::new();
+    state.use_focus_grab = true;
+    assert!(state.handle_action("panel-open control-center").is_ok());
+    assert!(state.panel_keyboard_relax_at.is_some());
+    assert!(!state.panel_keyboard_relaxed);
+}
+
+#[test]
+fn wallpaper_span_fill_mode_resolves_across_outputs() {
+    let mut state = ShellGuiState::new();
+    state.wallpaper_panel.fill_mode = "span".to_owned();
+    state.all_output_rects = vec![
+        (
+            "DP-1".to_owned(),
+            OutputRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ),
+        (
+            "DP-2".to_owned(),
+            OutputRect {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ),
+    ];
+    let span = state
+        .wallpaper_span_for(Some("DP-2"), WallpaperFillMode::Span)
+        .expect("span params");
+    assert!((span.total_width - 3840.0).abs() < 1e-3);
+    assert!((span.total_height - 1080.0).abs() < 1e-3);
+    assert!((span.offset_x - 1920.0).abs() < 1e-3);
+}
+
+#[test]
+fn bar_scroll_accumulates_sub_detents_and_resets_on_stop() {
+    let mut state = ShellGuiState::new();
+    let meta = Some(ScrollMeta {
+        source: ScrollSource::Finger,
+        stop: (false, false),
+    });
+    assert!(!state.handle_input_with_meta(
+        "kaze-bar",
+        InputEvent::Scroll {
+            position: Point { x: 400.0, y: 16.0 },
+            dx: 0.0,
+            dy: 0.4,
+        },
+        meta,
+    ));
+    assert!(state
+        .bar_scroll_accum
+        .values()
+        .any(|&v| (v - 0.4).abs() < 0.01));
+    assert!(!state.handle_input_with_meta(
+        "kaze-bar",
+        InputEvent::Scroll {
+            position: Point { x: 400.0, y: 16.0 },
+            dx: 0.0,
+            dy: 0.0,
+        },
+        Some(ScrollMeta {
+            source: ScrollSource::Finger,
+            stop: (false, true),
+        }),
+    ));
+    assert!(state.bar_scroll_accum.is_empty());
+}
+
+#[test]
+fn launcher_proportional_scroll_keeps_selection_unchanged() {
+    let mut state = ShellGuiState::new();
+    state.launcher.set_results(
+        (0..30)
+            .map(|i| LauncherResult {
+                id: format!("app-{i}"),
+                title: format!("App {i}"),
+                ..LauncherResult::default()
+            })
+            .collect(),
+    );
+    state.panel_manager.open(PanelId::Launcher);
+    let _ = state.render_surface_specs(1920, 1080);
+    assert_eq!(state.launcher.selected(), 0);
+    let handled = state.handle_input_with_meta(
+        "kaze-panel",
+        InputEvent::Scroll {
+            position: Point { x: 200.0, y: 200.0 },
+            dx: 0.0,
+            dy: 1.5,
+        },
+        Some(ScrollMeta {
+            source: ScrollSource::Finger,
+            stop: (false, false),
+        }),
+    );
+    assert!(handled);
+    assert!(state.launcher.pixel_scroll > 0.0);
+    assert_eq!(state.launcher.selected(), 0);
+}
+
+#[test]
+fn click_on_release_requires_release_inside_hit_rect() {
+    let mut state = ShellGuiState::new();
+    state.click_on_release = true;
+    state.panel_manager.open(PanelId::ControlCenter);
+    let _ = state.render_surface_specs(1920, 1080);
+    let hit = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "power")
+        .cloned()
+        .expect("power hit");
+    let inside = Point {
+        x: hit.rect.x + hit.rect.width * 0.5,
+        y: hit.rect.y + hit.rect.height * 0.5,
+    };
+    let outside = Point {
+        x: hit.rect.x + hit.rect.width + 80.0,
+        y: hit.rect.y + hit.rect.height + 80.0,
+    };
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: inside,
+            button: 0x110,
+        },
+    ));
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::ControlCenter));
+    let _ = state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: outside,
+            button: 0x110,
+        },
+    );
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::ControlCenter));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: inside,
+            button: 0x110,
+        },
+    ));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: inside,
+            button: 0x110,
+        },
+    ));
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("session".to_owned()))
+    );
+}
+
+#[test]
+fn scrollbar_thumb_drag_updates_panel_scroll_offset() {
+    let mut state = ShellGuiState::new();
+    state.launcher.set_results(
+        (0..60)
+            .map(|i| LauncherResult {
+                id: format!("app-{i}"),
+                title: format!("App {i}"),
+                ..LauncherResult::default()
+            })
+            .collect(),
+    );
+    state.panel_manager.open(PanelId::Launcher);
+    let _ = state.render_surface_specs(1920, 1080);
+    let thumb = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "scrollbar")
+        .cloned()
+        .expect("launcher scrollbar hit");
+    let start = Point {
+        x: thumb.rect.x + thumb.rect.width * 0.5,
+        y: thumb.rect.y + 4.0,
+    };
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: start,
+            button: 0x110,
+        },
+    ));
+    assert!(state.active_scrollbar.is_some());
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Move(Point {
+            x: start.x,
+            y: start.y + 80.0,
+        }),
+    ));
+    assert!(state.launcher.pixel_scroll > 0.0);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: Point {
+                x: start.x,
+                y: start.y + 80.0,
+            },
+            button: 0x110,
+        },
+    ));
+    assert!(state.active_scrollbar.is_none());
+}
+
+#[test]
+fn notifications_key_navigation_scrolls_history() {
+    let mut state = ShellGuiState::new();
+    state.panel_manager.open(PanelId::Notifications);
+    let _ = state.render_surface_specs(1920, 1080);
+    assert_eq!(state.cc_scroll, 0.0);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Down".to_owned(),
+            modifiers: Default::default(),
+        },
+    ));
+    assert!(state.cc_scroll > 0.0);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Home".to_owned(),
+            modifiers: Default::default(),
+        },
+    ));
+    assert_eq!(state.cc_scroll, 0.0);
+}
+
+#[test]
+fn multi_output_toasts_key_hits_and_dismiss_by_primary_output() {
+    let mut state = ShellGuiState::new();
+    state
+        .output_sizes
+        .insert("HEADLESS-1".to_owned(), (1920, 1080));
+    state
+        .output_sizes
+        .insert("HEADLESS-2".to_owned(), (1280, 720));
+    state.focused_output = Some("HEADLESS-1".to_owned());
+    state.push_notification(
+        77,
+        "ReplyGuard".to_owned(),
+        "Guard".to_owned(),
+        "Body".to_owned(),
+    );
+    let surfaces = state.render_surfaces(1920, 1080, false, Some("HEADLESS-1"));
+    assert!(
+        surfaces
+            .iter()
+            .any(|(spec, _)| spec.id == "kaze-toast:HEADLESS-1"),
+        "expected suffixed toast surface id"
+    );
+    assert!(state.toast_hits.contains_key("kaze-toast:HEADLESS-1"));
+    let (nid, close_rect) = state
+        .toast_dismiss
+        .get("kaze-toast:HEADLESS-1")
+        .copied()
+        .expect("toast_dismiss keyed by output");
+    assert_eq!(nid, 77);
+    assert!(state.handle_input(
+        "kaze-toast:HEADLESS-1",
+        InputEvent::Press {
+            position: Point {
+                x: close_rect.x + close_rect.width * 0.5,
+                y: close_rect.y + close_rect.height * 0.5,
+            },
+            button: 1,
+        },
+    ));
+    assert!(state.notifications.items.is_empty());
+}
+
+#[test]
+fn initial_apply_config_in_light_mode_skips_theme_change_hooks() {
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    let mut cfg = kaze_config::config_types::Config::default();
+    cfg.theme.mode = kaze_config::config_types::ThemeMode::Light;
+    state.apply_config(cfg.clone(), None);
+    assert!(!state.dark_mode);
+    assert!(state.pending_hooks.is_empty());
+    cfg.theme.mode = kaze_config::config_types::ThemeMode::Dark;
+    state.apply_config(cfg, None);
+    assert!(state.dark_mode);
+    assert!(state
+        .pending_hooks
+        .iter()
+        .any(|(kind, _)| *kind == kaze_hooks::HookKind::ThemeModeChanged));
+    assert!(state
+        .pending_hooks
+        .iter()
+        .any(|(kind, _)| *kind == kaze_hooks::HookKind::ColorsChanged));
+}
+
+#[test]
+fn dashboard_tab_is_visible_and_event_driven_on_demand() {
+    let mut state = ShellGuiState::new();
+    state.settings.config.system.monitor.enabled = false;
+    state.settings.config.control_center.hidden_tabs = vec![
+        "weather".into(),
+        "calendar".into(),
+        "monitor".into(),
+        "screen-time".into(),
+    ];
+    assert!(!state.needs_system_monitor());
+    let visible = state.control_center_visible_tabs();
+    assert_eq!(visible.first().copied(), Some(ControlCenterTab::Home));
+    assert_eq!(visible.get(1).copied(), Some(ControlCenterTab::System));
+
+    assert!(state.handle_action("panel-open control-center").is_ok());
+    assert_eq!(state.control_center.active_tab, ControlCenterTab::Home);
+    assert!(!state.needs_system_monitor());
+
+    assert!(state
+        .handle_action("panel-open control-center dashboard")
+        .is_ok());
+    assert_eq!(state.control_center.active_tab, ControlCenterTab::System);
+    assert!(state.needs_system_monitor());
+
+    assert!(state.handle_action("panel-close").is_ok());
+    assert!(!state.needs_system_monitor());
+
+    state
+        .settings
+        .config
+        .control_center
+        .hidden_tabs
+        .push("dashboard".into());
+    assert!(!state
+        .control_center_visible_tabs()
+        .contains(&ControlCenterTab::System));
+}
+
+#[test]
+fn proc_stat_and_keybind_list_parsers_handle_edge_cases() {
+    let stat = "1234 (Web Content (1)) S 1 1234 1234 0 -1 4194304 100 0 0 0 250 50 0 0 20 0 4 0 1000 50000000 10240 18446744073709551615";
+    let (name, ticks, rss) = parse_proc_stat_line(stat).expect("valid proc stat");
+    assert_eq!(name, "Web Content (1)");
+    assert_eq!(ticks, 300);
+    assert_eq!(rss, 10240);
+
+    let kb = parse_keybind_list_line("[Launchers]  Super + Alt + T   Open Theme Hub")
+        .expect("valid keybind row");
+    assert_eq!(kb.0, "Launchers");
+    assert_eq!(kb.1, "Super + Alt + T");
+    assert_eq!(kb.2, "Open Theme Hub");
+    assert!(parse_keybind_list_line("invalid row").is_none());
+}
+
+#[test]
+fn capture_tab_theme_hub_and_keybinds_panels_render_and_stay_event_driven() {
+    let mut state = ShellGuiState::new();
+    assert!(state
+        .control_center_visible_tabs()
+        .contains(&ControlCenterTab::Capture));
+    assert!(state
+        .handle_action("panel-open control-center capture")
+        .is_ok());
+    assert_eq!(state.control_center.active_tab, ControlCenterTab::Capture);
+    assert!(!state.needs_system_monitor());
+
+    assert!(state.handle_action("panel-open theme-hub palettes").is_ok());
+    assert_eq!(state.theme_hub_tab, extras::ThemeHubTab::Palettes);
+    assert!(!state.theme_hub_palettes.is_empty());
+    let hub_panel = state
+        .render_parity_panel(&PanelId::Custom("theme-hub".into()), 1920, 1080)
+        .expect("theme-hub panel renders");
+    assert!(hub_panel.hits.iter().any(|h| h.id == "hub-tab:styles"));
+    assert!(hub_panel.hits.iter().any(|h| h.id == "hub-palette:Ayu"));
+    state.theme_hub_scroll = state.theme_hub_max_scroll();
+    let hub_bottom = state
+        .render_parity_panel(&PanelId::Custom("theme-hub".into()), 1920, 1080)
+        .expect("theme-hub bottom renders");
+    assert!(hub_bottom
+        .hits
+        .iter()
+        .any(|h| h.id == "hub-palette:wallpaper"));
+
+    assert!(state.handle_action("panel-open keybinds").is_ok());
+    state.keybinds_items = vec![
+        (
+            "Launchers".to_owned(),
+            "Super + Space".to_owned(),
+            "Toggle app launcher".to_owned(),
+        ),
+        (
+            "System".to_owned(),
+            "Super + L".to_owned(),
+            "Lock screen".to_owned(),
+        ),
+    ];
+    let kb_panel = state
+        .render_parity_panel(&PanelId::Custom("keybinds".into()), 1920, 1080)
+        .expect("keybinds panel renders");
+    assert!(kb_panel.hits.iter().any(|h| h.id == "close"));
+    assert!(kb_panel.hits.iter().any(|h| h.id == "filter"));
+
+    assert!(state.handle_action("panel-close").is_ok());
+    assert!(!state.needs_system_monitor());
+}
+
+#[test]
+fn privacy_namespaces_bar_hide_per_output_relax_clear_and_ui_scroll_invariants() {
+    let mut state = ShellGuiState::new();
+    state.use_focus_grab = true;
+    assert!(state.handle_action("panel-open control-center").is_ok());
+    assert!(state.panel_keyboard_relax_at.is_some());
+    state.close_panel_and_sync();
+    assert!(state.panel_keyboard_relax_at.is_none());
+
+    for (action, expected_ns) in [
+        ("panel-open notifications", "kaze-notify"),
+        ("panel-open clipboard", "kaze-clipboard"),
+        ("panel-open polkit", "kaze-polkit"),
+    ] {
+        assert!(state.handle_action(action).is_ok());
+        let surfaces = state.render_surface_specs(1920, 1080);
+        let panel = surfaces
+            .iter()
+            .find(|(spec, _)| spec.id == "kaze-panel")
+            .map(|(spec, _)| spec)
+            .expect("panel surface");
+        assert_eq!(panel.namespace, expected_ns);
+    }
+    assert!(state.handle_action("panel-close").is_ok());
+
+    assert!(state.handle_action("bar-hide default Virtual-1").is_ok());
+    let hidden = state.render_surfaces(1920, 1080, false, Some("Virtual-1"));
+    assert!(!hidden.iter().any(|(spec, _)| spec.namespace == "kaze-bar"));
+    let other = state.render_surfaces(1920, 1080, false, Some("eDP-1"));
+    assert!(other.iter().any(|(spec, _)| spec.namespace == "kaze-bar"));
+    assert!(state.handle_action("bar-show default Virtual-1").is_ok());
+    let shown = state.render_surfaces(1920, 1080, false, Some("Virtual-1"));
+    assert!(shown.iter().any(|(spec, _)| spec.namespace == "kaze-bar"));
+
+    assert!(state
+        .handle_action("brightness-set intel_backlight 42")
+        .is_ok());
+    assert_eq!(state.brightness_percent, Some(42));
+    assert!(state
+        .handle_action("brightness-set intel_backlight")
+        .is_err());
+
+    let plugin_err = state
+        .handle_action("plugin demo/test:widget all ping")
+        .expect_err("unregistered entry reports no match instead of invalid command");
+    assert!(plugin_err.contains("no plugin entry matched"));
+
+    state.push_notification(7, "App".to_owned(), "Sum".to_owned(), "Body".to_owned());
+    assert_eq!(state.notifications.items.len(), 1);
+    assert_eq!(state.notification_history.len(), 1);
+    assert!(state.handle_action("notifications-clear-active").is_ok());
+    assert!(state.notifications.items.is_empty());
+    assert_eq!(state.notification_history.len(), 1);
+    assert!(state.handle_action("notifications-clear-history").is_ok());
+    assert!(state.notification_history.is_empty());
+
+    state.push_notification(9, "App".to_owned(), "Sum".to_owned(), "Body".to_owned());
+    assert!(state.handle_action("notification-dismiss 9").is_ok());
+    assert!(state.notifications.items.is_empty());
+
+    state.settings.config.accessibility.ui_scale = 1.0;
+    let max_1x = state.theme_hub_max_scroll();
+    state.settings.config.accessibility.ui_scale = 2.0;
+    let max_2x = state.theme_hub_max_scroll();
+    assert!(max_2x > max_1x * 2.0);
+}
+
+#[test]
+fn vm_hub_panel_and_vm_status_ipc_stay_event_driven() {
+    let mut state = ShellGuiState::new();
+    assert!(state.handle_action("vm-status 2 alpine,debian").is_ok());
+    assert_eq!(state.vm_running_count, 2);
+    assert_eq!(state.vm_status_detail, "alpine,debian");
+    let snap = state.build_bar_snapshot();
+    assert_eq!(snap.vm_running_count, 2);
+    assert_eq!(snap.vm_status_detail, "alpine,debian");
+
+    assert!(state.handle_action("vm-status 0").is_ok());
+    assert_eq!(state.vm_running_count, 0);
+    assert!(state.vm_status_detail.is_empty());
+
+    assert!(state.handle_action("panel-open vm").is_ok());
+    assert_eq!(state.vm_hub_tab, extras::VmHubTab::Instances);
+    assert!(!state.needs_system_monitor());
+    let inst_panel = state
+        .render_parity_panel(&PanelId::Custom("vm".into()), 1920, 1080)
+        .expect("vm hub instances renders");
+    assert!(inst_panel.hits.iter().any(|h| h.id == "vm-tab:create"));
+    assert!(inst_panel.hits.iter().any(|h| h.id == "vm-doctor"));
+
+    assert!(state.handle_action("panel-open vm create").is_ok());
+    assert_eq!(state.vm_hub_tab, extras::VmHubTab::Create);
+    let create_panel = state
+        .render_parity_panel(&PanelId::Custom("vm".into()), 1920, 1080)
+        .expect("vm hub create renders");
+    assert!(create_panel.hits.iter().any(|h| h.id == "vm-launch:alpine"));
+    assert!(create_panel.hits.iter().any(|h| h.id == "vm-preset:dev"));
+
+    assert!(state.handle_action("panel-close").is_ok());
+    let mut features = crate::live_features::LiveFeatures::new_headless();
+    let vm_results = features.search_providers("/vm", &[], &[], &[]);
+    assert!(vm_results.iter().any(|r| r.id == "vm:hub"));
+    assert!(vm_results.iter().any(|r| r.id == "vm:new:alpine"));
+    assert!(state.parity_control_action("sys-tool:vm").is_none());
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("vm".into()))
+    );
+    assert!(state.handle_action("panel-close").is_ok());
+    assert!(is_valid_vm_name("alpine-1"));
+    assert!(!is_valid_vm_name("-bad"));
+    assert!(!is_valid_vm_name("BAD"));
+}
+
+#[test]
+fn settings_redesign_context_subviews_escape_and_plugin_toggle() {
+    assert_eq!(resolve_settings_context("appearance"), Some((0, 0)));
+    assert_eq!(resolve_settings_context("motion"), Some((0, 2)));
+    assert_eq!(resolve_settings_context("accessibility"), Some((0, 4)));
+    assert_eq!(
+        resolve_settings_context("bar"),
+        Some((parity_session::SETTINGS_BAR_TAB, 0))
+    );
+    assert_eq!(
+        resolve_settings_context("plugins:demo"),
+        Some((parity_session::SETTINGS_PLUGINS_TAB, 0))
+    );
+
+    let mut state = ShellGuiState::new();
+    assert!(state.handle_action("settings-open").is_ok());
+
+    for (action_id, expected_subview) in [
+        ("action:palette-inspector", 1u8),
+        ("action:hooks", 2u8),
+        ("action:plugins", 3u8),
+    ] {
+        let hit = HitRegion {
+            id: action_id.to_owned(),
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 34.0,
+            },
+        };
+        assert!(state.parity_settings_press(hit, Point { x: 10.0, y: 10.0 }));
+        assert_eq!(state.settings_subview, expected_subview);
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::KeyPress {
+                key: "Escape".into(),
+                modifiers: kaze_ui::input::Modifiers::default(),
+            },
+        ));
+        assert_eq!(state.settings_subview, 0);
+        assert_eq!(
+            state.panel_manager.active(),
+            Some(&PanelId::Custom("settings".into()))
+        );
+    }
+
+    state.settings.config.plugins.enabled = vec!["local-demo".to_owned()];
+    let toggle_hit = HitRegion {
+        id: "plugin:local-demo:toggle".to_owned(),
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 40.0,
+            height: 24.0,
+        },
+    };
+    assert!(state.parity_settings_press(toggle_hit, Point { x: 10.0, y: 10.0 }));
+    assert!(state.settings.config.plugins.enabled.is_empty());
+    assert!(state.pending_config_reload);
+    assert!(state
+        .pending_settings_patches
+        .iter()
+        .any(|p| p.path == "plugins.enabled"));
+}
+
+#[test]
+fn left_bar_exec_dmenu_and_theme_hub_anchor_to_clicked_widget() {
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 1920;
+    state.monitor_h = 1080;
+    state.bar_height = 42;
+    state.bar_margin_edge = 0;
+    state.bar_margin_ends = 0;
+    state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+        position: "left".to_owned(),
+        thickness: 42,
+        ..kaze_config::config_types::BarConfig::default()
+    }];
+
+    let bar_cfg = state.settings.config.bars[0].clone();
+    let clicked_rect = Rect {
+        x: 0.0,
+        y: 826.0,
+        width: 42.0,
+        height: 28.0,
+    };
+    state.apply_bar_event_for(
+        &bar_cfg,
+        None,
+        BarEvent::WidgetAction {
+            widget_name: "display".to_owned(),
+            action: WidgetAction::Exec("true".to_owned()),
+            anchor_x: 21.0,
+            anchor_y: 840.0,
+        },
+        Some(clicked_rect),
+    );
+
+    let anchor = state.fresh_bar_exec_anchor().expect("exec bar anchor");
+    assert!((anchor.1 - 840.0).abs() < 0.5);
+
+    state.dmenu_active = true;
+    let dmenu_ctx = PanelContext {
+        anchor_x: Some(anchor.0),
+        anchor_y: Some(anchor.1),
+        ..PanelContext::default()
+    };
+    state.open_panel_with_context_and_sync(PanelId::Launcher, dmenu_ctx);
+
+    let surfaces = state.render_surface_specs(1920, 1080);
+    let dmenu_panel = surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .map(|(spec, _)| spec)
+        .expect("dmenu panel");
+    assert_eq!(dmenu_panel.anchor, Anchor::TOP | Anchor::LEFT);
+    assert!(dmenu_panel.margins.0 > 400);
+
+    state.dmenu_active = false;
+    assert!(state.handle_action("panel-toggle theme-hub").is_ok());
+    let theme_surfaces = state.render_surface_specs(1920, 1080);
+    let theme_panel = theme_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .map(|(spec, _)| spec)
+        .expect("theme-hub panel");
+    assert_eq!(theme_panel.anchor, Anchor::TOP | Anchor::LEFT);
+    assert!(theme_panel.margins.0 > 300);
+}
+
+#[test]
+fn right_and_bottom_bar_clicks_anchor_panels_against_bar_edge() {
+    let mut right_state = ShellGuiState::new();
+    right_state.monitor_w = 1920;
+    right_state.monitor_h = 1080;
+    right_state.bar_height = 42;
+    right_state.bar_margin_edge = 0;
+    right_state.bar_margin_ends = 0;
+    right_state
+        .settings
+        .config
+        .shell
+        .panel
+        .open_near_click_launcher = true;
+    right_state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+        position: "right".to_owned(),
+        thickness: 42,
+        ..kaze_config::config_types::BarConfig::default()
+    }];
+    let right_cfg = right_state.settings.config.bars[0].clone();
+    right_state.apply_bar_event_for(
+        &right_cfg,
+        None,
+        BarEvent::WidgetAction {
+            widget_name: "launcher".to_owned(),
+            action: WidgetAction::Ipc {
+                verb: "panel-toggle".to_owned(),
+                args: "launcher".to_owned(),
+            },
+            anchor_x: 21.0,
+            anchor_y: 860.0,
+        },
+        Some(Rect {
+            x: 0.0,
+            y: 846.0,
+            width: 42.0,
+            height: 28.0,
+        }),
+    );
+    let right_surfaces = right_state.render_surface_specs(1920, 1080);
+    let right_panel = right_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .map(|(spec, _)| spec)
+        .expect("right bar panel");
+    assert_eq!(right_panel.anchor, Anchor::TOP | Anchor::RIGHT);
+    assert!(right_panel.margins.0 > 350);
+
+    let mut bottom_state = ShellGuiState::new();
+    bottom_state.monitor_w = 1920;
+    bottom_state.monitor_h = 1080;
+    bottom_state.bar_height = 42;
+    bottom_state.bar_margin_edge = 0;
+    bottom_state.bar_margin_ends = 0;
+    bottom_state
+        .settings
+        .config
+        .shell
+        .panel
+        .open_near_click_launcher = true;
+    bottom_state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+        position: "bottom".to_owned(),
+        thickness: 42,
+        ..kaze_config::config_types::BarConfig::default()
+    }];
+    let bottom_cfg = bottom_state.settings.config.bars[0].clone();
+    bottom_state.apply_bar_event_for(
+        &bottom_cfg,
+        None,
+        BarEvent::WidgetAction {
+            widget_name: "launcher".to_owned(),
+            action: WidgetAction::Ipc {
+                verb: "panel-toggle".to_owned(),
+                args: "launcher".to_owned(),
+            },
+            anchor_x: 1520.0,
+            anchor_y: 21.0,
+        },
+        Some(Rect {
+            x: 1506.0,
+            y: 0.0,
+            width: 28.0,
+            height: 42.0,
+        }),
+    );
+    let bottom_surfaces = bottom_state.render_surface_specs(1920, 1080);
+    let bottom_panel = bottom_surfaces
+        .iter()
+        .find(|(spec, _)| spec.id == "kaze-panel")
+        .map(|(spec, _)| spec)
+        .expect("bottom bar panel");
+    assert_eq!(bottom_panel.anchor, Anchor::BOTTOM | Anchor::LEFT);
+    assert!(bottom_panel.margins.3 > 900);
+}
+
+#[test]
+fn left_bar_tray_drawer_anchors_at_clicked_icon_y() {
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 1920;
+    state.monitor_h = 1080;
+    state.bar_height = 42;
+    state.bar_margin_edge = 0;
+    state.bar_margin_ends = 0;
+    state.settings.config.bars = vec![kaze_config::config_types::BarConfig {
+        position: "left".to_owned(),
+        thickness: 42,
+        ..kaze_config::config_types::BarConfig::default()
+    }];
+    state.tray_meta = vec![LiveTrayItem {
+        id: "passive-app".to_owned(),
+        title: "Passive App".to_owned(),
+        icon_name: "application-x-executable".to_owned(),
+        icon_theme_path: String::new(),
+        icon_rgba: None,
+        attention: false,
+        attention_icon_rgba: None,
+        overlay_icon_rgba: None,
+        tooltip: String::new(),
+        has_menu: true,
+        item_is_menu: false,
+    }];
+    state.settings.config.widgets.insert(
+        "tray".to_owned(),
+        kaze_config::config_types::WidgetConfig::default(),
+    );
+
+    let bar_cfg = state.settings.config.bars[0].clone();
+    state.apply_bar_event_for(
+        &bar_cfg,
+        None,
+        BarEvent::TrayActivate("__tray_drawer__".to_owned()),
+        Some(Rect {
+            x: 0.0,
+            y: 766.0,
+            width: 42.0,
+            height: 28.0,
+        }),
+    );
+
+    let active_menu = state.active_tray_menu.as_ref().expect("tray drawer menu");
+    assert_eq!(active_menu.anchor_y, 780);
+    let anchor_rect = active_menu.local_anchor_rect.expect("local anchor rect");
+    assert!((anchor_rect.y - 766.0).abs() < 0.5);
+    assert!((anchor_rect.width - 42.0).abs() < 0.5);
+}
+
+#[test]
+fn bar_exec_dmenu_buttons_retract_on_second_click_and_switch_cleanly() {
+    let mut state = ShellGuiState::new();
+    let bar_cfg = kaze_config::config_types::BarConfig::default();
+
+    for (widget, cmd, prompt) in [
+        ("record", "kaze-record --bar", "Record > "),
+        ("display", "kaze-display --menu", "Display > "),
+        ("mirror", "kaze-mirror --menu", "Mirror > "),
+    ] {
+        state.dmenu_active = true;
+        state.dmenu_finished = None;
+        state.pending_bar_exec_commands.clear();
+        state.active_dmenu_source_command = Some(cmd.to_owned());
+        state.last_bar_exec_command = Some((cmd.to_owned(), Instant::now()));
+        state.last_bar_exec_anchor = Some((21.0, 720.0, Instant::now()));
+        state.launcher.prompt_title = Some(prompt.to_owned());
+        state.open_panel_with_context_and_sync(PanelId::Launcher, PanelContext::default());
+
+        state.apply_bar_widget_action(
+            &bar_cfg,
+            None,
+            widget,
+            WidgetAction::Exec(cmd.to_owned()),
+            (21.0, 720.0),
+            Rect {
+                x: 0.0,
+                y: 706.0,
+                width: 42.0,
+                height: 28.0,
+            },
+        );
+
+        assert_eq!(state.panel_manager.active(), None);
+        assert_eq!(state.dmenu_finished, Some(None));
+        assert!(state.active_dmenu_source_command.is_none());
+        assert!(state.pending_bar_exec_commands.is_empty());
+    }
+
+    state.dmenu_active = true;
+    state.dmenu_finished = None;
+    state.active_dmenu_source_command = Some("kaze-display --menu".to_owned());
+    state.launcher.prompt_title = Some("Display > ".to_owned());
+    state.open_panel_with_context_and_sync(PanelId::Launcher, PanelContext::default());
+    state.apply_bar_widget_action(
+        &bar_cfg,
+        None,
+        "mirror",
+        WidgetAction::Exec("kaze-mirror --menu".to_owned()),
+        (21.0, 620.0),
+        Rect {
+            x: 0.0,
+            y: 606.0,
+            width: 42.0,
+            height: 28.0,
+        },
+    );
+    assert_eq!(state.panel_manager.active(), None);
+    assert_eq!(state.dmenu_finished, Some(None));
+    assert_eq!(
+        state.pending_bar_exec_commands,
+        vec!["kaze-mirror --menu".to_owned()]
+    );
+    assert_eq!(
+        state
+            .fresh_bar_exec_anchor()
+            .map(|(x, y)| (x.round() as i32, y.round() as i32)),
+        Some((21, 620))
+    );
+
+    state.dmenu_active = true;
+    state.dmenu_finished = None;
+    state.pending_bar_exec_commands.clear();
+    state.open_panel_with_context_and_sync(PanelId::Launcher, PanelContext::default());
+    let prev = state.panel_manager.active().cloned();
+    state.panel_manager.open(PanelId::ControlCenter);
+    state.sync_panel_lifecycle(prev.as_ref());
+    assert_eq!(state.dmenu_finished, Some(None));
+
+    state.dmenu_active = false;
+    state.dmenu_finished = None;
+    state.last_bar_exec_command = Some(("kaze-record --bar".to_owned(), Instant::now()));
+    state.suppress_bar_exec_dmenu_until = None;
+    state.apply_bar_widget_action(
+        &bar_cfg,
+        None,
+        "record",
+        WidgetAction::Exec("kaze-record --bar".to_owned()),
+        (21.0, 520.0),
+        Rect {
+            x: 0.0,
+            y: 506.0,
+            width: 42.0,
+            height: 28.0,
+        },
+    );
+    assert!(state
+        .suppress_bar_exec_dmenu_until
+        .is_some_and(|until| until > Instant::now()));
+}

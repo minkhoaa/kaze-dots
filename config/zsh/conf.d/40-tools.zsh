@@ -15,11 +15,19 @@ if (( $+commands[fzf] )); then
     if (( $+commands[bat] )); then
         export FZF_CTRL_T_OPTS="--preview 'bat --color=always --style=numbers --line-range=:200 {}' --preview-window='right,55%,border-left'"
     fi
-    source <(fzf --zsh)
+    if (( $+functions[_kaze_cache_source] )); then
+        _kaze_cache_source fzf fzf fzf --zsh
+    else
+        source <(fzf --zsh)
+    fi
 fi
 
 if (( $+commands[zoxide] )); then
-    eval "$(zoxide init zsh)"
+    if (( $+functions[_kaze_cache_source] )); then
+        _kaze_cache_source zoxide zoxide zoxide init zsh
+    else
+        eval "$(zoxide init zsh)"
+    fi
 fi
 
 if (( $+commands[yazi] )); then

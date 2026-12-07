@@ -259,6 +259,44 @@ function M.validate_name(name)
     return true
 end
 
+function M.validate_snapshot_name(name)
+    if type(name) ~= "string" then
+        return false, "snapshot name must be a string"
+    end
+    if #name < 1 or #name > 63 then
+        return false, "snapshot name length must be between 1 and 63"
+    end
+    if not name:match("^[A-Za-z0-9][A-Za-z0-9._-]*$") then
+        return false, "snapshot name contains invalid characters"
+    end
+    return true
+end
+
+function M.parse_port_forward(spec)
+    if type(spec) ~= "string" then
+        return nil, "port forward must be a string (<host>:<guest>)"
+    end
+    local h_str, g_str = spec:match("^([0-9]+):([0-9]+)$")
+    if not h_str or not g_str then
+        return nil, "invalid port forward: expected <host_port>:<guest_port>"
+    end
+    local host = tonumber(h_str)
+    local guest = tonumber(g_str)
+    if not host or not guest or math.floor(host) ~= host or math.floor(guest) ~= guest then
+        return nil, "invalid port forward numbers"
+    end
+    if host < 1024 or host > 65535 then
+        return nil, "host forward port must be in range 1024..65535"
+    end
+    if guest < 1 or guest > 65535 then
+        return nil, "guest forward port must be in range 1..65535"
+    end
+    return {
+        host = host,
+        guest = guest,
+    }
+end
+
 function M.parse_size_bytes(spec)
     if type(spec) ~= "string" then
         return nil, "disk size must be a string"
@@ -923,8 +961,32 @@ function M.plan_qemu(instance, host_caps, opts)
         end
     end
 
+    local netdev = string.format("user,id=net0,hostfwd=tcp:127.0.0.1:%d-:22", ssh_port)
+    if type(instance.port_forwards) == "table" and #instance.port_forwards > 0 then
+        local seen_host = {}
+        seen_host[ssh_port] = true
+        for i = 1, #instance.port_forwards do
+            local pf = instance.port_forwards[i]
+            if type(pf) ~= "table" then
+                return nil, "port_forwards entries must be tables"
+            end
+            local h = tonumber(pf.host)
+            local g = tonumber(pf.guest)
+            if not h or not g or math.floor(h) ~= h or math.floor(g) ~= g then
+                return nil, "invalid port forward entry"
+            end
+            if h < 1024 or h > 65535 or g < 1 or g > 65535 then
+                return nil, "port forward out of range"
+            end
+            if seen_host[h] then
+                return nil, "duplicate or conflicting host forward port: " .. tostring(h)
+            end
+            seen_host[h] = true
+            netdev = netdev .. string.format(",hostfwd=tcp:127.0.0.1:%d-:%d", h, g)
+        end
+    end
     argv[#argv + 1] = "-netdev"
-    argv[#argv + 1] = string.format("user,id=net0,hostfwd=tcp:127.0.0.1:%d-:22", ssh_port)
+    argv[#argv + 1] = netdev
     argv[#argv + 1] = "-device"
     if machine == "q35" then
         argv[#argv + 1] = "virtio-net-pci,netdev=net0,romfile="

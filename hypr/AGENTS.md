@@ -20,7 +20,8 @@
   creating `kaze-share` must not prompt the user to configure a physical monitor.
 - Define bindings in the [shared binding data](../lua/kaze/keybinds_data.lua) so the compositor and
   [key lookup](../bin/kaze-keys) agree. Map their actions to `hl` dispatchers in [keybinds.lua](keybinds.lua).
-  Keep the lock-key and Shift socket2 bindings non-consuming so applications still receive those keys.
+  Keep the `resize` submap (`Ctrl + Super + R`, repeating `H/J/K/L`/Arrows ±5%, `Esc`/`Return`/`Ctrl + Super + R` to reset) paired with `kaze-shell`'s native `kaze-submap` HUD pill, and keep the lock-key and Shift socket2 bindings non-consuming so applications still receive those keys.
+- Export `imv_config` in [env.lua](env.lua) pointing to `$XDG_CONFIG_HOME/imv/kaze-theme` so `imv` picks up live theme updates without modifying the symlinked `config/imv/config`.
 - Keep `kaze-shell-no-anim` in [rules.lua](rules.lua) matched to the shell's animated layer namespaces (including `kaze-pin` and `kaze-submap`).
   The shell drives its own frames. Keep `kaze-shell-blur` at `ignore_alpha = 0.25` so translucent
   shell surfaces do not bring a rectangular blur halo; opt-in compositor window shadows run via `decoration.shadow` in [core.lua](core.lua) when `cfg.shadow` is enabled.

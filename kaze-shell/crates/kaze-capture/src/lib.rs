@@ -19,7 +19,9 @@ pub mod screenshot_service;
 pub mod toplevel_thumbnail_capture;
 pub mod wayland_capture;
 
-pub use color_picker_overlay::{ColorPickerOutcome, ColorPickerOverlay, LoupeLayout, PickedColor};
+pub use color_picker_overlay::{
+    ColorFormat, ColorPickerOutcome, ColorPickerOverlay, LoupeLayout, PickedColor,
+};
 pub use image::RgbaImage as ScreencopyImage;
 pub use screenshot_region_gesture::OverlayCursorHint;
 pub use screenshot_region_overlay::{

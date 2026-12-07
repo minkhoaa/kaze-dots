@@ -42,11 +42,12 @@ local styles = require("kaze.styles")
 local toml_diff = require("kaze.toml_diff")
 
 local function usage(out)
-    out:write("Usage: kaze-doctor [--offline] [--profile minimal|full] [--diff [--template PATH]] [-h|--help]\n")
+    out:write("Usage: kaze-doctor [--offline] [--profile minimal|full] [--diff [--template PATH]] [--resources] [-h|--help]\n")
 end
 
 local offline = false
 local diff_mode = false
+local resources_mode = false
 local cli_profile = nil
 local cli_template = nil
 do
@@ -57,6 +58,8 @@ do
             offline = true
         elseif a == "--diff" then
             diff_mode = true
+        elseif a == "--resources" then
+            resources_mode = true
         elseif a == "--template" then
             i = i + 1
             cli_template = arg[i]
@@ -153,6 +156,129 @@ if diff_mode then
         user_path = kshell_cfg,
         template_path = tpl_path,
     }))
+    os.exit(0)
+end
+
+if resources_mode then
+    local function read_proc_field(path, prefix)
+        local raw = fs.read_file(path)
+        if not raw then
+            return nil
+        end
+        for line in raw:gmatch("[^\r\n]+") do
+            if line:sub(1, #prefix) == prefix then
+                return line:sub(#prefix + 1):match("^%s*(.-)%s*$")
+            end
+        end
+        return nil
+    end
+
+    local function read_pss_kib(pid)
+        local val = read_proc_field("/proc/" .. tostring(pid) .. "/smaps_rollup", "Pss:")
+        if not val then
+            return nil
+        end
+        return tonumber(val:match("^(%d+)"))
+    end
+
+    local my_uid = fs.capture("id -u 2>/dev/null")
+    my_uid = my_uid and my_uid:match("^(%d+)") or nil
+    local proc_list = fs.capture("ls -1 /proc 2>/dev/null") or ""
+
+    local shell_pid = nil
+    local shell_pss_kib = nil
+    local shell_threads = nil
+    local session_pss_kib = 0
+    local session_procs = {}
+    local active_portals = {}
+    local PORTAL_NAMES = {
+        ["xdg-desktop-por"] = true,
+        ["xdg-document-po"] = true,
+        ["xdg-permission-"] = true,
+    }
+    local SESSION_PROCS = {
+        ["kaze-shell"] = true,
+        ["Hyprland"] = true,
+        ["hypridle"] = true,
+        ["foot"] = true,
+    }
+
+    for entry in proc_list:gmatch("[^\r\n]+") do
+        if entry:match("^%d+$") then
+            local status_path = "/proc/" .. entry .. "/status"
+            local pname = read_proc_field(status_path, "Name:")
+            local puid_line = read_proc_field(status_path, "Uid:")
+            local puid = puid_line and puid_line:match("^(%d+)") or nil
+            if pname and (not my_uid or puid == my_uid) then
+                if PORTAL_NAMES[pname] then
+                    active_portals[#active_portals + 1] = pname .. " (pid " .. entry .. ")"
+                end
+                if pname == "kaze-shell" and not shell_pid then
+                    shell_pid = entry
+                    shell_pss_kib = read_pss_kib(entry)
+                    shell_threads = tonumber(read_proc_field(status_path, "Threads:") or "")
+                end
+                if SESSION_PROCS[pname] then
+                    local pk = read_pss_kib(entry)
+                    if pk then
+                        session_pss_kib = session_pss_kib + pk
+                        session_procs[#session_procs + 1] = string.format("%s=%.1fMiB", pname, pk / 1024.0)
+                    end
+                end
+            end
+        end
+    end
+
+    io.stdout:write("kaze-doctor --resources (passive /proc snapshot)\n")
+    if shell_pid then
+        local pss_mib = shell_pss_kib and (shell_pss_kib / 1024.0) or nil
+        if pss_mib then
+            local budget_tag = pss_mib <= 100.0 and "OK" or "WARN"
+            io.stdout:write(string.format(
+                "[%s] kaze-shell pid=%s pss=%.1f MiB (T0 budget <= 100 MiB) threads=%s\n",
+                budget_tag,
+                shell_pid,
+                pss_mib,
+                tostring(shell_threads or "?")
+            ))
+        else
+            io.stdout:write(string.format("[INFO] kaze-shell pid=%s threads=%s (smaps_rollup unreadable)\n", shell_pid, tostring(shell_threads or "?")))
+        end
+    else
+        io.stdout:write("[INFO] kaze-shell: not running\n")
+    end
+
+    if #session_procs > 0 then
+        io.stdout:write(string.format(
+            "[INFO] session sample pss=%.1f MiB (%s)\n",
+            session_pss_kib / 1024.0,
+            table.concat(session_procs, ", ")
+        ))
+    end
+
+    if #active_portals == 0 then
+        io.stdout:write("[OK]   portals: 0 active (zero early portals)\n")
+    else
+        io.stdout:write(string.format("[WARN] portals: %d active (%s)\n", #active_portals, table.concat(active_portals, ", ")))
+    end
+
+    if shell_pid and fs.command_exists("kaze-shell") then
+        local raw_inspect = fs.capture("kaze-shell inspect 2>/dev/null")
+        if raw_inspect and raw_inspect:find("%S") then
+            local ok_j, parsed = pcall(json.decode, raw_inspect)
+            if ok_j and type(parsed) == "table" and type(parsed.render) == "table" then
+                local r = parsed.render
+                io.stdout:write(string.format(
+                    "[INFO] render: backend=%s gpuActive=%s gpuFallbacks=%s shmCommits=%s p95FrameUs=%s\n",
+                    tostring(r.backendMode or "?"),
+                    tostring(r.gpuActive),
+                    tostring(r.gpuFallbacks or 0),
+                    tostring(r.shmCommits or 0),
+                    tostring(r.p95FrameUs or 0)
+                ))
+            end
+        end
+    end
     os.exit(0)
 end
 

@@ -6,7 +6,7 @@ use crate::{
     annotation_overlay::{AnnotationMode, AnnotationOverlay},
     annotation_raster::{compose_export, BitmapText},
     annotation_view::ViewTransform,
-    color_picker_overlay::{ColorPickerOutcome, ColorPickerOverlay, PickedColor},
+    color_picker_overlay::{ColorFormat, ColorPickerOutcome, ColorPickerOverlay, PickedColor},
     pointer_cursor_capture::{CapturedCursor, ImageCopySession, SessionEvent, SessionTransport},
     screencopy_capture::{BufferSpec, FrameEvent, FrameTransport, ScreencopyCapture, ShmBuffer},
     screencopy_util::Transform,
@@ -524,7 +524,19 @@ fn region_overlay_multi_output_paint_cursor_hints_and_inputs() -> Result<()> {
     assert_eq!(painted_left.get_pixel(5, 5)[3], 140);
     assert_eq!(painted_left.get_pixel(180, 50)[3], 0);
     assert!(layout_left.dimension_badge.is_some());
-    assert_eq!(layout_left.action_hits.len(), 4);
+    assert_eq!(layout_left.action_hits.len(), 7);
+    assert!(layout_left
+        .action_hits
+        .iter()
+        .any(|h| h.action == RegionOverlayAction::Confirm(ConfirmAction::Pin)));
+    assert!(layout_left
+        .action_hits
+        .iter()
+        .any(|h| h.action == RegionOverlayAction::Confirm(ConfirmAction::Ocr)));
+    assert!(layout_left
+        .action_hits
+        .iter()
+        .any(|h| h.action == RegionOverlayAction::Confirm(ConfirmAction::Qr)));
 
     let copy_hit = layout_left
         .action_hits
@@ -609,6 +621,49 @@ fn color_picker_overlay_loupe_paint_zoom_nudge_and_inputs() {
         .expect("painted picker");
     assert_eq!(painted.dimensions(), (240, 180));
     assert!(picker.loupe_layout(out1, (240, 180)).is_some());
+    assert_eq!(picker.format(), ColorFormat::Hex);
+    assert!(picker.handle_key("Tab", false).is_none());
+    assert_eq!(picker.format(), ColorFormat::Rgb);
+    assert!(picker.handle_key("4", false).is_none());
+    assert_eq!(picker.format(), ColorFormat::Oklch);
+    assert!(picker.handle_key("ISO_Left_Tab", false).is_none());
+    assert_eq!(picker.format(), ColorFormat::Hsl);
+    assert!(picker.handle_key("1", false).is_none());
+    assert_eq!(picker.format(), ColorFormat::Hex);
+    assert_eq!(
+        PickedColor { r: 0, g: 0, b: 0 }.oklch(),
+        "oklch(0.0% 0.0000 0.0)"
+    );
+    assert_eq!(
+        PickedColor {
+            r: 255,
+            g: 255,
+            b: 255
+        }
+        .oklch(),
+        "oklch(100.0% 0.0000 0.0)"
+    );
+    assert_eq!(
+        PickedColor {
+            r: 128,
+            g: 128,
+            b: 128
+        }
+        .oklch(),
+        "oklch(60.0% 0.0000 0.0)"
+    );
+    assert_eq!(
+        PickedColor { r: 255, g: 0, b: 0 }.oklch(),
+        "oklch(62.8% 0.2577 29.2)"
+    );
+    assert_eq!(
+        PickedColor { r: 0, g: 255, b: 0 }.oklch(),
+        "oklch(86.6% 0.2948 142.5)"
+    );
+    assert_eq!(
+        PickedColor { r: 0, g: 0, b: 255 }.oklch(),
+        "oklch(45.2% 0.3132 264.1)"
+    );
 
     assert!(picker.handle_key("Right", true).is_none());
     assert_eq!(picker.sample_pixel(), Some((out1, 50, 90)));

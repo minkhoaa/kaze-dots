@@ -1,5 +1,6 @@
 #![deny(clippy::unwrap_used)]
 
+use crate::live_runtime::notify_wakeup_fd;
 use kaze_auth::fingerprint_authenticator::{
     authenticate as authenticate_fingerprint, Outcome as FingerprintOutcome,
     Status as FingerprintStatus,
@@ -12,6 +13,8 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 pub fn verify_user_password(password: &str) -> Result<bool, String> {
@@ -62,7 +65,8 @@ pub struct AsyncLockAuth {
     sender: Sender<LockAuthEvent>,
     receiver: Receiver<LockAuthEvent>,
     wake_read: Option<OwnedFd>,
-    wake_write: Option<OwnedFd>,
+    wake_write: Option<Arc<OwnedFd>>,
+    runtime: Option<Handle>,
     generation: u64,
     fingerprint_cancel: Option<watch::Sender<bool>>,
 }
@@ -75,13 +79,22 @@ impl Default for AsyncLockAuth {
 
 impl AsyncLockAuth {
     pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    pub fn new_with_runtime(handle: Handle) -> Self {
+        Self::build(Some(handle))
+    }
+
+    fn build(runtime: Option<Handle>) -> Self {
         let (sender, receiver) = mpsc::channel();
         let (wake_read, wake_write) = create_nonblock_pipe();
         Self {
             sender,
             receiver,
             wake_read,
-            wake_write,
+            wake_write: wake_write.map(Arc::new),
+            runtime,
             generation: 0,
             fingerprint_cancel: None,
         }
@@ -105,7 +118,49 @@ impl AsyncLockAuth {
         self.stop_fingerprint();
         let gen = self.generation;
         let tx = self.sender.clone();
-        let wake_fd = self.wake_write.as_ref().map(AsRawFd::as_raw_fd);
+        let wake = self.wake_write.clone();
+        if let Some(handle) = &self.runtime {
+            let bytes = password.into_bytes();
+            handle.spawn(async move {
+                let outcome = if bytes.is_empty() {
+                    Ok((false, "Password is empty".to_owned()))
+                } else {
+                    authenticate_current_user_bytes(bytes)
+                        .await
+                        .map(|reply| {
+                            let ok = reply.status == Status::Success;
+                            let message = if ok {
+                                String::new()
+                            } else {
+                                format!("Authentication failed ({:?})", reply.status)
+                            };
+                            (ok, message)
+                        })
+                        .map_err(|error| error.to_string())
+                };
+                let event = match outcome {
+                    Ok((ok, message)) => LockAuthEvent::PamResult {
+                        generation: gen,
+                        ok,
+                        message: if ok {
+                            String::new()
+                        } else if message.trim().is_empty() {
+                            "Invalid password".to_owned()
+                        } else {
+                            message
+                        },
+                    },
+                    Err(error) => LockAuthEvent::PamResult {
+                        generation: gen,
+                        ok: false,
+                        message: error,
+                    },
+                };
+                let _ = tx.send(event);
+                notify_wakeup_fd(wake.as_ref());
+            });
+            return gen;
+        }
         std::thread::spawn(move || {
             let outcome = verify_user_password_with_message(&password);
             unsafe {
@@ -134,7 +189,7 @@ impl AsyncLockAuth {
                 },
             };
             let _ = tx.send(event);
-            signal_pipe(wake_fd);
+            notify_wakeup_fd(wake.as_ref());
         });
         gen
     }
@@ -145,7 +200,28 @@ impl AsyncLockAuth {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.fingerprint_cancel = Some(cancel_tx);
         let tx = self.sender.clone();
-        let wake_fd = self.wake_write.as_ref().map(AsRawFd::as_raw_fd);
+        let wake = self.wake_write.clone();
+        let fut = async move {
+            let outcome = authenticate_fingerprint(cancel_rx, initially_sleeping, |status| {
+                let message = fingerprint_status_text(status);
+                let is_error = status.is_error();
+                let _ = tx.send(LockAuthEvent::FingerprintStatus {
+                    generation: gen,
+                    message,
+                    is_error,
+                });
+                notify_wakeup_fd(wake.as_ref());
+            })
+            .await;
+            if matches!(outcome, Ok(FingerprintOutcome::Authenticated)) {
+                let _ = tx.send(LockAuthEvent::FingerprintAuthenticated { generation: gen });
+                notify_wakeup_fd(wake.as_ref());
+            }
+        };
+        if let Some(handle) = &self.runtime {
+            handle.spawn(fut);
+            return;
+        }
         std::thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -153,24 +229,7 @@ impl AsyncLockAuth {
             else {
                 return;
             };
-            let outcome = runtime.block_on(authenticate_fingerprint(
-                cancel_rx,
-                initially_sleeping,
-                |status| {
-                    let message = fingerprint_status_text(status);
-                    let is_error = status.is_error();
-                    let _ = tx.send(LockAuthEvent::FingerprintStatus {
-                        generation: gen,
-                        message,
-                        is_error,
-                    });
-                    signal_pipe(wake_fd);
-                },
-            ));
-            if matches!(outcome, Ok(FingerprintOutcome::Authenticated)) {
-                let _ = tx.send(LockAuthEvent::FingerprintAuthenticated { generation: gen });
-                signal_pipe(wake_fd);
-            }
+            runtime.block_on(fut);
         });
     }
 
@@ -208,13 +267,6 @@ fn create_nonblock_pipe() -> (Option<OwnedFd>, Option<OwnedFd>) {
             Some(OwnedFd::from_raw_fd(fds[0])),
             Some(OwnedFd::from_raw_fd(fds[1])),
         )
-    }
-}
-
-fn signal_pipe(fd: Option<RawFd>) {
-    if let Some(fd) = fd {
-        let byte = [1u8];
-        let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
     }
 }
 

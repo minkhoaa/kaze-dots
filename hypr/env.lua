@@ -36,6 +36,11 @@ hl.env("XCURSOR_SIZE", tostring(cfg.cursor_size))
 hl.env("HYPRCURSOR_THEME", cfg.cursor_theme)
 hl.env("HYPRCURSOR_SIZE", tostring(cfg.cursor_size))
 hl.env("TERMINAL", cfg.terminal)
+local config_home = os.getenv("XDG_CONFIG_HOME")
+if not config_home or config_home == "" then
+    config_home = home .. "/.config"
+end
+hl.env("imv_config", config_home .. "/imv/kaze-theme")
 
 if cfg.fcitx5 == true or (cfg.fcitx5 ~= false and cfg.profile == "full") then
     hl.env("XMODIFIERS", "@im=fcitx")

@@ -37,6 +37,32 @@ pub fn default_css_assets_dir() -> PathBuf {
 }
 
 impl FirefoxThemePaths {
+    pub fn from_env() -> Self {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let cache_home = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let uid = unsafe { libc::getuid() };
+        Self::from_roots(
+            &home,
+            config_home.as_deref(),
+            cache_home.as_deref(),
+            runtime_dir.as_deref(),
+            &std::env::temp_dir(),
+            default_css_assets_dir(),
+            uid,
+        )
+    }
+
     pub fn from_roots(
         home: &Path,
         config_home: Option<&Path>,
@@ -179,8 +205,7 @@ fn apply_command(paths: &FirefoxThemePaths, command: Command, warning: &mut Stri
 
 pub fn is_firefox_native_messaging_launch(args: &[impl AsRef<OsStr>]) -> bool {
     args.iter()
-        .skip(1)
-        .take(2)
+        .take(3)
         .any(|arg| arg.as_ref() == manifest::EXTENSION_ID)
 }
 

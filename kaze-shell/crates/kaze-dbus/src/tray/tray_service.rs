@@ -213,13 +213,57 @@ impl TrayService {
             .serve_at(WATCHER_PATH, watcher.clone())?
             .build()
             .await?;
-        let changes = crate::session_bus_poll_source::name_changes(&connection).await?;
+        Self::finish_start(connection, watcher).await
+    }
+
+    pub async fn start_on(connection: Connection) -> zbus::Result<Self> {
+        let watcher = Watcher::default();
+        if !connection
+            .object_server()
+            .at(WATCHER_PATH, watcher.clone())
+            .await?
+        {
+            let _ = connection
+                .object_server()
+                .remove::<Watcher, _>(WATCHER_PATH)
+                .await;
+            connection
+                .object_server()
+                .at(WATCHER_PATH, watcher.clone())
+                .await?;
+        }
+        Self::finish_start(connection, watcher).await
+    }
+
+    async fn finish_start(connection: Connection, watcher: Watcher) -> zbus::Result<Self> {
+        let changes = match crate::session_bus_poll_source::name_changes(&connection).await {
+            Ok(changes) => changes,
+            Err(error) => {
+                let _ = connection
+                    .object_server()
+                    .remove::<Watcher, _>(WATCHER_PATH)
+                    .await;
+                return Err(error);
+            }
+        };
+        let mut owned_watcher = false;
         let cleanup = match connection
             .request_name_with_flags(WATCHER, fdo::RequestNameFlags::DoNotQueue.into())
             .await
         {
             Ok(_) => {
-                let emitter = SignalEmitter::new(&connection, WATCHER_PATH)?;
+                owned_watcher = true;
+                let emitter = match SignalEmitter::new(&connection, WATCHER_PATH) {
+                    Ok(emitter) => emitter,
+                    Err(error) => {
+                        let _ = connection.release_name(WATCHER).await;
+                        let _ = connection
+                            .object_server()
+                            .remove::<Watcher, _>(WATCHER_PATH)
+                            .await;
+                        return Err(error);
+                    }
+                };
                 Some(tokio::spawn(async move {
                     pin_mut!(changes);
                     while let Some(change) = changes.next().await {
@@ -238,22 +282,63 @@ impl TrayService {
                     .await?;
                 None
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                let _ = connection
+                    .object_server()
+                    .remove::<Watcher, _>(WATCHER_PATH)
+                    .await;
+                return Err(error);
+            }
         };
         let service = Self {
             connection,
             cleanup,
         };
-        let host = service
-            .connection
-            .unique_name()
-            .ok_or(zbus::Error::Failure("Tray requires a message bus".into()))?;
-        call::<_, ()>(
-            &service.watcher().await?,
+        let host = match service.connection.unique_name() {
+            Some(host) => host.as_str().to_owned(),
+            None => {
+                if owned_watcher {
+                    let _ = service.connection.release_name(WATCHER).await;
+                    let _ = service
+                        .connection
+                        .object_server()
+                        .remove::<Watcher, _>(WATCHER_PATH)
+                        .await;
+                }
+                return Err(zbus::Error::Failure("Tray requires a message bus".into()));
+            }
+        };
+        let watcher_proxy = match service.watcher().await {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                if owned_watcher {
+                    let _ = service.connection.release_name(WATCHER).await;
+                    let _ = service
+                        .connection
+                        .object_server()
+                        .remove::<Watcher, _>(WATCHER_PATH)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = call::<_, ()>(
+            &watcher_proxy,
             "RegisterStatusNotifierHost",
             &(host.as_str(),),
         )
-        .await?;
+        .await
+        {
+            if owned_watcher {
+                let _ = service.connection.release_name(WATCHER).await;
+                let _ = service
+                    .connection
+                    .object_server()
+                    .remove::<Watcher, _>(WATCHER_PATH)
+                    .await;
+            }
+            return Err(error);
+        }
         Ok(service)
     }
 

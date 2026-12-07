@@ -326,4 +326,17 @@ if hl.define_submap and hl.dsp.submap then
             description = "Exit VM keybind passthrough mode",
         })
     end)
+    hl.define_submap("resize", function()
+        hl.bind("H", resize_step(-5, 0), { repeating = true, description = "Shrink width" })
+        hl.bind("L", resize_step(5, 0), { repeating = true, description = "Grow width" })
+        hl.bind("K", resize_step(0, -5), { repeating = true, description = "Shrink height" })
+        hl.bind("J", resize_step(0, 5), { repeating = true, description = "Grow height" })
+        hl.bind("Left", resize_step(-5, 0), { repeating = true, description = "Shrink width" })
+        hl.bind("Right", resize_step(5, 0), { repeating = true, description = "Grow width" })
+        hl.bind("Up", resize_step(0, -5), { repeating = true, description = "Shrink height" })
+        hl.bind("Down", resize_step(0, 5), { repeating = true, description = "Grow height" })
+        hl.bind("Escape", hl.dsp.submap("reset"), { description = "Exit resize mode" })
+        hl.bind("Return", hl.dsp.submap("reset"), { description = "Exit resize mode" })
+        hl.bind("CTRL + SUPER + R", hl.dsp.submap("reset"), { description = "Exit resize mode" })
+    end)
 end

@@ -217,6 +217,7 @@ impl ConfiguredBar {
                         Some(WidgetSubItemKind::Task { .. }) => 96.0,
                         Some(WidgetSubItemKind::Workspace { .. }) => 28.0,
                         Some(WidgetSubItemKind::Tray { .. }) => 24.0,
+                        Some(WidgetSubItemKind::ProgressBar { .. }) => 48.0,
                         None => 24.0,
                     };
                     (view.sub_items.len() as f32 * item_step + 8.0).max(24.0)
@@ -575,6 +576,35 @@ impl ConfiguredBar {
                         color: palette.primary,
                         radius: 1.0,
                     });
+                }
+                WidgetSubItemKind::ProgressBar { fraction, muted } => {
+                    let track_h = 4.0_f32.min(subrect.height);
+                    let track = Rect {
+                        x: subrect.x,
+                        y: subrect.y + (subrect.height - track_h) * 0.5,
+                        width: subrect.width,
+                        height: track_h,
+                    };
+                    list.push(DrawCommand::FillRect {
+                        rect: track,
+                        color: palette.surface_container_highest,
+                        radius: track_h * 0.5,
+                    });
+                    let fill_w = (track.width * fraction.clamp(0.0, 1.0)).max(0.0);
+                    if fill_w > 0.5 {
+                        list.push(DrawCommand::FillRect {
+                            rect: Rect {
+                                width: fill_w,
+                                ..track
+                            },
+                            color: if *muted {
+                                palette.on_surface_variant
+                            } else {
+                                palette.primary
+                            },
+                            radius: track_h * 0.5,
+                        });
+                    }
                 }
             }
             if let Some(hits) = hits.as_deref_mut() {

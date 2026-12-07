@@ -15,7 +15,11 @@ fi
 unset dump
 
 if [[ -z "${LS_COLORS:-}" ]] && (( $+commands[dircolors] )); then
-    eval "$(dircolors -b)"
+    if (( $+functions[_kaze_cache_source] )); then
+        _kaze_cache_source dircolors dircolors dircolors -b
+    else
+        eval "$(dircolors -b)"
+    fi
 fi
 
 zstyle ':completion:*' menu select

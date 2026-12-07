@@ -54,3 +54,5 @@ map [normal] K zoom in
 map [normal] J zoom out
 map [normal] r rotate
 map [normal] R reload
+
+include kaze-theme

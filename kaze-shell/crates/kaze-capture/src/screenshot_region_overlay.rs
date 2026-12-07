@@ -21,6 +21,9 @@ pub enum ConfirmAction {
     Default,
     ForceClipboard,
     ForceSave,
+    Pin,
+    Ocr,
+    Qr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +228,9 @@ impl ScreenshotRegionOverlay {
                     RegionOverlayAction::Confirm(ConfirmAction::ForceSave),
                     "SAVE",
                 ),
+                (RegionOverlayAction::Confirm(ConfirmAction::Pin), "PIN"),
+                (RegionOverlayAction::Confirm(ConfirmAction::Ocr), "OCR"),
+                (RegionOverlayAction::Confirm(ConfirmAction::Qr), "QR"),
                 (
                     RegionOverlayAction::Confirm(ConfirmAction::Default),
                     "CONFIRM",
@@ -232,11 +238,11 @@ impl ScreenshotRegionOverlay {
                 (RegionOverlayAction::Cancel, "CANCEL"),
             ];
             let btn_h = 30.0;
-            let gap = 8.0;
+            let gap = 6.0;
             let pad = 8.0;
             let widths: Vec<f64> = items
                 .iter()
-                .map(|(_, text)| (measure_bitmap_text(text, 12.0).0 + 20.0).max(58.0))
+                .map(|(_, text)| (measure_bitmap_text(text, 12.0).0 + 16.0).max(44.0))
                 .collect();
             let total_w: f64 = widths.iter().sum::<f64>()
                 + gap * (items.len().saturating_sub(1) as f64)
@@ -411,6 +417,9 @@ impl ScreenshotRegionOverlay {
             "space" | " " if !space_modifier_held => self.confirm(ConfirmAction::Default),
             "c" | "C" if self.confirming() => self.confirm(ConfirmAction::ForceClipboard),
             "s" | "S" if self.confirming() => self.confirm(ConfirmAction::ForceSave),
+            "p" | "P" if self.confirming() => self.confirm(ConfirmAction::Pin),
+            "t" | "T" if self.confirming() => self.confirm(ConfirmAction::Ocr),
+            "q" | "Q" if self.confirming() => self.confirm(ConfirmAction::Qr),
             _ => None,
         }
     }
@@ -606,6 +615,9 @@ impl ScreenshotRegionOverlay {
                 let text = match hit.action {
                     RegionOverlayAction::Confirm(ConfirmAction::ForceClipboard) => "COPY",
                     RegionOverlayAction::Confirm(ConfirmAction::ForceSave) => "SAVE",
+                    RegionOverlayAction::Confirm(ConfirmAction::Pin) => "PIN",
+                    RegionOverlayAction::Confirm(ConfirmAction::Ocr) => "OCR",
+                    RegionOverlayAction::Confirm(ConfirmAction::Qr) => "QR",
                     RegionOverlayAction::Confirm(ConfirmAction::Default) => "CONFIRM",
                     RegionOverlayAction::Cancel => "CANCEL",
                 };

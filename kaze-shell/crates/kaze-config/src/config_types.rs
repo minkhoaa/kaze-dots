@@ -125,6 +125,7 @@ config_enum! {
         WifiDisabled => "wifi_disabled", BluetoothEnabled => "bluetooth_enabled", BluetoothDisabled => "bluetooth_disabled",
         BatteryCharging => "battery_charging", BatteryDischarging => "battery_discharging", BatteryPlugged => "battery_plugged",
         BatteryPercentageChanged => "battery_percentage_changed", PowerProfileChanged => "power_profile_changed",
+        OnDndChange => "on_dnd_change", OnLayoutChange => "on_layout_change",
     }
 }
 config_enum! { PaletteSource = Builtin { Builtin => "builtin", Wallpaper => "wallpaper", Community => "community", Custom => "custom" } }
@@ -1654,6 +1655,20 @@ config_struct! {
 config_struct! { HotCornerConfig { action: String = "none".into(), command: String, } }
 
 config_struct! {
+    IslandConfig {
+        enabled: bool = false,
+        absorb_osd: Option<bool>,
+        absorb_notify: Option<bool>,
+    }
+}
+
+impl IslandConfig {
+    pub fn effective_absorb_osd(&self) -> bool {
+        self.absorb_osd.unwrap_or(self.enabled)
+    }
+}
+
+config_struct! {
     HotCornersConfig {
         enabled: bool,
         delay_ms: i32,
@@ -1680,6 +1695,7 @@ config_struct! {
         storage: StorageConfig,
         shell: ShellConfig,
         osd: OsdConfig,
+        island: IslandConfig,
         notification: NotificationConfig,
         weather: WeatherConfig,
         calendar: CalendarConfig,
@@ -1723,7 +1739,7 @@ macro_rules! config_change_set {
 }
 
 config_change_set! {
-    bars, widgets, desktop_widgets, lockscreen_widgets, wallpaper, backdrop, lockscreen, dock, shell, osd, notification,
+    bars, widgets, desktop_widgets, lockscreen_widgets, wallpaper, backdrop, lockscreen, dock, shell, osd, island, notification,
     weather, calendar, system, audio, brightness, battery, bluetooth, keybinds, nightlight, location, idle, hooks, theme,
     control_center, plugins, hot_corners, storage, accessibility,
 }
@@ -3327,7 +3343,15 @@ mod hooks_wire {
         let table = Table::deserialize(deserializer)?;
         let mut commands = BTreeMap::new();
         for &kind in HookKind::VALUES {
-            let Some(value) = table.get(kind.as_str()) else {
+            let alias = match kind {
+                HookKind::OnDndChange => Some("dnd_changed"),
+                HookKind::OnLayoutChange => Some("layout_changed"),
+                _ => None,
+            };
+            let Some(value) = table
+                .get(kind.as_str())
+                .or_else(|| alias.and_then(|name| table.get(name)))
+            else {
                 continue;
             };
             let list: Vec<String> = match value {

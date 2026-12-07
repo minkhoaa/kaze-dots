@@ -464,3 +464,36 @@ pub fn lint_paths(paths: &[PathBuf]) -> Vec<PluginLintReport> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod example_plugin_tests {
+    use super::*;
+
+    #[test]
+    fn repo_example_plugins_pass_lint_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../examples/plugins");
+        if !root.is_dir() {
+            return;
+        }
+        let reports = lint_paths(&[root]);
+        assert!(
+            reports.len() >= 2,
+            "expected at least 2 example plugins, got {}",
+            reports.len()
+        );
+        for report in reports {
+            assert!(
+                report.error.is_none(),
+                "{}: lint error: {:?}",
+                report.manifest_path.display(),
+                report.error
+            );
+            assert!(
+                report.findings.is_empty(),
+                "{}: lint findings: {:?}",
+                report.manifest_path.display(),
+                report.findings
+            );
+        }
+    }
+}

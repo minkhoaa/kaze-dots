@@ -60,7 +60,7 @@ shlex = "1"
 tempfile = "3"
 thiserror = "2"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
-tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "process", "io-util"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "process", "io-util"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse", "display"] }
 toml_edit = "0.25"
 unicode-bidi = "0.3"

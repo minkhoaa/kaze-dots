@@ -8,6 +8,53 @@ use crate::{
 use image::{imageops, Rgba};
 use kaze_wayland::core_wl::wayland_connection::OutputId;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorFormat {
+    #[default]
+    Hex,
+    Rgb,
+    Hsl,
+    Oklch,
+}
+
+impl ColorFormat {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Hex => Self::Rgb,
+            Self::Rgb => Self::Hsl,
+            Self::Hsl => Self::Oklch,
+            Self::Oklch => Self::Hex,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Hex => Self::Oklch,
+            Self::Rgb => Self::Hex,
+            Self::Hsl => Self::Rgb,
+            Self::Oklch => Self::Hsl,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hex => "HEX",
+            Self::Rgb => "RGB",
+            Self::Hsl => "HSL",
+            Self::Oklch => "OKLCH",
+        }
+    }
+}
+
+fn srgb_to_linear(u: u8) -> f64 {
+    let c = f64::from(u) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PickedColor {
     pub r: u8,
@@ -49,6 +96,34 @@ impl PickedColor {
             s * 100.0,
             l * 100.0
         )
+    }
+    pub fn oklch(self) -> String {
+        let r = srgb_to_linear(self.r);
+        let g = srgb_to_linear(self.g);
+        let b = srgb_to_linear(self.b);
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        let big_l = (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s).clamp(0.0, 1.0);
+        let a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+        let b_lab = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+        let c_raw = a.hypot(b_lab);
+        let (c, h) = if c_raw < 1e-6 {
+            (0.0, 0.0)
+        } else {
+            let deg = b_lab.atan2(a).to_degrees().rem_euclid(360.0);
+            let deg = if (deg - 360.0).abs() < 0.05 { 0.0 } else { deg };
+            (c_raw, deg)
+        };
+        format!("oklch({:.1}% {:.4} {:.1})", big_l * 100.0, c, h)
+    }
+    pub fn format(self, fmt: ColorFormat) -> String {
+        match fmt {
+            ColorFormat::Hex => self.hex(),
+            ColorFormat::Rgb => self.rgb(),
+            ColorFormat::Hsl => self.hsl(),
+            ColorFormat::Oklch => self.oklch(),
+        }
     }
     fn contrasting_fg(self) -> Rgba<u8> {
         let lum =
@@ -95,6 +170,7 @@ pub struct ColorPickerOverlay {
     frames: Vec<FrozenScreenshot>,
     sample: Option<(OutputId, u32, u32)>,
     zoom: usize,
+    format: ColorFormat,
 }
 
 impl ColorPickerOverlay {
@@ -110,7 +186,16 @@ impl ColorPickerOverlay {
             frames,
             sample,
             zoom: 2,
+            format: ColorFormat::Hex,
         }
+    }
+
+    pub fn format(&self) -> ColorFormat {
+        self.format
+    }
+
+    pub fn set_format(&mut self, format: ColorFormat) {
+        self.format = format;
     }
 
     pub fn is_active(&self) -> bool {
@@ -230,7 +315,22 @@ impl ColorPickerOverlay {
         let outer = radius + LOUPE_RIM_WIDTH;
         let out_w = f64::from(logical.0);
         let out_h = f64::from(logical.1);
-        let pill_w = 172.0_f64.min((out_w - 16.0).max(80.0));
+        let desired_pill_w = self.current_color().map_or(172.0, |color| {
+            let primary = color.format(self.format).to_ascii_uppercase();
+            let secondary = match self.format {
+                ColorFormat::Hex => format!("HEX | {}", color.rgb().to_ascii_uppercase()),
+                _ => format!("{} | {}", self.format.label(), color.hex()),
+            };
+            let p_size = if self.format == ColorFormat::Oklch {
+                10.5
+            } else {
+                12.0
+            };
+            let (pw, _) = measure_bitmap_text(&primary, p_size);
+            let (sw, _) = measure_bitmap_text(&secondary, 9.0);
+            (pw.max(sw) + 20.0).max(172.0)
+        });
+        let pill_w = desired_pill_w.min((out_w - 16.0).max(80.0));
         let pill_h = 36.0;
         let gap = 10.0;
         let below_y = center.y + outer + gap;
@@ -329,6 +429,34 @@ impl ColorPickerOverlay {
             }
             "minus" | "KP_Subtract" | "-" => {
                 self.zoom(1);
+                None
+            }
+            "Tab" => {
+                self.format = if shift {
+                    self.format.prev()
+                } else {
+                    self.format.next()
+                };
+                None
+            }
+            "ISO_Left_Tab" => {
+                self.format = self.format.prev();
+                None
+            }
+            "1" | "KP_1" => {
+                self.format = ColorFormat::Hex;
+                None
+            }
+            "2" | "KP_2" => {
+                self.format = ColorFormat::Rgb;
+                None
+            }
+            "3" | "KP_3" => {
+                self.format = ColorFormat::Hsl;
+                None
+            }
+            "4" | "KP_4" => {
+                self.format = ColorFormat::Oklch;
                 None
             }
             _ => None,
@@ -449,28 +577,36 @@ impl ColorPickerOverlay {
             };
             fill_rounded_rect(&mut image, pill, 10.0 * scale, rim_rgba);
             let fg = color.contrasting_fg();
-            let hex = color.hex();
-            let rgb = color.rgb().to_ascii_uppercase();
-            let (hw, _) = measure_bitmap_text(&hex, 12.0 * scale);
+            let primary = color.format(self.format).to_ascii_uppercase();
+            let secondary = match self.format {
+                ColorFormat::Hex => format!("HEX | {}", color.rgb().to_ascii_uppercase()),
+                _ => format!("{} | {}", self.format.label(), color.hex()),
+            };
+            let primary_size = if self.format == ColorFormat::Oklch {
+                10.5
+            } else {
+                12.0
+            };
+            let (hw, _) = measure_bitmap_text(&primary, primary_size * scale);
             draw_bitmap_text(
                 &mut image,
-                &hex,
+                &primary,
                 pill.x + (pill.width - hw) * 0.5,
                 pill.y + 5.0 * scale,
-                12.0 * scale,
+                primary_size * scale,
                 fg,
             );
-            let (rw, _) = measure_bitmap_text(&rgb, 9.0 * scale);
+            let (rw, _) = measure_bitmap_text(&secondary, 9.0 * scale);
             draw_bitmap_text(
                 &mut image,
-                &rgb,
+                &secondary,
                 pill.x + (pill.width - rw) * 0.5,
                 pill.y + 20.0 * scale,
                 9.0 * scale,
                 fg,
             );
 
-            let hint = "CLICK PICK | SCROLL ZOOM | ARROWS NUDGE | ESC CANCEL";
+            let hint = "CLICK PICK | TAB/1-4 FORMAT | SCROLL ZOOM | ARROWS NUDGE | ESC CANCEL";
             let (htw, hth) = measure_bitmap_text(hint, 10.0 * scale);
             let hpad_x = 12.0 * scale;
             let hpad_y = 7.0 * scale;

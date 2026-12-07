@@ -124,6 +124,25 @@ pub struct PluginWidgetSnapshot {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct AbsorbedOsdSnapshot {
+    pub kind: String,
+    pub icon: String,
+    pub label: String,
+    pub value: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IslandActivityView {
+    pub id: String,
+    pub label: String,
+    pub mode: String,
+    pub detail: String,
+    pub gif: bool,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BarSnapshot {
     pub workspaces: Vec<WorkspaceSnapshot>,
     pub windows: Vec<WindowSnapshot>,
@@ -195,6 +214,15 @@ pub struct BarSnapshot {
     pub passive_tray_ids: Vec<String>,
     pub vm_running_count: u32,
     pub vm_status_detail: String,
+    pub display_status_mode: String,
+    pub display_status_detail: String,
+    pub island_activities: Vec<IslandActivityView>,
+    pub recording_elapsed_secs: Option<u64>,
+    pub timer_active: bool,
+    pub timer_paused: bool,
+    pub timer_remaining_secs: u64,
+    pub timer_label: String,
+    pub absorbed_osd: Option<AbsorbedOsdSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,6 +247,10 @@ pub enum WidgetSubItemKind {
     },
     SpectrumBar {
         level: f32,
+    },
+    ProgressBar {
+        fraction: f32,
+        muted: bool,
     },
 }
 

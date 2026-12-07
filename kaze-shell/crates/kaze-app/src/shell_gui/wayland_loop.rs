@@ -1,0 +1,4440 @@
+use super::*;
+
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_termination_signal(_sig: libc::c_int) {
+    SIGNAL_STOP.store(true, Ordering::Release);
+}
+
+struct SharedGuiHost {
+    gui: Arc<Mutex<ShellGuiState>>,
+}
+
+impl UiSurfaceHost for SharedGuiHost {
+    fn dispatch_action(&self, action: &str) -> Result<(), String> {
+        match self.gui.lock() {
+            Ok(mut state) => state.handle_action(action),
+            Err(_) => Err("shell GUI state lock poisoned".to_owned()),
+        }
+    }
+
+    fn request_region_geom(&self) -> Result<std::sync::mpsc::Receiver<String>, String> {
+        let mut state = self
+            .gui
+            .lock()
+            .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.pending_region_geom_tx = Some(tx);
+        if state.live_mode {
+            state.pending_region_capture = true;
+            state.dirty = true;
+        } else {
+            return Err("interactive region selection requires a live Wayland session".to_owned());
+        }
+        Ok(rx)
+    }
+
+    fn status_snapshot(&self) -> Result<crate::application_ui::UiStatusSnapshot, String> {
+        let state = self
+            .gui
+            .lock()
+            .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
+        let active_panel_id = state.panel_manager.active().map(format_panel_id);
+        let mut animating_surfaces = 0usize;
+        if state.motion.has_bar_animations()
+            || state.has_bar_auto_hide_slide_animating()
+            || state.bar_has_active_marquee()
+        {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_panel_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_tooltip_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_tray_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_osd_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_toast_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_wallpaper_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_lock_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_idle_grace_animations() {
+            animating_surfaces += 1;
+        }
+        if state.motion.has_dock_animations() || state.has_dock_auto_hide_slide_animating() {
+            animating_surfaces += 1;
+        }
+        let mut outputs: Vec<String> = state
+            .all_output_rects
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        outputs.sort();
+        outputs.dedup();
+        let workspaces: Vec<(i32, String, bool, usize)> = state
+            .workspaces
+            .iter()
+            .map(|ws| {
+                let ws_str = ws.id.to_string();
+                let count = state
+                    .running_windows
+                    .iter()
+                    .filter(|w| w.workspace == ws_str || w.workspace == ws.name)
+                    .count();
+                let urgent = state
+                    .workspace_alerts
+                    .iter()
+                    .any(|a| a == &ws_str || a == &ws.name);
+                (ws.id, ws.name.clone(), urgent, count)
+            })
+            .collect();
+        let windows: Vec<(String, String, String, String, bool)> = state
+            .running_windows
+            .iter()
+            .map(|w| {
+                (
+                    w.id.clone(),
+                    w.app_id.clone(),
+                    w.title.clone(),
+                    w.workspace.clone(),
+                    w.focused,
+                )
+            })
+            .collect();
+        let active_window_address = state
+            .running_windows
+            .iter()
+            .find(|w| w.focused)
+            .map(|w| w.id.clone())
+            .unwrap_or_default();
+        let layout_preset = match state.layout_preset_index % 4 {
+            0 => "island",
+            1 => "zentui",
+            2 => "swiss",
+            _ => "ghost",
+        }
+        .to_owned();
+        Ok(crate::application_ui::UiStatusSnapshot {
+            bar_visible: state.bar_visible
+                && !state
+                    .focused_output
+                    .as_deref()
+                    .is_some_and(|out| state.hidden_bar_outputs.contains(out)),
+            panel_open: active_panel_id.is_some(),
+            active_panel_id,
+            locked: state.locked || state.lock_confirmed,
+            workspace_alerts: state.workspace_alerts.clone(),
+            bluetooth_available: state.bluetooth_available,
+            bluetooth_powered: state.bluetooth_powered,
+            bluetooth_connected: state.bluetooth_connected_count as usize,
+            wifi_enabled: state.wifi_enabled,
+            network_connected: state.network_connected,
+            network_ssid: state.network_ssid.clone(),
+            network_kind: state.network_kind.clone(),
+            audio_volume: state.audio_volume,
+            audio_muted: state.audio_muted,
+            mic_volume: (state.control_center.mic_volume * 100.0).round() as u8,
+            mic_muted: state.control_center.mic_muted,
+            nightlight_active: state.nightlight_active,
+            nightlight_forced: state.nightlight_forced,
+            nightlight_kelvin: state.nightlight_kelvin,
+            resolved_theme_mode: if state.dark_mode {
+                "dark".to_owned()
+            } else {
+                "light".to_owned()
+            },
+            render_telemetry: state.render_telemetry.clone(),
+            animating_surfaces,
+            wallpaper_path: state.wallpaper_path.clone().unwrap_or_default(),
+            outputs,
+            active_workspace_id: state.active_workspace,
+            workspaces,
+            windows,
+            active_window_address,
+            compositor_detected: state.compositor_detected.clone(),
+            compositor_socket_connected: state.compositor_socket_connected,
+            effective_font_scale_milli: (state.settings.config.accessibility.font_scale.max(0.1)
+                * 1000.0)
+                .round() as u32,
+            last_settings_target: state.last_settings_target.clone(),
+            layout_preset,
+            display_status: state.display_status.clone(),
+            island_activities: state.island_activities.clone(),
+            timer_status: state.timer_status_snapshot(Instant::now()),
+            clipboard_paused: state.clipboard_paused,
+        })
+    }
+}
+
+pub fn run_live_wayland_shell() -> Result<(), String> {
+    crate::shell_identity::shell_application_identity();
+    SIGNAL_STOP.store(false, Ordering::Release);
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_termination_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    let mut presenter = WaylandPresenter::connect()?;
+    let (mut monitor_w, mut monitor_h) = presenter
+        .outputs()
+        .into_iter()
+        .find(|output| output.width > 0 && output.height > 0)
+        .map(|output| (output.width, output.height))
+        .unwrap_or((1920, 1080));
+
+    let mut initial_gui = ShellGuiState::new();
+    initial_gui.live_mode = true;
+    initial_gui.click_on_release = true;
+    initial_gui.use_focus_grab = presenter.supports_focus_grab();
+    initial_gui.monitor_w = monitor_w;
+    initial_gui.monitor_h = monitor_h;
+    initial_gui.all_output_rects = presenter
+        .outputs()
+        .into_iter()
+        .filter(|o| !o.name.is_empty() && o.width > 0 && o.height > 0)
+        .map(|o| {
+            (
+                o.name,
+                OutputRect {
+                    x: o.x,
+                    y: o.y,
+                    width: o.width,
+                    height: o.height,
+                },
+            )
+        })
+        .collect();
+    let live_runtime = crate::live_runtime::LiveRuntime::new()?;
+    let mut live_backends = LiveBackends::new_with_runtime(&live_runtime);
+    initial_gui.init_from_live_backends(&mut live_backends);
+    let mut compositor = LiveCompositor::new();
+    initial_gui.sync_from_compositor(&compositor);
+    let mut power_services = LivePowerServices::new_with_runtime(&live_runtime);
+    let mut media_net = LiveMediaNet::new_with_runtime(&live_runtime);
+    let mut live_features = LiveFeatures::new_headless();
+    if let Err(err) = live_features.start_dmenu() {
+        eprintln!("kaze-shell: failed to start dmenu ipc: {err}");
+    }
+    let backends = Rc::new(RefCell::new(BackendServices::new_live()?));
+    {
+        let mut services = backends.borrow_mut();
+        if services.has_encrypted_state() || !services.config.config().calendar.accounts.is_empty()
+        {
+            let provider = services.ensure_storage_key_provider();
+            live_features.set_storage_key_provider(provider);
+            if let Some(snapshot) = services.load_encrypted_notification_history() {
+                initial_gui.load_notification_snapshot(&snapshot);
+                services.notifications =
+                    kaze_notification::NotificationManager::with_history(snapshot);
+            }
+        }
+        let wallpaper = Some(
+            services
+                .config
+                .wallpaper()
+                .default_wallpaper_path(None)
+                .to_owned(),
+        )
+        .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
+        live_features.sync_theme(services.config.config(), wallpaper.as_deref());
+        live_features.reload_calendar(services.config.config());
+        live_features.reload_weather(services.config.config(), false);
+        live_features.reload_launcher_providers(services.config.config());
+        let _ = live_features.reload_plugins(services.config.config());
+        initial_gui.calendar.events = live_features.calendar_events().to_vec();
+        initial_gui.settings_overridden_paths = services.config.overridden_paths();
+        initial_gui.apply_config(services.config.config().clone(), wallpaper);
+        if let Some(saved_preset) = load_layout_state_preset() {
+            initial_gui.apply_layout_preset(&saved_preset, false, false);
+        }
+        initial_gui.pending_monitor_refresh = true;
+        power_services.send_command(LivePowerCommand::SetMinBrightness(min_brightness_percent(
+            &services.config.config().brightness,
+        )));
+        power_services.send_command(LivePowerCommand::SetLockBeforeSuspend(
+            services.config.config().lockscreen.lock_before_suspend,
+        ));
+        initial_gui.sync_notifications_from_backend(&services);
+        if !initial_gui.setup_wizard_checked {
+            initial_gui.setup_wizard_checked = true;
+            if services.config.should_run_setup_wizard()
+                && !setup_complete_path().is_some_and(|path| path.is_file())
+                && initial_gui.panel_manager.active().is_none()
+            {
+                initial_gui
+                    .panel_manager
+                    .open(PanelId::Custom("setup-wizard".to_owned()));
+            }
+        }
+        if !services.config.config().shell.polkit_agent {
+            media_net.send_command(LiveMediaNetCommand::SetPolkitEnabled(false));
+        }
+    }
+    presenter.set_render_backend_config(kaze_shell_wayland::RenderBackendMode::parse(
+        &initial_gui.settings.config.shell.render_backend,
+    ));
+    initial_gui.motion.enable_live(presenter.primary_scale());
+    initial_gui
+        .motion
+        .set_gpu_transitions(presenter.prefers_gpu_transitions());
+    initial_gui.motion.sync_config(
+        initial_gui.settings.config.shell.animation.enabled,
+        initial_gui.settings.config.shell.animation.speed,
+        !initial_gui.settings.config.shell.animation.enabled,
+    );
+    let gui = Arc::new(Mutex::new(initial_gui));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let host: Arc<dyn UiSurfaceHost> = Arc::new(SharedGuiHost {
+        gui: Arc::clone(&gui),
+    });
+    let socket_path = resolve_socket_path().unwrap_or_else(|| {
+        kaze_ipc::ipc_client::runtime_dir_or_uid_fallback().join("kaze-shell.sock")
+    });
+    let ipc = ApplicationIpc::new(
+        &socket_path,
+        Rc::clone(&backends),
+        Some(host),
+        Arc::clone(&shutdown),
+    )?;
+    let mut dbus_to_mgr: HashMap<u32, u32> = HashMap::new();
+
+    let mut active_ids: HashSet<String> = HashSet::new();
+    let mut active_popups: HashSet<String> = HashSet::new();
+    let mut cached_specs: HashMap<String, SurfaceSpec> = HashMap::new();
+    let mut wallpaper_key: Option<WallpaperKey> = None;
+    let mut session_lock_active = false;
+    let mut locked_hint_sent = false;
+    let mut pending_sleep_cycle: Option<u64> = None;
+    let mut lock_auth =
+        live_session::AsyncLockAuth::new_with_runtime(live_runtime.handle().clone());
+    let mut monitor = SystemMonitorService::new(MonitorConfig::default());
+    monitor.retain_cpu_temp();
+    monitor.retain_cpu_cores();
+    monitor.retain_gpu_usage();
+    monitor.retain_gpu_temp();
+    monitor.retain_gpu_vram();
+    for mount in distinct_disk_mounts() {
+        monitor.retain_disk_path(mount);
+    }
+    let initial_need_mon = gui
+        .lock()
+        .map(|state| state.needs_system_monitor())
+        .unwrap_or(false);
+    monitor.set_active(initial_need_mon);
+    let mut monitor_updated = Instant::now();
+    let mut hook_manager = build_hook_manager(backends.borrow().config.config());
+    hook_manager.fire(kaze_hooks::HookKind::Started);
+    let img_pipe = create_wakeup_pipe();
+    if let Some((_, img_w)) = img_pipe {
+        kaze_render::set_async_image_wakeup(Some(Arc::new(move || {
+            let byte = [1_u8];
+            let _ = unsafe { libc::write(img_w, byte.as_ptr().cast(), 1) };
+        })));
+        if let Ok(mut state) = gui.lock() {
+            state.wallpaper_scan_wakeup = Some(Arc::new(move || {
+                let byte = [1_u8];
+                let _ = unsafe { libc::write(img_w, byte.as_ptr().cast(), 1) };
+            }));
+        }
+    }
+    let mut aux_wayland: Option<(WaylandConnection, ShellWayland, u64)> = {
+        let mut core = WaylandConnection::new(ConnectionPurpose::Primary);
+        if core.connect().is_ok() {
+            let _ = core.roundtrip();
+            if let Some(mut shell) = ShellWayland::new(&core, CompositorKind::Hyprland) {
+                shell.synchronize(&mut core);
+                let _ = shell.dispatch_pending();
+                if let Some(conn) = core.live_connection() {
+                    let _ = conn.flush();
+                }
+                let serial = shell.state.clipboard.change_serial();
+                {
+                    let cfg = backends.borrow().config.config().clone();
+                    shell
+                        .state
+                        .clipboard
+                        .set_history_retention(cfg.shell.clipboard_enabled);
+                    shell
+                        .state
+                        .clipboard
+                        .set_keep_from_closed_apps(cfg.shell.clipboard_keep_from_closed_apps);
+                    let max_entries =
+                        usize::try_from(cfg.shell.clipboard_history_max_entries.max(1))
+                            .unwrap_or(100);
+                    shell
+                        .state
+                        .clipboard
+                        .set_history_limits(max_entries, 32 * 1024 * 1024);
+                    let persistence = backends.borrow_mut().encrypted_clipboard_persistence();
+                    shell.state.clipboard.set_persistence(persistence);
+                }
+                Some((core, shell, serial))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let mut clipboard_thumbnailer: Option<
+        kaze_wayland::shell_wl::clipboard_thumbnailer::ClipboardThumbnailer,
+    > = None;
+    let mut gamma_service = kaze_system::gamma_service::GammaService::new(
+        aux_wayland
+            .as_ref()
+            .is_some_and(|(_, shell, _)| shell.has_gamma_control()),
+    );
+    {
+        let (nl_cfg, loc_cfg) = gamma_configs_from(backends.borrow().config.config());
+        gamma_service.reload_at(nl_cfg, loc_cfg, SystemTime::now());
+    }
+    let mut applied_gamma_kelvin: Option<i32> = None;
+    let mut next_gamma_check: Option<Instant> = None;
+    let mut idle_tags: HashMap<u64, kaze_idle::Notification> = HashMap::new();
+    let mut idle_rev: HashMap<kaze_idle::Notification, u64> = HashMap::new();
+    let mut next_idle_tag: u64 = 0;
+    let mut last_caffeine_idle = false;
+    let mut last_screensaver_idle = false;
+    let mut pre_dim_brightness: Option<u8> = None;
+    let mut prev_wifi_hook: Option<bool> = None;
+    let mut prev_bt_hook: Option<bool> = None;
+    let mut prev_profile_hook: Option<String> = None;
+    if let Ok(mut services) = backends.try_borrow_mut() {
+        services.aux_wayland_idle = aux_wayland.is_some();
+    }
+    if let Some((core, shell, _)) = aux_wayland.as_mut() {
+        if let Ok(mut services) = backends.try_borrow_mut() {
+            let idle_cfg = services.config.config().idle.clone();
+            let behaviors = idle_behaviors_from_config(&idle_cfg);
+            let fade = f64::from(idle_cfg.pre_action_fade_seconds);
+            let mut notifier = AuxIdleNotifier {
+                core,
+                shell,
+                tags: &mut idle_tags,
+                reverse: &mut idle_rev,
+                next_tag: &mut next_idle_tag,
+            };
+            services.idle.reload(behaviors, fade, &mut notifier);
+        }
+    }
+    let mut prev_mod_bits: u32 = 0;
+    let mut idle_trim_needed = true;
+    reconcile_surfaces(
+        &mut presenter,
+        &gui,
+        &mut active_ids,
+        &mut active_popups,
+        &mut cached_specs,
+        &mut wallpaper_key,
+        &mut session_lock_active,
+        &mut locked_hint_sent,
+        &mut pending_sleep_cycle,
+        &power_services,
+        monitor_w,
+        monitor_h,
+    )?;
+
+    while !shutdown.load(Ordering::Acquire) && !SIGNAL_STOP.load(Ordering::Acquire) {
+        let loop_now = Instant::now();
+        let mut poll_fds = vec![libc::pollfd {
+            fd: presenter.wayland_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        let mut ipc_pfds = Vec::new();
+        ipc.append_poll_fds(&mut ipc_pfds);
+        let ipc_start = poll_fds.len();
+        let ipc_count = ipc_pfds.len();
+        for pfd in &ipc_pfds {
+            poll_fds.push(libc::pollfd {
+                fd: pfd.fd,
+                events: pfd.events,
+                revents: 0,
+            });
+        }
+        let ipc_timeout = ipc.poll_timeout_ms();
+        let live_idx = live_backends.wakeup_fd().map(|fd| {
+            let index = poll_fds.len();
+            poll_fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            index
+        });
+        let comp_idx = compositor.event_fd().map(|fd| {
+            let index = poll_fds.len();
+            poll_fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            index
+        });
+        let power_idx = power_services.wakeup_fd().map(|fd| {
+            let index = poll_fds.len();
+            poll_fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            index
+        });
+        let media_idx = media_net.wakeup_fd().map(|fd| {
+            let index = poll_fds.len();
+            poll_fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            index
+        });
+        let dmenu_start = poll_fds.len();
+        let (dmenu_count, dmenu_timeout) = live_features.append_dmenu_poll_fds(&mut poll_fds);
+        let net_start = poll_fds.len();
+        let (cal_net_count, http_net_count, net_timeout) =
+            live_features.append_network_poll_fds(&mut poll_fds);
+        let config_watch_fd = backends.borrow().config.watch_fd();
+        let config_idx = config_watch_fd.map(|fd| {
+            let index = poll_fds.len();
+            poll_fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            index
+        });
+        let pw_plan = live_backends.prepare_pipewire(loop_now);
+        let pw_start = poll_fds.len();
+        let pw_count = pw_plan.fds.len();
+        for pfd in &pw_plan.fds {
+            poll_fds.push(libc::pollfd {
+                fd: pfd.fd,
+                events: pfd.events as i16,
+                revents: 0,
+            });
+        }
+        let img_idx = img_pipe.map(|(img_r, _)| {
+            let index = poll_fds.len();
+            poll_fds.push(libc::pollfd {
+                fd: img_r,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            index
+        });
+        let lock_auth_idx = lock_auth.wakeup_fd().map(|fd| {
+            let index = poll_fds.len();
+            poll_fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            index
+        });
+        let storage_key_idx = backends.borrow().storage_key_poll_fd().map(|fd| {
+            let index = poll_fds.len();
+            poll_fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            index
+        });
+        let (aux_wl_idx, clip_start, clip_count, clip_deadline) =
+            if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                if let Some(conn) = core.live_connection() {
+                    let _ = conn.flush();
+                }
+                let wl_idx = core.poll_fd().map(|fd| {
+                    let index = poll_fds.len();
+                    poll_fds.push(libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    index
+                });
+                let before = poll_fds.len();
+                let start = shell.append_clipboard_fds(&mut poll_fds);
+                let count = poll_fds.len().saturating_sub(before);
+                (wl_idx, start, count, shell.clipboard_deadline())
+            } else {
+                (None, 0, 0, None)
+            };
+        let thumb_start = poll_fds.len();
+        if let Some(ref thumb) = clipboard_thumbnailer {
+            for bfd in thumb.pending_fds() {
+                use std::os::fd::AsRawFd;
+                poll_fds.push(libc::pollfd {
+                    fd: bfd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        let thumb_count = poll_fds.len().saturating_sub(thumb_start);
+        let mut need_monitor = false;
+        let mut animating = false;
+        let mut timeout_ms = ms_until_next_minute();
+        if let Ok(mut state) = gui.lock() {
+            state.expire_notifications(loop_now);
+            need_monitor = state.needs_system_monitor();
+            if compositor.event_fd().is_none() {
+                timeout_ms = timeout_ms.min(5000);
+            }
+            if state.spectrum_listening {
+                timeout_ms = timeout_ms.min(33);
+            } else if (state.panel_manager.active() == Some(&PanelId::ControlCenter)
+                && state.control_center.active_tab == ControlCenterTab::Media
+                && state.media_playing)
+                || state.bluetooth_scanning
+                || state.network_scanning
+            {
+                timeout_ms = timeout_ms.min(1000);
+            }
+            animating = state.motion.has_active_animations();
+            if !state.pending_clipboard_ops.is_empty()
+                || state.pending_theme_templates.is_some()
+                || state.pending_save_encrypted_notifications
+            {
+                timeout_ms = 0;
+            }
+            let osd_rem = state.osd.remaining_ms(loop_now);
+            if osd_rem > 0 {
+                timeout_ms = timeout_ms.min(osd_rem.min(i32::MAX as u64) as i32);
+            }
+            if let Some(timer_ms) = state.focus_timer_next_tick_ms(loop_now) {
+                timeout_ms = timeout_ms.min(timer_ms);
+            }
+            if let Some(rec_ms) = state.recording_next_tick_ms(loop_now) {
+                timeout_ms = timeout_ms.min(rec_ms);
+            }
+            if let Some((_, deadline)) = state.hot_corner_armed {
+                let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                let clamped = rem.max(1).min(i32::MAX as u128) as i32;
+                timeout_ms = timeout_ms.min(clamped);
+            }
+            if state.tooltip_shown.is_none() {
+                if let Some((_, _, deadline)) = state.tooltip_candidate {
+                    let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                    let clamped = rem.max(1).min(i32::MAX as u128) as i32;
+                    timeout_ms = timeout_ms.min(clamped);
+                }
+            }
+            if let Some(deadline) = state.tooltip_hide_deadline {
+                let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                let clamped = rem.max(1).min(i32::MAX as u128) as i32;
+                timeout_ms = timeout_ms.min(clamped);
+            }
+            if let Some(deadline) = state.wallpaper_next_slide_at {
+                let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                let clamped = rem.max(1).min(i32::MAX as u128) as i32;
+                timeout_ms = timeout_ms.min(clamped);
+            }
+            if let Some((_, deadline, _)) = state.session_countdown {
+                let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                let clamped = rem.clamp(1, 100) as i32;
+                timeout_ms = timeout_ms.min(clamped);
+            }
+            if let Some((_, deadline)) = state.panel_keyboard_relax_at {
+                let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                let clamped = rem.max(1).min(i32::MAX as u128) as i32;
+                timeout_ms = timeout_ms.min(clamped);
+            }
+            if let Some(ref drag) = state.dock_drag_press {
+                if drag.active.is_none() {
+                    let rem = drag
+                        .hold_deadline
+                        .saturating_duration_since(loop_now)
+                        .as_millis();
+                    let clamped = rem.max(1).min(i32::MAX as u128) as i32;
+                    timeout_ms = timeout_ms.min(clamped);
+                }
+            }
+            let now_ms = state.motion_elapsed_ms();
+            for ctrl in state
+                .bar_auto_hide_by_output
+                .values()
+                .chain(state.dock_auto_hide_by_output.values())
+            {
+                if let Some(deadline_ms) = ctrl.next_deadline_ms() {
+                    let rem = deadline_ms.saturating_sub(now_ms).max(1);
+                    timeout_ms = timeout_ms.min(rem.min(i32::MAX as u64) as i32);
+                }
+            }
+            if state.bar_has_active_marquee()
+                || state.has_bar_auto_hide_slide_animating()
+                || state.has_dock_auto_hide_slide_animating()
+            {
+                timeout_ms = timeout_ms.min(16);
+            }
+            let hovered_toast = state.hovered_toast_id;
+            for item in &state.notifications.items {
+                if Some(item.id) == hovered_toast
+                    || state.toast_paused_remaining.contains_key(&item.id)
+                {
+                    continue;
+                }
+                if let Some(deadline) = item.expiry_time {
+                    if deadline > loop_now {
+                        let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                        let clamped = rem.max(1).min(i32::MAX as u128) as i32;
+                        timeout_ms = timeout_ms.min(clamped);
+                    }
+                }
+            }
+        }
+        monitor.set_active(need_monitor);
+        if need_monitor {
+            if let Some(deadline) = monitor.deadline(loop_now) {
+                let rem = deadline.saturating_duration_since(loop_now).as_millis();
+                let clamped = rem.min(i32::MAX as u128) as i32;
+                timeout_ms = timeout_ms.min(clamped);
+            }
+        }
+        if let Some(repeat_dur) = presenter.next_repeat_timeout() {
+            let ms = repeat_dur.as_millis().max(1).min(i32::MAX as u128) as i32;
+            timeout_ms = timeout_ms.min(ms);
+        }
+        if animating {
+            if !presenter.has_pending_frames() {
+                presenter.request_frame();
+            }
+            timeout_ms = timeout_ms.min(50);
+        }
+        if ipc_timeout >= 0 {
+            timeout_ms = timeout_ms.min(ipc_timeout);
+        }
+        if dmenu_timeout >= 0 {
+            timeout_ms = timeout_ms.min(dmenu_timeout);
+        }
+        if net_timeout >= 0 {
+            timeout_ms = timeout_ms.min(net_timeout);
+        }
+        let pw_timeout = pw_plan.timeout_ms(loop_now);
+        if pw_timeout >= 0 {
+            timeout_ms = timeout_ms.min(pw_timeout);
+        }
+        if let Some(deadline) = clip_deadline {
+            let ms = deadline
+                .saturating_duration_since(loop_now)
+                .as_millis()
+                .max(1)
+                .min(i32::MAX as u128) as i32;
+            timeout_ms = timeout_ms.min(ms);
+        }
+        if let Some(deadline) = backends.borrow().config.next_deadline() {
+            let ms = deadline
+                .saturating_duration_since(loop_now)
+                .as_millis()
+                .min(i32::MAX as u128) as i32;
+            timeout_ms = timeout_ms.min(ms);
+        }
+        if let Some(deadline) = backends.borrow().idle.deadline() {
+            let ms = deadline
+                .saturating_duration_since(loop_now)
+                .as_millis()
+                .max(1)
+                .min(i32::MAX as u128) as i32;
+            timeout_ms = timeout_ms.min(ms);
+        }
+        if let Some(deadline) = next_gamma_check {
+            let ms = deadline
+                .saturating_duration_since(loop_now)
+                .as_millis()
+                .max(1)
+                .min(i32::MAX as u128) as i32;
+            timeout_ms = timeout_ms.min(ms);
+        }
+        if presenter.dispatch_pending().unwrap_or(0) > 0 {
+            timeout_ms = 0;
+        }
+        let _ = presenter.flush();
+        let ready = unsafe {
+            libc::poll(
+                poll_fds.as_mut_ptr(),
+                poll_fds.len() as libc::nfds_t,
+                timeout_ms,
+            )
+        };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.to_string());
+        }
+        if poll_fds[0].revents != 0 {
+            presenter.read_and_dispatch()?;
+            if let Ok(mut state) = gui.lock() {
+                state.render_telemetry = presenter.render_telemetry();
+            }
+            if presenter.take_focus_grab_cleared() {
+                if let Ok(mut state) = gui.lock() {
+                    let suppress_stale_clear = state
+                        .focus_grab_transition_grace_until
+                        .take()
+                        .is_some_and(|until| Instant::now() < until);
+                    let close_panel = !suppress_stale_clear
+                        && state.panel_manager.active().is_some_and(
+                            |panel| !matches!(panel, PanelId::Custom(name) if name == "settings"),
+                        );
+                    if close_panel {
+                        if state.dmenu_active {
+                            state.dmenu_finished = Some(None);
+                        }
+                        if let Some(cookie) = state.polkit_cookie.take() {
+                            state
+                                .pending_media_net
+                                .push(LiveMediaNetCommand::CancelPolkit { cookie });
+                        }
+                        state.close_panel_and_sync();
+                        state.dirty = true;
+                    }
+                    if state.active_tray_menu.is_some() {
+                        state.close_tray_menu();
+                    }
+                    state.flush_live_backends(
+                        &mut live_backends,
+                        &mut live_features,
+                        &media_net,
+                        &power_services,
+                    );
+                }
+            }
+            if presenter.take_lock_finished() {
+                session_lock_active = false;
+                if locked_hint_sent {
+                    power_services.send_command(LivePowerCommand::SetLockedHint(false));
+                    locked_hint_sent = false;
+                }
+                pending_sleep_cycle = None;
+                if let Ok(mut state) = gui.lock() {
+                    state.locked = false;
+                    state.lock_confirmed = false;
+                    state.lockscreen.reset_for_lock();
+                    state.dirty = true;
+                }
+            }
+            if presenter.is_session_locked() {
+                if !locked_hint_sent {
+                    power_services.send_command(LivePowerCommand::SetLockedHint(true));
+                    locked_hint_sent = true;
+                }
+                if let Some(cycle_id) = pending_sleep_cycle.take() {
+                    power_services.send_command(LivePowerCommand::AckSleepPrepared(cycle_id));
+                }
+                let mut suspend_now = false;
+                if let Ok(mut state) = gui.lock() {
+                    state.lock_confirmed = true;
+                    if state.pending_suspend_after_lock {
+                        state.pending_suspend_after_lock = false;
+                        suspend_now = true;
+                    }
+                }
+                if suspend_now {
+                    if let Ok(state) = gui.lock() {
+                        let _ = (state.session_runner)(SessionAction::Suspend);
+                    }
+                }
+            }
+            if presenter.outputs_changed() {
+                wallpaper_key = None;
+                let rects: Vec<(String, OutputRect)> = presenter
+                    .outputs()
+                    .into_iter()
+                    .filter(|o| !o.name.is_empty() && o.width > 0 && o.height > 0)
+                    .map(|o| {
+                        (
+                            o.name,
+                            OutputRect {
+                                x: o.x,
+                                y: o.y,
+                                width: o.width,
+                                height: o.height,
+                            },
+                        )
+                    })
+                    .collect();
+                if let Some((_, first)) = rects.first() {
+                    monitor_w = first.width.max(1);
+                    monitor_h = first.height.max(1);
+                }
+                if let Ok(mut state) = gui.lock() {
+                    state.all_output_rects = rects;
+                    state.monitor_w = monitor_w;
+                    state.monitor_h = monitor_h;
+                    state.pending_monitor_refresh = true;
+                    state.motion.set_scale(presenter.primary_scale());
+                    state.mark_all_dirty();
+                }
+            }
+            if presenter.take_wallpaper_redraw_needed() {
+                wallpaper_key = None;
+                if let Ok(mut state) = gui.lock() {
+                    state.mark_dirty("kaze-wallpaper");
+                    for (name, _) in state.all_output_rects.clone() {
+                        state.mark_dirty(&format!("kaze-wallpaper:{name}"));
+                    }
+                }
+            }
+            let dismissed_popups = presenter.drain_dismissed_popups();
+            if !dismissed_popups.is_empty() {
+                if let Ok(mut state) = gui.lock() {
+                    for pid in dismissed_popups {
+                        if pid == "kaze-tray-menu" || pid.starts_with("kaze-tray-submenu-") {
+                            state.close_tray_menu();
+                        }
+                    }
+                }
+            }
+            let closed_toplevels = presenter.drain_closed_toplevels();
+            if !closed_toplevels.is_empty() {
+                if let Ok(mut state) = gui.lock() {
+                    for closed_id in closed_toplevels {
+                        if closed_id == "kaze-panel" {
+                            state.close_panel_and_sync();
+                            state.settings_window_size = None;
+                            state.dirty = true;
+                        }
+                    }
+                }
+            }
+            if let Some(configured_size) = presenter.surface_configured_size("kaze-panel") {
+                if let Ok(mut state) = gui.lock() {
+                    let is_settings = matches!(
+                        state.panel_manager.active(),
+                        Some(PanelId::Custom(name)) if name == "settings"
+                    );
+                    if is_settings && state.settings_window_size != Some(configured_size) {
+                        state.settings_window_size = Some(configured_size);
+                        state.dirty = true;
+                    }
+                }
+            }
+            let _ = presenter.poll_key_repeat();
+            let events = presenter.drain_input_events_with_meta();
+            let input_serial = presenter.last_input_serial();
+            let caps_lock = presenter.caps_lock();
+            let mods = presenter.modifiers();
+            let mod_bits = (u32::from(mods.control) << 1)
+                | (u32::from(mods.alt) << 2)
+                | (u32::from(mods.super_key) << 3);
+            let dropped_mods = prev_mod_bits & !mod_bits;
+            prev_mod_bits = mod_bits;
+            let kb_layout = presenter.keyboard_layout().to_owned();
+            let focus_surface = presenter.pointer_focus_surface().map(str::to_owned);
+            let mut desired_cursor = None;
+            let mut switcher_focus_after_reconcile = false;
+            if let Ok(mut state) = gui.lock() {
+                state.current_modifiers = mods;
+                if input_serial.is_some() {
+                    state.last_input_serial = input_serial;
+                }
+                if state.panel_manager.active() == Some(&PanelId::Switcher) {
+                    if mod_bits != 0 {
+                        state.switcher_shortcut.capture(mod_bits);
+                    }
+                    let fast_tap_released =
+                        state.switcher_shortcut.complete_release_check(mod_bits);
+                    if fast_tap_released
+                        || (dropped_mods != 0
+                            && (state.switcher_shortcut.modifiers() & dropped_mods != 0
+                                || state.switcher_shortcut.has_pending_focus_check()))
+                    {
+                        if let Some((win_id, _)) =
+                            state.switcher.windows.get(state.switcher.selected).cloned()
+                        {
+                            state.pending_focus_window = Some(win_id);
+                        }
+                        state.close_panel_and_sync();
+                        state.switcher_shortcut.reset();
+                        state.mark_panel_dirty();
+                        switcher_focus_after_reconcile = true;
+                    }
+                }
+                if state.caps_lock != caps_lock || state.lockscreen.caps_lock != caps_lock {
+                    state.caps_lock = caps_lock;
+                    state.lockscreen.caps_lock = caps_lock;
+                    state.mark_bar_dirty();
+                    if state.locked {
+                        state.mark_lock_dirty();
+                    }
+                }
+                if !kb_layout.is_empty() && state.keyboard_layout != kb_layout {
+                    state.keyboard_layout = kb_layout;
+                    state.mark_bar_dirty();
+                    if state.locked {
+                        state.mark_lock_dirty();
+                    }
+                }
+                let mut start_move = false;
+                if !events.is_empty() {
+                    let was_switcher = state.panel_manager.active() == Some(&PanelId::Switcher);
+                    for (surface_id, event, scroll_meta) in events {
+                        let handled = state.handle_input_with_meta(&surface_id, event, scroll_meta);
+                        if handled && surface_id == "kaze-panel" {
+                            state.mark_panel_dirty();
+                        } else if handled
+                            && (surface_id == "kaze-lockscreen"
+                                || surface_id.starts_with("kaze-lockscreen:"))
+                        {
+                            state.mark_lock_dirty();
+                        } else if handled && surface_id == "kaze-pin" {
+                            state.mark_dirty("kaze-pin");
+                        }
+                    }
+                    state.apply_pending_pin_drag(monitor_w, monitor_h);
+                    if state.pending_toplevel_move {
+                        state.pending_toplevel_move = false;
+                        start_move = true;
+                    }
+                    if let Some(pw) = state.pending_lock_password.take() {
+                        lock_auth.start_pam(pw);
+                    }
+                    state.flush_live_backends(
+                        &mut live_backends,
+                        &mut live_features,
+                        &media_net,
+                        &power_services,
+                    );
+                    if was_switcher
+                        && state.panel_manager.active() != Some(&PanelId::Switcher)
+                        && state.pending_focus_window.is_some()
+                    {
+                        switcher_focus_after_reconcile = true;
+                    } else {
+                        state.flush_compositor(&mut compositor);
+                    }
+                    if let Ok(mut services) = backends.try_borrow_mut() {
+                        state.flush_backend_services(
+                            &mut services,
+                            Some(&mut dbus_to_mgr),
+                            Some(&live_backends),
+                        );
+                    }
+                    if state.request_shutdown {
+                        shutdown.store(true, Ordering::Release);
+                    }
+                }
+                desired_cursor = Some(state.desired_cursor_shape(focus_surface.as_deref()));
+                drop(state);
+                if switcher_focus_after_reconcile {
+                    let _ = reconcile_surfaces(
+                        &mut presenter,
+                        &gui,
+                        &mut active_ids,
+                        &mut active_popups,
+                        &mut cached_specs,
+                        &mut wallpaper_key,
+                        &mut session_lock_active,
+                        &mut locked_hint_sent,
+                        &mut pending_sleep_cycle,
+                        &power_services,
+                        monitor_w,
+                        monitor_h,
+                    );
+                    if let Ok(mut state) = gui.lock() {
+                        state.flush_compositor(&mut compositor);
+                    }
+                }
+                if start_move {
+                    presenter.start_toplevel_move("kaze-panel");
+                }
+            }
+            if let Some(shape) = desired_cursor {
+                presenter.set_cursor_shape(shape);
+            }
+        } else if presenter.poll_key_repeat() {
+            let repeated = presenter.drain_input_events_with_meta();
+            if !repeated.is_empty() {
+                if let Ok(mut state) = gui.lock() {
+                    for (surface_id, event, scroll_meta) in repeated {
+                        let handled = state.handle_input_with_meta(&surface_id, event, scroll_meta);
+                        if handled && surface_id == "kaze-panel" {
+                            state.mark_panel_dirty();
+                        } else if handled
+                            && (surface_id == "kaze-lockscreen"
+                                || surface_id.starts_with("kaze-lockscreen:"))
+                        {
+                            state.mark_lock_dirty();
+                        } else if handled && surface_id == "kaze-pin" {
+                            state.mark_dirty("kaze-pin");
+                        }
+                    }
+                    state.apply_pending_pin_drag(monitor_w, monitor_h);
+                    state.flush_live_backends(
+                        &mut live_backends,
+                        &mut live_features,
+                        &media_net,
+                        &power_services,
+                    );
+                    state.flush_compositor(&mut compositor);
+                    if state
+                        .pending_notif_actions
+                        .iter()
+                        .any(|(_, _, _, tok)| tok.is_empty())
+                    {
+                        if let Some((core, _, _)) = aux_wayland.as_mut() {
+                            if core.has_xdg_activation() {
+                                let req = core.request_activation_token(None);
+                                if !req.is_empty() {
+                                    let _ = core.roundtrip();
+                                    if let Some(tok) = core
+                                        .take_activation_tokens()
+                                        .find_map(|(r, t)| (r == req).then_some(t))
+                                    {
+                                        for (_, _, _, dst) in &mut state.pending_notif_actions {
+                                            if dst.is_empty() {
+                                                *dst = tok.clone();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(mut services) = backends.try_borrow_mut() {
+                        state.flush_backend_services(
+                            &mut services,
+                            Some(&mut dbus_to_mgr),
+                            Some(&live_backends),
+                        );
+                    }
+                    if state.request_shutdown {
+                        shutdown.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+        if thumb_count > 0 {
+            if let Some(ref mut thumb) = clipboard_thumbnailer {
+                let ready = poll_fds
+                    .get(thumb_start..thumb_start + thumb_count)
+                    .is_some_and(|s| s.iter().any(|p| p.revents != 0));
+                if ready && thumb.dispatch_ready() {
+                    if let Ok(mut state) = gui.lock() {
+                        state.mark_panel_dirty();
+                    }
+                }
+            }
+        }
+        if let Some((core, shell, last_clip_serial)) = aux_wayland.as_mut() {
+            let mut wl_dispatched = false;
+            if aux_wl_idx.is_some_and(|index| poll_fds[index].revents != 0) {
+                if let Some(conn) = core.live_connection() {
+                    if let Some(guard) = conn.prepare_read() {
+                        let _ = guard.read();
+                    }
+                }
+                let _ = core.dispatch_pending();
+                shell.synchronize(core);
+                let _ = shell.dispatch_pending();
+                wl_dispatched = true;
+            }
+            let clip_ready = clip_count > 0
+                && poll_fds
+                    .get(clip_start..clip_start + clip_count)
+                    .is_some_and(|slice| slice.iter().any(|pfd| pfd.revents != 0));
+            let clip_due = clip_deadline.is_some_and(|d| Instant::now() >= d);
+            if wl_dispatched || clip_ready || clip_due {
+                let _ = shell.dispatch_clipboard(&poll_fds, clip_start, Instant::now());
+            }
+            if shell.state.clipboard.has_pending_orphan_adopt() {
+                let qh = shell.queue_handle();
+                let globals = &shell.state.clipboard_globals;
+                let _ = shell.state.clipboard.adopt_orphan(globals, &qh);
+            }
+            let clip_ops = gui
+                .lock()
+                .map(|mut state| std::mem::take(&mut state.pending_clipboard_ops))
+                .unwrap_or_default();
+            let mut do_auto_paste = false;
+            if !clip_ops.is_empty() {
+                let qh = shell.queue_handle();
+                let globals = &shell.state.clipboard_globals;
+                for op in clip_ops {
+                    match op {
+                        PendingClipboardOp::CopyIndex(idx) => {
+                            if let Some(entry) = shell.state.clipboard.history().get(idx).cloned() {
+                                let _ = shell.state.clipboard.copy_entry(globals, entry, &qh);
+                            }
+                        }
+                        PendingClipboardOp::CopyIndexAndPaste(idx) => {
+                            if let Some(entry) = shell.state.clipboard.history().get(idx).cloned() {
+                                let _ = shell.state.clipboard.copy_entry(globals, entry, &qh);
+                                do_auto_paste = true;
+                            }
+                        }
+                        PendingClipboardOp::CopyText(text) => {
+                            let _ = shell.state.clipboard.copy_text(globals, text, &qh);
+                        }
+                        PendingClipboardOp::CopyImagePng(png) => {
+                            let _ = shell.state.clipboard.copy_image_png(globals, png, &qh);
+                        }
+                        PendingClipboardOp::TogglePin(idx) => {
+                            let current = shell
+                                .state
+                                .clipboard
+                                .history()
+                                .get(idx)
+                                .is_some_and(|e| e.pinned);
+                            if shell.state.clipboard.set_entry_pinned(idx, !current) && !current {
+                                let _ = shell.state.clipboard.promote_entry(idx);
+                            }
+                        }
+                        PendingClipboardOp::Delete(idx) => {
+                            let _ = shell.state.clipboard.remove_history_entry(idx);
+                        }
+                        PendingClipboardOp::ClearUnpinned => {
+                            shell.state.clipboard.clear_unpinned_history();
+                        }
+                        PendingClipboardOp::ClearAll => {
+                            shell.state.clipboard.clear_history();
+                        }
+                        PendingClipboardOp::SetPaused(paused) => {
+                            shell.state.clipboard.set_paused(paused);
+                        }
+                    }
+                }
+                if let Some(conn) = core.live_connection() {
+                    let _ = conn.flush();
+                }
+                shell.state.clipboard.sync_persistence();
+            }
+            if do_auto_paste {
+                let _ = reconcile_surfaces(
+                    &mut presenter,
+                    &gui,
+                    &mut active_ids,
+                    &mut active_popups,
+                    &mut cached_specs,
+                    &mut wallpaper_key,
+                    &mut session_lock_active,
+                    &mut locked_hint_sent,
+                    &mut pending_sleep_cycle,
+                    &power_services,
+                    monitor_w,
+                    monitor_h,
+                );
+                let paste_shortcut = gui.lock().map_or(
+                    kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlV,
+                    |mut s| {
+                        s.pending_clipboard_auto_paste = false;
+                        match s.settings.config.shell.clipboard_auto_paste {
+                            kaze_config::config_types::ClipboardAutoPasteMode::CtrlShiftV => {
+                                kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlShiftV
+                            }
+                            kaze_config::config_types::ClipboardAutoPasteMode::ShiftInsert => {
+                                kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::ShiftInsert
+                            }
+                            kaze_config::config_types::ClipboardAutoPasteMode::Auto => {
+                                let app = s
+                                    .cc_last_focused_app
+                                    .as_ref()
+                                    .map(|(a, _)| a.to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                if matches!(
+                                    app.as_str(),
+                                    "foot" | "kitty" | "alacritty" | "wezterm" | "ghostty" | "konsole"
+                                ) {
+                                    kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlShiftV
+                                } else {
+                                    kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlV
+                                }
+                            }
+                            _ => kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlV,
+                        }
+                    },
+                );
+                if let Some(conn) = core.live_connection() {
+                    let qh = shell.queue_handle();
+                    let _ =
+                        shell
+                            .state
+                            .virtual_keyboard
+                            .send_paste_shortcut(paste_shortcut, conn, &qh);
+                    let _ = conn.flush();
+                }
+            }
+            let serial = shell.state.clipboard.change_serial();
+            if serial != *last_clip_serial {
+                *last_clip_serial = serial;
+                if let Some(img_entry) = shell
+                    .state
+                    .clipboard
+                    .history()
+                    .iter()
+                    .find(|e| e.is_image())
+                {
+                    let thumb = clipboard_thumbnailer.get_or_insert_with(Default::default);
+                    let id = format!("clip:{}", img_entry.data.len());
+                    if thumb.find(&id, 128).is_none() {
+                        let _ = thumb.request(id, 128, Arc::clone(&img_entry.data));
+                    }
+                }
+                if let Ok(mut state) = gui.lock() {
+                    state.sync_clipboard_from_wayland(&shell.state.clipboard);
+                }
+                shell.state.clipboard.sync_persistence();
+            }
+            let idle_events = shell.drain_idle_events();
+            if !idle_events.is_empty() {
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    let now_idle = Instant::now();
+                    for (tag, is_idle) in idle_events {
+                        if let Some(&notif) = idle_tags.get(&tag) {
+                            let mut notifier = AuxIdleNotifier {
+                                core,
+                                shell,
+                                tags: &mut idle_tags,
+                                reverse: &mut idle_rev,
+                                next_tag: &mut next_idle_tag,
+                            };
+                            services
+                                .idle
+                                .notification(notif, is_idle, now_idle, &mut notifier);
+                        }
+                    }
+                }
+            }
+        }
+        if storage_key_idx.is_some_and(|index| poll_fds[index].revents != 0) {
+            if let Ok(mut services) = backends.try_borrow_mut() {
+                services.dispatch_storage_key_poll();
+                if let Some(provider) = services.storage_key_provider() {
+                    live_features.set_storage_key_provider(provider);
+                }
+                if let Some((_, shell, last_clip_serial)) = aux_wayland.as_mut() {
+                    if shell.state.clipboard.persistence_state()
+                        != kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
+                    {
+                        shell.state.clipboard.retry_persistence();
+                        if shell.state.clipboard.persistence_state()
+                            == kaze_wayland::shell_wl::clipboard_service::ClipboardPersistenceState::Ready
+                        {
+                            shell.state.clipboard.sync_persistence();
+                            *last_clip_serial = shell.state.clipboard.change_serial();
+                            if let Ok(mut state) = gui.lock() {
+                                state.sync_clipboard_from_wayland(&shell.state.clipboard);
+                            }
+                        }
+                    }
+                }
+                let save_pending = gui
+                    .lock()
+                    .map(|mut state| {
+                        let pending = state.pending_save_encrypted_notifications;
+                        if pending {
+                            state.pending_save_encrypted_notifications = false;
+                        }
+                        pending
+                    })
+                    .unwrap_or(false);
+                if save_pending {
+                    let _ = services.save_encrypted_notification_history();
+                }
+            }
+        }
+        if lock_auth_idx.is_some_and(|index| poll_fds[index].revents != 0) {
+            let current_gen = lock_auth.generation();
+            let auth_events = lock_auth.drain_events();
+            let mut restart_fp = false;
+            if let Ok(mut state) = gui.lock() {
+                for ev in auth_events {
+                    match ev {
+                        live_session::LockAuthEvent::PamResult {
+                            generation,
+                            ok,
+                            message,
+                        } if generation == current_gen => {
+                            if ok {
+                                state.locked = false;
+                                state.lock_confirmed = false;
+                                state.lockscreen.reset_for_lock();
+                            } else {
+                                state.lockscreen.set_auth_failed(message);
+                                if state.locked && state.settings.config.lockscreen.fingerprint {
+                                    restart_fp = true;
+                                }
+                            }
+                            state.dirty = true;
+                        }
+                        live_session::LockAuthEvent::FingerprintStatus {
+                            generation,
+                            message,
+                            is_error,
+                        } if generation == current_gen => {
+                            state.lockscreen.fingerprint_status = message;
+                            state.lockscreen.fingerprint_error = is_error;
+                            state.dirty = true;
+                        }
+                        live_session::LockAuthEvent::FingerprintAuthenticated { generation }
+                            if generation == current_gen =>
+                        {
+                            state.locked = false;
+                            state.lock_confirmed = false;
+                            state.lockscreen.reset_for_lock();
+                            state.dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if restart_fp {
+                let sleeping = gui
+                    .lock()
+                    .map(|state| state.lock_grace_revoked)
+                    .unwrap_or(false)
+                    || pending_sleep_cycle.is_some();
+                lock_auth.start_fingerprint(sleeping);
+            }
+        }
+        if img_idx.is_some_and(|index| poll_fds[index].revents != 0) {
+            idle_trim_needed = true;
+            if let Some((img_r, _)) = img_pipe {
+                drain_wakeup_pipe(img_r);
+            }
+            if let Ok(mut state) = gui.lock() {
+                let scanned = state
+                    .wallpaper_scan_rx
+                    .as_ref()
+                    .and_then(|rx| rx.try_recv().ok());
+                if let Some(entries) = scanned {
+                    state.wallpaper_scan_rx = None;
+                    state.apply_scanned_wallpapers(entries);
+                }
+                if let Some((wp_path, style, generated, dark)) = state
+                    .wallpaper_palette_rx
+                    .as_ref()
+                    .and_then(|rx| rx.try_recv().ok())
+                {
+                    state.wallpaper_palette_rx = None;
+                    if state.wallpaper_path.as_deref() == Some(wp_path.as_str()) {
+                        state.style = style;
+                        state.dark_mode = dark;
+                        state.trigger_theme_templates(generated, dark);
+                        state
+                            .pending_hooks
+                            .push((kaze_hooks::HookKind::ColorsChanged, Vec::new()));
+                        state.dirty = true;
+                        if let Some((gen_pal, gen_dark)) = state.pending_theme_templates.take() {
+                            live_features.sync_theme(
+                                &state.settings.config,
+                                state.wallpaper_path.as_deref(),
+                            );
+                            if let Some(pal) = gen_pal {
+                                live_features.apply_theme_templates_service(
+                                    &state.settings.config,
+                                    &pal,
+                                    gen_dark,
+                                    state.wallpaper_path.as_deref(),
+                                );
+                            } else {
+                                LiveFeatures::sync_color_scheme_async(
+                                    &state.settings.config,
+                                    gen_dark,
+                                );
+                            }
+                        }
+                    }
+                }
+                while let Ok(job) = state.capture_job_rx.try_recv() {
+                    match job {
+                        CaptureJobResult::OcrDone(Ok(text)) => {
+                            let preview = sanitize_short_text(&text, 120);
+                            state
+                                .pending_clipboard_ops
+                                .push(PendingClipboardOp::CopyText(text.clone()));
+                            spawn_detached_wl_copy_text(text.clone());
+                            state.clipboard.entries.insert(
+                                0,
+                                ClipboardEntry {
+                                    text,
+                                    pinned: false,
+                                },
+                            );
+                            state.push_transient_notification(
+                                9962,
+                                "Kaze Capture".to_owned(),
+                                "OCR text copied".to_owned(),
+                                preview,
+                                Duration::from_secs(4),
+                            );
+                        }
+                        CaptureJobResult::OcrDone(Err((summary, body))) => {
+                            state.push_transient_notification(
+                                9962,
+                                "Kaze Capture".to_owned(),
+                                summary,
+                                body,
+                                Duration::from_secs(4),
+                            );
+                        }
+                        CaptureJobResult::QrDone(Ok(text)) => {
+                            let preview = sanitize_short_text(&text, 120);
+                            state
+                                .pending_clipboard_ops
+                                .push(PendingClipboardOp::CopyText(text.clone()));
+                            spawn_detached_wl_copy_text(text.clone());
+                            state.clipboard.entries.insert(
+                                0,
+                                ClipboardEntry {
+                                    text,
+                                    pinned: false,
+                                },
+                            );
+                            state.push_transient_notification(
+                                9963,
+                                "Kaze Capture".to_owned(),
+                                "QR code copied".to_owned(),
+                                preview,
+                                Duration::from_secs(4),
+                            );
+                        }
+                        CaptureJobResult::QrDone(Err((summary, body))) => {
+                            state.push_transient_notification(
+                                9963,
+                                "Kaze Capture".to_owned(),
+                                summary,
+                                body,
+                                Duration::from_secs(4),
+                            );
+                        }
+                        CaptureJobResult::PinPngCopied(png) => {
+                            state
+                                .pending_clipboard_ops
+                                .push(PendingClipboardOp::CopyImagePng(png.clone()));
+                            spawn_detached_wl_copy_png(png);
+                            state.push_transient_notification(
+                                9964,
+                                "Kaze Pin".to_owned(),
+                                "Pinned image copied".to_owned(),
+                                "Copied PNG to clipboard.".to_owned(),
+                                Duration::from_secs(3),
+                            );
+                        }
+                    }
+                }
+                state.mark_panel_dirty();
+                state.mark_dock_dirty();
+                state.mark_toast_dirty();
+                state.mark_wallpaper_dirty();
+                if state.locked {
+                    state.mark_lock_dirty();
+                }
+            }
+        }
+        if ipc_count > 0 {
+            let mut ipc_dispatched = Vec::with_capacity(ipc_count);
+            let mut ipc_ready = false;
+            for offset in 0..ipc_count {
+                let entry = poll_fds[ipc_start + offset];
+                if entry.revents != 0 {
+                    ipc_ready = true;
+                }
+                ipc_dispatched.push(kaze_core::core::poll_source::PollFd {
+                    fd: entry.fd,
+                    events: entry.events,
+                    revents: entry.revents,
+                });
+            }
+            if let Ok(mut state) = gui.lock() {
+                if aux_wayland.is_none() {
+                    state.pending_clipboard_ops.clear();
+                }
+            }
+            if ipc_ready || ipc_timeout == 0 {
+                ipc.dispatch_poll(&ipc_dispatched);
+                if let Ok(mut state) = gui.lock() {
+                    state.flush_live_backends(
+                        &mut live_backends,
+                        &mut live_features,
+                        &media_net,
+                        &power_services,
+                    );
+                    state.flush_compositor(&mut compositor);
+                    if let Ok(mut services) = backends.try_borrow_mut() {
+                        state.flush_backend_services(
+                            &mut services,
+                            Some(&mut dbus_to_mgr),
+                            Some(&live_backends),
+                        );
+                        state.sync_notifications_from_backend(&services);
+                    }
+                }
+            }
+        }
+        if let Ok(mut state) = gui.lock() {
+            if state.has_pending_backend_work() {
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    state.flush_backend_services(
+                        &mut services,
+                        Some(&mut dbus_to_mgr),
+                        Some(&live_backends),
+                    );
+                }
+            }
+        }
+        ipc.flush_deferred();
+        if let Some(index) = live_idx {
+            if poll_fds[index].revents != 0 {
+                let events = live_backends.drain_events();
+                if let Ok(mut state) = gui.lock() {
+                    if let Ok(mut services) = backends.try_borrow_mut() {
+                        state.apply_live_events(events, Some(&mut services), &mut dbus_to_mgr);
+                    } else {
+                        state.apply_live_events(events, None, &mut dbus_to_mgr);
+                    }
+                }
+            }
+        }
+        if let Some(index) = comp_idx {
+            if poll_fds[index].revents != 0 && compositor.dispatch_events() {
+                if let Ok(mut state) = gui.lock() {
+                    state.sync_from_compositor(&compositor);
+                    state.flush_compositor(&mut compositor);
+                }
+            }
+        }
+        if let Some(index) = power_idx {
+            if poll_fds[index].revents != 0 {
+                let events = power_services.drain_events();
+                let brightness_done = power_services.drain_brightness_completions();
+                let mut displays_updated = false;
+                if !brightness_done.is_empty() {
+                    let b_now = Instant::now();
+                    let b_wall = SystemTime::now();
+                    for done in brightness_done {
+                        power_services.brightness.complete(done, b_now, b_wall);
+                        displays_updated = true;
+                    }
+                    if let Some(next_job) = power_services.brightness.take_job(b_now) {
+                        power_services.submit_brightness_job(next_job);
+                    }
+                }
+                let mut sleep_cycle_to_lock: Option<u64> = None;
+                let mut sleep_state_change: Option<bool> = None;
+                let mut cancel_dmenu_now = false;
+                if let Ok(mut state) = gui.lock() {
+                    if displays_updated {
+                        state.monitor_displays = power_services.brightness.displays().to_vec();
+                        state.mark_bar_dirty();
+                        if state.panel_manager.active().is_some() {
+                            state.mark_panel_dirty();
+                        }
+                    }
+                    for event in events {
+                        match event {
+                            LivePowerEvent::PrepareForSleep {
+                                cycle_id,
+                                sleeping: true,
+                            } => {
+                                sleep_state_change = Some(true);
+                                state.lock_grace_revoked = true;
+                                if state.settings.config.lockscreen.enabled
+                                    && state.settings.config.lockscreen.lock_before_suspend
+                                {
+                                    state.begin_lock(true);
+                                    if state.dmenu_active {
+                                        state.dmenu_active = false;
+                                        state.dmenu_finished = None;
+                                        state.active_dmenu_source_command = None;
+                                        state.last_bar_exec_command = None;
+                                        state.suppress_bar_exec_dmenu_until = None;
+                                        state.last_bar_exec_anchor = None;
+                                        cancel_dmenu_now = true;
+                                    }
+                                    sleep_cycle_to_lock = Some(cycle_id);
+                                } else {
+                                    power_services
+                                        .send_command(LivePowerCommand::AckSleepPrepared(cycle_id));
+                                }
+                            }
+                            LivePowerEvent::PrepareForSleep {
+                                sleeping: false, ..
+                            } => {
+                                sleep_state_change = Some(false);
+                                pending_sleep_cycle = None;
+                                state.lock_grace_revoked = false;
+                                state.refresh_clock();
+                                let cfg = state.settings.config.clone();
+                                let wp = state.wallpaper_path.clone();
+                                state.apply_config(cfg, wp);
+                                state.pending_gamma_sync = true;
+                                state
+                                    .pending_media_net
+                                    .push(LiveMediaNetCommand::RefreshBluetoothAfterResume);
+                                state.cc_weather_refresh_requested = true;
+                                state.dirty = true;
+                            }
+                            LivePowerEvent::BatteryChanged {
+                                percent,
+                                charging,
+                                plugged,
+                                on_battery,
+                                time_remaining,
+                                details,
+                            } => {
+                                let hook_state = kaze_hooks::battery_hook_state::UPowerState {
+                                    percentage: f64::from(percent.unwrap_or(0)),
+                                    state: if charging {
+                                        kaze_hooks::battery_hook_state::BatteryState::Charging
+                                    } else if plugged {
+                                        kaze_hooks::battery_hook_state::BatteryState::FullyCharged
+                                    } else {
+                                        kaze_hooks::battery_hook_state::BatteryState::Discharging
+                                    },
+                                    is_present: percent.is_some(),
+                                    on_battery: on_battery.unwrap_or(!plugged),
+                                    ..Default::default()
+                                };
+                                for ev in state.battery_hook_state.update(&hook_state) {
+                                    let pairs =
+                                        ev.env.into_iter().map(|e| (e.name, e.value)).collect();
+                                    state.pending_hooks.push((ev.kind, pairs));
+                                }
+                                if percent != state.battery_percent
+                                    || charging != state.battery_charging
+                                    || plugged != state.battery_plugged
+                                    || time_remaining != state.battery_time_remaining
+                                    || details != state.battery_details
+                                {
+                                    state.battery_percent = percent;
+                                    state.battery_charging = charging;
+                                    state.battery_plugged = plugged;
+                                    state.battery_time_remaining = time_remaining;
+                                    state.battery_details = details;
+                                    state.mark_bar_dirty();
+                                    state.mark_desktop_widgets_dirty();
+                                    if state.panel_manager.active() == Some(&PanelId::ControlCenter)
+                                    {
+                                        state.mark_panel_dirty();
+                                    }
+                                }
+                            }
+                            LivePowerEvent::PowerProfilesList(list) => {
+                                state.power_profiles = list;
+                                if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                                    state.mark_panel_dirty();
+                                }
+                            }
+                            LivePowerEvent::PowerProfilesInhibited(reason) => {
+                                state.performance_inhibited = reason;
+                                if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                                    state.mark_panel_dirty();
+                                }
+                            }
+                            LivePowerEvent::BatteryExtrasChanged {
+                                health_percent,
+                                cycles,
+                                charge_supported,
+                                charge_enabled,
+                                charge_percent,
+                                battery_path,
+                                peripherals,
+                            } => {
+                                state.battery_health_percent = health_percent;
+                                state.battery_cycles = cycles;
+                                state.charge_threshold_supported = charge_supported;
+                                state.charge_threshold_enabled = charge_enabled;
+                                state.charge_threshold_percent = charge_percent;
+                                state.battery_sysfs_path = battery_path;
+                                state.peripheral_batteries = peripherals;
+                                if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                                    state.mark_panel_dirty();
+                                }
+                            }
+                            LivePowerEvent::KeyboardBacklightChanged {
+                                level,
+                                max,
+                                available,
+                            } => {
+                                state.keyboard_backlight_level = level;
+                                state.keyboard_backlight_max = max;
+                                state.keyboard_backlight_available = available;
+                                state.mark_bar_dirty();
+                                if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                                    state.mark_panel_dirty();
+                                }
+                            }
+                            LivePowerEvent::PowerProfileChanged(profile) => {
+                                if prev_profile_hook
+                                    .as_deref()
+                                    .is_some_and(|prev| prev != profile)
+                                {
+                                    state.pending_hooks.push((
+                                        kaze_hooks::HookKind::PowerProfileChanged,
+                                        vec![(
+                                            "KAZE_SHELL_POWER_PROFILE".to_owned(),
+                                            profile.clone(),
+                                        )],
+                                    ));
+                                }
+                                prev_profile_hook = Some(profile.clone());
+                                state.power_profile = profile;
+                                state.control_center.power_profile =
+                                    state.power_profile != "balanced";
+                                state.mark_bar_dirty();
+                                if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                                    state.mark_panel_dirty();
+                                }
+                            }
+                            LivePowerEvent::BrightnessChanged(percent) => {
+                                state.brightness_percent = percent;
+                                if let Some(value) = percent {
+                                    state.control_center.brightness = f32::from(value) / 100.0;
+                                }
+                                state.mark_bar_dirty();
+                                state.mark_osd_dirty();
+                                if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                                    state.mark_panel_dirty();
+                                }
+                            }
+                            LivePowerEvent::CaffeineChanged(active) => {
+                                state.caffeine_active = active;
+                                state.control_center.caffeine = active;
+                                state.mark_bar_dirty();
+                                if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                                    state.mark_panel_dirty();
+                                }
+                            }
+                            LivePowerEvent::SessionLockChanged(locked) => {
+                                if locked {
+                                    if state.settings.config.lockscreen.enabled
+                                        && state.begin_lock(false)
+                                    {
+                                        if state.dmenu_active {
+                                            state.dmenu_active = false;
+                                            state.dmenu_finished = None;
+                                            state.active_dmenu_source_command = None;
+                                            state.last_bar_exec_command = None;
+                                            state.suppress_bar_exec_dmenu_until = None;
+                                            state.last_bar_exec_anchor = None;
+                                            cancel_dmenu_now = true;
+                                        }
+                                        state.close_panel_and_sync();
+                                        state.cancel_polkit_if_inactive();
+                                        state.dirty = true;
+                                    }
+                                } else if state.locked {
+                                    state.locked = false;
+                                    state.lock_confirmed = false;
+                                    state.lockscreen.reset_for_lock();
+                                    state.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(sleeping) = sleep_state_change {
+                    if let Ok(mut services) = backends.try_borrow_mut() {
+                        services.aux_wayland_idle = aux_wayland.is_some();
+                    }
+                    if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                        if let Ok(mut services) = backends.try_borrow_mut() {
+                            let mut notifier = AuxIdleNotifier {
+                                core,
+                                shell,
+                                tags: &mut idle_tags,
+                                reverse: &mut idle_rev,
+                                next_tag: &mut next_idle_tag,
+                            };
+                            services.idle.prepare_for_sleep(sleeping, &mut notifier);
+                        }
+                    }
+                }
+                if cancel_dmenu_now {
+                    live_features.finish_dmenu(None);
+                }
+                if let Some(cycle_id) = sleep_cycle_to_lock {
+                    let was_locked_sleep = session_lock_active;
+                    pending_sleep_cycle = Some(cycle_id);
+                    let _ = reconcile_surfaces(
+                        &mut presenter,
+                        &gui,
+                        &mut active_ids,
+                        &mut active_popups,
+                        &mut cached_specs,
+                        &mut wallpaper_key,
+                        &mut session_lock_active,
+                        &mut locked_hint_sent,
+                        &mut pending_sleep_cycle,
+                        &power_services,
+                        monitor_w,
+                        monitor_h,
+                    );
+                    if session_lock_active && !was_locked_sleep {
+                        hook_manager.fire(kaze_hooks::HookKind::SessionLocked);
+                        if let Ok(mut services) = backends.try_borrow_mut() {
+                            services.aux_wayland_idle = aux_wayland.is_some();
+                        }
+                        if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                            if let Ok(mut services) = backends.try_borrow_mut() {
+                                let mut notifier = AuxIdleNotifier {
+                                    core,
+                                    shell,
+                                    tags: &mut idle_tags,
+                                    reverse: &mut idle_rev,
+                                    next_tag: &mut next_idle_tag,
+                                };
+                                services.idle.set_locked(true, &mut notifier);
+                            }
+                        }
+                        lock_auth.bump_generation();
+                        let enable_fp = gui
+                            .lock()
+                            .map(|state| state.settings.config.lockscreen.fingerprint)
+                            .unwrap_or(false);
+                        if enable_fp {
+                            lock_auth.start_fingerprint(true);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(index) = media_idx {
+            if poll_fds[index].revents != 0 {
+                let events = media_net.drain_events();
+                let mut cancel_dmenu_now = false;
+                if let Ok(mut state) = gui.lock() {
+                    for event in events {
+                        match event {
+                            LiveMediaNetEvent::Snapshot(snap)
+                            | LiveMediaNetEvent::BluetoothChanged(snap) => {
+                                if prev_wifi_hook.is_some_and(|prev| prev != snap.wifi_enabled) {
+                                    let kind = if snap.wifi_enabled {
+                                        kaze_hooks::HookKind::WifiEnabled
+                                    } else {
+                                        kaze_hooks::HookKind::WifiDisabled
+                                    };
+                                    state.pending_hooks.push((kind, Vec::new()));
+                                }
+                                prev_wifi_hook = Some(snap.wifi_enabled);
+                                if prev_bt_hook.is_some_and(|prev| prev != snap.bluetooth_powered) {
+                                    let kind = if snap.bluetooth_powered {
+                                        kaze_hooks::HookKind::BluetoothEnabled
+                                    } else {
+                                        kaze_hooks::HookKind::BluetoothDisabled
+                                    };
+                                    state.pending_hooks.push((kind, Vec::new()));
+                                }
+                                prev_bt_hook = Some(snap.bluetooth_powered);
+                                state.apply_media_net_snapshot(snap);
+                            }
+                            LiveMediaNetEvent::NetworkSecretRequested {
+                                id,
+                                ssid,
+                                subtitle,
+                                is_enterprise,
+                            } => {
+                                let mut pw = TextInput::new("");
+                                let mut un = TextInput::new("");
+                                if is_enterprise {
+                                    un.focus(true, state.motion_elapsed_ms());
+                                } else {
+                                    pw.focus(true, state.motion_elapsed_ms());
+                                }
+                                state.cc_network_prompt = Some(CcNetworkPrompt {
+                                    id,
+                                    title: ssid,
+                                    subtitle,
+                                    ap_path: None,
+                                    is_enterprise,
+                                    username: un,
+                                    password: pw,
+                                    revealed: false,
+                                    error: String::new(),
+                                    focus_identity: is_enterprise,
+                                });
+                                state.mark_panel_dirty();
+                            }
+                            LiveMediaNetEvent::BluetoothPairingRequested {
+                                id,
+                                device: _,
+                                device_name,
+                                kind,
+                                pin,
+                            } => {
+                                let mut input = TextInput::new("");
+                                input.focus(true, state.motion_elapsed_ms());
+                                state.cc_bluetooth_pairing = Some(CcBluetoothPairing {
+                                    id,
+                                    device_name,
+                                    kind,
+                                    pin,
+                                    input,
+                                });
+                                state.mark_panel_dirty();
+                            }
+                            LiveMediaNetEvent::BluetoothPairingCancelled => {
+                                state.cc_bluetooth_pairing = None;
+                                state.mark_panel_dirty();
+                            }
+                            LiveMediaNetEvent::PolkitRequested {
+                                cookie,
+                                action: _,
+                                message,
+                                icon,
+                                identities,
+                            } => {
+                                if state.dmenu_active {
+                                    state.dmenu_active = false;
+                                    state.dmenu_finished = None;
+                                    state.active_dmenu_source_command = None;
+                                    state.last_bar_exec_command = None;
+                                    state.suppress_bar_exec_dmenu_until = None;
+                                    state.last_bar_exec_anchor = None;
+                                    cancel_dmenu_now = true;
+                                }
+                                state.polkit_cookie = Some(cookie);
+                                state.polkit_uids = identities.clone();
+                                state.polkit_icon_name = icon;
+                                state.polkit_prompt = "Password:".to_owned();
+                                state.polkit_authenticating = false;
+                                state.polkit.action_message = message;
+                                state.polkit.error_message.clear();
+                                state.polkit.set_password("");
+                                state.polkit.identities =
+                                    identities.into_iter().map(resolve_uid_username).collect();
+                                state.polkit.select_identity(0);
+                                state.open_panel_and_sync(PanelId::Custom("polkit".into()));
+                                state.mark_panel_dirty();
+                            }
+                            LiveMediaNetEvent::PolkitPrompt { cookie, prompt } => {
+                                if state.polkit_cookie.as_deref() == Some(cookie.as_str())
+                                    && !prompt.trim().is_empty()
+                                {
+                                    state.polkit_prompt = prompt;
+                                    state.mark_panel_dirty();
+                                }
+                            }
+                            LiveMediaNetEvent::PolkitAttemptFailed { cookie, error } => {
+                                if state.polkit_cookie.as_deref() == Some(cookie.as_str()) {
+                                    state.polkit_authenticating = false;
+                                    state.polkit.error_message = error;
+                                    state.polkit.set_password("");
+                                    state.mark_panel_dirty();
+                                }
+                            }
+                            LiveMediaNetEvent::PolkitClosed { cookie, .. } => {
+                                if state.polkit_cookie.as_deref() == Some(cookie.as_str()) {
+                                    state.polkit_cookie = None;
+                                    state.polkit_authenticating = false;
+                                    state.polkit.error_message.clear();
+                                    state.polkit.set_password("");
+                                    if matches!(
+                                        state.panel_manager.active(),
+                                        Some(PanelId::Custom(name)) if name == "polkit"
+                                    ) {
+                                        state.close_panel_and_sync();
+                                    }
+                                    state.mark_panel_dirty();
+                                }
+                            }
+                        }
+                    }
+                }
+                if cancel_dmenu_now {
+                    live_features.finish_dmenu(None);
+                }
+            }
+        }
+        {
+            let cal_slice = poll_fds
+                .get(net_start..net_start + cal_net_count)
+                .unwrap_or_default();
+            let http_slice = poll_fds
+                .get(net_start + cal_net_count..net_start + cal_net_count + http_net_count)
+                .unwrap_or_default();
+            let (cal_changed, weather_changed, reminders) =
+                live_features.dispatch_network_poll(cal_slice, http_slice);
+            let art_done = live_features.media_art_downloaded.take();
+            let palette_ready = live_features.take_community_palette_ready();
+            if cal_changed
+                || weather_changed
+                || !reminders.is_empty()
+                || art_done.is_some()
+                || palette_ready
+            {
+                let mut theme_apply_req = None;
+                if let Ok(mut state) = gui.lock() {
+                    if palette_ready {
+                        let (style, generated, dark) =
+                            LiveFeatures::resolve_theme_style_with_wallpaper(
+                                &state.settings.config,
+                                state.wallpaper_path.as_deref(),
+                            );
+                        state.style = style;
+                        state.dark_mode = dark;
+                        state.trigger_theme_templates(generated, dark);
+                        state
+                            .pending_hooks
+                            .push((kaze_hooks::HookKind::ColorsChanged, Vec::new()));
+                        state.mark_all_dirty();
+                        if let Some((gen_pal, gen_dark)) = state.pending_theme_templates.take() {
+                            theme_apply_req = Some((
+                                state.settings.config.clone(),
+                                state.wallpaper_path.clone(),
+                                gen_pal,
+                                gen_dark,
+                            ));
+                        }
+                    }
+                    if cal_changed {
+                        state.calendar.events = live_features.calendar_events().to_vec();
+                        state.mark_bar_dirty();
+                        state.mark_desktop_widgets_dirty();
+                        if matches!(
+                            state.panel_manager.active(),
+                            Some(PanelId::ControlCenter | PanelId::Calendar)
+                        ) {
+                            state.mark_panel_dirty();
+                        }
+                    }
+                    if weather_changed {
+                        if let Some(snap) = live_features.weather_snapshot() {
+                            let imp = live_features.weather_imperial();
+                            let unit = if imp { "F" } else { "C" };
+                            let wunit = if imp { "mph" } else { "km/h" };
+                            let conv = |c: f64| if imp { c * 1.8 + 32.0 } else { c };
+                            let conv_w = |k: f64| if imp { k * 0.621_371 } else { k };
+                            state.cc_weather_location = snap.location_name.clone();
+                            state.cc_weather_glyph =
+                                kaze_system::weather_service::WeatherService::glyph_for_code(
+                                    snap.current.weather_code,
+                                    snap.current.is_day,
+                                )
+                                .to_owned();
+                            state.cc_weather_temp =
+                                format!("{:.0}{}", conv(snap.current.temperature_c), unit);
+                            state.cc_weather_desc =
+                                kaze_system::weather_service::WeatherService::short_description_for_code(
+                                    snap.current.weather_code,
+                                )
+                                .to_owned();
+                            state.control_center.weather_temp = state.cc_weather_temp.clone();
+                            state.control_center.weather_desc = state.cc_weather_desc.clone();
+                            state.cc_weather_feels_like = format!(
+                                "{:.0}{}",
+                                conv(
+                                    snap.current
+                                        .apparent_temperature_c
+                                        .unwrap_or(snap.current.temperature_c)
+                                ),
+                                unit
+                            );
+                            state.cc_weather_humidity =
+                                format!("{}%", snap.current.relative_humidity_percent);
+                            state.cc_weather_wind =
+                                format!("{:.0} {}", conv_w(snap.current.wind_speed_kmh), wunit);
+                            state.cc_weather_daily = snap
+                                .forecast_days
+                                .iter()
+                                .take(7)
+                                .map(|d| {
+                                    (
+                                        d.date_iso.clone(),
+                                        kaze_system::weather_service::WeatherService::glyph_for_code(
+                                            d.weather_code,
+                                            true,
+                                        )
+                                        .to_owned(),
+                                        format!(
+                                            "{:.0}/{:.0}{}",
+                                            conv(d.temperature_max_c),
+                                            conv(d.temperature_min_c),
+                                            unit
+                                        ),
+                                        kaze_system::weather_service::WeatherService::short_description_for_code(
+                                            d.weather_code,
+                                        )
+                                        .to_owned(),
+                                    )
+                                })
+                                .collect();
+                            state.cc_weather_hourly = snap
+                                .forecast_hours
+                                .iter()
+                                .take(24)
+                                .map(|h| {
+                                    let lbl = h
+                                        .time_iso
+                                        .split('T')
+                                        .nth(1)
+                                        .unwrap_or(&h.time_iso)
+                                        .to_owned();
+                                    (
+                                        lbl,
+                                        kaze_system::weather_service::WeatherService::glyph_for_code(
+                                            h.weather_code,
+                                            h.is_day,
+                                        )
+                                        .to_owned(),
+                                        format!("{:.0}{}", conv(h.temperature_c), unit),
+                                        format!("{}%", h.precipitation_probability_percent),
+                                    )
+                                })
+                                .collect();
+                            state.mark_bar_dirty();
+                            state.mark_desktop_widgets_dirty();
+                            if matches!(
+                                state.panel_manager.active(),
+                                Some(PanelId::ControlCenter | PanelId::Calendar)
+                            ) {
+                                state.mark_panel_dirty();
+                            }
+                        }
+                    }
+                    if let Some((url, path)) = art_done {
+                        if state.media_art_url.as_deref() == Some(url.as_str()) {
+                            state.media_art_path = Some(path.to_string_lossy().into_owned());
+                            state.mark_bar_dirty();
+                            state.mark_desktop_widgets_dirty();
+                            if state.panel_manager.active() == Some(&PanelId::ControlCenter) {
+                                state.mark_panel_dirty();
+                            }
+                            if state.locked {
+                                state.mark_lock_dirty();
+                            }
+                        }
+                    }
+                    for ev in reminders {
+                        if let kaze_calendar::calendar_reminder_monitor::ReminderEvent::Show {
+                            summary,
+                            body,
+                            ..
+                        } = ev
+                        {
+                            let req = NotificationRequest {
+                                app_name: "Calendar".to_owned(),
+                                summary,
+                                body,
+                                icon: Some("calendar-event".to_owned()),
+                                origin: Origin::Internal,
+                                ..NotificationRequest::default()
+                            };
+                            if let Ok(mut services) = backends.try_borrow_mut() {
+                                let _ = services.notifications.add_or_replace(
+                                    req,
+                                    Instant::now(),
+                                    SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map_or(0, |d| d.as_millis() as i64),
+                                );
+                                state.sync_notifications_from_backend(&services);
+                            }
+                        }
+                    }
+                }
+                if let Some((cfg_pal, wp_pal, gen_pal, gen_dark)) = theme_apply_req {
+                    live_features.sync_theme(&cfg_pal, wp_pal.as_deref());
+                    if let Some(pal) = gen_pal {
+                        live_features.apply_theme_templates_service(
+                            &cfg_pal,
+                            &pal,
+                            gen_dark,
+                            wp_pal.as_deref(),
+                        );
+                    } else {
+                        LiveFeatures::sync_color_scheme_async(&cfg_pal, gen_dark);
+                    }
+                }
+            }
+        }
+        if dmenu_count > 0 {
+            let dmenu_ready = poll_fds
+                .get(dmenu_start..dmenu_start + dmenu_count)
+                .is_some_and(|slice| slice.iter().any(|fd| fd.revents != 0));
+            if dmenu_ready || dmenu_timeout == 0 {
+                if let Some(prompt) = live_features.dispatch_dmenu_poll(&poll_fds, dmenu_start) {
+                    let mut reject_dmenu = false;
+                    if let Ok(mut state) = gui.lock() {
+                        let suppressed = state
+                            .suppress_bar_exec_dmenu_until
+                            .take()
+                            .is_some_and(|until| Instant::now() <= until);
+                        if state.locked || suppressed {
+                            reject_dmenu = true;
+                        } else {
+                            let prev_active = state.panel_manager.active().cloned();
+                            let prev_anchor = (
+                                state.panel_manager.context().anchor_x,
+                                state.panel_manager.context().anchor_y,
+                            );
+                            state.dmenu_active = true;
+                            state.active_dmenu_source_command = state.fresh_bar_exec_command();
+                            state.launcher.prompt_title =
+                                (!prompt.prompt.is_empty()).then_some(prompt.prompt);
+                            state.launcher.set_results(prompt.items);
+                            state.launcher.search("");
+                            let mut context = PanelContext::default();
+                            let anchor = state.fresh_bar_exec_anchor();
+                            if let Some((ax, ay)) = anchor {
+                                context.anchor_x = Some(ax);
+                                context.anchor_y = Some(ay);
+                            }
+                            state.open_panel_with_context_and_sync(PanelId::Launcher, context);
+                            state.finalize_panel_open_anchor(
+                                &PanelId::Launcher,
+                                prev_active.as_ref(),
+                                prev_anchor,
+                                anchor,
+                            );
+                            state.cancel_polkit_if_inactive();
+                            state.dirty = true;
+                        }
+                    }
+                    if reject_dmenu {
+                        live_features.finish_dmenu(None);
+                    }
+                }
+            }
+        }
+        let now = Instant::now();
+        let has_osd_surface = active_ids.contains("kaze-osd")
+            || active_ids.iter().any(|id| id.starts_with("kaze-osd:"));
+        if let Ok(mut state) = gui.lock() {
+            if !state.osd.is_active_at(now) {
+                if has_osd_surface {
+                    state.mark_osd_dirty();
+                }
+                if state.osd_absorbed_active {
+                    state.osd_absorbed_active = false;
+                    state.mark_bar_dirty();
+                }
+            }
+        }
+        let mut relax_panel_focus = false;
+        let mut expired_dbus_ids: Vec<u32> = Vec::new();
+        if let Ok(mut state) = gui.lock() {
+            let expired_ui = state.expire_notifications(now);
+            if let Ok(mut services) = backends.try_borrow_mut() {
+                for mgr_id in &expired_ui {
+                    let _ = services.notifications.close(*mgr_id, CloseReason::Expired);
+                }
+                services.notifications.expire(now);
+                let live_mgr_ids: HashSet<u32> =
+                    services.notifications.all().iter().map(|n| n.id).collect();
+                let stale_dbus: Vec<u32> = dbus_to_mgr
+                    .iter()
+                    .filter_map(|(&dbus_id, &mgr_id)| {
+                        (!live_mgr_ids.contains(&mgr_id)).then_some(dbus_id)
+                    })
+                    .collect();
+                for dbus_id in stale_dbus {
+                    dbus_to_mgr.remove(&dbus_id);
+                    expired_dbus_ids.push(dbus_id);
+                }
+            } else {
+                for mgr_id in expired_ui {
+                    let matched: Vec<u32> = dbus_to_mgr
+                        .iter()
+                        .filter_map(|(&dbus_id, &m)| (m == mgr_id).then_some(dbus_id))
+                        .collect();
+                    for dbus_id in matched {
+                        dbus_to_mgr.remove(&dbus_id);
+                        expired_dbus_ids.push(dbus_id);
+                    }
+                }
+            }
+            state.tick_tooltip(now);
+            state.tick_session_countdown(now);
+            state.tick_recording_activity(now);
+            if let Some((timer_label, dnd_restore_off)) = state.tick_focus_timer(now) {
+                let summary = if timer_label.is_empty() {
+                    "Focus Timer Complete".to_owned()
+                } else {
+                    format!("Timer Complete: {timer_label}")
+                };
+                let body = "Your countdown has finished.".to_owned();
+                if dnd_restore_off {
+                    state.set_dnd_state(false, false);
+                }
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    if dnd_restore_off {
+                        services.notifications.set_dnd(false);
+                    }
+                    let wall_ms = SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let req = NotificationRequest {
+                        origin: Origin::Internal,
+                        app_name: "Kaze Timer".to_owned(),
+                        icon: Some("clock".to_owned()),
+                        summary,
+                        body,
+                        urgency: kaze_notification::notification::Urgency::Normal,
+                        timeout: 6000,
+                        persist_in_history: true,
+                        ..NotificationRequest::default()
+                    };
+                    let _ = services.notifications.add_or_replace(req, now, wall_ms);
+                    state.sync_notifications_from_backend(&services);
+                    state.mark_toast_dirty();
+                }
+            }
+            if let Some(slide_at) = state.wallpaper_next_slide_at {
+                if now >= slide_at {
+                    let paused = state
+                        .settings
+                        .config
+                        .wallpaper
+                        .automation
+                        .pause_on_fullscreen
+                        && (state.output_smart_auto_hide_keep(None)
+                            || state
+                                .output_sizes
+                                .keys()
+                                .any(|o| state.output_smart_auto_hide_keep(Some(o))));
+                    if paused {
+                        let secs = state.settings.config.wallpaper.automation.interval_seconds;
+                        state.wallpaper_next_slide_at =
+                            if state.settings.config.wallpaper.automation.enabled && secs > 0 {
+                                Some(now + Duration::from_secs(secs.max(5) as u64))
+                            } else {
+                                None
+                            };
+                    } else {
+                        state.advance_wallpaper_slideshow();
+                    }
+                }
+            }
+            if let Some((ref panel_id, deadline)) = state.panel_keyboard_relax_at {
+                if state.panel_manager.active() != Some(panel_id) {
+                    state.panel_keyboard_relax_at = None;
+                } else if now >= deadline {
+                    state.panel_keyboard_relax_at = None;
+                    state.panel_keyboard_relaxed = true;
+                    relax_panel_focus = true;
+                }
+            }
+            let elapsed_ms = state.motion_elapsed_ms();
+            let bar_expired: Vec<String> = state
+                .bar_auto_hide_by_output
+                .iter_mut()
+                .filter_map(|(k, c)| c.poll_deadline(elapsed_ms).then(|| k.clone()))
+                .collect();
+            if !bar_expired.is_empty() {
+                state.mark_bar_dirty();
+            }
+            let dock_expired: Vec<String> = state
+                .dock_auto_hide_by_output
+                .iter_mut()
+                .filter_map(|(k, c)| c.poll_deadline(elapsed_ms).then(|| k.clone()))
+                .collect();
+            if !dock_expired.is_empty() {
+                state.mark_dock_dirty();
+            }
+            if let Some(ref mut drag) = state.dock_drag_press {
+                if drag.active.is_none() && now >= drag.hold_deadline {
+                    let surf = drag.surface_id.clone();
+                    let out_key = drag.output_key.clone();
+                    let app_idx = drag.app_index;
+                    let start_pos = drag.start_pos;
+                    let mut dock = state.build_dock_for_output(Some(&out_key));
+                    if dock.begin_drag(app_idx, start_pos) {
+                        if let Some(ref mut d) = state.dock_drag_press {
+                            d.active = dock.drag_state().cloned();
+                        }
+                        state.mark_dirty(&surf);
+                    }
+                }
+            }
+        }
+        for dbus_id in expired_dbus_ids {
+            live_backends.close_notification(dbus_id);
+        }
+        if relax_panel_focus
+            && gui.lock().is_ok_and(|state| {
+                state
+                    .panel_manager
+                    .active()
+                    .is_some_and(|id| panel_keyboard_mode(id) == KeyboardMode::OnDemand)
+            })
+        {
+            presenter.set_layer_keyboard_mode("kaze-panel", KeyboardMode::OnDemand);
+            presenter.recommit_focus_grab();
+        }
+        let explicit_reload = gui
+            .lock()
+            .map(|state| state.pending_config_reload)
+            .unwrap_or(false);
+        let config_watch_fired = config_idx.is_some_and(|index| poll_fds[index].revents != 0);
+        let config_due = backends
+            .borrow()
+            .config
+            .next_deadline()
+            .is_some_and(|deadline| now >= deadline);
+        if config_watch_fired || config_due || explicit_reload {
+            if let Ok(mut services) = backends.try_borrow_mut() {
+                if config_watch_fired || explicit_reload {
+                    let _ = services.config.check_reload(now);
+                }
+                if config_due || explicit_reload {
+                    if config_due {
+                        services.config.dispatch_deadline(now);
+                    }
+                    let cfg_clone = services.config.config().clone();
+                    services.reconfigure_storage_key_provider();
+                    if services.storage_key_provider().is_none()
+                        && (services.has_encrypted_state()
+                            || !cfg_clone.calendar.accounts.is_empty())
+                    {
+                        let provider = services.ensure_storage_key_provider();
+                        live_features.set_storage_key_provider(provider);
+                    } else if let Some(provider) = services.storage_key_provider() {
+                        live_features.set_storage_key_provider(provider);
+                    }
+                    let wallpaper = Some(
+                        services
+                            .config
+                            .wallpaper()
+                            .default_wallpaper_path(None)
+                            .to_owned(),
+                    )
+                    .filter(|path| is_solid_color_spec(path) || Path::new(path).is_file());
+                    live_features.sync_theme(&cfg_clone, wallpaper.as_deref());
+                    live_features.reload_calendar(&cfg_clone);
+                    live_features.reload_weather(&cfg_clone, false);
+                    live_features.reload_launcher_providers(&cfg_clone);
+                    let _ = live_features.reload_plugins(&cfg_clone);
+                    hook_manager.reload(hooks_config_from(&cfg_clone.hooks));
+                    services.aux_wayland_idle = aux_wayland.is_some();
+                    if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                        shell
+                            .state
+                            .clipboard
+                            .set_history_retention(cfg_clone.shell.clipboard_enabled);
+                        shell.state.clipboard.set_keep_from_closed_apps(
+                            cfg_clone.shell.clipboard_keep_from_closed_apps,
+                        );
+                        let max_entries =
+                            usize::try_from(cfg_clone.shell.clipboard_history_max_entries.max(1))
+                                .unwrap_or(100);
+                        shell
+                            .state
+                            .clipboard
+                            .set_history_limits(max_entries, 32 * 1024 * 1024);
+                        let behaviors = idle_behaviors_from_config(&cfg_clone.idle);
+                        let fade = f64::from(cfg_clone.idle.pre_action_fade_seconds);
+                        let mut notifier = AuxIdleNotifier {
+                            core,
+                            shell,
+                            tags: &mut idle_tags,
+                            reverse: &mut idle_rev,
+                            next_tag: &mut next_idle_tag,
+                        };
+                        services.idle.reload(behaviors, fade, &mut notifier);
+                    }
+                    if let Ok(mut state) = gui.lock() {
+                        state.pending_config_reload = false;
+                        state.settings_overridden_paths = services.config.overridden_paths();
+                        state.calendar.events = live_features.calendar_events().to_vec();
+                        state.apply_config(cfg_clone, wallpaper);
+                        state.pending_gamma_sync = true;
+                        let problem_text = services.config.problem().map(|p| p.to_string());
+                        if problem_text != state.last_config_problem {
+                            state.last_config_problem = problem_text.clone();
+                            if let Some(summary) = problem_text {
+                                state.push_notification(
+                                    9950,
+                                    "Kaze Shell Config".to_owned(),
+                                    "Configuration error (kept previous valid config)".to_owned(),
+                                    summary,
+                                );
+                            } else {
+                                state.dismiss_notification(9950);
+                                state.notification_history.retain(|item| item.id != 9950);
+                                state.save_persisted_notifications();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (
+            caffeine_now,
+            screensaver_now,
+            gamma_requested,
+            dpms_req,
+            hooks_to_fire,
+            blocking_session_req,
+            capture_switcher,
+            capture_annotate,
+            capture_eyedropper,
+            capture_region,
+            monitor_refresh,
+            monitor_brightness_ops,
+        ) = gui
+            .lock()
+            .map(|mut state| {
+                let gamma_req = std::mem::take(&mut state.pending_gamma_sync);
+                let dpms = state.pending_dpms.take();
+                let hooks = std::mem::take(&mut state.pending_hooks);
+                let blk_sess = state.pending_blocking_session.take();
+                let sw_cap = std::mem::take(&mut state.pending_switcher_capture);
+                let an_cap = std::mem::take(&mut state.pending_annotation_capture);
+                let eye_cap = std::mem::take(&mut state.pending_eyedropper_capture);
+                let reg_cap = std::mem::take(&mut state.pending_region_capture);
+                let mon_ref = std::mem::take(&mut state.pending_monitor_refresh);
+                let mon_ops = std::mem::take(&mut state.pending_monitor_brightness);
+                (
+                    state.caffeine_active,
+                    state.screensaver_inhibited,
+                    gamma_req,
+                    dpms,
+                    hooks,
+                    blk_sess,
+                    sw_cap,
+                    an_cap,
+                    eye_cap,
+                    reg_cap,
+                    mon_ref,
+                    mon_ops,
+                )
+            })
+            .unwrap_or((
+                false,
+                false,
+                false,
+                None,
+                Vec::new(),
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Vec::new(),
+            ));
+        if monitor_refresh || !monitor_brightness_ops.is_empty() {
+            let b_now = Instant::now();
+            let b_wall = SystemTime::now();
+            if monitor_refresh {
+                let b_cfg = gui
+                    .lock()
+                    .map(|state| brightness_config_from(&state.settings.config.brightness))
+                    .unwrap_or_default();
+                let b_outputs: Vec<BrightnessOutput> = presenter
+                    .outputs()
+                    .into_iter()
+                    .map(|out| BrightnessOutput {
+                        connector: out.name.clone(),
+                        make: out.make,
+                        model: out.model,
+                        description: if out.description.is_empty() {
+                            out.name
+                        } else {
+                            out.description
+                        },
+                        physical_size: (out.physical_width_mm, out.physical_height_mm),
+                        logical_size: (out.width as i32, out.height as i32),
+                        scale: out.scale.max(1),
+                        ..BrightnessOutput::default()
+                    })
+                    .collect();
+                power_services
+                    .brightness
+                    .reload(b_cfg, LocationConfig::default(), b_now, b_wall);
+                power_services
+                    .brightness
+                    .on_outputs_changed(b_outputs, b_now, b_wall);
+            }
+            for (disp_id, val) in monitor_brightness_ops {
+                let _ = power_services
+                    .brightness
+                    .set_brightness(&disp_id, val, b_now, b_wall);
+            }
+            if let Some(job) = power_services.brightness.take_job(b_now) {
+                power_services.submit_brightness_job(job);
+            }
+            let displays = power_services.brightness.displays().to_vec();
+            if let Ok(mut state) = gui.lock() {
+                if state.monitor_displays != displays {
+                    state.monitor_displays = displays;
+                    state.dirty = true;
+                }
+            }
+        }
+        for (kind, pairs) in hooks_to_fire {
+            let mut env: Vec<kaze_hooks::EnvOverride> = pairs
+                .into_iter()
+                .map(|(name, value)| kaze_hooks::EnvOverride::new(name, value))
+                .collect();
+            if !env.iter().any(|item| item.name == "KAZE_HOOK_EVENT") {
+                env.push(kaze_hooks::EnvOverride::new(
+                    "KAZE_HOOK_EVENT",
+                    kind.key().to_owned(),
+                ));
+            }
+            hook_manager.fire_with_env(kind, &env);
+        }
+        if let Some((kind, sa)) = blocking_session_req {
+            let _ = hook_manager.fire_blocking(kind);
+            if let Ok(mut state) = gui.lock() {
+                state.close_panel_and_sync();
+                let _ = (state.session_runner)(sa);
+            }
+        }
+        if capture_eyedropper {
+            let mut frames = Vec::new();
+            let mut out_map = Vec::new();
+            if let Ok(mut services) = backends.try_borrow_mut() {
+                services.aux_wayland_idle = aux_wayland.is_some();
+            }
+            if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
+                use kaze_capture::wayland_capture::WaylandCaptureConnection;
+                if let Ok(conn) = WaylandCaptureConnection::new(core, &shell.state) {
+                    let mut backend = ProtocolBackend { connection: conn };
+                    if backend.available() {
+                        for out in core.outputs() {
+                            let deadline = Instant::now() + Duration::from_millis(500);
+                            if let Ok(img) = backend.output_frame(out.id, None, false, deadline) {
+                                out_map.push((
+                                    out.connector_name.clone(),
+                                    out.id.0,
+                                    out.width.max(1) as u32,
+                                    out.height.max(1) as u32,
+                                ));
+                                frames.push(kaze_capture::screenshot_image::FrozenScreenshot {
+                                    output: out.id,
+                                    image: kaze_capture::screenshot_image::ScreenshotImage {
+                                        image: img,
+                                        alternative: None,
+                                        cursor_visible: false,
+                                        cursor_status:
+                                            kaze_capture::screenshot_image::CursorToggleStatus::NotCaptured,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if frames.is_empty() {
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    services.aux_wayland_idle = aux_wayland.is_some();
+                }
+                if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                    if let Some(img) = capture_output_for_annotation(core, &shell.state) {
+                        let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
+                        out_map.push((String::new(), 1, monitor_w, monitor_h));
+                        frames.push(kaze_capture::screenshot_image::FrozenScreenshot {
+                            output: oid,
+                            image: kaze_capture::screenshot_image::ScreenshotImage {
+                                image: img,
+                                alternative: None,
+                                cursor_visible: false,
+                                cursor_status:
+                                    kaze_capture::screenshot_image::CursorToggleStatus::NotCaptured,
+                            },
+                        });
+                    }
+                }
+            }
+            if !frames.is_empty() {
+                let overlay = kaze_capture::ColorPickerOverlay::new(frames, None);
+                if let Ok(mut state) = gui.lock() {
+                    let reopen = matches!(
+                        state.panel_manager.active(),
+                        Some(PanelId::Custom(name)) if name == "color-picker"
+                    );
+                    state.eyedropper_overlay = Some((overlay, out_map, reopen));
+                    state.open_panel_and_sync(PanelId::Custom("eyedropper".to_owned()));
+                    state.dirty = true;
+                }
+            }
+        }
+        if capture_region {
+            let (freeze, confirm, remember, last_reg, desktop) = gui
+                .lock()
+                .map(|s| {
+                    let sc = &s.settings.config.shell.screenshot;
+                    let desktop = if s.all_output_rects.is_empty() {
+                        kaze_capture::screenshot_geometry::LogicalRect {
+                            x: 0,
+                            y: 0,
+                            width: monitor_w as i32,
+                            height: monitor_h as i32,
+                        }
+                    } else {
+                        let min_x = s
+                            .all_output_rects
+                            .iter()
+                            .map(|(_, r)| r.x)
+                            .min()
+                            .unwrap_or(0);
+                        let min_y = s
+                            .all_output_rects
+                            .iter()
+                            .map(|(_, r)| r.y)
+                            .min()
+                            .unwrap_or(0);
+                        let max_x = s
+                            .all_output_rects
+                            .iter()
+                            .map(|(_, r)| r.x + r.width as i32)
+                            .max()
+                            .unwrap_or(monitor_w as i32);
+                        let max_y = s
+                            .all_output_rects
+                            .iter()
+                            .map(|(_, r)| r.y + r.height as i32)
+                            .max()
+                            .unwrap_or(monitor_h as i32);
+                        kaze_capture::screenshot_geometry::LogicalRect {
+                            x: min_x,
+                            y: min_y,
+                            width: (max_x - min_x).max(1),
+                            height: (max_y - min_y).max(1),
+                        }
+                    };
+                    (
+                        sc.freeze_screen,
+                        sc.confirm_region,
+                        sc.remember_last_region,
+                        s.last_region_rect,
+                        desktop,
+                    )
+                })
+                .unwrap_or((
+                    true,
+                    false,
+                    false,
+                    None,
+                    kaze_capture::screenshot_geometry::LogicalRect {
+                        x: 0,
+                        y: 0,
+                        width: monitor_w as i32,
+                        height: monitor_h as i32,
+                    },
+                ));
+            let frozen = if freeze {
+                aux_wayland
+                    .as_mut()
+                    .and_then(|(core, shell, _)| capture_output_for_annotation(core, &shell.state))
+            } else {
+                None
+            };
+            let overlay = kaze_capture::ScreenshotRegionOverlay::new(
+                desktop,
+                remember.then_some(last_reg).flatten(),
+                confirm,
+                false,
+            );
+            if let Ok(mut state) = gui.lock() {
+                state.region_overlay = Some((
+                    overlay,
+                    frozen,
+                    (
+                        desktop.x,
+                        desktop.y,
+                        desktop.width.max(1) as u32,
+                        desktop.height.max(1) as u32,
+                    ),
+                ));
+                state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
+                state.dirty = true;
+            }
+        }
+        if capture_switcher {
+            if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                shell.synchronize(core);
+                let _ = shell.dispatch_pending();
+                let windows: Vec<LiveWindow> = gui
+                    .lock()
+                    .map(|state| state.running_windows.clone())
+                    .unwrap_or_default();
+                let thumbs = capture_switcher_thumbnails(core, &shell.state, &windows);
+                if !thumbs.is_empty() {
+                    if let Ok(mut state) = gui.lock() {
+                        if state.panel_manager.active() == Some(&PanelId::Switcher) {
+                            state.switcher_thumbnails = thumbs;
+                            state.mark_panel_dirty();
+                        }
+                    }
+                }
+            }
+        }
+        if capture_annotate {
+            let captured = aux_wayland
+                .as_mut()
+                .and_then(|(core, shell, _)| capture_output_for_annotation(core, &shell.state));
+            if let Ok(mut state) = gui.lock() {
+                state.open_annotation_overlay(captured);
+            }
+        }
+        if let Ok(mut services) = backends.try_borrow_mut() {
+            services.aux_wayland_idle = aux_wayland.is_some();
+        }
+        if let Some((core, shell, _)) = aux_wayland.as_mut() {
+            if let Some(power_on) = dpms_req {
+                let _ = shell.set_output_power(core, power_on);
+            }
+            if let Ok(mut services) = backends.try_borrow_mut() {
+                let effects = {
+                    let mut notifier = AuxIdleNotifier {
+                        core,
+                        shell,
+                        tags: &mut idle_tags,
+                        reverse: &mut idle_rev,
+                        next_tag: &mut next_idle_tag,
+                    };
+                    if caffeine_now != last_caffeine_idle {
+                        last_caffeine_idle = caffeine_now;
+                        services
+                            .idle
+                            .set_manual_inhibited(caffeine_now, now, &mut notifier);
+                    }
+                    if screensaver_now != last_screensaver_idle {
+                        last_screensaver_idle = screensaver_now;
+                        services.idle.set_screensaver_locks(
+                            if screensaver_now { 1 } else { 0 },
+                            now,
+                            &mut notifier,
+                        );
+                    }
+                    services.idle.dispatch_deadlines(now, &mut notifier);
+                    services.idle.take_effects()
+                };
+                for effect in effects {
+                    match effect {
+                        kaze_idle::idle_manager::Effect::BeginGrace {
+                            generation, fade, ..
+                        } => {
+                            if let Ok(mut state) = gui.lock() {
+                                state
+                                    .motion
+                                    .begin_idle_grace(generation, Instant::now(), fade);
+                                state.mark_dirty("kaze-idle-grace");
+                            }
+                        }
+                        kaze_idle::idle_manager::Effect::EndGrace { generation, .. } => {
+                            if let Ok(mut state) = gui.lock() {
+                                if state.motion.end_idle_grace(generation) {
+                                    state.mark_dirty("kaze-idle-grace");
+                                }
+                            }
+                        }
+                        kaze_idle::idle_manager::Effect::Action { action, .. } => match action {
+                            kaze_idle::idle_manager::Action::Dim => {
+                                if pre_dim_brightness.is_none() {
+                                    if let Ok(mut state) = gui.lock() {
+                                        let cur = state.brightness_percent.unwrap_or(70);
+                                        pre_dim_brightness = Some(cur);
+                                        let dim = min_brightness_percent(
+                                            &state.settings.config.brightness,
+                                        )
+                                        .max(10)
+                                        .min(cur);
+                                        state.pending_brightness = Some(dim);
+                                        state.flush_live_backends(
+                                            &mut live_backends,
+                                            &mut live_features,
+                                            &media_net,
+                                            &power_services,
+                                        );
+                                    }
+                                }
+                            }
+                            kaze_idle::idle_manager::Action::Undim => {
+                                if let Some(prev) = pre_dim_brightness.take() {
+                                    if let Ok(mut state) = gui.lock() {
+                                        state.pending_brightness = Some(prev);
+                                        state.flush_live_backends(
+                                            &mut live_backends,
+                                            &mut live_features,
+                                            &media_net,
+                                            &power_services,
+                                        );
+                                    }
+                                }
+                            }
+                            kaze_idle::idle_manager::Action::Lock => {
+                                if let Ok(mut state) = gui.lock() {
+                                    state.begin_lock(false);
+                                }
+                            }
+                            kaze_idle::idle_manager::Action::DisplayOff => {
+                                let _ = shell.set_output_power(core, false);
+                            }
+                            kaze_idle::idle_manager::Action::DisplayOn => {
+                                let _ = shell.set_output_power(core, true);
+                            }
+                            kaze_idle::idle_manager::Action::Suspend => {
+                                if let Ok(state) = gui.lock() {
+                                    let _ = (state.session_runner)(SessionAction::Suspend);
+                                }
+                            }
+                            kaze_idle::idle_manager::Action::LockAndSuspend => {
+                                if let Ok(mut state) = gui.lock() {
+                                    state.execute_session_entry("lock_and_suspend", None);
+                                }
+                            }
+                            kaze_idle::idle_manager::Action::Command(cmd) => {
+                                let _ = crate::live_features::spawn_detached_shell_command(&cmd);
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            let gamma_due = next_gamma_check.is_some_and(|deadline| now >= deadline);
+            if gamma_requested || gamma_due {
+                let sys_now = SystemTime::now();
+                let (cfg_snapshot, active, forced, temp_override) = gui
+                    .lock()
+                    .map(|state| {
+                        (
+                            state.settings.config.clone(),
+                            state.nightlight_active,
+                            state.nightlight_forced,
+                            state.nightlight_temp_override,
+                        )
+                    })
+                    .unwrap_or_default();
+                let (nl_cfg, loc_cfg) = gamma_configs_from(&cfg_snapshot);
+                gamma_service.set_gamma_available(shell.has_gamma_control());
+                gamma_service.reload_at(nl_cfg, loc_cfg, sys_now);
+                gamma_service.set_enabled_at(active, sys_now);
+                gamma_service.set_force_enabled_at(forced, sys_now);
+                gamma_service.set_temperature_override(temp_override.map(|k| k as i32), Some(1));
+                let target_kelvin = if !active && !forced && temp_override.is_none() {
+                    None
+                } else {
+                    let computed = gamma_service.compute_target(sys_now);
+                    computed
+                        .kelvin
+                        .or_else(|| (active || forced).then(|| gamma_service.night_temperature()))
+                };
+                if target_kelvin != applied_gamma_kelvin {
+                    applied_gamma_kelvin = target_kelvin;
+                    let _ = shell.set_gamma_kelvin(core, target_kelvin);
+                }
+                if let Ok(mut state) = gui.lock() {
+                    state.nightlight_kelvin = target_kelvin;
+                }
+                next_gamma_check = if gamma_service.transitioning() {
+                    Some(now + gamma_service.transition_tick_interval())
+                } else {
+                    gamma_service
+                        .next_schedule_delay(sys_now)
+                        .map(|delay| now + delay)
+                };
+            }
+        }
+        let pw_revents: Vec<PollFd> = poll_fds
+            .get(pw_start..pw_start + pw_count)
+            .unwrap_or_default()
+            .iter()
+            .map(|pfd| PollFd {
+                fd: pfd.fd,
+                events: pfd.events as u16,
+                revents: pfd.revents as u16,
+            })
+            .collect();
+        if let Some(snap) = live_backends.dispatch_pipewire_snapshot(now, &pw_revents) {
+            if let Ok(mut state) = gui.lock() {
+                state.apply_audio_snapshot(snap);
+            }
+        }
+        if gui
+            .lock()
+            .map(|state| state.spectrum_listening)
+            .unwrap_or(false)
+        {
+            let spec = live_backends.spectrum_values();
+            if !spec.is_empty() {
+                if let Ok(mut state) = gui.lock() {
+                    state.media_spectrum = spec;
+                    state.mark_panel_dirty();
+                }
+            }
+        }
+        let post_need_monitor = gui
+            .lock()
+            .map(|state| state.needs_system_monitor())
+            .unwrap_or(false);
+        monitor.set_active(post_need_monitor);
+        if post_need_monitor
+            && monitor
+                .deadline(now)
+                .is_some_and(|deadline| deadline <= now)
+        {
+            monitor.sample(now, SystemTime::now());
+            if let Ok(mut state) = gui.lock() {
+                apply_system_stats(&mut state, &monitor);
+            }
+        }
+        if now.duration_since(monitor_updated) >= Duration::from_secs(5) {
+            monitor_updated = now;
+            if compositor.event_fd().is_none() {
+                let _ = compositor.maybe_reconnect(now);
+                compositor.refresh();
+            }
+            if let Ok(mut state) = gui.lock() {
+                state.refresh_clock();
+                if compositor.event_fd().is_none() {
+                    state.sync_from_compositor(&compositor);
+                }
+            }
+        } else if ready == 0 {
+            if let Ok(mut state) = gui.lock() {
+                state.refresh_clock();
+            }
+        }
+        let ready_frames = presenter.drain_ready_frames();
+        let has_pending_frames = presenter.has_pending_frames();
+        let frame_due = ready == 0 || !ready_frames.is_empty() || !has_pending_frames;
+        if let Ok(mut state) = gui.lock() {
+            state.tick_hot_corners(now);
+            if frame_due
+                && (state.has_bar_auto_hide_slide_animating()
+                    || state.has_dock_auto_hide_slide_animating())
+            {
+                state.tick_auto_hide_slides(now);
+            }
+            if frame_due && state.bar_has_active_marquee() {
+                state.mark_bar_dirty();
+            }
+            let had_bar = state.motion.has_bar_animations();
+            let had_dock = state.motion.has_dock_animations();
+            let had_tooltip = state.motion.has_tooltip_animations();
+            let had_tray = state.motion.has_tray_animations();
+            let had_panel = state.motion.has_panel_animations();
+            let had_osd = state.motion.has_osd_animations();
+            let had_toast = state.motion.has_toast_animations();
+            let had_wallpaper = state.motion.has_wallpaper_animations();
+            let had_lock = state.motion.has_lock_animations();
+            let had_idle_grace = state.motion.has_idle_grace_animations();
+            if state.motion.has_active_animations() && frame_due && state.motion.tick(now) {
+                if had_bar || state.motion.has_bar_animations() {
+                    state.mark_bar_dirty();
+                }
+                if had_dock || state.motion.has_dock_animations() {
+                    state.mark_dock_dirty();
+                }
+                if had_tooltip || state.motion.has_tooltip_animations() {
+                    state.mark_tooltip_dirty();
+                }
+                if had_tray || state.motion.has_tray_animations() {
+                    state.mark_tray_dirty();
+                }
+                if had_panel || state.motion.has_panel_animations() {
+                    state.mark_dirty("kaze-panel");
+                    state.mark_dirty("kaze-panel-closing");
+                    state.mark_dirty("kaze-panel-shield");
+                }
+                if had_osd || state.motion.has_osd_animations() {
+                    state.mark_osd_dirty();
+                }
+                if had_toast || state.motion.has_toast_animations() {
+                    state.mark_toast_dirty();
+                }
+                if had_wallpaper || state.motion.has_wallpaper_animations() {
+                    if had_wallpaper && !state.motion.has_wallpaper_animations() {
+                        state.wallpaper_pending = true;
+                    }
+                    state.mark_wallpaper_dirty();
+                }
+                if had_lock || state.motion.has_lock_animations() {
+                    state.mark_lock_dirty();
+                }
+                if had_idle_grace || state.motion.has_idle_grace_animations() {
+                    state.mark_dirty("kaze-idle-grace");
+                }
+            }
+        }
+        let needs_draw = gui
+            .lock()
+            .map(|state| state.dirty || state.dirty_all || !state.dirty_surfaces.is_empty())
+            .unwrap_or(false);
+        if needs_draw {
+            let had_heavy_state = gui
+                .lock()
+                .map(|state| {
+                    state.panel_manager.active().is_some()
+                        || state.active_tray_menu.is_some()
+                        || state.pin_overlay.is_some()
+                        || state.pin_trim_pending
+                        || state.locked
+                        || state.wallpaper_pending
+                        || state.last_panel_scene.is_some()
+                        || state.last_wallpaper_scene.is_some()
+                        || !state.clipboard_tex_cache.is_empty()
+                        || !state.switcher_thumbnails.is_empty()
+                        || state.motion.has_panel_animations()
+                        || state.motion.has_wallpaper_animations()
+                        || state.motion.has_tray_animations()
+                        || state.motion.has_lock_animations()
+                })
+                .unwrap_or(false);
+            if had_heavy_state {
+                idle_trim_needed = true;
+            }
+            let was_locked = session_lock_active;
+            let fp_initially_sleeping = pending_sleep_cycle.is_some()
+                || gui
+                    .lock()
+                    .map(|state| state.lock_grace_revoked)
+                    .unwrap_or(false);
+            reconcile_surfaces(
+                &mut presenter,
+                &gui,
+                &mut active_ids,
+                &mut active_popups,
+                &mut cached_specs,
+                &mut wallpaper_key,
+                &mut session_lock_active,
+                &mut locked_hint_sent,
+                &mut pending_sleep_cycle,
+                &power_services,
+                monitor_w,
+                monitor_h,
+            )?;
+            if session_lock_active && !was_locked {
+                hook_manager.fire(kaze_hooks::HookKind::SessionLocked);
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    services.aux_wayland_idle = aux_wayland.is_some();
+                }
+                if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                    if let Ok(mut services) = backends.try_borrow_mut() {
+                        let mut notifier = AuxIdleNotifier {
+                            core,
+                            shell,
+                            tags: &mut idle_tags,
+                            reverse: &mut idle_rev,
+                            next_tag: &mut next_idle_tag,
+                        };
+                        services.idle.set_locked(true, &mut notifier);
+                    }
+                }
+                lock_auth.bump_generation();
+                let enable_fp = gui
+                    .lock()
+                    .map(|state| state.settings.config.lockscreen.fingerprint)
+                    .unwrap_or(false);
+                if enable_fp {
+                    lock_auth.start_fingerprint(fp_initially_sleeping);
+                }
+            } else if !session_lock_active && was_locked {
+                hook_manager.fire(kaze_hooks::HookKind::SessionUnlocked);
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    services.aux_wayland_idle = aux_wayland.is_some();
+                }
+                if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                    if let Ok(mut services) = backends.try_borrow_mut() {
+                        let mut notifier = AuxIdleNotifier {
+                            core,
+                            shell,
+                            tags: &mut idle_tags,
+                            reverse: &mut idle_rev,
+                            next_tag: &mut next_idle_tag,
+                        };
+                        services.idle.set_locked(false, &mut notifier);
+                    }
+                }
+                lock_auth.bump_generation();
+            }
+            let still_animating = gui
+                .lock()
+                .map(|state| state.motion.has_active_animations())
+                .unwrap_or(false);
+            if still_animating && !presenter.has_pending_frames() {
+                presenter.request_frame();
+            }
+        }
+        if idle_trim_needed && presenter.is_idle_for_trim() {
+            let should_trim = gui
+                .lock()
+                .map(|mut state| {
+                    let idle = !state.motion.has_active_animations()
+                        && !state.wallpaper_pending
+                        && state.panel_manager.active().is_none()
+                        && state.active_tray_menu.is_none()
+                        && state.pin_overlay.is_none()
+                        && !state.locked
+                        && !state.dirty
+                        && !state.dirty_all
+                        && state.dirty_surfaces.is_empty();
+                    if idle {
+                        state.pin_trim_pending = false;
+                        state.last_panel_scene = None;
+                        state.last_panel_spec = None;
+                        state.last_wallpaper_scene = None;
+                        state.clipboard_tex_cache.clear();
+                        state.clipboard_tex_cache.shrink_to_fit();
+                        state.switcher_thumbnails.clear();
+                        state.switcher_thumbnails.shrink_to_fit();
+                    }
+                    idle
+                })
+                .unwrap_or(false);
+            if should_trim {
+                presenter.trim_idle_caches();
+                kaze_render::trim_image_caches();
+                kaze_render::trim_exact_text_caches();
+                trim_process_heap();
+                idle_trim_needed = false;
+            }
+        }
+    }
+
+    kaze_render::set_async_image_wakeup(None);
+    if let Some((img_r, img_w)) = img_pipe {
+        unsafe {
+            libc::close(img_r);
+            libc::close(img_w);
+        }
+    }
+    for id in active_popups {
+        presenter.remove_popup(&id);
+    }
+    for id in active_ids {
+        presenter.remove_surface(&id);
+    }
+    let _ = presenter.flush();
+    Ok(())
+}
+
+fn trim_process_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+fn create_wakeup_pipe() -> Option<(libc::c_int, libc::c_int)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
+        Some((fds[0], fds[1]))
+    } else {
+        None
+    }
+}
+
+fn drain_wakeup_pipe(fd: libc::c_int) {
+    let mut buf = [0_u8; 64];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+}
+
+fn ms_until_next_minute() -> i32 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() % 60);
+    let rem_secs = (60 - secs).clamp(1, 60);
+    (rem_secs * 1000 + 50) as i32
+}
+
+fn brightness_config_from(
+    cfg: &kaze_config::config_types::BrightnessConfig,
+) -> SysBrightnessConfig {
+    let min_b = f32::from(min_brightness_percent(cfg)) / 100.0;
+    SysBrightnessConfig {
+        enable_ddcutil: cfg.enable_ddcutil,
+        sync_all_monitors: cfg.sync_brightness_of_all_monitors,
+        ddcutil_ignore_mmids: cfg.ddcutil_ignore_mmids.clone(),
+        minimum_brightness: min_b,
+        enable_scheduled_brightness: cfg.enable_scheduled_brightness,
+        scheduled_night_brightness: cfg.scheduled_night_brightness,
+        scheduled_day_brightness: cfg.scheduled_day_brightness,
+        ..SysBrightnessConfig::default()
+    }
+}
+
+struct AuxIdleNotifier<'a> {
+    core: &'a WaylandConnection,
+    shell: &'a mut ShellWayland,
+    tags: &'a mut HashMap<u64, kaze_idle::Notification>,
+    reverse: &'a mut HashMap<kaze_idle::Notification, u64>,
+    next_tag: &'a mut u64,
+}
+
+impl kaze_idle::IdleNotifier for AuxIdleNotifier<'_> {
+    fn arm(
+        &mut self,
+        notification: kaze_idle::Notification,
+        timeout_ms: u32,
+        input_only: bool,
+    ) -> bool {
+        self.disarm(notification);
+        *self.next_tag = self.next_tag.wrapping_add(1).max(1);
+        let tag = *self.next_tag;
+        if self
+            .shell
+            .arm_idle_watch(self.core, tag, timeout_ms, input_only)
+        {
+            self.tags.insert(tag, notification);
+            self.reverse.insert(notification, tag);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn disarm(&mut self, notification: kaze_idle::Notification) {
+        if let Some(tag) = self.reverse.remove(&notification) {
+            self.tags.remove(&tag);
+            self.shell.disarm_idle_watch(tag);
+        }
+    }
+}
+
+fn idle_behaviors_from_config(
+    cfg: &kaze_config::config_types::IdleConfig,
+) -> Vec<kaze_idle::idle_manager::Behavior> {
+    use kaze_idle::idle_manager::{Action, Behavior};
+
+    let mut out = Vec::new();
+    for item in &cfg.behaviors {
+        let on_idle = match item.action.trim() {
+            "lock" => Action::Lock,
+            "screen_off" | "dpms" | "display_off" => Action::DisplayOff,
+            "suspend" => {
+                if item.lock_before_suspend {
+                    Action::LockAndSuspend
+                } else {
+                    Action::Suspend
+                }
+            }
+            "lock_and_suspend" => Action::LockAndSuspend,
+            "dim" => Action::Dim,
+            "command" if !item.command.trim().is_empty() => Action::Command(item.command.clone()),
+            _ if !item.command.trim().is_empty() => Action::Command(item.command.clone()),
+            _ => continue,
+        };
+        let on_resume = match on_idle {
+            Action::Dim => Some(Action::Undim),
+            Action::DisplayOff => Some(Action::DisplayOn),
+            _ => None,
+        };
+        let resume_command =
+            (!item.resume_command.trim().is_empty()).then(|| item.resume_command.clone());
+        out.push(Behavior {
+            name: item.name.clone(),
+            enabled: item.enabled,
+            timeout_seconds: item.timeout_seconds,
+            locked_timeout_seconds: item.locked_timeout_seconds,
+            on_idle,
+            on_resume,
+            resume_command,
+        });
+    }
+    out
+}
+
+fn gamma_configs_from(
+    cfg: &kaze_config::config_types::Config,
+) -> (
+    kaze_system::gamma_service::NightLightConfig,
+    kaze_system::gamma_service::GammaLocationConfig,
+) {
+    let nl = kaze_system::gamma_service::NightLightConfig {
+        enabled: cfg.nightlight.enabled,
+        force: cfg.nightlight.force,
+        day_temperature: cfg.nightlight.day_temperature,
+        night_temperature: cfg.nightlight.night_temperature,
+    };
+    let loc = kaze_system::gamma_service::GammaLocationConfig {
+        schedule: kaze_system::day_night_schedule::LocationConfig {
+            coordinates: kaze_system::day_night_schedule::GeoCoordinates {
+                latitude: cfg.location.latitude,
+                longitude: cfg.location.longitude,
+            },
+            custom_schedule: cfg.location.custom_schedule,
+            sunrise: cfg.location.sunrise.clone(),
+            sunset: cfg.location.sunset.clone(),
+        },
+        auto_locate: cfg.location.auto_locate,
+        address: cfg.location.address.clone(),
+    };
+    (nl, loc)
+}
+
+fn hooks_config_from(cfg: &kaze_config::config_types::HooksConfig) -> kaze_hooks::HooksConfig {
+    let mut out = kaze_hooks::HooksConfig::default();
+    for (&kind, cmds) in &cfg.commands {
+        if let Some(target) = kaze_hooks::HookKind::from_key(kind.as_str()) {
+            out.set_commands(target, cmds.clone());
+        }
+    }
+    out
+}
+
+fn build_hook_manager(cfg: &kaze_config::config_types::Config) -> kaze_hooks::HookManager {
+    use std::os::unix::process::CommandExt;
+
+    let mut manager = kaze_hooks::HookManager::new();
+    manager.set_command_runner_fn(|command, env| {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", command])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        for pair in env {
+            cmd.env(&pair.name, &pair.value);
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let pid = child.id() as i32;
+                let _ = std::thread::Builder::new()
+                    .name("kaze-reap".to_owned())
+                    .spawn(move || {
+                        let deadline = Instant::now() + Duration::from_secs(6);
+                        loop {
+                            match child.try_wait() {
+                                Ok(Some(_)) => break,
+                                Ok(None) => {
+                                    if Instant::now() >= deadline {
+                                        unsafe {
+                                            let _ = libc::kill(-pid, libc::SIGKILL);
+                                        }
+                                        let _ = child.wait();
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                true
+            }
+            Err(_) => false,
+        }
+    });
+    manager.set_blocking_command_runner_fn(|command, env| {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", command])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        for pair in env {
+            cmd.env(&pair.name, &pair.value);
+        }
+        cmd.status().is_ok_and(|s| s.success())
+    });
+    manager.reload(hooks_config_from(&cfg.hooks));
+    manager
+}
+
+fn spawn_detached_wl_copy_png(png: Vec<u8>) {
+    let _ = std::thread::Builder::new()
+        .name("kaze-wl-copy-png".to_owned())
+        .spawn(move || {
+            use std::io::Write;
+            if let Ok(mut child) = std::process::Command::new("wl-copy")
+                .args(["--type", "image/png"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(&png);
+                }
+                let _ = child.wait();
+            }
+        });
+}
+
+fn is_per_output_surface_id(id: &str) -> bool {
+    matches!(
+        id,
+        "kaze-wallpaper"
+            | "kaze-backdrop"
+            | "kaze-bar"
+            | "kaze-dock"
+            | "kaze-osd"
+            | "kaze-toast"
+            | "kaze-panel-shield"
+            | "kaze-tray-shield"
+            | "kaze-screen-corner-tl"
+            | "kaze-screen-corner-tr"
+            | "kaze-screen-corner-bl"
+            | "kaze-screen-corner-br"
+            | "kaze-hot-corner-tl"
+            | "kaze-hot-corner-tr"
+            | "kaze-hot-corner-bl"
+            | "kaze-hot-corner-br"
+    ) || (id.starts_with("kaze-toast-") && !id.contains(':'))
+}
+
+fn capture_switcher_thumbnails(
+    core: &WaylandConnection,
+    shell_state: &kaze_wayland::shell_wl::state::ShellState,
+    windows: &[LiveWindow],
+) -> HashMap<String, kaze_render::core::Texture> {
+    use kaze_capture::screencopy_util::Transform;
+    use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
+    use kaze_capture::toplevel_thumbnail_capture::make_toplevel_thumbnail;
+    use kaze_capture::wayland_capture::WaylandCaptureConnection;
+
+    let mut out = HashMap::new();
+    let Ok(conn) = WaylandCaptureConnection::new(core, shell_state) else {
+        return out;
+    };
+    let mut backend = ProtocolBackend { connection: conn };
+    let ext_windows: Vec<(String, String, String)> = shell_state
+        .foreign_toplevels
+        .ext
+        .windows()
+        .filter(|w| !w.properties.identifier.is_empty())
+        .map(|w| {
+            (
+                w.properties.identifier.clone(),
+                w.properties.app_id.clone(),
+                w.properties.title.clone(),
+            )
+        })
+        .collect();
+    if ext_windows.is_empty() {
+        return out;
+    }
+    let mut used_ids: HashSet<String> = HashSet::new();
+    for win in windows.iter().take(8) {
+        let matched = ext_windows
+            .iter()
+            .find(|(ident, _, _)| ident == &win.id && !used_ids.contains(ident))
+            .or_else(|| {
+                ext_windows.iter().find(|(ident, app_id, title)| {
+                    !used_ids.contains(ident)
+                        && app_id.eq_ignore_ascii_case(&win.app_id)
+                        && title == &win.title
+                })
+            })
+            .or_else(|| {
+                ext_windows.iter().find(|(ident, app_id, _)| {
+                    !used_ids.contains(ident) && app_id.eq_ignore_ascii_case(&win.app_id)
+                })
+            });
+        let Some((handle, _, _)) = matched else {
+            continue;
+        };
+        used_ids.insert(handle.clone());
+        let deadline = Instant::now() + Duration::from_millis(80);
+        if let Ok(frame) = backend.toplevel_frame(handle, deadline) {
+            if let Ok(thumb) = make_toplevel_thumbnail(frame, Transform::Normal, Some((320, 200))) {
+                if let Some(tex) =
+                    kaze_render::core::Texture::new(thumb.width(), thumb.height(), thumb.into_raw())
+                {
+                    out.insert(win.id.clone(), tex);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn capture_output_for_annotation(
+    core: &WaylandConnection,
+    shell_state: &kaze_wayland::shell_wl::state::ShellState,
+) -> Option<kaze_capture::ScreencopyImage> {
+    use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
+    use kaze_capture::wayland_capture::WaylandCaptureConnection;
+
+    if let Ok(conn) = WaylandCaptureConnection::new(core, shell_state) {
+        let mut backend = ProtocolBackend { connection: conn };
+        if backend.available() {
+            if let Some(out) = core.outputs().first() {
+                let deadline = Instant::now() + Duration::from_millis(500);
+                if let Ok(img) = backend.output_frame(out.id, None, false, deadline) {
+                    return Some(img);
+                }
+            }
+        }
+    }
+    let output = std::process::Command::new("grim")
+        .args(["-t", "png", "-"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let tex = kaze_render::codecs::image_codec::decode_image(&output.stdout).ok()?;
+    kaze_capture::ScreencopyImage::from_raw(tex.width, tex.height, tex.pixels.to_vec())
+}
+
+type WallpaperKey = (
+    Option<String>,
+    Vec<(String, String)>,
+    String,
+    Vec<(String, i32, i32, u32, u32)>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_surfaces(
+    presenter: &mut WaylandPresenter,
+    gui: &Arc<Mutex<ShellGuiState>>,
+    active_ids: &mut HashSet<String>,
+    active_popups: &mut HashSet<String>,
+    cached_specs: &mut HashMap<String, SurfaceSpec>,
+    wallpaper_key: &mut Option<WallpaperKey>,
+    session_lock_active: &mut bool,
+    locked_hint_sent: &mut bool,
+    pending_sleep_cycle: &mut Option<u64>,
+    power_services: &LivePowerServices,
+    monitor_w: u32,
+    monitor_h: u32,
+) -> Result<(), String> {
+    let (locked, render_backend) = {
+        let mut state = gui
+            .lock()
+            .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
+        let is_locked = state.locked;
+        state.motion.notify_locked(is_locked);
+        let mode = kaze_shell_wayland::RenderBackendMode::parse(
+            &state.settings.config.shell.render_backend,
+        );
+        (is_locked, mode)
+    };
+    presenter.set_render_backend_config(render_backend);
+    let gpu_transitions = presenter.prefers_gpu_transitions();
+    if let Ok(mut state) = gui.lock() {
+        state.motion.set_gpu_transitions(gpu_transitions);
+    }
+    if locked && !presenter.supports_session_lock() {
+        if let Ok(mut state) = gui.lock() {
+            state.locked = false;
+            state.lock_confirmed = false;
+            state.pending_suspend_after_lock = false;
+            state.dirty = true;
+        }
+    } else if locked && presenter.supports_session_lock() {
+        let outputs: Vec<OutputInfo> = presenter.outputs();
+        let configured_lock_sizes: HashMap<String, (u32, u32)> = presenter
+            .lock_surface_sizes()
+            .into_iter()
+            .map(|(name, w, h)| (name, (w, h)))
+            .collect();
+        let scenes: Vec<(String, Scene)> = {
+            let mut state = gui
+                .lock()
+                .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
+            state.dirty = false;
+            state.dirty_all = false;
+            state.dirty_surfaces.clear();
+            state.lock_output_sizes = configured_lock_sizes.clone();
+            if outputs.is_empty() {
+                vec![(
+                    String::new(),
+                    state.render_lock_scene_for(monitor_w, monitor_h),
+                )]
+            } else {
+                outputs
+                    .iter()
+                    .map(|output| {
+                        let (w, h) = configured_lock_sizes.get(&output.name).copied().unwrap_or((
+                            if output.width > 0 {
+                                output.width
+                            } else {
+                                monitor_w
+                            },
+                            if output.height > 0 {
+                                output.height
+                            } else {
+                                monitor_h
+                            },
+                        ));
+                        state.lock_output_sizes.insert(output.name.clone(), (w, h));
+                        (output.name.clone(), state.render_lock_scene_for(w, h))
+                    })
+                    .collect()
+            }
+        };
+        if !*session_lock_active {
+            if presenter.lock_session(&scenes)? {
+                *session_lock_active = presenter.has_lock_state();
+                let confirmed = presenter.is_session_locked();
+                let mut suspend_now = false;
+                if let Ok(mut state) = gui.lock() {
+                    state.lock_confirmed = confirmed;
+                    state.render_telemetry = presenter.render_telemetry();
+                    if confirmed && state.pending_suspend_after_lock {
+                        state.pending_suspend_after_lock = false;
+                        suspend_now = true;
+                    }
+                }
+                if confirmed {
+                    if !*locked_hint_sent {
+                        power_services.send_command(LivePowerCommand::SetLockedHint(true));
+                        *locked_hint_sent = true;
+                    }
+                    if let Some(cycle_id) = pending_sleep_cycle.take() {
+                        power_services.send_command(LivePowerCommand::AckSleepPrepared(cycle_id));
+                    }
+                    if suspend_now {
+                        if let Ok(state) = gui.lock() {
+                            let _ = (state.session_runner)(SessionAction::Suspend);
+                        }
+                    }
+                }
+                return Ok(());
+            } else {
+                if let Ok(mut state) = gui.lock() {
+                    state.locked = false;
+                    state.lock_confirmed = false;
+                    state.pending_suspend_after_lock = false;
+                    state.dirty = true;
+                    state.render_telemetry = presenter.render_telemetry();
+                }
+                return Ok(());
+            }
+        } else {
+            let _ = presenter.ensure_lock_surfaces(|output| {
+                let w = if output.width > 0 {
+                    output.width
+                } else {
+                    monitor_w
+                };
+                let h = if output.height > 0 {
+                    output.height
+                } else {
+                    monitor_h
+                };
+                gui.lock()
+                    .map(|mut state| {
+                        state.lock_output_sizes.insert(output.name.clone(), (w, h));
+                        state.render_lock_scene_for(w, h)
+                    })
+                    .unwrap_or_else(|_| Scene::new(w, h))
+            });
+            for (name, scene) in &scenes {
+                let _ = presenter.update_lock_scene(name, scene);
+            }
+            if presenter.is_session_locked() {
+                let mut suspend_now = false;
+                if let Ok(mut state) = gui.lock() {
+                    state.lock_confirmed = true;
+                    if state.pending_suspend_after_lock {
+                        state.pending_suspend_after_lock = false;
+                        suspend_now = true;
+                    }
+                }
+                if !*locked_hint_sent {
+                    power_services.send_command(LivePowerCommand::SetLockedHint(true));
+                    *locked_hint_sent = true;
+                }
+                if let Some(cycle_id) = pending_sleep_cycle.take() {
+                    power_services.send_command(LivePowerCommand::AckSleepPrepared(cycle_id));
+                }
+                if suspend_now {
+                    if let Ok(state) = gui.lock() {
+                        let _ = (state.session_runner)(SessionAction::Suspend);
+                    }
+                }
+            }
+            if let Ok(mut state) = gui.lock() {
+                state.render_telemetry = presenter.render_telemetry();
+            }
+            return Ok(());
+        }
+    }
+    if !locked && *session_lock_active {
+        presenter.unlock_session()?;
+        *session_lock_active = false;
+        if let Ok(mut state) = gui.lock() {
+            state.lock_confirmed = false;
+            state.dirty_all = true;
+        }
+        if *locked_hint_sent {
+            power_services.send_command(LivePowerCommand::SetLockedHint(false));
+            *locked_hint_sent = false;
+        }
+    }
+    let mut live_outputs: Vec<OutputInfo> = presenter
+        .outputs()
+        .into_iter()
+        .filter(|out| !out.name.is_empty())
+        .collect();
+    live_outputs.sort_by(|a, b| a.name.cmp(&b.name));
+    let presenter_focused = presenter.focused_output_name();
+    let output_rects: Vec<(String, i32, i32, u32, u32)> = if live_outputs.is_empty() {
+        vec![(String::new(), 0, 0, monitor_w, monitor_h)]
+    } else {
+        live_outputs
+            .iter()
+            .map(|out| {
+                (
+                    out.name.clone(),
+                    out.x,
+                    out.y,
+                    if out.width > 0 { out.width } else { monitor_w },
+                    if out.height > 0 {
+                        out.height
+                    } else {
+                        monitor_h
+                    },
+                )
+            })
+            .collect()
+    };
+    let multi_output = live_outputs.len() > 1;
+    let (
+        desired,
+        current_key,
+        persistent_wp_ids,
+        force_all,
+        dirty_set,
+        primary_output_name,
+        use_focus_grab,
+        tray_menu_meta,
+        tooltip_meta,
+        anim_flags,
+        blur_meta,
+    ) = {
+        let mut state = gui
+            .lock()
+            .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
+        let force_all = std::mem::take(&mut state.dirty_all);
+        let dirty_set = std::mem::take(&mut state.dirty_surfaces);
+        state.output_sizes.clear();
+        for (name, _, _, w, h) in &output_rects {
+            if !name.is_empty() {
+                state.output_sizes.insert(name.clone(), (*w, *h));
+            }
+        }
+        let target_output: Option<String> = presenter_focused
+            .filter(|name| output_rects.iter().any(|(n, _, _, _, _)| n == name))
+            .or_else(|| {
+                state
+                    .focused_output
+                    .clone()
+                    .filter(|name| output_rects.iter().any(|(n, _, _, _, _)| n == name))
+            })
+            .or_else(|| live_outputs.first().map(|out| out.name.clone()));
+        let (target_w, target_h) = target_output
+            .as_deref()
+            .and_then(|name| {
+                output_rects
+                    .iter()
+                    .find(|(n, _, _, _, _)| n == name)
+                    .map(|(_, _, _, w, h)| (*w, *h))
+            })
+            .unwrap_or((monitor_w, monitor_h));
+        let mut per_wp: Vec<(String, String)> = state
+            .per_monitor_wallpapers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        per_wp.sort();
+        let key = (
+            state.wallpaper_path.clone(),
+            per_wp,
+            state.wallpaper_panel.fill_mode.clone(),
+            output_rects.clone(),
+        );
+        let wallpaper_dirty = force_all
+            || dirty_set
+                .iter()
+                .any(|id| id == "kaze-wallpaper" || id.starts_with("kaze-wallpaper:"));
+        let include_wallpaper = wallpaper_key.as_ref() != Some(&key)
+            || state.motion.is_wallpaper_animating()
+            || (state.wallpaper_pending && wallpaper_dirty);
+        if include_wallpaper {
+            state.wallpaper_pending = false;
+        }
+        let primary_surfaces = state.render_surfaces(
+            target_w,
+            target_h,
+            include_wallpaper,
+            target_output.as_deref(),
+        );
+        let mut desired: Vec<(SurfaceSpec, Option<String>, Scene)> = Vec::new();
+        let mut persistent_wp_ids = Vec::new();
+        if !multi_output {
+            persistent_wp_ids.push("kaze-wallpaper".to_owned());
+            for (spec, scene) in primary_surfaces {
+                desired.push((spec, target_output.clone(), scene));
+            }
+        } else {
+            let primary_name = target_output.clone().unwrap_or_default();
+            for (mut spec, scene) in primary_surfaces {
+                if let Some(rest) = spec.id.strip_prefix("kaze-bar::") {
+                    if !primary_name.is_empty() {
+                        spec.id = format!("kaze-bar:{primary_name}:{rest}");
+                    }
+                } else if is_per_output_surface_id(&spec.id) && !primary_name.is_empty() {
+                    spec.id = format!("{}:{primary_name}", spec.id);
+                }
+                desired.push((spec, target_output.clone(), scene));
+            }
+            for (name, _, _, ow, oh) in &output_rects {
+                persistent_wp_ids.push(format!("kaze-wallpaper:{name}"));
+                if name == &primary_name {
+                    continue;
+                }
+                for (spec, scene) in
+                    state.render_secondary_output_surfaces(name, *ow, *oh, include_wallpaper)
+                {
+                    desired.push((spec, Some(name.clone()), scene));
+                }
+            }
+        }
+        let bar_cfg =
+            state.primary_bar_config_for_output(target_output.as_deref(), target_w, target_h);
+        let bar_blur = bar_cfg.compositor_blur
+            && bar_cfg.background_opacity > 0.01
+            && bar_cfg.background_opacity < 0.99;
+        let bar_radius = bar_cfg.radius.max(0) as f32;
+        let dock_blur = state.settings.config.dock.compositor_blur;
+        let dock_blur_rect = state.dock_blur_rect;
+        let panel_blur = state.settings.config.shell.panel.transparency_mode
+            != kaze_config::config_types::PanelTransparencyMode::Solid;
+        let panel_blur_rect = state.panel_blur_rect;
+        let non_settings_panel = !state.locked
+            && state
+                .panel_manager
+                .active()
+                .is_some_and(|panel| !matches!(panel, PanelId::Custom(name) if name == "settings"));
+        let need_grab = !state.locked && (non_settings_panel || state.active_tray_menu.is_some());
+        let (ime_en, ime_pw, ime_r) = state.ime_state();
+        let tray_menu_meta = state.active_tray_menu.as_ref().map(|m| {
+            (
+                m.from_dock,
+                m.output.clone(),
+                m.local_anchor_rect,
+                m.serial,
+                bar_cfg.position.clone(),
+                state.settings.config.dock.position,
+                state.tray_submenu_path.clone(),
+            )
+        });
+        let tooltip_meta = state.motion.active_tooltip_snapshot().map(|snap| {
+            (
+                snap.from_dock,
+                snap.output.clone(),
+                snap.anchor_rect,
+                snap.edge.clone(),
+            )
+        });
+        let anim_flags = (
+            state.motion.has_bar_animations()
+                || state.bar_has_active_marquee()
+                || state.has_bar_auto_hide_slide_animating(),
+            state.motion.has_panel_animations(),
+            state.motion.has_osd_animations(),
+            state.motion.has_toast_animations(),
+            state.motion.has_wallpaper_animations(),
+            state.motion.has_dock_animations() || state.has_dock_auto_hide_slide_animating(),
+            state.motion.has_idle_grace_animations(),
+            state.motion.has_tooltip_animations(),
+            state.motion.has_tray_animations(),
+        );
+        (
+            desired,
+            key,
+            persistent_wp_ids,
+            force_all,
+            dirty_set,
+            target_output,
+            state.use_focus_grab,
+            tray_menu_meta,
+            tooltip_meta,
+            anim_flags,
+            (
+                bar_blur,
+                bar_radius,
+                dock_blur,
+                dock_blur_rect,
+                panel_blur,
+                panel_blur_rect,
+                need_grab,
+                ime_en,
+                ime_pw,
+                ime_r,
+            ),
+        )
+    };
+    let (
+        bar_blur,
+        bar_radius,
+        dock_blur,
+        dock_blur_rect,
+        panel_blur,
+        panel_blur_rect,
+        need_grab,
+        ime_enabled,
+        ime_password,
+        ime_rect,
+    ) = blur_meta;
+    let is_popup_surface = |id: &str| {
+        id == "kaze-tray-menu" || id.starts_with("kaze-tray-submenu-") || id == "kaze-tooltip"
+    };
+    let mut layer_entries = Vec::new();
+    let mut popup_entries = Vec::new();
+    for entry in desired {
+        if is_popup_surface(&entry.0.id) {
+            popup_entries.push(entry);
+        } else {
+            layer_entries.push(entry);
+        }
+    }
+    let mut desired_layer_ids: HashSet<String> = layer_entries
+        .iter()
+        .map(|(spec, _, _)| spec.id.clone())
+        .collect();
+    for wp_id in persistent_wp_ids {
+        desired_layer_ids.insert(wp_id);
+    }
+    let mut fallback_popup_layers = Vec::new();
+    let mut desired_popup_ids: HashSet<String> = HashSet::new();
+    let tray_menu_size = popup_entries
+        .iter()
+        .find(|(s, _, _)| s.id == "kaze-tray-menu")
+        .map(|(s, _, _)| (s.width, s.height));
+    type PopupGeometryMap = HashMap<String, ((u32, u32), (i32, i32))>;
+    let mut parent_popup_sizes: PopupGeometryMap = HashMap::new();
+    for (spec, output_name, scene) in popup_entries {
+        let popup_id = spec.id.clone();
+        let positioned_spec: Option<PopupSpec> = if popup_id == "kaze-tray-menu" {
+            tray_menu_meta.as_ref().and_then(
+                |(from_dock, out_opt, local_rect, serial, bar_pos, dock_edge, _)| {
+                    let p_out = out_opt.as_deref().or(primary_output_name.as_deref());
+                    let parent_prefix = if *from_dock { "kaze-dock" } else { "kaze-bar" };
+                    let parent_id = match p_out {
+                        Some(o) if multi_output && !o.is_empty() => format!("{parent_prefix}:{o}"),
+                        _ => parent_prefix.to_owned(),
+                    };
+                    if !desired_layer_ids.contains(&parent_id) {
+                        return None;
+                    }
+                    let anchor_rect = local_rect.map_or_else(
+                        || AnchorRect::new(spec.margins.3.max(0), 0, 28, 28),
+                        |r| AnchorRect::from_rect(r, (0, 0)),
+                    );
+                    let edge = if *from_dock {
+                        match dock_edge {
+                            kaze_config::config_types::DockEdge::Top => "top",
+                            kaze_config::config_types::DockEdge::Left => "left",
+                            kaze_config::config_types::DockEdge::Right => "right",
+                            kaze_config::config_types::DockEdge::Bottom => "bottom",
+                        }
+                    } else {
+                        bar_pos.as_str()
+                    };
+                    let pos = TrayMenu::root_popup_positioning(
+                        edge,
+                        anchor_rect,
+                        (spec.width, spec.height),
+                        6,
+                    );
+                    parent_popup_sizes.insert(
+                        popup_id.clone(),
+                        ((spec.width, spec.height), (spec.margins.3, spec.margins.0)),
+                    );
+                    Some(PopupSpec {
+                        id: popup_id.clone(),
+                        parent_id,
+                        is_parent_popup: false,
+                        anchor_rect: (
+                            pos.anchor_rect.x,
+                            pos.anchor_rect.y,
+                            pos.anchor_rect.width,
+                            pos.anchor_rect.height,
+                        ),
+                        size: pos.size,
+                        anchor: pos.anchor,
+                        gravity: pos.gravity,
+                        constraint_adjustment: pos.constraint_adjustment,
+                        offset: pos.offset,
+                        grab: !use_focus_grab && serial.is_some(),
+                        serial: if use_focus_grab { None } else { *serial },
+                        reactive: true,
+                    })
+                },
+            )
+        } else if let Some(level_str) = popup_id.strip_prefix("kaze-tray-submenu-") {
+            let level = level_str.parse::<usize>().unwrap_or(1);
+            let parent_id = if level <= 1 {
+                "kaze-tray-menu".to_owned()
+            } else {
+                format!("kaze-tray-submenu-{}", level - 1)
+            };
+            parent_popup_sizes
+                .get(&parent_id)
+                .copied()
+                .map(|(p_size, p_pos)| {
+                    let row_y = (spec.margins.0 - p_pos.1).max(0);
+                    let pos = TrayMenu::submenu_popup_positioning(
+                        p_size,
+                        row_y,
+                        (spec.width, spec.height),
+                    );
+                    parent_popup_sizes.insert(
+                        popup_id.clone(),
+                        ((spec.width, spec.height), (spec.margins.3, spec.margins.0)),
+                    );
+                    PopupSpec {
+                        id: popup_id.clone(),
+                        parent_id,
+                        is_parent_popup: true,
+                        anchor_rect: (
+                            pos.anchor_rect.x,
+                            pos.anchor_rect.y,
+                            pos.anchor_rect.width,
+                            pos.anchor_rect.height,
+                        ),
+                        size: pos.size,
+                        anchor: pos.anchor,
+                        gravity: pos.gravity,
+                        constraint_adjustment: pos.constraint_adjustment,
+                        offset: pos.offset,
+                        grab: false,
+                        serial: None,
+                        reactive: true,
+                    }
+                })
+        } else if popup_id == "kaze-tooltip" {
+            let _ = tray_menu_size;
+            tooltip_meta
+                .as_ref()
+                .and_then(|(from_dock, out_opt, rect, edge)| {
+                    let p_out = out_opt.as_deref().or(primary_output_name.as_deref());
+                    let parent_prefix = if *from_dock { "kaze-dock" } else { "kaze-bar" };
+                    let parent_id = match p_out {
+                        Some(o) if multi_output && !o.is_empty() => format!("{parent_prefix}:{o}"),
+                        _ => parent_prefix.to_owned(),
+                    };
+                    if !desired_layer_ids.contains(&parent_id) {
+                        return None;
+                    }
+                    let anchor_rect = AnchorRect::from_rect(*rect, (0, 0));
+                    let pos =
+                        Tooltip::popup_positioning(edge, anchor_rect, (spec.width, spec.height), 6);
+                    Some(PopupSpec {
+                        id: popup_id.clone(),
+                        parent_id,
+                        is_parent_popup: false,
+                        anchor_rect: (
+                            pos.anchor_rect.x,
+                            pos.anchor_rect.y,
+                            pos.anchor_rect.width,
+                            pos.anchor_rect.height,
+                        ),
+                        size: pos.size,
+                        anchor: pos.anchor,
+                        gravity: pos.gravity,
+                        constraint_adjustment: pos.constraint_adjustment,
+                        offset: pos.offset,
+                        grab: false,
+                        serial: None,
+                        reactive: false,
+                    })
+                })
+        } else {
+            None
+        };
+        if let Some(p_spec) = positioned_spec {
+            let popup_wants_frame = if popup_id == "kaze-tooltip" {
+                anim_flags.7
+            } else {
+                anim_flags.8
+            };
+            if presenter
+                .upsert_popup_with_frame(p_spec, &scene, popup_wants_frame)
+                .is_ok()
+            {
+                desired_popup_ids.insert(popup_id);
+                continue;
+            }
+        }
+        desired_layer_ids.insert(popup_id);
+        fallback_popup_layers.push((spec, output_name, scene));
+    }
+    let mut stale_popups: Vec<String> = active_popups
+        .difference(&desired_popup_ids)
+        .cloned()
+        .collect();
+    let popup_depth = |id: &str| -> usize {
+        if let Some(level) = id.strip_prefix("kaze-tray-submenu-") {
+            10 + level.parse::<usize>().unwrap_or(1)
+        } else if id == "kaze-tray-menu" {
+            1
+        } else {
+            2
+        }
+    };
+    stale_popups.sort_by_key(|id| std::cmp::Reverse(popup_depth(id)));
+    for stale_popup in stale_popups {
+        presenter.remove_popup(&stale_popup);
+    }
+    layer_entries.extend(fallback_popup_layers);
+    for stale in active_ids.difference(&desired_layer_ids) {
+        presenter.remove_surface(stale);
+        cached_specs.remove(stale);
+    }
+    let dirty_empty = dirty_set.is_empty();
+    let supports_blur = presenter.supports_blur();
+    for (spec, output_name, scene) in layer_entries {
+        let surface_id = spec.id.clone();
+        let is_dirty = force_all
+            || dirty_empty
+            || dirty_set.contains(&surface_id)
+            || !active_ids.contains(&surface_id)
+            || cached_specs.get(&surface_id) != Some(&spec);
+        let blur_rect_for_surface = if supports_blur {
+            if surface_id == "kaze-bar" || surface_id.starts_with("kaze-bar:") {
+                Some(bar_blur.then_some((0, 0, spec.width as i32, spec.height as i32, bar_radius)))
+            } else if surface_id == "kaze-dock" || surface_id.starts_with("kaze-dock:") {
+                Some(if dock_blur {
+                    dock_blur_rect.or(Some((0, 0, spec.width as i32, spec.height as i32, 12.0)))
+                } else {
+                    None
+                })
+            } else if surface_id == "kaze-panel" {
+                Some(if panel_blur {
+                    panel_blur_rect.or_else(|| {
+                        spec.input_rect
+                            .map(|(bx, by, bw, bh)| (bx, by, bw, bh, 12.0))
+                    })
+                } else {
+                    None
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let blur_prepared_before_draw = if is_dirty && active_ids.contains(&surface_id) {
+            if let Some(rect) = blur_rect_for_surface {
+                presenter.prepare_surface_blur_rect(&surface_id, rect, false);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_dirty {
+            let wants_frame = if surface_id == "kaze-bar" || surface_id.starts_with("kaze-bar:") {
+                anim_flags.0
+            } else if surface_id == "kaze-panel" || surface_id == "kaze-panel-closing" {
+                anim_flags.1
+            } else if surface_id == "kaze-osd" || surface_id.starts_with("kaze-osd:") {
+                anim_flags.2
+            } else if surface_id == "kaze-toast" || surface_id.starts_with("kaze-toast-") {
+                anim_flags.3
+            } else if surface_id == "kaze-wallpaper" || surface_id.starts_with("kaze-wallpaper:") {
+                anim_flags.4
+            } else if surface_id == "kaze-dock" || surface_id.starts_with("kaze-dock:") {
+                anim_flags.5
+            } else if surface_id == "kaze-tooltip" {
+                anim_flags.7
+            } else if surface_id == "kaze-tray-menu"
+                || surface_id == "kaze-tray-menu-closing"
+                || surface_id.starts_with("kaze-tray-submenu-")
+            {
+                anim_flags.8
+            } else {
+                surface_id == "kaze-idle-grace" && anim_flags.6
+            };
+            let mut full_damage = kaze_render::DamageRegion::new();
+            if active_ids.contains(&surface_id) && cached_specs.get(&surface_id) == Some(&spec) {
+                full_damage.add(kaze_render::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: spec.width as f32,
+                    height: spec.height as f32,
+                });
+            }
+            let damage = full_damage
+                .bounds()
+                .map(|b| (b.x as i32, b.y as i32, b.width as i32, b.height as i32));
+            presenter.upsert_surface_with_frame(
+                spec.clone(),
+                output_name.as_deref(),
+                &scene,
+                damage,
+                wants_frame,
+            )?;
+            cached_specs.insert(surface_id.clone(), spec.clone());
+        }
+        if supports_blur && !blur_prepared_before_draw {
+            if let Some(rect) = blur_rect_for_surface {
+                presenter.set_surface_blur_rect(&surface_id, rect);
+            } else if surface_id == "kaze-tray-menu"
+                || surface_id == "kaze-tray-menu-closing"
+                || surface_id.starts_with("kaze-tray-submenu-")
+            {
+                presenter.set_surface_blur(&surface_id, panel_blur);
+            } else {
+                presenter.set_surface_blur(&surface_id, false);
+            }
+        }
+    }
+    if presenter.supports_focus_grab() {
+        if need_grab {
+            let mut grab_ids: Vec<String> = Vec::new();
+            if desired_popup_ids.contains("kaze-tray-menu")
+                || desired_layer_ids.contains("kaze-tray-menu")
+            {
+                grab_ids.push("kaze-tray-menu".to_owned());
+            }
+            let mut subs: Vec<String> = desired_popup_ids
+                .iter()
+                .chain(desired_layer_ids.iter())
+                .filter(|id| id.starts_with("kaze-tray-submenu-"))
+                .cloned()
+                .collect();
+            subs.sort();
+            subs.dedup();
+            grab_ids.extend(subs);
+            if desired_layer_ids.contains("kaze-panel") {
+                grab_ids.push("kaze-panel".to_owned());
+            }
+            let mut bar_ids: Vec<String> = desired_layer_ids
+                .iter()
+                .filter(|id| *id == "kaze-bar" || id.starts_with("kaze-bar:"))
+                .cloned()
+                .collect();
+            bar_ids.sort();
+            bar_ids.dedup();
+            grab_ids.extend(bar_ids);
+            let grab_refs: Vec<&str> = grab_ids.iter().map(String::as_str).collect();
+            presenter.set_focus_grab(&grab_refs);
+        } else {
+            presenter.clear_focus_grab();
+        }
+    }
+    presenter.set_text_input_state(ime_enabled, ime_password, ime_rect);
+    if let Ok(mut state) = gui.lock() {
+        state.render_telemetry = presenter.render_telemetry();
+    }
+    *wallpaper_key = Some(current_key);
+    *active_ids = desired_layer_ids;
+    *active_popups = desired_popup_ids;
+    presenter.flush()
+}

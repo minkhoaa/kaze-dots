@@ -59,14 +59,14 @@ Or pass flags directly through to `install.sh`:
 
 ## Layout Presets (4 Native Presets)
 
-Switch live anytime with `Super + Alt + L` (`kaze-shell msg layout-next`), `Super + Shift + I` (`kaze-style --menu`), or `kaze-style <preset>` (0 extra daemons, 0 polling). Presets update `kaze-shell`'s bar/island/overlay styling and Hyprland borders/corners/gaps cleanly (old aliases like `dynamic-island`, `omarchy`, `omarchy-rail`, `swiss-grid`, `ghost-zero` map to these 4 presets):
+Switch live anytime with `Super + Alt + L` (`kaze-shell msg layout-next`), `kaze-shell msg layout-set <preset>`, `Super + Shift + I` (`kaze-style --menu`), or `kaze-style <preset>` (persisted in `$XDG_STATE_HOME/kaze/layout-state.toml`, 0 extra daemons, 0 polling). Presets update `kaze-shell`'s bar/island/overlay styling and Hyprland borders/corners/gaps cleanly (old aliases like `dynamic-island`, `omarchy`, `omarchy-rail`, `swiss-grid`, `ghost-zero` map to these 4 presets). Dynamic Island expands on media, recording, display sharing, and the built-in focus/Pomodoro timer (`kaze-shell msg timer ...`), with opt-in OSD absorption (`island.absorb_osd = true`):
 
 | Preset | Preview | Summary |
 | --- | --- | --- |
 | `island` *(New installs)* | ![island](assets/screenshots/island.webp) | Centered Dynamic Island pill expanding on media, record & share; `12px` corners & compositor blur |
 | `zentui` | ![zentui](assets/screenshots/zentui.webp) | Left `42px` Material 3 rail with pill active workspace and rounded shell chrome; square Hyprland windows |
 | `swiss` | ![swiss](assets/screenshots/swiss.webp) | Warm paper-light `30px` text strip, `1px` hairline borders, `0px` corners |
-| `ghost` | ![ghost](assets/screenshots/ghost.webp) | Auto-hide zero-chrome edge-to-edge workspace (`Super` hold-to-peek) |
+| `ghost` | ![ghost](assets/screenshots/ghost.webp) | Auto-hide zero-chrome edge-to-edge workspace (`kaze-shell msg bar-peek` to reveal) |
 
 ## Benchmarks & Resource Budgets
 
@@ -101,9 +101,9 @@ For the native shell, see the [controls and settings](docs/kaze-shell-controls.m
 ## Highlights
 
 - **Compositor & Session:** Hyprland 0.57+ configured natively in Lua (`hypr/*.lua`, hardened with per-module `pcall` isolation and an early `Super + Shift + Return` rescue terminal bind), systemd user session (`kaze-session.target`), automatic hybrid-GPU `user.lua` seeding, and on-demand XDG portals.
-- **`kaze-shell` & Greeter:** Native Rust Wayland shell (`kaze-shell`, software `wl_shm` renderer, offline/zero-telemetry, unified KDS concentric radii & `8px` bar-anchored popovers) plus **`kaze-shell greeter`** (via `greetd`, 0 Qt/GTK/Xorg) pre-seeded with the **Kanagawa** theme & 4K wallpaper. Built-in templates live-theme Hyprland, Foot, GTK3/4, and `btop`.
+- **`kaze-shell` & Greeter:** Native Rust Wayland shell (`kaze-shell`, EGL/GLES2 GPU renderer with `wl_shm` fallback, single shared Tokio runtime + shared Session/System D-Bus connections, offline/zero-telemetry, unified KDS concentric radii & `8px` bar-anchored popovers) plus **`kaze-shell greeter`** (via `greetd`, 0 Qt/GTK/Xorg) pre-seeded with the **Kanagawa** theme & 4K wallpaper. Built-in templates live-theme Hyprland, Foot, GTK3/4, `btop`, `zathura`, `imv`, and optional `firefox`.
 - **Palettes & 10 Curated 4K Wallpapers:** Built-in schemes (default **Kanagawa**) + 8 bundled Version-2 custom palettes (`Kaze-Swiss`, `Kaze-Phosphor`, `Kaze-Amber`, `Kaze-Retro90s`, `Kaze-RosePine`, `Kaze-Everforest`, `Kaze-Monochrome`, `Kaze-Sakura`) + Material 3 dynamic wallpaper palettes + 10 MIT-licensed 4K wallpapers in [assets/wallpapers/](assets/wallpapers/) linked into `~/Pictures/Wallpapers/` (`Super + Shift + W`).
-- **Terminal & Shell:** Foot (`foot --server` + live-themed `kaze-footclient`), modular Zsh (`~/.zprofile`, `~/.zshrc`, `conf.d/*.zsh`), and pure-ANSI single-line Starship prompt.
+- **Terminal & Shell:** Foot (`foot --server` + live-themed `kaze-footclient`), modular Zsh (`~/.zprofile`, `~/.zshrc`, `conf.d/*.zsh`) with atomic init caching (`$XDG_CACHE_HOME/zsh/` for `starship`, `fzf`, `zoxide`, `dircolors`), and pure-ANSI single-line Starship prompt.
 - **Input methods (`full` profile):** Fcitx5 supports user-configured input methods. `Ctrl + Shift` and `Ctrl + Space` toggle the active input method.
 - **Safe, Coexistence-Aware Installer:** Syncs via `pacman -Syu --needed`, resolves hard audio conflicts (`pulseaudio` / `pipewire-media-session`) **atomically** inside one `pacman` transaction via `--ask=4` (zero `pacman -Rdd`), refuses to overwrite existing Display Managers (`sddm`, `gdm`, `lightdm`, etc.) or active network stacks (`systemd-networkd`, `iwd`, `dhcpcd`, `netctl`), creates optional Snapper pre/post snapshots, records system changes for `rollback.sh --system`, builds `kaze-shell` and **`yay-bin`** cleanly, and verifies with `kaze-doctor --offline`. Progress and errors go to the terminal; the installer does not write log files.
 
@@ -111,8 +111,8 @@ For the native shell, see the [controls and settings](docs/kaze-shell-controls.m
 
 | Profile | Official Packages | Included |
 | --- | --- | --- |
-| `minimal` | 26 official + `ttf-rubik-vf` (AUR) | Hyprland, Foot, Zsh (+ plugins), PipeWire/WirePlumber, NetworkManager, BlueZ, `btop`, CaskaydiaCove Nerd Font, Rubik (UI & clock), Noto CJK font collection, Lua, XDG portals (+ `kaze-shell` built from `kaze-shell/`) |
-| `full` | 50 official + `ttf-rubik-vf` (AUR) | Everything in `minimal` + Thunar, `papirus-icon-theme`, `xdg-user-dirs`, Yazi (Sixel), Zathura, `imv`, `wf-recorder`/`ffmpeg`/`wl-mirror`, `gnome-keyring`, `fcitx5`, Noto fonts (Latin/Emoji), `fzf`, `zoxide`, `eza`, `bat`, `ripgrep`, `fd`, `starship`, `fastfetch` |
+| `minimal` | 29 official + `ttf-rubik-vf` (AUR) | Hyprland, Foot, Zsh (+ plugins), PipeWire/WirePlumber, NetworkManager, BlueZ, `btop`, CaskaydiaCove Nerd Font, Rubik (UI & clock), Noto CJK font collection, Lua, XDG portals (+ `kaze-shell` built from `kaze-shell/`) |
+| `full` | 53 official + `ttf-rubik-vf` (AUR) | Everything in `minimal` + Thunar, `papirus-icon-theme`, `xdg-user-dirs`, Yazi (Sixel), Zathura, `imv`, `wf-recorder`/`ffmpeg`/`wl-mirror`, `gnome-keyring`, `fcitx5`, Noto fonts (Latin/Emoji), `fzf`, `zoxide`, `eza`, `bat`, `ripgrep`, `fd`, `starship`, `fastfetch` |
 
 *(Default add-ons: `greetd` + `kaze-shell greeter` for login screen and `base-devel` + `git` for `yay-bin` + AUR fonts; pass `--dm none --aur none` to skip the DM and AUR helper.)*
 
@@ -129,17 +129,18 @@ config/gtk-3.0/          GTK3 settings (adw-gtk3-dark) & kaze-shell CSS for Thun
 config/Thunar/           Thunar custom actions (uca.xml) & keyboard shortcuts (accels.scm)
 config/xfce4/            Seeded minimal Thunar xfconf defaults (thunar.xml)
 config/yazi/             Yazi config (Foot Sixel previews, ANSI theme, Vim keymap)
-config/zathura/          Minimal flat Zathura PDF viewer config
-config/imv/              Minimal Wayland imv image viewer config
+config/zathura/          Minimal flat Zathura PDF viewer config (includes live kaze-theme)
+config/imv/              Minimal Wayland imv image viewer config (live-themed via imv_config)
 config/mimeapps.list     Default XDG file associations (thunar, imv, zathura)
 config/xdg-terminals.list Default XDG terminal priority (footclient, foot)
-config/browsers/         Shared Chromium-family download/QUIC flags (Chrome, Chromium, Brave, Edge, Vivaldi)
+config/browsers/         Shared Chromium-family flags (Wayland ozone-platform-hint=auto, ParallelDownloading, QUIC)
 config/starship/         Single-line ANSI Starship prompt config
 config/fastfetch/        Minimal ANSI-colored Fastfetch system info config
 config/zsh/              Modular Zsh config (~/.zprofile, ~/.zshrc, conf.d/*.zsh)
 config/systemd/user/     Session target and user service units (kaze-shell, Foot, Fcitx5, Recorder)
-lua/kaze/                Pure-Lua helper modules (hypr_user, display, projects, mirror, session, toml_diff)
-bin/                     12 small Lua helper CLIs for compositor/system workflows
+examples/plugins/        Opt-in reference Luau plugins (quick-notes, arch-updates; plugin_api = 60)
+lua/kaze/                Pure-Lua helper modules (hypr_user, display, projects, mirror, session, styles, tune, vm, toml_diff)
+bin/                     14 small Lua helper CLIs for compositor/system workflows
 scripts/                 Bootstrap, modular installer (install.sh, install-lib.sh, install-tui.sh, packages.sh), apply/rollback, nested dev session (dev-nested.sh), and VM launcher
 templates/               Example ~/.config/hypr/user.lua override file
 tests/                   Unit, integration, and isolated VM verification suites
@@ -155,37 +156,39 @@ docs/specs/              Architecture, layout presets, theming, CLI/keybinds, an
 - `kaze-display` — multi-monitor layout picker, HDMI presentation, and Virtual Share 1080p (Meet/Discord)
 - `kaze-record` — full/region screen, audio & GIF recording (`wf-recorder` + `ffmpeg`, `kaze-shell dmenu`)
 - `kaze-mirror` — Arch/CachyOS HTTPS mirror ranker & `ParallelDownloads` benchmark (`--tui-window`, `--apply`, `--rollback`)
-- `kaze-vm` — lightweight QEMU/KVM fast VM provisioner & manager (`up`, `ssh-window`, `up-window`, `--menu`, `kaze-shell` VM Hub + `/vm` launcher)
-- `kaze-project` — `zoxide`/`fd` project switcher (Foot shell or Neovim + terminal split)
+- `kaze-tune` — hardware-aware sysctl, udev I/O scheduler & NetworkManager tuning with dry-run JSON and rollback
+- `kaze-vm` — lightweight QEMU/KVM fast VM provisioner & manager (`up`, `--forward <host>:<guest>`, offline `snapshot save|restore|list|rm`, ephemeral `sandbox [distro]`, `ssh-window`, `up-window`, `--menu`, `kaze-shell` VM Hub + `/vm` launcher)
+- `kaze-project` — `zoxide`/`fd` project switcher (Foot shell, Neovim + terminal split, `--snapshot-save`/`--snapshot-restore`)
 - `kaze-keys` — searchable Hyprland shortcut list (`kaze-shell dmenu`)
 - `kaze-tui` — toggle floating `btop` window
 - `kaze-thunar-action` — Thunar custom actions (`terminal`, `yazi`, `editor`, `copy-path`, `copy-image`, `wallpaper`, tarbomb-safe `extract`, `compress`, `checksum`)
-- `kaze-doctor` — health check for binaries, symlinks, configs, portals, services, and `kaze-shell` config drift (`--diff`)
+- `kaze-doctor` — health check for binaries, symlinks, configs, portals, services, `kaze-shell` config drift (`--diff`), and passive `/proc` PSS/thread/portal snapshot (`--resources`)
 
 ## Main Keybinds
 
-Press `Super + /` anytime to search all bindings (`kaze-keys`).
+Press `Super + /` anytime to open the `kaze-shell` Keybinds panel (or run `kaze-keys` / launcher `/k`).
 
 | Keybind | Action |
 | --- | --- |
-| `Super` (tap) / `Super + Space` | App launcher |
+| `Super` (tap) / `Super + Space` | App launcher (providers: `/p`, `/clip`, `/k`, `/theme`, `/ssh`, `/kill`, `/svc`, `/vm`, `/win`, `/wall`, `/pan`; dev utils: `=uuid`, `=epoch`, `=b64`, `=b64d`, `=#hex`/`=rgb()`/`=hsl()`) |
 | `Super + Return` / `Super + T` (`Super + Shift + Return`) | Terminal (`foot`; `Super + Shift + Return` rescue bind registered before config modules) |
 | `Super + O` / `Super + Shift + O` | Project switcher (`zoxide`/`fd`) / Neovim + terminal split |
 | `Super + Shift + Z` | Focus / Game Mode (0 animations/blur/gaps + DND) |
-| `Super + A` / `Super + N` / `Super + I` | Control Center / Notifications |
-| `Super + Alt + T` / `Super + Shift + I` | `kaze-shell` Appearance Settings / Layout preset menu (`kaze-style`) |
+| `Super + A` / `Super + I` / `Super + N` | Control Center / Notifications panel |
+| `Super + Alt + T` / `Super + Shift + I` | Visual style hub (`kaze-style --hub`) / Layout preset menu (`kaze-style --menu`) |
 | `Super + Shift + T` / `Super + Alt + L` | Toggle Dark / Light mode / Cycle layout preset |
 | `Super + Shift + W` | Wallpaper picker |
-| `Super + V` | Clipboard history |
-| `Super + /` | Search keybinds |
+| `Super + V` | Clipboard history (pause toggle / `clipboard-pause`, color swatch, Open URL/Path, Single Line) |
+| `Super + /` | Keybinds panel (`kaze-shell msg panel-toggle keybinds`) |
+| `Ctrl + Super + R` | Enter `resize` submap (`H/J/K/L`/Arrows ±5%, `Esc`/`Return` exit; shows native `kaze-submap` HUD pill) |
 | `Super + Shift + P` | Display / Present Workspace / Virtual Share (1080p) menu |
 | `Ctrl + Super + P` / `Super + Alt + P` | Toggle control on presented workspace / Push-pull window to share |
 | `Ctrl + Shift` / `Ctrl + Space` | Toggle the configured input method (Fcitx5, `full` profile) |
 | `Ctrl + Shift + Esc` | Floating `btop` |
 | `Ctrl + Alt + M` | Mirror Optimizer TUI (`kaze-mirror --tui-window`) |
 | `Super + Alt + V` / `Super + Shift + V` | Virtual Machines Hub (`kaze-shell`) / Quick VM menu (`kaze-vm --menu`) |
-| `Print` / `Super + Shift + S` / `Super + Shift + Alt + S` | Full / Region / Window screenshot |
-| `Super + Shift + C` | Color picker (`kaze-shell msg color-picker`) |
+| `Print` / `Super + Shift + S` / `Super + Shift + Alt + S` | Full / Region / Window screenshot (region confirm: `P` floating `kaze-pin`, `T` OCR via `tesseract`, `Q` QR via `zbarimg`, `C` copy, `S` save) |
+| `Super + Shift + C` | Color picker (`Tab`/`1-4` cycles `HEX` / `RGB` / `HSL` / `OKLCH`) |
 | `Ctrl + Alt + R` / `Super + Shift + Alt + R` / `Super + Shift + R` | Full / Region recording / Recording menu (`kaze-record`) |
 | `Super + L` / `Ctrl + Alt + Del` | Lock / Session menu |
 | `Ctrl + Super + Alt + R` | Reload `kaze-shell` & Hyprland |

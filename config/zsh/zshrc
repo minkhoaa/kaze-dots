@@ -8,7 +8,31 @@ fi
 : "${XDG_CONFIG_HOME:=$HOME/.config}"
 : "${XDG_CACHE_HOME:=$HOME/.cache}"
 : "${XDG_STATE_HOME:=$HOME/.local/state}"
-mkdir -p "$XDG_CACHE_HOME/zsh" "$XDG_STATE_HOME/zsh"
+mkdir -p "$XDG_CACHE_HOME/zsh" "$XDG_STATE_HOME/zsh" 2>/dev/null || true
+
+_kaze_cache_source() {
+    local name="$1" bin_name="$2"
+    shift 2
+    local bin="${commands[$bin_name]:A}"
+    [[ -n "$bin" ]] || return 1
+    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/zsh"
+    local cache="$cache_dir/$name.zsh"
+    if [[ ! -s "$cache" || "$bin" -nt "$cache" ]]; then
+        if [[ -d "$cache_dir" && -w "$cache_dir" ]]; then
+            local tmp="$cache.$$.tmp"
+            if "$@" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+                command mv -f -- "$tmp" "$cache"
+            else
+                command rm -f -- "$tmp"
+                return 1
+            fi
+        else
+            source <("$@" 2>/dev/null)
+            return $?
+        fi
+    fi
+    [[ -r "$cache" ]] && source "$cache"
+}
 
 _kaze_conf_dir="$XDG_CONFIG_HOME/zsh/conf.d"
 if [[ ! -d "$_kaze_conf_dir" ]]; then
@@ -23,6 +47,7 @@ if [[ -d "$_kaze_conf_dir" ]]; then
     unset _kaze_mod
 fi
 unset _kaze_conf_dir
+unfunction _kaze_cache_source 2>/dev/null || true
 
 if [[ -r "$XDG_CONFIG_HOME/zsh/user.zsh" ]]; then
     source "$XDG_CONFIG_HOME/zsh/user.zsh"

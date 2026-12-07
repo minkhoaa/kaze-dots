@@ -18,6 +18,7 @@ pub use ipc_arg_parse::{
 };
 pub use ipc_client::{
     resolve_socket_path, IpcClient, IpcClientError, CALLER_CWD_SEPARATOR, DEFAULT_IPC_TIMEOUT,
+    HOOK_DEPTH_SEPARATOR,
 };
 pub use ipc_invocation_context::IpcInvocationContext;
 pub use ipc_poll_source::IpcPollSource;

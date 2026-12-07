@@ -214,6 +214,7 @@ pub struct ClipboardService {
     backup: Option<ClipboardEntry>,
     orphan: bool,
     retain: bool,
+    paused: bool,
     keep_from_closed_apps: bool,
     history_limit: usize,
     history_bytes: usize,
@@ -239,6 +240,7 @@ impl Default for ClipboardService {
             backup: None,
             orphan: false,
             retain: true,
+            paused: false,
             keep_from_closed_apps: true,
             history_limit: 100,
             history_bytes: HISTORY_BYTES,
@@ -346,6 +348,17 @@ impl ClipboardService {
 
     pub fn set_history_retention(&mut self, retain: bool) {
         self.retain = retain;
+    }
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if paused {
+            self.read = None;
+            self.orphan = false;
+            self.backup = None;
+        }
     }
     pub fn set_keep_from_closed_apps(&mut self, keep: bool) {
         self.keep_from_closed_apps = keep;
@@ -461,7 +474,7 @@ impl ClipboardService {
         self.backup = None;
         self.source = Some((source, entry.clone()));
         self.selection = Some(entry.clone());
-        if self.retain {
+        if self.retain && !self.paused {
             self.add_history(entry);
         }
         self.revision += 1;
@@ -512,6 +525,14 @@ impl ClipboardService {
 
     fn select(&mut self, id: Option<ObjectId>) {
         self.read = None;
+        if self.paused {
+            if let Some(id) = id {
+                self.offers.remove(&id);
+            }
+            self.orphan = false;
+            self.backup = None;
+            return;
+        }
         if self.selection.take().is_some() {
             self.revision += 1;
         }

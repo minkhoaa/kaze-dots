@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use kaze_core::core::poll_source::{readable, PollFd};
 
 use crate::cli::{find_msg_command, render_args_spec, CommandSpec};
-use crate::{resolve_socket_path, IpcInvocationContext, CALLER_CWD_SEPARATOR};
+use crate::{
+    resolve_socket_path, IpcInvocationContext, CALLER_CWD_SEPARATOR, HOOK_DEPTH_SEPARATOR,
+};
 
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 128;
@@ -20,6 +22,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 std::thread_local! {
     static CURRENT_CALLER_CWD: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static CURRENT_HOOK_DEPTH: Cell<u32> = const { Cell::new(0) };
     static DEFERRED_REPLY: RefCell<Option<std::sync::mpsc::Receiver<String>>> =
         const { RefCell::new(None) };
 }
@@ -53,11 +56,13 @@ impl Drop for DeferredReplyClearGuard {
     }
 }
 
-struct CurrentCallerCwdScope(Option<PathBuf>);
+struct CurrentCallerCwdScope(Option<PathBuf>, u32);
 
 impl CurrentCallerCwdScope {
-    fn new(caller_cwd: Option<PathBuf>) -> Self {
-        Self(CURRENT_CALLER_CWD.with(|current| current.replace(caller_cwd)))
+    fn new(caller_cwd: Option<PathBuf>, hook_depth: u32) -> Self {
+        let prev_cwd = CURRENT_CALLER_CWD.with(|current| current.replace(caller_cwd));
+        let prev_depth = CURRENT_HOOK_DEPTH.with(|current| current.replace(hook_depth));
+        Self(prev_cwd, prev_depth)
     }
 }
 
@@ -65,6 +70,9 @@ impl Drop for CurrentCallerCwdScope {
     fn drop(&mut self) {
         CURRENT_CALLER_CWD.with(|current| {
             current.replace(self.0.take());
+        });
+        CURRENT_HOOK_DEPTH.with(|current| {
+            current.set(self.1);
         });
     }
 }
@@ -350,6 +358,10 @@ impl IpcService {
         })
     }
 
+    pub fn current_hook_depth() -> u32 {
+        CURRENT_HOOK_DEPTH.with(Cell::get)
+    }
+
     pub fn invocation_context(&self) -> Option<IpcInvocationContext> {
         self.invocation_context.borrow().clone()
     }
@@ -431,6 +443,16 @@ impl IpcService {
 
         let previous_cwd = self.caller_cwd.borrow().clone();
         let response = (|| {
+            let (hook_depth, line) = line
+                .iter()
+                .position(|byte| *byte == HOOK_DEPTH_SEPARATOR as u8)
+                .map_or((0u32, line), |index| {
+                    let parsed = std::str::from_utf8(&line[..index])
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                        .unwrap_or(0);
+                    (parsed, &line[index + 1..])
+                });
             let (cwd, line) = line
                 .iter()
                 .position(|byte| *byte == CALLER_CWD_SEPARATOR as u8)
@@ -451,7 +473,8 @@ impl IpcService {
             self.handlers.get(command).map_or_else(
                 || "error: unknown command (try: kaze-shell msg --help)\n".to_owned(),
                 |handler| {
-                    let _scope = CurrentCallerCwdScope::new(self.caller_cwd.borrow().clone());
+                    let _scope =
+                        CurrentCallerCwdScope::new(self.caller_cwd.borrow().clone(), hook_depth);
                     (handler.call)(args)
                 },
             )

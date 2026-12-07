@@ -151,10 +151,48 @@ impl ScreenSaverService {
             .serve_at(PATHS[1], saver.clone())?
             .build()
             .await?;
-        let changes = crate::session_bus_poll_source::name_changes(&connection).await?;
-        connection
+        Self::finish_start(connection, saver).await
+    }
+
+    pub async fn start_on(connection: Connection) -> zbus::Result<Self> {
+        let saver = ScreenSaver::default();
+        for path in PATHS {
+            if !connection.object_server().at(path, saver.clone()).await? {
+                let _ = connection
+                    .object_server()
+                    .remove::<ScreenSaver, _>(path)
+                    .await;
+                connection.object_server().at(path, saver.clone()).await?;
+            }
+        }
+        Self::finish_start(connection, saver).await
+    }
+
+    async fn finish_start(connection: Connection, saver: ScreenSaver) -> zbus::Result<Self> {
+        let changes = match crate::session_bus_poll_source::name_changes(&connection).await {
+            Ok(changes) => changes,
+            Err(error) => {
+                for path in PATHS {
+                    let _ = connection
+                        .object_server()
+                        .remove::<ScreenSaver, _>(path)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = connection
             .request_name_with_flags(NAME, fdo::RequestNameFlags::DoNotQueue.into())
-            .await?;
+            .await
+        {
+            for path in PATHS {
+                let _ = connection
+                    .object_server()
+                    .remove::<ScreenSaver, _>(path)
+                    .await;
+            }
+            return Err(error);
+        }
         let state = saver.clone();
         let cleanup = tokio::spawn(async move {
             pin_mut!(changes);

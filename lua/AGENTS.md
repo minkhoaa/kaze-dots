@@ -16,10 +16,13 @@
   benchmark candidates from measured link throughput, CPU cores and available storage space.
 - Keep the [VM planner](kaze/vm.lua) free of I/O (`no io.*`, `os.execute`, `os.getenv` or `os.time`), and keep it Lua 5.4/5.5 compatible:
   pass environment snapshots, host capabilities, timestamps and used ports explicitly; return deterministic paths,
-  NoCloud `cidata` seeds and fast-boot QEMU/KVM plans (`q35` `bios-fast`/`uefi`, `microvm`, `romfile=` PXE bypass,
+  NoCloud `cidata` seeds, validated localhost TCP port forwards (`vm.parse_port_forward`, `1024..65535` with conflict checks),
+  snapshot name checks (`vm.validate_snapshot_name`), and fast-boot QEMU/KVM plans (`q35` `bios-fast`/`uefi`, `microvm`, `romfile=` PXE bypass,
   `discard=unmap`/`detect-zeroes=unmap`, `9p` shares). Run image fetch/checksum/conversion, `xorriso`/`mkfs.vfat` seed creation,
-  `flock --close` lock hierarchy (per-VM -> image cache -> port allocation), PID-verified QMP/SSH shutdown, `popups.run_dmenu`
+  `flock --close` lock hierarchy (per-VM -> image cache -> port allocation), PID-verified QMP/SSH shutdown, repeatable `--forward <host>:<guest>`,
+  offline qcow2 `snapshot` (`save`/`restore`/`list`/`rm`), ephemeral `sandbox [distro]` auto-cleanup, `popups.run_dmenu`
   selection, Foot window helpers (`ssh-window`, `up-window`, `doctor-window`), `--notify`, and event-driven `kaze-shell msg vm-status` sync in [kaze-vm](../bin/kaze-vm).
+- Keep [kaze-doctor](../bin/kaze-doctor) `--resources` strictly passive (reading `/proc/<pid>/smaps_rollup` PSS, threads, and `/proc/<pid>/status` portal names without issuing D-Bus portal queries).
 - Release the menu lock before taking the display mutation lock. Waiting for input must not block disconnect recovery.
 - Tie external-only auto-revert to the staged generation so an old timeout cannot undo a newer layout.
 - Use [kaze.fs](kaze/fs.lua): `fs.private_runtime_dir` for session state, `fs.write_atomic` for replacement,

@@ -296,7 +296,13 @@ impl NetworkSecretAgent {
         builder: Builder<'_>,
         session: SessionBus,
     ) -> zbus::Result<(Self, mpsc::Receiver<SecretRequest>)> {
-        let connection = builder.build().await?;
+        Self::start_on(builder.build().await?, session).await
+    }
+
+    pub async fn start_on(
+        connection: Connection,
+        session: SessionBus,
+    ) -> zbus::Result<(Self, mpsc::Receiver<SecretRequest>)> {
         let owner: OwnedUniqueName = DBusProxy::new(&connection)
             .await?
             .get_name_owner(NAME.try_into()?)
@@ -309,13 +315,28 @@ impl NetworkSecretAgent {
             events,
             pending: pending.clone(),
         };
+        let _ = connection
+            .object_server()
+            .remove::<Interface, _>(PATH)
+            .await;
         connection.object_server().at(PATH, interface).await?;
-        call::<_, ()>(
-            &proxy(&connection, owner.as_str(), MANAGER_PATH, MANAGER).await?,
-            "RegisterWithCapabilities",
-            &(ID, 1u32),
-        )
-        .await?;
+        let manager = match proxy(&connection, owner.as_str(), MANAGER_PATH, MANAGER).await {
+            Ok(manager) => manager,
+            Err(error) => {
+                let _ = connection
+                    .object_server()
+                    .remove::<Interface, _>(PATH)
+                    .await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = call::<_, ()>(&manager, "RegisterWithCapabilities", &(ID, 1u32)).await {
+            let _ = connection
+                .object_server()
+                .remove::<Interface, _>(PATH)
+                .await;
+            return Err(error);
+        }
         Ok((
             Self {
                 connection,
@@ -330,11 +351,16 @@ impl NetworkSecretAgent {
         if let Some((_, cancel)) = self.pending.lock().await.as_ref() {
             cancel.send_replace(true);
         }
-        call(
-            &proxy(&self.connection, self.owner.as_str(), MANAGER_PATH, MANAGER).await?,
-            "Unregister",
-            &(),
-        )
-        .await
+        let result = match proxy(&self.connection, self.owner.as_str(), MANAGER_PATH, MANAGER).await
+        {
+            Ok(manager) => call(&manager, "Unregister", &()).await,
+            Err(error) => Err(error),
+        };
+        let _ = self
+            .connection
+            .object_server()
+            .remove::<Interface, _>(PATH)
+            .await;
+        result
     }
 }

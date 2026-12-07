@@ -421,3 +421,57 @@ async fn logind_idle_state_and_sleep_signal_are_event_driven() -> Result<(), Box
     monitor.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn shared_session_connection_hosts_notifications_screensaver_and_tray(
+) -> Result<(), Box<dyn Error>> {
+    use kaze_dbus::{tray, Properties};
+    let bus = PrivateBus::start()?;
+    let shared = bus.connect().await?;
+    let _ = shared.object_server();
+    tokio::task::yield_now().await;
+
+    let notifications =
+        notification::NotificationService::start_on(shared.clone(), Duration::from_secs(30))
+            .await?;
+    let saver = idle::ScreenSaverService::start_on(shared.clone()).await?;
+    let tray = tray::TrayService::start_on(shared.clone()).await?;
+
+    let client = bus.connect().await?;
+    let notif_proxy = zbus::Proxy::new(
+        &client,
+        notification::NAME,
+        notification::PATH,
+        notification::NAME,
+    )
+    .await?;
+    let id: u32 = notif_proxy
+        .call(
+            "Notify",
+            &(
+                "shared-test",
+                0u32,
+                "",
+                "Shared",
+                "Body",
+                Vec::<String>::new(),
+                Properties::new(),
+                -1i32,
+            ),
+        )
+        .await?;
+    assert!(id > 0);
+    assert_eq!(notifications.notifications().await.len(), 1);
+
+    let saver_proxy = zbus::Proxy::new(&client, idle::NAME, idle::PATHS[0], idle::NAME).await?;
+    let cookie: u32 = saver_proxy.call("Inhibit", &("test", "shared")).await?;
+    assert!(cookie > 0);
+    assert_eq!(saver.state().inhibitors().await.len(), 1);
+    saver_proxy
+        .call::<_, _, ()>("UnInhibit", &(cookie,))
+        .await?;
+    assert_eq!(saver.state().inhibitors().await.len(), 0);
+
+    assert!(tray.registered_items().await?.is_empty());
+    Ok(())
+}

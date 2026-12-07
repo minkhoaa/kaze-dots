@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const CALLER_CWD_SEPARATOR: char = '\x1e';
+pub const HOOK_DEPTH_SEPARATOR: char = '\x1f';
 pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
@@ -180,6 +181,14 @@ impl IpcClient {
         timeout: Duration,
     ) -> Result<String, IpcClientError> {
         let mut payload = Vec::with_capacity(command.len() + 64);
+        if let Ok(depth_raw) = std::env::var("KAZE_HOOK_DEPTH") {
+            if let Ok(depth) = depth_raw.trim().parse::<u32>() {
+                if depth > 0 {
+                    payload.extend_from_slice(depth.to_string().as_bytes());
+                    payload.push(HOOK_DEPTH_SEPARATOR as u8);
+                }
+            }
+        }
         if let Ok(cwd) = std::env::current_dir() {
             if cwd.is_absolute() {
                 payload.extend_from_slice(cwd.as_os_str().as_bytes());

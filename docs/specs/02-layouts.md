@@ -6,7 +6,7 @@ Layout geometry is unified across `kaze-shell` (`config/kaze-shell/config.toml` 
 
 - **New installs default to `island`:** the top bar has two tonal pills and a Dynamic Island at the center. The optional notch style replaces the floating treatment with a continuous top bezel.
 - **Bar styling is separate from window styling:** the seeded rail uses `corner_radius = 8.0`. `LayoutPreset::hypr_geometry()` still controls Hyprland gaps, borders, rounding and blur separately from shell styling.
-- **No double animations:** `hypr/rules.lua` applies `no_anim = true` to `kaze-shell` animated layer namespaces (`^kaze-(bar|island|notify|notify-group|osd|launcher|cc|session|dock|switcher|lock|greeter|capture|canvas|corners).*$`).
+- **No double animations:** `hypr/rules.lua` applies `no_anim = true` to `kaze-shell` animated layer namespaces (including `kaze-bar`, `kaze-island`, `kaze-notify`, `kaze-toast`, `kaze-osd`, `kaze-launcher`, `kaze-cc`, `kaze-session`, `kaze-dock`, `kaze-switcher`, `kaze-lock`, `kaze-capture`, `kaze-color-picker`, `kaze-pin`, `kaze-submap`, `kaze-wallpaper`, etc.).
 - **Hyprland framing grid:** `gaps_in = 4`, `gaps_out = 8` matching `margin_edge = 8`, `margin_ends = 8`. Optional native single-window smart gaps (`smart_gaps = true` in `user.lua`) collapse gaps/borders on `w[tv1]` and `f[1]`.
 
 ## 2. Optional Vertical Left Rail (`zentui`, `42px`)
@@ -26,9 +26,9 @@ Layout geometry is unified across `kaze-shell` (`config/kaze-shell/config.toml` 
   - `kaze-dock-menu` uses `exclusive_zone = -1` at `dock_depth + dock.margin_edge + 6` (`6px` outside the actual dock panel) and aligns along the clicked app icon clamped within `[12, output_span - menu_span - 12]`.
   - Context menus (`kaze-tray-menu`, `kaze-bar-menu`, `kaze-dock-menu`) share concentric popover geometry: outer radius `card_radius.min(14)` (`12px` on `island`/`zentui`/`ghost`, `0px` on `swiss`), `pad = 6px`, `MENU_ROW_GAP = 2px`, inner `ListRow` radius `concentric(r_outer, pad)`, and `ACTIVE_PILL_CLEARANCE = 13px`.
 - **Notifications & OSD:** both use `exclusive_zone = 0` anchored `top_right` (`offset_x = 12`, `offset_y = 12`, `width = 340` / `224`) so matching offsets align identically relative to any top bar.
-- **Control Center:** `width = 480`, `height = 560`, `sidebar_mode = "full"`.
+- **Control Center:** `width = 700`, `height = 560`, `sidebar = "compact"`.
 - **Launcher, Clipboard, Session:** floating centered (`launcher.width = 560`); `Launcher` and `Clipboard` subtract the top bar's reserved exclusive height from `offset_y` (clamped at `>= 8px`).
-- **`kaze-shell` Settings (`kaze-settings`):** floats centered (`72% × 82%` of the active monitor).
+- **`kaze-shell` Settings (`kaze-settings`):** floats centered (`980 × 680`).
 - **Floating TUI Drawer (`^kaze-tui$`):** slides in from the left edge (`x = 58`, `y = 12`, `42%` width × `monitor_h - 24`), flush next to the `42px` bar (`8px + 42px + 8px = 58px`).
 - **Mirror Optimizer TUI (`^kaze-mirror-tui$`):** centered floating Foot window (`62% × 78%`, `center = true`) with responsive wide/medium/compact table breakpoints.
 - **Virtual Share Preview (`^at\.yrlf\.wl_mirror$`):** pinned bottom-right PiP (`28% × 28%`, `keep_aspect_ratio = true`, `opaque = true`, `no_blur = true`).

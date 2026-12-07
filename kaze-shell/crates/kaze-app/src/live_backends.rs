@@ -1,3 +1,4 @@
+use crate::live_runtime::{notify_wakeup_fd, LiveRuntime, SharedBuses};
 use kaze_dbus::{
     idle::screensaver_service::ScreenSaverService,
     notification::{
@@ -11,7 +12,7 @@ use kaze_dbus::{
         },
         TrayService,
     },
-    zbus::{connection::Builder, zvariant::OwnedObjectPath},
+    zbus::zvariant::OwnedObjectPath,
 };
 use kaze_launcher::{
     launcher_provider::{LauncherProvider, LauncherResult},
@@ -203,7 +204,53 @@ impl LiveBackends {
         let (notif_cmd_tx, notif_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tray_cmd_tx, tray_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (wake_read, wake_write) = notification_pipe();
-        thread::spawn(move || run_dbus(sender, notif_cmd_rx, tray_cmd_rx, wake_write));
+        let wake_write = wake_write.map(Arc::new);
+        thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(2)
+                .thread_keep_alive(Duration::from_millis(200))
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let buses = SharedBuses::default();
+            runtime.block_on(run_dbus(
+                buses,
+                sender,
+                notif_cmd_rx,
+                tray_cmd_rx,
+                wake_write,
+            ));
+            runtime.shutdown_timeout(Duration::from_millis(250));
+        });
+        Self {
+            events,
+            notif_cmd_tx: Some(notif_cmd_tx),
+            tray_cmd_tx: Some(tray_cmd_tx),
+            wake_read,
+            audio: PipeWireService::new(),
+            last_audio: (0, false),
+            last_audio_serial: 0,
+            icons: IconResolver::new(true),
+            math: MathProvider::new(),
+        }
+    }
+
+    pub fn new_with_runtime(runtime: &LiveRuntime) -> Self {
+        let (sender, events) = mpsc::channel();
+        let (notif_cmd_tx, notif_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tray_cmd_tx, tray_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (wake_read, wake_write) = notification_pipe();
+        let wake_write = wake_write.map(Arc::new);
+        let buses = runtime.buses();
+        runtime.handle().spawn(run_dbus(
+            buses,
+            sender,
+            notif_cmd_rx,
+            tray_cmd_rx,
+            wake_write,
+        ));
         Self {
             events,
             notif_cmd_tx: Some(notif_cmd_tx),
@@ -591,8 +638,25 @@ impl LiveBackends {
             rest.trim()
         } else if trimmed.starts_with('/') {
             return Vec::new();
+        } else if let Some(eq) = trimmed.strip_prefix('=') {
+            let eq_trim = eq.trim();
+            let lower = eq_trim.to_ascii_lowercase();
+            if lower == "uuid"
+                || lower == "epoch"
+                || lower.starts_with("epoch ")
+                || lower == "b64"
+                || lower.starts_with("b64 ")
+                || lower == "b64d"
+                || lower.starts_with("b64d ")
+                || lower.starts_with('#')
+                || lower.starts_with("rgb(")
+                || lower.starts_with("hsl(")
+            {
+                return Vec::new();
+            }
+            eq_trim
         } else {
-            trimmed.strip_prefix('=').unwrap_or(trimmed).trim()
+            trimmed
         };
         if expression.is_empty() {
             return Vec::new();
@@ -647,12 +711,9 @@ fn notification_pipe() -> (Option<OwnedFd>, Option<OwnedFd>) {
     }
 }
 
-fn signal(sender: &Sender<LiveBackendEvent>, fd: Option<RawFd>, event: LiveBackendEvent) {
+fn signal(sender: &Sender<LiveBackendEvent>, wake: Option<&Arc<OwnedFd>>, event: LiveBackendEvent) {
     if sender.send(event).is_ok() {
-        if let Some(fd) = fd {
-            let byte = [1u8];
-            unsafe { libc::write(fd, byte.as_ptr().cast(), byte.len()) };
-        }
+        notify_wakeup_fd(wake);
     }
 }
 
@@ -831,7 +892,7 @@ struct TrayMenuOpenRequest<'a> {
 async fn open_tray_dbus_menu(
     service: &Arc<TrayService>,
     sender: &Sender<LiveBackendEvent>,
-    fd: Option<RawFd>,
+    wake: Option<&Arc<OwnedFd>>,
     req: TrayMenuOpenRequest<'_>,
 ) -> Option<(String, String, i32, i32, OwnedObjectPath)> {
     let item = service.item(req.id).ok()?;
@@ -848,7 +909,7 @@ async fn open_tray_dbus_menu(
     }
     signal(
         sender,
-        fd,
+        wake,
         LiveBackendEvent::TrayMenuLoaded {
             item_id: req.id.to_owned(),
             menu_path: path_str.clone(),
@@ -867,7 +928,7 @@ fn sync_tray_item_watchers(
     ids: &[String],
     watchers: &mut HashMap<String, tokio::task::JoinHandle<()>>,
     sender: &Sender<LiveBackendEvent>,
-    fd: Option<RawFd>,
+    wake: Option<&Arc<OwnedFd>>,
 ) {
     let active_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
     watchers.retain(|id, handle| {
@@ -885,6 +946,7 @@ fn sync_tray_item_watchers(
         let service_item = Arc::clone(service);
         let id_owned = id.clone();
         let sender_item = sender.clone();
+        let wake_item = wake.cloned();
         let handle = tokio::spawn(async move {
             use kaze_dbus::zbus::export::futures_core::Stream;
             use std::future::poll_fn;
@@ -901,351 +963,347 @@ fn sync_tray_item_watchers(
             {
                 let current_ids = service_item.registered_items().await.unwrap_or_default();
                 let rich = fetch_tray_items(&service_item, current_ids).await;
-                signal(&sender_item, fd, LiveBackendEvent::TrayItemsChanged(rich));
+                signal(
+                    &sender_item,
+                    wake_item.as_ref(),
+                    LiveBackendEvent::TrayItemsChanged(rich),
+                );
             }
         });
         watchers.insert(id.clone(), handle);
     }
 }
 
-fn run_dbus(
+async fn run_dbus(
+    buses: SharedBuses,
     sender: Sender<LiveBackendEvent>,
     mut notif_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<LiveNotifCommand>,
     mut tray_cmd_rx: tokio::sync::mpsc::UnboundedReceiver<LiveTrayCommand>,
-    wake_write: Option<OwnedFd>,
+    wake_write: Option<Arc<OwnedFd>>,
 ) {
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(2)
-        .thread_keep_alive(Duration::from_millis(200))
-        .enable_all()
-        .build()
-    else {
+    let Some(session) = buses.session().await else {
         return;
     };
-    let fd = wake_write.as_ref().map(AsRawFd::as_raw_fd);
-    runtime.block_on(async move {
-        let _wake_write = wake_write;
-        let notifications = match Builder::session() {
-            Ok(builder) => NotificationService::start(builder, Duration::from_secs(30))
-                .await
-                .ok(),
-            Err(_) => None,
-        };
-        let saver_sender = sender.clone();
-        let saver_fd = fd;
-        let _saver_service = match Builder::session() {
-            Ok(builder) => match ScreenSaverService::start(builder).await {
-                Ok(service) => {
-                    let mut changes = service.state().subscribe();
-                    tokio::spawn(async move {
-                        let mut current = false;
-                        while changes.changed().await.is_ok() {
-                            let next = *changes.borrow() > 0;
-                            if current != next {
-                                current = next;
-                                signal(
-                                    &saver_sender,
-                                    saver_fd,
-                                    LiveBackendEvent::ScreenSaverInhibited(next),
-                                );
-                            }
-                        }
-                    });
-                    Some(service)
-                }
-                Err(_) => None,
-            },
-            Err(_) => None,
-        };
-        let tray_sender = sender.clone();
-        let tray_fd = fd;
-        let _tray_service = match Builder::session() {
-            Ok(builder) => match TrayService::start(builder).await {
-                Ok(service) => {
-                    let service = Arc::new(service);
-                    let item_watchers = Arc::new(Mutex::new(HashMap::new()));
-                    if let Ok(items) = service.registered_items().await {
-                        if let Ok(mut watchers) = item_watchers.lock() {
-                            sync_tray_item_watchers(
-                                &service,
-                                &items,
-                                &mut watchers,
-                                &tray_sender,
-                                tray_fd,
-                            );
-                        }
-                        if !items.is_empty() {
-                            let rich = fetch_tray_items(&service, items).await;
-                            signal(
-                                &tray_sender,
-                                tray_fd,
-                                LiveBackendEvent::TrayItemsChanged(rich),
-                            );
-                        }
+    let conn = session.connection().clone();
+    let notifications = NotificationService::start_on(conn.clone(), Duration::from_secs(30))
+        .await
+        .ok();
+    let saver_sender = sender.clone();
+    let saver_wake = wake_write.clone();
+    let mut child_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let _saver_service = match ScreenSaverService::start_on(conn.clone()).await {
+        Ok(service) => {
+            let mut changes = service.state().subscribe();
+            child_tasks.push(tokio::spawn(async move {
+                let mut current = false;
+                while changes.changed().await.is_ok() {
+                    let next = *changes.borrow() > 0;
+                    if current != next {
+                        current = next;
+                        signal(
+                            &saver_sender,
+                            saver_wake.as_ref(),
+                            LiveBackendEvent::ScreenSaverInhibited(next),
+                        );
                     }
-                    let service_cmd = Arc::clone(&service);
-                    let cmd_sender = tray_sender.clone();
-                    tokio::spawn(async move {
-                        let mut menu_watch: Option<tokio::task::JoinHandle<()>> = None;
-                        let spawn_menu_watch =
-                            |service: &Arc<TrayService>,
-                             sender: &Sender<LiveBackendEvent>,
-                             id: String,
-                             path_str: String,
-                             x: i32,
-                             y: i32,
-                             menu_path: OwnedObjectPath| {
-                                let svc = Arc::clone(service);
-                                let snd = sender.clone();
-                                tokio::spawn(async move {
-                                    use kaze_dbus::zbus::export::futures_core::Stream;
-                                    use std::future::poll_fn;
-                                    let Ok(item) = svc.item(&id) else {
-                                        return;
-                                    };
-                                    let menu = item.menu(menu_path);
-                                    let Ok(stream) = menu.changes().await else {
-                                        return;
-                                    };
-                                    let mut stream = std::pin::pin!(stream);
-                                    while poll_fn(|ctx| stream.as_mut().poll_next(ctx))
-                                        .await
-                                        .is_some()
-                                    {
-                                        if let Ok((_, root)) = menu.layout_with_retry(0, 4).await {
-                                            let items = convert_menu_entries(&root.children);
-                                            if !items.is_empty() {
-                                                signal(
-                                                    &snd,
-                                                    tray_fd,
-                                                    LiveBackendEvent::TrayMenuLoaded {
-                                                        item_id: id.clone(),
-                                                        menu_path: path_str.clone(),
-                                                        anchor_x: x,
-                                                        anchor_y: y,
-                                                        local_anchor_rect: None,
-                                                        serial: None,
-                                                        items,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                })
+                }
+            }));
+            Some(service)
+        }
+        Err(_) => None,
+    };
+    let tray_sender = sender.clone();
+    let tray_wake = wake_write.clone();
+    let item_watchers = Arc::new(Mutex::new(HashMap::new()));
+    let _tray_service = match TrayService::start_on(conn).await {
+        Ok(service) => {
+            let service = Arc::new(service);
+            if let Ok(items) = service.registered_items().await {
+                if let Ok(mut watchers) = item_watchers.lock() {
+                    sync_tray_item_watchers(
+                        &service,
+                        &items,
+                        &mut watchers,
+                        &tray_sender,
+                        tray_wake.as_ref(),
+                    );
+                }
+                if !items.is_empty() {
+                    let rich = fetch_tray_items(&service, items).await;
+                    signal(
+                        &tray_sender,
+                        tray_wake.as_ref(),
+                        LiveBackendEvent::TrayItemsChanged(rich),
+                    );
+                }
+            }
+            let service_cmd = Arc::clone(&service);
+            let cmd_sender = tray_sender.clone();
+            let cmd_wake = tray_wake.clone();
+            child_tasks.push(tokio::spawn(async move {
+                let mut menu_watch: Option<tokio::task::JoinHandle<()>> = None;
+                let spawn_menu_watch =
+                    |service: &Arc<TrayService>,
+                     sender: &Sender<LiveBackendEvent>,
+                     wake: Option<&Arc<OwnedFd>>,
+                     id: String,
+                     path_str: String,
+                     x: i32,
+                     y: i32,
+                     menu_path: OwnedObjectPath| {
+                        let svc = Arc::clone(service);
+                        let snd = sender.clone();
+                        let w = wake.cloned();
+                        tokio::spawn(async move {
+                            use kaze_dbus::zbus::export::futures_core::Stream;
+                            use std::future::poll_fn;
+                            let Ok(item) = svc.item(&id) else {
+                                return;
                             };
-                        while let Some(command) = tray_cmd_rx.recv().await {
-                            match command {
-                                LiveTrayCommand::Activate { id, x, y } => {
-                                    if let Ok(item) = service_cmd.item(&id) {
-                                        let is_menu =
-                                            item.info().await.is_ok_and(|info| info.item_is_menu);
-                                        if is_menu {
-                                            if let Some((mid, pstr, ax, ay, mpath)) =
-                                                open_tray_dbus_menu(
-                                                    &service_cmd,
-                                                    &cmd_sender,
-                                                    tray_fd,
-                                                    TrayMenuOpenRequest {
-                                                        id: &id,
-                                                        x,
-                                                        y,
-                                                        local_anchor_rect: None,
-                                                        serial: None,
-                                                    },
-                                                )
-                                                .await
-                                            {
-                                                if let Some(prev) = menu_watch.take() {
-                                                    prev.abort();
-                                                }
-                                                menu_watch = Some(spawn_menu_watch(
-                                                    &service_cmd,
-                                                    &cmd_sender,
-                                                    mid,
-                                                    pstr,
-                                                    ax,
-                                                    ay,
-                                                    mpath,
-                                                ));
-                                            } else {
-                                                let _ = item.context_menu(x, y).await;
-                                            }
-                                        } else if item.activate(x, y).await.is_err()
-                                            && open_tray_dbus_menu(
-                                                &service_cmd,
-                                                &cmd_sender,
-                                                tray_fd,
-                                                TrayMenuOpenRequest {
-                                                    id: &id,
-                                                    x,
-                                                    y,
-                                                    local_anchor_rect: None,
-                                                    serial: None,
-                                                },
-                                            )
-                                            .await
-                                            .is_none()
-                                        {
-                                            let _ = item.context_menu(x, y).await;
-                                        }
+                            let menu = item.menu(menu_path);
+                            let Ok(stream) = menu.changes().await else {
+                                return;
+                            };
+                            let mut stream = std::pin::pin!(stream);
+                            while poll_fn(|ctx| stream.as_mut().poll_next(ctx))
+                                .await
+                                .is_some()
+                            {
+                                if let Ok((_, root)) = menu.layout_with_retry(0, 4).await {
+                                    let items = convert_menu_entries(&root.children);
+                                    if !items.is_empty() {
+                                        signal(
+                                            &snd,
+                                            w.as_ref(),
+                                            LiveBackendEvent::TrayMenuLoaded {
+                                                item_id: id.clone(),
+                                                menu_path: path_str.clone(),
+                                                anchor_x: x,
+                                                anchor_y: y,
+                                                local_anchor_rect: None,
+                                                serial: None,
+                                                items,
+                                            },
+                                        );
                                     }
                                 }
-                                LiveTrayCommand::SecondaryActivate { id, x, y } => {
-                                    if let Ok(item) = service_cmd.item(&id) {
-                                        let _ = item.secondary_activate(x, y).await;
-                                    }
-                                }
-                                LiveTrayCommand::Scroll {
-                                    id,
-                                    delta,
-                                    horizontal,
-                                } => {
-                                    if let Ok(item) = service_cmd.item(&id) {
-                                        let _ = item.scroll(delta, horizontal).await;
-                                    }
-                                }
-                                LiveTrayCommand::OpenMenu {
-                                    id,
-                                    x,
-                                    y,
-                                    local_anchor_rect,
-                                    serial,
-                                } => {
-                                    if let Some(prev) = menu_watch.take() {
-                                        prev.abort();
-                                    }
+                            }
+                        })
+                    };
+                while let Some(command) = tray_cmd_rx.recv().await {
+                    match command {
+                        LiveTrayCommand::Activate { id, x, y } => {
+                            if let Ok(item) = service_cmd.item(&id) {
+                                let is_menu = item.info().await.is_ok_and(|info| info.item_is_menu);
+                                if is_menu {
                                     if let Some((mid, pstr, ax, ay, mpath)) = open_tray_dbus_menu(
                                         &service_cmd,
                                         &cmd_sender,
-                                        tray_fd,
+                                        cmd_wake.as_ref(),
                                         TrayMenuOpenRequest {
                                             id: &id,
                                             x,
                                             y,
-                                            local_anchor_rect,
-                                            serial,
+                                            local_anchor_rect: None,
+                                            serial: None,
                                         },
                                     )
                                     .await
                                     {
+                                        if let Some(prev) = menu_watch.take() {
+                                            prev.abort();
+                                        }
                                         menu_watch = Some(spawn_menu_watch(
                                             &service_cmd,
                                             &cmd_sender,
+                                            cmd_wake.as_ref(),
                                             mid,
                                             pstr,
                                             ax,
                                             ay,
                                             mpath,
                                         ));
-                                    } else if let Ok(item) = service_cmd.item(&id) {
+                                    } else {
                                         let _ = item.context_menu(x, y).await;
                                     }
+                                } else if item.activate(x, y).await.is_err()
+                                    && open_tray_dbus_menu(
+                                        &service_cmd,
+                                        &cmd_sender,
+                                        cmd_wake.as_ref(),
+                                        TrayMenuOpenRequest {
+                                            id: &id,
+                                            x,
+                                            y,
+                                            local_anchor_rect: None,
+                                            serial: None,
+                                        },
+                                    )
+                                    .await
+                                    .is_none()
+                                {
+                                    let _ = item.context_menu(x, y).await;
                                 }
-                                LiveTrayCommand::CloseMenu { item_id, menu_path } => {
-                                    if let Some(prev) = menu_watch.take() {
-                                        prev.abort();
-                                    }
-                                    if let (Ok(item), Ok(path)) = (
-                                        service_cmd.item(&item_id),
-                                        OwnedObjectPath::try_from(menu_path),
-                                    ) {
-                                        let _ = item.menu(path).closed(0, 0).await;
-                                    }
-                                }
-                                LiveTrayCommand::AboutToShow {
-                                    item_id,
-                                    menu_path,
-                                    menu_item_id,
-                                    anchor_x,
-                                    anchor_y,
-                                } => {
-                                    if let (Ok(item), Ok(path)) = (
-                                        service_cmd.item(&item_id),
-                                        OwnedObjectPath::try_from(menu_path.clone()),
-                                    ) {
-                                        let menu = item.menu(path);
-                                        if menu.about_to_show(menu_item_id).await.unwrap_or(false) {
-                                            if let Ok((_, root)) =
-                                                menu.layout_with_retry(0, 4).await
-                                            {
-                                                let items = convert_menu_entries(&root.children);
-                                                if !items.is_empty() {
-                                                    signal(
-                                                        &cmd_sender,
-                                                        tray_fd,
-                                                        LiveBackendEvent::TrayMenuLoaded {
-                                                            item_id,
-                                                            menu_path,
-                                                            anchor_x,
-                                                            anchor_y,
-                                                            local_anchor_rect: None,
-                                                            serial: None,
-                                                            items,
-                                                        },
-                                                    );
-                                                }
-                                            }
+                            }
+                        }
+                        LiveTrayCommand::SecondaryActivate { id, x, y } => {
+                            if let Ok(item) = service_cmd.item(&id) {
+                                let _ = item.secondary_activate(x, y).await;
+                            }
+                        }
+                        LiveTrayCommand::Scroll {
+                            id,
+                            delta,
+                            horizontal,
+                        } => {
+                            if let Ok(item) = service_cmd.item(&id) {
+                                let _ = item.scroll(delta, horizontal).await;
+                            }
+                        }
+                        LiveTrayCommand::OpenMenu {
+                            id,
+                            x,
+                            y,
+                            local_anchor_rect,
+                            serial,
+                        } => {
+                            if let Some(prev) = menu_watch.take() {
+                                prev.abort();
+                            }
+                            if let Some((mid, pstr, ax, ay, mpath)) = open_tray_dbus_menu(
+                                &service_cmd,
+                                &cmd_sender,
+                                cmd_wake.as_ref(),
+                                TrayMenuOpenRequest {
+                                    id: &id,
+                                    x,
+                                    y,
+                                    local_anchor_rect,
+                                    serial,
+                                },
+                            )
+                            .await
+                            {
+                                menu_watch = Some(spawn_menu_watch(
+                                    &service_cmd,
+                                    &cmd_sender,
+                                    cmd_wake.as_ref(),
+                                    mid,
+                                    pstr,
+                                    ax,
+                                    ay,
+                                    mpath,
+                                ));
+                            } else if let Ok(item) = service_cmd.item(&id) {
+                                let _ = item.context_menu(x, y).await;
+                            }
+                        }
+                        LiveTrayCommand::CloseMenu { item_id, menu_path } => {
+                            if let Some(prev) = menu_watch.take() {
+                                prev.abort();
+                            }
+                            if let (Ok(item), Ok(path)) = (
+                                service_cmd.item(&item_id),
+                                OwnedObjectPath::try_from(menu_path),
+                            ) {
+                                let _ = item.menu(path).closed(0, 0).await;
+                            }
+                        }
+                        LiveTrayCommand::AboutToShow {
+                            item_id,
+                            menu_path,
+                            menu_item_id,
+                            anchor_x,
+                            anchor_y,
+                        } => {
+                            if let (Ok(item), Ok(path)) = (
+                                service_cmd.item(&item_id),
+                                OwnedObjectPath::try_from(menu_path.clone()),
+                            ) {
+                                let menu = item.menu(path);
+                                if menu.about_to_show(menu_item_id).await.unwrap_or(false) {
+                                    if let Ok((_, root)) = menu.layout_with_retry(0, 4).await {
+                                        let items = convert_menu_entries(&root.children);
+                                        if !items.is_empty() {
+                                            signal(
+                                                &cmd_sender,
+                                                cmd_wake.as_ref(),
+                                                LiveBackendEvent::TrayMenuLoaded {
+                                                    item_id,
+                                                    menu_path,
+                                                    anchor_x,
+                                                    anchor_y,
+                                                    local_anchor_rect: None,
+                                                    serial: None,
+                                                    items,
+                                                },
+                                            );
                                         }
-                                    }
-                                }
-                                LiveTrayCommand::ClickMenuItem {
-                                    item_id,
-                                    menu_path,
-                                    menu_item_id,
-                                } => {
-                                    if let (Ok(item), Ok(path)) = (
-                                        service_cmd.item(&item_id),
-                                        OwnedObjectPath::try_from(menu_path),
-                                    ) {
-                                        let _ = item.menu(path).clicked(menu_item_id, 0).await;
                                     }
                                 }
                             }
                         }
-                    });
-                    if let Ok(changes) = service.watcher_changes().await {
-                        let service_ref = Arc::clone(&service);
-                        let watchers_ref = Arc::clone(&item_watchers);
-                        tokio::spawn(async move {
-                            use kaze_dbus::zbus::export::futures_core::Stream;
-                            use std::future::poll_fn;
-                            let mut changes = std::pin::pin!(changes);
-                            while poll_fn(|context| changes.as_mut().poll_next(context))
-                                .await
-                                .is_some()
-                            {
-                                let items =
-                                    service_ref.registered_items().await.unwrap_or_default();
-                                if let Ok(mut watchers) = watchers_ref.lock() {
-                                    sync_tray_item_watchers(
-                                        &service_ref,
-                                        &items,
-                                        &mut watchers,
-                                        &tray_sender,
-                                        tray_fd,
-                                    );
-                                }
-                                let rich = fetch_tray_items(&service_ref, items).await;
-                                signal(
-                                    &tray_sender,
-                                    tray_fd,
-                                    LiveBackendEvent::TrayItemsChanged(rich),
-                                );
+                        LiveTrayCommand::ClickMenuItem {
+                            item_id,
+                            menu_path,
+                            menu_item_id,
+                        } => {
+                            if let (Ok(item), Ok(path)) = (
+                                service_cmd.item(&item_id),
+                                OwnedObjectPath::try_from(menu_path),
+                            ) {
+                                let _ = item.menu(path).clicked(menu_item_id, 0).await;
                             }
-                        });
+                        }
                     }
-                    Some(service)
                 }
-                Err(_) => None,
-            },
-            Err(_) => None,
-        };
-        let Some(notifications) = notifications else {
-            if _saver_service.is_some() || _tray_service.is_some() {
-                std::future::pending::<()>().await;
+                if let Some(prev) = menu_watch.take() {
+                    prev.abort();
+                }
+            }));
+            if let Ok(changes) = service.watcher_changes().await {
+                let service_ref = Arc::clone(&service);
+                let watchers_ref = Arc::clone(&item_watchers);
+                let watcher_notify = Arc::new(tokio::sync::Notify::new());
+                let watcher_notify_tx = Arc::clone(&watcher_notify);
+                child_tasks.push(tokio::spawn(async move {
+                    use kaze_dbus::zbus::export::futures_core::Stream;
+                    use std::future::poll_fn;
+                    let mut changes = std::pin::pin!(changes);
+                    while poll_fn(|context| changes.as_mut().poll_next(context))
+                        .await
+                        .is_some()
+                    {
+                        watcher_notify_tx.notify_one();
+                    }
+                }));
+                child_tasks.push(tokio::spawn(async move {
+                    loop {
+                        watcher_notify.notified().await;
+                        let items = service_ref.registered_items().await.unwrap_or_default();
+                        if let Ok(mut watchers) = watchers_ref.lock() {
+                            sync_tray_item_watchers(
+                                &service_ref,
+                                &items,
+                                &mut watchers,
+                                &tray_sender,
+                                tray_wake.as_ref(),
+                            );
+                        }
+                        let rich = fetch_tray_items(&service_ref, items).await;
+                        signal(
+                            &tray_sender,
+                            tray_wake.as_ref(),
+                            LiveBackendEvent::TrayItemsChanged(rich),
+                        );
+                    }
+                }));
             }
-            return;
-        };
+            Some(service)
+        }
+        Err(_) => None,
+    };
+    if let Some(notifications) = notifications {
         let mut notification_events = notifications.subscribe();
         #[derive(Clone, PartialEq, Eq)]
         struct NotifSnapshot {
@@ -1309,7 +1367,7 @@ fn run_dbus(
                         if changed {
                             signal(
                                 &sender,
-                                fd,
+                                wake_write.as_ref(),
                                 LiveBackendEvent::NotificationAdded {
                                     id: *id,
                                     app_name: snap.app_name.clone(),
@@ -1332,49 +1390,64 @@ fn run_dbus(
                         }
                     }
                     for id in previous.keys().filter(|id| !current.contains_key(id)) {
-                        signal(&sender, fd, LiveBackendEvent::NotificationClosed(*id));
+                        signal(
+                            &sender,
+                            wake_write.as_ref(),
+                            LiveBackendEvent::NotificationClosed(*id),
+                        );
                     }
                     previous = current;
                 }
                 cmd = notif_cmd_rx.recv() => {
-                    if let Some(cmd) = cmd {
-                        match cmd {
-                            LiveNotifCommand::Close(id) => {
+                    let Some(cmd) = cmd else {
+                        break;
+                    };
+                    match cmd {
+                        LiveNotifCommand::Close(id) => {
+                            let _ = notifications
+                                .close(id, kaze_dbus::notification::CloseReason::Dismissed)
+                                .await;
+                        }
+                        LiveNotifCommand::Action {
+                            dbus_id,
+                            action_key,
+                            reply_text,
+                            token,
+                        } => {
+                            if !reply_text.is_empty() {
+                                let _ = notifications.reply(dbus_id, &reply_text, &token).await;
+                            } else {
+                                let _ = notifications.action(dbus_id, &action_key, &token).await;
+                            }
+                        }
+                        LiveNotifCommand::Reply {
+                            dbus_id,
+                            text,
+                            token,
+                            dismiss,
+                        } => {
+                            let _ = notifications.reply(dbus_id, &text, &token).await;
+                            if dismiss {
                                 let _ = notifications
-                                    .close(id, kaze_dbus::notification::CloseReason::Dismissed)
+                                    .close(dbus_id, kaze_dbus::notification::CloseReason::Dismissed)
                                     .await;
-                            }
-                            LiveNotifCommand::Action {
-                                dbus_id,
-                                action_key,
-                                reply_text,
-                                token,
-                            } => {
-                                if !reply_text.is_empty() {
-                                    let _ = notifications.reply(dbus_id, &reply_text, &token).await;
-                                } else {
-                                    let _ = notifications.action(dbus_id, &action_key, &token).await;
-                                }
-                            }
-                            LiveNotifCommand::Reply {
-                                dbus_id,
-                                text,
-                                token,
-                                dismiss,
-                            } => {
-                                let _ = notifications.reply(dbus_id, &text, &token).await;
-                                if dismiss {
-                                    let _ = notifications
-                                        .close(dbus_id, kaze_dbus::notification::CloseReason::Dismissed)
-                                        .await;
-                                }
                             }
                         }
                     }
                 }
             }
         }
-    });
+    } else if _saver_service.is_some() || _tray_service.is_some() {
+        while notif_cmd_rx.recv().await.is_some() {}
+    }
+    for task in child_tasks {
+        task.abort();
+    }
+    if let Ok(mut watchers) = item_watchers.lock() {
+        for (_, handle) in watchers.drain() {
+            handle.abort();
+        }
+    };
 }
 
 fn first_backlight() -> Option<std::path::PathBuf> {
@@ -1434,10 +1507,10 @@ mod tests {
         let (read, write) = notification_pipe();
         let (sender, receiver) = mpsc::channel();
         let read = read.expect("pipe reader");
-        let write = write.expect("pipe writer");
+        let write = Arc::new(write.expect("pipe writer"));
         signal(
             &sender,
-            Some(write.as_raw_fd()),
+            Some(&write),
             LiveBackendEvent::NotificationClosed(9),
         );
         assert_eq!(

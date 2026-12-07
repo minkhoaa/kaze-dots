@@ -27,6 +27,8 @@ pub enum HookKind {
     BatteryPlugged = 15,
     BatteryPercentageChanged = 16,
     PowerProfileChanged = 17,
+    OnDndChange = 18,
+    OnLayoutChange = 19,
     #[default]
     #[serde(skip)]
     Count,
@@ -54,6 +56,8 @@ impl HookKind {
         Self::BatteryPlugged,
         Self::BatteryPercentageChanged,
         Self::PowerProfileChanged,
+        Self::OnDndChange,
+        Self::OnLayoutChange,
     ];
 
     pub const fn index(self) -> usize {
@@ -80,12 +84,18 @@ impl HookKind {
             Self::BatteryPlugged => "battery_plugged",
             Self::BatteryPercentageChanged => "battery_percentage_changed",
             Self::PowerProfileChanged => "power_profile_changed",
+            Self::OnDndChange => "on_dnd_change",
+            Self::OnLayoutChange => "on_layout_change",
             Self::Count => "unknown",
         }
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.key() == key)
+        match key {
+            "dnd_changed" => Some(Self::OnDndChange),
+            "layout_changed" => Some(Self::OnLayoutChange),
+            _ => Self::ALL.into_iter().find(|kind| kind.key() == key),
+        }
     }
 }
 

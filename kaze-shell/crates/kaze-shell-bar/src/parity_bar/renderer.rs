@@ -1469,6 +1469,10 @@ enum Ink {
     },
     Tray(Icon, bool),
     Spectrum(f32),
+    Progress {
+        fraction: f32,
+        muted: bool,
+    },
 }
 
 impl Slot<'_> {
@@ -1570,6 +1574,43 @@ impl Slot<'_> {
                 );
                 pill(ops, rect, Style::RADIUS_SM, tint, None);
             }
+            Ink::Progress { fraction, muted } => {
+                let track = color(
+                    state.resources.palette,
+                    ColorSpec::Role(ColorRole::SurfaceContainerHighest),
+                );
+                let fill_color = if *muted {
+                    color(
+                        state.resources.palette,
+                        ColorSpec::Role(ColorRole::OnSurfaceVariant),
+                    )
+                } else {
+                    tint
+                };
+                let radius = (rect.height.min(rect.width) * 0.5).max(1.0);
+                pill(ops, rect, radius, track, None);
+                let frac = fraction.clamp(0.0, 1.0);
+                if frac > 0.001 {
+                    let fill_rect = if state.axes.vertical {
+                        let h = (rect.height * frac).max(radius * 2.0).min(rect.height);
+                        Rect {
+                            x: rect.x,
+                            y: rect.y + rect.height - h,
+                            width: rect.width,
+                            height: h,
+                        }
+                    } else {
+                        let w = (rect.width * frac).max(radius * 2.0).min(rect.width);
+                        Rect {
+                            x: rect.x,
+                            y: rect.y,
+                            width: w,
+                            height: rect.height,
+                        }
+                    };
+                    pill(ops, fill_rect, radius, fill_color, None);
+                }
+            }
         }
     }
 }
@@ -1660,16 +1701,21 @@ impl<'a> Member<'a> {
         let label_color = view
             .accent_override
             .map_or(foreground, |accent| color(palette, accent));
-        let icon_color = color(
-            palette,
-            cfg_color("icon_color")
-                .or(options.icon_color)
-                .or(cfg_color("color"))
-                .or(options.color)
-                .or(cap.foreground)
-                .or(bar.widget_icon_color)
-                .or(bar.widget_color)
-                .unwrap_or(ColorSpec::Role(ColorRole::OnSurface)),
+        let icon_color = view.accent_override.map_or_else(
+            || {
+                color(
+                    palette,
+                    cfg_color("icon_color")
+                        .or(options.icon_color)
+                        .or(cfg_color("color"))
+                        .or(options.color)
+                        .or(cap.foreground)
+                        .or(bar.widget_icon_color)
+                        .or(bar.widget_color)
+                        .unwrap_or(ColorSpec::Role(ColorRole::OnSurface)),
+                )
+            },
+            |accent| color(palette, accent),
         );
         let interactive = flag("interactive", !options.non_interactive)
             && !view.click_through
@@ -1689,7 +1735,8 @@ impl<'a> Member<'a> {
             }
             _ => false,
         };
-        let mut visible = view.visible && flag("enabled", true) && !hidden_by_state;
+        let mut visible =
+            view.visible && (flag("enabled", true) || view.active) && !hidden_by_state;
         let (content, len, cross, hover_title_scroll) = if visible && kind == "workspaces" {
             let layout = workspaces::Layout::measure(
                 &view.sub_items,
@@ -1969,6 +2016,21 @@ impl<'a> Member<'a> {
                             axes.xy(gap, icon_size),
                             Ink::Spectrum(*level),
                             gap * 0.5,
+                            None,
+                        );
+                    }
+                    WidgetSubItemKind::ProgressBar { fraction, muted } => {
+                        let bar_len = (44.0 * scale).round();
+                        let bar_thick = (4.0 * scale).round().max(3.0);
+                        inline_slot(
+                            &mut slots,
+                            axes,
+                            axes.xy(bar_len, bar_thick),
+                            Ink::Progress {
+                                fraction: *fraction,
+                                muted: *muted,
+                            },
+                            gap,
                             None,
                         );
                     }

@@ -22,6 +22,7 @@ pub fn compute_config_change_set(prev: &Config, next: &Config) -> ConfigChangeSe
         dock: prev.dock != next.dock,
         shell: prev.shell != next.shell,
         osd: prev.osd != next.osd,
+        island: prev.island != next.island,
         notification: prev.notification != next.notification,
         weather: prev.weather != next.weather,
         calendar: prev.calendar != next.calendar,

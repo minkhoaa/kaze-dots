@@ -27,6 +27,7 @@ pub(super) const ROOT: &[Field] = &[
     desktop::LOCKSCREEN,
     notifications::NOTIFICATION,
     notifications::OSD,
+    notifications::ISLAND,
     system::SYSTEM,
     system::WEATHER,
     control_center::CALENDAR,

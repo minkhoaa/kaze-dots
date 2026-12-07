@@ -211,6 +211,10 @@ pub(super) const HOOKS: Field = Field::table(
         Field::string_or_strings("battery_plugged"),
         Field::string_or_strings("battery_percentage_changed"),
         Field::string_or_strings("power_profile_changed"),
+        Field::string_or_strings("on_dnd_change"),
+        Field::string_or_strings("on_layout_change"),
+        Field::string_or_strings("dnd_changed"),
+        Field::string_or_strings("layout_changed"),
     ],
 );
 

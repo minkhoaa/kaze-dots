@@ -1,5 +1,6 @@
 use crate::widget::{
-    resolve_common_options, BarSnapshot, BarWidget, CommonWidgetOptions, WidgetView,
+    resolve_common_options, BarSnapshot, BarWidget, CommonWidgetOptions, WidgetSubItem,
+    WidgetSubItemKind, WidgetView,
 };
 use crate::widget_action::{find_action_table, WidgetActionBindings, WidgetActionInputs};
 use crate::widget_gesture::{
@@ -161,24 +162,74 @@ impl BarWidget for SystemWidget {
         };
         match self.kind.as_str() {
             "clock" => {
-                let formatted = if s.unix_seconds > 0 && !self.setting.format.is_empty() {
-                    format_unix_strftime(&self.setting.format, s.unix_seconds)
+                if let Some(osd) = s.absorbed_osd.as_ref() {
+                    v.icon = Some(osd.icon.clone());
+                    v.label = Some(osd.label.clone());
+                    v.active = true;
+                    v.accent_override = Some(ColorSpec::Role(if osd.muted {
+                        ColorRole::OnSurfaceVariant
+                    } else {
+                        ColorRole::Primary
+                    }));
+                    v.sub_items.push(WidgetSubItem {
+                        id: "absorbed-osd-bar".to_owned(),
+                        icon: None,
+                        label: String::new(),
+                        tooltip: String::new(),
+                        kind: WidgetSubItemKind::ProgressBar {
+                            fraction: osd.value.clamp(0.0, 1.0),
+                            muted: osd.muted,
+                        },
+                    });
+                    v.tooltip = osd.label.clone();
+                    v.wants_second_ticks = false;
                 } else {
-                    s.clock.clone()
-                };
-                v.label = Some(if self.setting.show_date && !s.date.is_empty() {
-                    format!("{formatted} {}", s.date)
-                } else {
-                    formatted
-                });
-                v.tooltip = if !self.setting.tooltip_format.is_empty() && s.unix_seconds > 0 {
-                    format_unix_strftime(&self.setting.tooltip_format, s.unix_seconds)
-                } else {
-                    s.date.clone()
-                };
-                v.wants_second_ticks = self.setting.show_seconds
-                    || self.setting.format.contains("%S")
-                    || self.setting.vertical_format.contains("%S");
+                    let formatted = if s.unix_seconds > 0 && !self.setting.format.is_empty() {
+                        format_unix_strftime(&self.setting.format, s.unix_seconds)
+                    } else {
+                        s.clock.clone()
+                    };
+                    let mut base = if self.setting.show_date && !s.date.is_empty() {
+                        format!("{formatted} {}", s.date)
+                    } else {
+                        formatted
+                    };
+                    if s.timer_active {
+                        let mins = s.timer_remaining_secs / 60;
+                        let secs = s.timer_remaining_secs % 60;
+                        let tag = if s.timer_paused {
+                            format!("PAUSE {mins:02}:{secs:02}")
+                        } else if !s.timer_label.is_empty() {
+                            format!("{} {mins:02}:{secs:02}", s.timer_label)
+                        } else {
+                            format!("{mins:02}:{secs:02}")
+                        };
+                        base = format!("{base}  {tag}");
+                        v.active = true;
+                        v.accent_override = Some(ColorSpec::Role(if s.timer_paused {
+                            ColorRole::Tertiary
+                        } else {
+                            ColorRole::Primary
+                        }));
+                    } else if let Some(act) = s.island_activities.iter().find(|a| {
+                        !matches!(a.id.as_str(), "record" | "display" | "vm" | "timer")
+                            && !a.label.is_empty()
+                    }) {
+                        let trimmed: String = act.label.chars().take(24).collect();
+                        base = format!("{base}  {trimmed}");
+                        v.active = true;
+                        v.accent_override = Some(ColorSpec::Role(ColorRole::Primary));
+                    }
+                    v.label = Some(base);
+                    v.tooltip = if !self.setting.tooltip_format.is_empty() && s.unix_seconds > 0 {
+                        format_unix_strftime(&self.setting.tooltip_format, s.unix_seconds)
+                    } else {
+                        s.date.clone()
+                    };
+                    v.wants_second_ticks = self.setting.show_seconds
+                        || self.setting.format.contains("%S")
+                        || self.setting.vertical_format.contains("%S");
+                }
             }
             "sysmon" => {
                 let (value, icon, measured) = match self.setting.stat.as_str() {

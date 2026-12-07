@@ -410,6 +410,18 @@ impl TemplateApplyBackend for LiveTemplateApplyBackend {
     }
 }
 
+type ProcessCacheEntry = (u32, u64, String, u64, String);
+
+#[derive(Default)]
+struct LauncherSessionCache {
+    vms: Option<Vec<VmLauncherEntry>>,
+    projects: Option<Vec<String>>,
+    keybinds: Option<Vec<(String, String, String)>>,
+    ssh_hosts: Option<Vec<(String, String)>>,
+    processes: Option<Vec<ProcessCacheEntry>>,
+    services: Option<Vec<(String, String, String)>>,
+}
+
 pub struct LiveFeatures {
     dmenu: Option<DmenuIpc>,
     dmenu_fd: Option<RawFd>,
@@ -440,24 +452,42 @@ pub struct LiveFeatures {
     plugin_providers: Vec<PluginLauncherProvider>,
     dmenu_providers: Vec<(DmenuProvider, String, String, bool)>,
     ignored_panels: Vec<String>,
+    launcher_cache: LauncherSessionCache,
 }
 
-pub fn resolve_kaze_vm_bin() -> Option<PathBuf> {
+pub fn resolve_kaze_bin(name: &str) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join("kaze-vm");
+            let cand = dir.join(name);
             if cand.is_file() {
                 return Some(cand);
             }
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let local = PathBuf::from(home).join(".local/bin/kaze-vm");
+        let local = PathBuf::from(home).join(".local/bin").join(name);
         if local.is_file() {
             return Some(local);
         }
     }
     None
+}
+
+pub fn resolve_kaze_vm_bin() -> Option<PathBuf> {
+    resolve_kaze_bin("kaze-vm")
+}
+
+pub fn spawn_detached_program(program: &Path, args: &[&str]) -> std::io::Result<()> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 pub fn spawn_detached_kaze_vm(args: &[&str]) -> std::io::Result<()> {
@@ -491,7 +521,9 @@ pub fn query_kaze_vm_list() -> (bool, Vec<VmLauncherEntry>) {
     let Some(bin) = resolve_kaze_vm_bin() else {
         return (false, Vec::new());
     };
-    let Ok(out) = Command::new(bin).args(["list", "--json"]).output() else {
+    let mut cmd = Command::new(bin);
+    cmd.args(["list", "--json"]);
+    let Ok(out) = command_output_bounded(&mut cmd, Duration::from_millis(600)) else {
         return (true, Vec::new());
     };
     if !out.status.success() {
@@ -647,7 +679,12 @@ impl LiveFeatures {
             plugin_providers: Vec::new(),
             dmenu_providers: Vec::new(),
             ignored_panels: Vec::new(),
+            launcher_cache: LauncherSessionCache::default(),
         }
+    }
+
+    pub fn clear_launcher_session_cache(&mut self) {
+        self.launcher_cache = LauncherSessionCache::default();
     }
 
     pub fn start_dmenu(&mut self) -> std::io::Result<()> {
@@ -850,6 +887,7 @@ impl LiveFeatures {
         query: &str,
         windows: &[(String, String)],
         wallpapers: &[PathBuf],
+        clipboard_entries: &[(usize, String, bool)],
     ) -> Vec<LauncherResult> {
         let trimmed = query.trim();
         if trimmed == "/emoji" || trimmed.starts_with("/emoji ") {
@@ -857,6 +895,9 @@ impl LiveFeatures {
         }
         if trimmed == "/" {
             return Vec::new();
+        }
+        if let Some(dev_results) = search_dev_utils(trimmed) {
+            return dev_results;
         }
         if trimmed == "/calc" || trimmed.starts_with("/calc ") || trimmed.starts_with('=') {
             return Vec::new();
@@ -983,7 +1024,11 @@ impl LiveFeatures {
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            let (_, vms) = query_kaze_vm_list();
+            let vms = self
+                .launcher_cache
+                .vms
+                .get_or_insert_with(|| query_kaze_vm_list().1)
+                .clone();
             let mut out = Vec::new();
             let mut push_vm_item = |id: String,
                                     title: String,
@@ -1077,6 +1122,313 @@ impl LiveFeatures {
                 );
             }
             out.sort_by(|a, b| b.score.total_cmp(&a.score));
+            return out;
+        }
+        if trimmed == "/p" || trimmed.starts_with("/p ") {
+            let sub = trimmed
+                .strip_prefix("/p")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let projects = self
+                .launcher_cache
+                .projects
+                .get_or_insert_with(query_kaze_projects)
+                .clone();
+            let mut out = Vec::new();
+            for path in projects {
+                let name = Path::new(&path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&path)
+                    .to_owned();
+                let hay = format!("{} {}", name, path).to_ascii_lowercase();
+                if sub.is_empty() || hay.contains(&sub) {
+                    let score = if sub.is_empty() {
+                        700.0
+                    } else if name.to_ascii_lowercase().starts_with(&sub) {
+                        900.0
+                    } else {
+                        750.0
+                    };
+                    out.push(LauncherResult {
+                        id: format!("proj:{path}"),
+                        provider_id: "projects".to_owned(),
+                        title: name,
+                        subtitle: path,
+                        glyph_name: "folder".to_owned(),
+                        badge: "Project".to_owned(),
+                        score,
+                        ..LauncherResult::default()
+                    });
+                }
+            }
+            out.sort_by(|a, b| b.score.total_cmp(&a.score));
+            return out;
+        }
+        if trimmed == "/clip" || trimmed.starts_with("/clip ") {
+            let sub = trimmed
+                .strip_prefix("/clip")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let mut out = Vec::new();
+            for (rank, (idx, text, pinned)) in clipboard_entries.iter().enumerate() {
+                let single: String = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(120)
+                    .collect();
+                if single.is_empty() {
+                    continue;
+                }
+                if sub.is_empty() || single.to_ascii_lowercase().contains(&sub) {
+                    let base = (900.0 - rank as f64).max(100.0) + if *pinned { 50.0 } else { 0.0 };
+                    out.push(LauncherResult {
+                        id: format!("clip:{idx}"),
+                        provider_id: "clipboard".to_owned(),
+                        title: single,
+                        subtitle: if *pinned {
+                            "Pinned clipboard entry".to_owned()
+                        } else {
+                            "Clipboard history - Enter to copy".to_owned()
+                        },
+                        glyph_name: "clipboard".to_owned(),
+                        badge: if *pinned {
+                            "Pinned".to_owned()
+                        } else {
+                            String::new()
+                        },
+                        score: base,
+                        ..LauncherResult::default()
+                    });
+                }
+            }
+            out.sort_by(|a, b| b.score.total_cmp(&a.score));
+            out.truncate(40);
+            return out;
+        }
+        if trimmed == "/k" || trimmed.starts_with("/k ") {
+            let sub = trimmed
+                .strip_prefix("/k")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let binds = self
+                .launcher_cache
+                .keybinds
+                .get_or_insert_with(query_kaze_keybinds)
+                .clone();
+            let mut out = Vec::new();
+            for (group, chord, desc) in binds {
+                let hay = format!("{group} {chord} {desc}").to_ascii_lowercase();
+                if sub.is_empty() || hay.contains(&sub) {
+                    let score = if sub.is_empty() {
+                        700.0
+                    } else if desc.to_ascii_lowercase().starts_with(&sub) {
+                        900.0
+                    } else {
+                        750.0
+                    };
+                    out.push(LauncherResult {
+                        id: format!("copy:{chord}"),
+                        provider_id: "keybinds".to_owned(),
+                        title: desc,
+                        subtitle: format!("[{group}] {chord}"),
+                        glyph_name: "key".to_owned(),
+                        badge: chord,
+                        score,
+                        ..LauncherResult::default()
+                    });
+                }
+            }
+            out.sort_by(|a, b| b.score.total_cmp(&a.score));
+            out.truncate(50);
+            return out;
+        }
+        if trimmed == "/theme" || trimmed.starts_with("/theme ") {
+            let sub = trimmed
+                .strip_prefix("/theme")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let mut out = Vec::new();
+            for (id, title, subtitle, badge, base) in [
+                (
+                    "theme:mode:dark",
+                    "Dark Mode",
+                    "Switch shell and templates to dark mode",
+                    "Mode",
+                    920.0,
+                ),
+                (
+                    "theme:mode:light",
+                    "Light Mode",
+                    "Switch shell and templates to light mode",
+                    "Mode",
+                    910.0,
+                ),
+            ] {
+                let hay = format!("{title} {subtitle}").to_ascii_lowercase();
+                if sub.is_empty() || hay.contains(&sub) {
+                    out.push(LauncherResult {
+                        id: id.to_owned(),
+                        provider_id: "theme".to_owned(),
+                        title: title.to_owned(),
+                        subtitle: subtitle.to_owned(),
+                        glyph_name: "palette".to_owned(),
+                        badge: badge.to_owned(),
+                        score: base,
+                        ..LauncherResult::default()
+                    });
+                }
+            }
+            for pal in kaze_theme::builtin_palettes::builtin_palettes() {
+                let name = pal.name;
+                if sub.is_empty() || name.to_ascii_lowercase().contains(&sub) {
+                    let score = if name.to_ascii_lowercase().starts_with(&sub) && !sub.is_empty() {
+                        950.0
+                    } else {
+                        800.0
+                    };
+                    out.push(LauncherResult {
+                        id: format!("theme:builtin:{name}"),
+                        provider_id: "theme".to_owned(),
+                        title: name.to_owned(),
+                        subtitle: "Apply built-in color scheme".to_owned(),
+                        glyph_name: "palette".to_owned(),
+                        badge: "Palette".to_owned(),
+                        score,
+                        ..LauncherResult::default()
+                    });
+                }
+            }
+            out.sort_by(|a, b| b.score.total_cmp(&a.score));
+            return out;
+        }
+        if trimmed == "/ssh" || trimmed.starts_with("/ssh ") {
+            let sub = trimmed
+                .strip_prefix("/ssh")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let hosts = self
+                .launcher_cache
+                .ssh_hosts
+                .get_or_insert_with(query_ssh_hosts)
+                .clone();
+            let mut out = Vec::new();
+            for (alias, detail) in hosts {
+                let hay = format!("{alias} {detail}").to_ascii_lowercase();
+                if sub.is_empty() || hay.contains(&sub) {
+                    let score = if alias.to_ascii_lowercase().starts_with(&sub) && !sub.is_empty() {
+                        900.0
+                    } else {
+                        750.0
+                    };
+                    out.push(LauncherResult {
+                        id: format!("ssh:{alias}"),
+                        provider_id: "ssh".to_owned(),
+                        title: alias,
+                        subtitle: if detail.is_empty() {
+                            "Open SSH session in terminal".to_owned()
+                        } else {
+                            detail
+                        },
+                        glyph_name: "terminal".to_owned(),
+                        badge: "SSH".to_owned(),
+                        score,
+                        ..LauncherResult::default()
+                    });
+                }
+            }
+            out.sort_by(|a, b| b.score.total_cmp(&a.score));
+            return out;
+        }
+        if trimmed == "/kill" || trimmed.starts_with("/kill ") {
+            let sub = trimmed
+                .strip_prefix("/kill")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let procs = self
+                .launcher_cache
+                .processes
+                .get_or_insert_with(query_user_processes)
+                .clone();
+            let mut out = Vec::new();
+            for (pid, starttime, comm, rss_kib, cmdline) in procs {
+                let hay = format!("{comm} {pid} {cmdline}").to_ascii_lowercase();
+                if sub.is_empty() || hay.contains(&sub) {
+                    let rss_mib = rss_kib as f64 / 1024.0;
+                    let score = if comm.to_ascii_lowercase().starts_with(&sub) && !sub.is_empty() {
+                        900.0 + rss_mib.min(500.0)
+                    } else {
+                        500.0 + rss_mib.min(500.0)
+                    };
+                    let preview: String = cmdline.chars().take(90).collect();
+                    out.push(LauncherResult {
+                        id: format!("kill:{pid}:{starttime}"),
+                        provider_id: "kill".to_owned(),
+                        title: format!("{comm} (PID {pid})"),
+                        subtitle: if preview.is_empty() {
+                            format!("{rss_mib:.1} MiB - send SIGTERM")
+                        } else {
+                            format!("{rss_mib:.1} MiB - {preview}")
+                        },
+                        glyph_name: "x".to_owned(),
+                        badge: "SIGTERM".to_owned(),
+                        score,
+                        ..LauncherResult::default()
+                    });
+                }
+            }
+            out.sort_by(|a, b| b.score.total_cmp(&a.score));
+            out.truncate(40);
+            return out;
+        }
+        if trimmed == "/svc" || trimmed.starts_with("/svc ") {
+            let sub = trimmed
+                .strip_prefix("/svc")
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let svcs = self
+                .launcher_cache
+                .services
+                .get_or_insert_with(query_user_services)
+                .clone();
+            let mut out = Vec::new();
+            for (unit, state, desc) in svcs {
+                let hay = format!("{unit} {state} {desc}").to_ascii_lowercase();
+                if sub.is_empty() || hay.contains(&sub) {
+                    let score = if unit.to_ascii_lowercase().starts_with(&sub) && !sub.is_empty() {
+                        900.0
+                    } else if state == "active" {
+                        750.0
+                    } else {
+                        650.0
+                    };
+                    out.push(LauncherResult {
+                        id: format!("svc:restart:{unit}"),
+                        provider_id: "services".to_owned(),
+                        title: unit,
+                        subtitle: if desc.is_empty() {
+                            format!("{state} - press Enter to restart")
+                        } else {
+                            format!("{state} - {desc}")
+                        },
+                        glyph_name: "server".to_owned(),
+                        badge: state,
+                        score,
+                        ..LauncherResult::default()
+                    });
+                }
+            }
+            out.sort_by(|a, b| b.score.total_cmp(&a.score));
+            out.truncate(40);
             return out;
         }
         if trimmed == "/session" || trimmed.starts_with("/session ") {
@@ -2077,6 +2429,48 @@ impl LiveFeatures {
         }
         let mut applied = 0usize;
         for id in &config.theme.templates.builtin_ids {
+            if id == "imv" {
+                let output = config_home.join("imv/kaze-theme");
+                let bg = context.render("{{ colors.surface.default.hex_stripped }}");
+                let fg = context.render("{{ colors.on_surface.default.hex_stripped }}");
+                let ov_bg =
+                    context.render("{{ colors.surface_container_high.default.hex_stripped }}");
+                if bg.error_count == 0 && fg.error_count == 0 && ov_bg.error_count == 0 {
+                    let base_cfg = fs::read_to_string(config_home.join("imv/config"))
+                        .unwrap_or_else(|_| BUILTIN_IMV_TEMPLATE.to_owned());
+                    let merged = merge_imv_theme_colors(
+                        &base_cfg,
+                        bg.text.trim(),
+                        fg.text.trim(),
+                        ov_bg.text.trim(),
+                    );
+                    if fs::read(&output).is_ok_and(|prev| prev == merged.as_bytes())
+                        || write_file_atomic(&output, merged.as_bytes()).is_ok()
+                    {
+                        applied += 1;
+                    }
+                }
+                continue;
+            }
+            if id == "firefox" {
+                let paths = kaze_theme::firefox_theme::FirefoxThemePaths::from_env();
+                let rendered = context.render(BUILTIN_FIREFOX_COLORS_JSON);
+                if rendered.error_count == 0
+                    && write_file_atomic(&paths.colors_json, rendered.text.as_bytes()).is_ok()
+                {
+                    let exe =
+                        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kaze-shell"));
+                    let mode = if dark { "dark" } else { "light" };
+                    let _ = kaze_theme::firefox_theme::apply_firefox_theme(
+                        &paths,
+                        &paths.colors_json,
+                        &exe,
+                        mode,
+                    );
+                    applied += 1;
+                }
+                continue;
+            }
             let Some((output, source)) = builtin_template_spec(id, config_home) else {
                 continue;
             };
@@ -2683,6 +3077,134 @@ theme[upload_mid]="{{ colors.primary.default.hex }}"
 theme[upload_end]="{{ colors.error.default.hex }}"
 "#;
 
+const BUILTIN_ZATHURA_TEMPLATE: &str = r#"set default-bg "{{ colors.surface.default.hex }}"
+set default-fg "{{ colors.on_surface.default.hex }}"
+set statusbar-bg "{{ colors.surface_container_high.default.hex }}"
+set statusbar-fg "{{ colors.on_surface.default.hex }}"
+set inputbar-bg "{{ colors.surface.default.hex }}"
+set inputbar-fg "{{ colors.on_surface.default.hex }}"
+set completion-bg "{{ colors.surface_container_high.default.hex }}"
+set completion-fg "{{ colors.on_surface.default.hex }}"
+set completion-highlight-bg "{{ colors.primary.default.hex }}"
+set completion-highlight-fg "{{ colors.on_primary.default.hex }}"
+set completion-group-bg "{{ colors.surface.default.hex }}"
+set completion-group-fg "{{ colors.secondary.default.hex }}"
+set index-bg "{{ colors.surface.default.hex }}"
+set index-fg "{{ colors.on_surface.default.hex }}"
+set index-active-bg "{{ colors.surface_container_high.default.hex }}"
+set index-active-fg "{{ colors.primary.default.hex }}"
+set notification-bg "{{ colors.surface_container_high.default.hex }}"
+set notification-fg "{{ colors.on_surface.default.hex }}"
+set notification-error-bg "{{ colors.error.default.hex }}"
+set notification-error-fg "{{ colors.on_error.default.hex }}"
+set notification-warning-bg "{{ colors.tertiary.default.hex }}"
+set notification-warning-fg "{{ colors.on_tertiary.default.hex }}"
+set recolor-lightcolor "{{ colors.surface.default.hex }}"
+set recolor-darkcolor "{{ colors.on_surface.default.hex }}"
+"#;
+
+const BUILTIN_IMV_TEMPLATE: &str = r#"[options]
+background = 1f1f28
+overlay = false
+overlay_font = monospace:10
+overlay_text_color = c8c093
+overlay_background_color = 2a2a37
+overlay_background_alpha = e8
+"#;
+
+const BUILTIN_FIREFOX_COLORS_JSON: &str = r#"{
+  "wallpaper": "{{ image }}",
+  "colors": {
+    "color0": "{{ colors.surface.default.hex }}",
+    "color1": "{{ colors.term1.default.hex }}",
+    "color2": "{{ colors.term2.default.hex }}",
+    "color3": "{{ colors.term3.default.hex }}",
+    "color4": "{{ colors.term4.default.hex }}",
+    "color5": "{{ colors.term5.default.hex }}",
+    "color6": "{{ colors.term6.default.hex }}",
+    "color7": "{{ colors.on_surface.default.hex }}",
+    "color8": "{{ colors.surface_container_high.default.hex }}",
+    "color9": "{{ colors.term9.default.hex }}",
+    "color10": "{{ colors.term10.default.hex }}",
+    "color11": "{{ colors.term11.default.hex }}",
+    "color12": "{{ colors.term12.default.hex }}",
+    "color13": "{{ colors.term13.default.hex }}",
+    "color14": "{{ colors.term14.default.hex }}",
+    "color15": "{{ colors.on_surface.default.hex }}"
+  }
+}
+"#;
+
+fn merge_imv_theme_colors(base: &str, bg: &str, fg: &str, overlay_bg: &str) -> String {
+    let mut out = String::with_capacity(base.len() + 64);
+    let mut in_options = false;
+    let mut saw_bg = false;
+    let mut saw_fg = false;
+    let mut saw_ov_bg = false;
+    for line in base.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_options {
+                if !saw_bg {
+                    out.push_str(&format!("background = {bg}\n"));
+                    saw_bg = true;
+                }
+                if !saw_fg {
+                    out.push_str(&format!("overlay_text_color = {fg}\n"));
+                    saw_fg = true;
+                }
+                if !saw_ov_bg {
+                    out.push_str(&format!("overlay_background_color = {overlay_bg}\n"));
+                    saw_ov_bg = true;
+                }
+            }
+            in_options = trimmed.eq_ignore_ascii_case("[options]");
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_options {
+            if let Some((key, _)) = trimmed.split_once('=') {
+                match key.trim() {
+                    "background" => {
+                        out.push_str(&format!("background = {bg}\n"));
+                        saw_bg = true;
+                        continue;
+                    }
+                    "overlay_text_color" => {
+                        out.push_str(&format!("overlay_text_color = {fg}\n"));
+                        saw_fg = true;
+                        continue;
+                    }
+                    "overlay_background_color" => {
+                        out.push_str(&format!("overlay_background_color = {overlay_bg}\n"));
+                        saw_ov_bg = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !saw_bg || !saw_fg || !saw_ov_bg {
+        if !in_options {
+            out.push_str("[options]\n");
+        }
+        if !saw_bg {
+            out.push_str(&format!("background = {bg}\n"));
+        }
+        if !saw_fg {
+            out.push_str(&format!("overlay_text_color = {fg}\n"));
+        }
+        if !saw_ov_bg {
+            out.push_str(&format!("overlay_background_color = {overlay_bg}\n"));
+        }
+    }
+    out
+}
+
 fn builtin_template_spec(id: &str, config_home: &Path) -> Option<(PathBuf, &'static str)> {
     match id {
         "hyprland" => Some((
@@ -2704,6 +3226,10 @@ fn builtin_template_spec(id: &str, config_home: &Path) -> Option<(PathBuf, &'sta
         "btop" => Some((
             config_home.join("btop/themes/kaze-shell.theme"),
             BUILTIN_BTOP_TEMPLATE,
+        )),
+        "zathura" => Some((
+            config_home.join("zathura/kaze-theme"),
+            BUILTIN_ZATHURA_TEMPLATE,
         )),
         _ => None,
     }
@@ -2832,6 +3358,847 @@ fn build_user_template_root_from_config(
     root
 }
 
+pub fn is_valid_ssh_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias.len() <= 128
+        && !alias.starts_with('-')
+        && alias
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
+}
+
+pub fn is_valid_systemd_unit(unit: &str) -> bool {
+    !unit.is_empty()
+        && unit.len() <= 256
+        && !unit.starts_with('-')
+        && unit.ends_with(".service")
+        && unit
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
+}
+
+fn read_proc_starttime_and_uid(pid: u32) -> Option<(u64, u32)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let after = stat.get(rparen + 2..)?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let starttime = fields.get(19)?.parse::<u64>().ok()?;
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let uid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|tok| tok.parse::<u32>().ok())?;
+    Some((starttime, uid))
+}
+
+pub fn verify_and_kill_pid(pid: u32, expected_starttime: u64) -> Result<(), String> {
+    if pid <= 1 || pid == std::process::id() {
+        return Err("refusing to terminate protected PID".to_owned());
+    }
+    let my_uid = unsafe { libc::getuid() };
+    let (actual_start, owner_uid) =
+        read_proc_starttime_and_uid(pid).ok_or_else(|| "process no longer exists".to_owned())?;
+    if owner_uid != my_uid {
+        return Err("process is owned by another user".to_owned());
+    }
+    if actual_start != expected_starttime {
+        return Err("PID was reused before termination".to_owned());
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error().to_string())
+    }
+}
+
+fn query_kaze_projects() -> Vec<String> {
+    let Some(bin) = resolve_kaze_bin("kaze-project") else {
+        return Vec::new();
+    };
+    let mut cmd = Command::new(bin);
+    cmd.arg("--list");
+    let Ok(out) = command_output_bounded(&mut cmd, Duration::from_millis(500)) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn query_kaze_keybinds() -> Vec<(String, String, String)> {
+    let Some(bin) = resolve_kaze_bin("kaze-keys") else {
+        return Vec::new();
+    };
+    let mut cmd = Command::new(bin);
+    cmd.arg("--list");
+    let Ok(out) = command_output_bounded(&mut cmd, Duration::from_millis(500)) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut out_rows = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some((group, after_bracket)) = rest.split_once(']') {
+                let after = after_bracket.trim();
+                let mut parts = after.split("  ").map(str::trim).filter(|s| !s.is_empty());
+                let chord = parts.next().unwrap_or("").to_owned();
+                let desc = parts.collect::<Vec<_>>().join(" ");
+                if !chord.is_empty() {
+                    out_rows.push((
+                        group.trim().to_owned(),
+                        chord,
+                        if desc.is_empty() {
+                            trimmed.to_owned()
+                        } else {
+                            desc
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    out_rows
+}
+
+fn parse_ssh_config_file(
+    path: &Path,
+    depth: usize,
+    out: &mut Vec<(String, String)>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(content) = fs::read_to_string(path) else {
+        return;
+    };
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("/"));
+    let mut current_aliases: Vec<String> = Vec::new();
+    let mut current_host = String::new();
+    let mut current_user = String::new();
+    let flush = |aliases: &mut Vec<String>,
+                 host: &mut String,
+                 user: &mut String,
+                 out: &mut Vec<(String, String)>,
+                 seen: &mut std::collections::HashSet<String>| {
+        let detail = match (user.is_empty(), host.is_empty()) {
+            (false, false) => format!("{user}@{host}"),
+            (true, false) => host.clone(),
+            (false, true) => user.clone(),
+            (true, true) => String::new(),
+        };
+        for alias in aliases.drain(..) {
+            if seen.insert(alias.clone()) {
+                out.push((alias, detail.clone()));
+            }
+        }
+        host.clear();
+        user.clear();
+    };
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower == "include" && depth < 2 {
+            for pat in parts {
+                let expanded = if let Some(rest) = pat.strip_prefix("~/") {
+                    if let Some(home) = std::env::var_os("HOME") {
+                        PathBuf::from(home).join(rest)
+                    } else {
+                        PathBuf::from(pat)
+                    }
+                } else if Path::new(pat).is_absolute() {
+                    PathBuf::from(pat)
+                } else {
+                    base_dir.join(pat)
+                };
+                if expanded.is_file() {
+                    parse_ssh_config_file(&expanded, depth + 1, out, seen);
+                } else if let Some(parent) = expanded.parent() {
+                    if let Some(fname) = expanded.file_name().and_then(|s| s.to_str()) {
+                        if let Ok(rd) = fs::read_dir(parent) {
+                            let mut files: Vec<PathBuf> = rd
+                                .flatten()
+                                .map(|e| e.path())
+                                .filter(|p| {
+                                    p.is_file()
+                                        && p.file_name()
+                                            .and_then(|s| s.to_str())
+                                            .is_some_and(|n| simple_glob_match(fname, n))
+                                })
+                                .collect();
+                            files.sort();
+                            for f in files.into_iter().take(16) {
+                                parse_ssh_config_file(&f, depth + 1, out, seen);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if key_lower == "host" {
+            flush(
+                &mut current_aliases,
+                &mut current_host,
+                &mut current_user,
+                out,
+                seen,
+            );
+            for tok in parts {
+                if tok.contains('*') || tok.contains('?') || tok.starts_with('!') {
+                    continue;
+                }
+                if is_valid_ssh_alias(tok) {
+                    current_aliases.push(tok.to_owned());
+                }
+            }
+        } else if key_lower == "hostname" {
+            if let Some(val) = parts.next() {
+                current_host = val.to_owned();
+            }
+        } else if key_lower == "user" {
+            if let Some(val) = parts.next() {
+                current_user = val.to_owned();
+            }
+        }
+    }
+    flush(
+        &mut current_aliases,
+        &mut current_host,
+        &mut current_user,
+        out,
+        seen,
+    );
+}
+
+fn simple_glob_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if let Some((prefix, suffix)) = pattern.split_once('*') {
+        text.starts_with(prefix)
+            && text.ends_with(suffix)
+            && text.len() >= prefix.len() + suffix.len()
+    } else {
+        pattern == text
+    }
+}
+
+fn query_ssh_hosts() -> Vec<(String, String)> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let path = PathBuf::from(home).join(".ssh/config");
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    parse_ssh_config_file(&path, 0, &mut out, &mut seen);
+    out
+}
+
+fn query_user_processes() -> Vec<(u32, u64, String, u64, String)> {
+    let my_uid = unsafe { libc::getuid() };
+    let self_pid = std::process::id();
+    let page_kib = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64) / 1024;
+    let Ok(rd) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(lparen) = stat.find('(') else {
+            continue;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            continue;
+        };
+        if rparen <= lparen {
+            continue;
+        }
+        let comm = stat[lparen + 1..rparen].to_owned();
+        let Some(after) = stat.get(rparen + 2..) else {
+            continue;
+        };
+        let fields: Vec<&str> = after.split_whitespace().collect();
+        let Some(starttime) = fields.get(19).and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let rss_pages = fields
+            .get(21)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+            continue;
+        };
+        let uid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|tok| tok.parse::<u32>().ok());
+        if uid != Some(my_uid) {
+            continue;
+        }
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()
+            .map(|bytes| {
+                bytes
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        out.push((
+            pid,
+            starttime,
+            comm,
+            rss_pages.saturating_mul(page_kib),
+            cmdline,
+        ));
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.3));
+    out
+}
+
+fn query_user_services() -> Vec<(String, String, String)> {
+    let mut cmd = Command::new("systemctl");
+    cmd.args([
+        "--user",
+        "list-units",
+        "--type=service",
+        "--all",
+        "--no-legend",
+        "--no-pager",
+    ]);
+    let Ok(out) = command_output_bounded(&mut cmd, Duration::from_millis(500)) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let first = match parts.next() {
+            Some(tok) if tok.ends_with(".service") => tok,
+            Some(_) => match parts.next() {
+                Some(tok) if tok.ends_with(".service") => tok,
+                _ => continue,
+            },
+            None => continue,
+        };
+        if !is_valid_systemd_unit(first) {
+            continue;
+        }
+        let _load = parts.next();
+        let active = parts.next().unwrap_or("unknown").to_owned();
+        let _sub = parts.next();
+        let desc = parts.collect::<Vec<_>>().join(" ");
+        rows.push((first.to_owned(), active, desc));
+    }
+    rows
+}
+
+fn fill_random_bytes(buf: &mut [u8]) {
+    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+    if n == buf.len() as isize {
+        return;
+    }
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(buf).is_ok() {
+            return;
+        }
+    }
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15u64, |d| d.as_nanos() as u64)
+        ^ u64::from(std::process::id());
+    for byte in buf.iter_mut() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *byte = (seed & 0xff) as u8;
+    }
+}
+
+fn generate_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    fill_random_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        let a = chunk[0];
+        let b = chunk[1];
+        out.push((a << 2) | (b >> 4));
+        if chunk.len() > 2 {
+            let c = chunk[2];
+            out.push((b << 4) | (c >> 2));
+            if chunk.len() > 3 {
+                let d = chunk[3];
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn format_utc_iso(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let h = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let s = rem % 60;
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
+}
+
+fn parse_utc_iso(input: &str) -> Option<i64> {
+    let trimmed = input.trim().trim_end_matches('Z').trim_end_matches('z');
+    let (date_part, time_part) = if let Some((d, t)) = trimmed.split_once('T') {
+        (d, Some(t))
+    } else if let Some((d, t)) = trimmed.split_once(' ') {
+        (d, Some(t))
+    } else {
+        (trimmed, None)
+    };
+    let mut dp = date_part.split('-');
+    let year = dp.next()?.parse::<i64>().ok()?;
+    let month = dp.next()?.parse::<u32>().ok()?;
+    let day = dp.next()?.parse::<u32>().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (h, min, s) = if let Some(tp) = time_part {
+        let mut t = tp.split(':');
+        let h = t.next()?.parse::<i64>().ok()?;
+        let min = t.next()?.parse::<i64>().ok()?;
+        let s = t.next().map_or(Ok(0i64), str::parse::<i64>).ok()?;
+        if t.next().is_some()
+            || !(0..24).contains(&h)
+            || !(0..60).contains(&min)
+            || !(0..60).contains(&s)
+        {
+            return None;
+        }
+        (h, min, s)
+    } else {
+        (0, 0, 0)
+    };
+    Some(days_from_civil(year, month, day) * 86_400 + h * 3600 + min * 60 + s)
+}
+
+pub fn parse_css_color(input: &str) -> Option<[u8; 4]> {
+    let trimmed = input.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        let bytes = hex.as_bytes();
+        let nibble = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        let pair = |a: u8, b: u8| -> Option<u8> { Some((nibble(a)? << 4) | nibble(b)?) };
+        return match bytes.len() {
+            3 => Some([
+                nibble(bytes[0])? * 17,
+                nibble(bytes[1])? * 17,
+                nibble(bytes[2])? * 17,
+                255,
+            ]),
+            4 => Some([
+                nibble(bytes[0])? * 17,
+                nibble(bytes[1])? * 17,
+                nibble(bytes[2])? * 17,
+                nibble(bytes[3])? * 17,
+            ]),
+            6 => Some([
+                pair(bytes[0], bytes[1])?,
+                pair(bytes[2], bytes[3])?,
+                pair(bytes[4], bytes[5])?,
+                255,
+            ]),
+            8 => Some([
+                pair(bytes[0], bytes[1])?,
+                pair(bytes[2], bytes[3])?,
+                pair(bytes[4], bytes[5])?,
+                pair(bytes[6], bytes[7])?,
+            ]),
+            _ => None,
+        };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgb(")
+        .or_else(|| lower.strip_prefix("rgba("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() != 3 && parts.len() != 4 {
+            return None;
+        }
+        let r = parts[0].parse::<u8>().ok()?;
+        let g = parts[1].parse::<u8>().ok()?;
+        let b = parts[2].parse::<u8>().ok()?;
+        let a = if let Some(ap) = parts.get(3) {
+            let af = ap.parse::<f32>().ok()?;
+            if af <= 1.0 {
+                (af.clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                af.clamp(0.0, 255.0).round() as u8
+            }
+        } else {
+            255
+        };
+        return Some([r, g, b, a]);
+    }
+    if let Some(inner) = lower
+        .strip_prefix("hsl(")
+        .or_else(|| lower.strip_prefix("hsla("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() != 3 && parts.len() != 4 {
+            return None;
+        }
+        let h = parts[0].trim_end_matches("deg").parse::<f32>().ok()?;
+        let s = parts[1].trim_end_matches('%').parse::<f32>().ok()? / 100.0;
+        let l = parts[2].trim_end_matches('%').parse::<f32>().ok()? / 100.0;
+        if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&l) {
+            return None;
+        }
+        let h = h.rem_euclid(360.0);
+        let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = l - c / 2.0;
+        let (rp, gp, bp) = match h {
+            v if v < 60.0 => (c, x, 0.0),
+            v if v < 120.0 => (x, c, 0.0),
+            v if v < 180.0 => (0.0, c, x),
+            v if v < 240.0 => (0.0, x, c),
+            v if v < 300.0 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        let a = if let Some(ap) = parts.get(3) {
+            let af = ap.parse::<f32>().ok()?;
+            if af <= 1.0 {
+                (af.clamp(0.0, 1.0) * 255.0).round() as u8
+            } else {
+                af.clamp(0.0, 255.0).round() as u8
+            }
+        } else {
+            255
+        };
+        return Some([
+            ((rp + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((gp + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ((bp + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+            a,
+        ]);
+    }
+    None
+}
+
+fn rgb_to_hsl_and_oklch(r: u8, g: u8, b: u8) -> (String, String) {
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let l = (max + min) * 0.5;
+    let s = if delta == 0.0 {
+        0.0
+    } else {
+        delta / (1.0 - (2.0 * l - 1.0).abs())
+    };
+    let h = if delta == 0.0 {
+        0.0
+    } else if (max - rf).abs() < f32::EPSILON {
+        60.0 * (((gf - bf) / delta) % 6.0)
+    } else if (max - gf).abs() < f32::EPSILON {
+        60.0 * ((bf - rf) / delta + 2.0)
+    } else {
+        60.0 * ((rf - gf) / delta + 4.0)
+    }
+    .rem_euclid(360.0);
+    let hsl = format!(
+        "hsl({}, {}%, {}%)",
+        h.round() as u16,
+        (s * 100.0).round() as u8,
+        (l * 100.0).round() as u8
+    );
+
+    let to_lin = |c: f64| -> f64 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let rl = to_lin(f64::from(r) / 255.0);
+    let gl = to_lin(f64::from(g) / 255.0);
+    let bl = to_lin(f64::from(b) / 255.0);
+    let l_c = (0.412_221_470_8 * rl + 0.536_332_536_3 * gl + 0.051_445_992_9 * bl).cbrt();
+    let m_c = (0.211_903_498_2 * rl + 0.680_699_545_1 * gl + 0.107_396_956_6 * bl).cbrt();
+    let s_c = (0.088_302_461_9 * rl + 0.281_718_837_6 * gl + 0.629_978_700_5 * bl).cbrt();
+    let ok_l =
+        (0.210_454_255_3 * l_c + 0.793_617_785_0 * m_c - 0.004_072_046_8 * s_c).clamp(0.0, 1.0);
+    let ok_a = 1.977_998_495_1 * l_c - 2.428_592_205_0 * m_c + 0.450_593_709_9 * s_c;
+    let ok_b = 0.025_904_037_1 * l_c + 0.782_771_766_2 * m_c - 0.808_675_766_0 * s_c;
+    let ok_c = (ok_a * ok_a + ok_b * ok_b).sqrt();
+    let ok_h = if ok_c < 1e-6 {
+        0.0
+    } else {
+        ok_b.atan2(ok_a).to_degrees().rem_euclid(360.0)
+    };
+    let oklch = format!("oklch({ok_l:.3} {ok_c:.3} {ok_h:.1})");
+    (hsl, oklch)
+}
+
+fn search_dev_utils(trimmed: &str) -> Option<Vec<LauncherResult>> {
+    let body = trimmed.strip_prefix('=')?.trim();
+    let lower = body.to_ascii_lowercase();
+    let copy_item = |val: String, subtitle: &str, badge: &str, score: f64| LauncherResult {
+        id: format!("copy:{val}"),
+        provider_id: "Dev".to_owned(),
+        title: val,
+        subtitle: subtitle.to_owned(),
+        glyph_name: "key".to_owned(),
+        badge: badge.to_owned(),
+        score,
+        ..LauncherResult::default()
+    };
+    if lower == "uuid" {
+        let uuid = generate_uuid_v4();
+        return Some(vec![copy_item(
+            uuid,
+            "UUID v4 - press Enter to copy",
+            "UUID",
+            1000.0,
+        )]);
+    }
+    if lower == "epoch" || lower.starts_with("epoch ") {
+        let arg = body.get(5..).map(str::trim).unwrap_or("");
+        if arg.is_empty() {
+            let now = unix_now();
+            let iso = format_utc_iso(now);
+            let local = format_local_unix_time(now, "%Y-%m-%d %H:%M:%S");
+            return Some(vec![
+                copy_item(
+                    now.to_string(),
+                    "Current Unix epoch (seconds)",
+                    "Epoch",
+                    1000.0,
+                ),
+                copy_item(iso, "Current UTC ISO-8601 timestamp", "UTC", 990.0),
+                copy_item(local, "Current local timestamp", "Local", 980.0),
+            ]);
+        }
+        if let Ok(raw_num) = arg.parse::<i64>() {
+            let secs = if raw_num.abs() >= 100_000_000_000 {
+                raw_num / 1000
+            } else {
+                raw_num
+            };
+            let iso = format_utc_iso(secs);
+            let local = format_local_unix_time(secs, "%Y-%m-%d %H:%M:%S");
+            return Some(vec![
+                copy_item(iso, "UTC ISO-8601 timestamp", "UTC", 1000.0),
+                copy_item(local, "Local timestamp", "Local", 990.0),
+            ]);
+        }
+        if let Some(secs) = parse_utc_iso(arg) {
+            return Some(vec![
+                copy_item(
+                    secs.to_string(),
+                    "Unix epoch seconds (UTC)",
+                    "Epoch",
+                    1000.0,
+                ),
+                copy_item(
+                    (secs.saturating_mul(1000)).to_string(),
+                    "Unix epoch milliseconds (UTC)",
+                    "ms",
+                    990.0,
+                ),
+            ]);
+        }
+        return Some(Vec::new());
+    }
+    if lower == "b64" || lower.starts_with("b64 ") {
+        let payload = body.get(3..).map(str::trim_start).unwrap_or("");
+        if payload.is_empty() {
+            return Some(Vec::new());
+        }
+        let encoded = base64_encode(payload.as_bytes());
+        return Some(vec![copy_item(
+            encoded,
+            "Base64 encoded - press Enter to copy",
+            "B64",
+            1000.0,
+        )]);
+    }
+    if lower == "b64d" || lower.starts_with("b64d ") {
+        let payload = body.get(4..).map(str::trim).unwrap_or("");
+        if payload.is_empty() {
+            return Some(Vec::new());
+        }
+        return match base64_decode(payload) {
+            Some(bytes) => {
+                let decoded = String::from_utf8_lossy(&bytes).into_owned();
+                Some(vec![copy_item(
+                    decoded,
+                    "Base64 decoded - press Enter to copy",
+                    "B64D",
+                    1000.0,
+                )])
+            }
+            None => Some(Vec::new()),
+        };
+    }
+    if lower.starts_with('#') || lower.starts_with("rgb(") || lower.starts_with("hsl(") {
+        if let Some([r, g, b, a]) = parse_css_color(body) {
+            let hex = if a == 255 {
+                format!("#{r:02X}{g:02X}{b:02X}")
+            } else {
+                format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+            };
+            let rgb = if a == 255 {
+                format!("rgb({r}, {g}, {b})")
+            } else {
+                format!("rgba({r}, {g}, {b}, {:.2})", f32::from(a) / 255.0)
+            };
+            let (hsl, oklch) = rgb_to_hsl_and_oklch(r, g, b);
+            return Some(vec![
+                copy_item(hex, "HEX color - press Enter to copy", "HEX", 1000.0),
+                copy_item(rgb, "RGB color - press Enter to copy", "RGB", 990.0),
+                copy_item(hsl, "HSL color - press Enter to copy", "HSL", 980.0),
+                copy_item(oklch, "OKLCH color - press Enter to copy", "OKLCH", 970.0),
+            ]);
+        }
+        return Some(Vec::new());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::LiveFeatures;
@@ -2930,6 +4297,7 @@ mod tests {
             "mountain",
             &[("window-1".into(), "Mountain photo editor".into())],
             &[wallpaper],
+            &[],
         );
         assert!(results.iter().any(|result| result.provider_id == "Windows"));
         assert!(results
@@ -3172,5 +4540,48 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn dev_utils_uuid_epoch_base64_and_color() {
+        let mut features = LiveFeatures::new_headless();
+        let uuid_res = features.search_providers("=uuid", &[], &[], &[]);
+        assert_eq!(uuid_res.len(), 1);
+        assert_eq!(uuid_res[0].title.len(), 36);
+        assert!(uuid_res[0].id.starts_with("copy:"));
+        assert_eq!(uuid_res[0].title.as_bytes()[14], b'4');
+
+        let epoch_res = features.search_providers("=epoch 0", &[], &[], &[]);
+        assert!(epoch_res.iter().any(|r| r.title == "1970-01-01T00:00:00Z"));
+        let iso_res = features.search_providers("=epoch 2026-01-01T00:00:00Z", &[], &[], &[]);
+        assert!(iso_res.iter().any(|r| r.title == "1767225600"));
+
+        let b64_res = features.search_providers("=b64 hello", &[], &[], &[]);
+        assert_eq!(b64_res.len(), 1);
+        assert_eq!(b64_res[0].title, "aGVsbG8=");
+        let b64d_res = features.search_providers("=b64d aGVsbG8=", &[], &[], &[]);
+        assert_eq!(b64d_res.len(), 1);
+        assert_eq!(b64d_res[0].title, "hello");
+
+        let color_res = features.search_providers("=#ff8800", &[], &[], &[]);
+        assert_eq!(color_res.len(), 4);
+        assert_eq!(color_res[0].title, "#FF8800");
+        assert_eq!(color_res[1].title, "rgb(255, 136, 0)");
+        assert!(color_res[3].title.starts_with("oklch("));
+    }
+
+    #[test]
+    fn launcher_clip_and_theme_providers_work_offline() {
+        let mut features = LiveFeatures::new_headless();
+        let clips = vec![
+            (0usize, "https://example.com".to_owned(), true),
+            (1usize, "plain note".to_owned(), false),
+        ];
+        let res = features.search_providers("/clip example", &[], &[], &clips);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, "clip:0");
+
+        let themes = features.search_providers("/theme kanagawa", &[], &[], &[]);
+        assert!(themes.iter().any(|r| r.id == "theme:builtin:Kanagawa"));
     }
 }

@@ -42,6 +42,11 @@ pub struct ClipboardState<'a> {
     pub row_backgrounds: bool,
     pub confirming_delete: Option<usize>,
     pub confirming_clear: bool,
+    pub paused: bool,
+    pub selected_color_rgba: Option<[u8; 4]>,
+    pub selected_url: bool,
+    pub selected_path: bool,
+    pub selected_multiline: bool,
     pub interaction: Interaction<'a>,
 }
 
@@ -85,7 +90,7 @@ pub fn render_clipboard_parity(
                 ColorRole::Primary,
             )
             .draw(canvas, rect(sidebar.x, sidebar.y, sidebar.width, toolbar));
-            if !state.entries.is_empty() {
+            let pause_x = if !state.entries.is_empty() {
                 draw.icon(
                     canvas,
                     "clear",
@@ -94,7 +99,26 @@ pub fn render_clipboard_parity(
                     ButtonVariant::Danger,
                     Style::FONT_SIZE_BODY,
                 );
-            }
+                right(sidebar) - 2.0 * toolbar - gap
+            } else {
+                right(sidebar) - toolbar
+            };
+            draw.icon(
+                canvas,
+                "pause-toggle",
+                if state.paused {
+                    "player-play"
+                } else {
+                    "player-pause"
+                },
+                rect(pause_x, sidebar.y, toolbar, toolbar),
+                if state.paused {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Tonal
+                },
+                Style::FONT_SIZE_BODY,
+            );
             let search = rect(
                 sidebar.x,
                 sidebar.y + toolbar + gap,
@@ -113,6 +137,27 @@ pub fn render_clipboard_parity(
                 state.now_ms,
             );
             let mut list_top = bottom(search) + gap;
+            if state.paused {
+                let banner_h = px(Style::CONTROL_HEIGHT_SM);
+                let banner = rect(sidebar.x, list_top, sidebar.width, banner_h);
+                color_frame(
+                    canvas,
+                    banner,
+                    Style::RADIUS_MD,
+                    ColorRole::SurfaceContainerHigh,
+                    style.card_opacity,
+                    Some((canvas.color(ColorRole::Primary), px(Style::BORDER_WIDTH))),
+                );
+                draw.label(
+                    canvas,
+                    "History paused",
+                    Style::FONT_SIZE_CAPTION,
+                    700,
+                    ColorRole::Primary,
+                )
+                .draw(canvas, inset(banner, px(Style::SPACE_SM), 0.0));
+                list_top = bottom(banner) + gap;
+            }
             if state.confirming_clear {
                 let conf_h = px(Style::CONTROL_HEIGHT_SM * 2.0 + Style::SPACE_SM);
                 let conf = rect(sidebar.x, list_top, sidebar.width, conf_h);
@@ -331,6 +376,82 @@ pub fn render_clipboard_parity(
                     rect(preview.x, preview.y + toolbar + gap, preview.width, h),
                 );
                 y += h;
+            }
+            if let Some(i) = selected {
+                if state.selected_color_rgba.is_some()
+                    || state.selected_url
+                    || state.selected_path
+                    || state.selected_multiline
+                {
+                    let chip_h = px(Style::CONTROL_HEIGHT_SM);
+                    let mut chip_x = preview.x;
+                    if let Some([r, g, b, a]) = state.selected_color_rgba {
+                        let swatch_w = px(28.0);
+                        canvas.frame(
+                            rect(chip_x, y, swatch_w, chip_h),
+                            Radii::uniform(canvas.theme.radius(Style::RADIUS_SM)),
+                            ColorF::rgba(
+                                f32::from(r) / 255.0,
+                                f32::from(g) / 255.0,
+                                f32::from(b) / 255.0,
+                                f32::from(a) / 255.0,
+                            ),
+                            Some((
+                                canvas.color(ColorRole::OutlineVariant),
+                                px(Style::BORDER_WIDTH),
+                            )),
+                        );
+                        chip_x += swatch_w + gap;
+                    }
+                    if state.selected_url {
+                        let bw = px(88.0);
+                        draw.button(
+                            canvas,
+                            Button {
+                                font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                ..Button::new(
+                                    &format!("open-url:{i}"),
+                                    "Open URL",
+                                    ButtonVariant::Tonal,
+                                )
+                            },
+                            rect(chip_x, y, bw, chip_h),
+                        );
+                        chip_x += bw + gap;
+                    }
+                    if state.selected_path {
+                        let bw = px(92.0);
+                        draw.button(
+                            canvas,
+                            Button {
+                                font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                ..Button::new(
+                                    &format!("open-path:{i}"),
+                                    "Open Path",
+                                    ButtonVariant::Tonal,
+                                )
+                            },
+                            rect(chip_x, y, bw, chip_h),
+                        );
+                        chip_x += bw + gap;
+                    }
+                    if state.selected_multiline {
+                        let bw = px(98.0);
+                        draw.button(
+                            canvas,
+                            Button {
+                                font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                ..Button::new(
+                                    &format!("copy-singleline:{i}"),
+                                    "Single Line",
+                                    ButtonVariant::Tonal,
+                                )
+                            },
+                            rect(chip_x, y, bw, chip_h),
+                        );
+                    }
+                    y += chip_h + gap;
+                }
             }
             paint_preview(
                 canvas,

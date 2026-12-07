@@ -14,7 +14,8 @@ pub fn create_widget(
     widgets: &BTreeMap<String, WidgetConfig>,
 ) -> Option<Box<dyn BarWidget>> {
     let config = widgets.get(name);
-    if config.is_some_and(|entry| !entry.get_bool("enabled", true)) {
+    let dynamic_status = matches!(name, "record" | "present" | "live_activity" | "timer");
+    if !dynamic_status && config.is_some_and(|entry| !entry.get_bool("enabled", true)) {
         return None;
     }
     let widget_type = config

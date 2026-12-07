@@ -227,7 +227,13 @@ impl BluetoothAgent {
         builder: Builder<'_>,
         default_agent: bool,
     ) -> zbus::Result<(Self, mpsc::Receiver<PairingEvent>)> {
-        let connection = builder.build().await?;
+        Self::start_on(builder.build().await?, default_agent).await
+    }
+
+    pub async fn start_on(
+        connection: Connection,
+        default_agent: bool,
+    ) -> zbus::Result<(Self, mpsc::Receiver<PairingEvent>)> {
         let owner: OwnedUniqueName = DBusProxy::new(&connection)
             .await?
             .get_name_owner(NAME.try_into()?)
@@ -239,13 +245,26 @@ impl BluetoothAgent {
             active: Semaphore::new(1),
             cancel: watch::channel(()).0,
         };
+        let _ = connection.object_server().remove::<Agent, _>(PATH).await;
         connection.object_server().at(PATH, agent).await?;
-        let manager = proxy(&connection, owner.as_str(), "/org/bluez", MANAGER).await?;
+        let manager = match proxy(&connection, owner.as_str(), "/org/bluez", MANAGER).await {
+            Ok(manager) => manager,
+            Err(error) => {
+                let _ = connection.object_server().remove::<Agent, _>(PATH).await;
+                return Err(error);
+            }
+        };
         let path = ObjectPath::try_from(PATH)?;
-        call::<_, ()>(&manager, "RegisterAgent", &(&path, "KeyboardDisplay")).await?;
+        if let Err(error) =
+            call::<_, ()>(&manager, "RegisterAgent", &(&path, "KeyboardDisplay")).await
+        {
+            let _ = connection.object_server().remove::<Agent, _>(PATH).await;
+            return Err(error);
+        }
         if default_agent {
             if let Err(error) = call::<_, ()>(&manager, "RequestDefaultAgent", &(&path,)).await {
                 let _result = call::<_, ()>(&manager, "UnregisterAgent", &(&path,)).await;
+                let _ = connection.object_server().remove::<Agent, _>(PATH).await;
                 return Err(error);
             }
         }
@@ -253,7 +272,16 @@ impl BluetoothAgent {
     }
 
     pub async fn stop(self) -> zbus::Result<()> {
-        let manager = proxy(&self.connection, self.owner.as_str(), "/org/bluez", MANAGER).await?;
-        call(&manager, "UnregisterAgent", &(ObjectPath::try_from(PATH)?,)).await
+        let result = match proxy(&self.connection, self.owner.as_str(), "/org/bluez", MANAGER).await
+        {
+            Ok(manager) => call(&manager, "UnregisterAgent", &(ObjectPath::try_from(PATH)?,)).await,
+            Err(error) => Err(error),
+        };
+        let _ = self
+            .connection
+            .object_server()
+            .remove::<Agent, _>(PATH)
+            .await;
+        result
     }
 }

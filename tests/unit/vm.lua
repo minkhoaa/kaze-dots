@@ -507,4 +507,61 @@ return function(test, assert_eq, assert_true, assert_contains, repo_dir)
             assert_true(res == nil and type(err) == "string", "expected injection rejection for case " .. i)
         end
     end)
+
+    test("vm: parse_port_forward, validate_snapshot_name, and plan_qemu forwards", function()
+        local pf = assert(vm.parse_port_forward("8080:80"))
+        assert_eq(pf.host, 8080)
+        assert_eq(pf.guest, 80)
+        local bad1 = vm.parse_port_forward("80:80")
+        assert_true(bad1 == nil, "host port < 1024 rejected")
+        local bad2 = vm.parse_port_forward("99999:80")
+        assert_true(bad2 == nil, "host port > 65535 rejected")
+        local bad3 = vm.parse_port_forward("8080:0")
+        assert_true(bad3 == nil, "guest port 0 rejected")
+        local bad4 = vm.parse_port_forward("abc:80")
+        assert_true(bad4 == nil, "non-numeric rejected")
+
+        assert_true(vm.validate_snapshot_name("clean-state_1.0"))
+        assert_true(not vm.validate_snapshot_name("-bad"))
+        assert_true(not vm.validate_snapshot_name("bad name"))
+
+        local plan = assert(vm.plan_qemu({
+            name = "fw1",
+            cpus = 2,
+            mem_mb = 1024,
+            machine = "q35",
+            firmware = "bios-fast",
+            ssh_port = 22300,
+            disk = "/tmp/fw1.qcow2",
+            port_forwards = {
+                { host = 8080, guest = 80 },
+                { host = 3000, guest = 3000 },
+            },
+        }, { kvm = true }, { display = "none" }))
+        local netdev_val = nil
+        for i = 1, #plan.argv - 1 do
+            if plan.argv[i] == "-netdev" then
+                netdev_val = plan.argv[i + 1]
+                break
+            end
+        end
+        assert_eq(
+            netdev_val,
+            "user,id=net0,hostfwd=tcp:127.0.0.1:22300-:22,hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:3000-:3000"
+        )
+
+        local dup_plan, dup_err = vm.plan_qemu({
+            name = "fw2",
+            cpus = 2,
+            mem_mb = 1024,
+            machine = "q35",
+            firmware = "bios-fast",
+            ssh_port = 22300,
+            disk = "/tmp/fw2.qcow2",
+            port_forwards = {
+                { host = 22300, guest = 80 },
+            },
+        }, { kvm = true }, { display = "none" })
+        assert_true(dup_plan == nil and type(dup_err) == "string", "conflict with ssh_port rejected")
+    end)
 end

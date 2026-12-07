@@ -62,6 +62,15 @@ pub fn msg_command() -> Command {
             ],
         ),
         (
+            "bar-peek",
+            "Temporarily reveal or hide an auto-hidden or ghost bar",
+            vec![choices_pos(
+                "state",
+                &["on", "off", "toggle", "true", "false", "1", "0"],
+                false,
+            )],
+        ),
+        (
             "bar-reserve-toggle",
             "Toggle bar space reservation",
             vec![pos("bar-name", false), pos("monitor-selector", false)],
@@ -123,6 +132,15 @@ pub fn msg_command() -> Command {
             "clipboard-copy",
             "Copy text to clipboard",
             vec![join_pos("text", true)],
+        ),
+        (
+            "clipboard-pause",
+            "Pause, resume, toggle, or inspect clipboard history recording",
+            vec![choices_pos(
+                "state",
+                &["on", "off", "toggle", "status", "true", "false", "1", "0"],
+                false,
+            )],
         ),
         ("clipboard-text", "Get clipboard text", vec![]),
         ("color-pick", "Pick a color from the screen", vec![]),
@@ -193,6 +211,17 @@ pub fn msg_command() -> Command {
         ("keyboard-backlight-toggle", "Toggle keyboard backlight", vec![]),
         ("keyboard-backlight-up", "Increase keyboard backlight", vec![]),
         ("keyboard-layout-cycle", "Cycle keyboard layout", vec![]),
+        ("layout-next", "Cycle the active bar layout preset", vec![]),
+        (
+            "layout-set",
+            "Set and persist the active bar layout preset",
+            vec![pos("preset", true)],
+        ),
+        (
+            "layout-status",
+            "Print the active bar layout preset",
+            vec![],
+        ),
         (
             "launcher-open",
             "Open the launcher with optional context",
@@ -460,6 +489,18 @@ pub fn msg_command() -> Command {
             "wallpaper-previous",
             "Show previous wallpaper",
             vec![pos("connector", false)],
+        ),
+        (
+            "timer",
+            "Control the built-in focus/Pomodoro countdown timer",
+            vec![
+                choices_pos(
+                    "action",
+                    &["start", "pause", "resume", "stop", "status"],
+                    true,
+                ),
+                join_pos("args", false),
+            ],
         ),
         (
             "wallpaper-random",

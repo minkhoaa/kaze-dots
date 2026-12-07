@@ -103,6 +103,7 @@ impl OutputOptions {
                 self.save_to_file = true;
                 self.copy_to_clipboard = false;
             }
+            ConfirmAction::Pin | ConfirmAction::Ocr | ConfirmAction::Qr => return,
         }
         self.pipe_to_command = false;
         if self.skip_annotate_on_copy_save {

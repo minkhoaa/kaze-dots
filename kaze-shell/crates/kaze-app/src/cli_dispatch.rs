@@ -78,6 +78,7 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
         "greeter-sync" => run_greeter_sync(&args[1..]),
         "theme" => run_theme(&args[1..]),
         "firefox-theme" => run_firefox(&args[1..]),
+        "firefox-native-host" => run_firefox_native_host(),
         "config" => run_config(&args[1..]),
         "dmenu" => ExitCode::from(
             match kaze_launcher::dmenu_cli::run_cli(
@@ -99,6 +100,15 @@ pub fn run_cli_args(args: &[String]) -> ExitCode {
         unknown if unknown.starts_with('-') => {
             eprintln!("error: unknown option: {unknown}");
             ExitCode::from(1)
+        }
+        unknown
+            if args
+                .iter()
+                .take(2)
+                .any(|arg| arg == kaze_theme::firefox_theme::manifest::EXTENSION_ID) =>
+        {
+            let _ = unknown;
+            run_firefox_native_host()
         }
         unknown => {
             eprintln!("error: unknown command: {unknown}");
@@ -664,24 +674,15 @@ fn run_theme(args: &[String]) -> ExitCode {
     ))
 }
 
+fn run_firefox_native_host() -> ExitCode {
+    let paths = kaze_theme::firefox_theme::FirefoxThemePaths::from_env();
+    ExitCode::from(
+        kaze_theme::firefox_theme::run_firefox_native_messaging_host(&paths).map_or(1, |_| 0),
+    )
+}
+
 fn run_firefox(args: &[String]) -> ExitCode {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let root = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let css_assets = kaze_theme::firefox_theme::default_css_assets_dir();
-    let paths = kaze_theme::firefox_theme::FirefoxThemePaths::from_roots(
-        &home,
-        Some(&root),
-        None,
-        None,
-        &std::env::temp_dir(),
-        css_assets,
-        0,
-    );
+    let paths = kaze_theme::firefox_theme::FirefoxThemePaths::from_env();
     let host = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("kaze-shell"));
     let values: Vec<OsString> = args.iter().cloned().map(OsString::from).collect();
     if kaze_theme::firefox_theme::is_firefox_native_messaging_launch(&values) {

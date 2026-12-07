@@ -16,6 +16,7 @@ use tokio::{
 };
 use zbus::{
     connection::Builder,
+    fdo,
     message::Header,
     object_server::SignalEmitter,
     zvariant::{DynamicType, OwnedValue, Structure, Value},
@@ -231,6 +232,79 @@ impl Notification {
         } else {
             None
         };
+        Self::ingest_parts(
+            sender,
+            app_name,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            timeout_ms,
+            url,
+            image,
+            image_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ingest_async(
+        sender: &str,
+        app_name: &str,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: &[String],
+        hints: &Properties,
+        timeout_ms: i32,
+    ) -> Self {
+        let url = ["image_path", "image-path"]
+            .into_iter()
+            .find_map(|key| get::<&str>(hints, key));
+        let image = ImageData::from_hints(hints).map(Arc::new);
+        let image_bytes = if image.is_none() {
+            if let Some(raw) = url {
+                let raw_owned = raw.to_owned();
+                tokio::task::spawn_blocking(move || snapshot_image_path(&raw_owned))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Arc::new)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Self::ingest_parts(
+            sender,
+            app_name,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            timeout_ms,
+            url,
+            image,
+            image_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_parts(
+        sender: &str,
+        app_name: &str,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: &[String],
+        hints: &Properties,
+        timeout_ms: i32,
+        url: Option<&str>,
+        image: Option<Arc<ImageData>>,
+        image_bytes: Option<Arc<Vec<u8>>>,
+    ) -> Self {
         Self {
             id: 0,
             sender: sender.into(),
@@ -450,22 +524,18 @@ impl Interface {
         #[zbus(header)] header: Header<'_>,
     ) -> Result<u32, Error> {
         let sender = sender(&header)?;
-        self.0
-            .put(
-                Notification::ingest(
-                    sender,
-                    app_name,
-                    app_icon,
-                    summary,
-                    body,
-                    &actions,
-                    &hints,
-                    expire_timeout,
-                ),
-                replaces_id,
-                false,
-            )
-            .await
+        let item = Notification::ingest_async(
+            sender,
+            app_name,
+            app_icon,
+            summary,
+            body,
+            &actions,
+            &hints,
+            expire_timeout,
+        )
+        .await;
+        self.0.put(item, replaces_id, false).await
     }
 
     async fn close_notification(
@@ -643,6 +713,53 @@ pub struct NotificationService {
 impl NotificationService {
     pub async fn start(builder: Builder<'_>, timeout: Duration) -> zbus::Result<Self> {
         Self::start_with_replacement(builder, timeout, false).await
+    }
+
+    pub async fn start_on(connection: Connection, timeout: Duration) -> zbus::Result<Self> {
+        Self::start_on_with_replacement(connection, timeout, false).await
+    }
+
+    pub async fn start_on_with_replacement(
+        connection: Connection,
+        timeout: Duration,
+        replace_existing: bool,
+    ) -> zbus::Result<Self> {
+        let store = NotificationStore::new(timeout);
+        if !connection
+            .object_server()
+            .at(PATH, Interface(store.clone()))
+            .await?
+        {
+            let _ = connection
+                .object_server()
+                .remove::<Interface, _>(PATH)
+                .await;
+            connection
+                .object_server()
+                .at(PATH, Interface(store.clone()))
+                .await?;
+        }
+        let mut flags = fdo::RequestNameFlags::AllowReplacement.into();
+        if replace_existing {
+            flags |= fdo::RequestNameFlags::ReplaceExisting;
+        }
+        if let Err(error) = connection.request_name_with_flags(NAME, flags).await {
+            let _ = connection
+                .object_server()
+                .remove::<Interface, _>(PATH)
+                .await;
+            return Err(error);
+        }
+        let expiration = tokio::spawn(super::notification_poll_source::expire(
+            store.clone(),
+            connection.clone(),
+            store.subscribe(),
+        ));
+        Ok(Self {
+            connection,
+            store,
+            expiration,
+        })
     }
 
     pub async fn start_with_replacement(

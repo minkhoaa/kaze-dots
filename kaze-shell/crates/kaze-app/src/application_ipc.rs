@@ -98,6 +98,7 @@ impl ApplicationIpc {
             "settings-toggle",
             "clipboard-clear",
             "clipboard-copy",
+            "clipboard-pause",
             "clipboard-text",
             "window-switcher",
             "panel-open",
@@ -196,7 +197,11 @@ impl ApplicationIpc {
             "island-activity",
             "island-clear",
             "island-toggle",
+            "bar-peek",
             "layout-next",
+            "layout-set",
+            "layout-status",
+            "timer",
             "effects-profile-set",
             "plugin",
             "plugins",
@@ -338,6 +343,31 @@ impl ApplicationIpc {
                                             "effective_font_scale": f64::from(snapshot.effective_font_scale_milli) / 1000.0,
                                             "last_settings_target": snapshot.last_settings_target,
                                             "layout_preset": snapshot.layout_preset,
+                                            "display_status": match snapshot.display_status.as_ref() {
+                                                Some((mode, detail)) => json!({ "mode": mode, "detail": detail }),
+                                                None => json!({ "mode": "idle", "detail": "" }),
+                                            },
+                                            "island_activities": snapshot
+                                                .island_activities
+                                                .iter()
+                                                .map(|(k, raw)| {
+                                                    let parsed = serde_json::from_str::<serde_json::Value>(raw)
+                                                        .unwrap_or_else(|_| json!(raw));
+                                                    (k.clone(), parsed)
+                                                })
+                                                .collect::<serde_json::Map<String, serde_json::Value>>(),
+                                            "timer": {
+                                                "state": if snapshot.timer_status.state.is_empty() {
+                                                    "idle"
+                                                } else {
+                                                    snapshot.timer_status.state.as_str()
+                                                },
+                                                "remaining_secs": snapshot.timer_status.remaining_secs,
+                                                "total_secs": snapshot.timer_status.total_secs,
+                                                "label": snapshot.timer_status.label,
+                                                "dnd_managed": snapshot.timer_status.dnd_managed,
+                                            },
+                                            "clipboard_paused": snapshot.clipboard_paused,
                                             "overview_backdrop": false,
                                             "template_status": [],
                                             "plugins": plugins_list,
@@ -870,7 +900,103 @@ impl ApplicationIpc {
                             devices.sort();
                             Ok(json!({"devices": devices}))
                         }
-                        "panel-open" | "panel-close" | "panel-toggle" | "bar-show" | "bar-hide" | "bar-toggle" | "dock-show" | "dock-hide" | "dock-toggle" | "dock-reload" | "bar-auto-hide-set" | "bar-layer-set" | "bar-reserve-toggle" | "desktop-widgets-hide" | "desktop-widgets-show" | "desktop-widgets-toggle" | "desktop-widgets-edit" | "desktop-widgets-toggle-edit" | "desktop-widgets-exit" | "lockscreen-widgets-edit" | "lockscreen-widgets-toggle-edit" | "lockscreen-widgets-exit" | "dpms-off" | "osd-enable" | "osd-disable" | "osd-toggle" | "settings-open" | "settings-close" | "settings-toggle" | "settings-open-widget" | "window-switcher" | "volume-down" | "volume-mute" | "volume-set" | "volume-up" | "brightness-down" | "brightness-set" | "brightness-up" | "workspace-switch" | "power-cycle" | "network-toggle" | "media" | "taskbar-cycle" | "keyboard-layout-cycle" | "color-pick" | "nightlight-toggle" | "nightlight-force-toggle" | "display-status" | "vm-status" | "island-activity" | "island-clear" | "island-toggle" | "layout-next" => {
+                        "layout-status" => match ui.as_deref() {
+                            Some(host) => host
+                                .status_snapshot()
+                                .map(|snapshot| json!({"preset": snapshot.layout_preset})),
+                            None => Err("UI status unavailable".to_owned()),
+                        },
+                        "layout-set" => {
+                            if is_locked() {
+                                Err("layout-set refused while session is locked".to_owned())
+                            } else {
+                                let raw = args.trim();
+                                match canonical_layout_preset(raw) {
+                                    Some(canonical) => match ui.as_deref() {
+                                        Some(host) => host
+                                            .dispatch_action(&format!("layout-set {canonical}"))
+                                            .map(|_| json!({"preset": canonical})),
+                                        None => {
+                                            Err("UI action requested without a UI delegate"
+                                                .to_owned())
+                                        }
+                                    },
+                                    None => Err(format!(
+                                        "unknown layout preset '{raw}' (expected: island, zentui, swiss, ghost)"
+                                    )),
+                                }
+                            }
+                        }
+                        "timer" => {
+                            let words = kaze_ipc::split_words(args);
+                            let sub = words.first().map(String::as_str).unwrap_or("status");
+                            match sub {
+                                "status" => match ui.as_deref() {
+                                    Some(host) => host.status_snapshot().map(|snapshot| {
+                                        let st = if snapshot.timer_status.state.is_empty() {
+                                            "idle"
+                                        } else {
+                                            snapshot.timer_status.state.as_str()
+                                        };
+                                        json!({
+                                            "state": st,
+                                            "remaining_secs": snapshot.timer_status.remaining_secs,
+                                            "total_secs": snapshot.timer_status.total_secs,
+                                            "label": snapshot.timer_status.label,
+                                            "dnd_managed": snapshot.timer_status.dnd_managed,
+                                        })
+                                    }),
+                                    None => Err("UI status unavailable".to_owned()),
+                                },
+                                "start" => {
+                                    if is_locked() {
+                                        Err("timer start refused while session is locked"
+                                            .to_owned())
+                                    } else {
+                                        match parse_timer_start_args(&words[1..]) {
+                                            Ok((secs, dnd, label)) => {
+                                                let payload = json!({
+                                                    "secs": secs,
+                                                    "dnd": dnd,
+                                                    "label": label,
+                                                });
+                                                match ui.as_deref() {
+                                                    Some(host) => host
+                                                        .dispatch_action(&format!(
+                                                            "timer-start {payload}"
+                                                        ))
+                                                        .map(|_| json!({"message": "timer started"})),
+                                                    None => Err(
+                                                        "UI action requested without a UI delegate"
+                                                            .to_owned(),
+                                                    ),
+                                                }
+                                            }
+                                            Err(err) => Err(err),
+                                        }
+                                    }
+                                }
+                                "pause" | "resume" | "stop" => {
+                                    if is_locked() {
+                                        Err(format!("timer {sub} refused while session is locked"))
+                                    } else {
+                                        match ui.as_deref() {
+                                            Some(host) => host
+                                                .dispatch_action(&format!("timer-{sub}"))
+                                                .map(|_| json!({"message": "ok"})),
+                                            None => Err(
+                                                "UI action requested without a UI delegate"
+                                                    .to_owned(),
+                                            ),
+                                        }
+                                    }
+                                }
+                                _ => Err(format!(
+                                    "unknown timer subcommand '{sub}' (expected: start, pause, resume, stop, status)"
+                                )),
+                            }
+                        }
+                        "panel-open" | "panel-close" | "panel-toggle" | "bar-show" | "bar-hide" | "bar-toggle" | "bar-peek" | "dock-show" | "dock-hide" | "dock-toggle" | "dock-reload" | "bar-auto-hide-set" | "bar-layer-set" | "bar-reserve-toggle" | "desktop-widgets-hide" | "desktop-widgets-show" | "desktop-widgets-toggle" | "desktop-widgets-edit" | "desktop-widgets-toggle-edit" | "desktop-widgets-exit" | "lockscreen-widgets-edit" | "lockscreen-widgets-toggle-edit" | "lockscreen-widgets-exit" | "dpms-off" | "osd-enable" | "osd-disable" | "osd-toggle" | "settings-open" | "settings-close" | "settings-toggle" | "settings-open-widget" | "window-switcher" | "volume-down" | "volume-mute" | "volume-set" | "volume-up" | "brightness-down" | "brightness-set" | "brightness-up" | "workspace-switch" | "power-cycle" | "network-toggle" | "media" | "taskbar-cycle" | "keyboard-layout-cycle" | "color-pick" | "nightlight-toggle" | "nightlight-force-toggle" | "display-status" | "vm-status" | "island-activity" | "island-clear" | "island-toggle" | "layout-next" => {
                             let blocked_when_locked = matches!(
                                 name,
                                 "panel-open"
@@ -1257,6 +1383,39 @@ impl ApplicationIpc {
                                 }
                             }
                         },
+                        "clipboard-pause" => {
+                            if is_locked() {
+                                Err("clipboard-pause refused while session is locked".to_owned())
+                            } else {
+                                let mode = args.trim();
+                                match mode {
+                                    "status" => match ui.as_deref() {
+                                        Some(host) => host
+                                            .status_snapshot()
+                                            .map(|snap| json!({"paused": snap.clipboard_paused})),
+                                        None => Err("UI status unavailable".to_owned()),
+                                    },
+                                    "" | "toggle" | "on" | "off" | "true" | "false" | "1" | "0" => {
+                                        let act = if mode.is_empty() {
+                                            "clipboard-pause toggle".to_owned()
+                                        } else {
+                                            format!("clipboard-pause {mode}")
+                                        };
+                                        match ui.as_deref() {
+                                            Some(host) => host
+                                                .dispatch_action(&act)
+                                                .and_then(|_| host.status_snapshot())
+                                                .map(|snap| json!({"paused": snap.clipboard_paused})),
+                                            None => Err(
+                                                "UI action requested without a UI delegate"
+                                                    .to_owned(),
+                                            ),
+                                        }
+                                    }
+                                    _ => Err(format!("invalid clipboard-pause argument: {mode}")),
+                                }
+                            }
+                        },
                         "mic-mute" | "mic-volume-down" | "mic-volume-osd" | "mic-volume-set" | "mic-volume-up" => {
                             let action = if args.is_empty() { name.to_owned() } else { format!("{name} {args}") };
                             match ui.as_deref() {
@@ -1286,12 +1445,37 @@ impl ApplicationIpc {
                     match result {
                         Ok(value) => match name {
                             "status" => format!("{}\n", value),
+                            "layout-status" => format!(
+                                "{}\n",
+                                value
+                                    .get("preset")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("island")
+                            ),
+                            "timer" => {
+                                if value.get("state").is_some() {
+                                    format!("{value}\n")
+                                } else {
+                                    "ok\n".to_owned()
+                                }
+                            }
                             "notification-dnd-status" | "caffeine-status" | "nightlight-status" => {
                                 if value.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(false) { "on\n".to_owned() } else { "off\n".to_owned() }
                             }
                             "log-level-status" => format!("{}\n", value.get("level").and_then(serde_json::Value::as_str).map_or("info", |level| level)),
                             "log-level-set" => "ok\n".to_owned(),
                             "notification-list" => format!("{}\n", value),
+                            "clipboard-pause" => {
+                                if value
+                                    .get("paused")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false)
+                                {
+                                    "on\n".to_owned()
+                                } else {
+                                    "off\n".to_owned()
+                                }
+                            }
                             "clipboard-text" => value.get("text").and_then(serde_json::Value::as_str).unwrap_or("").to_owned(),
                             "brightness-list-backlight-devices" => {
                                 let devices: Vec<&str> = value
@@ -1918,4 +2102,163 @@ fn handle_plugins_ipc(
         }
     }
     outcome
+}
+
+pub(crate) fn canonical_layout_preset(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "island" | "dynamic-island" | "hardware-notch" | "glass-studio" | "concave-notch"
+        | "glass" | "macos" => Some("island"),
+        "zentui" | "omarchy" | "omarchy-rail" | "rail" | "brutalist" | "tui-hacker"
+        | "floating-rail" => Some("zentui"),
+        "swiss" | "swiss-grid" | "notion" | "corner-hud" | "floating-islands" | "retro-90s"
+        | "cinema-frame" => Some("swiss"),
+        "ghost" | "ghost-zero" | "zero-bar" => Some("ghost"),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_duration_secs(raw: &str) -> Result<u64, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err("timer duration cannot be empty".to_owned());
+    }
+    if text.contains(':') {
+        let parts: Vec<&str> = text.split(':').collect();
+        if parts.len() != 2 && parts.len() != 3 {
+            return Err(format!("invalid timer duration '{raw}'"));
+        }
+        let nums: Result<Vec<u64>, _> = parts.iter().map(|p| p.parse::<u64>()).collect();
+        let nums = nums.map_err(|_| format!("invalid timer duration '{raw}'"))?;
+        let total = if nums.len() == 2 {
+            nums[0].checked_mul(60).and_then(|m| m.checked_add(nums[1]))
+        } else {
+            nums[0]
+                .checked_mul(3600)
+                .and_then(|h| nums[1].checked_mul(60).and_then(|m| h.checked_add(m)))
+                .and_then(|hm| hm.checked_add(nums[2]))
+        }
+        .ok_or_else(|| format!("timer duration overflow '{raw}'"))?;
+        if total == 0 || total > 86_400 {
+            return Err("timer duration must be between 1s and 24h".to_owned());
+        }
+        return Ok(total);
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = text
+            .parse::<u64>()
+            .map_err(|_| format!("invalid timer duration '{raw}'"))?;
+        if secs == 0 || secs > 86_400 {
+            return Err("timer duration must be between 1s and 24h".to_owned());
+        }
+        return Ok(secs);
+    }
+    let mut total: u64 = 0;
+    let mut num: u64 = 0;
+    let mut has_digits = false;
+    let mut has_unit = false;
+    for ch in text.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            num = num
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(u64::from(d)))
+                .ok_or_else(|| format!("timer duration overflow '{raw}'"))?;
+            has_digits = true;
+        } else {
+            if !has_digits {
+                return Err(format!("invalid timer duration '{raw}'"));
+            }
+            let mult = match ch.to_ascii_lowercase() {
+                's' => 1u64,
+                'm' => 60u64,
+                'h' => 3600u64,
+                _ => return Err(format!("invalid timer duration unit '{ch}' in '{raw}'")),
+            };
+            let part = num
+                .checked_mul(mult)
+                .ok_or_else(|| format!("timer duration overflow '{raw}'"))?;
+            total = total
+                .checked_add(part)
+                .ok_or_else(|| format!("timer duration overflow '{raw}'"))?;
+            num = 0;
+            has_digits = false;
+            has_unit = true;
+        }
+    }
+    if has_digits || !has_unit {
+        return Err(format!("invalid timer duration '{raw}'"));
+    }
+    if total == 0 || total > 86_400 {
+        return Err("timer duration must be between 1s and 24h".to_owned());
+    }
+    Ok(total)
+}
+
+fn parse_timer_start_args(args: &[String]) -> Result<(u64, bool, String), String> {
+    let mut duration: Option<u64> = None;
+    let mut dnd = false;
+    let mut label = String::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--dnd" => {
+                dnd = true;
+                idx += 1;
+            }
+            "--label" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "timer start --label requires a value".to_owned())?;
+                label = value
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(32)
+                    .collect::<String>()
+                    .trim()
+                    .to_owned();
+                idx += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag '{other}' for timer start"));
+            }
+            other => {
+                if duration.is_some() {
+                    return Err(format!("unexpected extra argument '{other}'"));
+                }
+                duration = Some(parse_duration_secs(other)?);
+                idx += 1;
+            }
+        }
+    }
+    let secs = duration.ok_or_else(|| "timer start requires <duration>".to_owned())?;
+    Ok((secs, dnd, label))
+}
+
+#[cfg(test)]
+mod wave2_ipc_tests {
+    use super::*;
+
+    #[test]
+    fn parses_durations_and_rejects_invalid_values() {
+        assert_eq!(parse_duration_secs("25m"), Ok(1500));
+        assert_eq!(parse_duration_secs("90s"), Ok(90));
+        assert_eq!(parse_duration_secs("1h30m15s"), Ok(5415));
+        assert_eq!(parse_duration_secs("05:00"), Ok(300));
+        assert_eq!(parse_duration_secs("1:02:03"), Ok(3723));
+        assert_eq!(parse_duration_secs("45"), Ok(45));
+        assert!(parse_duration_secs("0").is_err());
+        assert!(parse_duration_secs("0m").is_err());
+        assert!(parse_duration_secs("-5m").is_err());
+        assert!(parse_duration_secs("abc").is_err());
+        assert!(parse_duration_secs("999h").is_err());
+    }
+
+    #[test]
+    fn resolves_canonical_layout_presets_and_aliases() {
+        assert_eq!(canonical_layout_preset("island"), Some("island"));
+        assert_eq!(canonical_layout_preset("dynamic-island"), Some("island"));
+        assert_eq!(canonical_layout_preset("omarchy-rail"), Some("zentui"));
+        assert_eq!(canonical_layout_preset("swiss-grid"), Some("swiss"));
+        assert_eq!(canonical_layout_preset("zero-bar"), Some("ghost"));
+        assert_eq!(canonical_layout_preset("bogus"), None);
+    }
 }

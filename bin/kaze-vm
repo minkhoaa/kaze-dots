@@ -62,6 +62,8 @@ Commands:
   exec <name> -- <cmd...>     Run non-interactive command via SSH (BatchMode=yes)
   stop <name> [options]       Graceful QMP/SSH shutdown (--force, --timeout SEC)
   rm <name> [--force]         Remove VM instance (preserves cached base images)
+  snapshot <subcmd> <vm> ...  Manage offline qcow2 snapshots (save, restore, list, rm)
+  sandbox [distro] [options]  Launch an ephemeral VM, open SSH, and auto-remove on exit
   list [--json]               List VM instances
   images [subcmd] [options]   Manage cached base images (list, pull, rm, prune)
   doctor [--json]             Check KVM, QEMU, firmware, and helper tools
@@ -89,6 +91,7 @@ Create / Up Options:
   --append <cmdline>          Kernel command line
   --share <dir>               Share host directory at /mnt/host via 9p (q35 only)
   --share-ro                  Mount shared host directory read-only
+  --forward <host>:<guest>    Forward localhost TCP port to guest (repeatable)
   --copy-disk                 Copy base image instead of CoW backing overlay
 
 Start / Up Options:
@@ -1244,6 +1247,7 @@ local function provision_vm(name, opts, overrides)
         append = opts.append,
         share_dir = opts.share_dir and canonicalize_path(opts.share_dir) or nil,
         share_readonly = opts.share_readonly == true,
+        port_forwards = opts.port_forwards or {},
         qmp = ip.qmp,
         pid = ip.pid,
         serial = ip.serial,
@@ -1269,6 +1273,7 @@ local function provision_vm(name, opts, overrides)
         append = meta.append,
         share_dir = meta.share_dir,
         share_readonly = meta.share_readonly,
+        port_forwards = meta.port_forwards,
     }
     local plan, plan_err = vm.plan_qemu(test_plan, host_caps, { allow_tcg = true })
     if not plan then
@@ -1431,6 +1436,10 @@ local function start_vm_locked(name, opts)
         write_meta(ip, meta)
     end
 
+    if opts.port_forwards and #opts.port_forwards > 0 then
+        meta.port_forwards = opts.port_forwards
+        write_meta(ip, meta)
+    end
     local plan_inst = {
         name = name,
         cpus = meta.cpus,
@@ -1450,6 +1459,7 @@ local function start_vm_locked(name, opts)
         append = meta.append,
         share_dir = meta.share_dir,
         share_readonly = meta.share_readonly == true,
+        port_forwards = meta.port_forwards,
     }
     local display_mode = opts.display or "none"
     local plan, plan_err = vm.plan_qemu(plan_inst, host_caps, {
@@ -2386,6 +2396,14 @@ local function parse_vm_options(args, mode)
             opts.share_readonly = true
             opts.explicit_share_readonly = true
             opts.explicit_creation = true
+        elseif a == "--forward" or a:sub(1, 10) == "--forward=" then
+            local v = split_eq(a, "--forward=") or need_val("--forward")
+            local pf, pf_err = vm.parse_port_forward(v)
+            if not pf then
+                die(2, pf_err)
+            end
+            opts.port_forwards = opts.port_forwards or {}
+            opts.port_forwards[#opts.port_forwards + 1] = pf
         elseif a == "--copy-disk" then
             opts.copy_disk = true
             opts.explicit_creation = true
@@ -2626,6 +2644,203 @@ local function open_doctor_window()
     local q = fs.shell_quote
     local script = q(SELF_PATH) .. " doctor; printf '\\nPress Enter to close...\\n'; read -r _"
     return launch_foot_window("kaze-vm-tui", "VM Doctor", script)
+end
+
+local function parse_qemu_img_snapshots(text)
+    local snaps = {}
+    local in_rows = false
+    for line in (text or ""):gmatch("[^\r\n]+") do
+        if line:match("^ID%s+TAG%s+") then
+            in_rows = true
+        elseif in_rows then
+            local id, tag, vm_size, date_s, time_s = line:match("^%s*(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
+            if id and tag then
+                snaps[#snaps + 1] = {
+                    id = id,
+                    tag = tag,
+                    vm_size = vm_size,
+                    date = date_s .. " " .. time_s,
+                }
+            end
+        end
+    end
+    return snaps
+end
+
+local function cmd_snapshot(rest)
+    if #rest == 0 then
+        die(2, "snapshot requires a subcommand: save, restore, list, rm")
+    end
+    local sub = rest[1]
+    if sub == "-h" or sub == "--help" then
+        io.stdout:write("Usage: kaze-vm snapshot <save|restore|list|rm> <vm> [snapshot-name] [--json]\n")
+        return 0
+    end
+    if sub ~= "save" and sub ~= "restore" and sub ~= "list" and sub ~= "rm" then
+        die(2, "unknown snapshot subcommand: " .. tostring(sub))
+    end
+    local vm_name = nil
+    local snap_name = nil
+    local as_json = false
+    for i = 2, #rest do
+        local a = rest[i]
+        if a == "-h" or a == "--help" then
+            io.stdout:write("Usage: kaze-vm snapshot <save|restore|list|rm> <vm> [snapshot-name] [--json]\n")
+            return 0
+        elseif a == "--json" then
+            as_json = true
+        elseif a:sub(1, 1) == "-" then
+            die(2, "unknown option for snapshot: " .. a)
+        elseif not vm_name then
+            vm_name = a
+        elseif not snap_name and sub ~= "list" then
+            snap_name = a
+        else
+            die(2, "unexpected argument for snapshot: " .. a)
+        end
+    end
+    if not vm_name then
+        die(2, "snapshot " .. sub .. " requires a VM name")
+    end
+    local ok_n, err_n = vm.validate_name(vm_name)
+    if not ok_n then
+        die(2, err_n)
+    end
+    if sub ~= "list" then
+        if not snap_name then
+            die(2, "snapshot " .. sub .. " requires a snapshot name")
+        end
+        local ok_s, err_s = vm.validate_snapshot_name(snap_name)
+        if not ok_s then
+            die(2, err_s)
+        end
+    end
+    local ip, ip_err = vm.instance_paths(PATHS, vm_name)
+    if not ip then
+        die(2, ip_err)
+    end
+    if sub ~= "list" then
+        local rc = run_locked_subcmd(ip.lock, 5, "KAZE_VM_LOCK_VM", arg, false)
+        if rc ~= nil then
+            if rc == 75 then
+                die(75, "lock timeout on " .. ip.lock)
+            end
+            return rc
+        end
+    end
+    local meta = read_meta(ip)
+    if not meta then
+        die(1, "VM not found: " .. vm_name)
+    end
+    if not meta.disk or not fs.file_exists(meta.disk) then
+        die(1, "VM has no qcow2 disk image: " .. vm_name)
+    end
+    if not fs.command_exists("qemu-img") then
+        die(1, "qemu-img not found in PATH")
+    end
+    if sub == "list" then
+        local out, rc = capture_with_status("qemu-img snapshot -l -- " .. fs.shell_quote(meta.disk) .. " 2>&1")
+        if rc ~= 0 then
+            die(1, "qemu-img snapshot -l failed: " .. tostring(out))
+        end
+        local snaps = parse_qemu_img_snapshots(out)
+        if as_json then
+            io.stdout:write(json.encode({ vm = vm_name, snapshots = snaps }) .. "\n")
+        elseif #snaps == 0 then
+            io.stdout:write("no snapshots for " .. vm_name .. "\n")
+        else
+            for _, s in ipairs(snaps) do
+                io.stdout:write(string.format("%s\t%s\t%s\n", s.tag, s.date, s.vm_size))
+            end
+        end
+        return 0
+    end
+    if is_vm_alive(vm_name, ip) then
+        die(1, "refusing offline snapshot operation while VM '" .. vm_name .. "' is running; stop it first")
+    end
+    local flag = (sub == "save" and "-c") or (sub == "restore" and "-a") or "-d"
+    local cmd = string.format(
+        "qemu-img snapshot %s %s -- %s 2>&1",
+        flag,
+        fs.shell_quote(snap_name),
+        fs.shell_quote(meta.disk)
+    )
+    local out, rc = capture_with_status(cmd)
+    if rc ~= 0 then
+        die(1, "qemu-img snapshot " .. sub .. " failed: " .. tostring(out))
+    end
+    if as_json then
+        io.stdout:write(json.encode({ vm = vm_name, action = sub, snapshot = snap_name, ok = true }) .. "\n")
+    else
+        io.stdout:write(string.format("snapshot %s %s on %s\n", sub, snap_name, vm_name))
+    end
+    return 0
+end
+
+local function cmd_sandbox(rest, overrides)
+    local distro = nil
+    local keep = false
+    local forward_args = {}
+    local i = 1
+    while i <= #rest do
+        local a = rest[i]
+        if a == "-h" or a == "--help" then
+            io.stdout:write("Usage: kaze-vm sandbox [distro] [--keep] [--cpus N] [--mem MB] [--disk SIZE] [--forward H:G] [--share DIR] [--tcg] [--timeout SEC]\n")
+            return 0
+        elseif a == "--keep" then
+            keep = true
+        elseif a == "--cpus" or a == "--mem" or a == "--disk" or a == "--forward" or a == "--share" or a == "--timeout" or a == "--image" or a == "--url" then
+            forward_args[#forward_args + 1] = a
+            i = i + 1
+            if not rest[i] then
+                die(2, a .. " requires a value")
+            end
+            forward_args[#forward_args + 1] = rest[i]
+        elseif a:sub(1, 7) == "--cpus=" or a:sub(1, 6) == "--mem=" or a:sub(1, 7) == "--disk="
+            or a:sub(1, 10) == "--forward=" or a:sub(1, 8) == "--share=" or a:sub(1, 10) == "--timeout="
+            or a:sub(1, 8) == "--image=" or a:sub(1, 6) == "--url="
+            or a == "--share-ro" or a == "--tcg" or a == "--uefi" or a == "--bios" then
+            forward_args[#forward_args + 1] = a
+        elseif a:sub(1, 1) == "-" then
+            die(2, "unknown option for sandbox: " .. a)
+        elseif not distro then
+            distro = a
+        else
+            die(2, "unexpected positional argument for sandbox: " .. a)
+        end
+        i = i + 1
+    end
+    distro = distro or "alpine"
+    local entry, err = vm.resolve_distro(distro, overrides)
+    if not entry then
+        die(2, err)
+    end
+    math.randomseed(os.time() + math.floor((os.clock() or 0) * 100000))
+    local sandbox_name = string.format("sandbox-%s-%d-%04d", entry.id, os.time(), math.random(0, 9999))
+    local up_args = { sandbox_name, "--distro", entry.id }
+    for _, fa in ipairs(forward_args) do
+        up_args[#up_args + 1] = fa
+    end
+    local name, opts = parse_vm_options(up_args, "up")
+    local ssh_rc = 0
+    local ok_run, run_err = pcall(function()
+        provision_vm(name, opts, overrides)
+        opts.quiet_if_running = true
+        start_vm_locked(name, opts)
+        ssh_rc = exec_ssh_cmd(name, nil, false)
+    end)
+    if not keep then
+        pcall(function()
+            stop_vm_locked(name, { timeout = 10, force = true, json = false })
+        end)
+        pcall(function()
+            rm_vm_locked(name, { force = true, json = false })
+        end)
+    end
+    if not ok_run then
+        die(1, tostring(run_err))
+    end
+    return ssh_rc
 end
 
 local function cmd_menu(overrides)
@@ -3041,6 +3256,10 @@ local function main()
             os.exit(rc)
         end
         os.exit(rm_vm_locked(name, rm_opts))
+    elseif cmd == "snapshot" then
+        os.exit(cmd_snapshot(rest))
+    elseif cmd == "sandbox" then
+        os.exit(cmd_sandbox(rest, load_distro_overrides()))
     else
         die(2, "unknown command: " .. cmd)
     end

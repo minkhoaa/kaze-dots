@@ -1,0 +1,15 @@
+id = "kaze-examples/quick-notes"
+name = "Quick Notes"
+version = "0.1.0"
+plugin_api = 60
+author = "kaze-examples"
+license = "MIT"
+icon = "file-text"
+description = "Scratchpad notes accessible from the launcher via /note"
+
+[[launcher_provider]]
+id = "notes"
+entry = "main.luau"
+prefix = "/note"
+glyph = "file-text"
+include_in_global_search = false

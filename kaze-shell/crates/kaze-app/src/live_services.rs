@@ -1,9 +1,9 @@
 #![deny(clippy::unwrap_used)]
 
+use crate::live_runtime::{notify_wakeup_fd, LiveRuntime, SharedBuses};
 use kaze_dbus::{
     logind::logind_service::LogindService,
     power::power_profiles_service::PowerProfilesService,
-    system_bus::SystemBus,
     upower::{
         upower_service::BatteryState, upower_service::DeviceInfo, upower_service::UPowerService,
     },
@@ -21,7 +21,10 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     thread,
     time::{Instant, SystemTime},
 };
@@ -133,7 +136,7 @@ impl LivePowerServices {
         let (wake_read, wake_write) = notification_pipe();
         let (command_sender, command_receiver) = tokio_mpsc::unbounded_channel();
         let (job_sender, job_receiver) = tokio_mpsc::unbounded_channel();
-        let background_wake = wake_write.as_ref().and_then(duplicate_fd);
+        let background_wake = wake_write.map(Arc::new);
         thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .max_blocking_threads(2)
@@ -143,14 +146,49 @@ impl LivePowerServices {
             else {
                 return;
             };
+            let buses = SharedBuses::default();
             runtime.block_on(run_services(
+                buses,
                 event_sender,
                 brightness_done_tx,
                 background_wake,
                 command_receiver,
                 job_receiver,
             ));
+            runtime.shutdown_timeout(std::time::Duration::from_millis(250));
         });
+        Self {
+            events,
+            brightness_completions,
+            wake_read,
+            commands: Some(command_sender),
+            brightness_jobs: Some(job_sender),
+            headless_commands: None,
+            snapshot: LivePowerSnapshot::default(),
+            brightness: BrightnessService::new(
+                BrightnessConfig::default(),
+                LocationConfig::default(),
+            ),
+            idle: IdleManager::default(),
+        }
+    }
+
+    pub fn new_with_runtime(runtime: &LiveRuntime) -> Self {
+        let (event_sender, events) = mpsc::channel();
+        let (brightness_done_tx, brightness_completions) = mpsc::channel();
+        let (wake_read, wake_write) = notification_pipe();
+        let (command_sender, command_receiver) = tokio_mpsc::unbounded_channel();
+        let (job_sender, job_receiver) = tokio_mpsc::unbounded_channel();
+        let background_wake = wake_write.map(Arc::new);
+        let buses = runtime.buses();
+        runtime.handle().spawn(run_services(
+            buses,
+            event_sender,
+            brightness_done_tx,
+            background_wake,
+            command_receiver,
+            job_receiver,
+        ));
         Self {
             events,
             brightness_completions,
@@ -344,13 +382,14 @@ impl Default for LivePowerServices {
 }
 
 async fn run_services(
+    buses: SharedBuses,
     events: Sender<LivePowerEvent>,
     brightness_done: Sender<BrightnessCompletion>,
-    wake: Option<OwnedFd>,
+    wake: Option<Arc<OwnedFd>>,
     mut commands: tokio_mpsc::UnboundedReceiver<LivePowerCommand>,
     mut brightness_jobs: tokio_mpsc::UnboundedReceiver<BrightnessJob>,
 ) {
-    let Ok(bus) = SystemBus::connect().await else {
+    let Some(bus) = buses.system().await else {
         return;
     };
     let logind_bus = bus.clone();
@@ -394,26 +433,44 @@ async fn run_services(
             },
         );
     }
-    let mut upower_changes = upower.changes().await.ok().map(|stream| {
-        Box::pin(stream)
-            as Pin<
-                Box<
-                    dyn kaze_dbus::zbus::export::futures_core::Stream<
-                            Item = kaze_dbus::zbus::Message,
-                        > + Send,
-                >,
-            >
-    });
-    let mut profile_changes = profiles.changes().await.ok().map(|stream| {
-        Box::pin(stream)
-            as Pin<
-                Box<
-                    dyn kaze_dbus::zbus::export::futures_core::Stream<
-                            Item = (kaze_dbus::Properties, Vec<String>),
-                        > + Send,
-                >,
-            >
-    });
+    let mut pump_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let upower_notify = Arc::new(tokio::sync::Notify::new());
+    let has_upower_changes = if let Ok(stream) = upower.changes().await {
+        let notify = Arc::clone(&upower_notify);
+        pump_tasks.push(tokio::spawn(async move {
+            use kaze_dbus::zbus::export::futures_core::Stream;
+            let mut stream = std::pin::pin!(stream);
+            while poll_fn(|cx| stream.as_mut().poll_next(cx)).await.is_some() {
+                notify.notify_one();
+            }
+        }));
+        true
+    } else {
+        false
+    };
+    let profile_notify = Arc::new(tokio::sync::Notify::new());
+    let has_profile_changes = if let Ok(stream) = profiles.changes().await {
+        let notify = Arc::clone(&profile_notify);
+        pump_tasks.push(tokio::spawn(async move {
+            use kaze_dbus::zbus::export::futures_core::Stream;
+            let mut stream = std::pin::pin!(stream);
+            while let Some((changed, invalidated)) =
+                poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+            {
+                if changed.contains_key("ActiveProfile")
+                    || changed.contains_key("PerformanceInhibited")
+                    || invalidated
+                        .iter()
+                        .any(|name| name == "ActiveProfile" || name == "PerformanceInhibited")
+                {
+                    notify.notify_one();
+                }
+            }
+        }));
+        true
+    } else {
+        false
+    };
     let mut sleep_stream = logind.prepare_for_sleep().await.ok().map(|stream| {
         Box::pin(stream)
             as Pin<Box<dyn kaze_dbus::zbus::export::futures_core::Stream<Item = bool> + Send>>
@@ -546,14 +603,11 @@ async fn run_services(
             Some(job) = brightness_jobs.recv() => {
                 let bus = logind_bus.clone();
                 let tx = brightness_done.clone();
-                let job_wake = wake.as_ref().and_then(duplicate_fd);
+                let job_wake = wake.clone();
                 tokio::spawn(async move {
                     let completion = job.run(Some(bus.connection())).await;
                     if tx.send(completion).is_ok() {
-                        if let Some(fd) = job_wake {
-                            let byte = [1u8];
-                            let _ = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), byte.len()) };
-                        }
+                        notify_wakeup_fd(job_wake.as_ref());
                     }
                 });
             }
@@ -579,34 +633,22 @@ async fn run_services(
                     None => lock_stream = None,
                 }
             }
-            change = next_stream(&mut upower_changes), if upower_changes.is_some() => {
-                match change {
-                    Some(_) => {
-                        if let Ok(power) = upower.snapshot().await {
-                            emit_battery_snapshot(&events, &wake, &power);
-                        }
-                    }
-                    None => upower_changes = None,
+            _ = upower_notify.notified(), if has_upower_changes => {
+                if let Ok(power) = upower.snapshot().await {
+                    emit_battery_snapshot(&events, &wake, &power);
                 }
             }
-            change = next_stream(&mut profile_changes), if profile_changes.is_some() => {
-                match change {
-                    Some((changed, invalidated)) => {
-                        if changed.contains_key("ActiveProfile")
-                            || changed.contains_key("PerformanceInhibited")
-                            || invalidated.iter().any(|name| name == "ActiveProfile" || name == "PerformanceInhibited")
-                        {
-                            if let Ok(snapshot) = profiles.snapshot().await {
-                                send_event(&events, &wake, LivePowerEvent::PowerProfilesList(snapshot.available));
-                                send_event(&events, &wake, LivePowerEvent::PowerProfilesInhibited(snapshot.performance_inhibited));
-                                send_event(&events, &wake, LivePowerEvent::PowerProfileChanged(snapshot.active));
-                            }
-                        }
-                    }
-                    None => profile_changes = None,
+            _ = profile_notify.notified(), if has_profile_changes => {
+                if let Ok(snapshot) = profiles.snapshot().await {
+                    send_event(&events, &wake, LivePowerEvent::PowerProfilesList(snapshot.available));
+                    send_event(&events, &wake, LivePowerEvent::PowerProfilesInhibited(snapshot.performance_inhibited));
+                    send_event(&events, &wake, LivePowerEvent::PowerProfileChanged(snapshot.active));
                 }
             }
         }
+    }
+    for task in pump_tasks {
+        task.abort();
     }
     drop(idle_inhibit_fd);
     drop(sleep_fd);
@@ -628,7 +670,7 @@ fn format_secs_short(secs: i64) -> String {
 
 fn emit_battery_snapshot(
     events: &Sender<LivePowerEvent>,
-    wake: &Option<OwnedFd>,
+    wake: &Option<Arc<OwnedFd>>,
     power: &kaze_dbus::upower::upower_service::PowerSnapshot,
 ) {
     let battery = power.primary_battery().or_else(|| power.system_battery());
@@ -860,12 +902,9 @@ fn write_backlight_percent(percent: u8) -> std::io::Result<()> {
     std::fs::write(path.join("brightness"), value.to_string())
 }
 
-fn send_event(events: &Sender<LivePowerEvent>, wake: &Option<OwnedFd>, event: LivePowerEvent) {
+fn send_event(events: &Sender<LivePowerEvent>, wake: &Option<Arc<OwnedFd>>, event: LivePowerEvent) {
     if events.send(event).is_ok() {
-        if let Some(fd) = wake {
-            let byte = [1u8];
-            let _ = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), byte.len()) };
-        }
+        notify_wakeup_fd(wake.as_ref());
     }
 }
 
@@ -882,11 +921,6 @@ fn notification_pipe() -> (Option<OwnedFd>, Option<OwnedFd>) {
     }
 }
 
-fn duplicate_fd(fd: &OwnedFd) -> Option<OwnedFd> {
-    let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    (raw >= 0).then(|| unsafe { OwnedFd::from_raw_fd(raw) })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,7 +930,7 @@ mod tests {
     fn wakeup_pipe_signals_events() -> io::Result<()> {
         let (sender, receiver) = mpsc::channel();
         let (read, write) = notification_pipe();
-        let wake = write.as_ref().and_then(duplicate_fd);
+        let wake = write.map(Arc::new);
         send_event(
             &sender,
             &wake,

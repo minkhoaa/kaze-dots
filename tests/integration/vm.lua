@@ -336,6 +336,62 @@ case "$sub" in
   resize)
     exit 0
     ;;
+  snapshot)
+    op="${1:-}"
+    shift || true
+    case "$op" in
+      -c)
+        tag="${1:-}"
+        shift || true
+        if [ "${1:-}" = "--" ]; then shift || true; fi
+        disk="${1:-}"
+        printf '%s\n' "$tag" >> "${disk}.snaps"
+        exit 0
+        ;;
+      -a)
+        tag="${1:-}"
+        shift || true
+        if [ "${1:-}" = "--" ]; then shift || true; fi
+        disk="${1:-}"
+        if [ -f "${disk}.snaps" ] && grep -Fxq "$tag" "${disk}.snaps"; then
+          exit 0
+        fi
+        printf 'snapshot not found: %s\n' "$tag" >&2
+        exit 1
+        ;;
+      -d)
+        tag="${1:-}"
+        shift || true
+        if [ "${1:-}" = "--" ]; then shift || true; fi
+        disk="${1:-}"
+        if [ -f "${disk}.snaps" ] && grep -Fxq "$tag" "${disk}.snaps"; then
+          grep -Fxv "$tag" "${disk}.snaps" > "${disk}.snaps.tmp" || true
+          mv "${disk}.snaps.tmp" "${disk}.snaps"
+          exit 0
+        fi
+        printf 'snapshot not found: %s\n' "$tag" >&2
+        exit 1
+        ;;
+      -l)
+        if [ "${1:-}" = "--" ]; then shift || true; fi
+        disk="${1:-}"
+        printf 'Snapshot list:\n'
+        printf 'ID        TAG               VM SIZE                DATE       VM CLOCK     ICOUNT\n'
+        idx=1
+        if [ -f "${disk}.snaps" ]; then
+          while IFS= read -r s; do
+            [ -z "$s" ] && continue
+            printf '%-9s %-17s 0 B        2026-01-01 00:00:00 00:00:00.000          0\n' "$idx" "$s"
+            idx=$((idx + 1))
+          done < "${disk}.snaps"
+        fi
+        exit 0
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    ;;
   *)
     exit 1
     ;;
@@ -1093,6 +1149,54 @@ printf '%s\n' "$*" >> "$HOME/footclient.log"
             assert_eq(json.decode(flap_out).seeded, true)
             local _, flap_stop = sb.run("stop flap-alp")
             assert_eq(flap_stop, 0)
+
+            local _, fw_start = sb.run("start flap-alp --forward 8080:80 --forward 9090:90 --no-wait --json")
+            assert_eq(fw_start, 0, "start accepts repeatable --forward without explicit_creation rejection")
+            local qlog = assert(read_file(sb.home .. "/qemu-calls.log"))
+            assert_contains(qlog, "hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:9090-:90")
+
+            local live_snap_out, live_snap_rc = sb.run("snapshot save flap-alp live1")
+            assert_eq(live_snap_rc, 1, "snapshot save must refuse running VM: " .. live_snap_out)
+            assert_contains(live_snap_out, "running")
+
+            local _, fw_stop = sb.run("stop flap-alp")
+            assert_eq(fw_stop, 0)
+
+            local snap_help_out, snap_help_rc = sb.run("snapshot --help")
+            assert_eq(snap_help_rc, 0)
+            assert_contains(snap_help_out, "Usage: kaze-vm snapshot")
+
+            local snap_save_out, snap_save_rc = sb.run("snapshot save flap-alp clean1 --json")
+            assert_eq(snap_save_rc, 0, snap_save_out)
+            assert_eq(json.decode(snap_save_out).snapshot, "clean1")
+
+            local snap_list_out, snap_list_rc = sb.run("snapshot list flap-alp --json")
+            assert_eq(snap_list_rc, 0, snap_list_out)
+            local slist = json.decode(snap_list_out)
+            assert_eq(#slist.snapshots, 1)
+            assert_eq(slist.snapshots[1].tag, "clean1")
+
+            local snap_res_out, snap_res_rc = sb.run("snapshot restore flap-alp clean1 --json")
+            assert_eq(snap_res_rc, 0, snap_res_out)
+
+            local snap_rm_out, snap_rm_rc = sb.run("snapshot rm flap-alp clean1 --json")
+            assert_eq(snap_rm_rc, 0, snap_rm_out)
+            local snap_list2_out, snap_list2_rc = sb.run("snapshot list flap-alp --json")
+            assert_eq(snap_list2_rc, 0, snap_list2_out)
+            assert_eq(#json.decode(snap_list2_out).snapshots, 0)
+
+            local sb_help_out, sb_help_rc = sb.run("sandbox --help")
+            assert_eq(sb_help_rc, 0)
+            assert_contains(sb_help_out, "Usage: kaze-vm sandbox")
+
+            local sb_out, sb_rc = sb.run("sandbox alpine --timeout 10")
+            assert_eq(sb_rc, 0, "sandbox alpine should boot, ssh, and auto-cleanup: " .. sb_out)
+            local list_after_sb, list_after_rc = sb.run("list --json")
+            assert_eq(list_after_rc, 0)
+            local parsed_after = json.decode(list_after_sb)
+            for _, item in ipairs(parsed_after.vms or {}) do
+                assert_true(item.name:sub(1, 8) ~= "sandbox-", "sandbox VM should be auto-removed on exit")
+            end
         end)
     end)
 

@@ -189,6 +189,14 @@ function M.build(cfg)
             submap = "passthrough",
         },
         {
+            group = "Windows",
+            chord = "CTRL + SUPER + R",
+            display = "Ctrl + Super + R",
+            desc = "Enter window resize mode",
+            kind = "submap",
+            submap = "resize",
+        },
+        {
             group = "System",
             chord = "SUPER + SHIFT + P",
             display = "Super + Shift + P / XF86Display",

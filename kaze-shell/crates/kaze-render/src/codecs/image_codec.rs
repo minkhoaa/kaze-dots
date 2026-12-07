@@ -905,10 +905,15 @@ pub fn load_icon_texture(path: &str, width: u32, height: u32) -> Option<Texture>
     Some(texture)
 }
 
-const ICON_CACHE_MAX_ENTRIES: usize = 64;
-const ICON_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
-const SCALED_CACHE_MAX_ENTRIES: usize = 64;
-const SCALED_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
+const ICON_CACHE_MAX_ENTRIES: usize = 32;
+const ICON_CACHE_MAX_BYTES: usize = 1024 * 1024;
+const SCALED_CACHE_MAX_ENTRIES: usize = 48;
+const SCALED_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const IDLE_SCALED_KEEP_MAX_ITEM_BYTES: usize = 256 * 1024;
+const IDLE_SCALED_CACHE_MAX_ENTRIES: usize = 16;
+const IDLE_SCALED_CACHE_MAX_BYTES: usize = 512 * 1024;
+const IDLE_ICON_CACHE_MAX_ENTRIES: usize = 8;
+const IDLE_ICON_CACHE_MAX_BYTES: usize = 256 * 1024;
 const PROCESSED_CACHE_MAX_ENTRIES: usize = 1;
 const PROCESSED_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
 
@@ -950,9 +955,19 @@ pub fn trim_image_caches() {
     if let Some(cache) = SCALED_IMAGE_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             let (ref mut map, ref mut order) = *guard;
-            trim_lru_map(map, order, 32, 4 * 1024 * 1024, 0, |opt| {
-                opt.as_ref().map_or(0, |t| t.pixels.len())
+            map.retain(|_, opt| {
+                opt.as_ref()
+                    .is_some_and(|t| t.pixels.len() <= IDLE_SCALED_KEEP_MAX_ITEM_BYTES)
             });
+            order.retain(|key| map.contains_key(key));
+            trim_lru_map(
+                map,
+                order,
+                IDLE_SCALED_CACHE_MAX_ENTRIES,
+                IDLE_SCALED_CACHE_MAX_BYTES,
+                0,
+                |opt| opt.as_ref().map_or(0, |t| t.pixels.len()),
+            );
             map.shrink_to_fit();
             order.shrink_to_fit();
         }
@@ -960,7 +975,14 @@ pub fn trim_image_caches() {
     if let Some(cache) = ICON_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             let (ref mut map, ref mut order) = *guard;
-            trim_lru_map(map, order, 32, 2 * 1024 * 1024, 0, |tex| tex.pixels.len());
+            trim_lru_map(
+                map,
+                order,
+                IDLE_ICON_CACHE_MAX_ENTRIES,
+                IDLE_ICON_CACHE_MAX_BYTES,
+                0,
+                |tex| tex.pixels.len(),
+            );
             map.shrink_to_fit();
             order.shrink_to_fit();
         }

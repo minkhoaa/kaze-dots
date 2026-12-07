@@ -1,5 +1,9 @@
 if (( $+commands[starship] )); then
-    eval "$(starship init zsh)"
+    if (( $+functions[_kaze_cache_source] )); then
+        _kaze_cache_source starship starship starship init zsh --print-full-init
+    else
+        eval "$(starship init zsh)"
+    fi
 else
     autoload -Uz vcs_info add-zsh-hook
     setopt PROMPT_SUBST

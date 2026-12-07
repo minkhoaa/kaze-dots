@@ -195,8 +195,23 @@ fn radii_from_corner(r: CornerRadius, sx: f32) -> Radii {
 }
 
 pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintScene> {
+    convert_scene_commands(scene, scale, false).ok()
+}
+
+pub(crate) fn try_scene_commands_to_paint_scene(
+    scene: &Scene,
+    scale: f32,
+) -> Result<PaintScene, RenderError> {
+    convert_scene_commands(scene, scale, true)
+}
+
+fn convert_scene_commands(
+    scene: &Scene,
+    scale: f32,
+    strict_svg: bool,
+) -> Result<PaintScene, RenderError> {
     if scene.width == 0 || scene.height == 0 || !scale.is_finite() || scale <= 0.0 {
-        return None;
+        return Err(RenderError::InvalidDimensions);
     }
     let valid_rect = |r: Rect| {
         r.x.is_finite()
@@ -219,7 +234,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
         match command {
             RenderCommand::ClipPush(rect) => {
                 if !valid_rect(*rect) {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 ops.push(PaintOp::PushClip {
                     rect: *rect,
@@ -238,7 +253,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
                     || sc.x < 0.0
                     || sc.y < 0.0
                 {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 transforms.push((
                     tx + translate.x * sx,
@@ -254,14 +269,14 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
             }
             RenderCommand::OpacityPush(value) => {
                 if !value.is_finite() {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 ops.push(PaintOp::PushOpacity(value.clamp(0.0, 1.0)));
             }
             RenderCommand::OpacityPop => ops.push(PaintOp::PopOpacity),
             RenderCommand::Rect { rect, color } => {
                 if !valid_rect(*rect) {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 ops.push(PaintOp::Rect {
                     rect: xform(*rect),
@@ -278,7 +293,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
                 color,
             } => {
                 if !valid_rect(*rect) || !valid_radius(*radius) {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 ops.push(PaintOp::Rect {
                     rect: xform(*rect),
@@ -297,7 +312,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
                 width,
             } => {
                 if !valid_rect(*rect) || !valid_radius(*radius) {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 ops.push(PaintOp::Rect {
                     rect: xform(*rect),
@@ -325,7 +340,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
                     || !offset.x.is_finite()
                     || !offset.y.is_finite()
                 {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 let base = xform(*rect);
                 let base_color = color_to_f(*color);
@@ -363,7 +378,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
                 angle,
             } => {
                 if !valid_rect(*rect) || !angle.is_finite() {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 ops.push(PaintOp::Rect {
                     rect: xform(*rect),
@@ -391,7 +406,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
             }
             RenderCommand::Image { rect, texture } => {
                 if !valid_rect(*rect) {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 ops.push(PaintOp::Image {
                     rect: xform(*rect),
@@ -405,18 +420,22 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
             }
             RenderCommand::Svg { rect, svg } => {
                 if !valid_rect(*rect) {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
-                if let Ok(texture) = crate::codecs::rasterize_svg(svg, scale) {
-                    ops.push(PaintOp::Image {
-                        rect: xform(*rect),
-                        texture,
-                        style: ImageStyle {
-                            fit_mode: ImageFitMode::Stretch,
-                            ..ImageStyle::default()
-                        },
-                        transform: Mat3::identity(),
-                    });
+                match crate::codecs::rasterize_svg(svg, scale) {
+                    Ok(texture) => {
+                        ops.push(PaintOp::Image {
+                            rect: xform(*rect),
+                            texture,
+                            style: ImageStyle {
+                                fit_mode: ImageFitMode::Stretch,
+                                ..ImageStyle::default()
+                            },
+                            transform: Mat3::identity(),
+                        });
+                    }
+                    Err(error) if strict_svg => return Err(RenderError::Svg(error)),
+                    Err(_) => {}
                 }
             }
             RenderCommand::Text {
@@ -430,7 +449,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
                     || !size.is_finite()
                     || *size < 0.0
                 {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 if text.is_empty() || *size <= 0.0 {
                     continue;
@@ -461,7 +480,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
             }
             RenderCommand::Glyph { rect, name, color } => {
                 if !valid_rect(*rect) {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 let r = xform(*rect);
                 if crate::icons::has_icon_glyph(name) {
@@ -502,7 +521,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
             }
             RenderCommand::BlurRegion { rect, radius } => {
                 if !valid_rect(*rect) {
-                    return None;
+                    return Err(RenderError::InvalidDimensions);
                 }
                 ops.push(PaintOp::BlurRegion {
                     rect: xform(*rect),
@@ -511,7 +530,7 @@ pub fn scene_commands_to_paint_scene(scene: &Scene, scale: f32) -> Option<PaintS
             }
         }
     }
-    Some(PaintScene {
+    Ok(PaintScene {
         width: scene.width,
         height: scene.height,
         scale,

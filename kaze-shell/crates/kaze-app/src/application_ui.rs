@@ -1,3 +1,14 @@
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TimerStatusSnapshot {
+    pub state: String,
+    pub remaining_secs: u64,
+    pub total_secs: u64,
+    pub label: String,
+    pub dnd_managed: bool,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UiStatusSnapshot {
     pub bar_visible: bool,
@@ -33,6 +44,10 @@ pub struct UiStatusSnapshot {
     pub effective_font_scale_milli: u32,
     pub last_settings_target: Option<String>,
     pub layout_preset: String,
+    pub display_status: Option<(String, String)>,
+    pub island_activities: BTreeMap<String, String>,
+    pub timer_status: TimerStatusSnapshot,
+    pub clipboard_paused: bool,
 }
 
 pub trait UiSurfaceHost: Send + Sync {
