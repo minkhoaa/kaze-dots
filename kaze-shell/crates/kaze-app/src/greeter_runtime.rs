@@ -96,18 +96,60 @@ fn send_greetd_request(
     serde_json::from_slice(&resp_buf).map_err(|err| format!("greetd invalid response: {err}"))
 }
 
+const MAX_GREETD_ROUNDS: usize = 16;
+
+fn scrub_secret_string(secret: &mut String) {
+    let bytes = unsafe { secret.as_bytes_mut() };
+    for b in bytes.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    secret.clear();
+}
+
+fn ms_until_next_minute(now_ms: u64) -> i32 {
+    let rem = 60_000 - (now_ms % 60_000);
+    rem.clamp(1, 60_000) as i32
+}
+
 pub fn authenticate_greetd(
     socket_path: &Path,
     username: &str,
     password: &str,
     cmd: &[String],
 ) -> Result<(), String> {
+    authenticate_greetd_with_timeout(
+        socket_path,
+        username,
+        password,
+        cmd,
+        std::time::Duration::from_secs(10),
+    )
+}
+
+pub fn authenticate_greetd_with_timeout(
+    socket_path: &Path,
+    username: &str,
+    password: &str,
+    cmd: &[String],
+    timeout: std::time::Duration,
+) -> Result<(), String> {
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|err| format!("greetd socket unavailable: {err}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout.min(std::time::Duration::from_secs(5))));
     let mut response =
         send_greetd_request(&mut stream, &GreetdRequest::CreateSession { username })?;
     let mut password_sent = false;
+    let mut rounds = 0usize;
     loop {
+        if rounds >= MAX_GREETD_ROUNDS {
+            let _ = send_greetd_request(&mut stream, &GreetdRequest::CancelSession);
+            return Err("greetd authentication exceeded round limit".to_owned());
+        }
+        rounds += 1;
         match response {
             GreetdResponse::Success => {
                 let start = send_greetd_request(
@@ -221,6 +263,8 @@ pub fn parse_desktop_session(content: &str) -> Option<SessionEntry> {
     let mut in_entry = false;
     let mut name = None;
     let mut exec = None;
+    let mut hidden = false;
+    let mut no_display = false;
     for raw in content.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -233,7 +277,15 @@ pub fn parse_desktop_session(content: &str) -> Option<SessionEntry> {
         if !in_entry {
             continue;
         }
-        if let Some(val) = line.strip_prefix("Name=") {
+        if let Some(val) = line.strip_prefix("Hidden=") {
+            if val.trim().eq_ignore_ascii_case("true") {
+                hidden = true;
+            }
+        } else if let Some(val) = line.strip_prefix("NoDisplay=") {
+            if val.trim().eq_ignore_ascii_case("true") {
+                no_display = true;
+            }
+        } else if let Some(val) = line.strip_prefix("Name=") {
             if name.is_none() && !val.trim().is_empty() {
                 name = Some(val.trim().to_owned());
             }
@@ -246,6 +298,9 @@ pub fn parse_desktop_session(content: &str) -> Option<SessionEntry> {
                 exec = Some(parts);
             }
         }
+    }
+    if hidden || no_display {
+        return None;
     }
     Some(SessionEntry {
         name: name?,
@@ -665,9 +720,13 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             });
             idx
         });
-        let mut timeout_ms = presenter
-            .next_repeat_timeout()
-            .map_or(15_000, |d| d.as_millis().clamp(1, 15_000) as i32);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let idle_clock_ms = ms_until_next_minute(now_ms);
+        let mut timeout_ms = presenter.next_repeat_timeout().map_or(idle_clock_ms, |d| {
+            d.as_millis().clamp(1, idle_clock_ms as u128) as i32
+        });
         if presenter.dispatch_pending().unwrap_or(0) > 0 {
             timeout_ms = 0;
         }
@@ -773,10 +832,17 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                     if authenticating {
                         continue;
                     }
+                    if modifiers.control && key.eq_ignore_ascii_case("u") {
+                        view.clear();
+                        status_error = None;
+                        dirty = true;
+                        continue;
+                    }
                     match key.as_str() {
-                        "Return" | "KP_Enter" => submit_now = true,
-                        "BackSpace" => {
+                        "Return" | "Enter" | "KP_Enter" => submit_now = true,
+                        "BackSpace" | "Backspace" => {
                             view.pop_password_char();
+                            status_error = None;
                             dirty = true;
                         }
                         "Escape" => {
@@ -792,11 +858,11 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                             }
                             dirty = true;
                         }
-                        "Up" => {
+                        "Up" | "ArrowUp" => {
                             view.cycle_user(-1);
                             dirty = true;
                         }
-                        "Down" => {
+                        "Down" | "ArrowDown" => {
                             view.cycle_user(1);
                             dirty = true;
                         }
@@ -844,7 +910,10 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         }
 
         if submit_now && !authenticating {
-            if let Some(GreeterAction::Login { user, password, .. }) = view.submit() {
+            if let Some(GreeterAction::Login {
+                user, mut password, ..
+            }) = view.submit()
+            {
                 let cmd = sessions
                     .get(view.selected_session_index())
                     .map(|s| s.command.clone())
@@ -859,6 +928,7 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                         let wake_fd = auth_wake_w.as_ref().map(AsRawFd::as_raw_fd);
                         std::thread::spawn(move || {
                             let res = authenticate_greetd(&sock_path, &user, &password, &cmd);
+                            scrub_secret_string(&mut password);
                             let _ = tx.send(res);
                             if let Some(fd) = wake_fd {
                                 let byte = [1u8];
@@ -867,6 +937,7 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                         });
                     }
                     _ => {
+                        scrub_secret_string(&mut password);
                         status_error = Some("GREETD_SOCK is not set".to_owned());
                         authenticating = false;
                         dirty = true;
@@ -887,11 +958,14 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        authenticate_greetd, load_greeter_cache, parse_desktop_session, parse_passwd_users,
+        authenticate_greetd, authenticate_greetd_with_timeout, load_greeter_cache,
+        ms_until_next_minute, parse_desktop_session, parse_passwd_users, scrub_secret_string,
+        MAX_GREETD_ROUNDS,
     };
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
     use std::thread;
+    use std::time::{Duration, Instant};
 
     fn read_msg(stream: &mut std::os::unix::net::UnixStream) -> serde_json::Value {
         let mut len = [0u8; 4];
@@ -972,5 +1046,84 @@ mod tests {
         assert_eq!(cache.theme_mode.as_deref(), Some("dark"));
         assert_eq!(cache.theme_builtin.as_deref(), Some("Kanagawa"));
         assert_eq!(cache.wallpaper_path.as_deref(), Some("/tmp/w.jpg"));
+
+        assert!(parse_desktop_session(
+            "[Desktop Entry]\nName=HiddenDE\nExec=hidden-wm\nHidden=true\n"
+        )
+        .is_none());
+        assert!(parse_desktop_session(
+            "[Desktop Entry]\nName=NoDisplayDE\nExec=nodisplay-wm\nNoDisplay=TRUE\n"
+        )
+        .is_none());
+
+        assert_eq!(ms_until_next_minute(0), 60_000);
+        assert_eq!(ms_until_next_minute(15_250), 44_750);
+        assert_eq!(ms_until_next_minute(59_999), 1);
+
+        let mut secret = "super-secret".to_owned();
+        scrub_secret_string(&mut secret);
+        assert!(secret.is_empty());
+    }
+
+    #[test]
+    fn greetd_ipc_times_out_on_hung_server_and_caps_infinite_auth_rounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let hang_sock = dir.path().join("hang.sock");
+        let hang_listener = UnixListener::bind(&hang_sock).expect("bind hang sock");
+        let hang_server = thread::spawn(move || {
+            let (mut conn, _) = hang_listener.accept().expect("accept hang");
+            let _ = read_msg(&mut conn);
+            thread::sleep(Duration::from_millis(400));
+        });
+        let started = Instant::now();
+        let hang_res = authenticate_greetd_with_timeout(
+            &hang_sock,
+            "bench",
+            "pw",
+            &["start-hyprland".to_owned()],
+            Duration::from_millis(120),
+        );
+        assert!(hang_res.is_err());
+        assert!(started.elapsed() < Duration::from_millis(1000));
+        hang_server.join().expect("hang server join");
+
+        let loop_sock = dir.path().join("loop.sock");
+        let loop_listener = UnixListener::bind(&loop_sock).expect("bind loop sock");
+        let loop_server = thread::spawn(move || {
+            let (mut conn, _) = loop_listener.accept().expect("accept loop");
+            let req1 = read_msg(&mut conn);
+            assert_eq!(req1["type"], "create_session");
+            let mut saw_cancel = false;
+            for _ in 0..=MAX_GREETD_ROUNDS + 2 {
+                write_msg(
+                    &mut conn,
+                    &serde_json::json!({
+                        "type": "auth_message",
+                        "auth_message_type": "info",
+                        "auth_message": "loop"
+                    }),
+                );
+                let next_req = read_msg(&mut conn);
+                if next_req["type"] == "cancel_session" {
+                    saw_cancel = true;
+                    write_msg(&mut conn, &serde_json::json!({ "type": "success" }));
+                    break;
+                }
+                assert_eq!(next_req["type"], "post_auth_message_response");
+            }
+            assert!(saw_cancel, "expected CancelSession after round limit");
+        });
+        let loop_res = authenticate_greetd_with_timeout(
+            &loop_sock,
+            "bench",
+            "pw",
+            &["start-hyprland".to_owned()],
+            Duration::from_secs(2),
+        );
+        assert!(loop_res
+            .err()
+            .is_some_and(|e| e.contains("exceeded round limit")));
+        loop_server.join().expect("loop server join");
     }
 }
