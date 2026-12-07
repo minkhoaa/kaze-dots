@@ -2198,10 +2198,16 @@ impl ShellGuiState {
                     let byte_at = name_input.cursor().min(val.len());
                     val[..byte_at].chars().count()
                 };
+                let port_fwd_refs: Vec<Vec<&str>> = self
+                    .vm_hub_items
+                    .iter()
+                    .map(|v| v.port_forwards.iter().map(String::as_str).collect())
+                    .collect();
                 let items: Vec<extras::VmHubItem<'_>> = self
                     .vm_hub_items
                     .iter()
-                    .map(|v| extras::VmHubItem {
+                    .zip(port_fwd_refs.iter())
+                    .map(|(v, fwds)| extras::VmHubItem {
                         name: v.name.as_str(),
                         distro: v.distro.as_str(),
                         state: v.state.as_str(),
@@ -2210,6 +2216,17 @@ impl ShellGuiState {
                         mem_mb: v.mem_mb,
                         disk: v.disk_size.as_str(),
                         firmware: v.firmware.as_str(),
+                        port_forwards: fwds.as_slice(),
+                        share_dir: v.share_dir.as_deref(),
+                    })
+                    .collect();
+                let snap_items: Vec<extras::VmHubSnapshotItem<'_>> = self
+                    .vm_hub_snaps
+                    .iter()
+                    .map(|s| extras::VmHubSnapshotItem {
+                        tag: s.tag.as_str(),
+                        date: s.date.as_str(),
+                        vm_size: s.vm_size.as_str(),
                     })
                     .collect();
                 let vm_interaction = extras::Interaction {
@@ -2232,6 +2249,10 @@ impl ShellGuiState {
                         items: &items,
                         distros: extras::DEFAULT_VM_DISTROS,
                         armed_delete: self.vm_hub_armed_delete.as_deref(),
+                        expanded_snapshots_vm: self.vm_hub_snaps_vm.as_deref(),
+                        snapshots_loading: self.vm_hub_snaps_loading,
+                        snapshots: &snap_items,
+                        armed_snapshot_delete: self.vm_hub_armed_snap_delete.as_deref(),
                         selected_preset: self.vm_hub_preset,
                         name_query: name_input.value(),
                         name_input: Some(&name_input),

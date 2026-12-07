@@ -418,6 +418,18 @@ enum CaptureJobResult {
         kvm_ready: bool,
         items: Vec<crate::live_features::VmLauncherEntry>,
     },
+    VmSnapshotsLoaded {
+        generation: u64,
+        vm_name: String,
+        result: Result<Vec<crate::live_features::VmSnapshotEntry>, String>,
+    },
+    VmSnapshotOpDone {
+        generation: u64,
+        vm_name: String,
+        action: String,
+        tag: String,
+        result: Result<Vec<crate::live_features::VmSnapshotEntry>, String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1127,6 +1139,11 @@ pub struct ShellGuiState {
     vm_hub_cli_available: bool,
     vm_hub_status: String,
     vm_hub_armed_delete: Option<String>,
+    vm_hub_snaps_vm: Option<String>,
+    vm_hub_snaps_loading: bool,
+    vm_hub_snaps: Vec<crate::live_features::VmSnapshotEntry>,
+    vm_hub_snaps_gen: u64,
+    vm_hub_armed_snap_delete: Option<String>,
     vm_hub_preset: extras::VmSizePreset,
     vm_hub_name_input: TextInput,
     vm_hub_scroll: f32,
@@ -1659,6 +1676,11 @@ impl ShellGuiState {
             vm_hub_cli_available: false,
             vm_hub_status: String::new(),
             vm_hub_armed_delete: None,
+            vm_hub_snaps_vm: None,
+            vm_hub_snaps_loading: false,
+            vm_hub_snaps: Vec::new(),
+            vm_hub_snaps_gen: 0,
+            vm_hub_armed_snap_delete: None,
             vm_hub_preset: extras::VmSizePreset::Balanced,
             vm_hub_name_input: TextInput::new(""),
             vm_hub_scroll: 0.0,
@@ -2998,6 +3020,16 @@ impl ShellGuiState {
         self.vm_running_count = running_names.len() as u32;
         self.vm_status_detail = running_names.join(",");
         self.vm_hub_items = items;
+        if self.vm_hub_snaps_vm.as_deref().is_some_and(|name| {
+            !self
+                .vm_hub_items
+                .iter()
+                .any(|v| v.name == name && v.state != "running")
+        }) {
+            self.reset_vm_hub_snapshots();
+        }
+        let max = self.vm_hub_max_scroll();
+        self.vm_hub_scroll = self.vm_hub_scroll.clamp(0.0, max);
         if self.vm_hub_status == "Refreshing..." {
             self.vm_hub_status.clear();
         }
@@ -3121,6 +3153,65 @@ impl ShellGuiState {
                 }
                 self.apply_vm_hub_snapshot(cli_available, kvm_ready, items);
             }
+            CaptureJobResult::VmSnapshotsLoaded {
+                generation,
+                vm_name,
+                result,
+            } => {
+                if generation != self.vm_hub_snaps_gen
+                    || self.vm_hub_snaps_vm.as_deref() != Some(vm_name.as_str())
+                {
+                    return;
+                }
+                self.vm_hub_snaps_loading = false;
+                match result {
+                    Ok(snaps) => {
+                        self.vm_hub_snaps = snaps;
+                        if self.vm_hub_status.starts_with("Loading snapshots") {
+                            self.vm_hub_status.clear();
+                        }
+                    }
+                    Err(err) => {
+                        self.vm_hub_snaps.clear();
+                        self.vm_hub_status = err;
+                    }
+                }
+                let max = self.vm_hub_max_scroll();
+                self.vm_hub_scroll = self.vm_hub_scroll.clamp(0.0, max);
+                self.mark_panel_dirty();
+            }
+            CaptureJobResult::VmSnapshotOpDone {
+                generation,
+                vm_name,
+                action,
+                tag,
+                result,
+            } => {
+                if generation != self.vm_hub_snaps_gen
+                    || self.vm_hub_snaps_vm.as_deref() != Some(vm_name.as_str())
+                {
+                    return;
+                }
+                self.vm_hub_snaps_loading = false;
+                self.vm_hub_armed_snap_delete = None;
+                match result {
+                    Ok(snaps) => {
+                        self.vm_hub_snaps = snaps;
+                        self.vm_hub_status = match action.as_str() {
+                            "save" => format!("Saved snapshot {tag}"),
+                            "restore" => format!("Restored snapshot {tag}"),
+                            "rm" => format!("Deleted snapshot {tag}"),
+                            _ => format!("Snapshot {tag} updated"),
+                        };
+                    }
+                    Err(err) => {
+                        self.vm_hub_status = err;
+                    }
+                }
+                let max = self.vm_hub_max_scroll();
+                self.vm_hub_scroll = self.vm_hub_scroll.clamp(0.0, max);
+                self.mark_panel_dirty();
+            }
         }
     }
 
@@ -3178,6 +3269,77 @@ impl ShellGuiState {
             });
     }
 
+    fn reset_vm_hub_snapshots(&mut self) {
+        self.vm_hub_snaps_gen = self.vm_hub_snaps_gen.wrapping_add(1);
+        self.vm_hub_snaps_vm = None;
+        self.vm_hub_snaps_loading = false;
+        self.vm_hub_snaps.clear();
+        self.vm_hub_armed_snap_delete = None;
+    }
+
+    fn spawn_vm_snapshots_load(&mut self, vm_name: String) {
+        self.vm_hub_snaps_gen = self.vm_hub_snaps_gen.wrapping_add(1);
+        let generation = self.vm_hub_snaps_gen;
+        self.vm_hub_snaps_vm = Some(vm_name.clone());
+        self.vm_hub_snaps_loading = true;
+        self.vm_hub_snaps.clear();
+        self.vm_hub_armed_snap_delete = None;
+        self.vm_hub_status = format!("Loading snapshots for {vm_name}...");
+        if cfg!(test) {
+            return;
+        }
+        let tx = self.capture_job_tx.clone();
+        let wakeup = self.wallpaper_scan_wakeup.clone();
+        let _ = std::thread::Builder::new()
+            .name("kaze-vm-snaps".to_owned())
+            .spawn(move || {
+                let result = crate::live_features::query_kaze_vm_snapshots(&vm_name);
+                let _ = tx.send(CaptureJobResult::VmSnapshotsLoaded {
+                    generation,
+                    vm_name,
+                    result,
+                });
+                if let Some(cb) = wakeup {
+                    cb();
+                }
+            });
+    }
+
+    fn spawn_vm_snapshot_op(&mut self, action: &'static str, vm_name: String, tag: String) {
+        self.vm_hub_snaps_gen = self.vm_hub_snaps_gen.wrapping_add(1);
+        let generation = self.vm_hub_snaps_gen;
+        self.vm_hub_snaps_vm = Some(vm_name.clone());
+        self.vm_hub_snaps_loading = true;
+        self.vm_hub_armed_snap_delete = None;
+        self.vm_hub_status = match action {
+            "save" => format!("Saving snapshot {tag}..."),
+            "restore" => format!("Restoring snapshot {tag}..."),
+            "rm" => format!("Deleting snapshot {tag}..."),
+            _ => format!("Updating snapshot {tag}..."),
+        };
+        if cfg!(test) {
+            return;
+        }
+        let tx = self.capture_job_tx.clone();
+        let wakeup = self.wallpaper_scan_wakeup.clone();
+        let _ = std::thread::Builder::new()
+            .name("kaze-vm-snap-op".to_owned())
+            .spawn(move || {
+                let result = crate::live_features::run_kaze_vm_snapshot_op(action, &vm_name, &tag)
+                    .and_then(|()| crate::live_features::query_kaze_vm_snapshots(&vm_name));
+                let _ = tx.send(CaptureJobResult::VmSnapshotOpDone {
+                    generation,
+                    vm_name,
+                    action: action.to_owned(),
+                    tag,
+                    result,
+                });
+                if let Some(cb) = wakeup {
+                    cb();
+                }
+            });
+    }
+
     fn vm_hub_max_scroll(&self) -> f32 {
         let scale = self.settings.config.accessibility.ui_scale.max(1.0);
         let px = |n: f32| n * scale;
@@ -3192,10 +3354,14 @@ impl ShellGuiState {
         match self.vm_hub_tab {
             extras::VmHubTab::Instances => {
                 let body_h = (body_bottom - body_top).max(1.0);
-                let card_h = px(78.0);
-                let row_gap = px(10.0);
-                let count = self.vm_hub_items.len();
-                let extent = count as f32 * card_h + count.saturating_sub(1) as f32 * row_gap;
+                let expanded = self.vm_hub_snaps_vm.as_deref().and_then(|vm_name| {
+                    self.vm_hub_items
+                        .iter()
+                        .any(|item| item.state != "running" && item.name == vm_name)
+                        .then_some((self.vm_hub_snaps_loading, self.vm_hub_snaps.len()))
+                });
+                let extent =
+                    extras::vm_hub_instances_extent(self.vm_hub_items.len(), expanded, scale);
                 (extent - body_h).max(0.0)
             }
             extras::VmHubTab::Create => {
@@ -4486,6 +4652,7 @@ impl ShellGuiState {
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "vm")
         {
             self.vm_hub_load_gen = self.vm_hub_load_gen.wrapping_add(1);
+            self.reset_vm_hub_snapshots();
             self.vm_hub_scroll = 0.0;
             self.vm_hub_status.clear();
             self.vm_hub_armed_delete = None;
@@ -8425,6 +8592,16 @@ fn is_valid_vm_name(name: &str) -> bool {
     bytes[1..]
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn is_valid_snapshot_name(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || bytes[0] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b'-'))
 }
 
 fn is_supported_vm_distro(distro: &str) -> bool {

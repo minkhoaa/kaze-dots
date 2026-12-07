@@ -84,6 +84,15 @@ pub struct VmHubItem<'a> {
     pub mem_mb: u32,
     pub disk: &'a str,
     pub firmware: &'a str,
+    pub port_forwards: &'a [&'a str],
+    pub share_dir: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VmHubSnapshotItem<'a> {
+    pub tag: &'a str,
+    pub date: &'a str,
+    pub vm_size: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -136,6 +145,10 @@ pub struct VmHubState<'a> {
     pub items: &'a [VmHubItem<'a>],
     pub distros: &'a [VmHubDistro<'a>],
     pub armed_delete: Option<&'a str>,
+    pub expanded_snapshots_vm: Option<&'a str>,
+    pub snapshots_loading: bool,
+    pub snapshots: &'a [VmHubSnapshotItem<'a>],
+    pub armed_snapshot_delete: Option<&'a str>,
     pub selected_preset: VmSizePreset,
     pub name_query: &'a str,
     pub name_input: Option<&'a TextInput>,
@@ -145,6 +158,37 @@ pub struct VmHubState<'a> {
     pub tab_offset_x: f32,
     pub tab_fade: f32,
     pub interaction: Interaction<'a>,
+}
+
+pub fn vm_hub_drawer_height(loading: bool, snap_count: usize, scale: f32) -> f32 {
+    let px = |n: f32| n * scale.max(1.0);
+    let pad = px(10.0);
+    let header_h = px(32.0);
+    let inner_gap = px(6.0);
+    let body_h = if loading || snap_count == 0 {
+        px(28.0)
+    } else {
+        let row_h = px(34.0);
+        let row_gap = px(4.0);
+        snap_count as f32 * row_h + snap_count.saturating_sub(1) as f32 * row_gap
+    };
+    pad * 2.0 + header_h + inner_gap + body_h
+}
+
+pub fn vm_hub_instances_extent(
+    item_count: usize,
+    expanded_drawer: Option<(bool, usize)>,
+    scale: f32,
+) -> f32 {
+    let px = |n: f32| n * scale.max(1.0);
+    let card_h = px(78.0);
+    let row_gap = px(10.0);
+    let base = item_count as f32 * card_h + item_count.saturating_sub(1) as f32 * row_gap;
+    if let Some((loading, count)) = expanded_drawer {
+        base + px(6.0) + vm_hub_drawer_height(loading, count, scale)
+    } else {
+        base
+    }
 }
 
 pub fn render_vm_hub_parity(
@@ -346,9 +390,26 @@ pub fn render_vm_hub_parity(
                     } else {
                         let card_h = px(78.0);
                         let row_gap = px(10.0);
+                        let drawer_gap = px(6.0);
                         let list_w = (body.width - gutter).max(1.0);
-                        let extent = state.items.len() as f32 * card_h
-                            + state.items.len().saturating_sub(1) as f32 * row_gap;
+                        let has_expanded = state.items.iter().any(|it| {
+                            it.state != "running" && state.expanded_snapshots_vm == Some(it.name)
+                        });
+                        let drawer_h = if has_expanded {
+                            vm_hub_drawer_height(
+                                state.snapshots_loading,
+                                state.snapshots.len(),
+                                style.ui_scale,
+                            )
+                        } else {
+                            0.0
+                        };
+                        let extent = vm_hub_instances_extent(
+                            state.items.len(),
+                            has_expanded
+                                .then_some((state.snapshots_loading, state.snapshots.len())),
+                            style.ui_scale,
+                        );
                         draw.scroll(
                             canvas,
                             "vm-hub-scrollbar",
@@ -356,222 +417,454 @@ pub fn render_vm_hub_parity(
                             extent,
                             state.scroll_offset,
                             |canvas, offset| {
-                                for (idx, item) in state.items.iter().enumerate() {
-                                    let cy = body.y + idx as f32 * (card_h + row_gap) - offset;
-                                    if cy + card_h < body.y || cy > bottom(body) {
-                                        continue;
-                                    }
-                                    let card = rect(body.x, cy, list_w, card_h);
+                                let mut cursor_y = body.y - offset;
+                                for item in state.items {
+                                    let cy = cursor_y;
                                     let running = item.state == "running";
-                                    let border = if running {
-                                        Some((canvas.color(ColorRole::Primary), px(1.5)))
-                                    } else if style.runtime.card_borders {
-                                        Some((canvas.color(ColorRole::OutlineVariant), px(1.0)))
-                                    } else {
-                                        None
-                                    };
-                                    color_frame(
-                                        canvas,
-                                        card,
-                                        Style::RADIUS_LG,
-                                        if running {
-                                            ColorRole::SurfaceContainerHigh
+                                    let expanded = !running
+                                        && state.expanded_snapshots_vm == Some(item.name);
+                                    cursor_y += card_h + row_gap;
+                                    if expanded {
+                                        cursor_y += drawer_gap + drawer_h;
+                                    }
+                                    if cy + card_h >= body.y && cy <= bottom(body) {
+                                        let card = rect(body.x, cy, list_w, card_h);
+                                        let border = if running {
+                                            Some((canvas.color(ColorRole::Primary), px(1.5)))
+                                        } else if style.runtime.card_borders {
+                                            Some((canvas.color(ColorRole::OutlineVariant), px(1.0)))
                                         } else {
-                                            ColorRole::SurfaceContainer
-                                        },
-                                        style.card_opacity,
-                                        border,
-                                    );
-                                    let ci = inset(card, px(12.0), px(10.0));
-                                    let btn_h = px(Style::CONTROL_HEIGHT_SM);
-                                    let btn_gap = px(6.0);
-                                    let mut act_x = right(ci);
-                                    if running {
-                                        let stop_w = px(82.0);
-                                        let ssh_w = px(82.0);
-                                        act_x -= stop_w;
-                                        draw.button(
+                                            None
+                                        };
+                                        color_frame(
                                             canvas,
-                                            Button {
-                                                leading: Some("player-stop"),
-                                                glyph_size: Some(px(14.0)),
-                                                font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                                padding_x: Some(px(Style::SPACE_SM)),
-                                                ..Button::new(
-                                                    &format!("vm-stop:{}", item.name),
-                                                    "Stop",
-                                                    ButtonVariant::Danger,
-                                                )
+                                            card,
+                                            Style::RADIUS_LG,
+                                            if running {
+                                                ColorRole::SurfaceContainerHigh
+                                            } else {
+                                                ColorRole::SurfaceContainer
                                             },
-                                            rect(
-                                                act_x,
-                                                ci.y + (ci.height - btn_h) * 0.5,
-                                                stop_w,
-                                                btn_h,
-                                            ),
+                                            style.card_opacity,
+                                            border,
                                         );
-                                        act_x -= btn_gap + ssh_w;
-                                        draw.button(
+                                        let ci = inset(card, px(12.0), px(10.0));
+                                        let btn_h = px(Style::CONTROL_HEIGHT_SM);
+                                        let btn_gap = px(6.0);
+                                        let mut act_x = right(ci);
+                                        if running {
+                                            let stop_w = px(82.0);
+                                            let ssh_w = px(82.0);
+                                            act_x -= stop_w;
+                                            draw.button(
+                                                canvas,
+                                                Button {
+                                                    leading: Some("player-stop"),
+                                                    glyph_size: Some(px(14.0)),
+                                                    font_size: Some(px(Style::FONT_SIZE_CAPTION)),
+                                                    padding_x: Some(px(Style::SPACE_SM)),
+                                                    ..Button::new(
+                                                        &format!("vm-stop:{}", item.name),
+                                                        "Stop",
+                                                        ButtonVariant::Danger,
+                                                    )
+                                                },
+                                                rect(
+                                                    act_x,
+                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    stop_w,
+                                                    btn_h,
+                                                ),
+                                            );
+                                            act_x -= btn_gap + ssh_w;
+                                            draw.button(
+                                                canvas,
+                                                Button {
+                                                    leading: Some("terminal"),
+                                                    glyph_size: Some(px(14.0)),
+                                                    font_size: Some(px(Style::FONT_SIZE_CAPTION)),
+                                                    padding_x: Some(px(Style::SPACE_SM)),
+                                                    ..Button::new(
+                                                        &format!("vm-ssh:{}", item.name),
+                                                        "SSH",
+                                                        ButtonVariant::Primary,
+                                                    )
+                                                },
+                                                rect(
+                                                    act_x,
+                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    ssh_w,
+                                                    btn_h,
+                                                ),
+                                            );
+                                        } else {
+                                            let armed = state.armed_delete == Some(item.name);
+                                            let rm_w = px(86.0);
+                                            let snaps_w = px(74.0);
+                                            let ssh_w = px(70.0);
+                                            let start_w = px(76.0);
+                                            act_x -= rm_w;
+                                            draw.button(
+                                                canvas,
+                                                Button {
+                                                    leading: Some("trash"),
+                                                    glyph_size: Some(px(14.0)),
+                                                    font_size: Some(px(Style::FONT_SIZE_CAPTION)),
+                                                    padding_x: Some(px(Style::SPACE_XS)),
+                                                    ..Button::new(
+                                                        &format!("vm-rm:{}", item.name),
+                                                        if armed { "Confirm?" } else { "Delete" },
+                                                        if armed {
+                                                            ButtonVariant::Danger
+                                                        } else {
+                                                            ButtonVariant::Ghost
+                                                        },
+                                                    )
+                                                },
+                                                rect(
+                                                    act_x,
+                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    rm_w,
+                                                    btn_h,
+                                                ),
+                                            );
+                                            act_x -= btn_gap + snaps_w;
+                                            draw.button(
+                                                canvas,
+                                                Button {
+                                                    leading: Some("history"),
+                                                    glyph_size: Some(px(14.0)),
+                                                    font_size: Some(px(Style::FONT_SIZE_CAPTION)),
+                                                    padding_x: Some(px(Style::SPACE_XS)),
+                                                    ..Button::new(
+                                                        &format!("vm-snaps:{}", item.name),
+                                                        "Snaps",
+                                                        if expanded {
+                                                            ButtonVariant::TabActive
+                                                        } else {
+                                                            ButtonVariant::Tonal
+                                                        },
+                                                    )
+                                                },
+                                                rect(
+                                                    act_x,
+                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    snaps_w,
+                                                    btn_h,
+                                                ),
+                                            );
+                                            act_x -= btn_gap + ssh_w;
+                                            draw.button(
+                                                canvas,
+                                                Button {
+                                                    leading: Some("terminal"),
+                                                    glyph_size: Some(px(14.0)),
+                                                    font_size: Some(px(Style::FONT_SIZE_CAPTION)),
+                                                    padding_x: Some(px(Style::SPACE_XS)),
+                                                    ..Button::new(
+                                                        &format!("vm-ssh:{}", item.name),
+                                                        "SSH",
+                                                        ButtonVariant::Primary,
+                                                    )
+                                                },
+                                                rect(
+                                                    act_x,
+                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    ssh_w,
+                                                    btn_h,
+                                                ),
+                                            );
+                                            act_x -= btn_gap + start_w;
+                                            draw.button(
+                                                canvas,
+                                                Button {
+                                                    leading: Some("play"),
+                                                    glyph_size: Some(px(14.0)),
+                                                    font_size: Some(px(Style::FONT_SIZE_CAPTION)),
+                                                    padding_x: Some(px(Style::SPACE_XS)),
+                                                    ..Button::new(
+                                                        &format!("vm-start:{}", item.name),
+                                                        "Start",
+                                                        ButtonVariant::Tonal,
+                                                    )
+                                                },
+                                                rect(
+                                                    act_x,
+                                                    ci.y + (ci.height - btn_h) * 0.5,
+                                                    start_w,
+                                                    btn_h,
+                                                ),
+                                            );
+                                        }
+
+                                        let text_w = (act_x - ci.x - gap).max(1.0);
+                                        let head_h = px(26.0);
+                                        let pill_w = px(68.0);
+                                        let name_w = (text_w - pill_w - gap).max(1.0);
+                                        draw.label(
                                             canvas,
-                                            Button {
-                                                leading: Some("terminal"),
-                                                glyph_size: Some(px(14.0)),
-                                                font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                                padding_x: Some(px(Style::SPACE_SM)),
-                                                ..Button::new(
-                                                    &format!("vm-ssh:{}", item.name),
-                                                    "SSH",
-                                                    ButtonVariant::Primary,
-                                                )
+                                            item.name,
+                                            Style::FONT_SIZE_BODY,
+                                            700,
+                                            if running {
+                                                ColorRole::Primary
+                                            } else {
+                                                ColorRole::OnSurface
                                             },
-                                            rect(
-                                                act_x,
-                                                ci.y + (ci.height - btn_h) * 0.5,
-                                                ssh_w,
-                                                btn_h,
-                                            ),
+                                        )
+                                        .draw(canvas, rect(ci.x, ci.y, name_w, head_h));
+                                        let pill = rect(
+                                            ci.x + text_w - pill_w,
+                                            ci.y + px(1.0),
+                                            pill_w,
+                                            head_h - px(2.0),
                                         );
-                                    } else {
-                                        let armed = state.armed_delete == Some(item.name);
-                                        let rm_w = px(92.0);
-                                        let ssh_w = px(78.0);
-                                        let start_w = px(82.0);
-                                        act_x -= rm_w;
-                                        draw.button(
-                                            canvas,
-                                            Button {
-                                                leading: Some("trash"),
-                                                glyph_size: Some(px(14.0)),
-                                                font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                                padding_x: Some(px(Style::SPACE_SM)),
-                                                ..Button::new(
-                                                    &format!("vm-rm:{}", item.name),
-                                                    if armed { "Confirm?" } else { "Delete" },
-                                                    if armed {
-                                                        ButtonVariant::Danger
-                                                    } else {
-                                                        ButtonVariant::Ghost
-                                                    },
-                                                )
-                                            },
-                                            rect(
-                                                act_x,
-                                                ci.y + (ci.height - btn_h) * 0.5,
-                                                rm_w,
-                                                btn_h,
-                                            ),
+                                        canvas.rect(
+                                            pill,
+                                            canvas.theme.radius(Style::RADIUS_MD),
+                                            canvas.color(if running {
+                                                ColorRole::Primary
+                                            } else {
+                                                ColorRole::SurfaceContainerHigh
+                                            }),
                                         );
-                                        act_x -= btn_gap + ssh_w;
-                                        draw.button(
+                                        centered(draw.label(
                                             canvas,
-                                            Button {
-                                                leading: Some("terminal"),
-                                                glyph_size: Some(px(14.0)),
-                                                font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                                padding_x: Some(px(Style::SPACE_SM)),
-                                                ..Button::new(
-                                                    &format!("vm-ssh:{}", item.name),
-                                                    "SSH",
-                                                    ButtonVariant::Primary,
-                                                )
+                                            if running { "Running" } else { "Stopped" },
+                                            Style::FONT_SIZE_MINI,
+                                            700,
+                                            if running {
+                                                ColorRole::OnPrimary
+                                            } else {
+                                                ColorRole::OnSurfaceVariant
                                             },
-                                            rect(
-                                                act_x,
-                                                ci.y + (ci.height - btn_h) * 0.5,
-                                                ssh_w,
-                                                btn_h,
-                                            ),
+                                        ))
+                                        .draw(canvas, pill);
+
+                                        let ssh_part = item
+                                            .ssh_port
+                                            .map_or_else(String::new, |p| format!("  |  ssh :{p}"));
+                                        let fwd_part = if item.port_forwards.is_empty() {
+                                            String::new()
+                                        } else {
+                                            let shown: Vec<&str> = item
+                                                .port_forwards
+                                                .iter()
+                                                .take(2)
+                                                .copied()
+                                                .collect();
+                                            let extra = item.port_forwards.len().saturating_sub(2);
+                                            if extra > 0 {
+                                                format!(
+                                                    "  |  fwd {} +{extra}",
+                                                    shown.join(", ")
+                                                )
+                                            } else {
+                                                format!("  |  fwd {}", shown.join(", "))
+                                            }
+                                        };
+                                        let share_part = if item.share_dir.is_some() {
+                                            "  |  9p"
+                                        } else {
+                                            ""
+                                        };
+                                        let spec = format!(
+                                            "{}  |  {} vCPU  |  {} MiB  |  {}  |  {}{}{}{}",
+                                            item.distro,
+                                            item.cpus,
+                                            item.mem_mb,
+                                            item.disk,
+                                            item.firmware,
+                                            ssh_part,
+                                            fwd_part,
+                                            share_part
                                         );
-                                        act_x -= btn_gap + start_w;
-                                        draw.button(
+                                        draw.label(
                                             canvas,
-                                            Button {
-                                                leading: Some("play"),
-                                                glyph_size: Some(px(14.0)),
-                                                font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                                padding_x: Some(px(Style::SPACE_SM)),
-                                                ..Button::new(
-                                                    &format!("vm-start:{}", item.name),
-                                                    "Start",
-                                                    ButtonVariant::Tonal,
-                                                )
-                                            },
-                                            rect(
-                                                act_x,
-                                                ci.y + (ci.height - btn_h) * 0.5,
-                                                start_w,
-                                                btn_h,
-                                            ),
+                                            &spec,
+                                            Style::FONT_SIZE_MINI,
+                                            500,
+                                            ColorRole::OnSurfaceVariant,
+                                        )
+                                        .draw(
+                                            canvas,
+                                            rect(ci.x, ci.y + head_h + px(6.0), text_w, px(20.0)),
                                         );
                                     }
 
-                                    let text_w = (act_x - ci.x - gap).max(1.0);
-                                    let head_h = px(26.0);
-                                    let pill_w = px(72.0);
-                                    let name_w = (text_w - pill_w - gap).max(1.0);
-                                    draw.label(
-                                        canvas,
-                                        item.name,
-                                        Style::FONT_SIZE_BODY,
-                                        700,
-                                        if running {
-                                            ColorRole::Primary
-                                        } else {
-                                            ColorRole::OnSurface
-                                        },
-                                    )
-                                    .draw(canvas, rect(ci.x, ci.y, name_w, head_h));
-                                    let pill = rect(
-                                        ci.x + text_w - pill_w,
-                                        ci.y + px(1.0),
-                                        pill_w,
-                                        head_h - px(2.0),
-                                    );
-                                    canvas.rect(
-                                        pill,
-                                        canvas.theme.radius(Style::RADIUS_MD),
-                                        canvas.color(if running {
-                                            ColorRole::Primary
-                                        } else {
-                                            ColorRole::SurfaceContainerHigh
-                                        }),
-                                    );
-                                    centered(draw.label(
-                                        canvas,
-                                        if running { "Running" } else { "Stopped" },
-                                        Style::FONT_SIZE_MINI,
-                                        700,
-                                        if running {
-                                            ColorRole::OnPrimary
-                                        } else {
-                                            ColorRole::OnSurfaceVariant
-                                        },
-                                    ))
-                                    .draw(canvas, pill);
-
-                                    let ssh_part = item
-                                        .ssh_port
-                                        .map_or_else(String::new, |p| format!("  |  ssh :{p}"));
-                                    let spec = format!(
-                                        "{}  |  {} vCPU  |  {} MiB  |  {}  |  {}{}",
-                                        item.distro,
-                                        item.cpus,
-                                        item.mem_mb,
-                                        item.disk,
-                                        item.firmware,
-                                        ssh_part
-                                    );
-                                    draw.label(
-                                        canvas,
-                                        &spec,
-                                        Style::FONT_SIZE_MINI,
-                                        500,
-                                        ColorRole::OnSurfaceVariant,
-                                    )
-                                    .draw(
-                                        canvas,
-                                        rect(ci.x, ci.y + head_h + px(6.0), text_w, px(20.0)),
-                                    );
+                                    if expanded {
+                                        let dy = cy + card_h + drawer_gap;
+                                        if dy + drawer_h >= body.y && dy <= bottom(body) {
+                                            let drect = rect(body.x, dy, list_w, drawer_h);
+                                            color_frame(
+                                                canvas,
+                                                drect,
+                                                Style::RADIUS_MD,
+                                                ColorRole::SurfaceContainerHigh,
+                                                style.card_opacity,
+                                                Some((
+                                                    canvas.color(ColorRole::OutlineVariant),
+                                                    px(1.0),
+                                                )),
+                                            );
+                                            let di = inset(drect, px(12.0), px(10.0));
+                                            let hdr_h = px(32.0);
+                                            let hide_w = px(62.0);
+                                            let save_w = px(82.0);
+                                            let btn_gap = px(6.0);
+                                            let hide_x = right(di) - hide_w;
+                                            let save_x = hide_x - btn_gap - save_w;
+                                            draw.button(
+                                                canvas,
+                                                Button {
+                                                    font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                                    ..Button::new(
+                                                        "vm-snaps-close",
+                                                        "Hide",
+                                                        ButtonVariant::Ghost,
+                                                    )
+                                                },
+                                                rect(hide_x, di.y, hide_w, hdr_h),
+                                            );
+                                            draw.button(
+                                                canvas,
+                                                Button {
+                                                    leading: Some("plus"),
+                                                    glyph_size: Some(px(13.0)),
+                                                    font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                                    ..Button::new(
+                                                        &format!("vm-snap-save:{}", item.name),
+                                                        "Save",
+                                                        ButtonVariant::Primary,
+                                                    )
+                                                },
+                                                rect(save_x, di.y, save_w, hdr_h),
+                                            );
+                                            draw.label(
+                                                canvas,
+                                                "Offline Snapshots",
+                                                Style::FONT_SIZE_CAPTION,
+                                                700,
+                                                ColorRole::Primary,
+                                            )
+                                            .draw(
+                                                canvas,
+                                                rect(
+                                                    di.x,
+                                                    di.y,
+                                                    (save_x - di.x - gap).max(1.0),
+                                                    hdr_h,
+                                                ),
+                                            );
+                                            let mut ry = di.y + hdr_h + px(6.0);
+                                            if state.snapshots_loading {
+                                                draw.label(
+                                                    canvas,
+                                                    "Loading snapshots...",
+                                                    Style::FONT_SIZE_MINI,
+                                                    500,
+                                                    ColorRole::OnSurfaceVariant,
+                                                )
+                                                .draw(canvas, rect(di.x, ry, di.width, px(28.0)));
+                                            } else if state.snapshots.is_empty() {
+                                                draw.label(
+                                                    canvas,
+                                                    "No snapshots yet - click + Save to checkpoint disk",
+                                                    Style::FONT_SIZE_MINI,
+                                                    500,
+                                                    ColorRole::OnSurfaceVariant,
+                                                )
+                                                .draw(canvas, rect(di.x, ry, di.width, px(28.0)));
+                                            } else {
+                                                let srow_h = px(34.0);
+                                                let srow_gap = px(4.0);
+                                                let sbtn_h = px(26.0);
+                                                let srm_w = px(80.0);
+                                                let sres_w = px(76.0);
+                                                for snap in state.snapshots {
+                                                    let srm_x = right(di) - srm_w;
+                                                    let sres_x = srm_x - btn_gap - sres_w;
+                                                    let snap_armed =
+                                                        state.armed_snapshot_delete == Some(snap.tag);
+                                                    draw.button(
+                                                        canvas,
+                                                        Button {
+                                                            font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                                            ..Button::new(
+                                                                &format!(
+                                                                    "vm-snap-rm:{}:{}",
+                                                                    item.name, snap.tag
+                                                                ),
+                                                                if snap_armed {
+                                                                    "Confirm?"
+                                                                } else {
+                                                                    "Delete"
+                                                                },
+                                                                if snap_armed {
+                                                                    ButtonVariant::Danger
+                                                                } else {
+                                                                    ButtonVariant::Ghost
+                                                                },
+                                                            )
+                                                        },
+                                                        rect(
+                                                            srm_x,
+                                                            ry + (srow_h - sbtn_h) * 0.5,
+                                                            srm_w,
+                                                            sbtn_h,
+                                                        ),
+                                                    );
+                                                    draw.button(
+                                                        canvas,
+                                                        Button {
+                                                            font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                                            ..Button::new(
+                                                                &format!(
+                                                                    "vm-snap-restore:{}:{}",
+                                                                    item.name, snap.tag
+                                                                ),
+                                                                "Restore",
+                                                                ButtonVariant::Tonal,
+                                                            )
+                                                        },
+                                                        rect(
+                                                            sres_x,
+                                                            ry + (srow_h - sbtn_h) * 0.5,
+                                                            sres_w,
+                                                            sbtn_h,
+                                                        ),
+                                                    );
+                                                    let info_w = (sres_x - di.x - gap).max(1.0);
+                                                    let tag_w = (info_w * 0.48).max(1.0);
+                                                    draw.label(
+                                                        canvas,
+                                                        snap.tag,
+                                                        Style::FONT_SIZE_CAPTION,
+                                                        700,
+                                                        ColorRole::OnSurface,
+                                                    )
+                                                    .draw(canvas, rect(di.x, ry, tag_w, srow_h));
+                                                    draw.label(
+                                                        canvas,
+                                                        snap.date,
+                                                        Style::FONT_SIZE_MINI,
+                                                        500,
+                                                        ColorRole::OnSurfaceVariant,
+                                                    )
+                                                    .draw(
+                                                        canvas,
+                                                        rect(
+                                                            di.x + tag_w + px(6.0),
+                                                            ry,
+                                                            (info_w - tag_w - px(6.0)).max(1.0),
+                                                            srow_h,
+                                                        ),
+                                                    );
+                                                    ry += srow_h + srow_gap;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             },
                         );
@@ -734,18 +1027,18 @@ pub fn render_vm_hub_parity(
 
                                 let btn_h = px(Style::CONTROL_HEIGHT_SM);
                                 let btn_y = bottom(ci) - btn_h;
-                                let btn_gap = px(8.0);
-                                let bw = ((ci.width - btn_gap) * 0.5).max(1.0);
+                                let btn_gap = px(6.0);
+                                let bw = ((ci.width - 2.0 * btn_gap) / 3.0).max(1.0);
                                 draw.button(
                                     canvas,
                                     Button {
                                         leading: Some("terminal"),
-                                        glyph_size: Some(px(14.0)),
-                                        font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                        padding_x: Some(px(Style::SPACE_SM)),
+                                        glyph_size: Some(px(13.0)),
+                                        font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                        padding_x: Some(px(Style::SPACE_XS)),
                                         ..Button::new(
                                             &format!("vm-launch:{}", distro.id),
-                                            "Launch + SSH",
+                                            "Launch",
                                             ButtonVariant::Primary,
                                         )
                                     },
@@ -754,17 +1047,32 @@ pub fn render_vm_hub_parity(
                                 draw.button(
                                     canvas,
                                     Button {
-                                        leading: Some("play"),
-                                        glyph_size: Some(px(14.0)),
-                                        font_size: Some(px(Style::FONT_SIZE_CAPTION)),
-                                        padding_x: Some(px(Style::SPACE_SM)),
+                                        leading: Some("bolt"),
+                                        glyph_size: Some(px(13.0)),
+                                        font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                        padding_x: Some(px(Style::SPACE_XS)),
                                         ..Button::new(
-                                            &format!("vm-bg:{}", distro.id),
-                                            "Background",
+                                            &format!("vm-sandbox:{}", distro.id),
+                                            "Sandbox",
                                             ButtonVariant::Tonal,
                                         )
                                     },
                                     rect(ci.x + bw + btn_gap, btn_y, bw, btn_h),
+                                );
+                                draw.button(
+                                    canvas,
+                                    Button {
+                                        leading: Some("play"),
+                                        glyph_size: Some(px(13.0)),
+                                        font_size: Some(px(Style::FONT_SIZE_MINI)),
+                                        padding_x: Some(px(Style::SPACE_XS)),
+                                        ..Button::new(
+                                            &format!("vm-bg:{}", distro.id),
+                                            "Bg",
+                                            ButtonVariant::Ghost,
+                                        )
+                                    },
+                                    rect(ci.x + 2.0 * (bw + btn_gap), btn_y, bw, btn_h),
                                 );
                             }
                         },
@@ -823,6 +1131,7 @@ mod tests {
         assert!(empty_hits.iter().any(|h| h.id == "vm-refresh"));
         assert!(empty_hits.iter().any(|h| h.id == "vm-tab:create"));
 
+        let fwds = ["8080:80", "3000:3000"];
         let items = [
             VmHubItem {
                 name: "alp",
@@ -833,6 +1142,8 @@ mod tests {
                 mem_mb: 1024,
                 disk: "12G",
                 firmware: "bios-fast",
+                port_forwards: &fwds,
+                share_dir: Some("/tmp/work"),
             },
             VmHubItem {
                 name: "deb",
@@ -843,8 +1154,15 @@ mod tests {
                 mem_mb: 2048,
                 disk: "20G",
                 firmware: "bios-fast",
+                port_forwards: &[],
+                share_dir: None,
             },
         ];
+        let snaps = [VmHubSnapshotItem {
+            tag: "clean1",
+            date: "2026-01-01 00:00:00",
+            vm_size: "0 B",
+        }];
         let (pop_scene, pop_hits) = render_vm_hub_parity(
             &palette,
             &style,
@@ -855,6 +1173,10 @@ mod tests {
                 items: &items,
                 distros: DEFAULT_VM_DISTROS,
                 armed_delete: Some("deb"),
+                expanded_snapshots_vm: Some("deb"),
+                snapshots_loading: false,
+                snapshots: &snaps,
+                armed_snapshot_delete: Some("clean1"),
                 ..VmHubState::default()
             },
         );
@@ -866,7 +1188,14 @@ mod tests {
         assert!(pop_hits.iter().any(|h| h.id == "vm-stop:alp"));
         assert!(pop_hits.iter().any(|h| h.id == "vm-start:deb"));
         assert!(pop_hits.iter().any(|h| h.id == "vm-ssh:deb"));
+        assert!(pop_hits.iter().any(|h| h.id == "vm-snaps:deb"));
         assert!(pop_hits.iter().any(|h| h.id == "vm-rm:deb"));
+        assert!(pop_hits.iter().any(|h| h.id == "vm-snap-save:deb"));
+        assert!(pop_hits
+            .iter()
+            .any(|h| h.id == "vm-snap-restore:deb:clean1"));
+        assert!(pop_hits.iter().any(|h| h.id == "vm-snap-rm:deb:clean1"));
+        assert!(pop_hits.iter().any(|h| h.id == "vm-snaps-close"));
 
         let (_, create_hits) = render_vm_hub_parity(
             &palette,
@@ -883,6 +1212,7 @@ mod tests {
         assert!(create_hits.iter().any(|h| h.id == "filter"));
         assert!(create_hits.iter().any(|h| h.id == "vm-preset:dev"));
         assert!(create_hits.iter().any(|h| h.id == "vm-launch:alpine"));
+        assert!(create_hits.iter().any(|h| h.id == "vm-sandbox:alpine"));
         assert!(create_hits.iter().any(|h| h.id == "vm-bg:debian"));
 
         for ui_scale in [1.25_f32, 1.5_f32, 2.0_f32] {

@@ -2636,13 +2636,21 @@ impl ShellGuiState {
                                     self.vm_hub_tab = extras::VmHubTab::Instances;
                                     self.vm_hub_scroll = 0.0;
                                     self.vm_hub_armed_delete = None;
+                                    self.reset_vm_hub_snapshots();
                                     self.populate_vm_hub();
                                 }
                                 "vm-tab:create" => {
                                     self.vm_hub_tab = extras::VmHubTab::Create;
                                     self.vm_hub_scroll = 0.0;
                                     self.vm_hub_armed_delete = None;
+                                    self.reset_vm_hub_snapshots();
                                     self.vm_hub_status.clear();
+                                }
+                                "vm-snaps-close" => {
+                                    self.reset_vm_hub_snapshots();
+                                    self.vm_hub_status.clear();
+                                    let max = self.vm_hub_max_scroll();
+                                    self.vm_hub_scroll = self.vm_hub_scroll.clamp(0.0, max);
                                 }
                                 "vm-refresh" => {
                                     self.vm_hub_armed_delete = None;
@@ -2680,9 +2688,108 @@ impl ShellGuiState {
                                                 ]);
                                             self.panel_manager.close();
                                         }
+                                    } else if let Some(vm_name) = other.strip_prefix("vm-snaps:") {
+                                        let is_stopped = self
+                                            .vm_hub_items
+                                            .iter()
+                                            .find(|v| v.name == vm_name)
+                                            .is_some_and(|v| v.state != "running");
+                                        if is_valid_vm_name(vm_name) && is_stopped {
+                                            self.vm_hub_armed_delete = None;
+                                            if self.vm_hub_snaps_vm.as_deref() == Some(vm_name) {
+                                                self.reset_vm_hub_snapshots();
+                                                self.vm_hub_status.clear();
+                                            } else {
+                                                self.spawn_vm_snapshots_load(vm_name.to_owned());
+                                            }
+                                            let max = self.vm_hub_max_scroll();
+                                            self.vm_hub_scroll = self.vm_hub_scroll.clamp(0.0, max);
+                                        }
+                                    } else if let Some(vm_name) =
+                                        other.strip_prefix("vm-snap-save:")
+                                    {
+                                        let is_stopped = self
+                                            .vm_hub_items
+                                            .iter()
+                                            .find(|v| v.name == vm_name)
+                                            .is_some_and(|v| v.state != "running");
+                                        if is_valid_vm_name(vm_name)
+                                            && is_stopped
+                                            && !self.vm_hub_snaps_loading
+                                        {
+                                            let epoch_secs = std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .map(|d| d.as_secs())
+                                                .unwrap_or(0);
+                                            let base = format!("snap-{epoch_secs}");
+                                            let mut tag = base.clone();
+                                            let mut suffix = 2u32;
+                                            while self.vm_hub_snaps.iter().any(|s| s.tag == tag) {
+                                                tag = format!("{base}-{suffix}");
+                                                suffix = suffix.saturating_add(1);
+                                            }
+                                            self.spawn_vm_snapshot_op(
+                                                "save",
+                                                vm_name.to_owned(),
+                                                tag,
+                                            );
+                                        }
+                                    } else if let Some(rest) =
+                                        other.strip_prefix("vm-snap-restore:")
+                                    {
+                                        if let Some((vm_name, tag)) = rest.split_once(':') {
+                                            let is_stopped = self
+                                                .vm_hub_items
+                                                .iter()
+                                                .find(|v| v.name == vm_name)
+                                                .is_some_and(|v| v.state != "running");
+                                            if is_valid_vm_name(vm_name)
+                                                && is_stopped
+                                                && is_valid_snapshot_name(tag)
+                                                && !self.vm_hub_snaps_loading
+                                            {
+                                                self.spawn_vm_snapshot_op(
+                                                    "restore",
+                                                    vm_name.to_owned(),
+                                                    tag.to_owned(),
+                                                );
+                                            }
+                                        }
+                                    } else if let Some(rest) = other.strip_prefix("vm-snap-rm:") {
+                                        if let Some((vm_name, tag)) = rest.split_once(':') {
+                                            let is_stopped = self
+                                                .vm_hub_items
+                                                .iter()
+                                                .find(|v| v.name == vm_name)
+                                                .is_some_and(|v| v.state != "running");
+                                            if is_valid_vm_name(vm_name)
+                                                && is_stopped
+                                                && is_valid_snapshot_name(tag)
+                                                && !self.vm_hub_snaps_loading
+                                            {
+                                                if self.vm_hub_armed_snap_delete.as_deref()
+                                                    == Some(tag)
+                                                {
+                                                    self.spawn_vm_snapshot_op(
+                                                        "rm",
+                                                        vm_name.to_owned(),
+                                                        tag.to_owned(),
+                                                    );
+                                                } else {
+                                                    self.vm_hub_armed_snap_delete =
+                                                        Some(tag.to_owned());
+                                                    self.vm_hub_status = format!(
+                                                        "Click Confirm? to delete snapshot {tag}"
+                                                    );
+                                                }
+                                            }
+                                        }
                                     } else if let Some(vm_name) = other.strip_prefix("vm-start:") {
                                         if is_valid_vm_name(vm_name) {
                                             self.vm_hub_armed_delete = None;
+                                            if self.vm_hub_snaps_vm.as_deref() == Some(vm_name) {
+                                                self.reset_vm_hub_snapshots();
+                                            }
                                             let _ =
                                                 crate::live_features::spawn_detached_kaze_vm(&[
                                                     "start", vm_name, "--notify",
@@ -2692,6 +2799,9 @@ impl ShellGuiState {
                                     } else if let Some(vm_name) = other.strip_prefix("vm-stop:") {
                                         if is_valid_vm_name(vm_name) {
                                             self.vm_hub_armed_delete = None;
+                                            if self.vm_hub_snaps_vm.as_deref() == Some(vm_name) {
+                                                self.reset_vm_hub_snapshots();
+                                            }
                                             let _ =
                                                 crate::live_features::spawn_detached_kaze_vm(&[
                                                     "stop", vm_name, "--notify",
@@ -2703,6 +2813,10 @@ impl ShellGuiState {
                                             if self.vm_hub_armed_delete.as_deref() == Some(vm_name)
                                             {
                                                 self.vm_hub_armed_delete = None;
+                                                if self.vm_hub_snaps_vm.as_deref() == Some(vm_name)
+                                                {
+                                                    self.reset_vm_hub_snapshots();
+                                                }
                                                 let _ =
                                                     crate::live_features::spawn_detached_kaze_vm(
                                                         &["rm", "--force", vm_name, "--notify"],
@@ -2713,6 +2827,29 @@ impl ShellGuiState {
                                                 self.vm_hub_armed_delete = Some(vm_name.to_owned());
                                                 self.vm_hub_status =
                                                     format!("Click Confirm? to delete {vm_name}");
+                                            }
+                                        }
+                                    } else if let Some(distro) = other.strip_prefix("vm-sandbox:") {
+                                        if is_supported_vm_distro(distro) {
+                                            let cpus_s = self.vm_hub_preset.cpus().to_string();
+                                            let mem_s = self.vm_hub_preset.mem_mb().to_string();
+                                            let disk_s = self.vm_hub_preset.disk();
+                                            if crate::live_features::spawn_detached_kaze_vm(&[
+                                                "sandbox-window",
+                                                distro,
+                                                "--cpus",
+                                                &cpus_s,
+                                                "--mem",
+                                                &mem_s,
+                                                "--disk",
+                                                disk_s,
+                                            ])
+                                            .is_ok()
+                                            {
+                                                self.panel_manager.close();
+                                            } else {
+                                                self.vm_hub_status =
+                                                    "kaze-vm CLI not found".to_owned();
                                             }
                                         }
                                     } else if let Some(distro) = other.strip_prefix("vm-launch:") {
@@ -2852,7 +2989,15 @@ impl ShellGuiState {
                                 };
                                 match key.as_str() {
                                     "Escape" => {
-                                        if self.vm_hub_tab == extras::VmHubTab::Create
+                                        if self.vm_hub_armed_snap_delete.is_some() {
+                                            self.vm_hub_armed_snap_delete = None;
+                                            self.vm_hub_status.clear();
+                                        } else if self.vm_hub_snaps_vm.is_some() {
+                                            self.reset_vm_hub_snapshots();
+                                            self.vm_hub_status.clear();
+                                            let max = self.vm_hub_max_scroll();
+                                            self.vm_hub_scroll = self.vm_hub_scroll.clamp(0.0, max);
+                                        } else if self.vm_hub_tab == extras::VmHubTab::Create
                                             && !self.vm_hub_name_input.value().is_empty()
                                         {
                                             self.vm_hub_name_input.set_value("");
@@ -2875,6 +3020,7 @@ impl ShellGuiState {
                                         };
                                         self.vm_hub_scroll = 0.0;
                                         self.vm_hub_armed_delete = None;
+                                        self.reset_vm_hub_snapshots();
                                         self.dirty = true;
                                         self.mark_panel_dirty();
                                         return true;

@@ -615,7 +615,7 @@ pub fn spawn_detached_kaze_vm(args: &[&str]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct VmLauncherEntry {
     pub name: String,
     pub distro: String,
@@ -625,22 +625,20 @@ pub struct VmLauncherEntry {
     pub mem_mb: u32,
     pub disk_size: String,
     pub firmware: String,
+    pub port_forwards: Vec<String>,
+    pub share_dir: Option<String>,
 }
 
-pub fn query_kaze_vm_list() -> (bool, Vec<VmLauncherEntry>) {
-    let Some(bin) = resolve_kaze_vm_bin() else {
-        return (false, Vec::new());
-    };
-    let mut cmd = Command::new(bin);
-    cmd.args(["list", "--json"]);
-    let Ok(out) = command_output_bounded(&mut cmd, Duration::from_millis(600)) else {
-        return (true, Vec::new());
-    };
-    if !out.status.success() {
-        return (true, Vec::new());
-    }
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-        return (true, Vec::new());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmSnapshotEntry {
+    pub tag: String,
+    pub date: String,
+    pub vm_size: String,
+}
+
+pub fn parse_kaze_vm_list_json(bytes: &[u8]) -> Vec<VmLauncherEntry> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
     };
     let mut entries = Vec::new();
     if let Some(arr) = val.get("vms").and_then(|v| v.as_array()) {
@@ -648,6 +646,34 @@ pub fn query_kaze_vm_list() -> (bool, Vec<VmLauncherEntry>) {
             let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
                 continue;
             };
+            let port_forwards: Vec<String> = item
+                .get("port_forwards")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|entry| {
+                            if let Some(s) = entry.as_str() {
+                                let t = s.trim();
+                                (!t.is_empty()).then(|| t.to_owned())
+                            } else if let (Some(h), Some(g)) = (
+                                entry.get("host").and_then(|v| v.as_u64()),
+                                entry.get("guest").and_then(|v| v.as_u64()),
+                            ) {
+                                Some(format!("{h}:{g}"))
+                            } else {
+                                None
+                            }
+                        })
+                        .take(8)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let share_dir = item
+                .get("share_dir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             entries.push(VmLauncherEntry {
                 name: name.to_owned(),
                 distro: item
@@ -684,10 +710,98 @@ pub fn query_kaze_vm_list() -> (bool, Vec<VmLauncherEntry>) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("bios-fast")
                     .to_owned(),
+                port_forwards,
+                share_dir,
             });
         }
     }
-    (true, entries)
+    entries
+}
+
+pub fn query_kaze_vm_list() -> (bool, Vec<VmLauncherEntry>) {
+    let Some(bin) = resolve_kaze_vm_bin() else {
+        return (false, Vec::new());
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(["list", "--json"]);
+    let Ok(out) = command_output_bounded(&mut cmd, Duration::from_millis(600)) else {
+        return (true, Vec::new());
+    };
+    if !out.status.success() {
+        return (true, Vec::new());
+    }
+    (true, parse_kaze_vm_list_json(&out.stdout))
+}
+
+pub fn parse_kaze_vm_snapshots_json(bytes: &[u8]) -> Vec<VmSnapshotEntry> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    val.get("snapshots")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let tag = item.get("tag").and_then(|v| v.as_str())?.trim();
+                    if tag.is_empty() {
+                        return None;
+                    }
+                    Some(VmSnapshotEntry {
+                        tag: tag.to_owned(),
+                        date: item
+                            .get("date")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned(),
+                        vm_size: item
+                            .get("vm_size")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn query_kaze_vm_snapshots(vm_name: &str) -> Result<Vec<VmSnapshotEntry>, String> {
+    let bin = resolve_kaze_vm_bin().ok_or_else(|| "kaze-vm CLI not found".to_owned())?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["snapshot", "list", vm_name, "--json"]);
+    let out = command_output_bounded(&mut cmd, Duration::from_secs(3))
+        .map_err(|e| format!("Snapshot list failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            "Failed to list snapshots".to_owned()
+        } else {
+            err
+        });
+    }
+    Ok(parse_kaze_vm_snapshots_json(&out.stdout))
+}
+
+pub fn run_kaze_vm_snapshot_op(action: &str, vm_name: &str, snap_name: &str) -> Result<(), String> {
+    if !matches!(action, "save" | "restore" | "rm") {
+        return Err(format!("Invalid snapshot action: {action}"));
+    }
+    let bin = resolve_kaze_vm_bin().ok_or_else(|| "kaze-vm CLI not found".to_owned())?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["snapshot", action, vm_name, snap_name, "--json"]);
+    let out = command_output_bounded(&mut cmd, Duration::from_secs(15))
+        .map_err(|e| format!("Snapshot {action} failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            format!("Snapshot {action} failed")
+        } else {
+            err
+        });
+    }
+    Ok(())
 }
 
 pub fn spawn_detached_shell_command(cmd: &str) -> std::io::Result<()> {
@@ -4693,5 +4807,24 @@ mod tests {
 
         let themes = features.search_providers("/theme kanagawa", &[], &[], &[]);
         assert!(themes.iter().any(|r| r.id == "theme:builtin:Kanagawa"));
+    }
+
+    #[test]
+    fn parse_kaze_vm_list_json_extracts_port_forwards_and_share_dir() {
+        let raw = br#"{"vms":[{"name":"dev","distro":"alpine","state":"stopped","ssh_port":22300,"cpus":2,"mem_mb":1024,"disk_size":"12G","firmware":"bios-fast","port_forwards":["8080:80",{"host":3000,"guest":3000}],"share_dir":"/tmp/work"}]}"#;
+        let items = super::parse_kaze_vm_list_json(raw);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].port_forwards, vec!["8080:80", "3000:3000"]);
+        assert_eq!(items[0].share_dir.as_deref(), Some("/tmp/work"));
+    }
+
+    #[test]
+    fn parse_kaze_vm_snapshots_json_extracts_entries() {
+        let raw = br#"{"vm":"dev","snapshots":[{"id":"1","tag":"clean1","vm_size":"0 B","date":"2026-01-01 00:00:00"}]}"#;
+        let snaps = super::parse_kaze_vm_snapshots_json(raw);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].tag, "clean1");
+        assert_eq!(snaps[0].date, "2026-01-01 00:00:00");
+        assert_eq!(snaps[0].vm_size, "0 B");
     }
 }

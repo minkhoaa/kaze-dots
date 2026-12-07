@@ -23,8 +23,8 @@ pub use theme_hub::{
     render_theme_hub_parity, ThemeHubPalette, ThemeHubPreset, ThemeHubState, ThemeHubTab,
 };
 pub use vm_hub::{
-    render_vm_hub_parity, VmHubDistro, VmHubItem, VmHubState, VmHubTab, VmSizePreset,
-    DEFAULT_VM_DISTROS,
+    render_vm_hub_parity, vm_hub_drawer_height, vm_hub_instances_extent, VmHubDistro, VmHubItem,
+    VmHubSnapshotItem, VmHubState, VmHubTab, VmSizePreset, DEFAULT_VM_DISTROS,
 };
 pub use wallpaper::{render_wallpaper_parity, WallpaperState, WallpaperTile};
 

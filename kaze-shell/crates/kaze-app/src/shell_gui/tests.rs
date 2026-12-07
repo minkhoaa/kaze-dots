@@ -1084,6 +1084,8 @@ fn async_vm_hub_job_updates_items_and_bar_status_with_generation_guard() {
         mem_mb: 1024,
         disk_size: "10G".into(),
         firmware: "bios-fast".into(),
+        port_forwards: vec!["8080:80".into()],
+        share_dir: Some("/home/user/work".into()),
     };
 
     state.apply_background_job(CaptureJobResult::VmHubLoaded {
@@ -1279,4 +1281,112 @@ fn focus_timer_cc_presets_toggle_extend_and_dnd_restore() {
     assert!(state.parity_control_action("timer-preset:5").is_none());
     assert!(state.parity_control_action("timer-stop").is_none());
     assert!(state.notifications.dnd);
+}
+
+#[test]
+fn vm_hub_snapshots_async_generation_and_drawer_lifecycle() {
+    assert!(is_valid_snapshot_name("clean-1.0_base"));
+    assert!(!is_valid_snapshot_name(""));
+    assert!(!is_valid_snapshot_name("-leading"));
+    assert!(!is_valid_snapshot_name("has space"));
+
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::Custom("vm".into()));
+    state.vm_hub_cli_available = true;
+    state.vm_hub_items = vec![crate::live_features::VmLauncherEntry {
+        name: "deb".into(),
+        distro: "debian".into(),
+        state: "stopped".into(),
+        ssh_port: Some(22222),
+        cpus: 2,
+        mem_mb: 2048,
+        disk_size: "16G".into(),
+        firmware: "uefi".into(),
+        port_forwards: vec!["8080:80".into()],
+        share_dir: Some("/tmp/share".into()),
+    }];
+
+    state.spawn_vm_snapshots_load("deb".into());
+    let active_gen = state.vm_hub_snaps_gen;
+    assert_eq!(state.vm_hub_snaps_vm.as_deref(), Some("deb"));
+    assert!(state.vm_hub_snaps_loading);
+
+    let snap = crate::live_features::VmSnapshotEntry {
+        tag: "clean1".into(),
+        date: "2026-12-08 02:10".into(),
+        vm_size: "128 MiB".into(),
+    };
+
+    state.apply_background_job(CaptureJobResult::VmSnapshotsLoaded {
+        generation: active_gen.wrapping_sub(1),
+        vm_name: "deb".into(),
+        result: Ok(vec![snap.clone()]),
+    });
+    assert!(state.vm_hub_snaps_loading);
+    assert!(state.vm_hub_snaps.is_empty());
+
+    state.apply_background_job(CaptureJobResult::VmSnapshotsLoaded {
+        generation: active_gen,
+        vm_name: "deb".into(),
+        result: Ok(vec![snap]),
+    });
+    assert!(!state.vm_hub_snaps_loading);
+    assert_eq!(state.vm_hub_snaps.len(), 1);
+    assert!(state.vm_hub_status.is_empty());
+
+    let panel = state
+        .render_parity_panel(&PanelId::Custom("vm".into()), 1920, 1080)
+        .expect("vm hub renders with expanded snapshot drawer");
+    for expected in [
+        "vm-snaps:deb",
+        "vm-snaps-close",
+        "vm-snap-save:deb",
+        "vm-snap-restore:deb:clean1",
+        "vm-snap-rm:deb:clean1",
+    ] {
+        assert!(
+            panel.hits.iter().any(|h| h.id == expected),
+            "missing vm snapshot hit {expected}"
+        );
+    }
+
+    state.spawn_vm_snapshot_op("rm", "deb".into(), "clean1".into());
+    let op_gen = state.vm_hub_snaps_gen;
+    assert!(state.vm_hub_snaps_loading);
+
+    state.apply_background_job(CaptureJobResult::VmSnapshotOpDone {
+        generation: op_gen,
+        vm_name: "deb".into(),
+        action: "rm".into(),
+        tag: "clean1".into(),
+        result: Ok(Vec::new()),
+    });
+    assert!(!state.vm_hub_snaps_loading);
+    assert!(state.vm_hub_snaps.is_empty());
+    assert_eq!(state.vm_hub_status, "Deleted snapshot clean1");
+
+    state.apply_vm_hub_snapshot(
+        true,
+        true,
+        vec![crate::live_features::VmLauncherEntry {
+            name: "deb".into(),
+            distro: "debian".into(),
+            state: "running".into(),
+            ssh_port: Some(22222),
+            cpus: 2,
+            mem_mb: 2048,
+            disk_size: "16G".into(),
+            firmware: "uefi".into(),
+            port_forwards: vec!["8080:80".into()],
+            share_dir: Some("/tmp/share".into()),
+        }],
+    );
+    assert!(state.vm_hub_snaps_vm.is_none());
+    assert!(state.vm_hub_snaps.is_empty());
+    assert!(!state.vm_hub_snaps_loading);
+
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    assert!(state.vm_hub_snaps_vm.is_none());
+    assert!(state.vm_hub_snaps.is_empty());
+    assert!(!state.vm_hub_snaps_loading);
 }

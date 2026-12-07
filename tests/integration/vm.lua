@@ -1155,6 +1155,40 @@ printf '%s\n' "$*" >> "$HOME/footclient.log"
             local qlog = assert(read_file(sb.home .. "/qemu-calls.log"))
             assert_contains(qlog, "hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:9090-:90")
 
+            local fw_list_out, fw_list_rc = sb.run("list --json")
+            assert_eq(fw_list_rc, 0, fw_list_out)
+            local fw_found = false
+            for _, item in ipairs(json.decode(fw_list_out).vms or {}) do
+                if item.name == "flap-alp" then
+                    fw_found = true
+                    assert_eq(type(item.port_forwards), "table")
+                    assert_eq(#item.port_forwards, 2)
+                    assert_eq(item.port_forwards[1], "8080:80")
+                    assert_eq(item.port_forwards[2], "9090:90")
+                end
+            end
+            assert_true(fw_found, "list --json exposes port_forwards for flap-alp")
+
+            local sbw_help_out, sbw_help_rc = sb.run("sandbox-window --help")
+            assert_eq(sbw_help_rc, 0)
+            assert_contains(sbw_help_out, "Usage: kaze-vm sandbox-window")
+            local _, sbw_bad_rc = sb.run("sandbox-window bogus-distro")
+            assert_eq(sbw_bad_rc, 2)
+            os.remove(sb.home .. "/footclient.log")
+            local _, sbw_rc = sb.run("sandbox-window alpine --cpus 2 --mem 1024 --disk 12G")
+            assert_eq(sbw_rc, 0)
+            local sbw_log = nil
+            for _ = 1, 20 do
+                local cur = read_file(sb.home .. "/footclient.log")
+                if cur and cur:find("Sandbox: alpine", 1, true) then
+                    sbw_log = cur
+                    break
+                end
+                exec_status("sleep 0.05 >/dev/null 2>&1 || sleep 1")
+            end
+            assert_true(sbw_log ~= nil, "footclient.log recorded sandbox-window")
+            assert_contains(sbw_log, "sandbox 'alpine' '--cpus' '2' '--mem' '1024' '--disk' '12G'")
+
             local live_snap_out, live_snap_rc = sb.run("snapshot save flap-alp live1")
             assert_eq(live_snap_rc, 1, "snapshot save must refuse running VM: " .. live_snap_out)
             assert_contains(live_snap_out, "running")

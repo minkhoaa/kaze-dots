@@ -69,6 +69,7 @@ Commands:
   doctor [--json]             Check KVM, QEMU, firmware, and helper tools
   ssh-window <name>           Open interactive SSH session in a Foot window
   up-window <name|auto> [...] Create/boot VM and open SSH in a Foot window
+  sandbox-window [distro]     Launch ephemeral sandbox VM in a Foot window
   doctor-window               Open kaze-vm doctor in a floating Foot window
   --menu                      Open interactive dmenu VM picker
   -h, --help                  Show this help message
@@ -1022,6 +1023,21 @@ end
 
 local function instance_summary(name, ip, meta)
     local alive, pid = is_vm_alive(name, ip)
+    local forwards = nil
+    if type(meta.port_forwards) == "table" and #meta.port_forwards > 0 then
+        forwards = {}
+        for i = 1, #meta.port_forwards do
+            local pf = meta.port_forwards[i]
+            if type(pf) == "table" and pf.host and pf.guest then
+                forwards[#forwards + 1] = string.format("%d:%d", tonumber(pf.host), tonumber(pf.guest))
+            elseif type(pf) == "string" and pf ~= "" then
+                forwards[#forwards + 1] = pf
+            end
+        end
+        if #forwards == 0 then
+            forwards = nil
+        end
+    end
     return {
         name = meta.name or name,
         distro = meta.distro,
@@ -1038,6 +1054,8 @@ local function instance_summary(name, ip, meta)
         image_key = meta.image_key,
         backing = meta.backing,
         disk = meta.disk,
+        port_forwards = forwards,
+        share_dir = (type(meta.share_dir) == "string" and meta.share_dir ~= "") and meta.share_dir or nil,
     }
 end
 
@@ -1247,7 +1265,7 @@ local function provision_vm(name, opts, overrides)
         append = opts.append,
         share_dir = opts.share_dir and canonicalize_path(opts.share_dir) or nil,
         share_readonly = opts.share_readonly == true,
-        port_forwards = opts.port_forwards or {},
+        port_forwards = (opts.port_forwards and #opts.port_forwards > 0) and opts.port_forwards or nil,
         qmp = ip.qmp,
         pid = ip.pid,
         serial = ip.serial,
@@ -2667,6 +2685,52 @@ local function parse_qemu_img_snapshots(text)
     return snaps
 end
 
+local function open_sandbox_window(rest, overrides)
+    local distro = nil
+    local forward_args = {}
+    local i = 1
+    while i <= #rest do
+        local a = rest[i]
+        if a == "-h" or a == "--help" then
+            io.stdout:write("Usage: kaze-vm sandbox-window [distro] [--keep] [--cpus N] [--mem MB] [--disk SIZE] [--forward H:G] [--share DIR] [--tcg] [--timeout SEC]\n")
+            return 0
+        elseif a == "--keep" or a == "--share-ro" or a == "--tcg" or a == "--uefi" or a == "--bios" then
+            forward_args[#forward_args + 1] = a
+        elseif a == "--cpus" or a == "--mem" or a == "--disk" or a == "--forward" or a == "--share"
+            or a == "--timeout" or a == "--image" or a == "--url" then
+            forward_args[#forward_args + 1] = a
+            i = i + 1
+            if not rest[i] or rest[i] == "" then
+                die(2, a .. " requires a value")
+            end
+            forward_args[#forward_args + 1] = rest[i]
+        elseif a:sub(1, 7) == "--cpus=" or a:sub(1, 6) == "--mem=" or a:sub(1, 7) == "--disk="
+            or a:sub(1, 10) == "--forward=" or a:sub(1, 8) == "--share=" or a:sub(1, 10) == "--timeout="
+            or a:sub(1, 8) == "--image=" or a:sub(1, 6) == "--url=" then
+            forward_args[#forward_args + 1] = a
+        elseif a:sub(1, 1) == "-" then
+            die(2, "unknown option for sandbox-window: " .. a)
+        elseif not distro then
+            distro = a
+        else
+            die(2, "unexpected positional argument for sandbox-window: " .. a)
+        end
+        i = i + 1
+    end
+    distro = distro or "alpine"
+    local entry, err = vm.resolve_distro(distro, overrides)
+    if not entry then
+        die(2, err)
+    end
+    local q = fs.shell_quote
+    local parts = { q(SELF_PATH), "sandbox", q(entry.id) }
+    for j = 1, #forward_args do
+        parts[#parts + 1] = q(forward_args[j])
+    end
+    local inner_cmd = "printf 'Launching ephemeral %s sandbox...\\n' " .. q(entry.id) .. "; " .. table.concat(parts, " ")
+    return launch_foot_window("kaze-vm-ssh", "Sandbox: " .. entry.id, wrap_window_cmd(inner_cmd))
+end
+
 local function cmd_snapshot(rest)
     if #rest == 0 then
         die(2, "snapshot requires a subcommand: save, restore, list, rm")
@@ -2994,6 +3058,8 @@ local function main()
         os.exit(open_ssh_window(target_name))
     elseif cmd == "up-window" then
         os.exit(open_up_window(rest))
+    elseif cmd == "sandbox-window" then
+        os.exit(open_sandbox_window(rest, load_distro_overrides()))
     elseif cmd == "_fetch-image" then
         local overrides = load_distro_overrides()
         local fopts = {}
