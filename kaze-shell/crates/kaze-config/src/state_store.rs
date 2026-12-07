@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
 const PRIVATE_MODE: u32 = 0o600;
+const MAX_STATE_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct StateStore {
@@ -100,15 +101,23 @@ impl StateStore {
     }
 
     pub fn set_string_array(&mut self, owner: &str, key: &str, value: &[String]) -> bool {
-        self.update(owner, key, |_| {
-            Some(Value::Array(
-                value.iter().cloned().map(Value::String).collect(),
-            ))
+        self.update(owner, key, |previous| {
+            let unchanged = previous.and_then(Value::as_array).is_some_and(|prev| {
+                prev.len() == value.len()
+                    && prev
+                        .iter()
+                        .zip(value)
+                        .all(|(item, expected)| item.as_str() == Some(expected.as_str()))
+            });
+            (!unchanged).then(|| Value::Array(value.iter().cloned().map(Value::String).collect()))
         })
     }
 
     pub fn clear_owner(&mut self, owner: &str) -> bool {
-        if self.path.as_os_str().is_empty() || !valid_identifier(owner) {
+        if self.path.as_os_str().is_empty()
+            || !self.parse_error.is_empty()
+            || !valid_identifier(owner)
+        {
             return false;
         }
         let Some(previous) = self.state.remove(owner) else {
@@ -205,7 +214,7 @@ fn valid_identifier(value: &str) -> bool {
 }
 
 fn read_state_file(path: &Path) -> io::Result<Option<String>> {
-    let mut file: File = match OpenOptions::new()
+    let file: File = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
@@ -221,11 +230,24 @@ fn read_state_file(path: &Path) -> io::Result<Option<String>> {
             "state is not a regular file",
         ));
     }
+    if metadata.len() > MAX_STATE_FILE_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "state file exceeds size limit",
+        ));
+    }
     if metadata.permissions().mode() & 0o7777 != PRIVATE_MODE {
         file.set_permissions(Permissions::from_mode(PRIVATE_MODE))?;
     }
     let mut content = String::new();
-    file.read_to_string(&mut content)?;
+    file.take((MAX_STATE_FILE_BYTES + 1) as u64)
+        .read_to_string(&mut content)?;
+    if content.len() > MAX_STATE_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "state file exceeds size limit",
+        ));
+    }
     Ok(Some(content))
 }
 
@@ -388,6 +410,40 @@ mod tests {
         assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o600);
         store.load()?;
         assert_eq!(store.bool_value("prefs", "flag"), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn skips_disk_write_on_identical_string_array_and_guards_clear_owner_and_oversized_load(
+    ) -> io::Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let path = sandbox.path().join("state.toml");
+        let mut store = StateStore::new(path.clone());
+        let values = vec!["one".to_owned(), "two".to_owned()];
+        assert!(store.set_string_array("prefs", "items", &values));
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        assert!(store.set_string_array("prefs", "items", &values));
+        assert!(!store.set_string_array("prefs", "items", &["one".to_owned()]));
+        fs::remove_dir(&path)?;
+
+        fs::write(&path, "[prefs]\nbad = [\n")?;
+        let mut broken = StateStore::new(path.clone());
+        broken.load()?;
+        assert!(!broken.parse_error().is_empty());
+        assert!(!broken.clear_owner("prefs"));
+
+        let dir_err = StateStore::new(sandbox.path().to_path_buf())
+            .load()
+            .expect_err("directory rejected");
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        let oversized_path = sandbox.path().join("huge.toml");
+        fs::write(&oversized_path, vec![b'a'; MAX_STATE_FILE_BYTES + 1])?;
+        let mut oversized = StateStore::new(oversized_path);
+        let size_err = oversized.load().expect_err("oversized rejected");
+        assert_eq!(size_err.kind(), io::ErrorKind::InvalidData);
+        assert!(!oversized.parse_error().is_empty());
         Ok(())
     }
 }
