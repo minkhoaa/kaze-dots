@@ -3250,3 +3250,232 @@ fn calendar_keyboard_shortcuts_agenda_scroll_reset_and_event_link_copy() {
         (ty, tm, td)
     );
 }
+
+#[test]
+fn control_center_five_layer_escape_order_and_cleanup() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    let _ = state.render_surface_specs(1920, 1080);
+
+    state.cc_reply_state = Some((42, TextInput::new("hi"), "inline-reply".to_owned()));
+    state.cc_network_prompt = Some(CcNetworkPrompt {
+        id: "net-1".to_owned(),
+        title: "Office".to_owned(),
+        subtitle: String::new(),
+        ap_path: None,
+        is_enterprise: false,
+        username: TextInput::new(""),
+        password: TextInput::new(""),
+        revealed: false,
+        error: String::new(),
+        focus_identity: false,
+    });
+    state.cc_bluetooth_pairing = Some(CcBluetoothPairing {
+        id: "bt-1".to_owned(),
+        device_name: "Headset".to_owned(),
+        kind: 1,
+        pin: "123456".to_owned(),
+        input: TextInput::new(""),
+    });
+    state.cc_audio_menu = Some(CcAudioMenu::Output);
+    state.cc_keyboard_focused_hit = Some("slider:volume".to_owned());
+
+    let esc = InputEvent::KeyPress {
+        key: "Escape".into(),
+        modifiers: Modifiers::default(),
+    };
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.cc_reply_state.is_none());
+    assert!(state.cc_network_prompt.is_some());
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::ControlCenter));
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.cc_network_prompt.is_none());
+    assert!(state.cc_bluetooth_pairing.is_some());
+    assert!(state.pending_media_net.iter().any(|c| matches!(
+        c,
+        LiveMediaNetCommand::RespondNetworkSecret { id, password: None, .. } if id == "net-1"
+    )));
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.cc_bluetooth_pairing.is_none());
+    assert!(state.cc_audio_menu.is_some());
+    assert!(state.pending_media_net.iter().any(|c| matches!(
+        c,
+        LiveMediaNetCommand::RespondBluetoothPairing { id, accepted: false, .. } if id == "bt-1"
+    )));
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.cc_audio_menu.is_none());
+    assert!(state.cc_keyboard_focused_hit.is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.cc_keyboard_focused_hit.is_none());
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::ControlCenter));
+
+    assert!(state.handle_input("kaze-panel", esc));
+    assert!(state.panel_manager.active().is_none());
+}
+
+#[test]
+fn control_center_keyboard_tabs_shift_page_scroll_sliders_mute_and_dirty_flags() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.audio_volume = 50;
+    state.control_center.mic_volume = 0.4;
+    state.brightness_percent = Some(60);
+    state.monitor_displays = vec![BrightnessDisplay {
+        id: "DP-1".to_owned(),
+        label: "DP-1".to_owned(),
+        brightness: 0.5,
+        controllable: true,
+        physical_size: (1920, 1080),
+        logical_size: (1920, 1080),
+        scale: 1,
+    }];
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    let _ = state.render_surface_specs(1920, 1080);
+
+    let tabs = state.control_center_visible_tabs();
+    assert!(tabs.len() >= 2);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "2".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert_eq!(state.control_center.active_tab, tabs[1]);
+
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    state.cc_scroll = 0.0;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Page_Down".into(),
+            modifiers: shift,
+        },
+    ));
+    assert_eq!(state.control_center.active_tab, tabs[1]);
+    assert!(state.cc_scroll > 0.0);
+
+    let scrolled_down = state.cc_scroll;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Page_Up".into(),
+            modifiers: shift,
+        },
+    ));
+    assert_eq!(state.control_center.active_tab, tabs[1]);
+    assert!(state.cc_scroll < scrolled_down);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "End".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.cc_scroll, 2000.0);
+
+    state.cc_keyboard_focused_hit = Some("slider:volume".to_owned());
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowRight".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.audio_volume, 55);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowRight".into(),
+            modifiers: shift,
+        },
+    ));
+    assert_eq!(state.audio_volume, 56);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowLeft".into(),
+            modifiers: shift,
+        },
+    ));
+    assert_eq!(state.audio_volume, 55);
+
+    let muted_before = state.audio_muted;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "m".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_ne!(state.audio_muted, muted_before);
+
+    state.cc_keyboard_focused_hit = Some("slider:mic".to_owned());
+    let mic_muted_before = state.control_center.mic_muted;
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "m".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_ne!(state.control_center.mic_muted, mic_muted_before);
+
+    state.cc_keyboard_focused_hit = Some("slider:brightness".to_owned());
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowRight".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.brightness_percent, Some(65));
+
+    state.cc_keyboard_focused_hit = Some("slider:monitor:0".to_owned());
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "ArrowRight".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert!((state.monitor_displays[0].brightness - 0.55).abs() < 0.01);
+
+    state.control_center.active_tab = ControlCenterTab::Home;
+    let _ = state.render_surface_specs(1920, 1080);
+    if let Some(vol_rect) = state
+        .last_panel_hits
+        .iter()
+        .find(|h| h.id == "slider:volume")
+        .map(|h| h.rect)
+    {
+        state.dirty_surfaces.clear();
+        assert!(state.handle_input(
+            "kaze-panel",
+            InputEvent::Scroll {
+                position: Point {
+                    x: vol_rect.x + vol_rect.width * 0.5,
+                    y: vol_rect.y + vol_rect.height * 0.5,
+                },
+                dx: 0.0,
+                dy: -1.0,
+            },
+        ));
+        assert!(state.dirty_surfaces.contains("kaze-panel"));
+    }
+}

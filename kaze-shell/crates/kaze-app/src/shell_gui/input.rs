@@ -1050,7 +1050,8 @@ impl ShellGuiState {
                         self.panel_manager.active(),
                         Some(PanelId::ControlCenter) | Some(PanelId::Notifications)
                     ) {
-                        if self.cc_audio_menu.take().is_some() {
+                        if self.cc_reply_state.take().is_some() {
+                            self.dirty = true;
                             self.mark_panel_dirty();
                             return true;
                         }
@@ -1064,6 +1065,7 @@ impl ShellGuiState {
                                     },
                                 );
                             }
+                            self.dirty = true;
                             self.mark_panel_dirty();
                             return true;
                         }
@@ -1075,6 +1077,17 @@ impl ShellGuiState {
                                     response: String::new(),
                                 },
                             );
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if self.cc_audio_menu.take().is_some() {
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        if self.cc_keyboard_focused_hit.take().is_some() {
+                            self.dirty = true;
                             self.mark_panel_dirty();
                             return true;
                         }
@@ -1548,12 +1561,13 @@ impl ShellGuiState {
                                 return true;
                             }
                         }
-                        if let Some((nid, ref mut input, ref key)) = self.cc_reply_state.clone() {
+                        if self.cc_reply_state.is_some() {
                             if matches!(
                                 &event,
                                 InputEvent::KeyPress { key, .. } if key == "Escape"
                             ) {
                                 self.cc_reply_state = None;
+                                self.dirty = true;
                                 self.mark_panel_dirty();
                                 return true;
                             }
@@ -1562,16 +1576,19 @@ impl ShellGuiState {
                                 InputEvent::KeyPress { key, .. }
                                     if matches!(key.as_str(), "Return" | "Enter" | "KP_Enter")
                             ) {
-                                if !input.value().trim().is_empty() {
-                                    self.pending_notif_actions.push((
-                                        nid,
-                                        key.clone(),
-                                        input.value().to_owned(),
-                                        String::new(),
-                                    ));
+                                let submit =
+                                    self.cc_reply_state.as_ref().and_then(|(nid, input, key)| {
+                                        let val = input.value();
+                                        (!val.trim().is_empty())
+                                            .then(|| (*nid, key.clone(), val.to_owned()))
+                                    });
+                                if let Some((nid, key, val)) = submit {
+                                    self.pending_notif_actions
+                                        .push((nid, key, val, String::new()));
                                     self.cc_reply_state = None;
                                     self.remove_notification_from_history(nid);
                                 }
+                                self.dirty = true;
                                 self.mark_panel_dirty();
                                 return true;
                             }
@@ -1580,6 +1597,7 @@ impl ShellGuiState {
                                     drive_text_input(active_input, &event, now_ms)
                                 {
                                     if changed {
+                                        self.dirty = true;
                                         self.mark_panel_dirty();
                                     }
                                     return true;
@@ -1590,74 +1608,16 @@ impl ShellGuiState {
                             InputEvent::Scroll { position, dy, .. } if *dy != 0.0 => {
                                 if let Some(hit) = self.panel_hit(*position).cloned() {
                                     let delta: i32 = if *dy < 0.0 { 5 } else { -5 };
-                                    let max_vol = if self.settings.config.audio.enable_overdrive {
-                                        150
-                                    } else {
-                                        100
-                                    };
-                                    let min_b =
-                                        min_brightness_percent(&self.settings.config.brightness);
-                                    match hit.id.as_str() {
-                                        "slider:volume" => {
-                                            let next = (i32::from(self.audio_volume) + delta)
-                                                .clamp(0, max_vol)
-                                                as u8;
-                                            self.set_volume_live(next);
-                                            self.dirty = true;
-                                            return true;
-                                        }
-                                        "slider:mic" => {
-                                            let cur = (self.control_center.mic_volume * 100.0)
-                                                .round()
-                                                as i32;
-                                            let next = (cur + delta).clamp(0, 100) as u8;
-                                            self.set_mic_volume_live(next);
-                                            self.dirty = true;
-                                            return true;
-                                        }
-                                        "slider:brightness" => {
-                                            let cur =
-                                                i32::from(self.brightness_percent.unwrap_or(70));
-                                            let next =
-                                                (cur + delta).clamp(i32::from(min_b), 100) as u8;
-                                            self.set_brightness_live(next);
-                                            self.dirty = true;
-                                            return true;
-                                        }
-                                        "toggle:5" => {
-                                            let step = if *dy < 0.0 { 1 } else { -1 };
-                                            self.pending_power_commands
-                                                .push(LivePowerCommand::CyclePowerProfile(step));
-                                            self.dirty = true;
-                                            return true;
-                                        }
-                                        id if id.starts_with("slider:monitor:") => {
-                                            if let Some(mon_idx) = id
-                                                .strip_prefix("slider:monitor:")
-                                                .and_then(|s| s.parse::<usize>().ok())
-                                            {
-                                                if let Some(display) =
-                                                    self.monitor_displays.get_mut(mon_idx)
-                                                {
-                                                    if display.controllable {
-                                                        let min_f = f32::from(min_b) / 100.0;
-                                                        let next = (display.brightness
-                                                            + delta as f32 / 100.0)
-                                                            .clamp(min_f, 1.0);
-                                                        display.brightness = next;
-                                                        let disp_id = display.id.clone();
-                                                        self.pending_monitor_brightness
-                                                            .push((disp_id, next));
-                                                        self.control_center.brightness = next;
-                                                        self.brightness_percent =
-                                                            Some((next * 100.0).round() as u8);
-                                                        self.dirty = true;
-                                                        return true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        _ => {}
+                                    if self.adjust_cc_slider_by_delta(hit.id.as_str(), delta) {
+                                        return true;
+                                    }
+                                    if hit.id.as_str() == "toggle:5" {
+                                        let step = if *dy < 0.0 { 1 } else { -1 };
+                                        self.pending_power_commands
+                                            .push(LivePowerCommand::CyclePowerProfile(step));
+                                        self.dirty = true;
+                                        self.mark_panel_dirty();
+                                        return true;
                                     }
                                 }
                                 let sidebar_limit = match self
@@ -1689,11 +1649,34 @@ impl ShellGuiState {
                             InputEvent::KeyPress { key, modifiers } => {
                                 let is_cc =
                                     self.panel_manager.active() == Some(&PanelId::ControlCenter);
+                                let no_prompt = self.cc_network_prompt.is_none()
+                                    && self.cc_bluetooth_pairing.is_none()
+                                    && self.cc_reply_state.is_none();
                                 let tabs = self.control_center_visible_tabs();
                                 let cur = tabs
                                     .iter()
                                     .position(|t| *t == self.control_center.active_tab)
                                     .unwrap_or(0);
+                                if is_cc
+                                    && no_prompt
+                                    && (modifiers.control || modifiers.alt)
+                                    && !modifiers.shift
+                                {
+                                    let d = key.strip_prefix("KP_").unwrap_or(key.as_str());
+                                    if d.len() == 1 && matches!(d.as_bytes()[0], b'1'..=b'9') {
+                                        let idx = (d.as_bytes()[0] - b'1') as usize;
+                                        if let Some(&tab) = tabs.get(idx) {
+                                            self.cc_keyboard_focused_hit = None;
+                                            self.cc_scroll = 0.0;
+                                            self.apply_control_center_action(
+                                                ControlCenterAction::SwitchTab(tab),
+                                            );
+                                            self.dirty = true;
+                                            self.mark_panel_dirty();
+                                            return true;
+                                        }
+                                    }
+                                }
                                 match key.as_str() {
                                     "Tab" if is_cc => {
                                         if !tabs.is_empty() {
@@ -1737,7 +1720,7 @@ impl ShellGuiState {
                                         }
                                     }
                                     "Page_Up" | "PageUp" => {
-                                        if is_cc {
+                                        if is_cc && !modifiers.shift {
                                             if !tabs.is_empty() {
                                                 let next = (cur + tabs.len() - 1) % tabs.len();
                                                 self.cc_keyboard_focused_hit = None;
@@ -1749,6 +1732,54 @@ impl ShellGuiState {
                                         } else {
                                             self.cc_scroll =
                                                 (self.cc_scroll - 180.0).clamp(0.0, 2000.0);
+                                            self.mark_panel_dirty();
+                                            return true;
+                                        }
+                                    }
+                                    "Left" | "ArrowLeft" | "Right" | "ArrowRight"
+                                        if is_cc
+                                            && no_prompt
+                                            && !modifiers.control
+                                            && !modifiers.alt =>
+                                    {
+                                        if let Some(fid) = self.cc_keyboard_focused_hit.clone() {
+                                            let step = if modifiers.shift { 1 } else { 5 };
+                                            let delta =
+                                                if matches!(key.as_str(), "Left" | "ArrowLeft") {
+                                                    -step
+                                                } else {
+                                                    step
+                                                };
+                                            if self.adjust_cc_slider_by_delta(&fid, delta) {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                    "m" | "M"
+                                        if is_cc
+                                            && no_prompt
+                                            && !modifiers.control
+                                            && !modifiers.alt =>
+                                    {
+                                        if self.cc_keyboard_focused_hit.as_deref()
+                                            == Some("slider:mic")
+                                        {
+                                            self.apply_control_center_action(
+                                                ControlCenterAction::ToggleMicMute,
+                                            );
+                                            self.dirty = true;
+                                            self.mark_panel_dirty();
+                                            return true;
+                                        }
+                                        if self.cc_keyboard_focused_hit.as_deref()
+                                            == Some("slider:volume")
+                                            || self.control_center.active_tab
+                                                == ControlCenterTab::Audio
+                                        {
+                                            self.apply_control_center_action(
+                                                ControlCenterAction::ToggleMute,
+                                            );
+                                            self.dirty = true;
                                             self.mark_panel_dirty();
                                             return true;
                                         }
@@ -1800,9 +1831,15 @@ impl ShellGuiState {
                                             return true;
                                         }
                                     }
-                                    "Home" => {
+                                    "Home" if no_prompt => {
                                         self.cc_scroll = 0.0;
                                         self.cc_keyboard_focused_hit = None;
+                                        self.mark_panel_dirty();
+                                        return true;
+                                    }
+                                    "End" if no_prompt => {
+                                        self.cc_scroll = 2000.0;
+                                        self.dirty = true;
                                         self.mark_panel_dirty();
                                         return true;
                                     }
@@ -5859,6 +5896,64 @@ impl ShellGuiState {
                 });
                 self.mark_tray_dirty();
             }
+        }
+    }
+
+    fn adjust_cc_slider_by_delta(&mut self, hit_id: &str, delta: i32) -> bool {
+        let max_vol = if self.settings.config.audio.enable_overdrive {
+            150
+        } else {
+            100
+        };
+        let min_b = min_brightness_percent(&self.settings.config.brightness);
+        match hit_id {
+            "slider:volume" => {
+                let next = (i32::from(self.audio_volume) + delta).clamp(0, max_vol) as u8;
+                self.set_volume_live(next);
+                self.dirty = true;
+                self.mark_panel_dirty();
+                true
+            }
+            "slider:mic" => {
+                let cur = (self.control_center.mic_volume * 100.0).round() as i32;
+                let next = (cur + delta).clamp(0, 100) as u8;
+                self.set_mic_volume_live(next);
+                self.dirty = true;
+                self.mark_panel_dirty();
+                true
+            }
+            "slider:brightness" => {
+                let cur = i32::from(self.brightness_percent.unwrap_or(70));
+                let next = (cur + delta).clamp(i32::from(min_b), 100) as u8;
+                self.set_brightness_live(next);
+                self.dirty = true;
+                self.mark_panel_dirty();
+                true
+            }
+            id if id.starts_with("slider:monitor:") => {
+                if let Some(mon_idx) = id
+                    .strip_prefix("slider:monitor:")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    if let Some(display) = self.monitor_displays.get_mut(mon_idx) {
+                        if display.controllable {
+                            let min_f = f32::from(min_b) / 100.0;
+                            let next =
+                                (display.brightness + delta as f32 / 100.0).clamp(min_f, 1.0);
+                            display.brightness = next;
+                            let disp_id = display.id.clone();
+                            self.pending_monitor_brightness.push((disp_id, next));
+                            self.control_center.brightness = next;
+                            self.brightness_percent = Some((next * 100.0).round() as u8);
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
         }
     }
 }
