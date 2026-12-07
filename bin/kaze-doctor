@@ -42,12 +42,13 @@ local styles = require("kaze.styles")
 local toml_diff = require("kaze.toml_diff")
 
 local function usage(out)
-    out:write("Usage: kaze-doctor [--offline] [--profile minimal|full] [--diff [--template PATH]] [--resources] [-h|--help]\n")
+    out:write("Usage: kaze-doctor [--offline] [--profile minimal|full] [--diff [--template PATH]] [--resources [--json]] [-h|--help]\n")
 end
 
 local offline = false
 local diff_mode = false
 local resources_mode = false
+local json_mode = false
 local cli_profile = nil
 local cli_template = nil
 do
@@ -60,6 +61,8 @@ do
             diff_mode = true
         elseif a == "--resources" then
             resources_mode = true
+        elseif a == "--json" then
+            json_mode = true
         elseif a == "--template" then
             i = i + 1
             cli_template = arg[i]
@@ -94,6 +97,12 @@ end
 
 if cli_profile and cli_profile ~= "minimal" and cli_profile ~= "full" then
     io.stderr:write(string.format("kaze-doctor: invalid profile '%s' (expected minimal or full)\n", cli_profile))
+    os.exit(2)
+end
+
+if json_mode and not resources_mode then
+    io.stderr:write("kaze-doctor: --json is only supported with --resources\n")
+    usage(io.stderr)
     os.exit(2)
 end
 
@@ -160,6 +169,15 @@ if diff_mode then
 end
 
 if resources_mode then
+    local SHELL_PSS_BUDGET_MIB = 65.0
+    local SESSION_PSS_BUDGET_MIB = 95.0
+    local SHELL_THREADS_BUDGET = 7
+
+    local proc_root = os.getenv("KAZE_DOCTOR_PROC_ROOT")
+    if not proc_root or proc_root == "" then
+        proc_root = "/proc"
+    end
+
     local function read_proc_field(path, prefix)
         local raw = fs.read_file(path)
         if not raw then
@@ -174,22 +192,27 @@ if resources_mode then
     end
 
     local function read_pss_kib(pid)
-        local val = read_proc_field("/proc/" .. tostring(pid) .. "/smaps_rollup", "Pss:")
+        local val = read_proc_field(proc_root .. "/" .. tostring(pid) .. "/smaps_rollup", "Pss:")
         if not val then
             return nil
         end
         return tonumber(val:match("^(%d+)"))
     end
 
+    local function round1(val)
+        return math.floor(val * 10 + 0.5) / 10
+    end
+
     local my_uid = fs.capture("id -u 2>/dev/null")
     my_uid = my_uid and my_uid:match("^(%d+)") or nil
-    local proc_list = fs.capture("ls -1 /proc 2>/dev/null") or ""
+    local proc_list = fs.capture("ls -1 " .. fs.shell_quote(proc_root) .. " 2>/dev/null") or ""
 
     local shell_pid = nil
     local shell_pss_kib = nil
     local shell_threads = nil
     local session_pss_kib = 0
     local session_procs = {}
+    local session_proc_items = {}
     local active_portals = {}
     local PORTAL_NAMES = {
         ["xdg-desktop-por"] = true,
@@ -205,11 +228,11 @@ if resources_mode then
 
     for entry in proc_list:gmatch("[^\r\n]+") do
         if entry:match("^%d+$") then
-            local status_path = "/proc/" .. entry .. "/status"
+            local status_path = proc_root .. "/" .. entry .. "/status"
             local pname = read_proc_field(status_path, "Name:")
             local puid_line = read_proc_field(status_path, "Uid:")
             local puid = puid_line and puid_line:match("^(%d+)") or nil
-            if pname and (not my_uid or puid == my_uid) then
+            if pname and (not my_uid or not puid or puid == my_uid) then
                 if PORTAL_NAMES[pname] then
                     active_portals[#active_portals + 1] = pname .. " (pid " .. entry .. ")"
                 end
@@ -223,22 +246,68 @@ if resources_mode then
                     if pk then
                         session_pss_kib = session_pss_kib + pk
                         session_procs[#session_procs + 1] = string.format("%s=%.1fMiB", pname, pk / 1024.0)
+                        session_proc_items[#session_proc_items + 1] = {
+                            name = pname,
+                            pss_mib = round1(pk / 1024.0),
+                        }
                     end
                 end
             end
         end
     end
 
+    local render_info = nil
+    if shell_pid and fs.command_exists("kaze-shell") then
+        local raw_inspect = fs.capture("kaze-shell inspect 2>/dev/null")
+        if raw_inspect and raw_inspect:find("%S") then
+            local ok_j, parsed = pcall(json.decode, raw_inspect)
+            if ok_j and type(parsed) == "table" and type(parsed.render) == "table" then
+                render_info = parsed.render
+            end
+        end
+    end
+
+    local shell_pss_mib = shell_pss_kib and (shell_pss_kib / 1024.0) or nil
+    local session_pss_mib = session_pss_kib / 1024.0
+    local shell_ok = (shell_pid == nil)
+        or ((shell_pss_mib == nil or shell_pss_mib <= SHELL_PSS_BUDGET_MIB)
+            and (shell_threads == nil or shell_threads <= SHELL_THREADS_BUDGET))
+
+    if json_mode then
+        local payload = {
+            shell = {
+                running = shell_pid ~= nil,
+                pid = shell_pid and tonumber(shell_pid) or nil,
+                pss_mib = shell_pss_mib and round1(shell_pss_mib) or nil,
+                threads = shell_threads,
+                budget_pss_mib = SHELL_PSS_BUDGET_MIB,
+                budget_threads = SHELL_THREADS_BUDGET,
+                ok = shell_ok,
+            },
+            session = {
+                pss_mib = round1(session_pss_mib),
+                budget_pss_mib = SESSION_PSS_BUDGET_MIB,
+                procs = session_proc_items,
+            },
+            portals = {
+                count = #active_portals,
+                active = active_portals,
+            },
+            render = render_info,
+        }
+        io.stdout:write(json.encode(payload) .. "\n")
+        os.exit(0)
+    end
+
     io.stdout:write("kaze-doctor --resources (passive /proc snapshot)\n")
     if shell_pid then
-        local pss_mib = shell_pss_kib and (shell_pss_kib / 1024.0) or nil
-        if pss_mib then
-            local budget_tag = pss_mib <= 100.0 and "OK" or "WARN"
+        if shell_pss_mib then
+            local budget_tag = shell_ok and "OK" or "WARN"
             io.stdout:write(string.format(
-                "[%s] kaze-shell pid=%s pss=%.1f MiB (T0 budget <= 100 MiB) threads=%s\n",
+                "[%s] kaze-shell pid=%s pss=%.1f MiB (T0 budget <= 65 MiB) threads=%s\n",
                 budget_tag,
                 shell_pid,
-                pss_mib,
+                shell_pss_mib,
                 tostring(shell_threads or "?")
             ))
         else
@@ -249,9 +318,11 @@ if resources_mode then
     end
 
     if #session_procs > 0 then
+        local sess_tag = session_pss_mib <= SESSION_PSS_BUDGET_MIB and "OK" or "WARN"
         io.stdout:write(string.format(
-            "[INFO] session sample pss=%.1f MiB (%s)\n",
-            session_pss_kib / 1024.0,
+            "[%s] session sample pss=%.1f MiB (T0 budget <= 95 MiB) (%s)\n",
+            sess_tag,
+            session_pss_mib,
             table.concat(session_procs, ", ")
         ))
     end
@@ -262,22 +333,15 @@ if resources_mode then
         io.stdout:write(string.format("[WARN] portals: %d active (%s)\n", #active_portals, table.concat(active_portals, ", ")))
     end
 
-    if shell_pid and fs.command_exists("kaze-shell") then
-        local raw_inspect = fs.capture("kaze-shell inspect 2>/dev/null")
-        if raw_inspect and raw_inspect:find("%S") then
-            local ok_j, parsed = pcall(json.decode, raw_inspect)
-            if ok_j and type(parsed) == "table" and type(parsed.render) == "table" then
-                local r = parsed.render
-                io.stdout:write(string.format(
-                    "[INFO] render: backend=%s gpuActive=%s gpuFallbacks=%s shmCommits=%s p95FrameUs=%s\n",
-                    tostring(r.backendMode or "?"),
-                    tostring(r.gpuActive),
-                    tostring(r.gpuFallbacks or 0),
-                    tostring(r.shmCommits or 0),
-                    tostring(r.p95FrameUs or 0)
-                ))
-            end
-        end
+    if render_info then
+        io.stdout:write(string.format(
+            "[INFO] render: backend=%s gpuActive=%s gpuFallbacks=%s shmCommits=%s p95FrameUs=%s\n",
+            tostring(render_info.backendMode or "?"),
+            tostring(render_info.gpuActive),
+            tostring(render_info.gpuFallbacks or 0),
+            tostring(render_info.shmCommits or 0),
+            tostring(render_info.p95FrameUs or 0)
+        ))
     end
     os.exit(0)
 end

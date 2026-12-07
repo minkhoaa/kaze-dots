@@ -2508,6 +2508,54 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(sb:get_dnd(), "off", "DND must be restored to off")
     end)
   end)
+
+  test("bb.display.named_profiles_lifecycle", function()
+    with_sandbox(function(sb)
+      local json = require("kaze.json")
+
+      for _, bad_argv in ipairs({
+        { "profile" },
+        { "profile", "bogus" },
+        { "profile", "save" },
+        { "profile", "save", "-bad" },
+        { "profile", "save", "bad/name" },
+        { "profile", "apply", "has space" },
+        { "profile", "rm", "../escape" },
+      }) do
+        local r = sb:run(bad_argv)
+        assert_eq(r.code, 2, "invalid profile command must exit 2")
+      end
+
+      assert_eq(sb:run({ "profile", "apply", "missing" }).code, 1, "missing profile apply must exit 1")
+      assert_eq(sb:run({ "profile", "rm", "missing" }).code, 1, "missing profile rm must exit 1")
+
+      local r_empty = sb:run({ "profile", "list", "--json" })
+      assert_eq(r_empty.code, 0, "empty profile list --json failed: " .. r_empty.stderr)
+      local empty_parsed = json.decode(r_empty.stdout)
+      assert_eq(#empty_parsed.profiles, 0, "expected 0 initial profiles")
+
+      local r_save = sb:run({ "profile", "save", "desk-work" })
+      assert_eq(r_save.code, 0, "profile save failed: " .. r_save.stderr)
+
+      local r_list = sb:run({ "profile", "list" })
+      assert_eq(r_list.code, 0, "profile list failed")
+      assert_contains(r_list.stdout, "desk-work", "profile list must include desk-work")
+
+      local r_list_j = sb:run({ "profile", "list", "--json" })
+      assert_eq(r_list_j.code, 0, "profile list --json failed")
+      local parsed_list = json.decode(r_list_j.stdout)
+      assert_eq(parsed_list.profiles[1], "desk-work", "profile list --json must contain desk-work")
+
+      sb:clear_logs()
+      local r_apply = sb:run({ "profile", "apply", "desk-work" })
+      assert_eq(r_apply.code, 0, "profile apply failed: " .. r_apply.stderr)
+      assert_true(#sb:eval_chunks() >= 1, "profile apply must emit hl.monitor eval")
+
+      local r_rm = sb:run({ "profile", "rm", "desk-work" })
+      assert_eq(r_rm.code, 0, "profile rm failed: " .. r_rm.stderr)
+      assert_eq(sb:run({ "profile", "rm", "desk-work" }).code, 1, "second profile rm must exit 1")
+    end)
+  end)
 end
 
 return run_suite

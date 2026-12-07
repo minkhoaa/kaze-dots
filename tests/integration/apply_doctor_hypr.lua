@@ -1853,6 +1853,43 @@ return {
       assert_contains(r_doc.combined, "user desktop entry calls uwsm-app outside UWSM session", "kaze-doctor must warn on uwsm-app desktop entry outside UWSM")
     end)
   end)
+
+  test("bb.doctor.resources_budget_and_json", function()
+    with_sandbox({ minimal_bins = true }, function(sb)
+      local json = require("kaze.json")
+      local fs = require("kaze.fs")
+
+      local r_bad = run_doctor(sb, { "--json" })
+      assert_eq(r_bad.rc, 2, "--json without --resources must exit 2")
+
+      local fake_proc = sb.root .. "/fake_proc"
+      fs.mkdir_p(fake_proc .. "/1234")
+      write_file(fake_proc .. "/1234/status", "Name:\tkaze-shell\nThreads:\t4\n")
+      write_file(fake_proc .. "/1234/smaps_rollup", "Pss:\t57344 kB\n")
+      fs.mkdir_p(fake_proc .. "/1235")
+      write_file(fake_proc .. "/1235/status", "Name:\tfoot\nThreads:\t1\n")
+      write_file(fake_proc .. "/1235/smaps_rollup", "Pss:\t6144 kB\n")
+
+      local r_txt = run_doctor(sb, { "--resources" }, { env = { KAZE_DOCTOR_PROC_ROOT = fake_proc } })
+      assert_eq(r_txt.rc, 0, "--resources text failed:\n" .. r_txt.combined)
+      assert_contains(r_txt.stdout, "<= 65 MiB", "--resources text must show 65 MiB T0 budget")
+      assert_contains(r_txt.stdout, "<= 95 MiB", "--resources text must show 95 MiB session budget")
+
+      local r_json = run_doctor(sb, { "--resources", "--json" }, { env = { KAZE_DOCTOR_PROC_ROOT = fake_proc } })
+      assert_eq(r_json.rc, 0, "--resources --json failed:\n" .. r_json.combined)
+      local parsed = json.decode(r_json.stdout)
+      assert_eq(parsed.shell.running, true, "shell.running must be true")
+      assert_eq(parsed.shell.pid, 1234, "shell.pid must match")
+      assert_eq(parsed.shell.pss_mib, 56, "shell.pss_mib must be 56.0")
+      assert_eq(parsed.shell.threads, 4, "shell.threads must be 4")
+      assert_eq(parsed.shell.budget_pss_mib, 65, "shell budget_pss_mib must be 65")
+      assert_eq(parsed.shell.budget_threads, 7, "shell budget_threads must be 7")
+      assert_eq(parsed.shell.ok, true, "shell.ok must be true")
+      assert_eq(parsed.session.budget_pss_mib, 95, "session budget_pss_mib must be 95")
+      assert_eq(parsed.session.pss_mib, 62, "session pss_mib must sum kaze-shell + foot")
+      assert_eq(parsed.portals.count, 0, "portals.count must be 0")
+    end)
+  end)
 end
 
 return run_suite
