@@ -169,6 +169,7 @@ impl AsyncLockAuth {
                     std::ptr::write_volatile(byte, 0);
                 }
             }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             drop(password);
             let event = match outcome {
                 Ok((ok, message)) => LockAuthEvent::PamResult {
@@ -302,7 +303,7 @@ pub fn session_command_for(
 ) -> Option<(String, Vec<String>)> {
     let (program, args): (&str, Vec<String>) = match action {
         SessionAction::Logout => {
-            if hypr_sig.is_some() {
+            if hypr_sig.is_some_and(|sig| !sig.is_empty()) {
                 ("hyprctl", ["dispatch", "exit"].map(str::to_owned).to_vec())
             } else {
                 let username = current_username()?.into_string().ok()?;
@@ -358,12 +359,15 @@ pub fn parse_hyprland_event_line(line: &str) -> Option<HyprlandEvent> {
     let (kind, value) = line.trim_end_matches(['\r', '\n']).split_once(">>")?;
     match kind {
         "workspace" => Some(HyprlandEvent::WorkspaceChanged(value.to_owned())),
-        "workspacev2" => {
+        "workspacev2" | "createworkspacev2" | "destroyworkspacev2" | "renameworkspace" => {
             let name = value.split_once(',').map_or(value, |(_, name)| name);
             Some(HyprlandEvent::WorkspaceChanged(name.to_owned()))
         }
-        "createworkspace" | "createworkspacev2" | "destroyworkspace" | "destroyworkspacev2"
-        | "moveworkspace" | "moveworkspacev2" | "renameworkspace" => {
+        "moveworkspacev2" => {
+            let name = value.split(',').nth(1).unwrap_or(value);
+            Some(HyprlandEvent::WorkspaceChanged(name.to_owned()))
+        }
+        "createworkspace" | "destroyworkspace" | "moveworkspace" => {
             Some(HyprlandEvent::WorkspaceChanged(value.to_owned()))
         }
         "activewindow" => {
@@ -374,7 +378,10 @@ pub fn parse_hyprland_event_line(line: &str) -> Option<HyprlandEvent> {
             ))
         }
         "activewindowv2" | "openwindow" | "closewindow" | "movewindow" | "movewindowv2"
-        | "windowtitle" | "windowtitlev2" => Some(HyprlandEvent::WindowEvent),
+        | "windowtitle" | "windowtitlev2" | "activespecial" | "activespecialv2"
+        | "changefloatingmode" | "pin" | "togglegroup" | "moveintogroup" | "moveoutofgroup" => {
+            Some(HyprlandEvent::WindowEvent)
+        }
         "focusedmon" | "focusedmonv2" => {
             let (monitor, workspace) = value.split_once(',')?;
             Some(HyprlandEvent::MonitorChanged(
@@ -397,16 +404,22 @@ pub fn parse_hyprland_event_line(line: &str) -> Option<HyprlandEvent> {
     }
 }
 
+const MAX_PENDING_BYTES: usize = 256 * 1024;
+
 pub struct HyprlandEventStream {
     stream: UnixStream,
     pending: Vec<u8>,
     closed: bool,
+    discarding_oversized: bool,
 }
 
 impl HyprlandEventStream {
     pub fn connect() -> Option<Self> {
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
         let signature = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+        if runtime_dir.is_empty() || signature.is_empty() {
+            return None;
+        }
         let path = std::path::PathBuf::from(runtime_dir)
             .join("hypr")
             .join(signature)
@@ -417,6 +430,7 @@ impl HyprlandEventStream {
             stream,
             pending: Vec::new(),
             closed: false,
+            discarding_oversized: false,
         })
     }
 
@@ -435,13 +449,29 @@ impl HyprlandEventStream {
                     break;
                 }
                 Ok(count) => {
-                    self.pending.extend_from_slice(&buffer[..count]);
-                    while let Some(index) = self.pending.iter().position(|byte| *byte == b'\n') {
-                        let line: Vec<_> = self.pending.drain(..=index).collect();
-                        if let Ok(line) = std::str::from_utf8(&line) {
-                            if let Some(event) = parse_hyprland_event_line(line) {
-                                events.push(event);
+                    let mut slice = &buffer[..count];
+                    if self.discarding_oversized {
+                        if let Some(newline) = slice.iter().position(|byte| *byte == b'\n') {
+                            self.discarding_oversized = false;
+                            slice = &slice[newline + 1..];
+                        } else {
+                            continue;
+                        }
+                    }
+                    if !slice.is_empty() {
+                        self.pending.extend_from_slice(slice);
+                        while let Some(index) = self.pending.iter().position(|byte| *byte == b'\n')
+                        {
+                            let line: Vec<_> = self.pending.drain(..=index).collect();
+                            if let Ok(line) = std::str::from_utf8(&line) {
+                                if let Some(event) = parse_hyprland_event_line(line) {
+                                    events.push(event);
+                                }
                             }
+                        }
+                        if self.pending.len() > MAX_PENDING_BYTES {
+                            self.pending.clear();
+                            self.discarding_oversized = true;
                         }
                     }
                 }
@@ -472,6 +502,7 @@ mod tests {
             stream,
             pending: Vec::new(),
             closed: false,
+            discarding_oversized: false,
         })
     }
 
@@ -480,6 +511,50 @@ mod tests {
         assert_eq!(
             parse_hyprland_event_line("workspace>>2"),
             Some(HyprlandEvent::WorkspaceChanged("2".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("createworkspacev2>>3,dev"),
+            Some(HyprlandEvent::WorkspaceChanged("dev".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("destroyworkspacev2>>3,dev"),
+            Some(HyprlandEvent::WorkspaceChanged("dev".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("moveworkspacev2>>4,code,DP-1"),
+            Some(HyprlandEvent::WorkspaceChanged("code".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("renameworkspace>>4,web"),
+            Some(HyprlandEvent::WorkspaceChanged("web".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("activespecial>>special:scratch,DP-1"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("activespecialv2>>-98,special:scratch,DP-1"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("pin>>0x1234,1"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("changefloatingmode>>0x1234,1"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("togglegroup>>1,0x1234"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("moveintogroup>>0x1234"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("moveoutofgroup>>0x1234"),
+            Some(HyprlandEvent::WindowEvent)
         );
         assert_eq!(
             parse_hyprland_event_line("activewindow>>foot,bash"),
@@ -536,6 +611,10 @@ mod tests {
             session_command_for(SessionAction::Logout, None),
             expected_logout
         );
+        assert_eq!(
+            session_command_for(SessionAction::Logout, Some("")),
+            expected_logout
+        );
         assert_eq!(session_command_for(SessionAction::Lock, None), None);
         assert_eq!(
             session_command_for(SessionAction::Lock, Some("instance")),
@@ -564,6 +643,38 @@ mod tests {
         drop(writer);
         assert!(stream.drain_events().is_empty());
         assert!(stream.is_closed());
+        Ok(())
+    }
+
+    #[test]
+    fn stream_discards_oversized_partial_line_and_recovers() -> io::Result<()> {
+        let (mut writer, reader) = UnixStream::pair()?;
+        let mut stream = event_stream(reader)?;
+        let writer_thread = std::thread::spawn(move || -> io::Result<()> {
+            let chunk = vec![b'x'; 16 * 1024];
+            for _ in 0..18 {
+                writer.write_all(&chunk)?;
+            }
+            writer.write_all(b"workspace>>ignored\nworkspace>>9\n")?;
+            writer.flush()
+        });
+        let mut collected = Vec::new();
+        for _ in 0..64 {
+            collected.extend(stream.drain_events());
+            if !collected.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        writer_thread
+            .join()
+            .map_err(|_| io::Error::other("writer thread panicked"))??;
+        collected.extend(stream.drain_events());
+        assert_eq!(
+            collected,
+            vec![HyprlandEvent::WorkspaceChanged("9".to_owned())]
+        );
+        assert!(stream.pending.len() <= MAX_PENDING_BYTES);
         Ok(())
     }
 

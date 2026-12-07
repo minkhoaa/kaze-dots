@@ -31,9 +31,18 @@ pub struct LiveWindow {
     pub focused: bool,
 }
 
+const MAX_UNIX_PENDING_BYTES: usize = 256 * 1024;
+
+struct UnixEventStream {
+    stream: UnixStream,
+    pending: Vec<u8>,
+    closed: bool,
+    discarding_oversized: bool,
+}
+
 enum EventStream {
     Hyprland(HyprlandEventStream),
-    Unix(UnixStream, Vec<u8>, bool),
+    Unix(UnixEventStream),
 }
 
 pub struct LiveCompositor {
@@ -62,11 +71,13 @@ impl Default for LiveCompositor {
 
 impl LiveCompositor {
     pub fn new() -> Self {
-        let kind = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        let kind = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")
+            .is_some_and(|value| !value.is_empty())
+        {
             CompositorKind::Hyprland
-        } else if std::env::var_os("NIRI_SOCKET").is_some() {
+        } else if std::env::var_os("NIRI_SOCKET").is_some_and(|value| !value.is_empty()) {
             CompositorKind::Niri
-        } else if std::env::var_os("SWAYSOCK").is_some() {
+        } else if std::env::var_os("SWAYSOCK").is_some_and(|value| !value.is_empty()) {
             CompositorKind::Sway
         } else {
             CompositorKind::Unknown
@@ -137,7 +148,7 @@ impl LiveCompositor {
         if let Some(stream) = self.event_stream.as_ref() {
             return match stream {
                 EventStream::Hyprland(stream) if !stream.is_closed() => Some(stream.raw_fd()),
-                EventStream::Unix(stream, _, false) => Some(stream.as_raw_fd()),
+                EventStream::Unix(unix) if !unix.closed => Some(unix.stream.as_raw_fd()),
                 _ => None,
             };
         }
@@ -288,95 +299,144 @@ impl LiveCompositor {
                     disconnected = true;
                 }
             }
-            Some(EventStream::Unix(stream, pending, closed)) => {
+            Some(EventStream::Unix(unix)) => {
                 let mut buffer = [0; 8192];
                 loop {
-                    match stream.read(&mut buffer) {
+                    match unix.stream.read(&mut buffer) {
                         Ok(0) => {
-                            *closed = true;
+                            unix.closed = true;
                             disconnected = true;
                             break;
                         }
                         Ok(count) => {
-                            pending.extend_from_slice(&buffer[..count]);
-                            if pending.len() > 1024 * 1024 {
-                                pending.clear();
-                                need_refresh = true;
-                            }
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            *closed = true;
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-                match self.kind {
-                    CompositorKind::Niri => {
-                        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-                            let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
-                            if let Ok(line) = std::str::from_utf8(&line_bytes) {
-                                let trimmed = line.trim();
-                                if !trimmed.is_empty() {
-                                    if apply_niri_stream_line(
-                                        trimmed,
-                                        &mut self.workspaces,
-                                        &mut self.workspace_outputs,
-                                        &mut self.focused_output,
-                                        &mut self.windows,
-                                        &mut self.active_window_title,
-                                        &mut self.active_layout,
-                                        &mut self.alerts,
-                                    ) {
-                                        state_changed = true;
-                                    } else {
+                            let mut slice = &buffer[..count];
+                            match self.kind {
+                                CompositorKind::Niri => {
+                                    if unix.discarding_oversized {
+                                        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                                            unix.discarding_oversized = false;
+                                            slice = &slice[nl + 1..];
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+                                    if !slice.is_empty() {
+                                        unix.pending.extend_from_slice(slice);
+                                        while let Some(pos) =
+                                            unix.pending.iter().position(|&b| b == b'\n')
+                                        {
+                                            let line_bytes: Vec<u8> =
+                                                unix.pending.drain(..=pos).collect();
+                                            if let Ok(line) = std::str::from_utf8(&line_bytes) {
+                                                let trimmed = line.trim();
+                                                if !trimmed.is_empty() {
+                                                    if apply_niri_stream_line(
+                                                        trimmed,
+                                                        &mut self.workspaces,
+                                                        &mut self.workspace_outputs,
+                                                        &mut self.focused_output,
+                                                        &mut self.windows,
+                                                        &mut self.active_window_title,
+                                                        &mut self.active_layout,
+                                                        &mut self.alerts,
+                                                    ) {
+                                                        state_changed = true;
+                                                    } else {
+                                                        need_refresh = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if unix.pending.len() > MAX_UNIX_PENDING_BYTES {
+                                            unix.pending.clear();
+                                            unix.discarding_oversized = true;
+                                            need_refresh = true;
+                                        }
+                                    }
+                                }
+                                CompositorKind::Sway => {
+                                    unix.pending.extend_from_slice(slice);
+                                    loop {
+                                        if unix.pending.len() >= 6
+                                            && &unix.pending[..6] != b"i3-ipc"
+                                        {
+                                            if let Some(offset) = unix
+                                                .pending
+                                                .windows(6)
+                                                .position(|window| window == b"i3-ipc")
+                                            {
+                                                unix.pending.drain(..offset);
+                                            } else {
+                                                let keep = unix.pending.len().min(5);
+                                                let drain_len = unix.pending.len() - keep;
+                                                unix.pending.drain(..drain_len);
+                                                need_refresh = true;
+                                                break;
+                                            }
+                                        }
+                                        if unix.pending.len() < 14
+                                            || &unix.pending[..6] != b"i3-ipc"
+                                        {
+                                            break;
+                                        }
+                                        let Ok(len_bytes) = unix.pending[6..10].try_into() else {
+                                            break;
+                                        };
+                                        let Ok(kind_bytes) = unix.pending[10..14].try_into() else {
+                                            break;
+                                        };
+                                        let length = u32::from_ne_bytes(len_bytes) as usize;
+                                        let frame_kind = u32::from_ne_bytes(kind_bytes);
+                                        if length > MAX_UNIX_PENDING_BYTES {
+                                            unix.pending.clear();
+                                            need_refresh = true;
+                                            break;
+                                        }
+                                        if unix.pending.len() < 14 + length {
+                                            break;
+                                        }
+                                        let payload: Vec<u8> =
+                                            unix.pending.drain(..14 + length).skip(14).collect();
+                                        if let Ok(text) = std::str::from_utf8(&payload) {
+                                            if apply_sway_stream_frame(
+                                                frame_kind,
+                                                text,
+                                                &mut self.workspaces,
+                                                &mut self.focused_output,
+                                                &mut self.windows,
+                                                &mut self.active_window_title,
+                                                &mut self.alerts,
+                                            ) {
+                                                state_changed = true;
+                                            } else {
+                                                need_refresh = true;
+                                            }
+                                        } else {
+                                            need_refresh = true;
+                                        }
+                                    }
+                                    if unix.pending.len() > MAX_UNIX_PENDING_BYTES {
+                                        unix.pending.clear();
+                                        need_refresh = true;
+                                    }
+                                }
+                                _ => {
+                                    unix.pending.extend_from_slice(slice);
+                                    if unix.pending.len() > MAX_UNIX_PENDING_BYTES {
+                                        unix.pending.clear();
                                         need_refresh = true;
                                     }
                                 }
                             }
                         }
-                    }
-                    CompositorKind::Sway => {
-                        while pending.len() >= 14 && &pending[..6] == b"i3-ipc" {
-                            let Ok(len_bytes) = pending[6..10].try_into() else {
-                                break;
-                            };
-                            let Ok(kind_bytes) = pending[10..14].try_into() else {
-                                break;
-                            };
-                            let length = u32::from_ne_bytes(len_bytes) as usize;
-                            let frame_kind = u32::from_ne_bytes(kind_bytes);
-                            if length > 1024 * 1024 {
-                                pending.clear();
-                                need_refresh = true;
-                                break;
-                            }
-                            if pending.len() < 14 + length {
-                                break;
-                            }
-                            let payload: Vec<u8> = pending.drain(..14 + length).skip(14).collect();
-                            if let Ok(text) = std::str::from_utf8(&payload) {
-                                if apply_sway_stream_frame(
-                                    frame_kind,
-                                    text,
-                                    &mut self.workspaces,
-                                    &mut self.focused_output,
-                                    &mut self.windows,
-                                    &mut self.active_window_title,
-                                    &mut self.alerts,
-                                ) {
-                                    state_changed = true;
-                                } else {
-                                    need_refresh = true;
-                                }
-                            } else {
-                                need_refresh = true;
-                            }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            unix.closed = true;
+                            disconnected = true;
+                            break;
                         }
                     }
-                    _ => {}
                 }
             }
             None => {}
@@ -432,9 +492,7 @@ impl LiveCompositor {
     }
 
     pub fn minimize_window(&mut self, id: &str) -> Result<(), String> {
-        if id.is_empty() {
-            return Err("window id is empty".to_owned());
-        }
+        validate_ipc_arg(id, "window id")?;
         let toggled_to_minimized = !self.minimized_ids.contains(id);
         match self.kind {
             CompositorKind::Hyprland => {
@@ -541,6 +599,7 @@ impl LiveCompositor {
     }
 
     pub fn switch_workspace(&mut self, target: &str) -> Result<(), String> {
+        validate_ipc_arg(target, "workspace target")?;
         if matches!(target, "next" | "prev") && !self.workspaces.is_empty() {
             return self.switch_workspace_relative(if target == "prev" { -1 } else { 1 });
         }
@@ -609,9 +668,7 @@ impl LiveCompositor {
     }
 
     pub fn focus_window(&mut self, id: &str) -> Result<(), String> {
-        if id.is_empty() {
-            return Err("window id is empty".to_owned());
-        }
+        validate_ipc_arg(id, "window id")?;
         self.minimized_ids.remove(id);
         match self.kind {
             CompositorKind::Hyprland => {
@@ -643,9 +700,7 @@ impl LiveCompositor {
     }
 
     pub fn close_window(&mut self, id: &str) -> Result<(), String> {
-        if id.is_empty() {
-            return Err("window id is empty".to_owned());
-        }
+        validate_ipc_arg(id, "window id")?;
         self.minimized_ids.remove(id);
         match self.kind {
             CompositorKind::Hyprland => {
@@ -793,7 +848,7 @@ pub fn parse_niri_workspace_snapshot(
     };
     let mut workspace_outputs = HashMap::new();
     let mut focused_output = String::new();
-    let mut workspaces = Vec::new();
+    let mut indexed = Vec::new();
     for item in items {
         let Some(id_u64) = item.get("id").and_then(Value::as_u64) else {
             continue;
@@ -828,8 +883,10 @@ pub fn parse_niri_workspace_snapshot(
                 }
             }
         }
-        workspaces.push(Workspace { id, name, active });
+        indexed.push((index, Workspace { id, name, active }));
     }
+    indexed.sort_by_key(|(index, ws)| (*index, ws.id));
+    let workspaces = indexed.into_iter().map(|(_, ws)| ws).collect();
     (workspaces, workspace_outputs, focused_output)
 }
 
@@ -874,6 +931,7 @@ pub fn parse_sway_workspace_snapshot(
         }
         workspaces.push(Workspace { id, name, active });
     }
+    workspaces.sort_by_key(|ws| ws.id);
     (workspaces, workspace_outputs, focused_output)
 }
 
@@ -885,7 +943,12 @@ fn connect_event_stream(kind: &CompositorKind) -> Option<EventStream> {
             let mut stream = UnixStream::connect(path).ok()?;
             stream.set_nonblocking(true).ok()?;
             stream.write_all(b"\"EventStream\"\n").ok()?;
-            Some(EventStream::Unix(stream, Vec::new(), false))
+            Some(EventStream::Unix(UnixEventStream {
+                stream,
+                pending: Vec::new(),
+                closed: false,
+                discarding_oversized: false,
+            }))
         }
         CompositorKind::Sway => {
             let path = std::env::var_os("SWAYSOCK")?;
@@ -897,7 +960,12 @@ fn connect_event_stream(kind: &CompositorKind) -> Option<EventStream> {
             request.extend_from_slice(&2_u32.to_ne_bytes());
             request.extend_from_slice(payload);
             stream.write_all(&request).ok()?;
-            Some(EventStream::Unix(stream, Vec::new(), false))
+            Some(EventStream::Unix(UnixEventStream {
+                stream,
+                pending: Vec::new(),
+                closed: false,
+                discarding_oversized: false,
+            }))
         }
         CompositorKind::Unknown => None,
     }
@@ -1087,7 +1155,7 @@ fn platform_snapshot(
     let focused_output = platform.focused_output().unwrap_or_default().to_owned();
     let title = platform.focused_window().unwrap_or_default().to_owned();
     let mut workspace_outputs = HashMap::new();
-    let workspaces = platform
+    let mut workspaces: Vec<Workspace> = platform
         .workspaces_for_output(None)
         .into_iter()
         .enumerate()
@@ -1103,6 +1171,7 @@ fn platform_snapshot(
             }
         })
         .collect();
+    workspaces.sort_by_key(|ws| ws.id);
     let focused_win = platform.focused_window();
     let windows = platform
         .windows_for_output(None)
@@ -1532,6 +1601,16 @@ fn sway_command(command: &str) -> Result<(), String> {
     }))
 }
 
+fn validate_ipc_arg(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} is empty"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{label} contains control characters"));
+    }
+    Ok(())
+}
+
 fn sway_quote(value: &str) -> Result<String, String> {
     if value.is_empty() || value.chars().any(char::is_control) {
         return Err("invalid workspace target".to_owned());
@@ -1642,5 +1721,133 @@ mod tests {
         assert_eq!(sway_ws.len(), 1);
         assert_eq!(sway_outputs.get(&4).map(String::as_str), Some("HDMI-A-1"));
         assert_eq!(sway_focused, "HDMI-A-1");
+    }
+
+    #[test]
+    fn workspace_snapshots_sort_deterministically() {
+        let (niri_ws, _, _) = parse_niri_workspace_snapshot(
+            r#"{"workspaces":[{"id":9,"idx":2,"name":"two","is_active":false},{"id":3,"idx":1,"name":"one","is_active":true}]}"#,
+        );
+        let niri_ids: Vec<i32> = niri_ws.iter().map(|ws| ws.id).collect();
+        assert_eq!(niri_ids, vec![3, 9]);
+
+        let (sway_ws, _, _) = parse_sway_workspace_snapshot(
+            r#"[{"num":5,"name":"5:five","focused":false},{"num":2,"name":"2:two","focused":true}]"#,
+        );
+        let sway_ids: Vec<i32> = sway_ws.iter().map(|ws| ws.id).collect();
+        assert_eq!(sway_ids, vec![2, 5]);
+    }
+
+    #[test]
+    fn rejects_control_characters_in_ipc_targets_and_ids() {
+        let mut compositor = LiveCompositor {
+            kind: CompositorKind::Hyprland,
+            event_stream: None,
+            platform: None,
+            alerts: WorkspaceAlertService::default(),
+            workspaces: Vec::new(),
+            workspace_outputs: HashMap::new(),
+            focused_output: String::new(),
+            fullscreen_active: false,
+            active_submap: String::new(),
+            active_layout: String::new(),
+            active_window_title: String::new(),
+            windows: Vec::new(),
+            minimized_ids: HashSet::new(),
+            last_reconnect_attempt: None,
+            reconnect_backoff_secs: 1,
+        };
+        for bad in ["", "1\nexec evil", "0x12\r\n", "bad\0id", "\x1b[31m"] {
+            assert!(compositor.switch_workspace(bad).is_err());
+            assert!(compositor.focus_window(bad).is_err());
+            assert!(compositor.close_window(bad).is_err());
+            assert!(compositor.minimize_window(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn unix_event_stream_bounds_oversized_niri_and_sway_frames() -> std::io::Result<()> {
+        let (mut writer, reader) = UnixStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let mut niri = LiveCompositor {
+            kind: CompositorKind::Niri,
+            event_stream: Some(EventStream::Unix(UnixEventStream {
+                stream: reader,
+                pending: Vec::new(),
+                closed: false,
+                discarding_oversized: false,
+            })),
+            platform: None,
+            alerts: WorkspaceAlertService::default(),
+            workspaces: Vec::new(),
+            workspace_outputs: HashMap::new(),
+            focused_output: String::new(),
+            fullscreen_active: false,
+            active_submap: String::new(),
+            active_layout: String::new(),
+            active_window_title: String::new(),
+            windows: Vec::new(),
+            minimized_ids: HashSet::new(),
+            last_reconnect_attempt: None,
+            reconnect_backoff_secs: 1,
+        };
+        let writer_thread = std::thread::spawn(move || -> std::io::Result<()> {
+            let chunk = vec![b'a'; 16 * 1024];
+            for _ in 0..18 {
+                writer.write_all(&chunk)?;
+            }
+            writer.write_all(b"\n{\"KeyboardLayoutSwitched\":{\"idx\":2}}\n")?;
+            writer.flush()
+        });
+        for _ in 0..64 {
+            let _ = niri.dispatch_events();
+            if niri.active_layout() == Some("layout-2") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        writer_thread
+            .join()
+            .map_err(|_| std::io::Error::other("writer thread panicked"))??;
+        let _ = niri.dispatch_events();
+        assert_eq!(niri.active_layout(), Some("layout-2"));
+        if let Some(EventStream::Unix(unix)) = niri.event_stream.as_ref() {
+            assert!(unix.pending.len() <= MAX_UNIX_PENDING_BYTES);
+        }
+
+        let (mut sway_writer, sway_reader) = UnixStream::pair()?;
+        sway_reader.set_nonblocking(true)?;
+        let mut sway = LiveCompositor {
+            kind: CompositorKind::Sway,
+            event_stream: Some(EventStream::Unix(UnixEventStream {
+                stream: sway_reader,
+                pending: Vec::new(),
+                closed: false,
+                discarding_oversized: false,
+            })),
+            platform: None,
+            alerts: WorkspaceAlertService::default(),
+            workspaces: Vec::new(),
+            workspace_outputs: HashMap::new(),
+            focused_output: String::new(),
+            fullscreen_active: false,
+            active_submap: String::new(),
+            active_layout: String::new(),
+            active_window_title: String::new(),
+            windows: Vec::new(),
+            minimized_ids: HashSet::new(),
+            last_reconnect_attempt: None,
+            reconnect_backoff_secs: 1,
+        };
+        let mut oversized_hdr = Vec::from(&b"i3-ipc"[..]);
+        oversized_hdr.extend_from_slice(&((MAX_UNIX_PENDING_BYTES as u32) + 64).to_ne_bytes());
+        oversized_hdr.extend_from_slice(&0_u32.to_ne_bytes());
+        sway_writer.write_all(&oversized_hdr)?;
+        sway_writer.flush()?;
+        let _ = sway.dispatch_events();
+        if let Some(EventStream::Unix(unix)) = sway.event_stream.as_ref() {
+            assert!(unix.pending.is_empty());
+        }
+        Ok(())
     }
 }
