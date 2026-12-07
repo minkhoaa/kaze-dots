@@ -8,12 +8,13 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kaze_core::core::log::Logger;
 
 const LOG: Logger<'static> = Logger::new("hook_runner");
 const MAX_HOOK_OUTPUT_BYTES: usize = 8 * 1024;
+const MAX_QUEUED_HOOKS: usize = 64;
 
 pub type FailureCallback = Arc<dyn Fn(String) + Send + Sync + 'static>;
 
@@ -26,6 +27,7 @@ struct State {
     idle: Condvar,
     max_concurrent: usize,
     cancel: Option<Arc<AtomicBool>>,
+    timeout: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -56,8 +58,17 @@ impl Default for HookRunner {
 
 impl HookRunner {
     pub const DEFAULT_MAX_CONCURRENT: usize = 4;
+    pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
     pub fn new(max_concurrent: usize, cancel: Option<Arc<AtomicBool>>) -> Self {
+        Self::with_timeout(max_concurrent, cancel, Some(Self::DEFAULT_HOOK_TIMEOUT))
+    }
+
+    pub fn with_timeout(
+        max_concurrent: usize,
+        cancel: Option<Arc<AtomicBool>>,
+        timeout: Option<Duration>,
+    ) -> Self {
         Self {
             state: Arc::new(State {
                 work: Mutex::new(Work::default()),
@@ -68,6 +79,7 @@ impl HookRunner {
                     max_concurrent
                 },
                 cancel,
+                timeout,
             }),
         }
     }
@@ -86,6 +98,9 @@ impl HookRunner {
             let mut work = self.state.work.lock().expect("hook work lock poisoned");
             if work.shutdown || generation < work.current_generation {
                 return;
+            }
+            while work.queue.len() >= MAX_QUEUED_HOOKS {
+                let _ = work.queue.pop_front();
             }
             work.queue.push_back(QueuedHook {
                 command,
@@ -152,19 +167,42 @@ impl HookRunner {
             let worker_state = Arc::clone(state);
             let launch_failure = hook.on_failure.clone();
             if let Err(error) = thread::Builder::new().spawn(move || {
+                let _guard = RunningGuard {
+                    state: Arc::clone(&worker_state),
+                };
                 run_hook(&worker_state, hook);
-                worker_state
-                    .work
-                    .lock()
-                    .expect("hook work lock poisoned")
-                    .running -= 1;
-                Self::pump(&worker_state);
             }) {
                 LOG.warn(format_args!("failed to start hook: {error}"));
                 report_failure(state, launch_failure, || "Failed to start hook".into());
-                state.work.lock().expect("hook work lock poisoned").running -= 1;
+                let mut work = state.work.lock().expect("hook work lock poisoned");
+                work.running = work.running.saturating_sub(1);
+                if work.is_idle() || work.running == 0 {
+                    state.idle.notify_all();
+                }
+                return;
             }
         }
+    }
+}
+
+struct RunningGuard {
+    state: Arc<State>,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let mut work = match self.state.work.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        work.running = work.running.saturating_sub(1);
+        if work.is_idle() || work.running == 0 {
+            self.state.idle.notify_all();
+        }
+        drop(work);
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            HookRunner::pump(&self.state);
+        }));
     }
 }
 
@@ -203,11 +241,23 @@ fn report_failure(
     }
 }
 
+enum CaptureOutcome {
+    Exited(ExitStatus),
+    Cancelled,
+    TimedOut,
+}
+
 fn run_hook(state: &State, hook: QueuedHook) {
     let mut stderr = Vec::new();
     let exit_code = match capture(state, &hook.command, &mut stderr) {
-        Ok((status, false)) if status.success() => return,
-        Ok((status, _)) => status
+        Ok(CaptureOutcome::Exited(status)) if status.success() => return,
+        Ok(CaptureOutcome::Cancelled) => return,
+        Ok(CaptureOutcome::TimedOut) => {
+            LOG.warn(format_args!("hook timed out (command: {})", hook.command));
+            report_failure(state, hook.on_failure, || "Hook timed out".to_owned());
+            return;
+        }
+        Ok(CaptureOutcome::Exited(status)) => status
             .code()
             .or_else(|| status.signal().map(|sig| 128 + sig))
             .unwrap_or(-1),
@@ -234,21 +284,23 @@ fn run_hook(state: &State, hook: QueuedHook) {
     });
 }
 
-fn capture(state: &State, command: &str, stderr: &mut Vec<u8>) -> io::Result<(ExitStatus, bool)> {
+fn capture(state: &State, command: &str, stderr: &mut Vec<u8>) -> io::Result<CaptureOutcome> {
     let mut child = Command::new("/bin/sh")
         .args(["-lc", command])
         .process_group(0)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stdout = child.stdout.take().map(OwnedFd::from).map(File::from);
     let mut err = child.stderr.take().map(OwnedFd::from).map(File::from);
     let pidfd = open_pidfd(child.id());
+    let deadline = state.timeout.map(|limit| Instant::now() + limit);
     let result = (|| {
         for pipe in stdout.iter().chain(&err) {
             set_nonblocking(pipe)?;
         }
-        let timeout = match (&pidfd, &state.cancel) {
+        let base_timeout = match (&pidfd, &state.cancel) {
             (None, _) => 100,
             (Some(_), Some(_)) => 1_000,
             (Some(_), None) => -1,
@@ -259,14 +311,34 @@ fn capture(state: &State, command: &str, stderr: &mut Vec<u8>) -> io::Result<(Ex
             if let Some(status) = child.try_wait()? {
                 drain(&mut stdout, None);
                 drain(&mut err, Some(stderr));
-                return Ok((status, false));
+                return Ok(CaptureOutcome::Exited(status));
             }
             if state.cancelled() {
-                let status = terminate(&mut child, pidfd.as_ref())?;
+                let _ = terminate(&mut child, pidfd.as_ref())?;
                 drain(&mut stdout, None);
                 drain(&mut err, Some(stderr));
-                return Ok((status, true));
+                return Ok(CaptureOutcome::Cancelled);
             }
+            let timeout = if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = terminate(&mut child, pidfd.as_ref())?;
+                    drain(&mut stdout, None);
+                    drain(&mut err, Some(stderr));
+                    return Ok(CaptureOutcome::TimedOut);
+                }
+                let rem_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as i32;
+                if base_timeout < 0 {
+                    rem_ms
+                } else {
+                    base_timeout.min(rem_ms)
+                }
+            } else {
+                base_timeout
+            };
             poll(
                 &mut [
                     pollfd(stdout.as_ref()),
@@ -296,7 +368,7 @@ fn drain(pipe: &mut Option<File>, mut output: Option<&mut Vec<u8>>) {
             }
             Ok(len) => {
                 if let Some(output) = output.as_deref_mut() {
-                    let wanted = len.min(MAX_HOOK_OUTPUT_BYTES - output.len());
+                    let wanted = len.min(MAX_HOOK_OUTPUT_BYTES.saturating_sub(output.len()));
                     output.extend_from_slice(&buffer[..wanted]);
                 }
             }
@@ -506,6 +578,96 @@ mod tests {
         }
         assert!(!is_running(child));
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_terminates_hung_hook_and_reports_timeout() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pids");
+        let quoted = path.to_string_lossy().replace('\'', "'\\''");
+        let runner = HookRunner::with_timeout(1, None, Some(Duration::from_millis(150)));
+        let (tx, rx) = mpsc::channel();
+        runner.enqueue(
+            format!("sleep 30 & printf '%s %s\\n' \"$$\" \"$!\" > '{quoted}'; wait"),
+            0,
+            Some(Arc::new(move |message| {
+                let _ = tx.send(message);
+            })),
+        );
+        assert_eq!(rx.recv_timeout(TIMEOUT)?, "Hook timed out");
+        runner.wait_idle();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some((shell, child)) = text.trim_end().split_once(' ') {
+                assert!(!is_running(shell));
+                let deadline = Instant::now() + TIMEOUT;
+                while is_running(child) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!is_running(child));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hook_with_null_stdin_exits_without_hanging() -> Result<(), Box<dyn std::error::Error>> {
+        let runner = HookRunner::with_timeout(1, None, Some(Duration::from_secs(2)));
+        let (tx, rx) = mpsc::channel();
+        runner.enqueue(
+            "cat >/dev/null",
+            0,
+            Some(Arc::new(move |message| {
+                let _ = tx.send(message);
+            })),
+        );
+        runner.wait_idle();
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        Ok(())
+    }
+
+    #[test]
+    fn queue_cap_drops_oldest_entries_when_full() -> Result<(), Box<dyn std::error::Error>> {
+        let runner = HookRunner::new(1, None);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        runner.enqueue(
+            "exit 1",
+            0,
+            Some(Arc::new(move |_| {
+                let _ = entered_tx.send(());
+                let _ = resume_rx
+                    .lock()
+                    .expect("test lock poisoned")
+                    .recv_timeout(TIMEOUT);
+            })),
+        );
+        entered_rx.recv_timeout(TIMEOUT)?;
+
+        let (tx, rx) = mpsc::channel();
+        let report: FailureCallback = Arc::new(move |message| {
+            let _ = tx.send(message);
+        });
+        let total = MAX_QUEUED_HOOKS + 5;
+        for idx in 0..total {
+            runner.enqueue(
+                format!("printf 'h-{idx}' >&2; exit 1"),
+                0,
+                Some(Arc::clone(&report)),
+            );
+        }
+        assert_eq!(runner.pending_count(), MAX_QUEUED_HOOKS + 1);
+        let _ = resume_tx.send(());
+        runner.wait_idle();
+        let messages: Vec<String> = rx.try_iter().collect();
+        assert_eq!(messages.len(), MAX_QUEUED_HOOKS);
+        assert_eq!(messages.first().map(String::as_str), Some("h-5"));
+        assert_eq!(
+            messages.last().map(String::as_str),
+            Some(format!("h-{}", total - 1)).as_deref()
+        );
         Ok(())
     }
 
