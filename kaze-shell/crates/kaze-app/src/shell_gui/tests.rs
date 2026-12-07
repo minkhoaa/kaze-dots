@@ -4168,3 +4168,37 @@ fn control_center_app_stream_and_media_seek_sliders_support_keyboard_and_scroll(
     assert_eq!(state.media_position_us, 29_000_000);
     assert!(state.dirty_surfaces.contains("kaze-panel"));
 }
+
+#[test]
+fn region_capture_annotate_action_opens_annotation_studio_with_cropped_image() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::{ConfirmAction, RegionOutcome, ScreencopyImage};
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 200;
+    state.monitor_h = 100;
+    let frozen =
+        ScreencopyImage::from_raw(200, 100, vec![80u8; 200 * 100 * 4]).expect("valid frozen image");
+    let rect = LogicalRect {
+        x: 20,
+        y: 10,
+        width: 80,
+        height: 40,
+    };
+    state.finish_region_outcome(
+        RegionOutcome::Selected(rect, ConfirmAction::Annotate),
+        Some(frozen),
+    );
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("annotate".to_owned()))
+    );
+    let overlay = state
+        .annotation_overlay
+        .as_ref()
+        .expect("annotation overlay opened");
+    assert_eq!(
+        overlay.background().map(ScreencopyImage::dimensions),
+        Some((80, 40))
+    );
+}

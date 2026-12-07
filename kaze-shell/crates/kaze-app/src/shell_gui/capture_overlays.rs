@@ -68,6 +68,10 @@ impl ShellGuiState {
             return;
         };
         match confirm {
+            ConfirmAction::Annotate => {
+                self.open_annotation_overlay(Some(cropped));
+                return;
+            }
             ConfirmAction::Pin => {
                 self.open_pin_overlay(cropped, rect);
                 return;
@@ -91,13 +95,19 @@ impl ShellGuiState {
             ConfirmAction::ForceClipboard => true,
             ConfirmAction::ForceSave => false,
             ConfirmAction::Default => sc.copy_to_clipboard,
-            ConfirmAction::Pin | ConfirmAction::Ocr | ConfirmAction::Qr => false,
+            ConfirmAction::Annotate
+            | ConfirmAction::Pin
+            | ConfirmAction::Ocr
+            | ConfirmAction::Qr => false,
         };
         let save = match confirm {
             ConfirmAction::ForceSave => true,
             ConfirmAction::ForceClipboard => false,
             ConfirmAction::Default => sc.save_to_file,
-            ConfirmAction::Pin | ConfirmAction::Ocr | ConfirmAction::Qr => false,
+            ConfirmAction::Annotate
+            | ConfirmAction::Pin
+            | ConfirmAction::Ocr
+            | ConfirmAction::Qr => false,
         };
         let format = match sc.format {
             kaze_config::config_types::ScreenshotFormat::Jpeg => ScreenshotFormat::Jpeg,

@@ -21,6 +21,7 @@ pub enum ConfirmAction {
     Default,
     ForceClipboard,
     ForceSave,
+    Annotate,
     Pin,
     Ocr,
     Qr,
@@ -228,6 +229,10 @@ impl ScreenshotRegionOverlay {
                     RegionOverlayAction::Confirm(ConfirmAction::ForceSave),
                     "SAVE",
                 ),
+                (
+                    RegionOverlayAction::Confirm(ConfirmAction::Annotate),
+                    "ANNOTATE",
+                ),
                 (RegionOverlayAction::Confirm(ConfirmAction::Pin), "PIN"),
                 (RegionOverlayAction::Confirm(ConfirmAction::Ocr), "OCR"),
                 (RegionOverlayAction::Confirm(ConfirmAction::Qr), "QR"),
@@ -238,12 +243,24 @@ impl ScreenshotRegionOverlay {
                 (RegionOverlayAction::Cancel, "CANCEL"),
             ];
             let btn_h = 30.0;
-            let gap = 6.0;
-            let pad = 8.0;
-            let widths: Vec<f64> = items
+            let mut gap = 6.0;
+            let mut pad = 8.0;
+            let mut widths: Vec<f64> = items
                 .iter()
                 .map(|(_, text)| (measure_bitmap_text(text, 12.0).0 + 16.0).max(44.0))
                 .collect();
+            let avail_w = (out_w - 16.0).max(16.0);
+            let raw_total: f64 = widths.iter().sum::<f64>()
+                + gap * (items.len().saturating_sub(1) as f64)
+                + 2.0 * pad;
+            if raw_total > avail_w {
+                let scale = (avail_w / raw_total).clamp(0.1, 1.0);
+                for w in &mut widths {
+                    *w = (*w * scale).max(1.0);
+                }
+                gap *= scale;
+                pad *= scale;
+            }
             let total_w: f64 = widths.iter().sum::<f64>()
                 + gap * (items.len().saturating_sub(1) as f64)
                 + 2.0 * pad;
@@ -399,29 +416,119 @@ impl ScreenshotRegionOverlay {
         Some(RegionOutcome::Cancelled(self.valid_selection()))
     }
 
+    pub fn nudge_selection(&mut self, dx: f64, dy: f64) -> bool {
+        if !self.confirming() || !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let max_x = (self.desktop.right() - sel.width).max(self.desktop.x);
+        let max_y = (self.desktop.bottom() - sel.height).max(self.desktop.y);
+        let next = Rect {
+            x: (sel.x + dx).clamp(self.desktop.x, max_x),
+            y: (sel.y + dy).clamp(self.desktop.y, max_y),
+            width: sel.width,
+            height: sel.height,
+        };
+        if (next.x - sel.x).abs() < 1e-6 && (next.y - sel.y).abs() < 1e-6 {
+            return false;
+        }
+        self.selection = Some(next);
+        true
+    }
+
+    pub fn resize_selection(&mut self, dw: f64, dh: f64) -> bool {
+        if !self.confirming() || !dw.is_finite() || !dh.is_finite() {
+            return false;
+        }
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        let max_w = (self.desktop.right() - sel.x).max(2.0);
+        let max_h = (self.desktop.bottom() - sel.y).max(2.0);
+        let next = Rect {
+            x: sel.x,
+            y: sel.y,
+            width: (sel.width + dw).clamp(2.0, max_w),
+            height: (sel.height + dh).clamp(2.0, max_h),
+        };
+        if (next.width - sel.width).abs() < 1e-6 && (next.height - sel.height).abs() < 1e-6 {
+            return false;
+        }
+        self.selection = Some(next);
+        true
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        if !self.confirming() {
+            return false;
+        }
+        self.selection = None;
+        true
+    }
+
+    pub fn handle_key_with_modifiers(
+        &mut self,
+        key_name: &str,
+        ctrl: bool,
+        shift: bool,
+        space_modifier_held: bool,
+    ) -> (Option<RegionOutcome>, bool) {
+        if !self.active {
+            return (None, false);
+        }
+        if ctrl && key_name.eq_ignore_ascii_case("a") {
+            let prev = self.selection;
+            let out = self.select_all();
+            let changed = out.is_some() || self.selection != prev;
+            return (out, changed);
+        }
+        if self.confirming() {
+            let arrow_dir = match key_name {
+                "Left" | "ArrowLeft" => Some((-1.0, 0.0)),
+                "Right" | "ArrowRight" => Some((1.0, 0.0)),
+                "Up" | "ArrowUp" => Some((0.0, -1.0)),
+                "Down" | "ArrowDown" => Some((0.0, 1.0)),
+                _ => None,
+            };
+            if let Some((dx, dy)) = arrow_dir {
+                let step = if shift { 10.0 } else { 1.0 };
+                let changed = if ctrl {
+                    self.resize_selection(dx * step, dy * step)
+                } else {
+                    self.nudge_selection(dx * step, dy * step)
+                };
+                return (None, changed);
+            }
+            if matches!(key_name, "BackSpace" | "Backspace" | "Delete") {
+                return (None, self.clear_selection());
+            }
+        }
+        let outcome = match key_name {
+            "Escape" => self.cancel(),
+            "Return" | "KP_Enter" | "Enter" => self.confirm(ConfirmAction::Default),
+            "space" | " " if !space_modifier_held => self.confirm(ConfirmAction::Default),
+            "c" | "C" if self.confirming() => self.confirm(ConfirmAction::ForceClipboard),
+            "s" | "S" if self.confirming() => self.confirm(ConfirmAction::ForceSave),
+            "a" | "A" if !ctrl && self.confirming() => self.confirm(ConfirmAction::Annotate),
+            "p" | "P" if self.confirming() => self.confirm(ConfirmAction::Pin),
+            "t" | "T" | "o" | "O" if self.confirming() => self.confirm(ConfirmAction::Ocr),
+            "q" | "Q" if self.confirming() => self.confirm(ConfirmAction::Qr),
+            _ => None,
+        };
+        let changed = outcome.is_some();
+        (outcome, changed)
+    }
+
     pub fn handle_key(
         &mut self,
         key_name: &str,
         ctrl: bool,
         space_modifier_held: bool,
     ) -> Option<RegionOutcome> {
-        if !self.active {
-            return None;
-        }
-        if ctrl && key_name.eq_ignore_ascii_case("a") {
-            return self.select_all();
-        }
-        match key_name {
-            "Escape" => self.cancel(),
-            "Return" | "KP_Enter" | "Enter" => self.confirm(ConfirmAction::Default),
-            "space" | " " if !space_modifier_held => self.confirm(ConfirmAction::Default),
-            "c" | "C" if self.confirming() => self.confirm(ConfirmAction::ForceClipboard),
-            "s" | "S" if self.confirming() => self.confirm(ConfirmAction::ForceSave),
-            "p" | "P" if self.confirming() => self.confirm(ConfirmAction::Pin),
-            "t" | "T" if self.confirming() => self.confirm(ConfirmAction::Ocr),
-            "q" | "Q" if self.confirming() => self.confirm(ConfirmAction::Qr),
-            _ => None,
-        }
+        self.handle_key_with_modifiers(key_name, ctrl, false, space_modifier_held)
+            .0
     }
 
     pub fn paint_output(
@@ -615,6 +722,7 @@ impl ScreenshotRegionOverlay {
                 let text = match hit.action {
                     RegionOverlayAction::Confirm(ConfirmAction::ForceClipboard) => "COPY",
                     RegionOverlayAction::Confirm(ConfirmAction::ForceSave) => "SAVE",
+                    RegionOverlayAction::Confirm(ConfirmAction::Annotate) => "ANNOTATE",
                     RegionOverlayAction::Confirm(ConfirmAction::Pin) => "PIN",
                     RegionOverlayAction::Confirm(ConfirmAction::Ocr) => "OCR",
                     RegionOverlayAction::Confirm(ConfirmAction::Qr) => "QR",

@@ -841,40 +841,47 @@ impl ShellGuiState {
 
         let (ox, oy, ow, oh) =
             self.output_rect_for_name(output_name, self.monitor_w, self.monitor_h);
-        let handled_outcome = if let Some((ref mut overlay, _, _)) = self.region_overlay {
-            let out_rect = CapRect {
-                x: ox,
-                y: oy,
-                width: ow as i32,
-                height: oh as i32,
+        let (handled_outcome, key_changed) =
+            if let Some((ref mut overlay, _, _)) = self.region_overlay {
+                let out_rect = CapRect {
+                    x: ox,
+                    y: oy,
+                    width: ow as i32,
+                    height: oh as i32,
+                };
+                let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
+                match event {
+                    InputEvent::Press { position, button } => (
+                        overlay.press_in_output(
+                            oid,
+                            out_rect,
+                            CapPoint::new(f64::from(position.x), f64::from(position.y)),
+                            *button == 3 || *button == 0x111,
+                            false,
+                            false,
+                        ),
+                        false,
+                    ),
+                    InputEvent::Move(position) => {
+                        overlay.motion_in_output(
+                            out_rect,
+                            CapPoint::new(f64::from(position.x), f64::from(position.y)),
+                        );
+                        self.mark_panel_dirty();
+                        return true;
+                    }
+                    InputEvent::Release { .. } => (overlay.release(), false),
+                    InputEvent::KeyPress { key, modifiers } => overlay.handle_key_with_modifiers(
+                        key,
+                        modifiers.control,
+                        modifiers.shift,
+                        false,
+                    ),
+                    _ => (None, false),
+                }
+            } else {
+                (None, false)
             };
-            let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
-            match event {
-                InputEvent::Press { position, button } => overlay.press_in_output(
-                    oid,
-                    out_rect,
-                    CapPoint::new(f64::from(position.x), f64::from(position.y)),
-                    *button == 3 || *button == 0x111,
-                    false,
-                    false,
-                ),
-                InputEvent::Move(position) => {
-                    overlay.motion_in_output(
-                        out_rect,
-                        CapPoint::new(f64::from(position.x), f64::from(position.y)),
-                    );
-                    self.mark_panel_dirty();
-                    return true;
-                }
-                InputEvent::Release { .. } => overlay.release(),
-                InputEvent::KeyPress { key, modifiers } => {
-                    overlay.handle_key(key, modifiers.control, false)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
         if let Some(outcome) = handled_outcome {
             let frozen = self.region_overlay.take().and_then(|(_, img, _)| img);
             self.panel_manager.close();
@@ -882,7 +889,8 @@ impl ShellGuiState {
             self.mark_panel_dirty();
             return true;
         }
-        if matches!(event, InputEvent::Press { .. } | InputEvent::Release { .. }) {
+        if key_changed || matches!(event, InputEvent::Press { .. } | InputEvent::Release { .. }) {
+            self.dirty = true;
             self.mark_panel_dirty();
             return true;
         }

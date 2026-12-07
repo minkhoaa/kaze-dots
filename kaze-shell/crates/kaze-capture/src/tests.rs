@@ -524,7 +524,15 @@ fn region_overlay_multi_output_paint_cursor_hints_and_inputs() -> Result<()> {
     assert_eq!(painted_left.get_pixel(5, 5)[3], 140);
     assert_eq!(painted_left.get_pixel(180, 50)[3], 0);
     assert!(layout_left.dimension_badge.is_some());
-    assert_eq!(layout_left.action_hits.len(), 7);
+    assert_eq!(layout_left.action_hits.len(), 8);
+    assert!(layout_left
+        .action_hits
+        .iter()
+        .all(|h| h.rect.x >= 0.0 && h.rect.right() <= f64::from(left_out.width)));
+    assert!(layout_left
+        .action_hits
+        .iter()
+        .any(|h| h.action == RegionOverlayAction::Confirm(ConfirmAction::Annotate)));
     assert!(layout_left
         .action_hits
         .iter()
@@ -562,6 +570,59 @@ fn region_overlay_multi_output_paint_cursor_hints_and_inputs() -> Result<()> {
     assert_eq!(
         key_overlay.handle_key("Return", false, false),
         Some(RegionOutcome::Selected(desktop, ConfirmAction::Default))
+    );
+
+    let mut edit_overlay =
+        ScreenshotRegionOverlay::new(desktop, Some(rect(20, 20, 50, 40)), true, false);
+    assert_eq!(
+        edit_overlay.handle_key_with_modifiers("ArrowRight", false, false, false),
+        (None, true)
+    );
+    assert_eq!(edit_overlay.valid_selection(), Some(rect(21, 20, 50, 40)));
+    assert_eq!(
+        edit_overlay.handle_key_with_modifiers("ArrowDown", false, true, false),
+        (None, true)
+    );
+    assert_eq!(edit_overlay.valid_selection(), Some(rect(21, 30, 50, 40)));
+    assert_eq!(
+        edit_overlay.handle_key_with_modifiers("ArrowRight", true, true, false),
+        (None, true)
+    );
+    assert_eq!(edit_overlay.valid_selection(), Some(rect(21, 30, 60, 40)));
+    assert_eq!(
+        edit_overlay.handle_key_with_modifiers("ArrowUp", true, false, false),
+        (None, true)
+    );
+    assert_eq!(edit_overlay.valid_selection(), Some(rect(21, 30, 60, 39)));
+    assert_eq!(
+        edit_overlay.handle_key_with_modifiers("BackSpace", false, false, false),
+        (None, true)
+    );
+    assert_eq!(edit_overlay.valid_selection(), None);
+    assert_eq!(
+        edit_overlay.handle_key_with_modifiers("a", true, false, false),
+        (None, true)
+    );
+    assert_eq!(edit_overlay.valid_selection(), Some(desktop));
+    assert_eq!(
+        edit_overlay.handle_key_with_modifiers("a", false, false, false),
+        (
+            Some(RegionOutcome::Selected(desktop, ConfirmAction::Annotate)),
+            true
+        )
+    );
+
+    let mut ocr_overlay =
+        ScreenshotRegionOverlay::new(desktop, Some(rect(10, 10, 30, 20)), true, false);
+    assert_eq!(
+        ocr_overlay.handle_key_with_modifiers("o", false, false, false),
+        (
+            Some(RegionOutcome::Selected(
+                rect(10, 10, 30, 20),
+                ConfirmAction::Ocr
+            )),
+            true
+        )
     );
     Ok(())
 }
