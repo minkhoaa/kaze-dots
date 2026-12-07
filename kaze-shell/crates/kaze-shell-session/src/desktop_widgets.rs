@@ -168,6 +168,7 @@ impl DesktopWidgetsHost {
             }
             InputEvent::Move(position) if self.editing => {
                 if let Some((id, offset_x, offset_y)) = self.dragging {
+                    let mut updated_rect = None;
                     if let Some(card) = self.cards.iter_mut().find(|card| card.id == id) {
                         let x = ((position.x - offset_x) / DESKTOP_GRID_SIZE).round()
                             * DESKTOP_GRID_SIZE;
@@ -181,6 +182,20 @@ impl DesktopWidgetsHost {
                             bounds.y,
                             (bounds.y + bounds.height - card.rect.height).max(bounds.y),
                         );
+                        updated_rect = Some(card.rect);
+                    }
+                    if let Some(new_rect) = updated_rect {
+                        for (pid, rect) in &mut self.placements {
+                            if *pid == id {
+                                *rect = new_rect;
+                            }
+                        }
+                        for placement in &mut self.output_placements {
+                            if placement.id == id {
+                                placement.rect = new_rect;
+                            }
+                        }
+                        self.root.set_rect(kaze_ui::tree::WidgetId(id), new_rect);
                     }
                     true
                 } else {
@@ -381,6 +396,17 @@ mod tests {
         );
         assert_eq!(host.cards()[0].rect.x, 72.0);
         assert_eq!(host.cards()[0].rect.y, 40.0);
+        assert_eq!(host.placements(), &[(id, host.cards()[0].rect)]);
+        let out_placements = host.placements_for_output("display");
+        assert_eq!(out_placements.len(), 1);
+        assert_eq!(out_placements[0].id, id);
+        assert_eq!(out_placements[0].rect, host.cards()[0].rect);
+        assert_eq!(
+            host.root
+                .widget(kaze_ui::tree::WidgetId(id))
+                .map(|w| w.rect),
+            Some(host.cards()[0].rect)
+        );
         let draw = host.paint_styled(
             &DesktopSnapshot {
                 clock: "12:00".into(),

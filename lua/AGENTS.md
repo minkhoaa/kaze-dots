@@ -6,11 +6,13 @@
   and from an installed link or copy: resolve sibling modules, then fall back to the XDG data directory.
 - Keep the [display planner](kaze/display.lua) and [system/network tuner](kaze/tune.lua) free of I/O. Pass snapshots and prior state;
   return a plan (including clamshell `--lid-closed`/`--lid-opened` evacuation + sole-display lock guard and per-EDID topology signatures).
-  Run compositor queries, locks, notifications, scale/DPI (`xrdb -merge`) sync and profile writes in [kaze-display](../bin/kaze-display),
+  Run compositor queries, locks, notifications, scale/DPI (`xrdb -merge`) sync and named profile lifecycle (`profile list|save|apply|rm`) in [kaze-display](../bin/kaze-display),
   and hardware/network probing plus transactional sysctl/udev/NM commits in [kaze-tune](../bin/kaze-tune).
 - Keep [projects.lua](kaze/projects.lua) pure and idempotent: focus existing `name:<repo>` workspaces unless `--new` is passed,
-  support `shell|nvim|split|tabbed` modes and `--snapshot-save`/`--snapshot-restore`, and keep [kaze-keys](../bin/kaze-keys)
-  executable inside live Hyprland sessions (`--exec`, `--print`, `--copy`).
+  support `shell|nvim|split|tabbed` modes, `--list [--json]`, `--workspace [DIR]`, and deduplicated `--snapshot-save`/`--snapshot-restore` in [kaze-project](../bin/kaze-project);
+  keep [kaze-keys](../bin/kaze-keys) supporting `--list`, `--json`, `--group`, `--search`, and live Hyprland `--exec`/`--print`/`--copy`;
+  keep [kaze-style](../bin/kaze-style) supporting `--json` (`--current`/`--list`/`--themes`) and `--next`/`--prev` preset cycling;
+  and keep [kaze-record](../bin/kaze-record) supporting `--countdown <N>` with Dynamic Island ticks.
 - Keep [mirror ranking](kaze/mirror.lua) and [kaze-mirror](../bin/kaze-mirror) free of hardcoded probe caps,
   fixed egress IPs or static `ParallelDownloads` grids: scale stream counts, byte caps, canonical workloads and
   benchmark candidates from measured link throughput, CPU cores and available storage space.
@@ -22,7 +24,7 @@
   `flock --close` lock hierarchy (per-VM -> image cache -> port allocation), PID-verified QMP/SSH shutdown, repeatable `--forward <host>:<guest>`,
   offline qcow2 `snapshot` (`save`/`restore`/`list`/`rm`), ephemeral `sandbox [distro]` auto-cleanup, `popups.run_dmenu`
   selection, Foot window helpers (`ssh-window`, `up-window`, `doctor-window`), `--notify`, and event-driven `kaze-shell msg vm-status` sync in [kaze-vm](../bin/kaze-vm).
-- Keep [kaze-doctor](../bin/kaze-doctor) `--resources` strictly passive (reading `/proc/<pid>/smaps_rollup` PSS, threads, and `/proc/<pid>/status` portal names without issuing D-Bus portal queries).
+- Keep [kaze-doctor](../bin/kaze-doctor) `--resources [--json]` strictly passive (reading `/proc/<pid>/smaps_rollup` PSS, threads, and `/proc/<pid>/status` portal names against the `65 MiB` shell / `95 MiB` session / `7` threads budgets without issuing D-Bus portal queries).
 - Release the menu lock before taking the display mutation lock. Waiting for input must not block disconnect recovery.
 - Tie external-only auto-revert to the staged generation so an old timeout cannot undo a newer layout.
 - Use [kaze.fs](kaze/fs.lua): `fs.private_runtime_dir` for session state, `fs.write_atomic` for replacement,
