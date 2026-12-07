@@ -2467,3 +2467,248 @@ fn wallpaper_layered_escape_and_keyboard_folder_enter() {
     assert!(state.handle_input("kaze-panel", esc));
     assert!(state.panel_manager.active().is_none());
 }
+
+#[test]
+fn settings_layered_escape_tabs_override_toggle_and_scroll() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    assert!(state.handle_action("settings-open").is_ok());
+    let _ = state.render_surface_specs(1920, 1080);
+
+    state.settings_menu_open = true;
+    state.settings_text_input = Some(("bar.clock_format".to_owned(), TextInput::new("%H:%M")));
+    state.settings_subview = 1;
+    state.settings.set_query("bar");
+    state.settings_focus = None;
+
+    let esc = InputEvent::KeyPress {
+        key: "Escape".into(),
+        modifiers: Modifiers::default(),
+    };
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(!state.settings_menu_open);
+    assert!(state.settings_text_input.is_some());
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.settings_text_input.is_none());
+    assert_eq!(state.settings_subview, 1);
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert_eq!(state.settings_subview, 0);
+    assert_eq!(state.settings.query(), "bar");
+
+    assert!(state.handle_input("kaze-panel", esc.clone()));
+    assert!(state.settings.query().is_empty());
+    assert!(state.panel_manager.active().is_some());
+
+    assert!(state.handle_input("kaze-panel", esc));
+    assert!(state.panel_manager.active().is_none());
+
+    assert!(state.handle_action("settings-open").is_ok());
+    let _ = state.render_surface_specs(1920, 1080);
+    let ctrl = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    let ctrl_shift = Modifiers {
+        control: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(state.settings_page.map(|(_, p)| p).unwrap_or(0), 0);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Tab".into(),
+            modifiers: ctrl,
+        },
+    ));
+    assert_eq!(state.settings_page.map(|(_, p)| p), Some(1));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Tab".into(),
+            modifiers: ctrl_shift,
+        },
+    ));
+    assert_eq!(state.settings_page.map(|(_, p)| p), Some(0));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "3".into(),
+            modifiers: ctrl,
+        },
+    ));
+    assert_eq!(state.settings_page.map(|(_, p)| p), Some(2));
+
+    assert!(!state.settings_overridden_only);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "o".into(),
+            modifiers: ctrl,
+        },
+    ));
+    assert!(state.settings_overridden_only);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "o".into(),
+            modifiers: ctrl,
+        },
+    ));
+    assert!(!state.settings_overridden_only);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "1".into(),
+            modifiers: ctrl,
+        },
+    ));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Page_Down".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    let scrolled = state.settings_scroll;
+    assert!(scrolled >= 0.0);
+    if state.settings_content_max_scroll() > 0.0 {
+        assert!(scrolled > 0.0);
+    }
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::KeyPress {
+            key: "Home".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert_eq!(state.settings_scroll, 0.0);
+}
+
+#[test]
+fn settings_export_config_does_not_write_host_home_in_tests() {
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.settings_menu_open = true;
+    let hit = HitRegion {
+        id: "menu:export-config".to_owned(),
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 140.0,
+            height: 32.0,
+        },
+    };
+    assert!(state.parity_settings_press(hit, Point { x: 10.0, y: 10.0 }));
+    assert!(!state.settings_menu_open);
+    assert!(state
+        .notifications
+        .items
+        .iter()
+        .all(|n| n.data.summary != "Config Exported"));
+}
+
+#[test]
+fn lockscreen_escape_ctrl_u_clear_and_ctrl_r_reveal() {
+    use kaze_shell_session::lockscreen::AuthState;
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    state.locked = true;
+    state.lockscreen.reset_for_lock();
+    state.set_password_verifier(|_| Ok(false));
+
+    assert!(state.handle_input(
+        "kaze-lockscreen",
+        InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("badpass".into())),
+    ));
+    assert!(!state.lockscreen.password_text().is_empty());
+    assert!(!state.lockscreen.password_revealed);
+
+    assert!(state.handle_input(
+        "kaze-lockscreen",
+        InputEvent::KeyPress {
+            key: "r".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert!(state.lockscreen.password_revealed);
+
+    assert!(state.handle_input(
+        "kaze-lockscreen",
+        InputEvent::KeyPress {
+            key: "Enter".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert!(state.locked);
+    assert_eq!(state.lockscreen.auth_state, AuthState::Failed);
+
+    assert!(state.handle_input(
+        "kaze-lockscreen",
+        InputEvent::KeyPress {
+            key: "Escape".into(),
+            modifiers: Modifiers::default(),
+        },
+    ));
+    assert!(state.locked);
+    assert_eq!(state.lockscreen.auth_state, AuthState::Idle);
+    assert!(state.lockscreen.password_text().is_empty());
+
+    assert!(state.handle_input(
+        "kaze-lockscreen",
+        InputEvent::TextInput(kaze_ui::input::TextEvent::Commit("secret".into())),
+    ));
+    assert_eq!(state.lockscreen.password_text(), "secret");
+    assert!(state.handle_input(
+        "kaze-lockscreen",
+        InputEvent::KeyPress {
+            key: "u".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        },
+    ));
+    assert!(state.locked);
+    assert!(state.lockscreen.password_text().is_empty());
+}
+
+#[test]
+fn region_capture_copy_queues_clipboard_png_without_host_spawn() {
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.monitor_w = 100;
+    state.monitor_h = 100;
+    let pixels = vec![0x44u8; 100 * 100 * 4];
+    let frozen = kaze_capture::ScreencopyImage::from_raw(100, 100, pixels);
+    assert!(frozen.is_some());
+    state.finish_region_outcome(
+        kaze_capture::RegionOutcome::Selected(
+            kaze_capture::screenshot_geometry::LogicalRect {
+                x: 10,
+                y: 10,
+                width: 24,
+                height: 24,
+            },
+            kaze_capture::ConfirmAction::ForceClipboard,
+        ),
+        frozen,
+    );
+    assert!(matches!(
+        state.pending_clipboard_ops.last(),
+        Some(PendingClipboardOp::CopyImagePng(bytes)) if !bytes.is_empty()
+    ));
+    assert!(state
+        .notifications
+        .items
+        .iter()
+        .any(|n| n.data.summary == "Screenshot copied"));
+}

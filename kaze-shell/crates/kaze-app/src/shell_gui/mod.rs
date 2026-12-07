@@ -2969,6 +2969,24 @@ impl ShellGuiState {
                     Duration::from_secs(4),
                 );
             }
+            CaptureJobResult::RegionSaved(Ok(path)) => {
+                self.push_transient_notification(
+                    9961,
+                    "Kaze Shell".to_owned(),
+                    "Screenshot saved".to_owned(),
+                    path,
+                    Duration::from_secs(4),
+                );
+            }
+            CaptureJobResult::RegionSaved(Err(err)) => {
+                self.push_transient_notification(
+                    9961,
+                    "Kaze Shell".to_owned(),
+                    "Failed to save screenshot".to_owned(),
+                    err,
+                    Duration::from_secs(4),
+                );
+            }
             CaptureJobResult::KeybindsLoaded { generation, items } => {
                 if generation != self.keybinds_load_gen {
                     return;

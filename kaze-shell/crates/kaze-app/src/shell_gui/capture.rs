@@ -6,6 +6,7 @@ pub(super) enum CaptureJobResult {
     PinPngCopied(Vec<u8>),
     PinSaved(Result<String, String>),
     AnnotationSaved(Result<String, String>),
+    RegionSaved(Result<String, String>),
     KeybindsLoaded {
         generation: u64,
         items: Vec<(String, String, String)>,
@@ -930,27 +931,31 @@ pub(super) fn spawn_detached_wl_copy_text(text: String) {
         });
 }
 
-pub(super) fn spawn_detached_wl_copy_png(png: Vec<u8>) {
+pub(super) fn spawn_detached_wl_copy_bytes(mime: &'static str, bytes: Vec<u8>) {
     if cfg!(test) {
         return;
     }
     let _ = std::thread::Builder::new()
-        .name("kaze-wl-copy-png".to_owned())
+        .name("kaze-wl-copy-bytes".to_owned())
         .spawn(move || {
             use std::io::Write;
             if let Ok(mut child) = std::process::Command::new("wl-copy")
-                .args(["--type", "image/png"])
+                .args(["--type", mime])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
             {
                 if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&png);
+                    let _ = stdin.write_all(&bytes);
                 }
                 wait_child_bounded(&mut child, Duration::from_secs(2));
             }
         });
+}
+
+pub(super) fn spawn_detached_wl_copy_png(png: Vec<u8>) {
+    spawn_detached_wl_copy_bytes("image/png", png);
 }
 
 pub(super) fn spawn_detached_wl_copy_clear() {

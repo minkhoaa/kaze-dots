@@ -981,6 +981,12 @@ impl ShellGuiState {
                             self.mark_panel_dirty();
                             return true;
                         }
+                        if self.settings_text_input.is_some() {
+                            self.settings_text_input = None;
+                            self.settings_focus = None;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
                         if self.settings_subview != 0 {
                             self.settings_subview = 0;
                             self.settings_target_widget = None;
@@ -990,6 +996,8 @@ impl ShellGuiState {
                             return true;
                         }
                         if !self.settings.query().is_empty() {
+                            self.settings_search_input = TextInput::new("");
+                            self.settings_preedit.clear();
                             self.settings.set_query("");
                             self.settings_scroll = 0.0;
                             self.mark_panel_dirty();
@@ -4458,6 +4466,31 @@ impl ShellGuiState {
                     width: lock_w as f32,
                     height: lock_h as f32,
                 };
+                if let InputEvent::KeyPress {
+                    ref key, modifiers, ..
+                } = event
+                {
+                    if modifiers.control && !modifiers.alt && matches!(key.as_str(), "r" | "R") {
+                        self.lockscreen.password_revealed = !self.lockscreen.password_revealed;
+                        self.mark_lock_dirty();
+                        return true;
+                    }
+                    if key == "Escape"
+                        || (modifiers.control
+                            && !modifiers.alt
+                            && matches!(key.as_str(), "u" | "U"))
+                    {
+                        let had_state = !self.lockscreen.password_text().is_empty()
+                            || self.lockscreen.auth_state
+                                == kaze_shell_session::lockscreen::AuthState::Failed;
+                        let _ = self.lockscreen.handle_input(&event, bounds);
+                        if had_state {
+                            self.mark_lock_dirty();
+                            return true;
+                        }
+                        return false;
+                    }
+                }
                 let prev_mask = self.lockscreen.password_mask();
                 let prev_state = self.lockscreen.auth_state;
                 let action = if let InputEvent::Press {
@@ -4484,23 +4517,23 @@ impl ShellGuiState {
                         ),
                         Some("reveal") => {
                             self.lockscreen.password_revealed = !self.lockscreen.password_revealed;
-                            self.dirty = true;
+                            self.mark_lock_dirty();
                             return true;
                         }
                         Some("media:prev") => {
                             self.pending_media_net.push(LiveMediaNetCommand::MediaPrev);
-                            self.dirty = true;
+                            self.mark_lock_dirty();
                             return true;
                         }
                         Some("media:toggle") => {
                             self.pending_media_net
                                 .push(LiveMediaNetCommand::MediaPlayPause);
-                            self.dirty = true;
+                            self.mark_lock_dirty();
                             return true;
                         }
                         Some("media:next") => {
                             self.pending_media_net.push(LiveMediaNetCommand::MediaNext);
-                            self.dirty = true;
+                            self.mark_lock_dirty();
                             return true;
                         }
                         Some("session:0") => Some(LockScreenAction::Suspend),
@@ -4508,7 +4541,7 @@ impl ShellGuiState {
                         Some("session:2") => Some(LockScreenAction::Shutdown),
                         Some("keyboard-layout") => {
                             self.pending_layout_cycle = true;
-                            self.dirty = true;
+                            self.mark_lock_dirty();
                             return true;
                         }
                         _ => None,
@@ -4547,13 +4580,13 @@ impl ShellGuiState {
                             let _ = (self.session_runner)(SessionAction::Shutdown);
                         }
                     }
-                    self.dirty = true;
+                    self.mark_lock_dirty();
                     return true;
                 }
                 if self.lockscreen.password_mask() != prev_mask
                     || self.lockscreen.auth_state != prev_state
                 {
-                    self.dirty = true;
+                    self.mark_lock_dirty();
                     return true;
                 }
                 false

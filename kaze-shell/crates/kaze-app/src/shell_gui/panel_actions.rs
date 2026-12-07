@@ -2871,48 +2871,65 @@ impl ShellGuiState {
                 ScreenshotFormat::Jpeg => "image/jpeg",
                 ScreenshotFormat::Png => "image/png",
             };
-            let bytes = encoded.clone();
-            let _ = std::thread::Builder::new()
-                .name("kaze-region-copy".to_owned())
-                .spawn(move || {
-                    if let Ok(mut child) = std::process::Command::new("wl-copy")
-                        .args(["--type", mime])
-                        .stdin(std::process::Stdio::piped())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(&bytes);
-                        }
-                        let _ = child.wait();
-                    }
-                });
+            if matches!(format, ScreenshotFormat::Png) {
+                self.pending_clipboard_ops
+                    .push(PendingClipboardOp::CopyImagePng(encoded.clone()));
+            }
+            if self.live_mode {
+                spawn_detached_wl_copy_bytes(mime, encoded.clone());
+            }
+            self.push_transient_notification(
+                9962,
+                "Kaze Shell".to_owned(),
+                "Screenshot copied".to_owned(),
+                "Copied region to clipboard.".to_owned(),
+                Duration::from_secs(3),
+            );
         }
-        if save {
-            let dir = if !sc.directory.trim().is_empty() {
-                PathBuf::from(&sc.directory)
-            } else {
-                std::env::var_os("HOME")
-                    .map(|home| PathBuf::from(home).join("Pictures/Screenshots"))
-                    .unwrap_or_else(|| PathBuf::from("/tmp"))
-            };
-            let _ = fs::create_dir_all(&dir);
+        if save && self.live_mode && !cfg!(test) {
+            let dir = self.pin_screenshot_dir();
             let ext = match format {
                 ScreenshotFormat::Jpeg => "jpg",
                 ScreenshotFormat::Png => "png",
             };
-            let stamp = format_local_time("%Y%m%d-%H%M%S");
-            let path = dir.join(format!("screenshot-{stamp}-region.{ext}"));
-            if fs::write(&path, &encoded).is_ok() {
-                self.push_notification(
-                    9961,
-                    "Kaze Shell".to_owned(),
-                    "Screenshot saved".to_owned(),
-                    path.to_string_lossy().into_owned(),
-                );
-            }
+            let suffix = format!("-region.{ext}");
+            let bytes = encoded;
+            let tx = self.capture_job_tx.clone();
+            let wakeup = self.wallpaper_scan_wakeup.clone();
+            let _ = std::thread::Builder::new()
+                .name("kaze-region-save".to_owned())
+                .spawn(move || {
+                    let res = save_png_atomic_unique(&bytes, &dir, "screenshot", &suffix);
+                    let _ = tx.send(CaptureJobResult::RegionSaved(res));
+                    if let Some(wake) = wakeup {
+                        wake();
+                    }
+                });
         }
+    }
+
+    fn active_settings_page_index(&self) -> usize {
+        let active_tab = self.settings.active_tab();
+        self.settings_page
+            .filter(|(tab, _)| *tab == active_tab)
+            .map_or_else(|| settings_page(active_tab), |(_, index)| index)
+    }
+
+    fn select_settings_page(&mut self, index: usize) {
+        let clamped = index.min(parity_session::SETTINGS_TABS.len().saturating_sub(1));
+        if let Some(tab) = SettingsTab::ALL
+            .into_iter()
+            .find(|&tab| settings_page(tab) == clamped)
+        {
+            self.settings.select_tab(tab);
+        }
+        self.settings_page = Some((self.settings.active_tab(), clamped));
+        self.settings_subtab = 0;
+        self.settings_subview = 0;
+        self.settings_target_widget = None;
+        self.settings_text_input = None;
+        self.settings_menu_open = false;
+        self.settings_scroll = 0.0;
     }
 
     pub(super) fn parity_settings_input(
@@ -2974,6 +2991,93 @@ impl ShellGuiState {
                 self.settings_focus = Some("search".to_owned());
                 self.settings_search_input = TextInput::new(self.settings.query());
                 self.settings_search_input.focus(true, now_ms);
+            }
+            InputEvent::KeyPress { key, modifiers }
+                if modifiers.control
+                    && !modifiers.alt
+                    && matches!(key.as_str(), "Tab" | "ISO_Left_Tab") =>
+            {
+                let total = parity_session::SETTINGS_TABS.len();
+                if total > 0 {
+                    let cur = self.active_settings_page_index();
+                    let next = if modifiers.shift || key == "ISO_Left_Tab" {
+                        (cur + total - 1) % total
+                    } else {
+                        (cur + 1) % total
+                    };
+                    self.select_settings_page(next);
+                }
+            }
+            InputEvent::KeyPress { key, modifiers }
+                if (modifiers.control || modifiers.alt)
+                    && !modifiers.shift
+                    && key.len() == 1
+                    && matches!(key.as_bytes()[0], b'1'..=b'9') =>
+            {
+                let idx = (key.as_bytes()[0] - b'1') as usize;
+                self.select_settings_page(idx);
+            }
+            InputEvent::KeyPress { key, modifiers }
+                if modifiers.control
+                    && !modifiers.shift
+                    && !modifiers.alt
+                    && matches!(key.as_str(), "o" | "O") =>
+            {
+                self.settings_overridden_only = !self.settings_overridden_only;
+                self.settings_scroll = 0.0;
+            }
+            InputEvent::KeyPress { key, modifiers }
+                if modifiers.control
+                    && !modifiers.alt
+                    && matches!(key.as_str(), "u" | "U")
+                    && self.settings_focus.as_deref() == Some("search") =>
+            {
+                self.settings_search_input = TextInput::new("");
+                self.settings_search_input.focus(true, now_ms);
+                self.settings_preedit.clear();
+                self.settings.set_query("");
+                self.settings_scroll = 0.0;
+            }
+            InputEvent::KeyPress { key, modifiers }
+                if !modifiers.control
+                    && !modifiers.alt
+                    && self.settings_text_input.is_none()
+                    && (matches!(
+                        key.as_str(),
+                        "Up" | "ArrowUp"
+                            | "Down"
+                            | "ArrowDown"
+                            | "Page_Up"
+                            | "PageUp"
+                            | "Page_Down"
+                            | "PageDown"
+                    ) || (matches!(key.as_str(), "Home" | "End")
+                        && self.settings_focus.as_deref() != Some("search"))) =>
+            {
+                let max_scroll = self.settings_content_max_scroll();
+                match key.as_str() {
+                    "Up" | "ArrowUp" => {
+                        self.settings_scroll = (self.settings_scroll - 56.0).clamp(0.0, max_scroll);
+                    }
+                    "Down" | "ArrowDown" => {
+                        self.settings_scroll = (self.settings_scroll + 56.0).clamp(0.0, max_scroll);
+                    }
+                    "Page_Up" | "PageUp" => {
+                        self.settings_scroll =
+                            (self.settings_scroll - 280.0).clamp(0.0, max_scroll);
+                    }
+                    "Page_Down" | "PageDown" => {
+                        self.settings_scroll =
+                            (self.settings_scroll + 280.0).clamp(0.0, max_scroll);
+                    }
+                    "Home" => {
+                        self.settings_scroll = 0.0;
+                    }
+                    "End" => {
+                        self.settings_scroll = max_scroll;
+                    }
+                    _ => {}
+                }
             }
             InputEvent::KeyPress { .. } | InputEvent::TextInput(_) => {
                 if let Some((ref path, ref mut ti)) = self.settings_text_input {
@@ -3105,18 +3209,26 @@ impl ShellGuiState {
         }
         if id == "menu:export-config" {
             self.settings_menu_open = false;
+            if !self.live_mode || cfg!(test) {
+                return true;
+            }
             if let Ok(toml_text) = toml::to_string_pretty(&self.settings.config) {
-                let target = std::env::var_os("HOME")
+                let dir = std::env::var_os("HOME")
                     .map(PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir)
-                    .join("kaze-shell-export.toml");
-                if fs::write(&target, toml_text.as_bytes()).is_ok() {
-                    self.push_notification(
-                        9903,
-                        "Kaze Shell".to_owned(),
-                        "Config Exported".to_owned(),
-                        target.to_string_lossy().into_owned(),
-                    );
+                    .unwrap_or_else(std::env::temp_dir);
+                let target = dir.join("kaze-shell-export.toml");
+                let tmp = dir.join(format!(".kaze-shell-export.{}.tmp", std::process::id()));
+                if fs::write(&tmp, toml_text.as_bytes()).is_ok() {
+                    if fs::rename(&tmp, &target).is_ok() {
+                        self.push_notification(
+                            9903,
+                            "Kaze Shell".to_owned(),
+                            "Config Exported".to_owned(),
+                            target.to_string_lossy().into_owned(),
+                        );
+                    } else {
+                        let _ = fs::remove_file(&tmp);
+                    }
                 }
             }
             return true;
@@ -3358,18 +3470,7 @@ impl ShellGuiState {
         if let Some(index) =
             hit_index(id, "tab:").filter(|&index| index < parity_session::SETTINGS_TABS.len())
         {
-            if let Some(tab) = SettingsTab::ALL
-                .into_iter()
-                .find(|&tab| settings_page(tab) == index)
-            {
-                self.settings.select_tab(tab);
-            }
-            self.settings_page = Some((self.settings.active_tab(), index));
-            self.settings_subtab = 0;
-            self.settings_subview = 0;
-            self.settings_target_widget = None;
-            self.settings_text_input = None;
-            self.settings_scroll = 0.0;
+            self.select_settings_page(index);
         } else if let Some(index) = hit_index(id, "subtab:") {
             self.settings_subtab = index;
             self.settings_subview = 0;
