@@ -1037,3 +1037,99 @@ fn bar_exec_dmenu_buttons_retract_on_second_click_and_switch_cleanly() {
         .suppress_bar_exec_dmenu_until
         .is_some_and(|until| until > Instant::now()));
 }
+
+#[test]
+fn async_keybinds_job_applies_matching_generation_and_drops_stale() {
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::Custom("keybinds".into()));
+    state.keybinds_load_gen = 7;
+    state.keybinds_items.clear();
+
+    state.apply_background_job(CaptureJobResult::KeybindsLoaded {
+        generation: 6,
+        items: vec![("Stale".into(), "Super+X".into(), "Old".into())],
+    });
+    assert!(state.keybinds_items.is_empty());
+
+    state.apply_background_job(CaptureJobResult::KeybindsLoaded {
+        generation: 7,
+        items: vec![("Launchers".into(), "Super+Space".into(), "Launcher".into())],
+    });
+    assert_eq!(state.keybinds_items.len(), 1);
+    assert_eq!(state.keybinds_items[0].1, "Super+Space");
+
+    state.close_panel_and_sync();
+    assert_eq!(state.keybinds_load_gen, 8);
+    state.apply_background_job(CaptureJobResult::KeybindsLoaded {
+        generation: 8,
+        items: vec![("Closed".into(), "Super+Y".into(), "Ignored".into())],
+    });
+    assert!(state.keybinds_items.is_empty());
+}
+
+#[test]
+fn async_vm_hub_job_updates_items_and_bar_status_with_generation_guard() {
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::Custom("vm".into()));
+    state.vm_hub_load_gen = 4;
+    state.vm_hub_status = "Refreshing...".to_owned();
+    state.vm_hub_items.clear();
+
+    let vm_entry = crate::live_features::VmLauncherEntry {
+        name: "dev-alpine".into(),
+        distro: "alpine".into(),
+        state: "running".into(),
+        ssh_port: Some(22300),
+        cpus: 2,
+        mem_mb: 1024,
+        disk_size: "10G".into(),
+        firmware: "bios-fast".into(),
+    };
+
+    state.apply_background_job(CaptureJobResult::VmHubLoaded {
+        generation: 3,
+        cli_available: true,
+        kvm_ready: true,
+        items: vec![vm_entry.clone()],
+    });
+    assert!(state.vm_hub_items.is_empty());
+    assert_eq!(state.vm_hub_status, "Refreshing...");
+
+    state.apply_background_job(CaptureJobResult::VmHubLoaded {
+        generation: 4,
+        cli_available: true,
+        kvm_ready: true,
+        items: vec![vm_entry],
+    });
+    assert_eq!(state.vm_hub_items.len(), 1);
+    assert_eq!(state.vm_running_count, 1);
+    assert_eq!(state.vm_status_detail, "dev-alpine");
+    assert!(state.vm_hub_status.is_empty());
+}
+
+#[test]
+fn clipboard_copy_and_clear_live_mode_enqueue_nonblocking_ops() {
+    let mut state = ShellGuiState::new();
+    state.live_mode = true;
+    state.pending_clipboard_ops.clear();
+
+    assert!(state.handle_action("clipboard-copy hello world").is_ok());
+    assert!(state
+        .pending_clipboard_ops
+        .iter()
+        .any(|op| matches!(op, PendingClipboardOp::CopyText(s) if s == "hello world")));
+    assert_eq!(state.clipboard.entries[0].text, "hello world");
+
+    state.clipboard.entries.push(ClipboardEntry {
+        text: "pinned item".into(),
+        pinned: true,
+    });
+    state.pending_clipboard_ops.clear();
+    assert!(state.handle_action("clipboard-clear").is_ok());
+    assert!(state
+        .pending_clipboard_ops
+        .iter()
+        .any(|op| matches!(op, PendingClipboardOp::ClearUnpinned)));
+    assert_eq!(state.clipboard.entries.len(), 1);
+    assert_eq!(state.clipboard.entries[0].text, "pinned item");
+}

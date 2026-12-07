@@ -201,19 +201,129 @@ fn capture_wayland_output_to_file(
     Ok(())
 }
 
-fn command_output_bounded(
+pub(crate) fn command_output_bounded(
     command: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let set_nonblock = |fd: RawFd| unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    };
+    if let Some(ref p) = out_pipe {
+        set_nonblock(p.as_raw_fd());
+    }
+    if let Some(ref p) = err_pipe {
+        set_nonblock(p.as_raw_fd());
+    }
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 8192];
+    const MAX_OUT: usize = 32 * 1024 * 1024;
+    const MAX_ERR: usize = 1024 * 1024;
+    while out_pipe.is_some() || err_pipe.is_some() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "command timed out",
+            ));
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: out_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: err_pipe.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            },
+        ];
+        let wait_ms = remaining.as_millis().min(200) as i32;
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if let Some(ref mut p) = out_pipe {
+            let mut eof = false;
+            loop {
+                match p.read(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let room = MAX_OUT.saturating_sub(stdout.len());
+                        if room > 0 {
+                            stdout.extend_from_slice(&buf[..n.min(room)]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            if eof {
+                out_pipe = None;
+            }
+        }
+        if let Some(ref mut p) = err_pipe {
+            let mut eof = false;
+            loop {
+                match p.read(&mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let room = MAX_ERR.saturating_sub(stderr.len());
+                        if room > 0 {
+                            stderr.extend_from_slice(&buf[..n.min(room)]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            if eof {
+                err_pipe = None;
+            }
+        }
+    }
     loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output();
+        if let Some(status) = child.try_wait()? {
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -223,7 +333,7 @@ fn command_output_bounded(
                 "command timed out",
             ));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

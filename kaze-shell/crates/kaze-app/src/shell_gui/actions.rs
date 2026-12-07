@@ -1603,7 +1603,9 @@ impl ShellGuiState {
             }
             "clipboard-copy" => {
                 if !rest.is_empty() {
-                    if !copy_to_clipboard(rest) {
+                    if self.live_mode {
+                        self.enqueue_copy_text(rest.to_owned());
+                    } else if !copy_to_clipboard(rest) {
                         return Err("failed to set the clipboard selection".to_owned());
                     }
                     if !self.clipboard_paused
@@ -1624,7 +1626,11 @@ impl ShellGuiState {
                 }
             }
             "clipboard-clear" => {
-                if !clear_clipboard() {
+                if self.live_mode {
+                    spawn_detached_wl_copy_clear();
+                    self.pending_clipboard_ops
+                        .push(PendingClipboardOp::ClearUnpinned);
+                } else if !clear_clipboard() {
                     return Err("failed to clear the clipboard selection".to_owned());
                 }
                 self.clipboard.entries.retain(|entry| entry.pinned);

@@ -1457,81 +1457,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     }
                 }
                 while let Ok(job) = state.capture_job_rx.try_recv() {
-                    match job {
-                        CaptureJobResult::OcrDone(Ok(text)) => {
-                            let preview = sanitize_short_text(&text, 120);
-                            state
-                                .pending_clipboard_ops
-                                .push(PendingClipboardOp::CopyText(text.clone()));
-                            spawn_detached_wl_copy_text(text.clone());
-                            state.clipboard.entries.insert(
-                                0,
-                                ClipboardEntry {
-                                    text,
-                                    pinned: false,
-                                },
-                            );
-                            state.push_transient_notification(
-                                9962,
-                                "Kaze Capture".to_owned(),
-                                "OCR text copied".to_owned(),
-                                preview,
-                                Duration::from_secs(4),
-                            );
-                        }
-                        CaptureJobResult::OcrDone(Err((summary, body))) => {
-                            state.push_transient_notification(
-                                9962,
-                                "Kaze Capture".to_owned(),
-                                summary,
-                                body,
-                                Duration::from_secs(4),
-                            );
-                        }
-                        CaptureJobResult::QrDone(Ok(text)) => {
-                            let preview = sanitize_short_text(&text, 120);
-                            state
-                                .pending_clipboard_ops
-                                .push(PendingClipboardOp::CopyText(text.clone()));
-                            spawn_detached_wl_copy_text(text.clone());
-                            state.clipboard.entries.insert(
-                                0,
-                                ClipboardEntry {
-                                    text,
-                                    pinned: false,
-                                },
-                            );
-                            state.push_transient_notification(
-                                9963,
-                                "Kaze Capture".to_owned(),
-                                "QR code copied".to_owned(),
-                                preview,
-                                Duration::from_secs(4),
-                            );
-                        }
-                        CaptureJobResult::QrDone(Err((summary, body))) => {
-                            state.push_transient_notification(
-                                9963,
-                                "Kaze Capture".to_owned(),
-                                summary,
-                                body,
-                                Duration::from_secs(4),
-                            );
-                        }
-                        CaptureJobResult::PinPngCopied(png) => {
-                            state
-                                .pending_clipboard_ops
-                                .push(PendingClipboardOp::CopyImagePng(png.clone()));
-                            spawn_detached_wl_copy_png(png);
-                            state.push_transient_notification(
-                                9964,
-                                "Kaze Pin".to_owned(),
-                                "Pinned image copied".to_owned(),
-                                "Copied PNG to clipboard.".to_owned(),
-                                Duration::from_secs(3),
-                            );
-                        }
-                    }
+                    state.apply_background_job(job);
                 }
                 state.mark_panel_dirty();
                 state.mark_dock_dirty();
@@ -3549,26 +3475,6 @@ fn build_hook_manager(cfg: &kaze_config::config_types::Config) -> kaze_hooks::Ho
     manager
 }
 
-fn spawn_detached_wl_copy_png(png: Vec<u8>) {
-    let _ = std::thread::Builder::new()
-        .name("kaze-wl-copy-png".to_owned())
-        .spawn(move || {
-            use std::io::Write;
-            if let Ok(mut child) = std::process::Command::new("wl-copy")
-                .args(["--type", "image/png"])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&png);
-                }
-                let _ = child.wait();
-            }
-        });
-}
-
 fn is_per_output_surface_id(id: &str) -> bool {
     matches!(
         id,
@@ -3675,10 +3581,10 @@ fn capture_output_for_annotation(
             }
         }
     }
-    let output = std::process::Command::new("grim")
-        .args(["-t", "png", "-"])
-        .output()
-        .ok()?;
+    let mut grim = std::process::Command::new("grim");
+    grim.args(["-t", "png", "-"]);
+    let output =
+        crate::live_features::command_output_bounded(&mut grim, Duration::from_secs(3)).ok()?;
     if !output.status.success() {
         return None;
     }

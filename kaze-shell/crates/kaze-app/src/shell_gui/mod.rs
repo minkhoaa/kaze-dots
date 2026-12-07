@@ -407,6 +407,16 @@ enum CaptureJobResult {
     OcrDone(Result<String, (String, String)>),
     QrDone(Result<String, (String, String)>),
     PinPngCopied(Vec<u8>),
+    KeybindsLoaded {
+        generation: u64,
+        items: Vec<(String, String, String)>,
+    },
+    VmHubLoaded {
+        generation: u64,
+        cli_available: bool,
+        kvm_ready: bool,
+        items: Vec<crate::live_features::VmLauncherEntry>,
+    },
 }
 
 #[derive(Clone)]
@@ -937,6 +947,8 @@ pub struct ShellGuiState {
     current_modifiers: kaze_ui::input::Modifiers,
     capture_job_tx: std::sync::mpsc::Sender<CaptureJobResult>,
     capture_job_rx: std::sync::mpsc::Receiver<CaptureJobResult>,
+    keybinds_load_gen: u64,
+    vm_hub_load_gen: u64,
     drawn_wallpaper_outputs: HashSet<String>,
     display_status: Option<(String, String)>,
     island_activities: std::collections::BTreeMap<String, String>,
@@ -1467,6 +1479,8 @@ impl ShellGuiState {
             current_modifiers: kaze_ui::input::Modifiers::default(),
             capture_job_tx: capture_tx,
             capture_job_rx: capture_rx,
+            keybinds_load_gen: 0,
+            vm_hub_load_gen: 0,
             drawn_wallpaper_outputs: HashSet::new(),
             display_status: None,
             island_activities: std::collections::BTreeMap::new(),
@@ -2947,29 +2961,21 @@ impl ShellGuiState {
         self.theme_hub_palettes = palettes;
     }
 
-    fn populate_keybinds(&mut self) {
-        let mut bins: Vec<PathBuf> = vec![PathBuf::from("kaze-keys")];
-        if let Some(home) = std::env::var_os("HOME") {
-            bins.push(PathBuf::from(home).join(".local/bin/kaze-keys"));
+    fn enqueue_copy_text(&mut self, text: String) {
+        if self.live_mode {
+            spawn_detached_wl_copy_text(text.clone());
         }
-        for bin in bins {
-            if let Ok(out) = std::process::Command::new(&bin).arg("--list").output() {
-                if out.status.success() {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let items: Vec<(String, String, String)> =
-                        stdout.lines().filter_map(parse_keybind_list_line).collect();
-                    if !items.is_empty() {
-                        self.keybinds_items = items;
-                        return;
-                    }
-                }
-            }
-        }
+        self.pending_clipboard_ops
+            .push(PendingClipboardOp::CopyText(text));
     }
 
-    fn populate_vm_hub(&mut self) {
-        self.vm_hub_kvm_ready = Path::new("/dev/kvm").exists();
-        let (cli_ok, items) = crate::live_features::query_kaze_vm_list();
+    fn apply_vm_hub_snapshot(
+        &mut self,
+        cli_ok: bool,
+        kvm_ready: bool,
+        items: Vec<crate::live_features::VmLauncherEntry>,
+    ) {
+        self.vm_hub_kvm_ready = kvm_ready;
         self.vm_hub_cli_available = cli_ok;
         let mut running_names: Vec<String> = items
             .iter()
@@ -2980,7 +2986,166 @@ impl ShellGuiState {
         self.vm_running_count = running_names.len() as u32;
         self.vm_status_detail = running_names.join(",");
         self.vm_hub_items = items;
+        if self.vm_hub_status == "Refreshing..." {
+            self.vm_hub_status.clear();
+        }
         self.mark_bar_dirty();
+        if matches!(self.panel_manager.active(), Some(PanelId::Custom(name)) if name == "vm") {
+            self.mark_panel_dirty();
+        }
+    }
+
+    fn apply_background_job(&mut self, job: CaptureJobResult) {
+        match job {
+            CaptureJobResult::OcrDone(Ok(text)) => {
+                let preview = sanitize_short_text(&text, 120);
+                self.enqueue_copy_text(text.clone());
+                if !self.clipboard_paused {
+                    self.clipboard.entries.insert(
+                        0,
+                        ClipboardEntry {
+                            text,
+                            pinned: false,
+                        },
+                    );
+                }
+                self.push_transient_notification(
+                    9962,
+                    "Kaze Capture".to_owned(),
+                    "OCR text copied".to_owned(),
+                    preview,
+                    Duration::from_secs(4),
+                );
+            }
+            CaptureJobResult::OcrDone(Err((summary, body))) => {
+                self.push_transient_notification(
+                    9962,
+                    "Kaze Capture".to_owned(),
+                    summary,
+                    body,
+                    Duration::from_secs(4),
+                );
+            }
+            CaptureJobResult::QrDone(Ok(text)) => {
+                let preview = sanitize_short_text(&text, 120);
+                self.enqueue_copy_text(text.clone());
+                if !self.clipboard_paused {
+                    self.clipboard.entries.insert(
+                        0,
+                        ClipboardEntry {
+                            text,
+                            pinned: false,
+                        },
+                    );
+                }
+                self.push_transient_notification(
+                    9963,
+                    "Kaze Capture".to_owned(),
+                    "QR code copied".to_owned(),
+                    preview,
+                    Duration::from_secs(4),
+                );
+            }
+            CaptureJobResult::QrDone(Err((summary, body))) => {
+                self.push_transient_notification(
+                    9963,
+                    "Kaze Capture".to_owned(),
+                    summary,
+                    body,
+                    Duration::from_secs(4),
+                );
+            }
+            CaptureJobResult::PinPngCopied(png) => {
+                self.pending_clipboard_ops
+                    .push(PendingClipboardOp::CopyImagePng(png.clone()));
+                if self.live_mode {
+                    spawn_detached_wl_copy_png(png);
+                }
+                self.push_transient_notification(
+                    9964,
+                    "Kaze Pin".to_owned(),
+                    "Pinned image copied".to_owned(),
+                    "Copied PNG to clipboard.".to_owned(),
+                    Duration::from_secs(3),
+                );
+            }
+            CaptureJobResult::KeybindsLoaded { generation, items } => {
+                if generation != self.keybinds_load_gen {
+                    return;
+                }
+                if !matches!(self.panel_manager.active(), Some(PanelId::Custom(name)) if name == "keybinds")
+                {
+                    return;
+                }
+                self.keybinds_items = items;
+                self.mark_panel_dirty();
+            }
+            CaptureJobResult::VmHubLoaded {
+                generation,
+                cli_available,
+                kvm_ready,
+                items,
+            } => {
+                if generation != self.vm_hub_load_gen {
+                    return;
+                }
+                self.apply_vm_hub_snapshot(cli_available, kvm_ready, items);
+            }
+        }
+    }
+
+    fn populate_keybinds(&mut self) {
+        self.keybinds_load_gen = self.keybinds_load_gen.wrapping_add(1);
+        let generation = self.keybinds_load_gen;
+        if !self.live_mode {
+            let items = load_keybinds_items();
+            if !items.is_empty() {
+                self.keybinds_items = items;
+            }
+            return;
+        }
+        let tx = self.capture_job_tx.clone();
+        let wakeup = self.wallpaper_scan_wakeup.clone();
+        let _ = std::thread::Builder::new()
+            .name("kaze-keybinds-load".to_owned())
+            .spawn(move || {
+                let items = load_keybinds_items();
+                let _ = tx.send(CaptureJobResult::KeybindsLoaded { generation, items });
+                if let Some(cb) = wakeup {
+                    cb();
+                }
+            });
+    }
+
+    fn populate_vm_hub(&mut self) {
+        self.vm_hub_load_gen = self.vm_hub_load_gen.wrapping_add(1);
+        let generation = self.vm_hub_load_gen;
+        if !self.live_mode {
+            let kvm_ready = Path::new("/dev/kvm").exists();
+            let (cli_ok, items) = crate::live_features::query_kaze_vm_list();
+            self.apply_vm_hub_snapshot(cli_ok, kvm_ready, items);
+            return;
+        }
+        if self.vm_hub_status.is_empty() {
+            self.vm_hub_status = "Refreshing...".to_owned();
+        }
+        let tx = self.capture_job_tx.clone();
+        let wakeup = self.wallpaper_scan_wakeup.clone();
+        let _ = std::thread::Builder::new()
+            .name("kaze-vm-list".to_owned())
+            .spawn(move || {
+                let kvm_ready = Path::new("/dev/kvm").exists();
+                let (cli_available, items) = crate::live_features::query_kaze_vm_list();
+                let _ = tx.send(CaptureJobResult::VmHubLoaded {
+                    generation,
+                    cli_available,
+                    kvm_ready,
+                    items,
+                });
+                if let Some(cb) = wakeup {
+                    cb();
+                }
+            });
     }
 
     fn vm_hub_max_scroll(&self) -> f32 {
@@ -4281,6 +4446,7 @@ impl ShellGuiState {
         if matches!(prev, Some(PanelId::Custom(name)) if name == "keybinds")
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "keybinds")
         {
+            self.keybinds_load_gen = self.keybinds_load_gen.wrapping_add(1);
             self.keybinds_scroll = 0.0;
             self.keybinds_input.set_value("");
             self.keybinds_input.set_preedit("");
@@ -4289,6 +4455,7 @@ impl ShellGuiState {
         if matches!(prev, Some(PanelId::Custom(name)) if name == "vm")
             && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "vm")
         {
+            self.vm_hub_load_gen = self.vm_hub_load_gen.wrapping_add(1);
             self.vm_hub_scroll = 0.0;
             self.vm_hub_status.clear();
             self.vm_hub_armed_delete = None;
@@ -8239,7 +8406,49 @@ fn render_submap_hud_scene(style: &ThemeStyle, submap: &str, ui_scale: f32) -> (
     (width, height, scene)
 }
 
+fn load_keybinds_items() -> Vec<(String, String, String)> {
+    let mut bins: Vec<PathBuf> = vec![PathBuf::from("kaze-keys")];
+    if let Some(home) = std::env::var_os("HOME") {
+        bins.push(PathBuf::from(home).join(".local/bin/kaze-keys"));
+    }
+    for bin in bins {
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--list");
+        if let Ok(out) =
+            crate::live_features::command_output_bounded(&mut cmd, Duration::from_millis(800))
+        {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let items: Vec<(String, String, String)> =
+                    stdout.lines().filter_map(parse_keybind_list_line).collect();
+                if !items.is_empty() {
+                    return items;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn wait_child_bounded(child: &mut std::process::Child, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
 fn spawn_detached_wl_copy_text(text: String) {
+    if cfg!(test) {
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("kaze-wl-copy".to_owned())
         .spawn(move || {
@@ -8253,7 +8462,49 @@ fn spawn_detached_wl_copy_text(text: String) {
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(text.as_bytes());
                 }
-                let _ = child.wait();
+                wait_child_bounded(&mut child, Duration::from_secs(2));
+            }
+        });
+}
+
+fn spawn_detached_wl_copy_png(png: Vec<u8>) {
+    if cfg!(test) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("kaze-wl-copy-png".to_owned())
+        .spawn(move || {
+            use std::io::Write;
+            if let Ok(mut child) = std::process::Command::new("wl-copy")
+                .args(["--type", "image/png"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(&png);
+                }
+                wait_child_bounded(&mut child, Duration::from_secs(2));
+            }
+        });
+}
+
+fn spawn_detached_wl_copy_clear() {
+    if cfg!(test) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("kaze-wl-clear".to_owned())
+        .spawn(|| {
+            if let Ok(mut child) = std::process::Command::new("wl-copy")
+                .arg("--clear")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                wait_child_bounded(&mut child, Duration::from_secs(2));
             }
         });
 }

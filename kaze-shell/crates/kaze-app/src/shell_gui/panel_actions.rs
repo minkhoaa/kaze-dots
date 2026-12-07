@@ -1793,9 +1793,7 @@ impl ShellGuiState {
                             .clipboard
                             .or_else(|| self.clipboard_editor.clipboard_output.take())
                         {
-                            copy_to_clipboard(&clip);
-                            self.pending_clipboard_ops
-                                .push(PendingClipboardOp::CopyText(clip));
+                            self.enqueue_copy_text(clip);
                         }
                         if res.changed || res.handled {
                             self.clipboard_query =
@@ -2008,9 +2006,7 @@ impl ShellGuiState {
             if let Some(entry) = self.clipboard.entries.get(target) {
                 let flattened = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !flattened.is_empty() {
-                    copy_to_clipboard(&flattened);
-                    self.pending_clipboard_ops
-                        .push(PendingClipboardOp::CopyText(flattened));
+                    self.enqueue_copy_text(flattened);
                     self.push_transient_notification(
                         0x4B5A_0110,
                         "kaze-shell".to_owned(),
@@ -3030,9 +3026,7 @@ impl ShellGuiState {
                 role_col.b / 255.0,
                 role_col.a / 255.0,
             ));
-            copy_to_clipboard(&hex);
-            self.pending_clipboard_ops
-                .push(PendingClipboardOp::CopyText(hex.clone()));
+            self.enqueue_copy_text(hex.clone());
             self.push_notification(
                 9905,
                 "Kaze Shell".to_owned(),

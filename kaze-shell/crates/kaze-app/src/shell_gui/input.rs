@@ -1736,8 +1736,8 @@ impl ShellGuiState {
                                             .clipboard_meta
                                             .get(index)
                                             .is_some_and(|m| m.image_bytes.is_some());
-                                        if !is_image {
-                                            copy_to_clipboard(&entry.text);
+                                        if !is_image && self.live_mode {
+                                            spawn_detached_wl_copy_text(entry.text.clone());
                                         }
                                     }
                                     self.panel_manager.close();
@@ -3281,9 +3281,7 @@ impl ShellGuiState {
                                 }
                                 parity_session::ColorPickerOutcome::Apply(_color) => {
                                     let hex = self.color_picker_state.formatted_color();
-                                    copy_to_clipboard(&hex);
-                                    self.pending_clipboard_ops
-                                        .push(PendingClipboardOp::CopyText(hex.clone()));
+                                    self.enqueue_copy_text(hex.clone());
                                     self.clipboard.entries.insert(
                                         0,
                                         ClipboardEntry {
@@ -3559,9 +3557,7 @@ impl ShellGuiState {
                                     let _ = self.handle_action(&format!("session {session_act}"));
                                     self.panel_manager.close();
                                 } else if let Some(exact) = id.strip_prefix("copy:") {
-                                    copy_to_clipboard(exact);
-                                    self.pending_clipboard_ops
-                                        .push(PendingClipboardOp::CopyText(exact.to_owned()));
+                                    self.enqueue_copy_text(exact.to_owned());
                                     self.push_transient_notification(
                                         0x4B5A_0111,
                                         "kaze-shell".to_owned(),
@@ -3583,7 +3579,9 @@ impl ShellGuiState {
                                 } else if let Some(clip_raw) = id.strip_prefix("clip:") {
                                     if let Ok(idx) = clip_raw.parse::<usize>() {
                                         if let Some(entry) = self.clipboard.entries.get(idx) {
-                                            copy_to_clipboard(&entry.text);
+                                            if self.live_mode {
+                                                spawn_detached_wl_copy_text(entry.text.clone());
+                                            }
                                         }
                                         self.pending_clipboard_ops
                                             .push(PendingClipboardOp::CopyIndex(idx));
@@ -3759,9 +3757,7 @@ impl ShellGuiState {
                                         } else {
                                             result.title.strip_prefix("= ").unwrap_or(&result.title)
                                         };
-                                        copy_to_clipboard(text);
-                                        self.pending_clipboard_ops
-                                            .push(PendingClipboardOp::CopyText(text.to_owned()));
+                                        self.enqueue_copy_text(text.to_owned());
                                         self.panel_manager.close();
                                     }
                                 } else {
