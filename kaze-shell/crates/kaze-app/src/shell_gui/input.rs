@@ -4199,6 +4199,13 @@ impl ShellGuiState {
                                     return true;
                                 }
                                 if let Some(action_key) = hit_id.strip_prefix("action:") {
+                                    if let Some(code) = action_key.strip_prefix("kaze-copy-otp:") {
+                                        if Self::is_valid_otp_code(code) {
+                                            self.enqueue_copy_text(code.to_owned());
+                                        }
+                                        self.dismiss_notification(notif_id);
+                                        return true;
+                                    }
                                     if action_key == "inline-reply" {
                                         let mut ti = TextInput::new("");
                                         ti.focus(true, self.motion_elapsed_ms());

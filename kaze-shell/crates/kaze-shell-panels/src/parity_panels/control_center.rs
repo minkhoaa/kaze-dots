@@ -372,6 +372,7 @@ pub struct ControlCenterRenderState<'a> {
     pub notification_meta: &'a [NotificationMeta<'a>],
     pub notifications_grouped: bool,
     pub collapsed_notification_apps: &'a [&'a str],
+    pub muted_notification_apps: &'a [&'a str],
     pub replying_notification_id: Option<u32>,
     pub reply_input: Option<&'a TextInput>,
     pub cpu_history: &'a [f32],
@@ -3412,7 +3413,19 @@ fn notifications(
                         let inner = inset(row, pad, 0.0);
                         let clear_id = format!("notification-group-clear:{app}");
                         let clear_w = btn_sm;
-                        let chevron_x = right(inner) - clear_w - gap - btn_sm;
+                        let show_mute = !app.is_empty();
+                        let mute_w = if show_mute { btn_sm } else { 0.0 };
+                        let mute_x = right(inner) - clear_w - gap - mute_w;
+                        let chevron_x = if show_mute {
+                            mute_x - gap - btn_sm
+                        } else {
+                            right(inner) - clear_w - gap - btn_sm
+                        };
+                        let app_muted = show_mute
+                            && state
+                                .muted_notification_apps
+                                .iter()
+                                .any(|m| m.eq_ignore_ascii_case(app));
                         let text = format!("{app} ({count})");
                         painter
                             .label(
@@ -3441,6 +3454,25 @@ fn notifications(
                             painter.px(Style::BASE_GLYPH_SIZE),
                             canvas.color(ColorRole::OnSurfaceVariant),
                         );
+                        if show_mute {
+                            let mute_id = format!("notification-group-mute:{app}");
+                            painter.icon(
+                                canvas,
+                                &mute_id,
+                                if app_muted { "bell-off" } else { "bell" },
+                                rect(
+                                    mute_x,
+                                    inner.y + (inner.height - btn_sm) * 0.5,
+                                    mute_w,
+                                    btn_sm,
+                                ),
+                                if app_muted {
+                                    ButtonVariant::TabActive
+                                } else {
+                                    ButtonVariant::Ghost
+                                },
+                            );
+                        }
                         painter.icon(
                             canvas,
                             &clear_id,

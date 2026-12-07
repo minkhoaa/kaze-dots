@@ -1390,3 +1390,112 @@ fn vm_hub_snapshots_async_generation_and_drawer_lifecycle() {
     assert!(state.vm_hub_snaps.is_empty());
     assert!(!state.vm_hub_snaps_loading);
 }
+
+#[test]
+fn notification_otp_quick_copy_renders_and_copies_without_dbus_action() {
+    let mut state = ShellGuiState::new();
+    state.push_notification(
+        42,
+        "AuthApp".to_owned(),
+        "Sign-in verification".to_owned(),
+        "Your one-time code is 482-910.".to_owned(),
+    );
+    state.push_notification(
+        43,
+        "AuthApp".to_owned(),
+        "Security notice".to_owned(),
+        "New login from Arch Linux.".to_owned(),
+    );
+
+    let mut toast_surfaces = Vec::new();
+    state.render_toasts_for(None, "top", 32, 0, &mut toast_surfaces);
+    assert_eq!(toast_surfaces.len(), 1);
+    let (_, toast_hits) = state
+        .toast_hits
+        .values()
+        .find(|(nid, _)| *nid == 42)
+        .expect("toast hits recorded");
+    assert!(
+        toast_hits
+            .iter()
+            .any(|h| h.id == "action:kaze-copy-otp:482910"),
+        "toast should expose OTP quick-copy action"
+    );
+
+    state.control_center.active_tab = ControlCenterTab::Notifications;
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    let cc_panel = state
+        .render_parity_panel(&PanelId::ControlCenter, 1920, 1080)
+        .expect("cc notifications renders");
+    assert!(
+        cc_panel
+            .hits
+            .iter()
+            .any(|h| h.id == "notification-action:42:kaze-copy-otp:482910"),
+        "control center card should expose OTP quick-copy action"
+    );
+    assert!(
+        cc_panel
+            .hits
+            .iter()
+            .any(|h| h.id == "notification-group-mute:AuthApp"),
+        "control center group header should expose per-app mute toggle"
+    );
+
+    state.pending_clipboard_ops.clear();
+    state.pending_notif_actions.clear();
+    let clip_before = state.clipboard.entries.len();
+    assert!(state
+        .parity_control_action("notification-action:42:kaze-copy-otp:482910")
+        .is_none());
+    assert_eq!(state.pending_clipboard_ops.len(), 1);
+    assert!(matches!(
+        state.pending_clipboard_ops.first(),
+        Some(PendingClipboardOp::CopyText(code)) if code == "482910"
+    ));
+    assert!(state.pending_notif_actions.is_empty());
+    assert_eq!(state.clipboard.entries.len(), clip_before);
+}
+
+#[test]
+fn notification_per_app_mute_toggle_persists_filters_and_hides_active_toasts() {
+    let mut state = ShellGuiState::new();
+    state.push_notification(
+        77,
+        "Slack".to_owned(),
+        "New message".to_owned(),
+        "Hello team".to_owned(),
+    );
+    assert_eq!(state.notifications.items.len(), 1);
+    assert_eq!(state.notification_history.len(), 1);
+
+    state.pending_settings_patches.clear();
+    state.pending_settings_clears.clear();
+    assert!(state
+        .parity_control_action("notification-group-mute:Slack")
+        .is_none());
+    assert!(state.is_notification_app_muted("Slack"));
+    assert!(state.notifications.items.is_empty());
+    assert_eq!(state.notification_history.len(), 1);
+    assert!(state
+        .pending_settings_patches
+        .iter()
+        .any(|p| p.path == "notification.filter.mute-slack.match"
+            && p.value == serde_json::Value::String("slack".to_owned())));
+    assert!(state
+        .pending_settings_patches
+        .iter()
+        .any(|p| p.path == "notification.filter.mute-slack.show_toast"
+            && p.value == serde_json::Value::Bool(false)));
+
+    state.pending_settings_patches.clear();
+    state.pending_settings_clears.clear();
+    assert!(state
+        .parity_control_action("notification-group-mute:Slack")
+        .is_none());
+    assert!(!state.is_notification_app_muted("Slack"));
+    assert!(state
+        .pending_settings_clears
+        .iter()
+        .any(|path| path == "notification.filter.mute-slack"));
+}

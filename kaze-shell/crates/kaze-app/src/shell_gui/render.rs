@@ -252,17 +252,29 @@ impl ShellGuiState {
                     })
             })
             .collect();
-        let notif_action_vecs: Vec<Vec<(&str, &str)>> = self
+        let notif_action_owned: Vec<Vec<(String, String)>> = self
             .notification_history
             .iter()
             .rev()
             .map(|item| {
-                item.data
-                    .actions
-                    .as_chunks::<2>()
-                    .0
+                let mut pairs = Vec::new();
+                if let Some(code) =
+                    kaze_notification::extract_otp_code(&item.data.summary, &item.data.body)
+                {
+                    pairs.push((format!("kaze-copy-otp:{code}"), format!("Copy {code}")));
+                }
+                for pair in item.data.actions.as_chunks::<2>().0 {
+                    pairs.push((pair[0].clone(), pair[1].clone()));
+                }
+                pairs
+            })
+            .collect();
+        let notif_action_vecs: Vec<Vec<(&str, &str)>> = notif_action_owned
+            .iter()
+            .map(|pairs| {
+                pairs
                     .iter()
-                    .map(|pair| (pair[0].as_str(), pair[1].as_str()))
+                    .map(|(k, l)| (k.as_str(), l.as_str()))
                     .collect()
             })
             .collect();
@@ -282,6 +294,11 @@ impl ShellGuiState {
             .collect();
         let collapsed_notification_apps: Vec<&str> = self
             .cc_collapsed_notification_apps
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let muted_notification_apps_owned = self.muted_notification_apps_list();
+        let muted_notification_apps: Vec<&str> = muted_notification_apps_owned
             .iter()
             .map(String::as_str)
             .collect();
@@ -756,6 +773,7 @@ impl ShellGuiState {
             notification_meta: &notification_meta,
             notifications_grouped: config.notification.group_by_app,
             collapsed_notification_apps: &collapsed_notification_apps,
+            muted_notification_apps: &muted_notification_apps,
             replying_notification_id: self.cc_reply_state.as_ref().map(|(id, _, _)| *id),
             reply_input: self.cc_reply_state.as_ref().map(|(_, input, _)| input),
             cpu_history: &cpu_history,
@@ -2678,7 +2696,7 @@ impl ShellGuiState {
         self.render_toasts_for(toast_out, &bar_pos, bar_h, bar_margin, surfaces);
     }
 
-    fn render_toasts_for(
+    pub(super) fn render_toasts_for(
         &mut self,
         output_name: Option<&str>,
         bar_pos: &str,
@@ -2803,17 +2821,18 @@ impl ShellGuiState {
         }
         for (index, (item, group_count)) in active_items.iter().enumerate() {
             live_ids.insert(item.id);
-            let actions: Vec<_> = if notif_cfg.show_actions {
-                item.data
-                    .actions
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|[key, label]| extras::ToastAction { key, label })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let otp_action =
+                kaze_notification::extract_otp_code(&item.data.summary, &item.data.body)
+                    .map(|code| (format!("kaze-copy-otp:{code}"), format!("Copy {code}")));
+            let mut actions: Vec<extras::ToastAction<'_>> = Vec::new();
+            if let Some((ref key, ref label)) = otp_action {
+                actions.push(extras::ToastAction { key, label });
+            }
+            if notif_cfg.show_actions {
+                for [key, label] in item.data.actions.as_chunks::<2>().0 {
+                    actions.push(extras::ToastAction { key, label });
+                }
+            }
             let timeout_fraction = if notif_cfg.show_progress_bar {
                 if let Some(rem) = self.toast_paused_remaining.get(&item.id) {
                     item.expiry_time

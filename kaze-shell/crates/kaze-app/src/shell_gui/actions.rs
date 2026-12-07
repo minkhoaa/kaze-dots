@@ -1079,6 +1079,13 @@ impl ShellGuiState {
                 let next = !self.notifications.dnd;
                 self.set_dnd_state(next, true);
             }
+            "notification-mute-app" => {
+                let app = rest.trim();
+                if app.is_empty() {
+                    return Err("notification-mute-app requires <app-name>".to_owned());
+                }
+                self.toggle_mute_notification_app(app);
+            }
             "screenshot-region" => {
                 if self.live_mode {
                     self.pending_region_capture = true;

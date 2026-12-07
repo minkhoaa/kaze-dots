@@ -935,6 +935,8 @@ mod tests {
         hit(&notif_hits, "notification-delete:n1");
         hit(&notif_hits, "notification-action:n1:open");
         hit(&notif_hits, "notification-group:Cargo");
+        hit(&notif_hits, "notification-group-mute:Cargo");
+        hit(&notif_hits, "notification-group-clear:Cargo");
 
         let pwr_model = ControlCenter {
             active_tab: ControlCenterTab::Power,

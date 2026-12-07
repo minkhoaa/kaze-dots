@@ -2067,6 +2067,161 @@ impl ShellGuiState {
         true
     }
 
+    pub(super) fn is_valid_otp_code(code: &str) -> bool {
+        (4..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    pub(super) fn notification_mute_filter_slug(app: &str) -> Option<String> {
+        let mut slug = String::from("mute-");
+        let mut last_dash = true;
+        for b in app.trim().bytes() {
+            if slug.len() >= 48 {
+                break;
+            }
+            if b.is_ascii_alphanumeric() {
+                slug.push(b.to_ascii_lowercase() as char);
+                last_dash = false;
+            } else if !last_dash {
+                slug.push('-');
+                last_dash = true;
+            }
+        }
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+        (slug.len() > "mute-".len()).then_some(slug)
+    }
+
+    pub(super) fn muted_notification_apps_list(&self) -> Vec<String> {
+        let mut apps = Vec::new();
+        for filter in &self.settings.config.notification.filters {
+            let token = filter.r#match.trim();
+            if filter.enabled && !filter.show_toast && !token.is_empty() {
+                let lower = token.to_ascii_lowercase();
+                if !apps.contains(&lower) {
+                    apps.push(lower);
+                }
+            }
+        }
+        apps
+    }
+
+    pub(super) fn is_notification_app_muted(&self, app: &str) -> bool {
+        let app_norm = app.trim();
+        if app_norm.is_empty() {
+            return false;
+        }
+        self.settings.config.notification.filters.iter().any(|f| {
+            f.enabled
+                && !f.show_toast
+                && !f.r#match.trim().is_empty()
+                && f.r#match.trim().eq_ignore_ascii_case(app_norm)
+        })
+    }
+
+    pub(super) fn toggle_mute_notification_app(&mut self, app: &str) -> bool {
+        let app_norm = app.trim().to_ascii_lowercase();
+        if app_norm.is_empty() || app_norm == "kaze-shell" {
+            return false;
+        }
+        let matching_rules: Vec<(String, bool)> = self
+            .settings
+            .config
+            .notification
+            .filters
+            .iter()
+            .filter(|f| {
+                f.enabled && !f.show_toast && f.r#match.trim().eq_ignore_ascii_case(&app_norm)
+            })
+            .map(|f| (f.name.clone(), f.name.starts_with("mute-")))
+            .collect();
+        if !matching_rules.is_empty() {
+            for (name, is_auto) in &matching_rules {
+                if name.is_empty() {
+                    continue;
+                }
+                if *is_auto {
+                    self.pending_settings_clears
+                        .push(format!("notification.filter.{name}"));
+                } else {
+                    self.pending_settings_patches.push(SettingsPatch {
+                        path: format!("notification.filter.{name}.enabled"),
+                        value: serde_json::Value::Bool(false),
+                    });
+                }
+            }
+            self.settings.config.notification.filters.retain_mut(|f| {
+                if f.enabled && !f.show_toast && f.r#match.trim().eq_ignore_ascii_case(&app_norm) {
+                    if f.name.starts_with("mute-") {
+                        return false;
+                    }
+                    f.enabled = false;
+                }
+                true
+            });
+            self.mark_toast_dirty();
+            self.mark_bar_dirty();
+            self.mark_panel_dirty();
+            return false;
+        }
+
+        let Some(slug) = Self::notification_mute_filter_slug(&app_norm) else {
+            return false;
+        };
+        let rule = kaze_config::config_types::NotificationFilterConfig {
+            name: slug.clone(),
+            enabled: true,
+            r#match: app_norm.clone(),
+            match_content: String::new(),
+            show_toast: false,
+            save_history: true,
+            play_sound: false,
+            bypass_dnd: false,
+            allow_permanent: true,
+            override_duration: None,
+            allowed_urgencies: Vec::new(),
+        };
+        if let Some(existing) = self
+            .settings
+            .config
+            .notification
+            .filters
+            .iter_mut()
+            .find(|f| f.name == slug)
+        {
+            *existing = rule;
+        } else {
+            self.settings.config.notification.filters.push(rule);
+        }
+        self.pending_settings_patches.push(SettingsPatch {
+            path: format!("notification.filter.{slug}.match"),
+            value: serde_json::Value::String(app_norm.clone()),
+        });
+        self.pending_settings_patches.push(SettingsPatch {
+            path: format!("notification.filter.{slug}.enabled"),
+            value: serde_json::Value::Bool(true),
+        });
+        self.pending_settings_patches.push(SettingsPatch {
+            path: format!("notification.filter.{slug}.show_toast"),
+            value: serde_json::Value::Bool(false),
+        });
+        self.pending_settings_patches.push(SettingsPatch {
+            path: format!("notification.filter.{slug}.save_history"),
+            value: serde_json::Value::Bool(true),
+        });
+        self.pending_settings_patches.push(SettingsPatch {
+            path: format!("notification.filter.{slug}.play_sound"),
+            value: serde_json::Value::Bool(false),
+        });
+        self.notifications
+            .items
+            .retain(|n| !n.data.app_name.trim().eq_ignore_ascii_case(&app_norm));
+        self.mark_toast_dirty();
+        self.mark_bar_dirty();
+        self.mark_panel_dirty();
+        true
+    }
+
     fn sync_notifications_from_config(&self, services: &mut BackendServices) {
         let rules = self
             .settings
@@ -2118,9 +2273,10 @@ impl ShellGuiState {
         self.notifications.items = items
             .into_iter()
             .filter(|item| {
-                Some(item.id) == self.hovered_toast_id
-                    || self.toast_paused_remaining.contains_key(&item.id)
-                    || item.expiry_time.is_none_or(|deadline| deadline > now)
+                !self.is_notification_app_muted(&item.data.app_name)
+                    && (Some(item.id) == self.hovered_toast_id
+                        || self.toast_paused_remaining.contains_key(&item.id)
+                        || item.expiry_time.is_none_or(|deadline| deadline > now))
             })
             .collect();
         if self.last_config_problem.is_some()

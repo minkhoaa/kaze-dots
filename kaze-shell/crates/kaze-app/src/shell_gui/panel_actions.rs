@@ -1087,7 +1087,12 @@ impl ShellGuiState {
                 if let Some(rest) = id.strip_prefix("notification-action:") {
                     if let Some((nid_str, key)) = rest.split_once(':') {
                         if let Ok(nid) = nid_str.parse::<u32>() {
-                            if key == "inline-reply" {
+                            if let Some(code) = key.strip_prefix("kaze-copy-otp:") {
+                                if Self::is_valid_otp_code(code) {
+                                    self.enqueue_copy_text(code.to_owned());
+                                    self.mark_panel_dirty();
+                                }
+                            } else if key == "inline-reply" {
                                 let now_ms = self.motion_elapsed_ms();
                                 let mut input = TextInput::new("");
                                 input.focus(true, now_ms);
@@ -1104,6 +1109,12 @@ impl ShellGuiState {
                             }
                         }
                     }
+                    return None;
+                }
+                if let Some(app) = id.strip_prefix("notification-group-mute:") {
+                    self.toggle_mute_notification_app(app);
+                    self.dirty = true;
+                    self.mark_panel_dirty();
                     return None;
                 }
                 if let Some(app) = id.strip_prefix("notification-group-clear:") {
