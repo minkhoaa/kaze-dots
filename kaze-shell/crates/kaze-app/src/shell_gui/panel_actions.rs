@@ -1635,11 +1635,17 @@ impl ShellGuiState {
                     path: "shell.launcher.app_grid".to_owned(),
                     value: serde_json::Value::Bool(self.settings.config.shell.launcher.app_grid),
                 });
+                self.persist_settings_patches();
                 self.dirty = true;
             }
             "sort" => {
                 self.launcher_sort_by_usage = !self.launcher_sort_by_usage;
                 self.settings.config.shell.launcher.sort_by_usage = self.launcher_sort_by_usage;
+                self.pending_settings_patches.push(SettingsPatch {
+                    path: "shell.launcher.sort_by_usage".to_owned(),
+                    value: serde_json::Value::Bool(self.launcher_sort_by_usage),
+                });
+                self.persist_settings_patches();
                 self.sync_launcher_from_config();
                 self.dirty = true;
             }

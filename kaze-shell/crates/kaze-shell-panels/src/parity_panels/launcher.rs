@@ -744,7 +744,22 @@ fn results(
                                         .width
                                         + gap * 1.5
                                 };
-                                let trailing = pin_s
+                                let shortcut_text = if index < 9 && inner.width >= painter.px(240.0)
+                                {
+                                    Some(format!("^{}", index + 1))
+                                } else {
+                                    None
+                                };
+                                let shortcut_w = shortcut_text.as_deref().map_or(0.0, |txt| {
+                                    painter
+                                        .label(canvas, txt, Style::FONT_SIZE_MINI, 500, role)
+                                        .measure(canvas, None)
+                                        .width
+                                        + space
+                                });
+                                let trailing = shortcut_w
+                                    + if shortcut_w > 0.0 { space } else { 0.0 }
+                                    + pin_s
                                     + if pin_s > 0.0 { space } else { 0.0 }
                                     + badge_w
                                     + if badge_w > 0.0 { space } else { 0.0 };
@@ -782,6 +797,26 @@ fn results(
                                     );
                                 }
                                 let mut tx = right(inner);
+                                if let Some(ref txt) = shortcut_text {
+                                    tx -= shortcut_w;
+                                    let mut hint = painter.label(
+                                        canvas,
+                                        txt,
+                                        Style::FONT_SIZE_MINI,
+                                        500,
+                                        ColorRole::OnSurfaceVariant,
+                                    );
+                                    hint.color = Some(if selected {
+                                        canvas.color(role).multiply_alpha(0.72)
+                                    } else {
+                                        canvas
+                                            .color(ColorRole::OnSurfaceVariant)
+                                            .multiply_alpha(0.65)
+                                    });
+                                    centered_label(hint)
+                                        .draw(canvas, rect(tx, inner.y, shortcut_w, inner.height));
+                                    tx -= space;
+                                }
                                 if item.pinned {
                                     tx -= pin_s;
                                     canvas.glyph(

@@ -17,3 +17,5 @@ pub mod session_provider;
 pub mod usage_tracker;
 pub mod wallpaper_provider;
 pub mod window_provider;
+
+pub use kaze_system::desktop_entry::DesktopEntry;

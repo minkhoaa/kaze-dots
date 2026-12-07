@@ -23,6 +23,8 @@ const LIST_TOP: f32 = 64.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LauncherAction {
     Activate(String),
+    CopySelected(String),
+    ActivateSecondary(String),
     Close,
 }
 
@@ -38,6 +40,7 @@ pub struct LauncherPanel {
     results: Vec<LauncherResult>,
     source_results: Vec<LauncherResult>,
     extra_results: Vec<LauncherResult>,
+    pre_scored_query: Option<String>,
     selected: usize,
     category: Option<String>,
     hovered: Option<usize>,
@@ -64,6 +67,7 @@ impl Default for LauncherPanel {
             results: Vec::new(),
             source_results: Vec::new(),
             extra_results: Vec::new(),
+            pre_scored_query: None,
             selected: 0,
             category: None,
             hovered: None,
@@ -114,18 +118,32 @@ impl LauncherPanel {
     }
     pub fn mode_indicator(&self) -> &'static str {
         let trimmed = self.query.trim_start();
-        if trimmed.starts_with("/win") {
+        if matches_slash_prefix(trimmed, "/win") {
             "Window"
-        } else if trimmed.starts_with("/calc") {
+        } else if matches_slash_prefix(trimmed, "/calc") {
             "Calc"
-        } else if trimmed.starts_with("/wall") {
+        } else if matches_slash_prefix(trimmed, "/wall") {
             "Wallpaper"
-        } else if trimmed.starts_with("/pan") {
+        } else if matches_slash_prefix(trimmed, "/pan") {
             "Panels"
-        } else if trimmed.starts_with("/session") {
+        } else if matches_slash_prefix(trimmed, "/session") {
             "Session"
-        } else if trimmed.starts_with("/vm") {
+        } else if matches_slash_prefix(trimmed, "/vm") {
             "VMs"
+        } else if matches_slash_prefix(trimmed, "/p") {
+            "Projects"
+        } else if matches_slash_prefix(trimmed, "/clip") {
+            "Clipboard"
+        } else if matches_slash_prefix(trimmed, "/k") {
+            "Keybinds"
+        } else if matches_slash_prefix(trimmed, "/theme") {
+            "Theme"
+        } else if matches_slash_prefix(trimmed, "/ssh") {
+            "SSH"
+        } else if matches_slash_prefix(trimmed, "/kill") {
+            "Kill"
+        } else if matches_slash_prefix(trimmed, "/svc") {
+            "Services"
         } else if trimmed == "/" || trimmed.starts_with('/') {
             "Providers"
         } else {
@@ -187,7 +205,23 @@ impl LauncherPanel {
             }
         }
         self.source_results = results;
+        self.pre_scored_query = if self.query.starts_with('/') {
+            None
+        } else {
+            Some(self.query.clone())
+        };
         self.filter();
+    }
+    pub fn apply_icon_paths(&mut self, icon_paths: &std::collections::HashMap<String, String>) {
+        for list in [&mut self.source_results, &mut self.results] {
+            for item in list.iter_mut() {
+                if item.icon_path.as_os_str().is_empty() {
+                    if let Some(path) = icon_paths.get(&item.id) {
+                        item.icon_path = std::path::PathBuf::from(path);
+                    }
+                }
+            }
+        }
     }
     pub fn set_category(&mut self, category: Option<String>) {
         self.category = category;
@@ -198,6 +232,7 @@ impl LauncherPanel {
     }
     pub fn set_results(&mut self, items: Vec<LauncherResult>) {
         self.source_results = items;
+        self.pre_scored_query = None;
         self.filter();
     }
     pub fn set_extra_results(&mut self, extras: Vec<LauncherResult>) {
@@ -231,6 +266,7 @@ impl LauncherPanel {
         self.pixel_scroll = 0.0;
         self.hovered = None;
         self.extra_results.clear();
+        self.pre_scored_query = None;
         self.filter();
     }
     fn byte_index_at_char(&self, char_pos: usize) -> usize {
@@ -333,6 +369,8 @@ impl LauncherPanel {
     }
     fn filter(&mut self) {
         let empty_query = self.query.trim().is_empty();
+        let pre_scored =
+            !empty_query && self.pre_scored_query.as_deref() == Some(self.query.as_str());
         let default_view = if empty_query {
             self.default_view.as_str()
         } else {
@@ -369,6 +407,9 @@ impl LauncherPanel {
                     }
                     return Some((0.0, item.clone()));
                 }
+                if pre_scored {
+                    return Some((item.score, item.clone()));
+                }
                 let title_score = score(&self.query, &item.title);
                 let combined_score =
                     score(&self.query, &format!("{} {}", item.title, item.subtitle));
@@ -380,9 +421,9 @@ impl LauncherPanel {
                 best.is_finite().then(|| (best, item.clone()))
             })
             .collect();
-        if !empty_query {
+        if !empty_query && !pre_scored {
             scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        } else if default_view == "recent" {
+        } else if empty_query && default_view == "recent" {
             scored.sort_by(|(_, a), (_, b)| {
                 let a_recent = a.recently_used_index > 0 || a.score > 0.0;
                 let b_recent = b.recently_used_index > 0 || b.score > 0.0;
@@ -496,10 +537,27 @@ impl LauncherPanel {
                     alt: modifiers.alt,
                     logo: modifiers.super_key,
                 };
+                if (modifiers.control || modifiers.alt) && !modifiers.shift {
+                    if let Some(idx) = shortcut_digit_index(key.as_str()) {
+                        if let Some(item) = self.results.get(idx) {
+                            let id = item.id.clone();
+                            self.selected = idx;
+                            self.sync_viewport();
+                            return Some(LauncherAction::Activate(id));
+                        }
+                        return None;
+                    }
+                }
                 match key.as_str() {
-                    "c" | "C" if modifiers.control => {
-                        self.edit_text_key(TextKey::Copy, mods);
-                        None
+                    "c" | "C" if modifiers.control && !modifiers.shift => {
+                        if self.text_input.selection().is_some() {
+                            self.edit_text_key(TextKey::Copy, mods);
+                            None
+                        } else {
+                            self.results
+                                .get(self.selected)
+                                .map(|item| LauncherAction::CopySelected(item.id.clone()))
+                        }
                     }
                     "x" | "X" if modifiers.control => {
                         self.edit_text_key(TextKey::Cut, mods);
@@ -645,6 +703,11 @@ impl LauncherPanel {
                             self.delete_next_char();
                         }
                         None
+                    }
+                    "Enter" | "Return" | "KP_Enter" if modifiers.control && !modifiers.shift => {
+                        self.results
+                            .get(self.selected)
+                            .map(|item| LauncherAction::ActivateSecondary(item.id.clone()))
                     }
                     "Enter" | "Return" | "KP_Enter" if modifiers.shift => {
                         if self.selected < self.results.len() {
@@ -921,6 +984,28 @@ impl LauncherPanel {
     }
 }
 
+fn matches_slash_prefix(trimmed: &str, prefix: &str) -> bool {
+    trimmed == prefix
+        || trimmed
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(' '))
+}
+
+fn shortcut_digit_index(key: &str) -> Option<usize> {
+    match key {
+        "1" | "KP_1" => Some(0),
+        "2" | "KP_2" => Some(1),
+        "3" | "KP_3" => Some(2),
+        "4" | "KP_4" => Some(3),
+        "5" | "KP_5" => Some(4),
+        "6" | "KP_6" => Some(5),
+        "7" | "KP_7" => Some(6),
+        "8" | "KP_8" => Some(7),
+        "9" | "KP_9" => Some(8),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1119,5 +1204,144 @@ mod tests {
         all_panel.set_results(items);
         let all_ids: Vec<&str> = all_panel.results().iter().map(|r| r.id.as_str()).collect();
         assert_eq!(all_ids, vec!["alpha", "beta", "gamma", "delta"]);
+    }
+
+    #[test]
+    fn mode_indicator_recognizes_all_builtin_slash_prefixes() {
+        let cases = [
+            ("/win", "Window"),
+            ("/win firefox", "Window"),
+            ("/calc 2+2", "Calc"),
+            ("/wall nature", "Wallpaper"),
+            ("/pan settings", "Panels"),
+            ("/session lock", "Session"),
+            ("/vm alpine", "VMs"),
+            ("/p", "Projects"),
+            ("/p kaze", "Projects"),
+            ("/clip hello", "Clipboard"),
+            ("/k terminal", "Keybinds"),
+            ("/theme dark", "Theme"),
+            ("/ssh prod", "SSH"),
+            ("/kill node", "Kill"),
+            ("/svc kaze", "Services"),
+            ("/unknown", "Providers"),
+            ("/", "Providers"),
+        ];
+        let mut panel = LauncherPanel::default();
+        for (query, expected) in cases {
+            panel.search(query);
+            assert_eq!(panel.mode_indicator(), expected, "query={query}");
+        }
+    }
+
+    #[test]
+    fn query_with_app_provider_preserves_keyword_matches_and_usage_order() {
+        use kaze_launcher::DesktopEntry;
+        use std::path::PathBuf;
+
+        let entries = vec![
+            DesktopEntry {
+                id: "alpha.desktop".into(),
+                id_lower: "alpha.desktop".into(),
+                path: PathBuf::from("/usr/share/applications/alpha.desktop"),
+                name: "Alpha".into(),
+                name_lower: "alpha".into(),
+                keywords: vec!["browser".into()],
+                keywords_lower: "browser;".into(),
+                ..DesktopEntry::default()
+            },
+            DesktopEntry {
+                id: "zeta.desktop".into(),
+                id_lower: "zeta.desktop".into(),
+                path: PathBuf::from("/usr/share/applications/zeta.desktop"),
+                name: "Zeta".into(),
+                name_lower: "zeta".into(),
+                keywords: vec!["browser".into()],
+                keywords_lower: "browser;".into(),
+                ..DesktopEntry::default()
+            },
+        ];
+        let provider = AppProvider {
+            entries,
+            pinned: std::collections::HashSet::new(),
+            hidden: std::collections::HashSet::new(),
+            show_app_actions: false,
+        };
+        let tmp_dir =
+            std::env::temp_dir().join(format!("kaze-launcher-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut tracker = UsageTracker::load(&tmp_dir);
+        let _ = tracker.record("Applications", "/usr/share/applications/zeta.desktop");
+        let _ = tracker.record("Applications", "/usr/share/applications/zeta.desktop");
+        let _ = tracker.record("Applications", "/usr/share/applications/zeta.desktop");
+
+        let mut panel = LauncherPanel::default();
+        panel.search("browser");
+        panel.query_with_app_provider(&provider, Some(&tracker), true);
+        let ids: Vec<&str> = panel.results().iter().map(|r| r.id.as_str()).collect();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(
+            ids,
+            vec![
+                "/usr/share/applications/zeta.desktop",
+                "/usr/share/applications/alpha.desktop",
+            ]
+        );
+    }
+
+    #[test]
+    fn keyboard_shortcuts_ctrl_digit_ctrl_c_and_ctrl_return() {
+        let mut panel = LauncherPanel::default();
+        panel.set_results(results(10));
+
+        let ctrl_3 = InputEvent::KeyPress {
+            key: "3".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        };
+        assert_eq!(
+            panel.handle_input(&ctrl_3),
+            Some(LauncherAction::Activate("item-2".into()))
+        );
+        assert_eq!(panel.selected(), 2);
+
+        let alt_5 = InputEvent::KeyPress {
+            key: "KP_5".into(),
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+        };
+        assert_eq!(
+            panel.handle_input(&alt_5),
+            Some(LauncherAction::Activate("item-4".into()))
+        );
+        assert_eq!(panel.selected(), 4);
+
+        let ctrl_c = InputEvent::KeyPress {
+            key: "c".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        };
+        assert_eq!(
+            panel.handle_input(&ctrl_c),
+            Some(LauncherAction::CopySelected("item-4".into()))
+        );
+
+        let ctrl_return = InputEvent::KeyPress {
+            key: "Return".into(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        };
+        assert_eq!(
+            panel.handle_input(&ctrl_return),
+            Some(LauncherAction::ActivateSecondary("item-4".into()))
+        );
     }
 }

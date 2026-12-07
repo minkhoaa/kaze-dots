@@ -1499,3 +1499,141 @@ fn notification_per_app_mute_toggle_persists_filters_and_hides_active_toasts() {
         .iter()
         .any(|path| path == "notification.filter.mute-slack"));
 }
+
+#[test]
+fn launcher_sort_toggle_queues_settings_patch() {
+    let mut state = ShellGuiState::new();
+    let initial = state.launcher_sort_by_usage;
+    state.pending_settings_patches.clear();
+    assert!(state.parity_launcher_action("sort").is_none());
+    assert_eq!(state.launcher_sort_by_usage, !initial);
+    assert_eq!(state.settings.config.shell.launcher.sort_by_usage, !initial);
+    assert!(state.pending_settings_patches.iter().any(|p| {
+        p.path == "shell.launcher.sort_by_usage" && p.value == serde_json::Value::Bool(!initial)
+    }));
+}
+
+#[test]
+fn launcher_ctrl_c_copies_selected_result_and_respects_clipboard_pause() {
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::Launcher);
+    state.launcher.set_results(vec![
+        LauncherResult {
+            id: "copy:hello-world".into(),
+            title: "Hello".into(),
+            ..LauncherResult::default()
+        },
+        LauncherResult {
+            id: "ssh:devbox".into(),
+            title: "devbox".into(),
+            ..LauncherResult::default()
+        },
+    ]);
+
+    state.clipboard_paused = false;
+    state.pending_clipboard_ops.clear();
+    let ctrl_c = InputEvent::KeyPress {
+        key: "c".into(),
+        modifiers: kaze_ui::input::Modifiers {
+            control: true,
+            ..kaze_ui::input::Modifiers::default()
+        },
+    };
+    assert!(state.handle_input("kaze-panel", ctrl_c.clone()));
+    assert!(matches!(
+        state.pending_clipboard_ops.last(),
+        Some(PendingClipboardOp::CopyText(txt)) if txt == "hello-world"
+    ));
+    assert_eq!(
+        state.clipboard.entries.first().map(|e| e.text.as_str()),
+        Some("hello-world")
+    );
+    assert!(state.panel_manager.active().is_none());
+
+    state.open_panel_and_sync(PanelId::Launcher);
+    state.launcher.set_results(vec![LauncherResult {
+        id: "ssh:devbox".into(),
+        title: "devbox".into(),
+        ..LauncherResult::default()
+    }]);
+    state.clipboard_paused = true;
+    state.dmenu_active = true;
+    state.dmenu_finished = None;
+    let hist_len = state.clipboard.entries.len();
+    state.pending_clipboard_ops.clear();
+    assert!(state.handle_input("kaze-panel", ctrl_c));
+    assert!(matches!(
+        state.pending_clipboard_ops.last(),
+        Some(PendingClipboardOp::CopyText(txt)) if txt == "ssh devbox"
+    ));
+    assert_eq!(state.clipboard.entries.len(), hist_len);
+    assert_eq!(state.dmenu_finished, Some(None));
+}
+
+#[test]
+fn launcher_ctrl_digit_and_ctrl_return_dispatch_cleanly() {
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::Launcher);
+    state.launcher.set_results(vec![
+        LauncherResult {
+            id: "copy:first".into(),
+            title: "First".into(),
+            ..LauncherResult::default()
+        },
+        LauncherResult {
+            id: "copy:second".into(),
+            title: "Second".into(),
+            ..LauncherResult::default()
+        },
+        LauncherResult {
+            id: "vm:ssh:alpine".into(),
+            title: "alpine".into(),
+            ..LauncherResult::default()
+        },
+    ]);
+
+    state.pending_clipboard_ops.clear();
+    let ctrl_2 = InputEvent::KeyPress {
+        key: "2".into(),
+        modifiers: kaze_ui::input::Modifiers {
+            control: true,
+            ..kaze_ui::input::Modifiers::default()
+        },
+    };
+    assert!(state.handle_input("kaze-panel", ctrl_2));
+    assert!(matches!(
+        state.pending_clipboard_ops.last(),
+        Some(PendingClipboardOp::CopyText(txt)) if txt == "second"
+    ));
+    assert!(state.panel_manager.active().is_none());
+
+    state.open_panel_and_sync(PanelId::Launcher);
+    state.launcher.set_results(vec![LauncherResult {
+        id: "copy:fallback".into(),
+        title: "Fallback".into(),
+        ..LauncherResult::default()
+    }]);
+    state.launcher_context_menu_index = None;
+    let ctrl_return = InputEvent::KeyPress {
+        key: "Return".into(),
+        modifiers: kaze_ui::input::Modifiers {
+            control: true,
+            ..kaze_ui::input::Modifiers::default()
+        },
+    };
+    assert!(state.handle_input("kaze-panel", ctrl_return.clone()));
+    assert_eq!(state.launcher_context_menu_index, Some(0));
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Launcher));
+
+    state.launcher_context_menu_index = None;
+    state.launcher.set_results(vec![LauncherResult {
+        id: "vm:ssh:alpine".into(),
+        title: "alpine".into(),
+        ..LauncherResult::default()
+    }]);
+    assert!(state.handle_input("kaze-panel", ctrl_return));
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("vm".into()))
+    );
+}

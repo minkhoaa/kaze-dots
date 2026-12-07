@@ -3677,6 +3677,124 @@ impl ShellGuiState {
                                 }
                                 self.panel_manager.close();
                             }
+                            LauncherAction::CopySelected(id) => {
+                                let payload = if let Some(exact) = id.strip_prefix("copy:") {
+                                    Some(exact.to_owned())
+                                } else if let Some(clip_raw) = id.strip_prefix("clip:") {
+                                    clip_raw
+                                        .parse::<usize>()
+                                        .ok()
+                                        .and_then(|idx| self.clipboard.entries.get(idx))
+                                        .map(|e| e.text.clone())
+                                } else if let Some(proj_path) = id.strip_prefix("proj:") {
+                                    Some(proj_path.to_owned())
+                                } else if let Some(alias) = id.strip_prefix("ssh:") {
+                                    crate::live_features::is_valid_ssh_alias(alias)
+                                        .then(|| format!("ssh {alias}"))
+                                } else if let Some(entry) = self
+                                    .desktop_entries
+                                    .iter()
+                                    .find(|e| e.path == Path::new(&id))
+                                {
+                                    Some(if !entry.exec.is_empty() {
+                                        entry.exec.clone()
+                                    } else {
+                                        entry.name.clone()
+                                    })
+                                } else {
+                                    self.launcher
+                                        .results()
+                                        .iter()
+                                        .find(|item| item.id == id)
+                                        .map(|result| {
+                                            if let Some(glyph) = result.id.strip_prefix("emoji-") {
+                                                glyph.to_owned()
+                                            } else if !result.badge.is_empty()
+                                                && result.provider_id == "emoji"
+                                            {
+                                                result.badge.clone()
+                                            } else {
+                                                result
+                                                    .title
+                                                    .strip_prefix("= ")
+                                                    .unwrap_or(&result.title)
+                                                    .to_owned()
+                                            }
+                                        })
+                                };
+                                if let Some(text) = payload {
+                                    self.enqueue_copy_text(text.clone());
+                                    if !self.clipboard_paused
+                                        && self
+                                            .clipboard
+                                            .entries
+                                            .first()
+                                            .is_none_or(|top| top.text != text)
+                                    {
+                                        self.clipboard.entries.insert(
+                                            0,
+                                            ClipboardEntry {
+                                                text: text.clone(),
+                                                pinned: false,
+                                            },
+                                        );
+                                    }
+                                }
+                                if self.dmenu_active && self.dmenu_finished.is_none() {
+                                    self.dmenu_finished = Some(None);
+                                }
+                                self.panel_manager.close();
+                            }
+                            LauncherAction::ActivateSecondary(id) => {
+                                if let Some(entry) = self
+                                    .desktop_entries
+                                    .iter()
+                                    .find(|e| e.path == Path::new(&id))
+                                {
+                                    if let Some(act) = entry.actions.first() {
+                                        if self.live_mode && !cfg!(test) {
+                                            let _ = spawn_desktop_entry(entry, &act.exec);
+                                        }
+                                        if self.dmenu_active && self.dmenu_finished.is_none() {
+                                            self.dmenu_finished = Some(None);
+                                        }
+                                        self.panel_manager.close();
+                                    } else {
+                                        self.launcher_context_menu_index =
+                                            Some(self.launcher.selected());
+                                        self.mark_panel_dirty();
+                                    }
+                                } else if let Some(proj_path) = id.strip_prefix("proj:") {
+                                    if self.live_mode && !cfg!(test) {
+                                        if let Some(term) = crate::live_features::resolve_kaze_bin(
+                                            "kaze-footclient",
+                                        ) {
+                                            let _ = crate::live_features::spawn_detached_program(
+                                                &term,
+                                                &["-D", proj_path],
+                                            );
+                                        } else {
+                                            let _ = crate::live_features::spawn_detached_program(
+                                                Path::new("foot"),
+                                                &["-D", proj_path],
+                                            );
+                                        }
+                                    }
+                                    if self.dmenu_active && self.dmenu_finished.is_none() {
+                                        self.dmenu_finished = Some(None);
+                                    }
+                                    self.panel_manager.close();
+                                } else if id.starts_with("vm:") {
+                                    if self.dmenu_active && self.dmenu_finished.is_none() {
+                                        self.dmenu_finished = Some(None);
+                                    }
+                                    self.open_or_toggle_panel(false, "vm", Some("instances"), None);
+                                } else {
+                                    self.launcher_context_menu_index =
+                                        Some(self.launcher.selected());
+                                    self.mark_panel_dirty();
+                                }
+                            }
                             LauncherAction::Activate(id) => {
                                 if self.dmenu_active {
                                     self.dmenu_finished = Some(Some(id));
@@ -3930,6 +4048,7 @@ impl ShellGuiState {
                                     tracker,
                                     self.launcher_sort_by_usage,
                                 );
+                                self.launcher.apply_icon_paths(&self.icon_paths);
                             }
                         }
                         self.dirty = true;

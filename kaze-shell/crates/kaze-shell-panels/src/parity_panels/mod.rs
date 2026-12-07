@@ -1071,6 +1071,10 @@ mod tests {
         };
         let (scene, hits) = render_launcher(&config, &state, &palette);
         verify_scene(&scene, 588, 530);
+        let paint_ops = &scene.paint_scene.as_ref().expect("paint scene").ops;
+        assert!(paint_ops.iter().any(|op| {
+            matches!(op, kaze_render::PaintOp::Text { payload, .. } if payload.text == "^1")
+        }));
         hit(&hits, "ctx:launch");
         hit(&hits, "ctx:pin");
         hit(&hits, "ctx:move-down");

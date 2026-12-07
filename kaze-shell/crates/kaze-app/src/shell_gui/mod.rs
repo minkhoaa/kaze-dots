@@ -1666,39 +1666,7 @@ impl ShellGuiState {
             }
         }
         if changed {
-            let scroll = self.launcher.scroll_offset;
-            let px_scroll = self.launcher.pixel_scroll;
-            let items: Vec<LauncherResult> = self
-                .desktop_entries
-                .iter()
-                .filter(|entry| !entry.no_display)
-                .map(|entry| {
-                    let id = entry.path.to_string_lossy().into_owned();
-                    let icon_path = self
-                        .icon_paths
-                        .get(&id)
-                        .map(PathBuf::from)
-                        .unwrap_or_default();
-                    LauncherResult {
-                        id,
-                        provider_id: "Applications".into(),
-                        title: entry.name.clone(),
-                        subtitle: if entry.generic_name.is_empty() {
-                            entry.comment.clone()
-                        } else {
-                            entry.generic_name.clone()
-                        },
-                        desktop_entry_path: entry.path.clone(),
-                        icon_name: entry.icon.clone(),
-                        icon_path,
-                        category: entry.categories.first().cloned().unwrap_or_default(),
-                        ..LauncherResult::default()
-                    }
-                })
-                .collect();
-            self.launcher.set_results(items);
-            self.launcher.scroll_offset = scroll;
-            self.launcher.pixel_scroll = px_scroll;
+            self.launcher.apply_icon_paths(&self.icon_paths);
             self.mark_dock_dirty();
             if self.panel_manager.active() == Some(&PanelId::Launcher) {
                 self.mark_panel_dirty();
@@ -4473,6 +4441,7 @@ impl ShellGuiState {
                 });
                 next.set_results(ordered);
             }
+            next.apply_icon_paths(&self.icon_paths);
         }
         self.launcher_sort_by_usage = lcfg.sort_by_usage;
         self.launcher = next;
