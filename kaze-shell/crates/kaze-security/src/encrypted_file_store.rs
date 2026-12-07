@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use kaze_core::util::file_utils::{private_directory_mode, private_file_mode};
+use zeroize::Zeroize;
 
 use crate::secure_buffer::{fill_random, security_primitives_ready, SecureKey};
 
@@ -188,8 +189,11 @@ pub fn write_encrypted_file(
     let Ok(tag) =
         cipher.encrypt_in_place_detached(nonce, &aad, &mut envelope[ENCRYPTED_FILE_HEADER_SIZE..])
     else {
+        envelope.zeroize();
+        nonce_bytes.zeroize();
         return false;
     };
+    nonce_bytes.zeroize();
     envelope.extend_from_slice(&tag);
 
     write_private_envelope(path, &envelope)
@@ -258,6 +262,7 @@ pub fn read_encrypted_file(
     }
     plaintext.resize(ciphertext_size, 0);
     if input.read_exact(&mut plaintext).is_err() {
+        plaintext.zeroize();
         return EncryptedReadResult::error(EncryptedReadStatus::Truncated);
     }
 
@@ -266,7 +271,10 @@ pub fn read_encrypted_file(
         match input.read(&mut trailing) {
             Ok(0) => break,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            _ => return EncryptedReadResult::error(EncryptedReadStatus::IoError),
+            _ => {
+                plaintext.zeroize();
+                return EncryptedReadResult::error(EncryptedReadStatus::IoError);
+            }
         }
     }
 
@@ -277,6 +285,7 @@ pub fn read_encrypted_file(
         .decrypt_in_place(nonce, &aad, &mut plaintext)
         .is_err()
     {
+        plaintext.zeroize();
         return EncryptedReadResult::error(EncryptedReadStatus::AuthenticationFailed);
     }
 
@@ -589,5 +598,27 @@ mod tests {
         let restored = read_encrypted_file(&priv_file, &key, &context, 64);
         assert!(restored.succeeded());
         assert_eq!(restored.plaintext, vec![4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn rejects_non_regular_files_without_blocking() {
+        assert!(initialize_security_primitives());
+        let root = tempfile::tempdir().expect("tempdir");
+        let key = make_key(12);
+        let context = EncryptionContext {
+            purpose: "test-data-v1".to_owned(),
+            object_id: "non-regular".to_owned(),
+        };
+
+        let dir_res = read_encrypted_file(root.path(), &key, &context, 64);
+        assert_eq!(dir_res.status, EncryptedReadStatus::IoError);
+        assert!(dir_res.plaintext.is_empty());
+
+        let fifo_path = root.path().join("pipe.enc");
+        let fifo_cstr = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo cstr");
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) }, 0);
+        let fifo_res = read_encrypted_file(&fifo_path, &key, &context, 64);
+        assert_eq!(fifo_res.status, EncryptedReadStatus::IoError);
+        assert!(fifo_res.plaintext.is_empty());
     }
 }

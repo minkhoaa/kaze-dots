@@ -73,7 +73,7 @@ fn tokenize(exec: &str) -> Result<Vec<String>, PrepareError> {
             token_started = true;
             continue;
         }
-        if c == ' ' && !in_single && !in_double {
+        if matches!(c, ' ' | '\t') && !in_single && !in_double {
             if token_started {
                 args.push(std::mem::take(&mut arg));
                 token_started = false;
@@ -146,6 +146,38 @@ fn is_assignment(arg: &str) -> bool {
     })
 }
 
+fn find_env_program_index(args: &[String], mut index: usize) -> Option<usize> {
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            return (index + 1 < args.len()).then_some(index + 1);
+        }
+        if matches!(
+            arg,
+            "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
+        ) {
+            index += 2;
+            continue;
+        }
+        if matches!(arg, "-i" | "-0" | "-" | "--ignore-environment" | "--null")
+            || arg.starts_with("--unset=")
+            || arg.starts_with("--chdir=")
+            || arg.starts_with("--split-string=")
+            || (arg.starts_with("-u") && arg.len() > 2)
+            || (arg.starts_with("-C") && arg.len() > 2)
+        {
+            index += 1;
+            continue;
+        }
+        if is_assignment(arg) {
+            index += 1;
+            continue;
+        }
+        return Some(index);
+    }
+    None
+}
+
 fn normalize_program(args: &mut Vec<String>) -> Result<(), PrepareError> {
     let prefix = args.iter().take_while(|arg| is_assignment(arg)).count();
     let first = args
@@ -157,11 +189,8 @@ fn normalize_program(args: &mut Vec<String>) -> Result<(), PrepareError> {
         .file_name()
         .is_some_and(|name| name == "env")
     {
-        if let Some(executable) = args[prefix + 1..]
-            .iter_mut()
-            .find(|arg| !is_assignment(arg))
-        {
-            *executable = terminal_launch::expand_executable_path(executable);
+        if let Some(exec_index) = find_env_program_index(args, prefix + 1) {
+            args[exec_index] = terminal_launch::expand_executable_path(&args[exec_index]);
         }
     }
     if prefix != 0 {
@@ -211,9 +240,18 @@ pub fn prepare_command(
     {
         return Err(PrepareError::NoProgram);
     }
-    let is_flatpak = tokens
-        .iter()
-        .find(|arg| !is_assignment(arg) && Path::new(arg).file_name().is_none_or(|n| n != "env"))
+    let prefix = tokens.iter().take_while(|arg| is_assignment(arg)).count();
+    let effective_program = tokens.get(prefix).and_then(|first| {
+        if Path::new(first)
+            .file_name()
+            .is_some_and(|name| name == "env")
+        {
+            find_env_program_index(&tokens, prefix + 1).and_then(|idx| tokens.get(idx))
+        } else {
+            Some(first)
+        }
+    });
+    let is_flatpak = effective_program
         .is_some_and(|arg| Path::new(arg).file_name().is_some_and(|n| n == "flatpak"));
     let mut index = 0;
     while index < tokens.len() {
@@ -543,5 +581,41 @@ mod tests {
             .expect("escaped quotes"),
             vec!["app", "a \"b c\"", "d \"e f\"", "g\\h $i"]
         );
+    }
+
+    #[test]
+    fn tokenizes_tabs_and_expands_program_after_env_options() {
+        let tabbed = prepare_command(
+            "app\t--flag\t'keep\ttab'\targ",
+            false,
+            &Default::default(),
+            &Default::default(),
+        )
+        .expect("tabbed Exec");
+        assert_eq!(tabbed, vec!["app", "--flag", "keep\ttab", "arg"]);
+
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            let expanded = prepare_command(
+                "env -i -u WAYLAND_DISPLAY --chdir=/tmp FOO=1 ~/bin/app --ok",
+                false,
+                &Default::default(),
+                &Default::default(),
+            )
+            .expect("env options Exec");
+            assert_eq!(
+                expanded,
+                vec![
+                    "env",
+                    "-i",
+                    "-u",
+                    "WAYLAND_DISPLAY",
+                    "--chdir=/tmp",
+                    "FOO=1",
+                    &format!("{home}/bin/app"),
+                    "--ok",
+                ]
+            );
+        }
     }
 }

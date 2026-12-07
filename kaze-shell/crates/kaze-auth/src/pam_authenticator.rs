@@ -121,6 +121,7 @@ pub async fn authenticate_with(
     command
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     let mut child = command.spawn()?;
     drop(command);
@@ -199,6 +200,30 @@ mod tests {
         let result =
             authenticate_with(&helper, Zeroizing::new(vec![]), Duration::from_millis(200)).await;
         assert!(matches!(result, Err(PamError::Timeout)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_nul_password_and_invalid_helper_paths() -> Result<(), PamError> {
+        let dir = tempfile::tempdir()?;
+        let helper = mock(dir.path(), "exit 0")?;
+        let nul_result =
+            authenticate_with(&helper, Zeroizing::new(b"abc\0def".to_vec()), TIMEOUT).await;
+        assert!(matches!(nul_result, Err(PamError::Nul)));
+
+        let non_exec = dir.path().join("plain");
+        std::fs::write(&non_exec, b"#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o600))?;
+        assert!(matches!(
+            authenticate_with(&non_exec, Zeroizing::new(b"secret".to_vec()), TIMEOUT).await,
+            Err(PamError::Helper(_))
+        ));
+
+        let relative = PathBuf::from("relative/kaze-pam-helper");
+        assert!(matches!(
+            authenticate_with(&relative, Zeroizing::new(b"secret".to_vec()), TIMEOUT).await,
+            Err(PamError::Helper(_))
+        ));
         Ok(())
     }
 }
