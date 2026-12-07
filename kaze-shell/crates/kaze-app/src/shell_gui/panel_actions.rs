@@ -4664,38 +4664,68 @@ impl ShellGuiState {
         let Some(active_menu) = self.active_tray_menu.clone() else {
             return false;
         };
-        let Some(items) =
-            Self::tray_items_at_depth(&active_menu.view.items, &self.tray_submenu_path, depth)
-        else {
+        let effective_depth = if matches!(event, InputEvent::KeyPress { .. }) {
+            self.tray_submenu_path.len()
+        } else {
+            depth
+        };
+        let Some(items) = Self::tray_items_at_depth(
+            &active_menu.view.items,
+            &self.tray_submenu_path,
+            effective_depth,
+        ) else {
             return false;
         };
-        let hovered = if depth == 0 {
+        let hovered = if effective_depth == 0 {
             self.tray_menu_hovered
         } else {
-            self.tray_submenu_hovered.get(depth - 1).copied().flatten()
+            self.tray_submenu_hovered
+                .get(effective_depth - 1)
+                .copied()
+                .flatten()
         };
-        let scroll = if depth == 0 {
+        let scroll = if effective_depth == 0 {
             self.tray_menu_scroll
         } else {
             self.tray_submenu_scroll
-                .get(depth - 1)
+                .get(effective_depth - 1)
                 .copied()
                 .unwrap_or(0.0)
         };
         let menu = TrayMenu::level_with_interaction(items, 220, &self.style, hovered, scroll);
         let set_hovered = |state: &mut Self, next: Option<usize>| {
-            if depth == 0 {
+            if effective_depth == 0 {
                 state.tray_menu_hovered = next;
             } else {
-                if state.tray_submenu_hovered.len() < depth {
-                    state.tray_submenu_hovered.resize(depth, None);
+                if state.tray_submenu_hovered.len() < effective_depth {
+                    state.tray_submenu_hovered.resize(effective_depth, None);
                 }
-                state.tray_submenu_hovered[depth - 1] = next;
+                state.tray_submenu_hovered[effective_depth - 1] = next;
             }
         };
-        let open_child = |state: &mut Self, idx: usize| {
-            let changed = state.tray_submenu_path.get(depth).copied() != Some(idx)
-                || state.tray_submenu_path.len() != depth + 1;
+        let set_scroll = |state: &mut Self, next_scroll: f32| {
+            if effective_depth == 0 {
+                state.tray_menu_scroll = next_scroll;
+            } else {
+                if state.tray_submenu_scroll.len() < effective_depth {
+                    state.tray_submenu_scroll.resize(effective_depth, 0.0);
+                }
+                state.tray_submenu_scroll[effective_depth - 1] = next_scroll;
+            }
+        };
+        let open_child = |state: &mut Self, idx: usize, select_first_enabled: bool| {
+            let changed = state.tray_submenu_path.get(effective_depth).copied() != Some(idx)
+                || state.tray_submenu_path.len() != effective_depth + 1;
+            let first_child = if select_first_enabled {
+                TrayMenu::children_at(items, idx).and_then(|children| {
+                    TrayMenu::level_with_interaction(children, 220, &state.style, None, 0.0)
+                        .enabled_entries()
+                        .first()
+                        .map(|(child_idx, _)| *child_idx)
+                })
+            } else {
+                None
+            };
             if changed {
                 if let Some(
                     TrayMenuItem::Entry {
@@ -4704,7 +4734,10 @@ impl ShellGuiState {
                     | TrayMenuItem::ToggleEntry {
                         id: menu_item_id, ..
                     },
-                ) = items.get(idx)
+                ) = items
+                    .iter()
+                    .filter(|item| !matches!(item, TrayMenuItem::Separator))
+                    .nth(idx)
                 {
                     if !active_menu.menu_path.is_empty() && !active_menu.item_id.starts_with("__") {
                         state
@@ -4718,13 +4751,20 @@ impl ShellGuiState {
                             });
                     }
                 }
-                state.tray_submenu_path.truncate(depth);
+                state.tray_submenu_path.truncate(effective_depth);
                 state.tray_submenu_path.push(idx);
-                state.tray_submenu_hovered.truncate(depth);
-                state.tray_submenu_hovered.push(None);
-                state.tray_submenu_scroll.truncate(depth);
+                state.tray_submenu_hovered.truncate(effective_depth);
+                state.tray_submenu_hovered.push(first_child);
+                state.tray_submenu_scroll.truncate(effective_depth);
                 state.tray_submenu_scroll.push(0.0);
                 state.mark_tray_dirty();
+            } else if select_first_enabled {
+                if let Some(slot) = state.tray_submenu_hovered.get_mut(effective_depth) {
+                    if slot.is_none() {
+                        *slot = first_child;
+                        state.mark_tray_dirty();
+                    }
+                }
             }
         };
         match event {
@@ -4736,12 +4776,12 @@ impl ShellGuiState {
                 }
                 if let Some(idx) = next {
                     if menu.entry_has_children(idx) {
-                        open_child(self, idx);
+                        open_child(self, idx, false);
                         changed = true;
-                    } else if self.tray_submenu_path.len() > depth {
-                        self.tray_submenu_path.truncate(depth);
-                        self.tray_submenu_hovered.truncate(depth);
-                        self.tray_submenu_scroll.truncate(depth);
+                    } else if self.tray_submenu_path.len() > effective_depth {
+                        self.tray_submenu_path.truncate(effective_depth);
+                        self.tray_submenu_hovered.truncate(effective_depth);
+                        self.tray_submenu_scroll.truncate(effective_depth);
                         changed = true;
                     }
                 }
@@ -4751,7 +4791,7 @@ impl ShellGuiState {
                 changed
             }
             InputEvent::Leave => {
-                if self.tray_submenu_path.len() <= depth && hovered.is_some() {
+                if self.tray_submenu_path.len() <= effective_depth && hovered.is_some() {
                     set_hovered(self, None);
                     self.mark_tray_dirty();
                     return true;
@@ -4762,22 +4802,15 @@ impl ShellGuiState {
                 let delta = Self::scroll_step_px(dy, scroll_meta, 30.0);
                 let next = (scroll + delta).clamp(0.0, menu.max_scroll());
                 if (next - scroll).abs() > 0.1 {
-                    if depth == 0 {
-                        self.tray_menu_scroll = next;
-                    } else {
-                        if self.tray_submenu_scroll.len() < depth {
-                            self.tray_submenu_scroll.resize(depth, 0.0);
-                        }
-                        self.tray_submenu_scroll[depth - 1] = next;
-                    }
+                    set_scroll(self, next);
                     self.mark_tray_dirty();
                     return true;
                 }
                 false
             }
             InputEvent::KeyPress { ref key, .. } => match key.as_str() {
-                "Escape" | "Left" | "ArrowLeft" => {
-                    if !self.tray_submenu_path.is_empty() && (key != "Escape" || depth > 0) {
+                "Escape" => {
+                    if !self.tray_submenu_path.is_empty() {
                         self.tray_submenu_path.pop();
                         self.tray_submenu_hovered
                             .truncate(self.tray_submenu_path.len());
@@ -4789,16 +4822,42 @@ impl ShellGuiState {
                     }
                     true
                 }
+                "Left" | "ArrowLeft" => {
+                    if !self.tray_submenu_path.is_empty() {
+                        self.tray_submenu_path.pop();
+                        self.tray_submenu_hovered
+                            .truncate(self.tray_submenu_path.len());
+                        self.tray_submenu_scroll
+                            .truncate(self.tray_submenu_path.len());
+                        self.mark_tray_dirty();
+                        true
+                    } else {
+                        false
+                    }
+                }
                 "Right" | "ArrowRight" => {
                     if let Some(idx) = hovered.filter(|&i| menu.entry_has_children(i)) {
-                        open_child(self, idx);
-                        if let Some(slot) = self.tray_submenu_hovered.get_mut(depth) {
-                            *slot = Some(0);
-                        }
+                        open_child(self, idx, true);
                         self.mark_tray_dirty();
                         return true;
                     }
                     false
+                }
+                "Home" | "End" => {
+                    let enabled = menu.enabled_entries();
+                    if enabled.is_empty() {
+                        return false;
+                    }
+                    let next_idx = if key == "Home" {
+                        enabled[0].0
+                    } else {
+                        enabled[enabled.len() - 1].0
+                    };
+                    set_hovered(self, Some(next_idx));
+                    let next_scroll = menu.scroll_to_entry(next_idx);
+                    set_scroll(self, next_scroll);
+                    self.mark_tray_dirty();
+                    true
                 }
                 "Down" | "ArrowDown" | "Up" | "ArrowUp" => {
                     let enabled = menu.enabled_entries();
@@ -4816,18 +4875,11 @@ impl ShellGuiState {
                     let next_idx = enabled[next_pos].0;
                     set_hovered(self, Some(next_idx));
                     let next_scroll = menu.scroll_to_entry(next_idx);
-                    if depth == 0 {
-                        self.tray_menu_scroll = next_scroll;
-                    } else {
-                        if self.tray_submenu_scroll.len() < depth {
-                            self.tray_submenu_scroll.resize(depth, 0.0);
-                        }
-                        self.tray_submenu_scroll[depth - 1] = next_scroll;
-                    }
+                    set_scroll(self, next_scroll);
                     self.mark_tray_dirty();
                     true
                 }
-                "Return" | "Enter" | "KP_Enter" => {
+                "Return" | "Enter" | "KP_Enter" | "space" | " " => {
                     let enabled = menu.enabled_entries();
                     let chosen = hovered
                         .and_then(|h| {
@@ -4839,10 +4891,7 @@ impl ShellGuiState {
                         .or_else(|| enabled.first().copied());
                     if let Some((idx, menu_item_id)) = chosen {
                         if menu.entry_has_children(idx) {
-                            open_child(self, idx);
-                            if let Some(slot) = self.tray_submenu_hovered.get_mut(depth) {
-                                *slot = Some(0);
-                            }
+                            open_child(self, idx, true);
                             self.mark_tray_dirty();
                             return true;
                         }
@@ -4863,7 +4912,7 @@ impl ShellGuiState {
                         return true;
                     }
                     if menu.entry_has_children(idx) {
-                        open_child(self, idx);
+                        open_child(self, idx, false);
                         return true;
                     }
                     if self.click_on_release {

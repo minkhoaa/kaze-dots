@@ -5309,6 +5309,34 @@ impl ShellGuiState {
         }
     }
 
+    pub(super) fn tray_drawer_items(&self) -> Vec<LiveTrayItem> {
+        let tray_cfg_raw = self.settings.config.widgets.get("tray");
+        let tray_cfg = kaze_shell_bar::widgets_rich::resolve_tray_config(tray_cfg_raw);
+        let explicit_passive = tray_cfg_raw
+            .and_then(|w| w.find_setting("passive"))
+            .and_then(|v| v.as_strings())
+            .unwrap_or(&[]);
+        self.tray_meta
+            .iter()
+            .filter(|item| {
+                !tray_cfg
+                    .hidden
+                    .iter()
+                    .any(|h| item.id.eq_ignore_ascii_case(h) || item.title.eq_ignore_ascii_case(h))
+                    && !tray_cfg.pinned.iter().any(|p| {
+                        item.id.eq_ignore_ascii_case(p) || item.title.eq_ignore_ascii_case(p)
+                    })
+                    && !(tray_cfg.hide_passive
+                        && !item.attention
+                        && explicit_passive.iter().any(|p| {
+                            item.id.eq_ignore_ascii_case(p) || item.title.eq_ignore_ascii_case(p)
+                        }))
+                    && !item.attention
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn dispatch_tray_menu_item(
         &mut self,
         active_menu: &ActiveTrayMenu,
@@ -5379,20 +5407,27 @@ impl ShellGuiState {
                 }
                 kaze_shell_bar::dock::DockMenuEntryId::CloseAllWindows => {
                     if let Some(de) = find_desktop() {
-                        if let Some(w) = self.running_windows.iter().find(|w| {
-                            w.app_id.eq_ignore_ascii_case(&de.id)
-                                || w.app_id.eq_ignore_ascii_case(&de.name)
-                        }) {
-                            self.pending_close_window = Some(w.id.clone());
-                        }
-                    } else if let Some(bare) = app_id.strip_prefix("app:") {
-                        if let Some(w) = self
+                        let ids: Vec<String> = self
                             .running_windows
                             .iter()
-                            .find(|w| w.app_id.eq_ignore_ascii_case(bare))
-                        {
-                            self.pending_close_window = Some(w.id.clone());
-                        }
+                            .filter(|w| {
+                                w.app_id.eq_ignore_ascii_case(&de.id)
+                                    || w.app_id.eq_ignore_ascii_case(&de.name)
+                                    || (!de.startup_wm_class.is_empty()
+                                        && w.app_id.eq_ignore_ascii_case(&de.startup_wm_class))
+                                    || w.title.eq_ignore_ascii_case(&de.name)
+                            })
+                            .map(|w| w.id.clone())
+                            .collect();
+                        self.pending_close_windows.extend(ids);
+                    } else if let Some(bare) = app_id.strip_prefix("app:") {
+                        let ids: Vec<String> = self
+                            .running_windows
+                            .iter()
+                            .filter(|w| w.app_id.eq_ignore_ascii_case(bare))
+                            .map(|w| w.id.clone())
+                            .collect();
+                        self.pending_close_windows.extend(ids);
                     }
                 }
                 kaze_shell_bar::dock::DockMenuEntryId::Separator => {}
@@ -5411,34 +5446,7 @@ impl ShellGuiState {
         }
         if active_menu.item_id == "__tray_drawer__" {
             let idx = (menu_item_id - 1).max(0) as usize;
-            let pinned = self
-                .settings
-                .config
-                .widgets
-                .get("tray")
-                .and_then(|w| w.find_setting("pinned"))
-                .and_then(|v| v.as_strings())
-                .unwrap_or(&[]);
-            let hidden = self
-                .settings
-                .config
-                .widgets
-                .get("tray")
-                .and_then(|w| w.find_setting("hidden"))
-                .and_then(|v| v.as_strings())
-                .unwrap_or(&[]);
-            let drawer_items: Vec<LiveTrayItem> = self
-                .tray_meta
-                .iter()
-                .filter(|item| {
-                    !hidden.iter().any(|h| {
-                        item.id.eq_ignore_ascii_case(h) || item.title.eq_ignore_ascii_case(h)
-                    }) && !pinned.iter().any(|p| {
-                        item.id.eq_ignore_ascii_case(p) || item.title.eq_ignore_ascii_case(p)
-                    }) && !item.attention
-                })
-                .cloned()
-                .collect();
+            let drawer_items = self.tray_drawer_items();
             if let Some(item) = drawer_items.get(idx) {
                 self.pending_tray_commands.push(LiveTrayCommand::Activate {
                     id: item.id.clone(),
@@ -5883,42 +5891,15 @@ impl ShellGuiState {
                 let local_cy = clicked_rect.map_or(0.0, |r| r.y + r.height * 0.5);
                 let (ax, ay) = adjust_bar_anchor(local_cx, local_cy);
                 if id == "__tray_drawer__" {
-                    let tray_cfg_raw = self.settings.config.widgets.get("tray");
-                    let tray_cfg = kaze_shell_bar::widgets_rich::resolve_tray_config(tray_cfg_raw);
-                    let explicit_passive = tray_cfg_raw
-                        .and_then(|w| w.find_setting("passive"))
-                        .and_then(|v| v.as_strings())
-                        .unwrap_or(&[]);
                     let items: Vec<TrayMenuItem> = self
-                        .tray_meta
-                        .iter()
-                        .filter(|item| {
-                            !tray_cfg.hidden.iter().any(|h| {
-                                item.id.eq_ignore_ascii_case(h)
-                                    || item.title.eq_ignore_ascii_case(h)
-                            }) && !tray_cfg.pinned.iter().any(|p| {
-                                item.id.eq_ignore_ascii_case(p)
-                                    || item.title.eq_ignore_ascii_case(p)
-                            }) && !(tray_cfg.hide_passive
-                                && !item.attention
-                                && explicit_passive.iter().any(|p| {
-                                    item.id.eq_ignore_ascii_case(p)
-                                        || item.title.eq_ignore_ascii_case(p)
-                                }))
-                                && !item.attention
-                        })
+                        .tray_drawer_items()
+                        .into_iter()
                         .enumerate()
                         .map(|(i, item)| {
-                            let blacklisted =
-                                tray_cfg.is_icon_override_blacklisted(&item.id, &item.title);
-                            let icon = if blacklisted {
-                                (!item.icon_name.is_empty()).then(|| item.icon_name.clone())
-                            } else {
-                                (!item.icon_name.is_empty()).then(|| item.icon_name.clone())
-                            };
+                            let icon = (!item.icon_name.is_empty()).then_some(item.icon_name);
                             TrayMenuItem::toggle_entry(
                                 (i + 1) as i32,
-                                item.title.clone(),
+                                item.title,
                                 true,
                                 MenuToggleKind::None,
                                 MenuToggleState::Off,

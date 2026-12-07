@@ -627,6 +627,7 @@ pub struct ShellGuiState {
     pending_workspace_switch: Option<String>,
     pending_focus_window: Option<String>,
     pending_close_window: Option<String>,
+    pending_close_windows: Vec<String>,
     pending_workspace_alerts: Vec<String>,
     pending_media_net: Vec<LiveMediaNetCommand>,
     pending_screenshot: Option<String>,
@@ -1173,6 +1174,7 @@ impl ShellGuiState {
             pending_workspace_switch: None,
             pending_focus_window: None,
             pending_close_window: None,
+            pending_close_windows: Vec::new(),
             pending_workspace_alerts: Vec::new(),
             pending_media_net: Vec::new(),
             pending_screenshot: None,
@@ -2952,8 +2954,16 @@ impl ShellGuiState {
             compositor.refresh();
             self.sync_from_compositor(compositor);
         }
+        let mut closed_any = false;
         if let Some(window_id) = self.pending_close_window.take() {
             let _ = compositor.close_window(&window_id);
+            closed_any = true;
+        }
+        for window_id in std::mem::take(&mut self.pending_close_windows) {
+            let _ = compositor.close_window(&window_id);
+            closed_any = true;
+        }
+        if closed_any {
             compositor.refresh();
             self.sync_from_compositor(compositor);
         }

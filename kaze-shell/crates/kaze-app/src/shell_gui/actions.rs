@@ -127,7 +127,7 @@ impl ShellGuiState {
                     bar.auto_hide = matches!(target, "on" | "smart" | "true" | "1");
                     bar.smart_auto_hide = target == "smart";
                 }
-                self.dirty = true;
+                self.mark_bar_dirty();
             }
             "bar-layer-set" => {
                 if !matches!(target, "top" | "overlay" | "auto") {
@@ -136,21 +136,30 @@ impl ShellGuiState {
                 if let Some(bar) = self.settings.config.bars.first_mut() {
                     bar.layer = target.to_owned();
                 }
-                self.dirty = true;
+                self.mark_bar_dirty();
             }
             "bar-reserve-toggle" => {
                 if let Some(bar) = self.settings.config.bars.first_mut() {
                     bar.reserve_space = !bar.reserve_space;
                 }
-                self.dirty = true;
+                self.mark_bar_dirty();
             }
             "dock-reload" => {
                 self.pending_config_reload = true;
                 self.mark_dock_dirty();
             }
-            "dock-show" => self.dock_visible = true,
-            "dock-hide" => self.dock_visible = false,
-            "dock-toggle" => self.dock_visible = !self.dock_visible,
+            "dock-show" => {
+                self.dock_visible = true;
+                self.mark_dock_dirty();
+            }
+            "dock-hide" => {
+                self.dock_visible = false;
+                self.mark_dock_dirty();
+            }
+            "dock-toggle" => {
+                self.dock_visible = !self.dock_visible;
+                self.mark_dock_dirty();
+            }
             "panel-close" => {
                 let should_close = target.is_empty()
                     || self.panel_manager.active() == Some(&parse_panel_id(target));
@@ -159,6 +168,7 @@ impl ShellGuiState {
                     if self.dmenu_active {
                         self.dmenu_finished = Some(None);
                     }
+                    self.mark_panel_dirty();
                 }
             }
             "panel-open" => {

@@ -3661,3 +3661,265 @@ fn setup_wizard_escape_session_home_end_and_polkit_keyboard_polish() {
     assert_eq!(state.polkit.selected_identity(), Some("root"));
     assert!(state.dirty_surfaces.contains("kaze-panel"));
 }
+
+#[test]
+fn tray_drawer_hide_passive_activates_exact_item() {
+    use kaze_config::widget_setting_value::WidgetSettingValue;
+
+    let mut state = ShellGuiState::new();
+    let make_tray = |id: &str, title: &str| LiveTrayItem {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        icon_name: "application-x-executable".to_owned(),
+        icon_theme_path: String::new(),
+        attention: false,
+        icon_rgba: None,
+        attention_icon_rgba: None,
+        overlay_icon_rgba: None,
+        tooltip: String::new(),
+        has_menu: false,
+        item_is_menu: false,
+    };
+    state.tray_meta = vec![
+        make_tray("passive-app", "Passive App"),
+        make_tray("real-app", "Real App"),
+    ];
+    let mut tray_cfg = kaze_config::config_types::WidgetConfig::default();
+    tray_cfg
+        .settings
+        .insert("hide_passive".into(), WidgetSettingValue::Bool(true));
+    tray_cfg.settings.insert(
+        "passive".into(),
+        WidgetSettingValue::Strings(vec!["passive-app".into()]),
+    );
+    state
+        .settings
+        .config
+        .widgets
+        .insert("tray".to_owned(), tray_cfg);
+
+    let bar_cfg = state.settings.config.bars[0].clone();
+    state.apply_bar_event_for(
+        &bar_cfg,
+        None,
+        BarEvent::TrayActivate("__tray_drawer__".to_owned()),
+        Some(Rect {
+            x: 0.0,
+            y: 10.0,
+            width: 32.0,
+            height: 24.0,
+        }),
+    );
+    let active_menu = state.active_tray_menu.clone().expect("tray drawer open");
+    assert_eq!(active_menu.view.items.len(), 1);
+    state.dispatch_tray_menu_item(&active_menu, 1);
+    assert!(matches!(
+        state.pending_tray_commands.last(),
+        Some(LiveTrayCommand::Activate { id, .. }) if id == "real-app"
+    ));
+}
+
+#[test]
+fn dock_close_all_windows_queues_every_matching_window_including_wm_class() {
+    use kaze_shell_bar::dock::{DockContextMenuEntry, DockMenuEntryId};
+
+    let mut state = ShellGuiState::new();
+    state.desktop_entries = vec![DesktopEntry {
+        id: "org.mozilla.firefox".to_owned(),
+        name: "Firefox".to_owned(),
+        exec: "firefox".to_owned(),
+        icon: "firefox".to_owned(),
+        startup_wm_class: "firefox-nightly".to_owned(),
+        path: std::path::PathBuf::from("/usr/share/applications/firefox.desktop"),
+        ..DesktopEntry::default()
+    }];
+    let mk_win = |id: &str, app_id: &str, title: &str| LiveWindow {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        app_id: app_id.to_owned(),
+        workspace: "1".to_owned(),
+        focused: false,
+    };
+    state.running_windows = vec![
+        mk_win("w1", "org.mozilla.firefox", "Tab 1"),
+        mk_win("w2", "firefox-nightly", "Tab 2"),
+        mk_win("w3", "foot", "Shell"),
+        mk_win("w4", "firefox", "Tab 3"),
+    ];
+    state.dock_context_menu = Some((
+        "org.mozilla.firefox".to_owned(),
+        vec![DockContextMenuEntry {
+            id: DockMenuEntryId::CloseAllWindows,
+            label: "Close All Windows".to_owned(),
+            icon: None,
+            enabled: true,
+        }],
+    ));
+    let active_menu = ActiveTrayMenu {
+        item_id: "__dock_menu__:org.mozilla.firefox".to_owned(),
+        menu_path: String::new(),
+        anchor_x: 100,
+        anchor_y: 100,
+        local_anchor_rect: None,
+        output: None,
+        serial: None,
+        from_dock: true,
+        view: TrayMenuView { items: Vec::new() },
+    };
+    state.dispatch_tray_menu_item(&active_menu, 1);
+    assert_eq!(state.pending_close_windows, vec!["w1", "w2", "w4"]);
+}
+
+#[test]
+fn tray_menu_keyboard_navigation_submenus_home_end_and_layered_escape() {
+    use kaze_ui::input::Modifiers;
+
+    let mut state = ShellGuiState::new();
+    let sub_children = vec![
+        TrayMenuItem::Separator,
+        TrayMenuItem::Entry {
+            id: 20,
+            label: "Disabled Child".to_owned(),
+            enabled: false,
+            checked: None,
+            children: Vec::new(),
+        },
+        TrayMenuItem::Entry {
+            id: 21,
+            label: "Child First Enabled".to_owned(),
+            enabled: true,
+            checked: None,
+            children: Vec::new(),
+        },
+        TrayMenuItem::Entry {
+            id: 22,
+            label: "Child Second Enabled".to_owned(),
+            enabled: true,
+            checked: None,
+            children: Vec::new(),
+        },
+    ];
+    state.active_tray_menu = Some(ActiveTrayMenu {
+        item_id: "__screenshot__".to_owned(),
+        menu_path: String::new(),
+        anchor_x: 50,
+        anchor_y: 50,
+        local_anchor_rect: None,
+        output: None,
+        serial: None,
+        from_dock: false,
+        view: TrayMenuView {
+            items: vec![
+                TrayMenuItem::Separator,
+                TrayMenuItem::Entry {
+                    id: 1,
+                    label: "Region".to_owned(),
+                    enabled: true,
+                    checked: None,
+                    children: Vec::new(),
+                },
+                TrayMenuItem::Entry {
+                    id: 99,
+                    label: "Disabled".to_owned(),
+                    enabled: false,
+                    checked: None,
+                    children: Vec::new(),
+                },
+                TrayMenuItem::Entry {
+                    id: 2,
+                    label: "Submenu".to_owned(),
+                    enabled: true,
+                    checked: None,
+                    children: sub_children,
+                },
+                TrayMenuItem::Entry {
+                    id: 3,
+                    label: "Window".to_owned(),
+                    enabled: true,
+                    checked: None,
+                    children: Vec::new(),
+                },
+            ],
+        },
+    });
+
+    let press = |k: &str| InputEvent::KeyPress {
+        key: k.to_owned(),
+        modifiers: Modifiers::default(),
+    };
+
+    assert!(!state.handle_input("kaze-tray-menu", press("ArrowLeft")));
+    assert!(state.active_tray_menu.is_some());
+
+    assert!(state.handle_input("kaze-tray-menu", press("ArrowDown")));
+    assert_eq!(state.tray_menu_hovered, Some(0));
+
+    assert!(state.handle_input("kaze-tray-menu", press("End")));
+    assert_eq!(state.tray_menu_hovered, Some(3));
+
+    assert!(state.handle_input("kaze-tray-menu", press("Home")));
+    assert_eq!(state.tray_menu_hovered, Some(0));
+
+    assert!(state.handle_input("kaze-tray-menu", press("ArrowDown")));
+    assert_eq!(state.tray_menu_hovered, Some(2));
+
+    assert!(state.handle_input("kaze-tray-menu", press("ArrowRight")));
+    assert_eq!(state.tray_submenu_path, vec![2]);
+    assert_eq!(state.tray_submenu_hovered, vec![Some(1)]);
+
+    assert!(state.handle_input("kaze-tray-menu", press("ArrowDown")));
+    assert_eq!(state.tray_submenu_hovered, vec![Some(2)]);
+
+    assert!(state.handle_input("kaze-tray-menu", press("ArrowLeft")));
+    assert!(state.tray_submenu_path.is_empty());
+    assert!(state.active_tray_menu.is_some());
+
+    assert!(state.handle_input("kaze-tray-menu", press("space")));
+    assert_eq!(state.tray_submenu_path, vec![2]);
+    assert_eq!(state.tray_submenu_hovered, vec![Some(1)]);
+
+    assert!(state.handle_input("kaze-tray-menu", press("Escape")));
+    assert!(state.tray_submenu_path.is_empty());
+    assert!(state.active_tray_menu.is_some());
+
+    assert!(state.handle_input("kaze-tray-menu", press("Home")));
+    assert_eq!(state.tray_menu_hovered, Some(0));
+    assert!(state.handle_input("kaze-tray-menu", press("Return")));
+    assert!(state.active_tray_menu.is_none());
+    assert_eq!(state.pending_screenshot.as_deref(), Some("region"));
+}
+
+#[test]
+fn actions_mark_exact_bar_dock_and_panel_dirty_flags() {
+    let mut state = ShellGuiState::new();
+
+    state.dirty_surfaces.clear();
+    assert!(state.handle_action("dock-toggle").is_ok());
+    assert!(state.dirty_surfaces.contains("kaze-dock"));
+
+    state.dirty_surfaces.clear();
+    assert!(state.handle_action("dock-hide").is_ok());
+    assert!(state.dirty_surfaces.contains("kaze-dock"));
+
+    state.dirty_surfaces.clear();
+    assert!(state.handle_action("dock-show").is_ok());
+    assert!(state.dirty_surfaces.contains("kaze-dock"));
+
+    state.dirty_surfaces.clear();
+    assert!(state.handle_action("bar-layer-set overlay").is_ok());
+    assert!(state.dirty_surfaces.contains("kaze-bar"));
+
+    state.dirty_surfaces.clear();
+    assert!(state.handle_action("bar-auto-hide-set smart").is_ok());
+    assert!(state.dirty_surfaces.contains("kaze-bar"));
+
+    state.dirty_surfaces.clear();
+    assert!(state.handle_action("bar-reserve-toggle").is_ok());
+    assert!(state.dirty_surfaces.contains("kaze-bar"));
+
+    state.panel_manager.open(PanelId::Launcher);
+    state.dirty_surfaces.clear();
+    assert!(state.handle_action("panel-close").is_ok());
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.dirty_surfaces.contains("kaze-panel"));
+}
