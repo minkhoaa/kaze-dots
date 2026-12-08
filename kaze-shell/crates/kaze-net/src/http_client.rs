@@ -249,6 +249,9 @@ unsafe extern "C" fn receive_body(
     count: usize,
     context: *mut c_void,
 ) -> usize {
+    if data.is_null() || context.is_null() {
+        return 0;
+    }
     let Some(length) = size.checked_mul(count) else {
         return 0;
     };
@@ -270,6 +273,9 @@ unsafe extern "C" fn receive_header(
     count: usize,
     context: *mut c_void,
 ) -> usize {
+    if data.is_null() || context.is_null() {
+        return 0;
+    }
     let Some(length) = size.checked_mul(count) else {
         return 0;
     };
@@ -772,5 +778,18 @@ mod tests {
         assert_eq!(response.headers["x-example"], b"last");
         assert_eq!(response.header_bytes, b"x-examplelast".len());
         assert!(!response.capture_header(&vec![b'x'; MAX_HEADER_BYTES]));
+    }
+
+    #[test]
+    fn curl_callbacks_reject_null_pointers_safely() {
+        let mut byte = b'a' as c_char;
+        let mut output = Output::Request(ResponseBuffer::default(), Box::new(|_| {}));
+        let out_ptr = (&mut output as *mut Output).cast::<c_void>();
+        unsafe {
+            assert_eq!(receive_body(std::ptr::null_mut(), 1, 4, out_ptr), 0);
+            assert_eq!(receive_body(&mut byte, 1, 1, std::ptr::null_mut()), 0);
+            assert_eq!(receive_header(std::ptr::null_mut(), 1, 4, out_ptr), 0);
+            assert_eq!(receive_header(&mut byte, 1, 1, std::ptr::null_mut()), 0);
+        }
     }
 }

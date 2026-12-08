@@ -88,6 +88,9 @@ unsafe fn dict(raw: *const Dict) -> Props {
 }
 
 unsafe extern "C" fn global(queue: *mut Queue, id: u32, kind: *const c_char, props: *const Dict) {
+    if queue.is_null() {
+        return;
+    }
     unsafe {
         if let Some(kind) = string(kind) {
             (*queue)
@@ -98,15 +101,27 @@ unsafe extern "C" fn global(queue: *mut Queue, id: u32, kind: *const c_char, pro
 }
 
 unsafe extern "C" fn removed(queue: *mut Queue, id: u32) {
+    if queue.is_null() {
+        return;
+    }
     unsafe { (*queue).borrow_mut().push(Event::Remove(id)) };
 }
 
 unsafe extern "C" fn info(queue: *mut Queue, id: u32, props: *const Dict, _state: i32) {
+    if queue.is_null() {
+        return;
+    }
     unsafe { (*queue).borrow_mut().push(Event::Info(id, dict(props))) };
 }
 
 unsafe extern "C" fn volume(queue: *mut Queue, id: u32, props: *const Volume) {
-    unsafe { (*queue).borrow_mut().push(Event::Volume(id, *props)) };
+    if queue.is_null() {
+        return;
+    }
+    let Some(props) = (unsafe { props.as_ref() }).copied() else {
+        return;
+    };
+    unsafe { (*queue).borrow_mut().push(Event::Volume(id, props)) };
 }
 
 unsafe extern "C" fn route(
@@ -116,6 +131,9 @@ unsafe extern "C" fn route(
     current: bool,
     props: *const RawRoute,
 ) {
+    if queue.is_null() {
+        return;
+    }
     unsafe {
         (*queue)
             .borrow_mut()
@@ -129,6 +147,9 @@ unsafe extern "C" fn property(
     key: *const c_char,
     value: *const c_char,
 ) {
+    if queue.is_null() {
+        return;
+    }
     unsafe {
         (*queue)
             .borrow_mut()
@@ -137,10 +158,16 @@ unsafe extern "C" fn property(
 }
 
 unsafe extern "C" fn ready(queue: *mut Queue) {
+    if queue.is_null() {
+        return;
+    }
     unsafe { (*queue).borrow_mut().push(Event::Ready) };
 }
 
 unsafe extern "C" fn error(queue: *mut Queue, id: u32, code: i32, message: *const c_char) {
+    if queue.is_null() {
+        return;
+    }
     let message = unsafe { string(message) }.unwrap_or_else(|| format!("native error {code}"));
     unsafe { (*queue).borrow_mut().push(Event::Error(id, code, message)) };
 }
@@ -317,6 +344,9 @@ impl<T: StreamData> Stream<T> {
     }
 
     unsafe extern "C" fn state(data: *mut c_void, state: i32) {
+        if data.is_null() {
+            return;
+        }
         unsafe { (*data.cast::<RefCell<T>>()).borrow_mut().state(state) };
     }
 
@@ -327,24 +357,41 @@ impl<T: StreamData> Stream<T> {
         channels: u32,
         rate: u32,
     ) {
+        if data.is_null() {
+            return;
+        }
+        let samples: &[f32] = if len == 0 {
+            &[]
+        } else if input.is_null() {
+            return;
+        } else {
+            unsafe { std::slice::from_raw_parts(input, len as usize) }
+        };
         unsafe {
-            (*data.cast::<RefCell<T>>()).borrow_mut().capture(
-                std::slice::from_raw_parts(input, len as usize),
-                channels as usize,
-                rate,
-            )
+            (*data.cast::<RefCell<T>>())
+                .borrow_mut()
+                .capture(samples, channels as usize, rate)
         };
     }
 
     unsafe extern "C" fn play(data: *mut c_void, output: *mut f32, len: u32) -> u32 {
-        unsafe {
-            (*data.cast::<RefCell<T>>())
-                .borrow_mut()
-                .play(std::slice::from_raw_parts_mut(output, len as usize)) as u32
+        if data.is_null() {
+            return 0;
         }
+        let samples: &mut [f32] = if len == 0 {
+            &mut []
+        } else if output.is_null() {
+            return 0;
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(output, len as usize) }
+        };
+        unsafe { (*data.cast::<RefCell<T>>()).borrow_mut().play(samples) as u32 }
     }
 
     unsafe extern "C" fn drained(data: *mut c_void) {
+        if data.is_null() {
+            return;
+        }
         unsafe { (*data.cast::<RefCell<T>>()).borrow_mut().drained() };
     }
 }
@@ -352,5 +399,73 @@ impl<T: StreamData> Stream<T> {
 impl<T: StreamData> Drop for Stream<T> {
     fn drop(&mut self) {
         unsafe { nt_stream_free(self.native.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct DummyStream {
+        capture_calls: usize,
+        play_calls: usize,
+    }
+
+    impl StreamData for DummyStream {
+        fn state(&mut self, _state: i32) {}
+
+        fn capture(&mut self, samples: &[f32], _channels: usize, _rate: u32) {
+            if samples.is_empty() {
+                self.capture_calls += 1;
+            }
+        }
+
+        fn play(&mut self, output: &mut [f32]) -> usize {
+            if output.is_empty() {
+                self.play_calls += 1;
+            }
+            0
+        }
+
+        fn drained(&mut self) {}
+    }
+
+    #[test]
+    fn native_callbacks_ignore_null_pointers_and_handle_empty_null_slices() {
+        unsafe {
+            global(ptr::null_mut(), 1, ptr::null(), ptr::null());
+            removed(ptr::null_mut(), 1);
+            info(ptr::null_mut(), 1, ptr::null(), 0);
+            volume(ptr::null_mut(), 1, ptr::null());
+            route(ptr::null_mut(), 1, false, false, ptr::null());
+            property(ptr::null_mut(), 1, ptr::null(), ptr::null());
+            ready(ptr::null_mut());
+            error(ptr::null_mut(), 1, -1, ptr::null());
+        }
+
+        let mut queue: Queue = RefCell::new(Vec::new());
+        unsafe {
+            volume(&mut queue as *mut Queue, 7, ptr::null());
+        }
+        assert!(queue.borrow().is_empty());
+
+        let mut stream_data = RefCell::new(DummyStream::default());
+        let data_ptr = (&mut stream_data as *mut RefCell<DummyStream>).cast::<c_void>();
+        unsafe {
+            Stream::<DummyStream>::state(ptr::null_mut(), 0);
+            Stream::<DummyStream>::drained(ptr::null_mut());
+            Stream::<DummyStream>::capture(ptr::null_mut(), ptr::null(), 4, 2, 48_000);
+            Stream::<DummyStream>::capture(data_ptr, ptr::null(), 4, 2, 48_000);
+            Stream::<DummyStream>::capture(data_ptr, ptr::null(), 0, 2, 48_000);
+            assert_eq!(
+                Stream::<DummyStream>::play(ptr::null_mut(), ptr::null_mut(), 4),
+                0
+            );
+            assert_eq!(Stream::<DummyStream>::play(data_ptr, ptr::null_mut(), 4), 0);
+            assert_eq!(Stream::<DummyStream>::play(data_ptr, ptr::null_mut(), 0), 0);
+        }
+        assert_eq!(stream_data.borrow().capture_calls, 1);
+        assert_eq!(stream_data.borrow().play_calls, 1);
     }
 }

@@ -2060,3 +2060,260 @@ fn lock_surface_integer_scale_event_queues_and_flushes_redraw() {
         .iter()
         .any(|m| m.sender == lock_wl_surface && m.iface == "wl_surface" && m.opcode == 6));
 }
+
+#[test]
+fn keymap_zero_size_truncated_fd_and_overflow_keycode_do_not_crash() {
+    let (mut presenter, server) = MockServer::start();
+    let panel_spec = SurfaceSpec {
+        id: "kaze-panel".to_owned(),
+        namespace: "kaze-panel".to_owned(),
+        role: LayerRole::Overlay,
+        anchor: Anchor::TOP | Anchor::RIGHT,
+        width: 320,
+        height: 240,
+        exclusive_zone: 0,
+        margins: (0, 0, 0, 0),
+        keyboard_mode: KeyboardMode::Exclusive,
+        input_rect: None,
+    };
+    presenter
+        .upsert_surface(panel_spec, &non_empty_scene(320, 240))
+        .expect("panel");
+    server.sync(&mut presenter);
+
+    let kbd_id = server.find_object("wl_keyboard").expect("wl_keyboard");
+    let surf_id = server.find_object("wl_surface").expect("wl_surface");
+
+    let name = std::ffi::CString::new("kaze-test-empty-km").expect("cstr");
+    let empty_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(empty_fd >= 0);
+    let mut zero_args = Vec::new();
+    zero_args.extend_from_slice(&1u32.to_ne_bytes());
+    zero_args.extend_from_slice(&0u32.to_ne_bytes());
+    server.send_event_with_fd(kbd_id, 0, &zero_args, empty_fd);
+    unsafe {
+        libc::close(empty_fd);
+    }
+
+    let short_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(short_fd >= 0);
+    let short_payload = b"short";
+    let written =
+        unsafe { libc::write(short_fd, short_payload.as_ptr().cast(), short_payload.len()) };
+    assert_eq!(written as usize, short_payload.len());
+    let mut short_args = Vec::new();
+    short_args.extend_from_slice(&1u32.to_ne_bytes());
+    short_args.extend_from_slice(&4096u32.to_ne_bytes());
+    server.send_event_with_fd(kbd_id, 0, &short_args, short_fd);
+    unsafe {
+        libc::close(short_fd);
+    }
+    server.sync(&mut presenter);
+
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let keymap = xkb::Keymap::new_from_names(
+        &ctx,
+        "evdev",
+        "pc105",
+        "us",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("us keymap");
+    let mut km_bytes = keymap
+        .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+        .into_bytes();
+    km_bytes.push(0);
+    let valid_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(valid_fd >= 0);
+    let mut off = 0usize;
+    while off < km_bytes.len() {
+        let n = unsafe {
+            libc::write(
+                valid_fd,
+                km_bytes[off..].as_ptr().cast(),
+                km_bytes.len() - off,
+            )
+        };
+        assert!(n > 0);
+        off += n as usize;
+    }
+    let _ = unsafe { libc::lseek(valid_fd, 0, libc::SEEK_SET) };
+    let mut valid_args = Vec::new();
+    valid_args.extend_from_slice(&1u32.to_ne_bytes());
+    valid_args.extend_from_slice(&(km_bytes.len() as u32).to_ne_bytes());
+    server.send_event_with_fd(kbd_id, 0, &valid_args, valid_fd);
+    unsafe {
+        libc::close(valid_fd);
+    }
+
+    let mut enter = Vec::new();
+    enter.extend_from_slice(&10u32.to_ne_bytes());
+    enter.extend_from_slice(&surf_id.to_ne_bytes());
+    enter.extend_from_slice(&0u32.to_ne_bytes());
+    server.send_event(kbd_id, 1, &enter);
+
+    let mut overflow_key = Vec::new();
+    overflow_key.extend_from_slice(&11u32.to_ne_bytes());
+    overflow_key.extend_from_slice(&1u32.to_ne_bytes());
+    overflow_key.extend_from_slice(&u32::MAX.to_ne_bytes());
+    overflow_key.extend_from_slice(&1u32.to_ne_bytes());
+    server.send_event(kbd_id, 3, &overflow_key);
+    server.sync(&mut presenter);
+
+    let events = presenter.drain_input_events();
+    assert!(events
+        .iter()
+        .any(|(id, ev)| id == "kaze-panel" && matches!(ev, InputEvent::KeyPress { .. })));
+}
+
+#[test]
+fn teardown_surface_clears_active_touch_and_held_key_and_global_remove_clears_stale_output_id() {
+    let (mut presenter, server) = MockServer::start_with_options(true, true);
+    let bar_spec = SurfaceSpec {
+        id: "kaze-bar".to_owned(),
+        namespace: "kaze-bar".to_owned(),
+        role: LayerRole::Top,
+        anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+        width: 0,
+        height: 36,
+        exclusive_zone: 36,
+        margins: (0, 0, 0, 0),
+        keyboard_mode: KeyboardMode::None,
+        input_rect: None,
+    };
+    let panel_spec = SurfaceSpec {
+        id: "kaze-panel".to_owned(),
+        namespace: "kaze-panel".to_owned(),
+        role: LayerRole::Overlay,
+        anchor: Anchor::TOP | Anchor::RIGHT,
+        width: 320,
+        height: 240,
+        exclusive_zone: 0,
+        margins: (0, 0, 0, 0),
+        keyboard_mode: KeyboardMode::Exclusive,
+        input_rect: None,
+    };
+    presenter
+        .upsert_surface(bar_spec, &non_empty_scene(1920, 36))
+        .expect("bar");
+    server.sync(&mut presenter);
+    let bar_surf_id = server.find_object("wl_surface").expect("bar wl_surface");
+
+    presenter
+        .upsert_surface(panel_spec, &non_empty_scene(320, 240))
+        .expect("panel");
+    server.sync(&mut presenter);
+    let panel_surf_id = server
+        .find_objects("wl_surface")
+        .into_iter()
+        .find(|&id| id != bar_surf_id)
+        .expect("panel wl_surface");
+
+    let kbd_id = server.find_object("wl_keyboard").expect("wl_keyboard");
+    let touch_id = server.find_object("wl_touch").expect("wl_touch");
+    let pointer_id = server.find_object("wl_pointer").expect("wl_pointer");
+    let outputs = server.find_objects("wl_output");
+    assert_eq!(outputs.len(), 2);
+    let dp1_output_id = outputs[0];
+    let dp2_output_id = outputs[1];
+
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let keymap = xkb::Keymap::new_from_names(
+        &ctx,
+        "evdev",
+        "pc105",
+        "us",
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("us keymap");
+    let mut km_bytes = keymap
+        .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+        .into_bytes();
+    km_bytes.push(0);
+    let name = std::ffi::CString::new("kaze-test-teardown-km").expect("cstr");
+    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    let mut off = 0usize;
+    while off < km_bytes.len() {
+        let n = unsafe { libc::write(fd, km_bytes[off..].as_ptr().cast(), km_bytes.len() - off) };
+        assert!(n > 0);
+        off += n as usize;
+    }
+    let _ = unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+    let mut km_args = Vec::new();
+    km_args.extend_from_slice(&1u32.to_ne_bytes());
+    km_args.extend_from_slice(&(km_bytes.len() as u32).to_ne_bytes());
+    server.send_event_with_fd(kbd_id, 0, &km_args, fd);
+    unsafe {
+        libc::close(fd);
+    }
+
+    let mut repeat_info = Vec::new();
+    repeat_info.extend_from_slice(&25i32.to_ne_bytes());
+    repeat_info.extend_from_slice(&200i32.to_ne_bytes());
+    server.send_event(kbd_id, 5, &repeat_info);
+
+    let mut kbd_enter = Vec::new();
+    kbd_enter.extend_from_slice(&20u32.to_ne_bytes());
+    kbd_enter.extend_from_slice(&panel_surf_id.to_ne_bytes());
+    kbd_enter.extend_from_slice(&0u32.to_ne_bytes());
+    server.send_event(kbd_id, 1, &kbd_enter);
+
+    let mut key_down = Vec::new();
+    key_down.extend_from_slice(&21u32.to_ne_bytes());
+    key_down.extend_from_slice(&1u32.to_ne_bytes());
+    key_down.extend_from_slice(&30u32.to_ne_bytes());
+    key_down.extend_from_slice(&1u32.to_ne_bytes());
+    server.send_event(kbd_id, 3, &key_down);
+
+    let mut touch_down = Vec::new();
+    touch_down.extend_from_slice(&22u32.to_ne_bytes());
+    touch_down.extend_from_slice(&2u32.to_ne_bytes());
+    touch_down.extend_from_slice(&panel_surf_id.to_ne_bytes());
+    touch_down.extend_from_slice(&0i32.to_ne_bytes());
+    touch_down.extend_from_slice(&(10i32 << 8).to_ne_bytes());
+    touch_down.extend_from_slice(&(10i32 << 8).to_ne_bytes());
+    server.send_event(touch_id, 0, &touch_down);
+    server.sync(&mut presenter);
+
+    assert!(presenter.next_repeat_timeout().is_some());
+    let _ = presenter.drain_input_events();
+
+    presenter.remove_surface("kaze-panel");
+    assert!(presenter.next_repeat_timeout().is_none());
+
+    let mut touch_down_bar = Vec::new();
+    touch_down_bar.extend_from_slice(&23u32.to_ne_bytes());
+    touch_down_bar.extend_from_slice(&3u32.to_ne_bytes());
+    touch_down_bar.extend_from_slice(&bar_surf_id.to_ne_bytes());
+    touch_down_bar.extend_from_slice(&1i32.to_ne_bytes());
+    touch_down_bar.extend_from_slice(&(20i32 << 8).to_ne_bytes());
+    touch_down_bar.extend_from_slice(&(12i32 << 8).to_ne_bytes());
+    server.send_event(touch_id, 0, &touch_down_bar);
+    server.sync(&mut presenter);
+
+    let touch_events = presenter.drain_input_events();
+    assert!(touch_events
+        .iter()
+        .any(|(id, ev)| id == "kaze-bar" && matches!(ev, InputEvent::Press { .. })));
+
+    server.send_event(bar_surf_id, 0, &dp1_output_id.to_ne_bytes());
+    server.send_event(bar_surf_id, 0, &dp2_output_id.to_ne_bytes());
+    let mut ptr_enter = Vec::new();
+    ptr_enter.extend_from_slice(&24u32.to_ne_bytes());
+    ptr_enter.extend_from_slice(&bar_surf_id.to_ne_bytes());
+    ptr_enter.extend_from_slice(&(5i32 << 8).to_ne_bytes());
+    ptr_enter.extend_from_slice(&(5i32 << 8).to_ne_bytes());
+    server.send_event(pointer_id, 0, &ptr_enter);
+    server.sync(&mut presenter);
+    assert_eq!(presenter.focused_output_name().as_deref(), Some("DP-2"));
+
+    let registry_id = server.find_object("wl_registry").expect("wl_registry");
+    server.send_event(registry_id, 1, &14u32.to_ne_bytes());
+    server.sync(&mut presenter);
+    assert_eq!(presenter.focused_output_name().as_deref(), Some("DP-1"));
+}

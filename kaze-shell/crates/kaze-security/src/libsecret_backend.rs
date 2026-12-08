@@ -262,11 +262,12 @@ impl Api {
             .ok_or_else(locked)?;
         let mut unlocked = null_mut();
         let mut error = null_mut();
-        let objects = Owned::new(
+        let Some(objects) = Owned::new(
             unsafe { (self.g_list_prepend)(null_mut(), collection.ptr()) },
             self.g_list_free,
-        )
-        .expect("GLib list allocation");
+        ) else {
+            return Err(SecretStoreBackendResult::default());
+        };
         let count = unsafe {
             (self.secret_service_unlock_sync)(
                 service.ptr(),
@@ -353,8 +354,10 @@ impl Api {
     ) -> Result<Option<SecureBuffer>, SecretStoreBackendResult> {
         let mut node = items.head;
         while let Some(entry) = unsafe { node.as_ref() } {
-            if let Some(value) = self.load_secret(entry.data, cancel)? {
-                return Ok(Some(value));
+            if !entry.data.is_null() {
+                if let Some(value) = self.load_secret(entry.data, cancel)? {
+                    return Ok(Some(value));
+                }
             }
             node = entry.next;
         }
@@ -379,8 +382,10 @@ impl Api {
             return SecretStoreBackendResult::invalid_request();
         };
         let keys = [c"application", c"scope", c"owner", c"name", c"version"];
-        let name = CString::new(SECRET_STORE_SCHEMA_NAME).expect("schema name");
-        let schema = Owned::new(
+        let Ok(name) = CString::new(SECRET_STORE_SCHEMA_NAME) else {
+            return SecretStoreBackendResult::invalid_request();
+        };
+        let Some(schema) = Owned::new(
             unsafe {
                 (self.secret_schema_new)(
                     name.as_ptr(),
@@ -399,13 +404,15 @@ impl Api {
                 )
             },
             self.secret_schema_unref,
-        )
-        .expect("valid libsecret schema");
-        let table = Owned::new(
+        ) else {
+            return SecretStoreBackendResult::default();
+        };
+        let Some(table) = Owned::new(
             unsafe { (self.g_hash_table_new)(self.g_str_hash, self.g_str_equal) },
             self.g_hash_table_unref,
-        )
-        .expect("GLib hash table allocation");
+        ) else {
+            return SecretStoreBackendResult::default();
+        };
         for (key, value) in keys.into_iter().zip(&values) {
             unsafe {
                 (self.g_hash_table_insert)(table.ptr(), key.as_ptr().cast(), value.as_ptr().cast())
@@ -477,10 +484,12 @@ impl LibsecretBackend {
         let Some(api) = Api::get() else {
             return SecretStoreBackendResult::unavailable();
         };
-        let native = Arc::new(Cancellable(
+        let Some(cancellable) =
             Owned::new(unsafe { (api.g_cancellable_new)() }, api.g_object_unref)
-                .expect("GLib cancellable allocation"),
-        ));
+        else {
+            return SecretStoreBackendResult::default();
+        };
+        let native = Arc::new(Cancellable(cancellable));
         let handle = native.0.ptr();
         let signal = Arc::clone(&native);
         cancellation.set_cancel_callback(move || {
@@ -535,7 +544,7 @@ impl SecretStoreBackend for LibsecretBackend {
         };
         Self::with_cancellation(cancellation, |api, cancel| {
             api.with_attributes(attributes, |schema, table| {
-                let value = Owned::new(
+                let Some(value) = Owned::new(
                     unsafe {
                         (api.secret_value_new)(
                             value.as_ptr().cast(),
@@ -544,8 +553,9 @@ impl SecretStoreBackend for LibsecretBackend {
                         )
                     },
                     api.secret_value_unref,
-                )
-                .expect("valid libsecret value");
+                ) else {
+                    return SecretStoreBackendResult::default();
+                };
                 let mut error = null_mut();
                 let stored = unsafe {
                     (api.secret_password_storev_binary_sync)(

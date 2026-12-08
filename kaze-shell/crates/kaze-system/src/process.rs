@@ -379,17 +379,20 @@ impl Capture {
         &mut self,
         fd: &mut Option<impl Read>,
         limit: usize,
+        max_reads: usize,
         mut on_output: impl FnMut(&[u8]),
     ) -> io::Result<()> {
         let Some(input) = fd else { return Ok(()) };
         let mut buffer = [0; 8192];
-        for _ in 0..32 {
+        let mut reads = 0usize;
+        while reads < max_reads {
             match input.read(&mut buffer) {
                 Ok(0) => {
                     *fd = None;
                     break;
                 }
                 Ok(n) => {
+                    reads += 1;
                     on_output(&buffer[..n]);
                     let keep = n.min(limit.saturating_sub(self.bytes.len()));
                     self.bytes.extend_from_slice(&buffer[..keep]);
@@ -559,20 +562,27 @@ pub fn run_streaming<S: AsRef<OsStr>>(
                 stdin_write = None;
             }
         }
-        out.drain(&mut out_read, options.max_output_bytes, |bytes| {
+        out.drain(&mut out_read, options.max_output_bytes, 32, |bytes| {
             on_output(OutputStream::Stdout, bytes)
         })?;
-        err.drain(&mut err_read, options.max_output_bytes, |bytes| {
+        err.drain(&mut err_read, options.max_output_bytes, 32, |bytes| {
             on_output(OutputStream::Stderr, bytes)
         })?;
     };
     drop(stdin_write);
-    out.drain(&mut out_read, options.max_output_bytes, |bytes| {
-        on_output(OutputStream::Stdout, bytes)
-    })?;
-    err.drain(&mut err_read, options.max_output_bytes, |bytes| {
-        on_output(OutputStream::Stderr, bytes)
-    })?;
+    let final_reads = options.max_output_bytes.div_ceil(8192).max(4096);
+    out.drain(
+        &mut out_read,
+        options.max_output_bytes,
+        final_reads,
+        |bytes| on_output(OutputStream::Stdout, bytes),
+    )?;
+    err.drain(
+        &mut err_read,
+        options.max_output_bytes,
+        final_reads,
+        |bytes| on_output(OutputStream::Stderr, bytes),
+    )?;
     out.trim();
     err.trim();
     Ok(RunResult {
@@ -1014,5 +1024,22 @@ mod tests {
         )
         .expect("run child that ignores large stdin");
         assert!(early.success());
+    }
+
+    #[test]
+    fn final_drain_captures_more_than_256k_without_silent_loss() {
+        let payload = vec![b'x'; 320 * 1024];
+        let mut cursor = Some(io::Cursor::new(payload.clone()));
+        let mut capture = Capture::default();
+        let mut streamed = 0usize;
+        capture
+            .drain(&mut cursor, 512 * 1024, 4096, |chunk| {
+                streamed += chunk.len()
+            })
+            .expect("drain full cursor");
+        assert!(cursor.is_none());
+        assert!(!capture.truncated);
+        assert_eq!(streamed, payload.len());
+        assert_eq!(capture.bytes.len(), payload.len());
     }
 }

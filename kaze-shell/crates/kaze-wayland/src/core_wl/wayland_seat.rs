@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use bitflags::bitflags;
 use kaze_core::core::input::key_modifiers::{ALT, CTRL, SHIFT, SUPER};
 use kaze_core::core::input::shortcut_keysym::{latin_shortcut_keysym, Keymap as ShortcutKeymap};
-use memmap2::Mmap;
+use memmap2::MmapOptions;
 use wayland_client::protocol::wl_keyboard::KeymapFormat;
 use wayland_client::protocol::wl_pointer::AxisSource;
 use wayland_client::protocol::wl_seat::Capability;
@@ -842,11 +842,16 @@ impl WaylandSeat {
             return false;
         }
         let file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
-        let Ok(mmap) = (unsafe { Mmap::map(&file) }) else {
+        let Ok(metadata) = file.metadata() else {
             return false;
         };
-        let slice = &mmap[..mmap.len().min(size)];
-        self.load_keymap_bytes(slice)
+        if metadata.len() < size as u64 {
+            return false;
+        }
+        let Ok(mmap) = (unsafe { MmapOptions::new().len(size).map_copy_read_only(&file) }) else {
+            return false;
+        };
+        self.load_keymap_bytes(&mmap)
     }
 
     pub fn load_keymap_bytes(&mut self, bytes: &[u8]) -> bool {
@@ -930,6 +935,7 @@ impl WaylandSeat {
     }
 
     fn install_keymap(&mut self, keymap: xkb::Keymap, raw_data: Vec<u8>) {
+        self.repeat_active = false;
         let state = xkb::State::new(&keymap);
         self.xkb_keymap = Some(keymap);
         self.xkb_state = Some(state);
@@ -1494,5 +1500,66 @@ mod tests {
         assert_eq!(list[1].modifiers & CTRL, CTRL);
         assert_eq!(list[2].sym, key::a);
         assert!(!list[2].preedit);
+    }
+
+    #[test]
+    fn handle_keyboard_keymap_fd_uses_private_map_and_rejects_short_fd() {
+        let mut seat = WaylandSeat::new();
+        seat.bind(SeatId(1));
+        seat.handle_seat_capabilities(SeatCapabilities::KEYBOARD);
+
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &ctx,
+            "evdev",
+            "pc105",
+            "us",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("us keymap");
+        let mut bytes = keymap
+            .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+            .into_bytes();
+        bytes.push(0);
+        let valid_size = bytes.len();
+        bytes.extend_from_slice(b"trailing_ignored_bytes");
+
+        let name = std::ffi::CString::new("kaze-seat-keymap-test").expect("cstr");
+        let fd = unsafe {
+            libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        assert!(fd >= 0);
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let n =
+                unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
+            assert!(n > 0);
+            written += n as usize;
+        }
+        assert_eq!(
+            unsafe {
+                libc::fcntl(
+                    fd,
+                    libc::F_ADD_SEALS,
+                    libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW,
+                )
+            },
+            0
+        );
+        assert!(seat.handle_keyboard_keymap_fd(KeymapFormat::XkbV1 as u32, fd, valid_size));
+
+        let short_fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(short_fd >= 0);
+        let short_payload = b"xkb_keymap";
+        let n =
+            unsafe { libc::write(short_fd, short_payload.as_ptr().cast(), short_payload.len()) };
+        assert_eq!(n as usize, short_payload.len());
+        assert!(!seat.handle_keyboard_keymap_fd(
+            KeymapFormat::XkbV1 as u32,
+            short_fd,
+            short_payload.len() + 64
+        ));
     }
 }

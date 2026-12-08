@@ -19,7 +19,7 @@ use kaze_ui::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
     os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
@@ -227,12 +227,14 @@ struct LockState {
     surfaces: HashMap<u32, LockSurface>,
 }
 
-#[allow(clippy::mutable_key_type)]
+#[allow(clippy::mutable_key_type, clippy::too_many_arguments)]
 fn teardown_lock_surface(
     surface_ids_by_object: &mut HashMap<ObjectId, String>,
     pointer_focus: &mut Option<String>,
     keyboard_focus: &mut Option<String>,
     ime_surface: &mut Option<String>,
+    active_touch: &mut Option<(i32, String, Point)>,
+    held_key: &mut Option<HeldKey>,
     #[cfg(feature = "gpu-gles")] egl: Option<&mut crate::egl_surface::EglRuntime>,
     surface: LockSurface,
 ) {
@@ -245,6 +247,18 @@ fn teardown_lock_surface(
     }
     if ime_surface.as_deref() == Some(surface.lock_id.as_str()) {
         *ime_surface = None;
+    }
+    if active_touch
+        .as_ref()
+        .is_some_and(|(_, sid, _)| sid == &surface.lock_id)
+    {
+        *active_touch = None;
+    }
+    if held_key
+        .as_ref()
+        .is_some_and(|held| held.surface_id == surface.lock_id)
+    {
+        *held_key = None;
     }
     drop(surface.frame_callback);
     #[cfg(feature = "gpu-gles")]
@@ -810,6 +824,8 @@ impl Drop for WaylandPresenter {
                     &mut self.state.pointer_focus,
                     &mut self.state.keyboard_focus,
                     &mut self.state.ime_surface,
+                    &mut self.state.active_touch,
+                    &mut self.state.held_key,
                     #[cfg(feature = "gpu-gles")]
                     self.state.egl.as_mut(),
                     surface,
@@ -2290,6 +2306,8 @@ impl WaylandPresenter {
                         &mut self.state.pointer_focus,
                         &mut self.state.keyboard_focus,
                         &mut self.state.ime_surface,
+                        &mut self.state.active_touch,
+                        &mut self.state.held_key,
                         #[cfg(feature = "gpu-gles")]
                         self.state.egl.as_mut(),
                         live,
@@ -2502,6 +2520,8 @@ impl WaylandPresenter {
                     &mut self.state.pointer_focus,
                     &mut self.state.keyboard_focus,
                     &mut self.state.ime_surface,
+                    &mut self.state.active_touch,
+                    &mut self.state.held_key,
                     #[cfg(feature = "gpu-gles")]
                     self.state.egl.as_mut(),
                     surface,
@@ -2642,6 +2662,20 @@ fn teardown_live_surface(state: &mut WaylandState, id: &str, surface: LiveSurfac
     }
     if state.ime_surface.as_deref() == Some(id) {
         state.ime_surface = None;
+    }
+    if state
+        .active_touch
+        .as_ref()
+        .is_some_and(|(_, sid, _)| sid == id)
+    {
+        state.active_touch = None;
+    }
+    if state
+        .held_key
+        .as_ref()
+        .is_some_and(|held| held.surface_id == id)
+    {
+        state.held_key = None;
     }
     drop(surface.frame_callback);
     #[cfg(feature = "gpu-gles")]
@@ -3528,6 +3562,8 @@ impl Dispatch<ExtSessionLockV1, ()> for WaylandState {
                             &mut state.pointer_focus,
                             &mut state.keyboard_focus,
                             &mut state.ime_surface,
+                            &mut state.active_touch,
+                            &mut state.held_key,
                             #[cfg(feature = "gpu-gles")]
                             state.egl.as_mut(),
                             surface,
@@ -3615,6 +3651,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         out.proxy.release();
                     }
                 }
+                for live in state.surfaces.values_mut() {
+                    live.entered_outputs.retain(|&oid| oid != id);
+                    if live.output_id == Some(id) {
+                        live.output_id = live.entered_outputs.last().copied();
+                    }
+                }
                 state.outputs_changed = true;
             }
             if let Some(lock) = &mut state.lock_state {
@@ -3624,6 +3666,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         &mut state.pointer_focus,
                         &mut state.keyboard_focus,
                         &mut state.ime_surface,
+                        &mut state.active_touch,
+                        &mut state.held_key,
                         #[cfg(feature = "gpu-gles")]
                         state.egl.as_mut(),
                         surface,
@@ -4102,6 +4146,19 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                 fd,
                 size,
             } => {
+                state.held_key = None;
+                const MAX_KEYMAP_SIZE: usize = 16 * 1024 * 1024;
+                if size == 0 || (size as usize) > MAX_KEYMAP_SIZE {
+                    return;
+                }
+                let file = std::fs::File::from(fd);
+                let Ok(metadata) = file.metadata() else {
+                    return;
+                };
+                if metadata.len() < u64::from(size) {
+                    return;
+                }
+                let fd = OwnedFd::from(file);
                 let context = state
                     .xkb_context
                     .get_or_insert_with(|| xkb::Context::new(xkb::CONTEXT_NO_FLAGS));
@@ -4217,7 +4274,7 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                 if let (Some(id), Some(xkb_state)) =
                     (state.keyboard_focus.clone(), state.xkb_state.as_ref())
                 {
-                    let code = xkb::Keycode::new(key + 8);
+                    let code = xkb::Keycode::new(key.saturating_add(8));
                     let mut sym = xkb_state.key_get_one_sym(code);
                     let mut text = if is_pressed {
                         xkb_state.key_get_utf8(code)
@@ -4311,7 +4368,9 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     if has_shortcut_mod {
                         if let Some(keymap) = state.xkb_keymap.as_ref() {
                             let adapter = XkbShortcutKeymap(keymap);
-                            if let Some(latin) = latin_shortcut_keysym(Some(&adapter), key + 8) {
+                            if let Some(latin) =
+                                latin_shortcut_keysym(Some(&adapter), key.saturating_add(8))
+                            {
                                 sym = xkb::Keysym::new(latin);
                             }
                         }

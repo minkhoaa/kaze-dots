@@ -64,22 +64,37 @@ enum GreetdResponse {
     },
 }
 
+struct ScrubbedBytes(Vec<u8>);
+
+impl Drop for ScrubbedBytes {
+    fn drop(&mut self) {
+        self.0.clear();
+        for slot in self.0.spare_capacity_mut() {
+            unsafe {
+                std::ptr::write_volatile(slot.as_mut_ptr(), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn send_greetd_request(
     stream: &mut UnixStream,
     request: &GreetdRequest<'_>,
 ) -> Result<GreetdResponse, String> {
-    let payload = serde_json::to_vec(request).map_err(|err| err.to_string())?;
-    let len =
-        u32::try_from(payload.len()).map_err(|_| "greetd request payload too large".to_owned())?;
+    let payload = ScrubbedBytes(serde_json::to_vec(request).map_err(|err| err.to_string())?);
+    let len = u32::try_from(payload.0.len())
+        .map_err(|_| "greetd request payload too large".to_owned())?;
     stream
         .write_all(&len.to_ne_bytes())
         .map_err(|err| format!("greetd write len failed: {err}"))?;
     stream
-        .write_all(&payload)
+        .write_all(&payload.0)
         .map_err(|err| format!("greetd write payload failed: {err}"))?;
     stream
         .flush()
         .map_err(|err| format!("greetd flush failed: {err}"))?;
+    drop(payload);
 
     let mut len_buf = [0u8; 4];
     stream
@@ -99,14 +114,22 @@ fn send_greetd_request(
 const MAX_GREETD_ROUNDS: usize = 16;
 
 fn scrub_secret_string(secret: &mut String) {
-    let bytes = unsafe { secret.as_bytes_mut() };
-    for b in bytes.iter_mut() {
+    let vec = unsafe { secret.as_mut_vec() };
+    vec.clear();
+    for slot in vec.spare_capacity_mut() {
         unsafe {
-            std::ptr::write_volatile(b, 0);
+            std::ptr::write_volatile(slot.as_mut_ptr(), 0);
         }
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    secret.clear();
+}
+
+struct GreeterImageWakeupGuard;
+
+impl Drop for GreeterImageWakeupGuard {
+    fn drop(&mut self) {
+        set_async_image_wakeup(None);
+    }
 }
 
 fn ms_until_next_minute(now_ms: u64) -> i32 {
@@ -570,18 +593,18 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             unsafe {
                 (
                     Some(OwnedFd::from_raw_fd(fds[0])),
-                    Some(OwnedFd::from_raw_fd(fds[1])),
+                    Some(Arc::new(OwnedFd::from_raw_fd(fds[1]))),
                 )
             }
         } else {
             (None, None)
         }
     };
-    if let Some(fd) = img_wake_w.as_ref() {
-        let raw = fd.as_raw_fd();
+    let _img_wake_guard = GreeterImageWakeupGuard;
+    if let Some(fd) = img_wake_w.as_ref().map(Arc::clone) {
         set_async_image_wakeup(Some(Arc::new(move || {
             let byte = [1_u8];
-            let _ = unsafe { libc::write(raw, byte.as_ptr().cast(), 1) };
+            let _ = unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
         })));
     }
     let has_img_wakeup = img_wake_r.is_some();
@@ -612,7 +635,7 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             unsafe {
                 (
                     Some(OwnedFd::from_raw_fd(fds[0])),
-                    Some(OwnedFd::from_raw_fd(fds[1])),
+                    Some(Arc::new(OwnedFd::from_raw_fd(fds[1]))),
                 )
             }
         } else {
@@ -727,10 +750,10 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         let mut timeout_ms = presenter.next_repeat_timeout().map_or(idle_clock_ms, |d| {
             d.as_millis().clamp(1, idle_clock_ms as u128) as i32
         });
-        if presenter.dispatch_pending().unwrap_or(0) > 0 {
+        if presenter.dispatch_pending()? > 0 {
             timeout_ms = 0;
         }
-        let _ = presenter.flush();
+        presenter.flush_nonblocking()?;
         let ready =
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
@@ -738,7 +761,6 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            set_async_image_wakeup(None);
             return Err(err.to_string());
         }
         if img_idx.is_some_and(|i| pfds[i].revents != 0) {
@@ -780,6 +802,9 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
             }
         }
         let mut submit_now = false;
+        if pfds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err("Wayland display disconnected".to_owned());
+        }
         if pfds[0].revents != 0 {
             presenter.read_and_dispatch()?;
             let next_primary_scale = presenter.primary_scale().max(1.0);
@@ -925,14 +950,15 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                         dirty = true;
                         let sock_path = PathBuf::from(sock);
                         let tx = auth_tx.clone();
-                        let wake_fd = auth_wake_w.as_ref().map(AsRawFd::as_raw_fd);
+                        let wake_fd = auth_wake_w.as_ref().map(Arc::clone);
                         std::thread::spawn(move || {
                             let res = authenticate_greetd(&sock_path, &user, &password, &cmd);
                             scrub_secret_string(&mut password);
                             let _ = tx.send(res);
                             if let Some(fd) = wake_fd {
                                 let byte = [1u8];
-                                let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+                                let _ =
+                                    unsafe { libc::write(fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
                             }
                         });
                     }
@@ -1060,9 +1086,17 @@ mod tests {
         assert_eq!(ms_until_next_minute(15_250), 44_750);
         assert_eq!(ms_until_next_minute(59_999), 1);
 
-        let mut secret = "super-secret".to_owned();
+        let mut secret = String::with_capacity(32);
+        secret.push_str("super-secret-pass");
+        secret.truncate(5);
+        let cap = secret.capacity();
         scrub_secret_string(&mut secret);
         assert!(secret.is_empty());
+        assert_eq!(secret.capacity(), cap);
+        let vec = unsafe { secret.as_mut_vec() };
+        for slot in vec.spare_capacity_mut() {
+            assert_eq!(unsafe { slot.assume_init_read() }, 0);
+        }
     }
 
     #[test]

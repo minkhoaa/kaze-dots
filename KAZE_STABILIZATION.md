@@ -4,14 +4,15 @@ Single centralized engineering tracker for Kaze Shell stabilization, technical d
 
 ## A. Executive Status
 
-- **Current stabilization milestone**: Milestone 5 Complete & Verified (Milestones 1–4 + 54-minute bare-metal host soak remediation for `KZ-SEC-004`, `KZ-WL-005`, `KZ-IPC-002`, `KZ-IPC-003`, `KZ-PERF-002`, user-reported black hover color fix `KZ-UI-002`, `scripts/apply.sh` atomic-symlink minimal-PATH fix, `ShellGuiState::new()` `dark_mode` init fix, and Post-Milestone 5 Disposable KVM/VirGL Cold T0 + Gates 1-7 + Stages 5M & 5O Verified)
-- **Current overall readiness**: **Ready for cautious owner-controlled personal validation on Hyprland (with Noctalia retained as fallback; not yet certified final daily-driver)** — all confirmed P0, P1, Milestone 4 P2, and Milestone 5 post-54m-soak defects (`KZ-SEC-004`, `KZ-WL-005`, `KZ-IPC-002`, `KZ-IPC-003`, `KZ-PERF-002`, `KZ-UI-002`) are remediated and verified across all headless gates (zero clippy warnings, `1039` workspace tests, `202` Lua tests), disposable Arch KVM/VirGL acceptance gates (Cold T0 `56.39 MiB` PSS / `0.00%` CPU / `0.05 CS/s` + Gates 1-7 + Stages 5M and 5O), and live guest end-to-end checks of all 6 Milestone 5 fixes under real `systemd --user` + `polkitd` + Hyprland + `wl-copy`, while a post-Milestone-5 bare-metal re-soak (real hardware drivers, visual bare-metal custom-palette hover inspection, physical multi-monitor/HiDPI, and multi-day owner soak) remains unexecuted.
+- **Current stabilization milestone**: Overnight Bug-Hunter Cycle 1 Complete & Verified (Baseline `7f28abb` committed Milestones 1–5 + 35 pre-existing files cleanly on `reskin`; Cycle 1 resolved & verified `KZ-SEC-005`, `KZ-WL-006`, and `KZ-FFI-001` across headless gates, `1048` workspace tests, `0` clippy warnings, `--frozen` release build, and live Arch KVM/VirGL Stage 5N + Gates 2-7; Cycles 2–7 scheduled in Section E toward `07:00 +07:00`)
+- **Current overall readiness**: **Ready for cautious owner-controlled personal validation on Hyprland (with Noctalia retained as fallback; not yet certified final daily-driver)** — all confirmed P0, P1, Milestone 4 P2, Milestone 5 post-54m-soak defects, and Overnight Bug-Hunter Cycle 1 defects (`KZ-SEC-005`, `KZ-WL-006`, `KZ-FFI-001`) are remediated and verified across all headless gates (zero clippy warnings, `1048` workspace tests, `202` Lua tests) and disposable Arch KVM/VirGL acceptance gates (Baseline `7f28abb` Cold T0 `56.39 MiB` PSS / `0.00%` CPU / `0.05 CS/s` + Stages 5M & 5O; Cycle 1 Stage 5N mock greetd + plugin isolation `55046 KiB` + Gates 2-7 GPU render / `p95Us=3677` / `+6 KiB` / `0.000%` post-idle / Gate 6 `+37 KiB` / Gate 7 `-47 KiB`), while Cycles 2–7 bug hunting and a post-stabilization bare-metal re-soak remain in progress / owner-controlled.
 - **Current release blockers / open high-priority items**:
-  - None in headless or disposable KVM/VirGL verification (all confirmed P0, P1, Milestone 4 P2, and Milestone 5 post-soak defects are resolved and verified with zero compiler/clippy warnings).
-  - Post-Milestone-5 bare-metal validation (re-verifying `PolkitAgent` against live `systemd --user` + `polkitd`, confirming bounded PSS on live PNG/notification churn, verifying custom v2 palette hover rendering visually on host, plus multi-monitor/fractional scaling/real PAM+fprintd+BlueZ+NM hardware and multi-day soak) remains owner-controlled (host-safety boundary).
+  - None in headless or disposable KVM/VirGL verification (all confirmed defects through Overnight Bug-Hunter Cycle 1 are resolved and verified with zero compiler/clippy warnings).
+  - Overnight Bug-Hunter Cycles 2–7 (`03:13 -> 07:00 +07:00`) are queued to audit remaining subsystems and perform final Cold T0 + full-stage KVM certification.
+  - Post-stabilization bare-metal validation (re-verifying `PolkitAgent` against live `systemd --user` + `polkitd`, confirming bounded PSS on live PNG/notification churn, verifying custom v2 palette hover rendering visually on host, plus multi-monitor/fractional scaling/real PAM+fprintd+BlueZ+NM hardware and multi-day soak) remains owner-controlled (host-safety boundary).
 - **Latest verified Kaze revision**:
   - Branch: `reskin`
-  - Base commit: `22dd5fe0630c9c86a61ac4097def4fde00b119db` (+ 35 pre-existing uncommitted user files preserved intact + Milestones 1–5 stabilization fixes & `scripts/apply.sh` atomic-symlink fix in working tree)
+  - Committed baseline: `7f28abb` (commits all 35 pre-existing files + Milestones 1–5 stabilization fixes + `scripts/apply.sh` atomic-symlink fix over `22dd5fe0630c9c86a61ac4097def4fde00b119db`) + Overnight Bug-Hunter Cycle 1 commit (`KZ-SEC-005`, `KZ-WL-006`, `KZ-FFI-001`, local commit only, not pushed)
   - Reference branches inspected: `main` (`43be5db92a02f435c8e711980ddc3c56aabc04af`), `kaze-shell` (`3d4a26320ab8dcb8b7bdbfcf18f94ea65161cbd0`)
 - **Pinned Noctalia reference revision**:
   - Local branch `noctalia-upstream-cpp`: commit `fe5b9bb1c3edb022e9ed86dd0f3c49e171d09cce` (upstream `noctalia-dev/noctalia` `08c4d509483e66b83da15a3db511307bb5b8ffad`, `VERSION = 5.6.0`)
@@ -677,6 +678,75 @@ Status legend:
 - **Verification results**: PASS in `cargo test --workspace --frozen`; live disposable Arch KVM switch to `custom Kaze-Everforest` succeeded cleanly.
 - **Remaining limitations**: Live visual inspection of hovered controls on the owner's bare-metal desktop with custom palettes remains owner-verified.
 
+### `KZ-SEC-005` — Greeter & lockscreen password buffer retention, unredacted `GreeterAction` `Debug`, and greeter `RawFd` lifetime/disconnect hazards
+
+- **Category**: Security / Memory Hygiene / FD Safety
+- **Severity**: High
+- **Priority**: P1
+- **Classification**: Confirmed defect
+- **Status**: **Resolved & Verified**
+- **Location**:
+  - `kaze-shell/crates/kaze-shell-session/src/greeter.rs`: `GreeterAction` manual `fmt::Debug` redaction, `zeroize_spare_capacity`/`zeroize_string_capacity`, `GreeterView::set_password`/`pop_password_char`/`submit`/`clear`/`Drop`
+  - `kaze-shell/crates/kaze-app/src/greeter_runtime.rs`: `ScrubbedBytes` RAII guard in `send_greetd_request`, full-capacity `scrub_secret_string`, `GreeterImageWakeupGuard` + `Arc<OwnedFd>` for `img_wake_w` and `auth_wake_w`, Wayland `dispatch_pending()?`/`flush_nonblocking()?` and `POLLERR | POLLNVAL` disconnect handling
+  - `kaze-shell/crates/kaze-app/src/live_session.rs`: move `tokio::runtime::Builder::new_current_thread()` ahead of `password.as_bytes().to_vec()` in `verify_user_password_with_message`; volatile full-capacity zeroization in `AsyncLockAuth::start_pam` fallback thread
+- **Supporting evidence & inspected revision**: Discovered during Overnight Bug-Hunter Cycle 1 audit on `reskin` (`7f28abb`). Previously: (1) `#[derive(Debug)]` on `GreeterAction` printed plaintext `password`, and `GreeterView` left plaintext password bytes in `String` spare capacity on `pop_password_char`/`set_password`/`clear`/drop while `submit` cloned `password` instead of taking it; (2) `send_greetd_request` serialized plaintext password JSON into a `Vec<u8>` without zeroizing on return/error, and `scrub_secret_string` only zeroized `0..len()` instead of `0..capacity()`; (3) `run_greeter` passed raw `img_wake_w.as_raw_fd()` into the global `set_async_image_wakeup` hook without an RAII cleanup guard on `?` returns, moved raw `auth_wake_fd: RawFd` into a detached auth thread (dangling/reused FD hazard if `run_greeter` exits while `authenticate_greetd` is in flight), and discarded `presenter.dispatch_pending()` / `flush_nonblocking()` errors and `POLLERR | POLLNVAL` on the Wayland FD; (4) `verify_user_password_with_message` copied password bytes before building the Tokio runtime (`?` error leaked unzeroized heap bytes).
+- **Current behavior**: `GreeterAction` redacts `password` as `"[REDACTED]"` in `Debug`; `GreeterView`, `ScrubbedBytes`, `scrub_secret_string`, and `live_session` volatile-zeroize full `0..capacity()` with `SeqCst` compiler fences across edit/pop/submit/clear/error/drop; `GreeterImageWakeupGuard` clears the global wakeup callback on every exit path; `auth_wake_w` uses `Option<Arc<OwnedFd>>` so the detached greetd worker never writes to a closed/reused FD; `run_greeter` propagates Wayland disconnect/flush errors cleanly.
+- **Expected behavior**: Authentication secrets are never exposed via `Debug` or left unzeroized in freed/spare heap capacity, and greeter wakeup pipes and Wayland disconnects cannot cause dangling-FD writes or silent spin loops.
+- **Reproduction**: Inspect `format!("{action:?}")`, inspect `GreeterView::password` spare capacity after `pop_password_char`/`clear`, or exit `run_greeter` while a wakeup pipe is registered or Wayland disconnects.
+- **Root cause**: `GreeterView`/`greeter_runtime` predated Milestone 3's `kaze-ui` full-capacity zeroization pattern and used raw FDs across early-return and detached-thread boundaries.
+- **Proposed minimal remediation**: Added custom `Debug` + full-capacity volatile zeroization + `ScrubbedBytes` + `GreeterImageWakeupGuard` + `Arc<OwnedFd>` wakeup ownership + Wayland error propagation.
+- **Relevant regression tests**: `greeter_redacts_action_debug_and_zeroizes_password_capacity` (`kaze-shell-session`), strengthened `greetd_ipc_roundtrip_authenticates_and_starts_session` spare-capacity check (`kaze-app/src/greeter_runtime.rs`), and live Stage 5N mock greetd QMP test.
+- **Acceptance criteria**: Password spare capacity is `0` across all mutations/clear/drop, `GreeterAction` `Debug` never leaks plaintext, and Stage 5N mock greetd passes cleanly.
+- **Verification results**: PASS in `cargo test --workspace --frozen` and live Arch KVM/VirGL Stage 5N (`greetd wrong-password prompt, retry, session start and clean exit`).
+- **Remaining limitations**: `Arc<OwnedFd>` lifetime race on premature `run_greeter` exit is guaranteed by ownership rather than exercised via a dedicated fault-injection harness.
+
+### `KZ-WL-006` — Wayland `wl_keyboard::keymap` `MAP_PRIVATE`/bounds/`SIGBUS` safety, keycode overflow, stale touch/repeat/output teardown state, and gamma-control hardening
+
+- **Category**: Wayland Protocol / Input & Lifecycle Safety
+- **Severity**: High
+- **Priority**: P1
+- **Classification**: Confirmed defect
+- **Status**: **Resolved & Verified**
+- **Location**:
+  - `kaze-shell/crates/kaze-wayland/src/core_wl/wayland_seat.rs`: `handle_keyboard_keymap_fd` (`MmapOptions::new().len(size).map_copy_read_only` + `metadata().len() >= size`), `install_keymap` (`repeat_active = false`)
+  - `kaze-shell/crates/kaze-shell-wayland/src/presenter.rs`: `wl_keyboard::Event::Keymap` (`size == 0` / `> 16 MiB` / `metadata.len() < size` validation + `held_key = None`), `wl_keyboard::Event::Key` (`key.saturating_add(8)`), `teardown_live_surface` & `teardown_lock_surface` (clear matching `active_touch` and `held_key`), `GlobalRemove` (prune removed output ID from `live.entered_outputs` and update `live.output_id`)
+  - `kaze-shell/crates/kaze-wayland/src/shell_wl/state.rs`: `build_gamma_ramp_bytes` (`MAX_GAMMA_SIZE = 65_536`), `upload_gamma_ramp` (`EINTR` retry), `Dispatch<ZwlrGammaControlV1, u32>` (`ctrl.id() == proxy.id()` guard on `GammaSize` and `Failed`)
+- **Supporting evidence & inspected revision**: Discovered during Overnight Bug-Hunter Cycle 1 audit on `reskin` (`7f28abb`). Confirmed against `xkbcommon` crate `Keymap::new_from_fd` (`src/xkb/mod.rs:741-759`): (1) `wayland_seat.rs` mapped keymap FDs with `Mmap::map` (`MAP_SHARED`, violating Wayland `wl_keyboard` v7+ `MAP_PRIVATE` requirement on `F_SEAL_WRITE` memfds and mapping the whole file rather than `size` without verifying `file.len() >= size`); (2) `presenter.rs` passed `size` directly to `xkb::Keymap::new_from_fd`, which computes `size - 1` (usize underflow on `size == 0`) and maps `size` bytes without checking `file.len() >= size` (`SIGBUS` risk) or an upper bound; (3) `presenter.rs` computed `key + 8` without saturation (debug panic / release wrap on `key > u32::MAX - 8`); (4) `teardown_live_surface` and `teardown_lock_surface` did not clear `active_touch` or `held_key`, causing touch input to wedge permanently (`if state.active_touch.is_none()`) whenever a surface closed mid-touch and leaving stale key-repeat timers; (5) `GlobalRemove` removed outputs from `state.outputs` without pruning `live.entered_outputs`/`live.output_id`, causing `focused_output_name()` to return `None` when a second entered output was still present; (6) `upload_gamma_ramp` had no upper bound on compositor-supplied `size` (multi-GiB OOM), aborted on `EINTR`, and `ZwlrGammaControlV1::Failed` removed the output's current entry even if the event belonged to a superseded proxy.
+- **Current behavior**: Keymap FDs use `MAP_PRIVATE` (`map_copy_read_only`) after verifying `0 < size <= 16 MiB` and `file.len() >= size`; keycodes use `saturating_add(8)`; surface and lock-surface teardown clear matching `active_touch` and `held_key`; `GlobalRemove` prunes `entered_outputs` and refreshes `output_id`; gamma ramp uploads enforce `1..=65_536`, retry `EINTR`, and verify proxy identity before mutating `gamma_controls`.
+- **Expected behavior**: Malformed or sealed Wayland keymap/gamma/key events cannot crash, `SIGBUS`, or OOM the shell, and destroying a surface mid-touch/mid-repeat or hot-unplugging an output leaves input and output tracking coherent.
+- **Reproduction**: Send `wl_keyboard::Keymap` with `size == 0` or truncated fd, send `key = u32::MAX`, remove a surface during `wl_touch::Down` and held key repeat, or send `GlobalRemove` for the latest entered output.
+- **Root cause**: Missing bounds/file-length validation before FFI/mmap boundaries, incomplete focus/input teardown, and missing proxy-ID correlation in gamma control dispatch.
+- **Proposed minimal remediation**: Hardened keymap mapping/validation, saturating keycode addition, complete surface teardown state cleanup, output hot-unplug pruning, and bounded/ID-checked gamma ramp upload.
+- **Relevant regression tests**: `handle_keyboard_keymap_fd_uses_private_map_and_rejects_short_fd` (`kaze-wayland`), `gamma_ramp_builder_enforces_size_bounds` (`kaze-wayland`), `keymap_zero_size_truncated_fd_and_overflow_keycode_do_not_crash` & `teardown_surface_clears_active_touch_and_held_key_and_global_remove_clears_stale_output_id` (`kaze-shell-wayland/tests/wayland_presenter_tests.rs`).
+- **Acceptance criteria**: All malformed keymap/keycode/teardown/hot-unplug/gamma boundary tests pass without crash, `SIGBUS`, wedged touch, or stale output state.
+- **Verification results**: PASS in `cargo test --workspace --frozen` and live Arch KVM/VirGL Gates 2-7 (including Gate 5 Night Light & Gate 6 hotplug stress).
+- **Remaining limitations**: Physical multi-monitor touch + hot-unplug hardware interaction remains untested outside the wire-level mock server.
+
+### `KZ-FFI-001` — Unsafe FFI boundary hardening across EGL/GLES `dlclose`, PipeWire C ABI/type confusion, libcurl null callbacks, Intel Xe DRM `ioctl` bounds, libsecret NULL panics, and subprocess post-exit stdout/stderr drain
+
+- **Category**: FFI Safety / Resource Leaks / System Correctness
+- **Severity**: High
+- **Priority**: P1
+- **Classification**: Confirmed defect
+- **Status**: **Resolved & Verified**
+- **Location**:
+  - `kaze-shell/crates/kaze-shell-wayland/src/egl_surface.rs` & `kaze-shell/crates/kaze-render/src/backend/gpu_gles/loader.rs`: wrap `load_sym(...)` calls in inner IIFE closures so `if loaded.is_err()` / `if result.is_err()` actually executes `dlclose` on missing symbol failure
+  - `kaze-shell/crates/kaze-pipewire/src/pipewire_context.rs` & `kaze-shell/crates/kaze-pipewire/src/native.c`: null-pointer guards on all `extern "C"` callbacks, empty-slice `(null, 0)` handling avoiding `slice::from_raw_parts(null, 0)` UB, `bool is_node` proxy-type check + `if (!pod) return -ENOMEM;` in `nt_media_mixer_props`
+  - `kaze-shell/crates/kaze-net/src/http_client.rs`: null checks on `data` and `context` in `receive_body` and `receive_header`
+  - `kaze-shell/crates/kaze-system/src/intel_gpu.rs`: `MAX_XE_QUERY_BYTES = 1 MiB`, `parse_xe_mem_regions` using `reported_size.min(bytes.len())` and checked arithmetic (`checked_mul`/`checked_add`)
+  - `kaze-shell/crates/kaze-security/src/libsecret_backend.rs`: replaced 6 `.expect(...)` panics on C/GLib NULL returns (`g_list_prepend`, `CString`, `secret_schema_new`, `g_hash_table_new`, `g_cancellable_new`, `secret_value_new`) with graceful error results and guarded `entry.data.is_null()` in `first_unlocked`
+  - `kaze-shell/crates/kaze-system/src/process.rs`: parameterized `Capture::drain(..., max_reads)` so post-exit drain reads up to `max(4096, max_output_bytes / 8192)` chunks (without counting `EINTR`) instead of silently dropping buffered stdout/stderr past `32 * 8192 = 256 KiB`
+- **Supporting evidence & inspected revision**: Discovered during Overnight Bug-Hunter Cycle 1 unsafe-FFI audit on `reskin` (`7f28abb`): (1) both `EglApi::load` and `GlesApi::load` used `?` directly inside `fn load()`, bypassing `if loaded.is_err() { dlclose(...) }` and leaking shared-library handles on symbol-load failure; (2) `native.c` stored `Node`, `Device`, `Client`, and `Metadata` bindings in the same list and `nt_media_mixer_props` cast any matching ID to `(struct pw_node *)` without verifying proxy type, while Rust `extern "C"` callbacks dereferenced `queue`/`props`/`data` and passed raw pointers into `slice::from_raw_parts` without null/zero-len checks; (3) `intel_gpu.rs` trusted unbounded `query.size` from the second `ioctl` (potential OOB pointer arithmetic if the kernel grew `query.size` between calls or overflowed `i * size_of::<DrmXeMemRegion>()`); (4) `http_client.rs` callbacks dereferenced `data`/`context` without null guards; (5) `libsecret_backend.rs` panicked on NULL C/GLib allocations or dereferenced NULL `GList.data`; (6) `process.rs` capped post-exit pipe drain to 32 reads (256 KiB), silently losing output above 256 KiB with `truncated == false`.
+- **Current behavior**: All 6 FFI/system boundaries handle error, null, overflow, proxy-mismatch, and large-output edge cases without UB, leaks, panics, or silent truncation.
+- **Expected behavior**: C/Rust FFI boundaries never trigger UB, leaked `dlopen` handles, proxy type confusion, OOB reads, panics on NULL returns, or silent output loss.
+- **Reproduction**: Invoke `extern "C"` callbacks with null pointers or `(null, 0)` slices; call `parse_xe_mem_regions` with `reported_size > bytes.len()` or `num_mem_regions = u32::MAX`; drain a `320 KiB` stream via `Capture::drain`.
+- **Root cause**: Direct `?` inside outer functions bypassed cleanup branches, missing null/type/bounds guards at FFI edges, and fixed poll-slice iteration count reused for post-exit drain.
+- **Proposed minimal remediation**: Targeted local fixes at each verified defect site with zero new dependencies.
+- **Relevant regression tests**: `native_callbacks_ignore_null_pointers_and_handle_empty_null_slices` (`kaze-pipewire`), `curl_callbacks_reject_null_pointers_safely` (`kaze-net`), `parse_xe_mem_regions_handles_valid_truncated_and_inflated_buffers` (`kaze-system`), and `final_drain_captures_more_than_256k_without_silent_loss` (`kaze-system`).
+- **Acceptance criteria**: All unit regression tests pass, `kaze-pipewire` C shim compiles cleanly, and Gates 2-7 GPU/PipeWire/subprocess paths pass in live KVM.
+- **Verification results**: PASS in `cargo clippy --workspace --all-targets --frozen -- -D warnings`, `cargo test --workspace --frozen` (`1048` passed), release build, and live Arch KVM/VirGL Stage 5N + Gates 2-7.
+- **Remaining limitations**: Live Intel Xe GPU `ioctl` path and live `libsecret` NULL-allocation fault injection are verified via unit parsing tests and code inspection rather than hardware/OOM injection.
+
 ### Additional Supporting Fixes (Milestone 5)
 
 - **`scripts/apply.sh` (`atomic_symlink`, line 151)**: Preserved the atomic temporary-directory `ln -sfn` + `mv -Tf` symlink replacement fix and replaced `rmdir -- "$tmp_dir"` with `rm -rf -- "$tmp_dir"` so `apply.sh` also works inside minimal-PATH environments (fixed 18 Lua installer/style integration tests; `202/202` PASS).
@@ -690,6 +760,13 @@ Status legend:
 - `kaze-render/src/backend/gpu_gles/atlas.rs`: Bounded alpha atlas (1024x1024) + bounded RGBA texture cache (10 MiB LRU + idle trim >512 KiB); no unbounded GPU growth confirmed.
 - `kaze-config/src/config_service.rs`: Atomic temp-write + validation + last-known-good retention already implemented and integration-tested.
 - `kaze-pipewire/src/pipewire_service.rs`: Exponential backoff reconnection and clean graph reset on disconnect already implemented.
+- **Cycle 1 Revalidated Leads (Confirmed Non-Defects)**:
+  - `kaze-calendar/src/ical_parser.rs:528-532`: Shadowing `let root = Component(...); let root = root.0.as_ptr();` keeps the shadowed RAII `Component` guard alive until scope exit; no use-after-free.
+  - `kaze-idle/src/wayland_native.c:146-156`: `fade->pixels = MAP_FAILED;` is initialized before `goto fail`; no uninitialized `munmap`.
+  - `kaze-ipc/src/pixel_stream_client.rs`: CMSG fd cleanup, `F_SEAL_SHRINK`, `SO_PEERCRED`, and `MAX_BUFFERS` bounds are enforced and tested.
+  - `kaze-system/src/gpu_monitor.rs`: `Drop::drop` invokes `(self.shutdown)()` before `_library` drops.
+  - `kaze-security/src/secret_store.rs`: `SecretStoreCancellation::set_cancel_callback` immediately fires if already cancelled.
+  - `xkbcommon` `Keymap::layout_get_name`: Verified in registry source to return `""` when `xkb_keymap_layout_get_name` returns NULL.
 
 ## E. Stabilization Roadmap
 
@@ -726,7 +803,16 @@ Status legend:
     - `KZ-UI-002`: Fixed solid `#000000` hover colors on custom v2 palettes lacking explicit `hover`/`on_hover` (e.g. `Kaze-Everforest.json`) by deriving `hover` from `tertiary` (fallback `surface_container_high`) and `on_hover` with `>= 4.5:1` contrast + flat terminal ANSI key support, plus fixing `ShellGuiState::new()` initial `dark_mode` detection.
     - Supporting fixes: `scripts/apply.sh` atomic-symlink minimal-PATH `rm -rf` compatibility (`202/202` Lua tests) and `RestartablePrivateBus` `/usr/bin/dbus-daemon` test fallback.
   - Verified across all Gate 1 checks, Rust workspace gates (`1038` passed, `0` failed, `0` warnings), release build (`--frozen`), and disposable Arch KVM/VirGL (Cold T0 `56.67 MiB` PSS / `0.00%` CPU / `0.05 CS/s` + Gates 1-7 + Stage 5M `+536 KiB` + Stage 5O all 6 compositors PASS, zero leftover overlays).
-- **Next Owner-Controlled Validation (Post-Milestone 5)**:
+- **Overnight Continuous Bug-Hunter Plan (`2026-12-09 03:13 -> 07:00 +07:00`)**:
+  - Systematic multi-cycle defect-hunting campaign executing after committing baseline `7f28abb` cleanly on `reskin` (local commits only, zero cosmetic churn, regression test + minimal root-cause fix + full Gate 1 & Rust gates per cycle, KVM runtime verification as applicable):
+  - **Cycle 1 (`03:13 -> 03:40 +07:00`, Completed & Verified)**: Security, authentication/greeter/lockscreen, unsafe FFI, C shims, Wayland protocol core/seat/keymap/gamma, and FD/process-drain hazards (`kaze-shell-session`, `kaze-app/{greeter_runtime,live_session}`, `kaze-shell-wayland/{presenter,egl_surface}`, `kaze-wayland/{wayland_seat,shell_wl/state}`, `kaze-render/gpu_gles/loader`, `kaze-pipewire`, `kaze-net`, `kaze-security`, `kaze-system`) -> resolved & verified `KZ-SEC-005`, `KZ-WL-006`, and `KZ-FFI-001` (`+9` new tests, `1048` total, KVM Stage 5N + Gates 2-7 PASS).
+  - **Cycle 2 (Queued)**: Wayland surfaces, `xdg_popup` chains/repositioning/grabs, fractional scaling & viewport geometry, multi-monitor output lifecycle, IME (`zwp_text_input_v3`), focus grab, idle/overlay C shim, and compositor IPC backends (`kaze-shell-wayland`, `kaze-wayland`, `kaze-compositors`, `kaze-idle`).
+  - **Cycle 3 (Queued)**: Renderer pipeline, EGL/GLES2 state & fallback transitions, SHM pools & damage tracking, scene-graph transforms/clipping/opacity, exact text shaping/glyph atlases, SVG/image decoding, and cache eviction/trim invariants (`kaze-render`, `kaze-capture`).
+  - **Cycle 4 (Queued)**: D-Bus services & agents, PipeWire mixer/spectrum/sound playback, NetworkManager/BlueZ/UPower/MPRIS/SNI, notification daemon/persistence/expiry, clipboard offer/selection/persistence, and calendar/iCal recurrence/timezones (`kaze-dbus`, `kaze-pipewire`, `kaze-notification`, `kaze-calendar`, `kaze-app/src/live_*`).
+  - **Cycle 5 (Queued)**: UI engine, layout/flex/grid/scroll/clipping, hit-testing/focus/keyboard/touch dispatch, panels, Settings window, launcher UI, bar/dock/island geometry, and session/lock/OSD/toast state machines (`kaze-ui`, `kaze-shell-bar`, `kaze-shell-panels`, `kaze-shell-session`, `kaze-app/src/shell_gui/*`).
+  - **Cycle 6 (Queued)**: IPC server/client framing & lockscreen guards, TOML config parsing/validation/atomic save/hot-reload watcher, theming/color palettes/templates, desktop entry & launcher providers, and Luau plugin sandbox limits/fault isolation (`kaze-ipc`, `kaze-config`, `kaze-theme`, `kaze-launcher`, `kaze-scripting`).
+  - **Cycle 7 (Queued — Final Stress & Certification before `07:00 +07:00`)**: Lua modules (`lua/`), CLI helpers (`bin/kaze-*`), Hyprland config/hooks (`hypr/`), installer/apply/rollback scripts (`scripts/`), VM test harnesses (`tests/`), plus final full Cold T0 + Gates 1–7 + Stages 5L/5M/5N/5O disposable Arch KVM/VirGL certification and clean final summary report.
+- **Next Owner-Controlled Validation (Post-Stabilization)**:
   - Re-run live bare-metal host validation on post-Milestone-5 binary: confirm `PolkitAgent` registers cleanly under `systemd --user` with zero `NoSessionForPID` errors, confirm bounded PSS under 1,000+ PNG clipboard & 2,200+ notification churn, visually confirm non-black hover on custom v2 palettes (`Kaze-Everforest`, etc.), plus multi-monitor hotplug, mixed fractional DPI (125%/150%/175%/200%), real `fprintd`/hardware `polkitd`/Wi-Fi/BlueZ/`upowerd`/suspend-resume, live interactive region/eyedropper/annotate capture, and multi-day owner soak (with Noctalia kept as fallback).
 - **Explicitly Rejected Changes**:
   - Rewriting the shell, replacing custom UI/EGL/Luau/TOML/IPC stack, or introducing Qt/GTK/Electron/wgpu/Python/Node runtime dependencies.
@@ -774,7 +860,26 @@ Status legend:
 
 ## G. Verification and Regression Results
 
-### Post-Milestone 5 Headless Verification (All PASS)
+### Overnight Bug-Hunter Cycle 1 Verification (All PASS)
+
+All executed locally from `/home/khoa/Projects/kaze-dots` on `reskin` after baseline commit `7f28abb` + Cycle 1 fixes (`KZ-SEC-005`, `KZ-WL-006`, `KZ-FFI-001`):
+
+1. `find lua hypr bin tests -type f \( -name '*.lua' -o -path 'bin/kaze-*' \) -print0 | xargs -0 -r -n1 luac -p` -> **PASS** (exit 0)
+2. `lua tests/run.lua` -> **PASS** (`202 passed, 0 failed`)
+3. `python3 -B -m unittest tests/vm/test_idle_sampler.py` -> **PASS** (`8 tests OK`)
+4. `python3 -B tests/check_kds_chrome.py` -> **PASS** (exit 0 — zero comments, plain ASCII, zero forbidden tokens across `kaze-shell/crates/**/*.rs`)
+5. `find scripts tests/vm kaze-shell/scripts -type f -name '*.sh' -print0 | xargs -0 -r -n1 bash -n` -> **PASS** (exit 0)
+6. `shellcheck --severity=error scripts/*.sh tests/vm/*.sh kaze-shell/scripts/*.sh` -> **PASS** (exit 0)
+7. `(cd kaze-shell && cargo fmt --all -- --check)` -> **PASS** (exit 0)
+8. `(cd kaze-shell && cargo clippy --workspace --all-targets --frozen -- -D warnings)` -> **PASS** (exit 0; **`0` warnings**)
+9. `(cd kaze-shell && cargo test --workspace --frozen)` -> **PASS** (**`1048 passed, 0 failed, 0 ignored`** — `+9` new Cycle 1 regression tests + strengthened `greeter_runtime` spare-capacity check)
+10. `(cd kaze-shell && cargo test -p kaze-ui --frozen)` -> **PASS** (`36 unit + 15 integration = 51 passed, 0 failed`)
+11. `(cd kaze-shell && cargo build --release --frozen --bin kaze-shell --bin kaze-dmenu --bin kaze-pam-helper)` -> **PASS** (`1m 48s`, `0` warnings)
+12. `./tests/vm/verify-kaze-shell.sh --samples 0 --stage 5N` (Disposable Arch KVM/VirGL plugin isolation + mock greetd QMP) -> **PASS** (`55046 KiB` PSS, `0644` greeter manifest, zero secret leakage, greetd wrong-password retry + session start + clean exit)
+13. `./tests/vm/verify-kaze-shell.sh --samples 0` (Disposable Arch KVM/VirGL Gates 2-7) -> **PASS** (`threads=5`, `virgl`, `shmCommits=0`, Gate 3 `p95Us=3677` / `+6 KiB` / `0.000%` post-idle CPU, Gate 4/5 PASS including Night Light gamma control, Gate 6 `+37 KiB`, Gate 7 QMP lock/unlock & 10x overlay `-47 KiB`, `memfd 0->0`; Cold T0 was verified at `56.39 MiB` / `0.00%` CPU / `0.05 CS/s` on baseline `7f28abb` and is scheduled for full re-certification in Cycle 7)
+14. Overlay hygiene: `CLEAN_TMP` confirmed (zero leftover `/tmp/kaze-vm-*`, `/tmp/kaze-shell-vm.*`, or `/tmp/kaze-warm-vm`).
+
+### Post-Milestone 5 Headless Verification (Baseline `7f28abb`, All PASS)
 
 All executed locally from `/home/khoa/Projects/kaze-dots` on the exact final working tree:
 

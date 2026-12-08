@@ -135,32 +135,34 @@ impl EglApi {
             }
             return Err("unable to dlopen libEGL.so.1".to_owned());
         }
-        let loaded = unsafe {
-            Ok(Self {
-                lib_wlegl,
-                lib_egl,
-                wl_egl_window_create: load_sym(lib_wlegl, c"wl_egl_window_create")?,
-                wl_egl_window_destroy: load_sym(lib_wlegl, c"wl_egl_window_destroy")?,
-                wl_egl_window_resize: load_sym(lib_wlegl, c"wl_egl_window_resize")?,
-                egl_get_proc_address: load_sym(lib_egl, c"eglGetProcAddress")?,
-                egl_get_display: load_sym(lib_egl, c"eglGetDisplay")?,
-                egl_get_platform_display: load_opt_sym(lib_egl, c"eglGetPlatformDisplay"),
-                egl_initialize: load_sym(lib_egl, c"eglInitialize")?,
-                egl_terminate: load_sym(lib_egl, c"eglTerminate")?,
-                egl_query_string: load_sym(lib_egl, c"eglQueryString")?,
-                egl_bind_api: load_sym(lib_egl, c"eglBindAPI")?,
-                egl_choose_config: load_sym(lib_egl, c"eglChooseConfig")?,
-                egl_create_context: load_sym(lib_egl, c"eglCreateContext")?,
-                egl_destroy_context: load_sym(lib_egl, c"eglDestroyContext")?,
-                egl_create_window_surface: load_sym(lib_egl, c"eglCreateWindowSurface")?,
-                egl_destroy_surface: load_sym(lib_egl, c"eglDestroySurface")?,
-                egl_make_current: load_sym(lib_egl, c"eglMakeCurrent")?,
-                egl_swap_interval: load_sym(lib_egl, c"eglSwapInterval")?,
-                egl_swap_buffers: load_sym(lib_egl, c"eglSwapBuffers")?,
-                egl_swap_buffers_with_damage: None,
-                egl_get_error: load_sym(lib_egl, c"eglGetError")?,
-            })
-        };
+        let loaded = (|| -> Result<Self, String> {
+            unsafe {
+                Ok(Self {
+                    lib_wlegl,
+                    lib_egl,
+                    wl_egl_window_create: load_sym(lib_wlegl, c"wl_egl_window_create")?,
+                    wl_egl_window_destroy: load_sym(lib_wlegl, c"wl_egl_window_destroy")?,
+                    wl_egl_window_resize: load_sym(lib_wlegl, c"wl_egl_window_resize")?,
+                    egl_get_proc_address: load_sym(lib_egl, c"eglGetProcAddress")?,
+                    egl_get_display: load_sym(lib_egl, c"eglGetDisplay")?,
+                    egl_get_platform_display: load_opt_sym(lib_egl, c"eglGetPlatformDisplay"),
+                    egl_initialize: load_sym(lib_egl, c"eglInitialize")?,
+                    egl_terminate: load_sym(lib_egl, c"eglTerminate")?,
+                    egl_query_string: load_sym(lib_egl, c"eglQueryString")?,
+                    egl_bind_api: load_sym(lib_egl, c"eglBindAPI")?,
+                    egl_choose_config: load_sym(lib_egl, c"eglChooseConfig")?,
+                    egl_create_context: load_sym(lib_egl, c"eglCreateContext")?,
+                    egl_destroy_context: load_sym(lib_egl, c"eglDestroyContext")?,
+                    egl_create_window_surface: load_sym(lib_egl, c"eglCreateWindowSurface")?,
+                    egl_destroy_surface: load_sym(lib_egl, c"eglDestroySurface")?,
+                    egl_make_current: load_sym(lib_egl, c"eglMakeCurrent")?,
+                    egl_swap_interval: load_sym(lib_egl, c"eglSwapInterval")?,
+                    egl_swap_buffers: load_sym(lib_egl, c"eglSwapBuffers")?,
+                    egl_swap_buffers_with_damage: None,
+                    egl_get_error: load_sym(lib_egl, c"eglGetError")?,
+                })
+            }
+        })();
         if loaded.is_err() {
             unsafe {
                 libc::dlclose(lib_egl);

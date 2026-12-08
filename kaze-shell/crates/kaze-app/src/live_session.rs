@@ -25,11 +25,11 @@ pub fn verify_user_password_with_message(password: &str) -> Result<(bool, String
     if password.is_empty() {
         return Ok((false, "Password is empty".to_owned()));
     }
-    let password = password.as_bytes().to_vec();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
+    let password = password.as_bytes().to_vec();
     runtime
         .block_on(authenticate_current_user_bytes(password))
         .map(|reply| {
@@ -163,10 +163,11 @@ impl AsyncLockAuth {
         }
         std::thread::spawn(move || {
             let outcome = verify_user_password_with_message(&password);
-            unsafe {
-                let bytes = password.as_bytes_mut();
-                for byte in bytes {
-                    std::ptr::write_volatile(byte, 0);
+            let vec = unsafe { password.as_mut_vec() };
+            vec.clear();
+            for slot in vec.spare_capacity_mut() {
+                unsafe {
+                    std::ptr::write_volatile(slot.as_mut_ptr(), 0);
                 }
             }
             std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);

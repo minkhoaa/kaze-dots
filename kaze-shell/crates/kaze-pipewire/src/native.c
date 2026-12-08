@@ -64,6 +64,7 @@ struct binding {
     struct spa_hook listener;
     struct media *media;
     uint32_t id;
+    bool is_node;
 };
 
 static const struct spa_pod *value(const struct spa_pod *pod) {
@@ -279,6 +280,7 @@ static void global(void *data, uint32_t id, uint32_t permissions, const char *ty
     b->id = id;
     b->media = m;
     b->proxy = proxy;
+    b->is_node = callbacks == &node_events;
     spa_list_append(&m->bindings, &b->link);
     if (callbacks == &metadata_events) m->metadata = (struct pw_metadata *)proxy;
     pw_proxy_add_object_listener(proxy, &b->listener, callbacks, b);
@@ -382,7 +384,7 @@ int nt_media_property(struct media *m, uint32_t id, const char *key, const char 
 
 int nt_media_mixer_props(struct media *m, uint32_t id, uint32_t channels, const struct volume *value) {
     struct binding *b = binding(m, id);
-    if (!b) return -ENOENT;
+    if (!b || !b->is_node) return -ENOENT;
     uint8_t buffer[2048];
     struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
     struct spa_pod_frame frame;
@@ -396,6 +398,7 @@ int nt_media_mixer_props(struct media *m, uint32_t id, uint32_t channels, const 
     if (value->present & 2) spa_pod_builder_add(&builder, SPA_PROP_mute, SPA_POD_Bool(value->mute), 0);
     if (value->present & 4) spa_pod_builder_add(&builder, SPA_PROP_monitorMute, SPA_POD_Bool(value->monitor), 0);
     const struct spa_pod *pod = spa_pod_builder_pop(&builder, &frame);
+    if (!pod) return -ENOMEM;
     return pw_node_set_param((struct pw_node *)b->proxy, SPA_PARAM_Props, 0, pod);
 }
 

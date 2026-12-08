@@ -330,9 +330,11 @@ impl ShellWayland {
     }
 }
 
-fn upload_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, kelvin: i32) -> bool {
-    if size == 0 {
-        return false;
+const MAX_GAMMA_SIZE: u32 = 65_536;
+
+fn build_gamma_ramp_bytes(size: u32, kelvin: i32) -> Option<Vec<u8>> {
+    if size == 0 || size > MAX_GAMMA_SIZE {
+        return None;
     }
     let temp = f64::from(kelvin.clamp(1000, 10000)) / 100.0;
     let (r, g, b) = if temp <= 66.0 {
@@ -361,7 +363,13 @@ fn upload_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, kelvin: i32) -> bo
         ramp[count + i] = (g * base).clamp(0.0, 65535.0) as u16;
         ramp[2 * count + i] = (b * base).clamp(0.0, 65535.0) as u16;
     }
-    let bytes: Vec<u8> = ramp.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    Some(ramp.iter().flat_map(|v| v.to_ne_bytes()).collect())
+}
+
+fn upload_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, kelvin: i32) -> bool {
+    let Some(bytes) = build_gamma_ramp_bytes(size, kelvin) else {
+        return false;
+    };
     let Ok(name) = CString::new("kaze-gamma") else {
         return false;
     };
@@ -382,7 +390,13 @@ fn upload_gamma_ramp(control: &ZwlrGammaControlV1, size: u32, kelvin: i32) -> bo
                 bytes.len() - written,
             )
         };
-        if n <= 0 {
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
             return false;
         }
         written += n as usize;
@@ -406,14 +420,22 @@ impl Dispatch<ZwlrGammaControlV1, u32> for ShellState {
         match event {
             zwlr_gamma_control_v1::Event::GammaSize { size } => {
                 if let Some((ctrl, stored_size)) = state.gamma_controls.get_mut(output_name) {
-                    *stored_size = size;
-                    if let Some(kelvin) = state.gamma_target_kelvin {
-                        let _ = upload_gamma_ramp(ctrl, size, kelvin);
+                    if ctrl.id() == proxy.id() {
+                        *stored_size = size;
+                        if let Some(kelvin) = state.gamma_target_kelvin {
+                            let _ = upload_gamma_ramp(ctrl, size, kelvin);
+                        }
                     }
                 }
             }
             zwlr_gamma_control_v1::Event::Failed => {
-                state.gamma_controls.remove(output_name);
+                if state
+                    .gamma_controls
+                    .get(output_name)
+                    .is_some_and(|(ctrl, _)| ctrl.id() == proxy.id())
+                {
+                    state.gamma_controls.remove(output_name);
+                }
                 proxy.destroy();
             }
             _ => {}
@@ -505,3 +527,20 @@ ignore_events!(
     ExtForeignToplevelImageCaptureSourceManagerV1,
     ExtOutputImageCaptureSourceManagerV1
 );
+
+#[cfg(test)]
+mod tests {
+    use super::{build_gamma_ramp_bytes, MAX_GAMMA_SIZE};
+
+    #[test]
+    fn gamma_ramp_builder_enforces_size_bounds() {
+        assert!(build_gamma_ramp_bytes(0, 6500).is_none());
+        assert!(build_gamma_ramp_bytes(MAX_GAMMA_SIZE + 1, 6500).is_none());
+        assert!(build_gamma_ramp_bytes(u32::MAX, 6500).is_none());
+
+        let ramp = build_gamma_ramp_bytes(256, 4500).expect("valid ramp");
+        assert_eq!(ramp.len(), 256 * 3 * 2);
+        let max_ramp = build_gamma_ramp_bytes(MAX_GAMMA_SIZE, 6500).expect("max valid ramp");
+        assert_eq!(max_ramp.len(), (MAX_GAMMA_SIZE as usize) * 3 * 2);
+    }
+}
