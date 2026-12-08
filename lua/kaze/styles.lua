@@ -102,6 +102,7 @@ local FLOAT_KEYS = {
     magnification_scale = true,
     scale = true,
     font_scale = true,
+    active_pill_size = true,
 }
 
 local CAP_FLOAT_KEYS = {
@@ -331,10 +332,11 @@ M.PRESETS = {
             values = { enabled = false },
         },
         widget_ws = {
-            order = { "style", "show_labels", "capsule_radius", "focused_color", "occupied_color", "empty_color" },
+            order = { "style", "show_labels", "active_pill_size", "capsule_radius", "focused_color", "occupied_color", "empty_color" },
             values = {
                 style = "regular",
                 show_labels = true,
+                active_pill_size = 1.0,
                 capsule_radius = 0,
                 focused_color = "primary",
                 occupied_color = "secondary",

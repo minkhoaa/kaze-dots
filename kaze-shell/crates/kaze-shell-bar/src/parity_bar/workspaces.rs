@@ -264,21 +264,22 @@ impl<'a> Layout<'a> {
                 0.0
             };
             let dot = mode == Mode::Dots || (mode == Mode::FocusHint && !active && morph < 0.01);
+            let text_main = text.as_ref().map_or(0.0, |text| {
+                if axes.vertical {
+                    text.size.1
+                } else {
+                    text.extent
+                }
+            });
+            let icon_extra = icon_name.map_or(0.0, |_| icon_size + icon_gap);
             let active_len = {
-                let text_main = text.as_ref().map_or(0.0, |text| {
-                    if axes.vertical {
-                        text.size.1
-                    } else {
-                        text.extent
-                    }
-                });
                 let min = if mode == Mode::Minimal {
                     base
                 } else {
                     base * active_ratio
                 };
                 if text.is_some() || icon_name.is_some() {
-                    min.max(text_main + padding + icon_name.map_or(0.0, |_| icon_size + icon_gap))
+                    min.max(text_main + padding + icon_extra)
                 } else {
                     min
                 }
@@ -288,21 +289,24 @@ impl<'a> Layout<'a> {
             } else if mode == Mode::Minimal {
                 active_len
             } else {
-                base * inactive_ratio
+                let min = base * inactive_ratio;
+                if text.is_some() || icon_name.is_some() {
+                    min.max(text_main + padding + icon_extra)
+                } else {
+                    min
+                }
             };
             let (len, cross_len) = if liquid_ws && mode != Mode::Minimal && mode != Mode::Dots {
-                let inactive_px = inactive_len.round();
-                let extra_total = (active_len - inactive_len).round();
-                let curr_extra = (extra_total * ws_p).round();
+                let extra_total = (active_len - inactive_len).max(0.0);
                 let l = if active {
-                    inactive_px + curr_extra
+                    inactive_len + extra_total * ws_p
                 } else if motion.prev_workspace == Some(id) {
-                    inactive_px + (extra_total - curr_extra)
+                    inactive_len + extra_total * (1.0 - ws_p)
                 } else {
-                    inactive_px
+                    inactive_len
                 };
                 let c = if mode == Mode::FocusHint {
-                    (dot_size + (indicator - dot_size) * morph).round()
+                    dot_size + (indicator - dot_size) * morph
                 } else {
                     indicator
                 };
@@ -310,29 +314,7 @@ impl<'a> Layout<'a> {
             } else if dot {
                 (dot_size, dot_size)
             } else {
-                let len = if active {
-                    active_len
-                } else {
-                    let text_main = text.as_ref().map_or(0.0, |text| {
-                        if axes.vertical {
-                            text.size.1
-                        } else {
-                            text.extent
-                        }
-                    });
-                    let min = if mode == Mode::Minimal {
-                        base
-                    } else {
-                        base * inactive_ratio
-                    };
-                    if text.is_some() || icon_name.is_some() {
-                        min.max(
-                            text_main + padding + icon_name.map_or(0.0, |_| icon_size + icon_gap),
-                        )
-                    } else {
-                        min
-                    }
-                };
+                let len = if active { active_len } else { inactive_len };
                 (len, indicator)
             };
             if mode == Mode::Minimal {
@@ -660,6 +642,83 @@ mod tests {
                 );
                 assert!(!hits.is_empty());
                 assert!(scene.paint_scene.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn regular_vertical_workspaces_keep_constant_strip_length_across_transition() {
+        let bar = BarConfig {
+            position: "left".into(),
+            thickness: 42,
+            ..BarConfig::default()
+        };
+        let snapshot = BarSnapshot {
+            workspaces: (1..=5)
+                .map(|id| WorkspaceSnapshot {
+                    id,
+                    name: id.to_string(),
+                    active: id == 3,
+                    occupied: id == 1 || id == 3,
+                    ..WorkspaceSnapshot::default()
+                })
+                .collect(),
+            ..BarSnapshot::default()
+        };
+        let theme = ThemeStyle::dark_default();
+        for active_pill_size in [1.0_f64, 1.6_f64] {
+            let mut ws_cfg = WidgetConfig::default();
+            ws_cfg
+                .settings
+                .insert("style".into(), WidgetSettingValue::String("regular".into()));
+            ws_cfg
+                .settings
+                .insert("show_labels".into(), WidgetSettingValue::Bool(true));
+            ws_cfg.settings.insert(
+                "active_pill_size".into(),
+                WidgetSettingValue::Float(active_pill_size),
+            );
+            let widget = create_shell_widget("ws", "workspaces", &bar, Some(&ws_cfg))
+                .expect("workspace widget");
+            let widgets = [widget];
+            let configs = BTreeMap::from([("ws".into(), ws_cfg)]);
+            let measure = |progress: f32| {
+                let motion = BarMotion {
+                    prev_workspace: (progress < 1.0).then_some(1),
+                    workspace_progress: progress,
+                    ..BarMotion::default()
+                };
+                let (_, hits) = paint_configured_bar_scene_with_motion(
+                    &bar,
+                    (42, 600),
+                    &widgets,
+                    &[],
+                    &[],
+                    &snapshot,
+                    &theme,
+                    None,
+                    &configs,
+                    motion,
+                );
+                hits.into_iter()
+                    .filter(|h| h.sub_item.is_some())
+                    .map(|h| (h.rect.y, h.rect.height))
+                    .collect::<Vec<_>>()
+            };
+            let settled = measure(1.0);
+            assert_eq!(settled.len(), 5);
+            let settled_end = settled[4].0 + settled[4].1;
+            for progress in [0.0_f32, 0.25, 0.5, 0.75] {
+                let mid = measure(progress);
+                assert_eq!(mid.len(), 5);
+                let mid_end = mid[4].0 + mid[4].1;
+                assert!(
+                    (mid_end - settled_end).abs() < 0.001,
+                    "workspace strip collapsed/expanded for active_pill_size={active_pill_size} at p={progress}: {mid_end} vs {settled_end}"
+                );
+                if (active_pill_size - 1.0).abs() < 0.001 {
+                    assert_eq!(mid, settled);
+                }
             }
         }
     }
