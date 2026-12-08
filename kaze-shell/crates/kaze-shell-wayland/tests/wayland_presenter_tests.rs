@@ -589,6 +589,13 @@ impl MockServer {
                             .expect("objects")
                             .insert(fid, "wp_fractional_scale_v1".to_owned());
                     }
+                    ("wp_cursor_shape_manager_v1", 1) => {
+                        let cid = wire_words(&body)[0];
+                        objects_ref
+                            .lock()
+                            .expect("objects")
+                            .insert(cid, "wp_cursor_shape_device_v1".to_owned());
+                    }
                     ("zwp_text_input_manager_v3", 1) => {
                         let ti_id = wire_words(&body)[0];
                         objects_ref
@@ -2703,4 +2710,415 @@ fn trimmed_wallpaper_scale_change_defers_buffer_scale_and_zero_fractional_scale_
     frac_server.send_event(fs_obj, 0, &0u32.to_ne_bytes());
     frac_server.sync(&mut frac_presenter);
     assert!(frac_presenter.primary_scale() >= 1.0);
+}
+
+#[test]
+fn seat_global_remove_and_rebind_emits_leave_clears_preedit_and_ignores_stale_proxies() {
+    let (mut presenter, server) = MockServer::start_with_config(true, false, 4, true);
+    let panel_spec = SurfaceSpec {
+        id: "kaze-panel".to_owned(),
+        namespace: "kaze-panel".to_owned(),
+        role: LayerRole::Overlay,
+        anchor: Anchor::TOP | Anchor::LEFT,
+        width: 240,
+        height: 160,
+        exclusive_zone: 0,
+        margins: (0, 0, 0, 0),
+        keyboard_mode: KeyboardMode::Exclusive,
+        input_rect: None,
+    };
+    presenter
+        .upsert_surface(panel_spec, &non_empty_scene(240, 160))
+        .expect("panel");
+    server.sync(&mut presenter);
+
+    let wl_surf = server.find_object("wl_surface").expect("wl_surface");
+    let old_seat = server.find_object("wl_seat").expect("old wl_seat");
+    let old_ptr = server.find_object("wl_pointer").expect("old wl_pointer");
+    let old_kbd = server.find_object("wl_keyboard").expect("old wl_keyboard");
+    let old_touch = server.find_object("wl_touch").expect("old wl_touch");
+    let old_ti = server
+        .find_object("zwp_text_input_v3")
+        .expect("old zwp_text_input_v3");
+    let registry_id = server.find_object("wl_registry").expect("wl_registry");
+
+    let mut ptr_enter = Vec::new();
+    ptr_enter.extend_from_slice(&10u32.to_ne_bytes());
+    ptr_enter.extend_from_slice(&wl_surf.to_ne_bytes());
+    ptr_enter.extend_from_slice(&(12i32 << 8).to_ne_bytes());
+    ptr_enter.extend_from_slice(&(14i32 << 8).to_ne_bytes());
+    server.send_event(old_ptr, 0, &ptr_enter);
+
+    server.send_event(old_ti, 0, &wl_surf.to_ne_bytes());
+    let mut preedit_args = Vec::new();
+    wire_push_str(&mut preedit_args, "nip");
+    preedit_args.extend_from_slice(&0i32.to_ne_bytes());
+    preedit_args.extend_from_slice(&3i32.to_ne_bytes());
+    server.send_event(old_ti, 2, &preedit_args);
+    server.send_event(old_ti, 5, &1u32.to_ne_bytes());
+    server.sync(&mut presenter);
+    let _ = presenter.drain_input_events();
+    assert_eq!(presenter.pointer_focus_surface(), Some("kaze-panel"));
+
+    server.send_event(registry_id, 1, &12u32.to_ne_bytes());
+    server.sync(&mut presenter);
+    assert_eq!(presenter.pointer_focus_surface(), None);
+    let remove_events = presenter.drain_input_events();
+    assert!(remove_events
+        .iter()
+        .any(|(id, ev)| id == "kaze-panel" && matches!(ev, InputEvent::Leave)));
+    assert!(remove_events.iter().any(|(id, ev)| {
+        id == "kaze-panel"
+            && matches!(
+                ev,
+                InputEvent::TextInput(kaze_ui::input::TextEvent::Preedit(s)) if s.is_empty()
+            )
+    }));
+
+    let mut new_seat_global = 22u32.to_ne_bytes().to_vec();
+    wire_push_str(&mut new_seat_global, "wl_seat");
+    new_seat_global.extend_from_slice(&8u32.to_ne_bytes());
+    server.send_event(registry_id, 0, &new_seat_global);
+    server.sync(&mut presenter);
+    server.sync(&mut presenter);
+
+    let new_seat = server
+        .find_objects("wl_seat")
+        .into_iter()
+        .max()
+        .expect("new wl_seat");
+    let new_ptr = server
+        .find_objects("wl_pointer")
+        .into_iter()
+        .max()
+        .expect("new wl_pointer");
+    let new_kbd = server
+        .find_objects("wl_keyboard")
+        .into_iter()
+        .max()
+        .expect("new wl_keyboard");
+    let new_touch = server
+        .find_objects("wl_touch")
+        .into_iter()
+        .max()
+        .expect("new wl_touch");
+    let new_ti = server
+        .find_objects("zwp_text_input_v3")
+        .into_iter()
+        .max()
+        .expect("new zwp_text_input_v3");
+    assert_ne!(old_seat, new_seat);
+    assert_ne!(old_ptr, new_ptr);
+    assert_ne!(old_kbd, new_kbd);
+    assert_ne!(old_touch, new_touch);
+    assert_ne!(old_ti, new_ti);
+    assert!(server.find_objects("wp_cursor_shape_device_v1").len() >= 2);
+
+    let mut new_ptr_enter = Vec::new();
+    new_ptr_enter.extend_from_slice(&50u32.to_ne_bytes());
+    new_ptr_enter.extend_from_slice(&wl_surf.to_ne_bytes());
+    new_ptr_enter.extend_from_slice(&(5i32 << 8).to_ne_bytes());
+    new_ptr_enter.extend_from_slice(&(5i32 << 8).to_ne_bytes());
+    server.send_event(new_ptr, 0, &new_ptr_enter);
+    server.sync(&mut presenter);
+    assert_eq!(presenter.pointer_focus_surface(), Some("kaze-panel"));
+    let _ = presenter.drain_input_events();
+
+    server.send_event(old_seat, 0, &0u32.to_ne_bytes());
+    let mut old_leave = Vec::new();
+    old_leave.extend_from_slice(&51u32.to_ne_bytes());
+    old_leave.extend_from_slice(&wl_surf.to_ne_bytes());
+    server.send_event(old_ptr, 1, &old_leave);
+    let mut old_kbd_enter = Vec::new();
+    old_kbd_enter.extend_from_slice(&52u32.to_ne_bytes());
+    old_kbd_enter.extend_from_slice(&wl_surf.to_ne_bytes());
+    old_kbd_enter.extend_from_slice(&0u32.to_ne_bytes());
+    server.send_event(old_kbd, 1, &old_kbd_enter);
+    let mut old_touch_down = Vec::new();
+    old_touch_down.extend_from_slice(&53u32.to_ne_bytes());
+    old_touch_down.extend_from_slice(&1u32.to_ne_bytes());
+    old_touch_down.extend_from_slice(&wl_surf.to_ne_bytes());
+    old_touch_down.extend_from_slice(&0i32.to_ne_bytes());
+    old_touch_down.extend_from_slice(&0i32.to_ne_bytes());
+    old_touch_down.extend_from_slice(&0i32.to_ne_bytes());
+    server.send_event(old_touch, 0, &old_touch_down);
+    server.send_event(old_ti, 0, &wl_surf.to_ne_bytes());
+    let mut old_commit = Vec::new();
+    wire_push_str(&mut old_commit, "stale");
+    server.send_event(old_ti, 3, &old_commit);
+    server.send_event(old_ti, 5, &2u32.to_ne_bytes());
+    server.sync(&mut presenter);
+
+    assert_eq!(presenter.pointer_focus_surface(), Some("kaze-panel"));
+    assert_eq!(presenter.keyboard_focus_surface(), None);
+    assert!(presenter.drain_input_events().is_empty());
+}
+
+#[test]
+fn direct_enter_switches_clear_prior_hover_scroll_and_ime_without_cross_surface_leak() {
+    let (mut presenter, server) = MockServer::start_with_config(true, false, 4, true);
+    let s1_spec = SurfaceSpec {
+        id: "s1".to_owned(),
+        namespace: "s1".to_owned(),
+        role: LayerRole::Overlay,
+        anchor: Anchor::TOP | Anchor::LEFT,
+        width: 200,
+        height: 100,
+        exclusive_zone: 0,
+        margins: (0, 0, 0, 0),
+        keyboard_mode: KeyboardMode::Exclusive,
+        input_rect: None,
+    };
+    let mut s2_spec = s1_spec.clone();
+    s2_spec.id = "s2".to_owned();
+    s2_spec.namespace = "s2".to_owned();
+    presenter
+        .upsert_surface(s1_spec, &non_empty_scene(200, 100))
+        .expect("s1");
+    server.sync(&mut presenter);
+    let s1_wl = server
+        .find_objects("wl_surface")
+        .into_iter()
+        .max()
+        .expect("s1 wl_surface");
+    presenter
+        .upsert_surface(s2_spec, &non_empty_scene(200, 100))
+        .expect("s2");
+    server.sync(&mut presenter);
+    let s2_wl = server
+        .find_objects("wl_surface")
+        .into_iter()
+        .max()
+        .expect("s2 wl_surface");
+
+    let ptr = server.find_object("wl_pointer").expect("wl_pointer");
+    let kbd = server.find_object("wl_keyboard").expect("wl_keyboard");
+    let ti = server
+        .find_object("zwp_text_input_v3")
+        .expect("zwp_text_input_v3");
+
+    let mut enter_s1 = Vec::new();
+    enter_s1.extend_from_slice(&1u32.to_ne_bytes());
+    enter_s1.extend_from_slice(&s1_wl.to_ne_bytes());
+    enter_s1.extend_from_slice(&0i32.to_ne_bytes());
+    enter_s1.extend_from_slice(&0i32.to_ne_bytes());
+    server.send_event(ptr, 0, &enter_s1);
+    let mut axis_v120 = Vec::new();
+    axis_v120.extend_from_slice(&0u32.to_ne_bytes());
+    axis_v120.extend_from_slice(&120i32.to_ne_bytes());
+    server.send_event(ptr, 9, &axis_v120);
+
+    let mut enter_s2 = Vec::new();
+    enter_s2.extend_from_slice(&2u32.to_ne_bytes());
+    enter_s2.extend_from_slice(&s2_wl.to_ne_bytes());
+    enter_s2.extend_from_slice(&(10i32 << 8).to_ne_bytes());
+    enter_s2.extend_from_slice(&(10i32 << 8).to_ne_bytes());
+    server.send_event(ptr, 0, &enter_s2);
+    server.send_event(ptr, 5, &[]);
+    server.sync(&mut presenter);
+
+    let ptr_events = presenter.drain_input_events();
+    assert!(ptr_events
+        .iter()
+        .any(|(id, ev)| id == "s1" && matches!(ev, InputEvent::Leave)));
+    assert!(!ptr_events
+        .iter()
+        .any(|(id, ev)| id == "s2" && matches!(ev, InputEvent::Scroll { .. })));
+
+    server.send_event(ti, 0, &s1_wl.to_ne_bytes());
+    let mut preedit_args = Vec::new();
+    wire_push_str(&mut preedit_args, "comp");
+    preedit_args.extend_from_slice(&0i32.to_ne_bytes());
+    preedit_args.extend_from_slice(&4i32.to_ne_bytes());
+    server.send_event(ti, 2, &preedit_args);
+    server.send_event(ti, 5, &1u32.to_ne_bytes());
+    server.sync(&mut presenter);
+    let _ = presenter.drain_input_events();
+
+    server.send_event(ti, 0, &s2_wl.to_ne_bytes());
+    server.sync(&mut presenter);
+    let switch_events = presenter.drain_input_events();
+    assert!(switch_events.iter().any(|(id, ev)| {
+        id == "s1"
+            && matches!(
+                ev,
+                InputEvent::TextInput(kaze_ui::input::TextEvent::Preedit(s)) if s.is_empty()
+            )
+    }));
+
+    server.send_event(ti, 1, &s2_wl.to_ne_bytes());
+    let mut kbd_enter_s2 = Vec::new();
+    kbd_enter_s2.extend_from_slice(&3u32.to_ne_bytes());
+    kbd_enter_s2.extend_from_slice(&s2_wl.to_ne_bytes());
+    kbd_enter_s2.extend_from_slice(&0u32.to_ne_bytes());
+    server.send_event(kbd, 1, &kbd_enter_s2);
+    let mut leaked_commit = Vec::new();
+    wire_push_str(&mut leaked_commit, "orphan");
+    server.send_event(ti, 3, &leaked_commit);
+    server.send_event(ti, 5, &2u32.to_ne_bytes());
+    server.sync(&mut presenter);
+    assert!(presenter.drain_input_events().is_empty());
+}
+
+#[test]
+fn server_dismissed_popup_chain_and_parent_close_record_all_popups_and_drop_destroys_focus_grab() {
+    let (mut presenter, server) = MockServer::start();
+    let panel_spec = SurfaceSpec {
+        id: "kaze-panel".to_owned(),
+        namespace: "kaze-panel".to_owned(),
+        role: LayerRole::Overlay,
+        anchor: Anchor::TOP | Anchor::RIGHT,
+        width: 320,
+        height: 240,
+        exclusive_zone: 0,
+        margins: (0, 0, 0, 0),
+        keyboard_mode: KeyboardMode::OnDemand,
+        input_rect: None,
+    };
+    presenter
+        .upsert_surface(panel_spec.clone(), &non_empty_scene(320, 240))
+        .expect("panel");
+    server.sync(&mut presenter);
+
+    let root_popup = PopupSpec {
+        id: "kaze-tray-menu".to_owned(),
+        parent_id: "kaze-panel".to_owned(),
+        is_parent_popup: false,
+        anchor_rect: (10, 10, 20, 20),
+        size: (180, 120),
+        anchor: 0,
+        gravity: 0,
+        constraint_adjustment: 0,
+        offset: (0, 0),
+        grab: false,
+        serial: None,
+        reactive: true,
+    };
+    presenter
+        .upsert_popup(root_popup.clone(), &non_empty_scene(180, 120))
+        .expect("root popup");
+    server.sync(&mut presenter);
+    let root_popup_id = server
+        .find_objects("xdg_popup")
+        .into_iter()
+        .max()
+        .expect("root xdg_popup");
+
+    let child_popup = PopupSpec {
+        id: "kaze-tray-submenu-0".to_owned(),
+        parent_id: "kaze-tray-menu".to_owned(),
+        is_parent_popup: true,
+        anchor_rect: (160, 10, 10, 20),
+        size: (140, 80),
+        anchor: 0,
+        gravity: 0,
+        constraint_adjustment: 0,
+        offset: (0, 0),
+        grab: false,
+        serial: None,
+        reactive: true,
+    };
+    presenter
+        .upsert_popup(child_popup, &non_empty_scene(140, 80))
+        .expect("child popup");
+    server.sync(&mut presenter);
+    let child_popup_id = server
+        .find_objects("xdg_popup")
+        .into_iter()
+        .max()
+        .expect("child xdg_popup");
+    assert_ne!(root_popup_id, child_popup_id);
+    let _ = server.take_log();
+
+    server.send_event(root_popup_id, 1, &[]);
+    server.sync(&mut presenter);
+    let dismissed = presenter.drain_dismissed_popups();
+    assert!(dismissed.contains(&"kaze-tray-menu".to_owned()));
+    assert!(dismissed.contains(&"kaze-tray-submenu-0".to_owned()));
+
+    let destroy_order: Vec<u32> = server
+        .take_log()
+        .into_iter()
+        .filter(|m| m.iface == "xdg_popup" && m.opcode == 0)
+        .map(|m| m.sender)
+        .collect();
+    assert_eq!(destroy_order, vec![child_popup_id, root_popup_id]);
+
+    presenter
+        .upsert_popup(root_popup, &non_empty_scene(180, 120))
+        .expect("recreated popup");
+    server.sync(&mut presenter);
+    let panel_layer = server
+        .find_objects("zwlr_layer_surface_v1")
+        .into_iter()
+        .max()
+        .expect("panel layer");
+    server.send_event(panel_layer, 1, &[]);
+    server.sync(&mut presenter);
+    assert!(presenter
+        .drain_dismissed_popups()
+        .contains(&"kaze-tray-menu".to_owned()));
+
+    presenter
+        .upsert_surface(panel_spec, &non_empty_scene(320, 240))
+        .expect("panel for grab");
+    server.sync(&mut presenter);
+    presenter.set_focus_grab(&["kaze-panel"]);
+    server.sync(&mut presenter);
+    let grab_id = server
+        .find_object("hyprland_focus_grab_v1")
+        .expect("focus grab");
+    let _ = server.take_log();
+    drop(presenter);
+    thread::sleep(Duration::from_millis(40));
+    let drop_msgs = server.take_log();
+    assert!(drop_msgs
+        .iter()
+        .any(|m| m.sender == grab_id && m.iface == "hyprland_focus_grab_v1" && m.opcode == 3));
+}
+
+#[test]
+fn integer_scale_cycle_one_two_one_commits_matching_buffer_scale_atomically() {
+    let (mut presenter, server) = MockServer::start_with_options(false, false);
+    let bar_spec = SurfaceSpec {
+        id: "kaze-bar".to_owned(),
+        namespace: "kaze-bar".to_owned(),
+        role: LayerRole::Top,
+        anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+        width: 0,
+        height: 36,
+        exclusive_zone: 36,
+        margins: (0, 0, 0, 0),
+        keyboard_mode: KeyboardMode::None,
+        input_rect: None,
+    };
+    presenter
+        .upsert_surface(bar_spec, &non_empty_scene(1920, 36))
+        .expect("bar");
+    server.sync(&mut presenter);
+    let bar_surf = server.find_object("wl_surface").expect("bar wl_surface");
+    let dp1 = server.find_objects("wl_output")[0];
+    let _ = server.take_log();
+
+    for expected_scale in [2i32, 1i32] {
+        server.send_event(dp1, 3, &expected_scale.to_ne_bytes());
+        server.sync(&mut presenter);
+        let msgs = server.take_log();
+        let scale_pos = msgs.iter().position(|m| {
+            m.sender == bar_surf
+                && m.iface == "wl_surface"
+                && m.opcode == 8
+                && wire_words(&m.body).first().copied() == Some(expected_scale as u32)
+        });
+        let attach_pos = msgs
+            .iter()
+            .position(|m| m.sender == bar_surf && m.iface == "wl_surface" && m.opcode == 1);
+        let commit_pos = msgs
+            .iter()
+            .position(|m| m.sender == bar_surf && m.iface == "wl_surface" && m.opcode == 6);
+        assert!(scale_pos.is_some());
+        assert!(attach_pos.is_some());
+        assert!(commit_pos.is_some());
+        assert!(scale_pos < commit_pos && attach_pos < commit_pos);
+    }
 }

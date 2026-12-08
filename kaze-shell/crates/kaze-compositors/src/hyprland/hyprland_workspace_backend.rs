@@ -455,6 +455,10 @@ impl Workspaces {
                     }
                     "destroyworkspacev2" => {
                         self.entries.retain(|e| e.identity.key != id.key);
+                        self.active.retain(|_, key| key != &id.key);
+                        self.snapshot
+                            .overlay_by_output
+                            .retain(|_, key| key != &id.key);
                         self.snapshot
                             .windows
                             .retain(|_, w| w.workspace_key != id.key);

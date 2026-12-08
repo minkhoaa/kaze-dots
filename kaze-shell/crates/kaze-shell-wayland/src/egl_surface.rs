@@ -409,9 +409,14 @@ impl EglRuntime {
         width: u32,
         height: u32,
     ) -> Result<EglWindow, EglCallError> {
-        if wl_surface_ptr.is_null() || width == 0 || height == 0 {
+        if wl_surface_ptr.is_null()
+            || width == 0
+            || height == 0
+            || width > i32::MAX as u32
+            || height > i32::MAX as u32
+        {
             return Err(EglCallError::Surface(
-                "invalid wl_surface or zero dimensions".to_owned(),
+                "invalid wl_surface or out-of-range dimensions".to_owned(),
             ));
         }
         let wl_window = unsafe {
@@ -442,8 +447,8 @@ impl EglRuntime {
     }
 
     pub fn resize_window(&self, win: &mut EglWindow, width: u32, height: u32) {
-        let w = width.max(1);
-        let h = height.max(1);
+        let w = width.clamp(1, i32::MAX as u32);
+        let h = height.clamp(1, i32::MAX as u32);
         if win.width != w || win.height != h {
             unsafe {
                 (self.api.wl_egl_window_resize)(win.wl_window, w as c_int, h as c_int, 0, 0);

@@ -2,7 +2,7 @@ use crate::idle_grace_overlay::{LayerSpec, OverlayBackend, OverlayEvents, GRACE_
 use libc::{c_char, c_void};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 unsafe extern "C" {
@@ -33,18 +33,25 @@ unsafe extern "C" fn frame_ready(data: *mut c_void) {
         return;
     }
     let data = unsafe { &*data.cast::<FrameData>() };
-    data.events.borrow_mut().insert(data.output);
+    if let Ok(mut events) = data.events.try_borrow_mut() {
+        events.insert(data.output);
+    }
 }
 
 pub struct FadeSurface {
     surface: NonNull<c_void>,
-    data: Box<FrameData>,
+    data: NonNull<FrameData>,
 }
 
 impl Drop for FadeSurface {
     fn drop(&mut self) {
-        unsafe { nt_fade_free(self.surface.as_ptr()) };
-        self.data.events.borrow_mut().remove(&self.data.output);
+        let data = unsafe {
+            nt_fade_free(self.surface.as_ptr());
+            Box::from_raw(self.data.as_ptr())
+        };
+        if let Ok(mut events) = data.events.try_borrow_mut() {
+            events.remove(&data.output);
+        };
     }
 }
 
@@ -126,10 +133,10 @@ impl OverlayBackend for LayerShellOverlay {
         }
         let globals = self.globals.as_ref()?;
         let target = self.outputs.get(&output)?;
-        let data = Box::new(FrameData {
+        let data_ptr = Box::into_raw(Box::new(FrameData {
             output,
             events: Rc::clone(&self.frames),
-        });
+        }));
         let surface = unsafe {
             nt_fade_new(
                 globals.compositor.as_ptr(),
@@ -139,12 +146,18 @@ impl OverlayBackend for LayerShellOverlay {
                 target.as_ptr(),
                 c"kaze-idle-grace".as_ptr(),
                 frame_ready,
-                ptr::from_ref(data.as_ref()).cast_mut().cast(),
+                data_ptr.cast(),
             )
         };
+        let Some(surface) = NonNull::new(surface) else {
+            unsafe {
+                drop(Box::from_raw(data_ptr));
+            }
+            return None;
+        };
         Some(FadeSurface {
-            surface: NonNull::new(surface)?,
-            data,
+            surface,
+            data: unsafe { NonNull::new_unchecked(data_ptr) },
         })
     }
 

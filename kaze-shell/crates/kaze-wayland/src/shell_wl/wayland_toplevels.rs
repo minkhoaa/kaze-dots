@@ -328,6 +328,9 @@ impl<S: AsMut<WaylandToplevels> + Dispatch<Manager, ()> + Dispatch<Handle, ()> +
             zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } => toplevel.destroy(),
             zwlr_foreign_toplevel_manager_v1::Event::Finished if current => {
                 state.manager = None;
+                for handle in state.batch.drain().filter(Proxy::is_alive) {
+                    handle.destroy();
+                }
             }
             _ => {}
         }
@@ -440,5 +443,101 @@ mod tests {
         assert_eq!(w1.properties.title, "line1 line2 line3");
         assert!(!w1.properties.activated);
         assert!(w2.properties.activated);
+    }
+
+    #[test]
+    fn manager_finished_drains_windows_and_destroys_live_handles() {
+        use crate::{
+            core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection},
+            shell_wl::{state::ShellWayland, wayland_protocol_policy::CompositorKind},
+        };
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            time::Duration,
+        };
+        fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_ne_bytes)
+        }
+        fn read_req(peer: &mut UnixStream) -> Option<(u32, u16, Vec<u8>)> {
+            let mut header = [0; 8];
+            match peer.read_exact(&mut header) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return None,
+                Err(e) => panic!("unexpected wire read error: {e}"),
+            }
+            let mut h = words(&header);
+            let sender = h.next().expect("sender");
+            let size_op = h.next().expect("size_op");
+            let mut body = vec![0; (size_op >> 16) as usize - 8];
+            peer.read_exact(&mut body).expect("body");
+            Some((sender, size_op as u16, body))
+        }
+        fn send_event(peer: &mut UnixStream, obj: u32, op: u16, args: &[u8]) {
+            peer.write_all(&obj.to_ne_bytes()).expect("obj");
+            let hdr = ((args.len() as u32 + 8) << 16) | u32::from(op);
+            peer.write_all(&hdr.to_ne_bytes()).expect("hdr");
+            peer.write_all(args).expect("args");
+        }
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            let len = s.len() + 1;
+            buf.extend_from_slice(&(len as u32).to_ne_bytes());
+            buf.extend_from_slice(s.as_bytes());
+            buf.push(0);
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+        }
+
+        let (client, mut peer) = UnixStream::pair().expect("socket pair");
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("timeout");
+        let conn = Connection::from_socket(client).expect("wayland conn");
+        let mut core = WaylandConnection::from_connection(conn.clone(), ConnectionPurpose::Primary);
+        let mut shell = ShellWayland::new(&core, CompositorKind::Hyprland).expect("shell");
+        conn.flush().expect("flush");
+        let (_, _, body) = read_req(&mut peer).expect("get_registry");
+        let reg = words(&body).next().expect("reg id");
+        let mut global = 1u32.to_ne_bytes().to_vec();
+        push_str(&mut global, "zwlr_foreign_toplevel_manager_v1");
+        global.extend_from_slice(&3u32.to_ne_bytes());
+        send_event(&mut peer, reg, 0, &global);
+        conn.prepare_read().expect("prep").read().expect("read");
+        core.dispatch_pending().expect("core dispatch");
+        shell.synchronize(&mut core);
+        conn.flush().expect("flush bind");
+        let (_, _, bind_body) = read_req(&mut peer).expect("bind manager");
+        let mgr_id = words(&bind_body).last().expect("mgr id");
+
+        let handle_id = 0xff00_0000u32;
+        send_event(&mut peer, mgr_id, 0, &handle_id.to_ne_bytes());
+        let mut title = Vec::new();
+        push_str(&mut title, "Terminal");
+        send_event(&mut peer, handle_id, 0, &title);
+        send_event(&mut peer, handle_id, 5, &[]);
+        conn.prepare_read().expect("prep").read().expect("read");
+        shell.dispatch_pending().expect("dispatch toplevel");
+        assert_eq!(shell.state.foreign_toplevels.wlr.windows().count(), 1);
+
+        send_event(&mut peer, mgr_id, 1, &[]);
+        conn.prepare_read().expect("prep").read().expect("read");
+        shell.dispatch_pending().expect("dispatch finished");
+        conn.flush().expect("flush destroy");
+        assert!(!shell.state.foreign_toplevels.wlr.is_bound());
+        assert_eq!(shell.state.foreign_toplevels.wlr.windows().count(), 0);
+
+        peer.set_nonblocking(true).expect("nonblocking");
+        let mut destroyed = false;
+        while let Some((sender, op, _)) = read_req(&mut peer) {
+            if sender == handle_id && op == 7 {
+                destroyed = true;
+            }
+        }
+        assert!(destroyed);
     }
 }

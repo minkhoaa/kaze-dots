@@ -426,3 +426,47 @@ fn native_c_shim_handles_null_pointers_safely() {
         nt_fade_free(null);
     }
 }
+
+#[test]
+fn reload_resumes_idled_behaviors_before_installing_new_config() {
+    let now = Instant::now();
+    let mut session = session();
+    session.reload(
+        [
+            Behavior::new("dim", 5., Action::Dim),
+            Behavior::new("dpms", 10., Action::DisplayOff),
+        ],
+        0.,
+    );
+    let dim = behavior(&mut session, 0);
+    let dpms = behavior(&mut session, 1);
+    session.notifications([(dim, true), (dpms, true)], now);
+    assert_eq!(
+        effects(&mut session, now),
+        [
+            Effect::Action {
+                behavior: "dim".into(),
+                action: Action::Dim,
+            },
+            Effect::Action {
+                behavior: "dpms".into(),
+                action: Action::DisplayOff,
+            },
+        ]
+    );
+
+    session.reload([Behavior::new("dim", 30., Action::Dim)], 0.);
+    assert_eq!(
+        effects(&mut session, now),
+        [
+            Effect::Action {
+                behavior: "dim".into(),
+                action: Action::Undim,
+            },
+            Effect::Action {
+                behavior: "dpms".into(),
+                action: Action::DisplayOn,
+            },
+        ]
+    );
+}

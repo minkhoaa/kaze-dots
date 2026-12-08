@@ -681,38 +681,36 @@ impl ClipboardService {
         }
     }
 
-    fn select(&mut self, id: Option<ObjectId>) {
+    fn select(&mut self, id: Option<ObjectId>) -> bool {
         self.read = None;
         if self.paused {
-            if let Some(id) = id {
-                self.offers.remove(&id);
-            }
+            let claimed = id.is_some_and(|id| self.offers.remove(&id).is_some());
             self.orphan = false;
             self.backup = None;
-            return;
+            return claimed;
         }
         if self.selection.take().is_some() {
             self.revision += 1;
         }
         let Some(id) = id else {
             self.orphan = true;
-            return;
+            return false;
         };
         self.orphan = false;
         self.backup = None;
         let Some(Offered { offer, mimes }) = self.offers.remove(&id) else {
-            return;
+            return false;
         };
         let Some(mime) = TEXT
             .iter()
             .chain(IMAGE)
             .find(|mime| mimes.iter().any(|offered| offered == **mime))
         else {
-            return;
+            return true;
         };
         let sensitive = mimes.iter().any(|mime| mime == PASSWORD_HINT);
         let Ok((read, write)) = receive_pipe() else {
-            return;
+            return true;
         };
         offer.receive((*mime).to_owned(), write.as_fd());
         self.read = Some(Incoming {
@@ -722,6 +720,7 @@ impl ClipboardService {
             data: Vec::new(),
             sensitive,
         });
+        true
     }
 
     fn queue_send(&mut self, id: ObjectId, mime: &str, fd: OwnedFd) {
@@ -973,7 +972,14 @@ macro_rules! dispatch_data_control {
                 match event {
                     $device_mod::Event::DataOffer { id } if current => state.announce(Offer::$variant(id)),
                     $device_mod::Event::DataOffer { id } => id.destroy(),
-                    $device_mod::Event::Selection { id } if current => state.select(id.map(|id| id.id())),
+                    $device_mod::Event::Selection { id: Some(id) } if current => {
+                        if !state.select(Some(id.id())) && id.is_alive() {
+                            id.destroy();
+                        }
+                    }
+                    $device_mod::Event::Selection { id: None } if current => {
+                        let _ = state.select(None);
+                    }
                     $device_mod::Event::Selection { id: Some(id) } => {
                         if !state.drop_offer(&id.id()) && id.is_alive() {
                             id.destroy();
@@ -1144,5 +1150,120 @@ mod tests {
             .remove(&ids[MAX_OFFERS + 3])
             .expect("newest retained");
         assert_eq!(newest.id, MAX_OFFERS + 3);
+    }
+
+    #[test]
+    fn wire_eviction_destroys_oldest_offers_and_selects_newest_without_double_destroy() {
+        use crate::{
+            core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection},
+            shell_wl::{state::ShellWayland, wayland_protocol_policy::CompositorKind},
+        };
+        use std::os::unix::net::UnixStream;
+        fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_ne_bytes)
+        }
+        fn read_req(peer: &mut UnixStream) -> Option<(u32, u16, Vec<u8>)> {
+            let mut header = [0; 8];
+            match peer.read_exact(&mut header) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
+                Err(e) => panic!("unexpected wire read error: {e}"),
+            }
+            let mut h = words(&header);
+            let sender = h.next().expect("sender");
+            let size_op = h.next().expect("size_op");
+            let mut body = vec![0; (size_op >> 16) as usize - 8];
+            peer.read_exact(&mut body).expect("body");
+            Some((sender, size_op as u16, body))
+        }
+        fn send_event(peer: &mut UnixStream, obj: u32, op: u16, args: &[u8]) {
+            peer.write_all(&obj.to_ne_bytes()).expect("obj");
+            let hdr = ((args.len() as u32 + 8) << 16) | u32::from(op);
+            peer.write_all(&hdr.to_ne_bytes()).expect("hdr");
+            peer.write_all(args).expect("args");
+        }
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            let len = s.len() + 1;
+            buf.extend_from_slice(&(len as u32).to_ne_bytes());
+            buf.extend_from_slice(s.as_bytes());
+            buf.push(0);
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+        }
+        fn announce(peer: &mut UnixStream, reg: u32, name: u32, iface: &str, ver: u32) {
+            let mut data = name.to_ne_bytes().to_vec();
+            push_str(&mut data, iface);
+            data.extend_from_slice(&ver.to_ne_bytes());
+            send_event(peer, reg, 0, &data);
+        }
+
+        let (client, mut peer) = UnixStream::pair().expect("socket pair");
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("timeout");
+        let conn = Connection::from_socket(client).expect("wayland conn");
+        let mut core = WaylandConnection::from_connection(conn.clone(), ConnectionPurpose::Primary);
+        let mut shell = ShellWayland::new(&core, CompositorKind::Hyprland).expect("shell");
+        conn.flush().expect("flush");
+        let (_, _, body) = read_req(&mut peer).expect("get_registry");
+        let reg = words(&body).next().expect("reg id");
+        announce(&mut peer, reg, 1, "wl_seat", 7);
+        announce(&mut peer, reg, 2, "ext_data_control_manager_v1", 1);
+        conn.prepare_read().expect("prep").read().expect("read");
+        core.dispatch_pending().expect("core dispatch");
+        shell.synchronize(&mut core);
+        conn.flush().expect("flush binds");
+        peer.set_nonblocking(true).expect("nonblocking");
+        let mut reqs = Vec::new();
+        while let Some(r) = read_req(&mut peer) {
+            reqs.push(r);
+        }
+        let device_id = reqs
+            .iter()
+            .find(|(_, op, body)| *op == 1 && body.len() == 8)
+            .map(|(_, _, body)| words(body).next().expect("device id"))
+            .expect("get_data_device");
+
+        let base_offer = 0xff00_0000u32;
+        for idx in 0..(MAX_OFFERS as u32 + 3) {
+            let oid = base_offer + idx;
+            send_event(&mut peer, device_id, 0, &oid.to_ne_bytes());
+            let mut mime = Vec::new();
+            push_str(&mut mime, "text/plain;charset=utf-8");
+            send_event(&mut peer, oid, 0, &mime);
+        }
+        let evicted_id = base_offer;
+        let primary_id = base_offer + MAX_OFFERS as u32 + 1;
+        let newest_id = base_offer + MAX_OFFERS as u32 + 2;
+        send_event(&mut peer, device_id, 3, &primary_id.to_ne_bytes());
+        send_event(&mut peer, device_id, 1, &evicted_id.to_ne_bytes());
+        send_event(&mut peer, device_id, 1, &newest_id.to_ne_bytes());
+
+        conn.prepare_read().expect("prep").read().expect("read");
+        shell.dispatch_pending().expect("shell dispatch");
+        conn.flush().expect("flush responses");
+
+        let mut wire_reqs = Vec::new();
+        while let Some(r) = read_req(&mut peer) {
+            wire_reqs.push(r);
+        }
+        let evicted_destroys = wire_reqs
+            .iter()
+            .filter(|(sender, op, _)| *sender == evicted_id && *op == 1)
+            .count();
+        assert_eq!(evicted_destroys, 1);
+        let primary_destroys = wire_reqs
+            .iter()
+            .filter(|(sender, op, _)| *sender == primary_id && *op == 1)
+            .count();
+        assert_eq!(primary_destroys, 1);
+        assert!(wire_reqs
+            .iter()
+            .any(|(sender, op, _)| *sender == newest_id && *op == 0));
     }
 }

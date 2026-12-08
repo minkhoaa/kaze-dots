@@ -91,7 +91,7 @@ struct fade_surface {
 };
 
 static void render(struct fade_surface *fade) {
-    if (fade->closed || !fade->dirty || !fade->configured) return;
+    if (!fade || fade->closed || !fade->dirty || !fade->configured) return;
     for (size_t i = 0; i < FADE_BUFFERS; ++i) {
         struct fade_slot *slot = &fade->slots[i];
         if (slot->busy) continue;
@@ -131,9 +131,9 @@ static const struct wl_callback_listener frame_listener = { .done = frame_done }
 
 static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer, uint32_t serial, uint32_t width, uint32_t height) {
     struct fade_surface *fade = data;
-    if (!fade || !layer) return;
+    if (!fade || !layer || fade->closed) return;
     zwlr_layer_surface_v1_ack_configure(layer, serial);
-    if (fade->closed || width == 0 || height == 0 || width > INT32_MAX || height > INT32_MAX) return;
+    if (!fade->viewport || !fade->surface || width == 0 || height == 0 || width > INT32_MAX || height > INT32_MAX) return;
     wp_viewport_set_destination(fade->viewport, width, height);
     if (fade->configured) {
         wl_surface_commit(fade->surface);

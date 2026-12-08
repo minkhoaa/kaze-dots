@@ -621,3 +621,98 @@ fn hyprland_destroyworkspace_clears_stale_focused_window_and_platform_reconnect_
     assert!(reconnected.contains(Changes::CONNECTION));
     Ok(())
 }
+
+#[test]
+fn hyprland_destroyworkspace_clears_active_and_overlay_kwin_escapes_separators_and_reconnect_notifies_once(
+) -> io::Result<()> {
+    use hypr::Query::*;
+    let mut state = hypr::State::default();
+    state.reply(
+        Workspaces,
+        br#"[{"id":1,"name":"1","monitor":"DP-1"},{"id":2,"name":"2","monitor":"DP-1"},{"id":-98,"name":"special:scratch","monitor":"DP-1"}]"#,
+    )?;
+    state.reply(
+        Monitors,
+        br#"[{"name":"DP-1","focused":true,"activeWorkspace":{"id":2,"name":"2"},"specialWorkspace":{"id":-98,"name":"special:scratch"}}]"#,
+    )?;
+    assert_eq!(
+        state.workspaces.active.get("DP-1").map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        state
+            .workspaces
+            .snapshot
+            .overlay_by_output
+            .get("DP-1")
+            .map(String::as_str),
+        Some("-98")
+    );
+    let _ = state.handle_event(Event {
+        name: "destroyworkspacev2",
+        data: "2,2",
+    });
+    assert!(!state.workspaces.active.contains_key("DP-1"));
+    let _ = state.handle_event(Event {
+        name: "destroyworkspacev2",
+        data: "-98,special:scratch",
+    });
+    assert!(!state
+        .workspaces
+        .snapshot
+        .overlay_by_output
+        .contains_key("DP-1"));
+
+    let script = kwin::action_script(
+        "",
+        "term",
+        "bad\u{2028}line\u{2029}sep",
+        kwin::WindowAction::Focus,
+    )
+    .expect("action script");
+    assert!(!script.contains('\u{2028}'));
+    assert!(!script.contains('\u{2029}'));
+    assert!(script.contains("\\u2028"));
+    assert!(script.contains("\\u2029"));
+
+    use kaze_compositors::compositor_platform::{Endpoint, Platform};
+    use std::os::fd::AsRawFd;
+    use std::sync::{Arc, Mutex};
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("niri-sub-order.sock");
+    let listener = UnixListener::bind(&path)?;
+    let mut platform = Platform::new(CompositorKind::Niri);
+    let seen = Arc::new(Mutex::new(Vec::<Changes>::new()));
+    let sink = Arc::clone(&seen);
+    let _sub = platform.subscriptions.subscribe(Changes::all(), move |ch| {
+        sink.lock().expect("seen").push(ch);
+    });
+    platform.connect(Endpoint::Niri(path))?;
+    let (events, _) = listener.accept()?;
+    let (_query, _) = listener.accept()?;
+    seen.lock().expect("seen").clear();
+
+    drop(events);
+    let fds: Vec<_> = platform
+        .poll_sources()
+        .map(|(fd, events)| libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events,
+            revents: READABLE,
+        })
+        .collect();
+    let now = Instant::now();
+    let _ = platform.dispatch(&fds, now);
+    assert_eq!(seen.lock().expect("seen").len(), 1);
+    assert!(seen.lock().expect("seen")[0].contains(Changes::CONNECTION));
+    seen.lock().expect("seen").clear();
+
+    let deadline = platform.deadline().expect("reconnect deadline");
+    let reconnected = platform.dispatch(&[], deadline);
+    assert!(reconnected.contains(Changes::CONNECTION));
+    assert_eq!(
+        seen.lock().expect("seen").as_slice(),
+        &[Changes::CONNECTION]
+    );
+    Ok(())
+}
