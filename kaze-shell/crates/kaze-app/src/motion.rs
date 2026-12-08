@@ -707,7 +707,7 @@ impl ShellMotion {
             handoff_closing: None,
             ws_prev: None,
             ws_active: 1,
-            ws_spring: SpringAnimation::new(1.0, spatial_k, spatial_c),
+            ws_spring: SpringAnimation::new(1.0, crit_k, crit_c),
             hover_active: false,
             hover_x: px_spring(0.0, glide_k, glide_c),
             hover_y: px_spring(0.0, glide_k, glide_c),
@@ -928,7 +928,7 @@ impl ShellMotion {
             let hk = 495.0 * scale_k;
             handoff.spring.set_params(hk, 2.0 * hk.sqrt());
         }
-        self.ws_spring.set_params(spatial_k, spatial_c);
+        self.ws_spring.set_params(crit_k, crit_c);
         self.cc_tab_index.set_params(spatial_k, spatial_c);
         self.settings_tab_y.set_params(spatial_k, spatial_c);
         self.hover_x.set_params(glide_k, glide_c);
@@ -1216,8 +1216,6 @@ impl ShellMotion {
         self.ws_active = active_id;
         self.ws_spring.snap(0.0);
         self.ws_spring.set_target(1.0);
-        self.ws_spring
-            .set_velocity(1.6 * self.speed.clamp(0.6, 2.0));
         self.last_tick = Instant::now();
     }
 
@@ -3361,9 +3359,16 @@ mod tests {
         assert!(motion.has_active_animations());
         assert_eq!(motion.bar_motion().prev_workspace, Some(1));
         let mut t = Instant::now();
+        let mut prev_p = 0.0_f32;
         for _ in 0..120 {
             t += std::time::Duration::from_millis(16);
             motion.tick(t);
+            let p = motion.bar_motion().workspace_progress;
+            assert!(
+                p >= prev_p - 0.0001 && p <= 1.0001,
+                "non-monotonic workspace_progress: {prev_p} -> {p}"
+            );
+            prev_p = p;
         }
         assert!(!motion.has_active_animations());
         assert_eq!(motion.bar_motion().prev_workspace, None);

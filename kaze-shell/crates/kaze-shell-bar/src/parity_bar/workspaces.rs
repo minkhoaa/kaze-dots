@@ -291,9 +291,18 @@ impl<'a> Layout<'a> {
                 base * inactive_ratio
             };
             let (len, cross_len) = if liquid_ws && mode != Mode::Minimal && mode != Mode::Dots {
-                let l = inactive_len + (active_len - inactive_len) * morph;
+                let inactive_px = inactive_len.round();
+                let extra_total = (active_len - inactive_len).round();
+                let curr_extra = (extra_total * ws_p).round();
+                let l = if active {
+                    inactive_px + curr_extra
+                } else if motion.prev_workspace == Some(id) {
+                    inactive_px + (extra_total - curr_extra)
+                } else {
+                    inactive_px
+                };
                 let c = if mode == Mode::FocusHint {
-                    dot_size + (indicator - dot_size) * morph
+                    (dot_size + (indicator - dot_size) * morph).round()
                 } else {
                     indicator
                 };
@@ -364,7 +373,7 @@ impl<'a> Layout<'a> {
             gap,
             indicator,
             icon_gap,
-            hover_color: boolean("change_color_on_hover", true),
+            hover_color: boolean("change_color_on_hover", hover_overlay),
             hover_overlay,
             radius,
             size: axes.xy(cursor, cross),
@@ -416,9 +425,9 @@ impl<'a> Layout<'a> {
                     )
                 } else if liquid_glide {
                     axes.rect(
-                        main + slot.start,
+                        main + slot.start.round(),
                         middle - slot.cross_len * 0.5,
-                        slot.len,
+                        slot.len.round(),
                         slot.cross_len,
                     )
                 } else {
@@ -441,34 +450,31 @@ impl<'a> Layout<'a> {
         }
         if liquid_glide {
             if let (Some(prev), Some(curr)) = (prev_slot, active_slot) {
-                let p = if self.motion.workspace_progress.is_finite() {
-                    self.motion.workspace_progress
+                let p_unit = if self.motion.workspace_progress.is_finite() {
+                    self.motion.workspace_progress.clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
-                let p_unit = p.clamp(0.0, 1.0);
-                let c0 = main + prev.start + prev.len * 0.5;
-                let c1 = main + curr.start + curr.len * 0.5;
-                let cx = c0 + (c1 - c0) * p;
-                let flight = (p_unit * std::f32::consts::PI).sin();
-                let dist = (c1 - c0).abs();
-                let target_len = curr.len.max(prev.len).max(self.indicator);
-                let stretch = (dist * 0.36).min(target_len * 0.85) * flight;
-                let pill_len = target_len + stretch;
-                let pill_cross = self.indicator * (1.0 - 0.14 * flight);
+                let c0 = main + prev.start.round() + prev.len * 0.5;
+                let c1 = main + curr.start.round() + curr.len * 0.5;
+                let cx = c0 + (c1 - c0) * p_unit;
+                let pill_len = (prev.len + (curr.len - prev.len) * p_unit)
+                    .max(self.indicator)
+                    .round();
+                let pill_cross = self.indicator;
                 let min_edge = main;
                 let max_edge = main + axes.main(self.size);
-                let lo = min_edge - 4.0;
-                let hi = max_edge - pill_len + 4.0;
+                let lo = min_edge;
+                let hi = max_edge - pill_len;
                 let left = if !cx.is_finite()
                     || !pill_len.is_finite()
                     || !lo.is_finite()
                     || !hi.is_finite()
                     || lo > hi
                 {
-                    (min_edge + max_edge - pill_len) * 0.5
+                    ((min_edge + max_edge - pill_len) * 0.5).round()
                 } else {
-                    (cx - pill_len * 0.5).clamp(lo, hi)
+                    (cx - pill_len * 0.5).clamp(lo, hi).round()
                 };
                 if left.is_finite() && pill_len.is_finite() && pill_cross.is_finite() {
                     let liquid_rect =
