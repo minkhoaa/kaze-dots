@@ -1,0 +1,922 @@
+#!/usr/bin/env lua
+
+local function get_uid_fast()
+    local p = io.popen("/usr/bin/id -u 2>/dev/null || id -u 2>/dev/null", "r")
+    if not p then return -1 end
+    local out = p:read("*l")
+    p:close()
+    return tonumber(out and out:match("%d+")) or -1
+end
+
+local CURRENT_UID = get_uid_fast()
+
+local function setup_path()
+    local paths = {}
+    local script = arg and arg[0] or ""
+    local q = "'" .. script:gsub("'", "'\\''") .. "'"
+    local p = io.popen("(/usr/bin/readlink -f -- " .. q .. " || readlink -f -- " .. q .. ") 2>/dev/null", "r")
+    local resolved = p and p:read("*l") or nil
+    if p then p:close() end
+    local base = (resolved or script):match("^(.*)/[^/]+$")
+    if base then
+        local repo_lua = base .. "/../lua"
+        local f = io.open(repo_lua .. "/kaze/fs.lua", "r")
+        if f then
+            f:close()
+            paths[#paths + 1] = repo_lua .. "/?.lua"
+            paths[#paths + 1] = repo_lua .. "/?/init.lua"
+        end
+    end
+    if CURRENT_UID ~= 0 then
+        local home = os.getenv("HOME") or ""
+        local xdg_data = os.getenv("XDG_DATA_HOME")
+        if not xdg_data or xdg_data == "" then
+            xdg_data = home .. "/.local/share"
+        end
+        paths[#paths + 1] = xdg_data .. "/kaze-dots/lua/?.lua"
+        paths[#paths + 1] = xdg_data .. "/kaze-dots/lua/?/init.lua"
+        paths[#paths + 1] = package.path
+    end
+    package.path = table.concat(paths, ";")
+    return resolved or script, base
+end
+
+local SELF_PATH, SELF_DIR = setup_path()
+
+local fs = require("kaze.fs")
+local json = require("kaze.json")
+local popups = require("kaze.popups")
+local tune = require("kaze.tune")
+local q = fs.shell_quote
+
+local function usage(out)
+    out:write([[Usage: kaze-tune [OPTIONS]
+
+Dynamic hardware- and network-aware kernel, TCP/BDP, VM, Wi-Fi, and block I/O tuner for kaze-dots.
+Zero polling, zero resident daemons, zero hardcoded machine parameters.
+
+Actions:
+  --status                   Show detected hardware/link metrics and planned tuning (default)
+  --dry-run                  Preview generated drop-in files without modifying the system
+  --apply                    Atomically write drop-ins and apply live kernel/network tuning
+  --rollback                 Remove Kaze tuning drop-ins and reload distro defaults
+  --menu                     Open quick action picker via kaze-shell dmenu
+
+Calibration Overrides:
+  --bandwidth-mbps N         Override detected link speed in Mbps (1..100000)
+  --rtt-ms N                 Override target RTT in ms for BDP calculation (1..2000)
+  --wifi-powersave MODE      Wi-Fi powersave policy: auto (default), off, or keep
+
+General:
+  --json                     Emit structured JSON report to stdout
+  --test-root DIR            Prefix target filesystem root (isolated testing, skips live sysctl)
+  -h, --help                 Show this help message
+]])
+end
+
+local opts = {
+    action = nil,
+    bandwidth_mbps = nil,
+    rtt_ms = nil,
+    wifi_powersave = "auto",
+    json_out = false,
+    test_root = nil,
+    commit_plan = nil,
+    commit_rollback = false,
+}
+
+local function set_action(name)
+    if opts.action and opts.action ~= name then
+        io.stderr:write("kaze-tune: conflicting action flags: --" .. opts.action .. " and --" .. name .. "\n")
+        os.exit(2)
+    end
+    opts.action = name
+end
+
+local i = 1
+while i <= #arg do
+    local a = arg[i]
+    if a == "-h" or a == "--help" then
+        usage(io.stdout)
+        os.exit(0)
+    elseif a == "--status" then
+        set_action("status")
+    elseif a == "--dry-run" then
+        set_action("dry-run")
+    elseif a == "--apply" then
+        set_action("apply")
+    elseif a == "--rollback" then
+        set_action("rollback")
+    elseif a == "--menu" then
+        set_action("menu")
+    elseif a == "--json" then
+        opts.json_out = true
+    elseif a == "--bandwidth-mbps" then
+        i = i + 1
+        local n = tonumber(arg[i])
+        if not n or n ~= n or n < 1 or n > 100000 then
+            io.stderr:write("kaze-tune: --bandwidth-mbps requires a number in 1..100000\n")
+            os.exit(2)
+        end
+        opts.bandwidth_mbps = n
+    elseif a == "--rtt-ms" then
+        i = i + 1
+        local n = tonumber(arg[i])
+        if not n or n ~= n or n < 1 or n > 2000 then
+            io.stderr:write("kaze-tune: --rtt-ms requires a number in 1..2000\n")
+            os.exit(2)
+        end
+        opts.rtt_ms = n
+    elseif a == "--wifi-powersave" then
+        i = i + 1
+        local m = arg[i]
+        if m ~= "auto" and m ~= "off" and m ~= "keep" then
+            io.stderr:write("kaze-tune: --wifi-powersave must be auto, off, or keep\n")
+            os.exit(2)
+        end
+        opts.wifi_powersave = m
+    elseif a == "--test-root" then
+        i = i + 1
+        local r = arg[i]
+        if not r or r == "" or r:sub(1, 1) ~= "/" or r:find("[%z\r\n]") or r:find("/%.%./") or r:match("/%.%.$") then
+            io.stderr:write("kaze-tune: --test-root requires a clean absolute directory path\n")
+            os.exit(2)
+        end
+        opts.test_root = r:gsub("/+$", "")
+        if opts.test_root == "" then
+            opts.test_root = nil
+        end
+    elseif a == "--commit-plan" then
+        i = i + 1
+        if not arg[i] or arg[i] == "" then
+            io.stderr:write("kaze-tune: --commit-plan requires a file path\n")
+            os.exit(2)
+        end
+        opts.commit_plan = arg[i]
+    elseif a == "--commit-rollback" then
+        opts.commit_rollback = true
+    else
+        io.stderr:write("kaze-tune: unknown option: " .. tostring(a) .. "\n")
+        usage(io.stderr)
+        os.exit(2)
+    end
+    i = i + 1
+end
+
+if CURRENT_UID == 0 and opts.test_root then
+    io.stderr:write("kaze-tune: --test-root is forbidden when running as root\n")
+    os.exit(2)
+end
+
+local function trim(s)
+    if type(s) ~= "string" then return nil end
+    return s:match("^%s*(.-)%s*$")
+end
+
+local function read_trimmed(path)
+    local raw = fs.read_file(path)
+    if not raw then return nil end
+    return trim(raw)
+end
+
+local function path_exists_any(path)
+    local ok = os.execute("[ -e " .. q(path) .. " ] || [ -L " .. q(path) .. " ]")
+    return ok == true or ok == 0
+end
+
+local function is_symlink(path)
+    local ok = os.execute("[ -L " .. q(path) .. " ]")
+    return ok == true or ok == 0
+end
+
+local function is_dir(path)
+    local ok = os.execute("[ -d " .. q(path) .. " ]")
+    return ok == true or ok == 0
+end
+
+local function prefixed(root_prefix, rel)
+    if root_prefix and root_prefix ~= "" then
+        return root_prefix .. rel
+    end
+    return rel
+end
+
+local function read_applied_state(root_prefix)
+    local sp = prefixed(root_prefix, tune.STATE_REL)
+    local raw = fs.read_file(sp)
+    if not raw or raw == "" then return nil end
+    local ok, tbl = pcall(json.decode, raw)
+    if ok and type(tbl) == "table" then
+        return tbl
+    end
+    return nil
+end
+
+local function parse_iw_tx_bitrate(iface)
+    if not fs.command_exists("iw") then return nil end
+    local out = fs.capture("iw dev " .. q(iface) .. " link 2>/dev/null")
+    if not out or out == "" then return nil end
+    local num, unit = out:match("tx bitrate:%s*([%d%.]+)%s*([GMk]?)Bit/s")
+    local n = tonumber(num)
+    if not n or n <= 0 then return nil end
+    if unit == "G" then return n * 1000 end
+    if unit == "k" then return n / 1000 end
+    return n
+end
+
+local function probe_default_ifaces()
+    local set = {}
+    if not fs.command_exists("ip") then return set end
+    for _, fam in ipairs({ "-4", "-6" }) do
+        local out = fs.capture("ip " .. fam .. " route show default 2>/dev/null") or ""
+        for line in out:gmatch("[^\r\n]+") do
+            local dev = line:match("%sdev%s+(%S+)")
+            if dev and dev ~= "" then
+                set[dev] = true
+            end
+        end
+    end
+    return set
+end
+
+local function probe_nics()
+    local default_ifaces = probe_default_ifaces()
+    local out = fs.capture("LC_ALL=C ls -1 /sys/class/net 2>/dev/null") or ""
+    local nics = {}
+    for name in out:gmatch("[^\r\n]+") do
+        if name ~= "lo" then
+            local base = "/sys/class/net/" .. name
+            local is_def = default_ifaces[name] == true
+            local has_dev = path_exists_any(base .. "/device")
+            if is_def or has_dev then
+                local oper = read_trimmed(base .. "/operstate") or "unknown"
+                local spd = tonumber(read_trimmed(base .. "/speed") or "")
+                if not spd or spd < 1 or spd > 100000 then
+                    spd = nil
+                end
+                local mtu = tonumber(read_trimmed(base .. "/mtu") or "")
+                local is_wl = is_dir(base .. "/wireless")
+                local tx_br = nil
+                if is_wl and not spd then
+                    tx_br = parse_iw_tx_bitrate(name)
+                end
+                nics[#nics + 1] = {
+                    name = name,
+                    operstate = oper,
+                    speed_mbps = spd,
+                    tx_bitrate_mbps = tx_br,
+                    mtu = mtu,
+                    is_wireless = is_wl,
+                    is_default_route = is_def,
+                }
+            end
+        end
+    end
+    return nics
+end
+
+local function probe_disks()
+    local out = fs.capture("LC_ALL=C ls -1 /sys/block 2>/dev/null") or ""
+    local disks = {}
+    for name in out:gmatch("[^\r\n]+") do
+        local is_physical = name:match("^nvme%d+n%d+$")
+            or name:match("^sd[a-z]+$")
+            or name:match("^vd[a-z]+$")
+            or name:match("^hd[a-z]+$")
+            or name:match("^mmcblk%d+$")
+        if is_physical then
+            local base = "/sys/block/" .. name .. "/queue"
+            local rot_raw = read_trimmed(base .. "/rotational")
+            local sched_raw = read_trimmed(base .. "/scheduler") or ""
+            local schedulers = {}
+            for tok in sched_raw:gmatch("%S+") do
+                local clean = tok:gsub("^%[", ""):gsub("%]$", "")
+                if clean ~= "" then
+                    schedulers[#schedulers + 1] = clean
+                end
+            end
+            local transport = "block"
+            if name:match("^nvme") then
+                transport = "nvme"
+            elseif name:match("^vd") then
+                transport = "virtio"
+            elseif name:match("^mmcblk") then
+                transport = "mmc"
+            end
+            disks[#disks + 1] = {
+                name = name,
+                rotational = rot_raw == "1",
+                transport = transport,
+                schedulers = schedulers,
+            }
+        end
+    end
+    return disks
+end
+
+local function probe_nm_wifi_override(root_prefix)
+    local main_conf = fs.read_file(prefixed(root_prefix, "/etc/NetworkManager/NetworkManager.conf"))
+    if main_conf and main_conf:find("wifi%.powersave%s*=") then
+        return true
+    end
+    local conf_dir = prefixed(root_prefix, "/etc/NetworkManager/conf.d")
+    if is_dir(conf_dir) then
+        local out = fs.capture("LC_ALL=C ls -1 -- " .. q(conf_dir) .. " 2>/dev/null") or ""
+        for fname in out:gmatch("[^\r\n]+") do
+            if fname ~= "90-kaze-wifi.conf" and fname:match("%.conf$") then
+                local body = fs.read_file(conf_dir .. "/" .. fname)
+                if body and body:find("wifi%.powersave%s*=") then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function probe_vendor_io_rules(root_prefix)
+    for _, rel_dir in ipairs({ "/usr/lib/udev/rules.d", "/etc/udev/rules.d" }) do
+        local dir = prefixed(root_prefix, rel_dir)
+        if is_dir(dir) then
+            local out = fs.capture("LC_ALL=C ls -1 -- " .. q(dir) .. " 2>/dev/null") or ""
+            for fname in out:gmatch("[^\r\n]+") do
+                if fname ~= "90-kaze-io.rules" and fname:lower():find("ioscheduler", 1, true) and fname:match("%.rules$") then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local FLOOR_SYSCTL_KEYS = {
+    "net.core.rmem_max",
+    "net.core.wmem_max",
+    "net.core.optmem_max",
+    "net.core.netdev_max_backlog",
+    "net.core.somaxconn",
+    "net.ipv4.tcp_rmem",
+    "net.ipv4.tcp_wmem",
+    "vm.swappiness",
+    "fs.inotify.max_user_watches",
+    "fs.inotify.max_user_instances",
+}
+
+local function probe_existing_sysctl(applied_state)
+    local existing = {}
+    if type(applied_state) == "table" and type(applied_state.baseline_sysctl) == "table" then
+        for k, v in pairs(applied_state.baseline_sysctl) do
+            existing[k] = v
+        end
+    end
+    local prev = (type(applied_state) == "table" and type(applied_state.sysctl) == "table")
+        and applied_state.sysctl or {}
+    for _, key in ipairs(FLOOR_SYSCTL_KEYS) do
+        local proc_path = "/proc/sys/" .. key:gsub("%.", "/")
+        local val = read_trimmed(proc_path)
+        if val and val ~= "" then
+            local normalized = val:gsub("%s+", " ")
+            local prev_val = type(prev[key]) == "string" and prev[key]:gsub("%s+", " ") or nil
+            if applied_state == nil or prev_val ~= normalized then
+                existing[key] = normalized
+            end
+        end
+    end
+    return existing
+end
+
+local function probe_system(root_prefix, applied_state)
+    local mem_total_bytes = nil
+    local meminfo = fs.read_file("/proc/meminfo")
+    if meminfo then
+        local kib = meminfo:match("MemTotal:%s*(%d+)%s*kB")
+        if kib then
+            mem_total_bytes = tonumber(kib) * 1024
+        end
+    end
+
+    local cpu_threads = tonumber(trim(fs.capture("nproc 2>/dev/null") or ""))
+    if not cpu_threads or cpu_threads < 1 then
+        local cpuinfo = fs.read_file("/proc/cpuinfo") or ""
+        local n = 0
+        for _ in cpuinfo:gmatch("\n?processor%s*:") do
+            n = n + 1
+        end
+        cpu_threads = n > 0 and n or 2
+    end
+
+    local cc_raw = read_trimmed("/proc/sys/net/ipv4/tcp_available_congestion_control") or ""
+    local available_cc = {}
+    for tok in cc_raw:gmatch("%S+") do
+        available_cc[#available_cc + 1] = tok
+    end
+
+    local bbr_is_module = false
+    if fs.command_exists("modinfo") then
+        local mod_file = trim(fs.capture("modinfo -F filename tcp_bbr 2>/dev/null") or "")
+        if mod_file and mod_file ~= "" and not mod_file:find("(builtin)", 1, true) then
+            bbr_is_module = true
+        end
+    end
+    local bbr_module_available = bbr_is_module
+
+    local swaps = fs.read_file("/proc/swaps") or ""
+    local has_zram = swaps:find("/dev/zram", 1, true) ~= nil
+
+    local nm_active = false
+    if root_prefix and root_prefix ~= "" then
+        nm_active = is_dir(prefixed(root_prefix, "/etc/NetworkManager"))
+    elseif fs.command_exists("systemctl") then
+        local ok = os.execute("systemctl is-active --quiet NetworkManager 2>/dev/null")
+        nm_active = (ok == true or ok == 0)
+    end
+
+    local existing_sysctl = {}
+    if not root_prefix or root_prefix == "" then
+        existing_sysctl = probe_existing_sysctl(applied_state)
+    end
+
+    return {
+        mem_total_bytes = mem_total_bytes,
+        cpu_threads = cpu_threads,
+        nics = probe_nics(),
+        available_cc = available_cc,
+        bbr_is_module = bbr_is_module,
+        bbr_module_available = bbr_module_available,
+        disks = probe_disks(),
+        has_zram = has_zram,
+        nm_active = nm_active,
+        has_nm_wifi_override = probe_nm_wifi_override(root_prefix),
+        has_vendor_io_rules = probe_vendor_io_rules(root_prefix),
+        existing_sysctl = existing_sysctl,
+    }
+end
+
+local function write_dropin_file(dest, content)
+    if is_symlink(dest) then
+        return false, "refusing to overwrite symlink: " .. dest
+    end
+    local ok, err = pcall(fs.write_atomic, dest, content)
+    if not ok then
+        return false, tostring(err)
+    end
+    os.execute("chmod 0644 -- " .. q(dest) .. " 2>/dev/null || true")
+    return true
+end
+
+local function remove_dropin_file(dest)
+    if not path_exists_any(dest) then
+        return true, false
+    end
+    if is_symlink(dest) then
+        return false, "refusing to remove symlink: " .. dest
+    end
+    local ok, err = os.remove(dest)
+    if not ok then
+        return false, tostring(err)
+    end
+    return true, true
+end
+
+local function validate_modules_text(text)
+    if type(text) ~= "string" or text == "" then
+        return false, "empty modules-load content"
+    end
+    if text:find("[%z\r]") then
+        return false, "control characters not allowed"
+    end
+    local count = 0
+    for line in text:gmatch("[^\n]+") do
+        if not line:match("^[A-Za-z0-9][A-Za-z0-9_%-]*$") then
+            return false, "invalid module line: " .. line
+        end
+        count = count + 1
+    end
+    if count == 0 then
+        return false, "no module entries"
+    end
+    return true
+end
+
+local function validate_nm_wifi_text(text)
+    if type(text) ~= "string" or text == "" then
+        return false, "empty NetworkManager wifi content"
+    end
+    if text:find("[%z\r]") then
+        return false, "control characters not allowed"
+    end
+    local seen_header = false
+    local seen_key = false
+    for line in text:gmatch("[^\n]+") do
+        if line == "[connection]" then
+            if seen_header then
+                return false, "duplicate [connection] section"
+            end
+            seen_header = true
+        elseif seen_header and line:match("^wifi%.powersave%s*=%s*[0-3]$") then
+            if seen_key then
+                return false, "duplicate wifi.powersave key"
+            end
+            seen_key = true
+        else
+            return false, "invalid NetworkManager wifi line: " .. line
+        end
+    end
+    if not seen_header or not seen_key then
+        return false, "incomplete NetworkManager wifi config"
+    end
+    return true
+end
+
+local function validate_udev_io_text(text)
+    if type(text) ~= "string" or text == "" then
+        return false, "empty udev rules content"
+    end
+    if text:find("[%z\r]") then
+        return false, "control characters not allowed"
+    end
+    local count = 0
+    for line in text:gmatch("[^\n]+") do
+        local ok_rot = line:match('^ACTION=="add|change", KERNEL=="[A-Za-z0-9_%[%]%-|]+", ATTR{queue/rotational}=="[01]", ATTR{queue/scheduler}="[a-z][a-z0-9%-]*"$')
+        local ok_plain = line:match('^ACTION=="add|change", KERNEL=="[A-Za-z0-9_%[%]%-|]+", ATTR{queue/scheduler}="[a-z][a-z0-9%-]*"$')
+        if not ok_rot and not ok_plain then
+            return false, "invalid udev rule line: " .. line
+        end
+        count = count + 1
+    end
+    if count == 0 then
+        return false, "no udev rule entries"
+    end
+    return true
+end
+
+local function commit_plan_local(plan, root_prefix)
+    local is_real_root = (root_prefix == nil or root_prefix == "")
+    local written = {}
+    local removed = {}
+    local wifi_changed = false
+    local udev_changed = false
+
+    for _, f in ipairs(plan.files or {}) do
+        if type(f) ~= "table" or type(f.rel_path) ~= "string" or type(f.content) ~= "string" then
+            return false, "malformed file entry in plan"
+        end
+        local dest = prefixed(root_prefix, f.rel_path)
+        if not tune.is_allowed_tune_path(dest, root_prefix) then
+            return false, "path outside allowlist: " .. tostring(dest)
+        end
+        if f.rel_path == tune.SYSCTL_REL then
+            local vok, verr = tune.validate_sysctl_text(f.content)
+            if not vok then
+                return false, "invalid sysctl payload: " .. tostring(verr)
+            end
+        elseif f.rel_path == tune.MODULES_REL then
+            local vok, verr = validate_modules_text(f.content)
+            if not vok then
+                return false, "invalid modules-load payload: " .. tostring(verr)
+            end
+        elseif f.rel_path == tune.NM_WIFI_REL then
+            local vok, verr = validate_nm_wifi_text(f.content)
+            if not vok then
+                return false, "invalid NetworkManager wifi payload: " .. tostring(verr)
+            end
+        elseif f.rel_path == tune.UDEV_IO_REL then
+            local vok, verr = validate_udev_io_text(f.content)
+            if not vok then
+                return false, "invalid udev rules payload: " .. tostring(verr)
+            end
+        else
+            return false, "unsupported drop-in target: " .. tostring(f.rel_path)
+        end
+    end
+
+    for _, rel in ipairs(plan.remove_files or {}) do
+        local dest = prefixed(root_prefix, rel)
+        if not tune.is_allowed_tune_path(dest, root_prefix) then
+            return false, "remove path outside allowlist: " .. tostring(dest)
+        end
+    end
+
+    local state_dest = prefixed(root_prefix, tune.STATE_REL)
+    if not tune.is_allowed_tune_path(state_dest, root_prefix) then
+        return false, "state path outside allowlist: " .. tostring(state_dest)
+    end
+
+    for _, f in ipairs(plan.files or {}) do
+        local dest = prefixed(root_prefix, f.rel_path)
+        local wok, werr = write_dropin_file(dest, f.content)
+        if not wok then
+            return false, werr
+        end
+        written[#written + 1] = dest
+        if f.rel_path == tune.NM_WIFI_REL then wifi_changed = true end
+        if f.rel_path == tune.UDEV_IO_REL then udev_changed = true end
+    end
+
+    for _, rel in ipairs(plan.remove_files or {}) do
+        local dest = prefixed(root_prefix, rel)
+        local rok, did_remove = remove_dropin_file(dest)
+        if not rok then
+            return false, did_remove
+        end
+        if did_remove then
+            removed[#removed + 1] = dest
+            if rel == tune.NM_WIFI_REL then wifi_changed = true end
+            if rel == tune.UDEV_IO_REL then udev_changed = true end
+        end
+    end
+
+    local state_obj = {
+        version = 1,
+        applied_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        files = written,
+        sysctl = plan.sysctl,
+        baseline_sysctl = plan.baseline_sysctl,
+        summary = plan.summary,
+    }
+    local sok, serr = write_dropin_file(state_dest, json.encode(state_obj) .. "\n")
+    if not sok then
+        return false, serr
+    end
+
+    local warnings = {}
+    if is_real_root then
+        if plan.summary and plan.summary.load_tcp_bbr_module and fs.command_exists("modprobe") then
+            os.execute("modprobe tcp_bbr >/dev/null 2>&1 || true")
+        end
+        if fs.command_exists("sysctl") then
+            local ok, why, code = os.execute("sysctl -e -p " .. q(tune.SYSCTL_REL) .. " >/dev/null 2>&1")
+            local rc = fs.exit_status(ok, why, code)
+            if rc ~= 0 then
+                warnings[#warnings + 1] = "sysctl -e -p exited with status " .. tostring(rc)
+            end
+        end
+        if wifi_changed and fs.command_exists("nmcli") then
+            os.execute("nmcli general reload conf >/dev/null 2>&1 || true")
+        end
+        if udev_changed and fs.command_exists("udevadm") then
+            os.execute("udevadm control --reload-rules >/dev/null 2>&1 || true")
+            os.execute("udevadm trigger --subsystem-match=block --action=change >/dev/null 2>&1 || true")
+        end
+    end
+
+    return true, {
+        written = written,
+        removed = removed,
+        state_file = state_dest,
+        warnings = warnings,
+    }
+end
+
+local function commit_rollback_local(root_prefix)
+    local is_real_root = (root_prefix == nil or root_prefix == "")
+    local removed = {}
+    local wifi_removed = false
+    local udev_removed = false
+
+    for _, rel in ipairs(tune.MANAGED_FILES) do
+        local dest = prefixed(root_prefix, rel)
+        if not tune.is_allowed_tune_path(dest, root_prefix) then
+            return false, "rollback path outside allowlist: " .. tostring(dest)
+        end
+        local rok, did_remove = remove_dropin_file(dest)
+        if not rok then
+            return false, did_remove
+        end
+        if did_remove then
+            removed[#removed + 1] = dest
+            if rel == tune.NM_WIFI_REL then wifi_removed = true end
+            if rel == tune.UDEV_IO_REL then udev_removed = true end
+        end
+    end
+
+    local state_dest = prefixed(root_prefix, tune.STATE_REL)
+    if tune.is_allowed_tune_path(state_dest, root_prefix) then
+        local rok, did_remove = remove_dropin_file(state_dest)
+        if not rok then
+            return false, did_remove
+        end
+        if did_remove then
+            removed[#removed + 1] = state_dest
+        end
+    end
+
+    if is_real_root then
+        if fs.command_exists("sysctl") then
+            os.execute("sysctl --system >/dev/null 2>&1 || true")
+        end
+        if wifi_removed and fs.command_exists("nmcli") then
+            os.execute("nmcli general reload conf >/dev/null 2>&1 || true")
+        end
+        if udev_removed and fs.command_exists("udevadm") then
+            os.execute("udevadm control --reload-rules >/dev/null 2>&1 || true")
+            os.execute("udevadm trigger --subsystem-match=block --action=change >/dev/null 2>&1 || true")
+        end
+    end
+
+    return true, {
+        removed = removed,
+    }
+end
+
+if opts.commit_plan then
+    if not opts.test_root and CURRENT_UID ~= 0 then
+        io.stderr:write("kaze-tune: --commit-plan requires root privileges\n")
+        os.exit(1)
+    end
+    local ok_pf = os.execute("test -f " .. q(opts.commit_plan) .. " && test ! -L " .. q(opts.commit_plan))
+    if not (ok_pf == true or ok_pf == 0) then
+        io.stderr:write("kaze-tune: plan file missing or symlink: " .. tostring(opts.commit_plan) .. "\n")
+        os.exit(1)
+    end
+    if CURRENT_UID == 0 then
+        local owner_s = fs.capture("LC_ALL=C stat -c '%u' -- " .. q(opts.commit_plan) .. " 2>/dev/null")
+        local owner = tonumber(owner_s and owner_s:match("%d+"))
+        local sudo_uid = tonumber(os.getenv("SUDO_UID") or "")
+        if owner ~= 0 and (not sudo_uid or owner ~= sudo_uid) then
+            io.stderr:write("kaze-tune: refused plan file not owned by invoking user or root\n")
+            os.exit(1)
+        end
+    end
+    local raw = fs.read_file(opts.commit_plan)
+    if not raw then
+        io.stderr:write("kaze-tune: failed to read plan file: " .. tostring(opts.commit_plan) .. "\n")
+        os.exit(1)
+    end
+    local ok_j, plan = pcall(json.decode, raw)
+    if not ok_j or type(plan) ~= "table" then
+        io.stderr:write("kaze-tune: invalid plan JSON\n")
+        os.exit(1)
+    end
+    local ok_c, res_or_err = commit_plan_local(plan, opts.test_root)
+    if not ok_c then
+        io.stderr:write("kaze-tune: " .. tostring(res_or_err) .. "\n")
+        os.exit(1)
+    end
+    for _, w in ipairs(res_or_err.warnings or {}) do
+        io.stderr:write("kaze-tune: warning: " .. w .. "\n")
+    end
+    os.exit(0)
+end
+
+if opts.commit_rollback then
+    if not opts.test_root and CURRENT_UID ~= 0 then
+        io.stderr:write("kaze-tune: --commit-rollback requires root privileges\n")
+        os.exit(1)
+    end
+    local ok_r, res_or_err = commit_rollback_local(opts.test_root)
+    if not ok_r then
+        io.stderr:write("kaze-tune: " .. tostring(res_or_err) .. "\n")
+        os.exit(1)
+    end
+    os.exit(0)
+end
+
+local action = opts.action or "status"
+
+if action == "menu" then
+    local choices = {
+        { label = "Apply Kaze dynamic tuning", flag = "--apply" },
+        { label = "Preview tuning plan (dry-run)", flag = "--dry-run" },
+        { label = "Show current tuning status", flag = "--status" },
+        { label = "Rollback Kaze tuning", flag = "--rollback" },
+    }
+    local labels = {}
+    local by_label = {}
+    for _, c in ipairs(choices) do
+        labels[#labels + 1] = c.label
+        by_label[c.label] = c.flag
+    end
+    local picked = popups.run_dmenu(labels, { prompt = "Kaze Tune > " })
+    if not picked or picked == "" or not by_label[picked] then
+        os.exit(0)
+    end
+    local flag = by_label[picked]
+    local foot_bin = SELF_DIR and fs.file_exists(SELF_DIR .. "/kaze-footclient")
+        and (SELF_DIR .. "/kaze-footclient") or "kaze-footclient"
+    local shell_cmd = q(SELF_PATH) .. " " .. flag .. "; printf '\\nPress Enter to close...'; read -r _"
+    popups.exec_detached(q(foot_bin) .. " -a kaze-tune -T " .. q("Kaze System Tune") .. " /bin/sh -c " .. q(shell_cmd))
+    os.exit(0)
+end
+
+if action == "rollback" then
+    if opts.test_root or CURRENT_UID == 0 then
+        local ok_r, res_or_err = commit_rollback_local(opts.test_root)
+        if not ok_r then
+            io.stderr:write("kaze-tune: rollback failed: " .. tostring(res_or_err) .. "\n")
+            os.exit(1)
+        end
+        if opts.json_out then
+            io.stdout:write(json.encode({ ok = true, action = "rollback", removed = res_or_err.removed }) .. "\n")
+        else
+            if #res_or_err.removed == 0 then
+                io.stdout:write("kaze-tune: nothing to roll back\n")
+            else
+                for _, p in ipairs(res_or_err.removed) do
+                    io.stdout:write("Removed: " .. p .. "\n")
+                end
+            end
+        end
+        os.exit(0)
+    end
+
+    if not fs.command_exists("sudo") then
+        io.stderr:write("kaze-tune: root privileges or sudo required for --rollback\n")
+        os.exit(1)
+    end
+    local ok, why, code = os.execute("sudo -- " .. q(SELF_PATH) .. " --commit-rollback")
+    local rc = fs.exit_status(ok, why, code)
+    if rc ~= 0 then
+        io.stderr:write("kaze-tune: privileged rollback failed\n")
+        os.exit(rc)
+    end
+    if opts.json_out then
+        io.stdout:write(json.encode({ ok = true, action = "rollback" }) .. "\n")
+    else
+        io.stdout:write("kaze-tune: rolled back cleanly\n")
+    end
+    os.exit(0)
+end
+
+local applied_state = read_applied_state(opts.test_root)
+local snapshot = probe_system(opts.test_root, applied_state)
+local plan = tune.plan(snapshot, {
+    bandwidth_mbps = opts.bandwidth_mbps,
+    rtt_ms = opts.rtt_ms,
+    wifi_powersave = opts.wifi_powersave,
+})
+
+if action == "status" or action == "dry-run" then
+    if opts.json_out then
+        io.stdout:write(json.encode({
+            action = action,
+            applied = applied_state ~= nil,
+            applied_at = applied_state and applied_state.applied_at or nil,
+            snapshot = snapshot,
+            plan = plan,
+        }) .. "\n")
+    else
+        io.stdout:write(tune.format_status(snapshot, plan, applied_state))
+        if action == "dry-run" then
+            for _, f in ipairs(plan.files) do
+                io.stdout:write("\n--- " .. prefixed(opts.test_root, f.rel_path) .. " ---\n")
+                io.stdout:write(f.content)
+            end
+        end
+    end
+    os.exit(0)
+end
+
+if action == "apply" then
+    if opts.test_root or CURRENT_UID == 0 then
+        local ok_c, res_or_err = commit_plan_local(plan, opts.test_root)
+        if not ok_c then
+            io.stderr:write("kaze-tune: apply failed: " .. tostring(res_or_err) .. "\n")
+            os.exit(1)
+        end
+        for _, w in ipairs(res_or_err.warnings or {}) do
+            io.stderr:write("kaze-tune: warning: " .. w .. "\n")
+        end
+        if opts.json_out then
+            io.stdout:write(json.encode({
+                ok = true,
+                action = "apply",
+                written = res_or_err.written,
+                removed = res_or_err.removed,
+                warnings = res_or_err.warnings,
+                summary = plan.summary,
+            }) .. "\n")
+        else
+            io.stdout:write(tune.format_status(snapshot, plan, { applied_at = "just now" }))
+            for _, p in ipairs(res_or_err.written) do
+                io.stdout:write("Applied: " .. p .. "\n")
+            end
+        end
+        os.exit(0)
+    end
+
+    if not fs.command_exists("sudo") then
+        io.stderr:write("kaze-tune: root privileges or sudo required for --apply\n")
+        os.exit(1)
+    end
+    local rdir = fs.private_runtime_dir()
+    local tmp_path = rdir and (rdir .. "/tune-plan-" .. tostring(os.time()) .. ".json") or os.tmpname()
+    local ok_w, err_w = pcall(fs.write_atomic, tmp_path, json.encode(plan) .. "\n")
+    if not ok_w then
+        io.stderr:write("kaze-tune: failed to stage plan: " .. tostring(err_w) .. "\n")
+        os.exit(1)
+    end
+    local ok, why, code = os.execute("sudo -- " .. q(SELF_PATH) .. " --commit-plan " .. q(tmp_path))
+    os.remove(tmp_path)
+    local rc = fs.exit_status(ok, why, code)
+    if rc ~= 0 then
+        io.stderr:write("kaze-tune: privileged apply failed\n")
+        os.exit(rc)
+    end
+    if opts.json_out then
+        io.stdout:write(json.encode({ ok = true, action = "apply", summary = plan.summary }) .. "\n")
+    else
+        io.stdout:write(tune.format_status(snapshot, plan, { applied_at = "just now" }))
+    end
+    os.exit(0)
+end

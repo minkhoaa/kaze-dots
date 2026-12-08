@@ -460,7 +460,7 @@ draw_screen_profile() {
         tui_box_row "${#hc}" "$fmt" "$bg"
         tui_clip "Hyprland 0.57 + kaze-shell (Rust) + Foot + Zsh" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_ACTIVE_BORDER}${bg}${G_BAR}     ${C_FG}${bg}${REPLY}${C_RESET}" "$bg"
-        tui_clip "Budget: <=25 MiB idle PSS, 2 resident daemons" "$desc_max"
+        tui_clip "Budget: <=65 MiB cold PSS, 0 polling, 0 early portals" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_ACTIVE_BORDER}${bg}${G_BAR}     ${C_MUTED}${bg}${REPLY}${C_RESET}" "$bg"
     else
         local h_plain="  ${G_DOT_OFF} Minimal    ${min_count} + ${aur_count} AUR"
@@ -468,7 +468,7 @@ draw_screen_profile() {
         tui_box_row "${#REPLY}" "${C_FG}${REPLY}${C_RESET}"
         tui_clip "Hyprland 0.57 + kaze-shell (Rust) + Foot + Zsh" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_MUTED}      ${REPLY}${C_RESET}"
-        tui_clip "Budget: <=25 MiB idle PSS, 2 resident daemons" "$desc_max"
+        tui_clip "Budget: <=65 MiB cold PSS, 0 polling, 0 early portals" "$desc_max"
         tui_box_row "$(( 6 + ${#REPLY} ))" "${C_MUTED}      ${REPLY}${C_RESET}"
     fi
 
@@ -532,34 +532,69 @@ draw_style_card() {
 }
 
 STYLE_IDS=(
-    "island"
-    "zentui"
-    "swiss"
-    "ghost"
+    "omarchy-rail"
+    "swiss-grid"
+    "corner-hud"
+    "ghost-zero"
+    "dynamic-island"
+    "hardware-notch"
+    "glass-studio"
+    "floating-rail"
+    "tui-hacker"
+    "retro-90s"
+    "cinema-frame"
 )
 STYLE_TITLES=(
-    "Dynamic Island"
-    "Zentui / Left Rail"
+    "Omarchy / Brutalist"
     "Swiss Grid"
+    "Corner HUD"
     "Ghost / Zero-Bar"
+    "Dynamic Island"
+    "Hardware Notch"
+    "Glass Studio"
+    "Floating Rail"
+    "TUI / Hacker Frame"
+    "Retro 90s / Pixel OS"
+    "Cinema Frame"
 )
 STYLE_GROUPS=(
-    "Layout"
-    "Layout"
-    "Layout"
-    "Layout"
+    "Angular"
+    "Angular"
+    "Angular"
+    "Angular"
+    "Dynamic"
+    "Dynamic"
+    "Dynamic"
+    "Dynamic"
+    "Retro"
+    "Retro"
+    "Retro"
 )
 STYLE_TAGS=(
+    ""
+    ""
+    ""
+    ""
     "[Default]"
+    ""
+    ""
+    ""
     ""
     ""
     ""
 )
 STYLE_DESCS=(
-    "Centered pill expanding on media, record & share (12px rounding)"
-    "Left 42px Material 3 rail, rounded shell chrome, sharp windows"
-    "Warm paper-light 30px text strip, 1px borders"
-    "0px edge-to-edge workspace; hold Super or edge to peek bar"
+    "Flush left 42px industrial rail, 0px corners, 2px borders"
+    "Warm paper light grid, 1px lines, text-only top bar"
+    "Two corner clusters with empty center horizon"
+    "0px edge-to-edge windows; hold Super or edge to peek bar"
+    "Centered black pill expanding on media, record & share"
+    "Flush top center hardware notch with concave corners"
+    "28px frosted top bar + auto-hiding bottom dock"
+    "Top window/clock pill + left workspace/app rail"
+    "Monospace [ bracketed ] clusters & phosphor CRT palette"
+    "Win95/BeOS bottom taskbar, Start button & 2-tone bevels"
+    "Wide 28px gallery margins + slim 22px bottom subtitle"
 )
 STYLE_SCROLL=0
 
@@ -571,7 +606,7 @@ style_index_of() {
             return 0
         fi
     done
-    echo "0"
+    echo "4"
 }
 
 draw_screen_style() {
@@ -619,7 +654,7 @@ draw_screen_style() {
     fi
 
     tui_box_bottom
-    tui_render_footer "Up/Down Move   1-4 Jump   Enter Next   Esc Back   p Packages"
+    tui_render_footer "Up/Down Move   1-9,0 Jump   Enter Next   Esc Back   p Packages"
     frame_flush "$FRAME_LINES"
 }
 
@@ -667,7 +702,7 @@ OPT_KEYS=()
 OPT_SCROLL=0
 
 build_options_list() {
-    OPT_KEYS=(pkg noconfirm syssetup zsh dm aur)
+    OPT_KEYS=(pkg noconfirm syssetup zsh dm aur tune)
     if [[ "$GPU_MODE" == "hybrid-laptop" && "$HAS_USER_LUA" == false ]]; then
         OPT_KEYS+=(hybrid_gpu)
     fi
@@ -806,6 +841,11 @@ draw_screen_options() {
                 esac
                 draw_opt_cycle_row "$i" "AUR Helper:" "$aur_label" "$aur_col"
                 ;;
+            tune)
+                local tune_mark=" "
+                [[ "${KAZE_TUNE:-false}" == "true" ]] && tune_mark="$G_CHECK"
+                draw_opt_row "$i" "$tune_mark" "Dynamic system & high-speed network tuning (kaze-tune)" "" "true"
+                ;;
             hybrid_gpu)
                 local hgpu_mark=" "
                 [[ "$AUTO_HYBRID_GPU" == true ]] && hgpu_mark="$G_CHECK"
@@ -862,7 +902,7 @@ draw_screen_review() {
     local prof_extra=""
     (( ${#ADDON_PACKAGES[@]} > 0 )) && prof_extra=" + ${#ADDON_PACKAGES[@]} add-on"
     tui_box_kv 14 "Profile" "${PROFILE} (${#PACKAGES[@]} official${prof_extra} + ${#AUR_PACKAGES[@]} AUR)" "$prof_col"
-    tui_box_kv 14 "Layout preset" "${STYLE} (switch anytime via kaze-style / Super+Shift+I)" "$C_CYAN"
+    tui_box_kv 14 "Visual style" "${STYLE} (switch anytime via kaze-style / Super+Shift+I)" "$C_CYAN"
 
     local pkg_desc="sudo pacman -Syu --needed"
     [[ "$PACMAN_NOCONFIRM" == true ]] && pkg_desc+=" --noconfirm"
@@ -876,7 +916,23 @@ draw_screen_review() {
 
     local sys_desc="Skipped"
     [[ "$SYSTEM_SETUP" == "true" ]] && sys_desc="Enable NM (if unused), BT, PipeWire, video, fc-cache"
+    if (( TERM_ROWS <= 25 )) && [[ "${KAZE_TUNE:-false}" == "true" ]]; then
+        if [[ "$SYSTEM_SETUP" == "true" ]]; then
+            sys_desc+=", kaze-tune"
+        else
+            sys_desc="kaze-tune (dynamic net/VM)"
+        fi
+    fi
     tui_box_kv 14 "System setup" "$sys_desc" "$C_FG"
+    if (( TERM_ROWS > 25 )); then
+        local tune_desc="Disabled (--no-tune)"
+        local tune_col="$C_MUTED"
+        if [[ "${KAZE_TUNE:-false}" == "true" ]]; then
+            tune_desc="Dynamic BDP/TCP, VM & I/O tuning (kaze-tune)"
+            tune_col="$C_CYAN"
+        fi
+        tui_box_kv 14 "Kaze tune" "$tune_desc" "$tune_col"
+    fi
 
     local dm_desc="None (TTY1 auto-start via ~/.zprofile)"
     case "$DM_CHOICE" in
@@ -1189,8 +1245,12 @@ run_tui_wizard() {
                         STYLE="${STYLE_IDS[$s_idx]}"
                         STYLE_EXPLICIT=true
                         ;;
-                    1|2|3|4)
+                    1|2|3|4|5|6|7|8|9)
                         STYLE="${STYLE_IDS[$(( key - 1 ))]}"
+                        STYLE_EXPLICIT=true
+                        ;;
+                    0)
+                        STYLE="${STYLE_IDS[9]}"
                         STYLE_EXPLICIT=true
                         ;;
                     ENTER|RIGHT|TAB)
@@ -1299,6 +1359,7 @@ run_tui_wizard() {
                                     else
                                         SKIP_PACKAGES=false
                                         [[ "$SYSTEM_SETUP_EXPLICIT" == false ]] && SYSTEM_SETUP="true"
+                                        [[ "$KAZE_TUNE_EXPLICIT" == false && "$SYSTEM_SETUP" == "true" ]] && KAZE_TUNE="true"
                                         [[ "$SET_ZSH_EXPLICIT" == false ]] && SET_ZSH="true"
                                         [[ "$DM_EXPLICIT" == false ]] && DM_CHOICE="kaze"
                                         [[ "$AUR_EXPLICIT" == false ]] && AUR_HELPER="yay-bin"
@@ -1306,6 +1367,7 @@ run_tui_wizard() {
                                 else
                                     SKIP_PACKAGES=true
                                     [[ "$SYSTEM_SETUP_EXPLICIT" == false ]] && SYSTEM_SETUP="false"
+                                    [[ "$KAZE_TUNE_EXPLICIT" == false ]] && KAZE_TUNE="false"
                                     [[ "$SET_ZSH_EXPLICIT" == false ]] && SET_ZSH="false"
                                     [[ "$DM_EXPLICIT" == false ]] && DM_CHOICE="none"
                                     [[ "$AUR_EXPLICIT" == false ]] && AUR_HELPER="none"
@@ -1361,6 +1423,14 @@ run_tui_wizard() {
                                         yay-bin)  AUR_HELPER="paru-bin" ;;
                                         paru-bin) AUR_HELPER="none" ;;
                                     esac
+                                fi
+                                ;;
+                            tune)
+                                KAZE_TUNE_EXPLICIT=true
+                                if [[ "${KAZE_TUNE:-false}" == "true" ]]; then
+                                    KAZE_TUNE="false"
+                                else
+                                    KAZE_TUNE="true"
                                 fi
                                 ;;
                             hybrid_gpu)

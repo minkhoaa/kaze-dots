@@ -1,6 +1,3 @@
--- Pure-Lua Elm/TEA 5-screen Omarchy ANSI TUI for kaze-mirror.
--- Uses 16-color ANSI only (zero hardcoded RGB/256), UTF-8 exact column width,
--- synchronized frame flush (\033[?2026h), and clean cooked-TTY handoff for sudo.
 
 local mirror = require("kaze.mirror")
 
@@ -91,7 +88,6 @@ function M.initial_state(snapshot)
         rollback_tx = snapshot.rollback_tx,
         status_msg = snapshot.status_msg or "",
         status_kind = snapshot.status_kind or "info", -- info | ok | warn | err
-        -- Progress state
         scan_mode = nil,
         progress = {
             pct = 0,
@@ -100,7 +96,6 @@ function M.initial_state(snapshot)
             leaders = {},
             elapsed = 0,
         },
-        -- Results state
         results = {
             tabs = {},
             active_tab = 1,
@@ -111,14 +106,12 @@ function M.initial_state(snapshot)
             bench_pre = nil,
             auto_applied = false,
         },
-        -- Confirm state
         confirm = {
             is_rollback = false,
             items = {},
             error_msg = nil,
             return_screen = "results",
         },
-        -- Rollback picker state
         rollback_selected = 1,
     }
 end
@@ -272,7 +265,6 @@ function M.reduce(state, event)
     end
 
     if etype == "commit_failed" then
-        -- Keep confirm/results intact so user never loses benchmark results on typo/cancel!
         state.confirm.error_msg = event.err or "Commit failed or cancelled."
         return state, nil
     end
@@ -363,7 +355,6 @@ function M.reduce(state, event)
                 end
             end
         elseif key == "f" then
-            -- Instant in-memory re-rank without re-probing the network!
             state.force = not state.force
             state.results.auto_applied = false
             state.results.auto_done = false
@@ -454,7 +445,6 @@ local function make_palette(no_color)
             cyan = "", blue = "", green = "", yellow = "", red = "",
         }
     end
-    -- Strict 16-color ANSI palette only (adapts automatically to Foot/kaze-shell Dark & Light themes)
     return {
         rst = "\27[0m",
         bold = "\27[1m",
@@ -501,7 +491,6 @@ function M.render(state, dims, opts)
         end
     end
 
-    -- Header
     local step_map = { dashboard = 1, progress = 2, results = 3, confirm = 4, rollback = 4 }
     local active_step = step_map[state.screen] or 1
     rule(G.tl, G.tr)
@@ -547,7 +536,6 @@ function M.render(state, dims, opts)
     end
     rule(G.ml, G.mr)
 
-    -- Screen body
     if state.screen == "dashboard" then
         local st_line = string.format("ParallelDownloads: %d  %s  Groups: %d  %s  Backups: %d  %s  Force: %s",
             state.parallel_downloads or 5, G.bul, #(state.groups or {}), G.bul,
@@ -631,7 +619,6 @@ function M.render(state, dims, opts)
         local active_idx = state.results.active_tab or 1
         local tab = tabs[active_idx]
 
-        -- Tab header bar
         local tab_parts = {}
         for i, t in ipairs(tabs) do
             local lbl
@@ -688,7 +675,6 @@ function M.render(state, dims, opts)
             end
             row("")
 
-            -- Responsive 3-breakpoint table
             local ranked = (rr and rr.ranked) or {}
             local max_m = 1.0
             for _, item in ipairs(ranked) do
@@ -828,7 +814,6 @@ function M.render(state, dims, opts)
     return flushed, raw_frame
 end
 
--- Interactive TTY runner (used by `bin/kaze-mirror --tui`).
 function M.run_interactive(hooks)
     local function non_empty_env(name)
         local v = os.getenv(name)
@@ -861,8 +846,6 @@ function M.run_interactive(hooks)
 
     local function close_key_reader()
         if key_pid then
-            -- Default SIGTERM kills bash immediately even while blocked in `read -rsn1`,
-            -- preventing pclose()/waitpid() from deadlocking until the next keypress.
             os.execute("kill -TERM " .. tostring(key_pid) .. " 2>/dev/null || true")
             key_pid = nil
         end
@@ -874,8 +857,6 @@ function M.run_interactive(hooks)
 
     local function open_key_reader()
         close_key_reader()
-        -- Persistent bash byte-packetizer: blocks on read -rsn1 (0% idle CPU, 0 per-key forks),
-        -- disambiguates CSI/SS3 arrow keys from bare Esc with 30ms timeout, emits hex line to Lua.
         local reader_cmd = [[exec bash -c '
 printf "PID %s\n" "$$"
 while IFS= read -rsn1 ch </dev/tty; do
@@ -989,7 +970,6 @@ done
                     tty_enter()
                 end
                 if not ok_auth then
-                    -- Never abort the benchmark if user skips/cancels sudo: run the full flow in dry-run mode!
                     can_auto_commit = false
                     sudo_skipped = true
                 end
@@ -1079,7 +1059,6 @@ done
         while true do
             local k = read_key()
             if k == "IGNORE" then
-                -- ignore unrecognized escape sequence
             else
                 local _, eff = M.reduce(state, { type = "key", key = k })
                 draw(true)

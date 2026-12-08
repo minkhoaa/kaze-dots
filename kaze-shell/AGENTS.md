@@ -4,39 +4,24 @@
 
 - Inherit [workspace lints](Cargo.toml), including `deny(clippy::unwrap_used)`.
   Return errors at config and protocol boundaries; a failed reload must leave the active config intact.
-- Enforce a one-way crate DAG: `kaze-ext-*` -> `kaze-ui` (`default-features = false`) -> `kaze-core`.
-  Only `kaze-cli`, `kaze-lock` and `kaze-greeter` enable `kaze-ui/backend`.
-  Extensions return `SurfaceSpec`, dirty flags and actions; the daemon executes actions and `kaze-ui` owns Wayland objects.
-- Drive Wayland, IPC, compositor streams, timers, shared filesystem watcher and system-service channels from the single [`calloop` loop](crates/kaze-cli/src/daemon.rs).
-  Never poll; on stream EOF, clear native state, fall back to Wayland protocols and reconnect with backoff.
-- Keep [compositor integration](crates/kaze-wm/src/lib.rs) behind `CompositorBackend` and typed `WmAction`s; keep compositor-specific commands out of extensions.
-- Keep the [IPC listener](crates/kaze-ipc/src/lib.rs) non-blocking and frames size-limited; defer responders when waiting for user input.
-- Render in software into `wl_shm` only; never link GTK, Qt, EGL or wgpu.
-  Build chrome with display-free [KDS primitives](crates/kaze-ui/src/primitives.rs), [design tokens](crates/kaze-core/src/design.rs) and embedded Material Symbols (no icon fonts, emoji or network fetches).
-  Keep built-in labels plain ASCII English in [`en.tsv`](crates/kaze-core/locales/en.tsv).
-- Keep one `SlotPool` per managed surface in [`backend.rs`](crates/kaze-ui/src/backend.rs); keep layout and hit-testing logical and buffers/damage in physical pixels.
-  Drive animations with frame callbacks and stop requesting frames at rest.
-- On close, hide or output removal, stop the frame clock, clear input references, drop surface and `SlotPool` (reclaiming memfds), release lazy rich-text state when unused, and trim scratch/glibc pages.
-  Never attach wallpaper, Island, dock or corner surfaces to `kaze-share`.
-- Before launching [`lock-worker`](crates/kaze-lock/src/lib.rs), release shell keyboard layers on the compositor and run it in its own transient systemd scope so daemon restarts cannot reap an active `ext_session_lock_v1` lock.
-- Persist GUI and CLI config edits only through the [validated overlay transaction](crates/kaze-core/src/config/settings.rs); never write `config.toml`.
-  Serialize template application and hooks off the UI loop.
-- Run [Luau plugins](crates/kaze-plugin-rt/src/lib.rs) in one demand-started worker with bounded channels and explicit capability grants; faults or disable must release all timers, requests and views without disrupting the daemon.
-- Keep `greeter` isolated to greetd and public [`greeter-sync`](crates/kaze-greeter/src/sync.rs) bundles; never read private session state or run sync with elevated privileges.
+- Core workspace layout: `kaze-core` -> `kaze-render` -> `kaze-ui` -> `kaze-shell-{bar,panels,session,wayland}` -> `kaze-app`.
+  Binaries produced: `kaze-shell` (daemon + CLI + IPC client), `kaze-dmenu`, `kaze-pam-helper`.
+- Render `PaintScene` directly to GPU via dynamically loaded EGL + OpenGL ES (`wl_egl_window`) when enabled, keeping software `wl_shm` rendering (`tiny-skia` and `cosmic-text`) as the mandatory fallback; never link GTK, Qt or wgpu.
+- Keep the idle event loop in [shell_gui/wayland_loop.rs](crates/kaze-app/src/shell_gui/wayland_loop.rs) (with modular `shell_gui/` submodules: [mod.rs](crates/kaze-app/src/shell_gui/mod.rs), [bar_dock.rs](crates/kaze-app/src/shell_gui/bar_dock.rs), [bar_dock_input.rs](crates/kaze-app/src/shell_gui/bar_dock_input.rs), [capture.rs](crates/kaze-app/src/shell_gui/capture.rs), [capture_overlays.rs](crates/kaze-app/src/shell_gui/capture_overlays.rs), [hubs.rs](crates/kaze-app/src/shell_gui/hubs.rs), [panel_escape.rs](crates/kaze-app/src/shell_gui/panel_escape.rs), [system_helpers.rs](crates/kaze-app/src/shell_gui/system_helpers.rs), [timer_notifications.rs](crates/kaze-app/src/shell_gui/timer_notifications.rs), and [tray_menu_input.rs](crates/kaze-app/src/shell_gui/tray_menu_input.rs)) strictly event-driven; route all panel dismissals through unified `close_active_panel_with_cleanup` in [panel_escape.rs](crates/kaze-app/src/shell_gui/panel_escape.rs) so in-flight D-Bus prompts, session countdowns, overlays, and file dialogs never linger.
+  Run async D-Bus services on the single shared `current_thread` Tokio runtime (`kaze-async`) and shared Session/System `zbus` connections in [live_runtime.rs](crates/kaze-app/src/live_runtime.rs) so idle thread count stays `<= 7`.
+  Drive animations in [motion.rs](crates/kaze-app/src/motion.rs) with Material 3 Expressive curves and `wl_surface::frame` callbacks only while active; stop requesting frames immediately at rest so idle CPU and context switches stay near zero.
+- Use `KAZE_SHELL_ASSET_DIR` (falling back to `~/.local/share/kaze-shell` and `/usr/share/kaze-shell`) for bundled templates, translations, and icons. Built-in templates live-theme `hyprland`, `foot`, `gtk3`, `gtk4`, `btop`, `zathura`, `imv`, and optional `firefox` (`firefox-theme` / `firefox-native-host`).
+- Support both native `kaze-shell msg ...` commands (including `layout-next`/`layout-set`/`layout-status`/`bar-peek` persisted in `$XDG_STATE_HOME/kaze/layout-state.toml`, `timer`, `island-activity`/`island-clear` + opt-in `island.absorb_osd`, `clipboard-pause`, `vm-status`, `panel-toggle vm`, `/p`/`/pan` (complete 16-panel `PanelCatalog::BUILTIN`)/`/clip`/`/k`/`/theme`/`/ssh`/`/kill`/`/svc`/`/vm` launcher providers + expanded `=` dev utils) and `kaze-dots` CLI compatibility aliases (`kaze-shell daemon`, `kaze-shell capture [--help]`, `kaze-shell doctor [--offline] [--json]`, `kaze-dmenu [--prompt TEXT] [--timeout SECS]`, `launcher-toggle`, `cc-toggle`, `overview-toggle`, `keybinds-toggle`, `calendar-toggle`, `theme-hub-toggle`, `vm-hub-toggle`, `wallpaper-toggle`, `lock`, `dnd-*`, `reload`, `switcher-open`) via [cli_dispatch.rs](crates/kaze-app/src/cli_dispatch.rs).
+- Keep multi-monitor bar `workspaces` `only_monitor` scoping synced per output, bound IPC/event streams (`kaze-ipc` 4 MiB response cap, exact `MAX_COMMAND_BYTES`, symlink/UID-safe runtime dir fallback; 256 KiB compositor/session event-stream caps), harden native `greeter` (bounded greetd auth rounds/timeouts, volatile secret scrub, exact minute-boundary wakeups), and keep theme `HookRunner` panic-safe with `30s` process-group timeouts and null stdin.
+- Keep the interactive capture pipeline (`ScreenshotRegionOverlay` direct `ANNOTATE`/`PIN`/`OCR`/`QR` + 1px/10px keyboard nudge/resize, 2-tier Annotation Studio, and transient `kaze-pin` toolbar/OCR/atomic PNG save) non-blocking on background worker threads, enforce `KAZE_HOOK_DEPTH < 3` recursion guard and `6s` process-group timeout reaping for `[hooks]` (`on_dnd_change`, `on_layout_change`, etc.), keep `kaze-pin` and `kaze-submap` strictly transient on demand, and keep opt-in reference Luau plugins (`plugin_api = 60`) in `examples/plugins/` validated by `kaze-scripting` `plugin_lint`.
 
 ## Headless checks
 
-Run from `kaze-shell/` with the [pinned toolchain](rust-toolchain.toml) and committed [lockfile](Cargo.lock) (`--frozen`; never regenerate `Cargo.lock` to make lint pass):
+Run from `kaze-shell/` with the [pinned toolchain](rust-toolchain.toml) and committed [lockfile](Cargo.lock) (`--frozen` in CI, `--offline` locally):
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --frozen -- -D warnings
 cargo test --workspace --frozen
-cargo test -p kaze-ui --no-default-features --frozen
-```
-
-For warm renderer timing (not Wayland presentation or VM idle budgets), run:
-
-```sh
-cargo test --release -p kaze-cli --test render_budget --frozen -- --ignored --nocapture
+cargo test -p kaze-ui --frozen
 ```

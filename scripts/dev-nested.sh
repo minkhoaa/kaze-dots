@@ -19,7 +19,7 @@ kaze-shell blur, springs, and interactions can be tested without touching the
 live host desktop session.
 
 With --watch, monitors .rs files under kaze-shell/crates/ using inotifywait
-(300ms debounce), runs debug builds (cargo build -p kaze-cli --frozen), and
+(300ms debounce), runs debug builds (cargo build -p kaze-app --bin kaze-shell --frozen), and
 restarts kaze-shell inside the running nested Hyprland window on green builds.
 EOF
 }
@@ -98,6 +98,11 @@ if [ "$WATCH" = true ] && ! command -v inotifywait >/dev/null 2>&1; then
     exit 1
 fi
 
+if [ -n "$PRESET" ] && ! command -v lua >/dev/null 2>&1; then
+    echo "dev-nested.sh: --preset requires 'lua'" >&2
+    exit 1
+fi
+
 if [ "$NO_BUILD" = true ]; then
     if [ -x "$REPO_DIR/kaze-shell/target/debug/kaze-shell" ]; then
         KAZE_BIN="$REPO_DIR/kaze-shell/target/debug/kaze-shell"
@@ -108,7 +113,7 @@ if [ "$NO_BUILD" = true ]; then
         exit 1
     fi
 else
-    (cd "$REPO_DIR/kaze-shell" && cargo build -p kaze-cli --frozen)
+    (cd "$REPO_DIR/kaze-shell" && cargo build -p kaze-app --bin kaze-shell --frozen)
     KAZE_BIN="$REPO_DIR/kaze-shell/target/debug/kaze-shell"
 fi
 
@@ -191,19 +196,25 @@ NESTED_RT="$RT_BASE/r"
 cp -- "$REPO_DIR/config/kaze-shell/config.toml" "$DEV_DIR/config/kaze-shell/config.toml"
 ln -s -- "$REPO_DIR/config/kaze-shell/palettes" "$DEV_DIR/config/kaze-shell/palettes"
 
+if [ -n "$PRESET" ]; then
+    PATH="$(dirname -- "$KAZE_BIN"):$PATH" \
+    XDG_CONFIG_HOME="$DEV_DIR/config" \
+    XDG_STATE_HOME="$DEV_DIR/state" \
+    XDG_DATA_HOME="$DEV_DIR/data" \
+    KAZE_DOTS_DIR="$REPO_DIR" \
+    KAZE_STYLE_QUIET=1 \
+    "$REPO_DIR/bin/kaze-style" --no-reload "$PRESET" >/dev/null
+fi
+
 WALL_PATH="$REPO_DIR/assets/wallpapers/05-kanagawa.jpg"
 WALL_DIR="$REPO_DIR/assets/wallpapers"
-awk -v preset="$PRESET" -v mode="$MODE" -v wpath="$WALL_PATH" -v wdir="$WALL_DIR" '
+awk -v mode="$MODE" -v wpath="$WALL_PATH" -v wdir="$WALL_DIR" '
     /^\[/ { section = $0 }
-    section == "[layout]" && preset != "" && /^[[:space:]]*preset[[:space:]]*=/ {
-        printf "preset = \"%s\"\n", preset
-        next
-    }
     section == "[theme]" && mode != "" && /^[[:space:]]*mode[[:space:]]*=/ {
         printf "mode = \"%s\"\n", mode
         next
     }
-    section == "[wallpaper]" && wpath != "" && /^[[:space:]]*path[[:space:]]*=/ {
+    (section == "[wallpaper]" || section == "[wallpaper.default]") && wpath != "" && /^[[:space:]]*path[[:space:]]*=/ {
         printf "path = \"%s\"\n", wpath
         next
     }
@@ -449,7 +460,7 @@ if [ "$KAZE_NESTED_WATCH" = true ]; then
         rel_path="${changed_file#"$KAZE_NESTED_REPO/"}"
         echo "[watch] change detected ($rel_path); building debug kaze-shell..."
         t0="$(date +%s%3N)"
-        if (cd "$KAZE_NESTED_REPO/kaze-shell" && cargo build -p kaze-cli --frozen); then
+        if (cd "$KAZE_NESTED_REPO/kaze-shell" && cargo build -p kaze-app --bin kaze-shell --frozen); then
             kill -0 "$HYPR_PID" 2>/dev/null || break
             stop_pid "$SHELL_PID"
             SHELL_PID=""
@@ -478,7 +489,7 @@ elif [ "$KAZE_NESTED_HEADLESS" = true ]; then
     grim -o HEADLESS-1 "$KAZE_NESTED_SHOT_DIR/nested_idle.png"
     "$KAZE_NESTED_BIN" msg cc-open home >/dev/null 2>&1 || true
     for _ in $(seq 1 30); do
-        if hyprctl layers 2>/dev/null | grep -q "namespace: kaze-cc"; then
+        if hyprctl layers 2>/dev/null | grep -q "namespace: kaze-panel"; then
             break
         fi
         sleep 0.1
@@ -486,10 +497,16 @@ elif [ "$KAZE_NESTED_HEADLESS" = true ]; then
     wait_settled
     grim -o HEADLESS-1 "$KAZE_NESTED_SHOT_DIR/nested_cc.png"
     "$KAZE_NESTED_BIN" msg cc-close >/dev/null 2>&1 || true
+    for _ in $(seq 1 30); do
+        if ! hyprctl layers 2>/dev/null | grep -q "namespace: kaze-panel"; then
+            break
+        fi
+        sleep 0.1
+    done
     wait_settled
     "$KAZE_NESTED_BIN" msg launcher-open >/dev/null 2>&1 || true
     for _ in $(seq 1 30); do
-        if hyprctl layers 2>/dev/null | grep -q "namespace: kaze-launcher"; then
+        if hyprctl layers 2>/dev/null | grep -q "namespace: kaze-panel"; then
             break
         fi
         sleep 0.1

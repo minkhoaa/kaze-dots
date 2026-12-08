@@ -8,8 +8,12 @@ if not (":" .. cur_path .. ":"):find(":" .. local_bin .. ":", 1, true) then
     hl.env("PATH", local_bin .. ":" .. cur_path)
 end
 
--- Kaze owns the systemd target and exports only its Wayland activation variables.
-hl.env("HYPRLAND_NO_SD_VARS", "1")
+local uwsm_active = (os.getenv("UWSM_FINALIZE_VARNAMES") or "") ~= ""
+    or (os.getenv("UWSM_ID") or "") ~= ""
+
+if not uwsm_active then
+    hl.env("HYPRLAND_NO_SD_VARS", "1")
+end
 hl.env("XDG_CURRENT_DESKTOP", "Hyprland")
 hl.env("XDG_SESSION_TYPE", "wayland")
 hl.env("XDG_SESSION_DESKTOP", "Hyprland")
@@ -29,10 +33,18 @@ if ctype ~= os.getenv("LC_CTYPE") then hl.env("LC_CTYPE", ctype) end
 
 hl.env("XCURSOR_THEME", cfg.cursor_theme)
 hl.env("XCURSOR_SIZE", tostring(cfg.cursor_size))
+hl.env("HYPRCURSOR_THEME", cfg.cursor_theme)
+hl.env("HYPRCURSOR_SIZE", tostring(cfg.cursor_size))
 hl.env("TERMINAL", cfg.terminal)
+local config_home = os.getenv("XDG_CONFIG_HOME")
+if not config_home or config_home == "" then
+    config_home = home .. "/.config"
+end
+hl.env("imv_config", config_home .. "/imv/kaze-theme")
 
 if cfg.fcitx5 == true or (cfg.fcitx5 ~= false and cfg.profile == "full") then
     hl.env("XMODIFIERS", "@im=fcitx")
+    hl.env("QT_IM_MODULES", "wayland;fcitx")
 end
 
 if type(cfg.drm_devices) == "string" and cfg.drm_devices ~= "" then

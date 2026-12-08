@@ -1,4 +1,3 @@
--- Pure-Lua monitor, workspace, and presentation planner for `kaze-display` (0 I/O).
 local M = {}
 
 local json = require("kaze.json")
@@ -145,7 +144,6 @@ function M.pick_roles(monitors, include_virtual)
         end
     end
     if include_virtual then
-        -- Explicit sharing may use a nested or headless display, but never kaze-share as its source.
         for _, m in ipairs(virtuals) do
             if m.name ~= "kaze-share" then
                 physical[#physical + 1] = m
@@ -351,7 +349,6 @@ function M.can_present_in_place(monitors, output)
     return #monitors == 1 and output ~= nil and not output.disabled
 end
 
--- Returns { eval_cmds = { "hl.monitor({ ... })", ... }, needs_reload = bool, summary = "...", target_ext = ... } or nil, err
 function M.plan(mode, monitors, opts)
     if type(monitors) ~= "table" or #monitors == 0 then
         return nil, "no monitors detected"
@@ -473,7 +470,6 @@ function M.plan(mode, monitors, opts)
                 scale = scale_num(primary),
             })
         else
-            -- Preserve existing multi-monitor coordinates (e.g. Extend Left / Above where HDMI is at 0x0 and eDP is offset).
             for _, m in ipairs(enabled_phys) do
                 cmds[#cmds + 1] = format_hl_monitor({
                     output = m.name,
@@ -632,8 +628,6 @@ function M.plan(mode, monitors, opts)
     return nil, "unknown display mode: " .. tostring(mode)
 end
 
--- Builds a safe revert plan from the pre-switch monitor snapshot before entering External Only.
--- Always re-enables the internal panel and preserves kaze-share when present.
 function M.plan_external_revert(prev_monitors, prev_state, opts)
     if type(prev_monitors) ~= "table" or #prev_monitors == 0 then
         return nil, "no previous monitors snapshot"
@@ -662,7 +656,6 @@ function M.plan_external_revert(prev_monitors, prev_state, opts)
         revert_mode = prev_state.mode
     end
 
-    -- Clear mirror_of from snapshot copies because External Only already exited any mirror state.
     local clean_mons = {}
     for _, m in ipairs(prev_monitors) do
         local copy = {}
@@ -691,7 +684,6 @@ function M.plan_external_revert(prev_monitors, prev_state, opts)
     }
 end
 
--- Safety rules
 
 function M.should_ignore_hotplug(mon_name, ctx)
     ctx = type(ctx) == "table" and ctx or {}
@@ -818,6 +810,92 @@ function M.plan_disconnect_recovery(removed_name, monitors, state)
         restore_bar = restore_bar,
         restore_dnd = restore_dnd,
         ext_affected = ext_affected,
+    }
+end
+
+function M.edid_signature(monitors)
+    local keys = {}
+    for _, m in ipairs(monitors or {}) do
+        if type(m) == "table" and not M.is_virtual_monitor(m.name, m) then
+            local desc = type(m.description) == "string" and m.description:gsub("^%s+", ""):gsub("%s+$", "") or ""
+            if desc ~= "" then
+                keys[#keys + 1] = "desc:" .. desc
+            elseif type(m.name) == "string" and m.name ~= "" then
+                keys[#keys + 1] = "name:" .. m.name
+            end
+        end
+    end
+    table.sort(keys)
+    return table.concat(keys, "|")
+end
+
+function M.plan_lid_closed(monitors, workspaces)
+    local internal, externals = M.pick_roles(monitors, false)
+    if not internal or not is_internal_name(internal.name) then
+        return { action = "noop", eval_cmds = {}, move_workspaces = {} }
+    end
+    local active_ext = nil
+    for _, ext in ipairs(externals or {}) do
+        if not ext.disabled then
+            active_ext = ext
+            break
+        end
+    end
+    if not active_ext then
+        return {
+            action = "lock_only",
+            internal_name = internal.name,
+            eval_cmds = {},
+            move_workspaces = {},
+        }
+    end
+    local move_workspaces = {}
+    for _, ws in ipairs(workspaces or {}) do
+        if type(ws) == "table" and ws.monitor == internal.name and ws.id ~= nil then
+            move_workspaces[#move_workspaces + 1] = {
+                workspace = ws.id,
+                target_monitor = active_ext.name,
+            }
+        end
+    end
+    return {
+        action = "clamshell",
+        internal_name = internal.name,
+        target_ext = active_ext.name,
+        move_workspaces = move_workspaces,
+        eval_cmds = {
+            format_hl_monitor({
+                output = internal.name,
+                disabled = true,
+            }),
+        },
+    }
+end
+
+function M.plan_lid_opened(monitors, saved_profile)
+    local internal = M.pick_roles(monitors, false)
+    if not internal or not is_internal_name(internal.name) then
+        return { action = "noop", eval_cmds = {} }
+    end
+    if type(saved_profile) == "table" and type(saved_profile.mode) == "string" and saved_profile.mode ~= "" then
+        return {
+            action = "restore_profile",
+            internal_name = internal.name,
+            mode = saved_profile.mode,
+            eval_cmds = {},
+        }
+    end
+    return {
+        action = "enable_internal",
+        internal_name = internal.name,
+        eval_cmds = {
+            format_hl_monitor({
+                output = internal.name,
+                mode = preserve_mode(internal),
+                position = "auto",
+                scale = scale_num(internal),
+            }),
+        },
     }
 end
 

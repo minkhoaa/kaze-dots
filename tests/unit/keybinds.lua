@@ -86,19 +86,19 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
             end
         end
         assert_eq(by_chord["SUPER + A"].cmd, "kaze-shell msg cc-toggle")
-        assert_eq(by_chord["SUPER + N"].cmd, "kaze-shell msg cc-toggle")
+        assert_eq(by_chord["SUPER + N"].cmd, "kaze-shell msg panel-toggle notifications")
         assert_eq(by_chord["SUPER + I"].cmd, "kaze-shell msg cc-toggle")
         assert_eq(by_chord["SUPER + ALT + L"].cmd, "kaze-shell msg layout-next")
         assert_eq(by_chord["SUPER + ALT + I"].cmd, "kaze-shell msg island-toggle")
         assert_eq(by_chord["SUPER + SHIFT + T"].cmd, "kaze-shell msg theme-mode-toggle")
         assert_eq(by_chord["SUPER + V"].cmd, "kaze-shell msg clipboard-toggle")
         assert_eq(by_chord["SUPER + SHIFT + W"].cmd, "kaze-shell msg launcher-open /wall")
-        assert_eq(by_chord["SUPER + ALT + T"].cmd, "kaze-shell msg settings-open appearance")
+        assert_eq(by_chord["SUPER + ALT + T"].cmd, "kaze-style --hub")
         assert_eq(by_chord["CTRL + ALT + Delete"].cmd, "kaze-shell msg session-menu-toggle")
         assert_eq(by_chord["CTRL + ALT + C"].cmd, "kaze-shell msg notify-clear")
         assert_eq(by_chord["SUPER + SHIFT + N"].cmd, "kaze-shell msg dnd-toggle")
         assert_eq(by_chord["SUPER + SHIFT + D"].cmd, "kaze-shell msg nightlight-toggle")
-        assert_contains(by_chord["SUPER + TAB"].cmd, "kaze-shell dmenu")
+        assert_eq(by_chord["SUPER + TAB"].cmd, "kaze-shell msg panel-toggle overview")
         assert_eq(by_chord["ALT + TAB"].cmd, "kaze-shell msg switcher-open --hold next")
         assert_eq(by_chord["SHIFT + ALT + TAB"].cmd, "kaze-shell msg switcher-open --hold prev")
         assert_eq(by_chord["SUPER + SHIFT + E"].cmd, "kaze-shell msg canvas-edit-toggle")
@@ -116,7 +116,9 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
         assert_eq(by_chord["SUPER + SHIFT + I"].cmd, "kaze-style --menu")
         assert_eq(by_chord["SUPER + O"].cmd, "kaze-project")
         assert_eq(by_chord["SUPER + SHIFT + O"].cmd, "kaze-project --split")
-        assert_eq(by_chord["SUPER + slash"].cmd, "kaze-keys")
+        assert_eq(by_chord["SUPER + ALT + V"].cmd, "kaze-shell msg panel-toggle vm")
+        assert_eq(by_chord["SUPER + SHIFT + V"].cmd, "kaze-vm --menu")
+        assert_eq(by_chord["SUPER + slash"].cmd, "kaze-shell msg panel-toggle keybinds")
         assert_eq(by_chord["SUPER + ALT + P"].cmd, "kaze-display toggle-window-share")
         assert_eq(by_chord["CTRL + SUPER + P"].cmd, "kaze-display toggle-control")
         assert_eq(by_chord["SUPER + SHIFT + Z"].kind, "focus_mode", "Focus / Game Mode keybind registered")
@@ -184,7 +186,7 @@ printf '%s\n' "$@" > "$HOME/kshell-args"
         end)
         assert_eq(#seen_core.configs, 1)
         assert_eq(seen_core.configs[1].input.accel_profile, "flat")
-        assert_eq(#seen_core.gestures, 1)
+        assert_eq(#seen_core.gestures, 2)
 
         local binds, by_chord, exec_calls, dispatches, submaps, ws_windows, hl_configs = {}, {}, {}, {}, {}, {}, {}
         with_mock_hl({ cfg = cfg }, function()
@@ -296,26 +298,28 @@ printf '%s\n' "$@" > "$HOME/kshell-args"
         -- Ghost Super-hold peek + precedence (DEFAULTS < profile < user.lua)
         local tmp_k = make_tmp_dir()
         local ok_k, err_k = pcall(function()
+            local style_lua = tmp_k .. "/kaze-style.lua"
             local prof_file = tmp_k .. "/profile"
             local user_lua = tmp_k .. "/user.lua"
+            fs.write_atomic(style_lua, "return { gaps_in = 8, gaps_out = 12, rounding = 12, ghost_super_peek = true }\n")
             fs.write_atomic(prof_file, "full\n")
             fs.write_atomic(user_lua, [[
 return {
     gaps_in = 0,
     gaps_out = 0,
     rounding = 4,
-    ghost_super_peek = true,
     shadow = { enabled = true, range = 20, render_power = 3, color = "rgba(00000038)" },
 }
 ]])
             local merged = hypr_user.load({
+                style_path = style_lua,
                 user_path = user_lua,
                 profile_path = prof_file,
             })
             assert_eq(merged.profile, "full", "profile file overrides default profile")
-            assert_eq(merged.gaps_out, 0, "user.lua overrides DEFAULTS")
-            assert_eq(merged.ghost_super_peek, true, "user.lua enables ghost_super_peek")
-            assert_eq(merged.rounding, 4, "user.lua sets rounding")
+            assert_eq(merged.gaps_out, 0, "user.lua overrides kaze-style.lua")
+            assert_eq(merged.ghost_super_peek, true, "kaze-style.lua enables ghost_super_peek")
+            assert_eq(merged.rounding, 4, "user.lua overrides kaze-style.lua rounding")
             local vis_m = hypr_user.visual_config(merged)
             assert_eq(vis_m.decoration.shadow.enabled, true)
             assert_eq(vis_m.decoration.shadow.range, 20)
@@ -349,20 +353,18 @@ return {
                 assert_true(g_by_chord["SUPER_L"].opts.transparent and g_by_chord["SUPER_L"].opts.non_consuming)
                 assert_true(g_by_chord["SUPER + SUPER_L"].opts.release and g_by_chord["SUPER + SUPER_L"].opts.ignore_mods)
 
-                -- Quick tap opens launcher and hides peeked Ghost bar
                 g_by_chord["SUPER_L"].dispatcher()
-                assert_eq(g_execs[#g_execs], "kaze-shell msg bar-peek on >/dev/null 2>&1 || true")
+                assert_eq(g_execs[#g_execs], "kaze-shell msg bar-auto-hide-set off default >/dev/null 2>&1 || true")
                 g_by_chord["SUPER + SUPER_L"].dispatcher()
-                assert_eq(g_execs[#g_execs - 1], "kaze-shell msg bar-peek off >/dev/null 2>&1 || true")
+                assert_eq(g_execs[#g_execs - 1], "kaze-shell msg bar-auto-hide-set on default >/dev/null 2>&1 || true")
                 assert_eq(g_execs[#g_execs], "kaze-shell msg launcher-toggle")
 
-                -- Hold >= 0.30s only hides Ghost peek without toggling launcher
                 local before_hold = #g_execs
                 g_by_chord["SUPER_L"].dispatcher()
                 os.execute("sleep 0.30")
                 g_by_chord["SUPER + SUPER_L"].dispatcher()
                 assert_eq(#g_execs, before_hold + 2, "hold must not toggle launcher")
-                assert_eq(g_execs[#g_execs], "kaze-shell msg bar-peek off >/dev/null 2>&1 || true")
+                assert_eq(g_execs[#g_execs], "kaze-shell msg bar-auto-hide-set on default >/dev/null 2>&1 || true")
             end)
         end)
         rm_rf(tmp_k)

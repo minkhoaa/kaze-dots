@@ -1,0 +1,365 @@
+use super::*;
+
+impl ShellGuiState {
+    pub(super) fn cleanup_closed_panel_state(&mut self) {
+        if self.dmenu_active {
+            self.dmenu_finished = Some(None);
+        }
+        if let Some(cookie) = self.polkit_cookie.take() {
+            self.pending_media_net
+                .push(LiveMediaNetCommand::CancelPolkit { cookie });
+        }
+        self.polkit_authenticating = false;
+        self.polkit.set_password("");
+        if let Some(prompt) = self.cc_network_prompt.take() {
+            if !prompt.id.is_empty() {
+                self.pending_media_net
+                    .push(LiveMediaNetCommand::RespondNetworkSecret {
+                        id: prompt.id,
+                        username: String::new(),
+                        password: None,
+                    });
+            }
+        }
+        if let Some(pair) = self.cc_bluetooth_pairing.take() {
+            self.pending_media_net
+                .push(LiveMediaNetCommand::RespondBluetoothPairing {
+                    id: pair.id,
+                    accepted: false,
+                    response: String::new(),
+                });
+        }
+        self.cc_reply_state = None;
+        self.cc_audio_menu = None;
+        self.cc_keyboard_focused_hit = None;
+        self.session_countdown = None;
+        self.session_pending_entry = None;
+        self.session_menu.cancel_confirmation();
+        self.session_keyboard_selected = false;
+        self.annotation_overlay = None;
+        self.annotation_preview = None;
+        self.annotation_preview_dirty = false;
+        self.switcher_suppress_ctrl_release = false;
+        self.setup_file_dialog_open = false;
+        self.avatar_file_dialog = None;
+    }
+
+    pub(super) fn close_active_panel_with_cleanup(&mut self) {
+        self.cleanup_closed_panel_state();
+        self.panel_manager.close();
+        self.dirty = true;
+        self.mark_panel_dirty();
+    }
+
+    pub(super) fn try_handle_panel_escape(&mut self) -> bool {
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "settings"
+        ) {
+            if self.settings_menu_open {
+                self.settings_menu_open = false;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.settings_text_input.is_some() {
+                self.settings_text_input = None;
+                self.settings_focus = None;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.settings_subview != 0 {
+                self.settings_subview = 0;
+                self.settings_target_widget = None;
+                self.settings_text_input = None;
+                self.settings_scroll = 0.0;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if !self.settings.query().is_empty() {
+                self.settings_search_input = TextInput::new("");
+                self.settings_preedit.clear();
+                self.settings.set_query("");
+                self.settings_scroll = 0.0;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self
+                .settings_focus
+                .as_deref()
+                .is_some_and(|f| f.starts_with("setting:") || f == "search")
+            {
+                self.settings_focus = None;
+                self.mark_panel_dirty();
+                return true;
+            }
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "color-picker"
+        ) && self.color_picker_state.focused_field.is_some()
+        {
+            self.color_picker_state.focused_field = None;
+            self.mark_panel_dirty();
+            return true;
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "session"
+        ) && (self.session_countdown.is_some()
+            || self.session_menu.confirming()
+            || self.session_menu.pending_confirm.is_some())
+        {
+            self.session_countdown = None;
+            self.session_pending_entry = None;
+            self.session_menu.cancel_confirmation();
+            self.mark_panel_dirty();
+            return true;
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "polkit"
+        ) {
+            if let Some(cookie) = self.polkit_cookie.take() {
+                self.pending_media_net
+                    .push(LiveMediaNetCommand::CancelPolkit { cookie });
+            }
+            self.polkit_authenticating = false;
+            self.polkit.set_password("");
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::ControlCenter) | Some(PanelId::Notifications)
+        ) {
+            if self.cc_reply_state.take().is_some() {
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if let Some(prompt) = self.cc_network_prompt.take() {
+                if !prompt.id.is_empty() {
+                    self.pending_media_net
+                        .push(LiveMediaNetCommand::RespondNetworkSecret {
+                            id: prompt.id,
+                            username: String::new(),
+                            password: None,
+                        });
+                }
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if let Some(pair) = self.cc_bluetooth_pairing.take() {
+                self.pending_media_net
+                    .push(LiveMediaNetCommand::RespondBluetoothPairing {
+                        id: pair.id,
+                        accepted: false,
+                        response: String::new(),
+                    });
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.cc_audio_menu.take().is_some() {
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.cc_keyboard_focused_hit.take().is_some() {
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "avatar-picker"
+        ) {
+            self.avatar_file_dialog = None;
+            self.panel_manager.open(PanelId::ControlCenter);
+            self.mark_panel_dirty();
+            return true;
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "annotate"
+        ) {
+            if let Some(overlay) = self.annotation_overlay.as_mut() {
+                if overlay.has_active_gesture() {
+                    overlay.cancel_gesture();
+                    self.annotation_preview_dirty = true;
+                    self.dirty = true;
+                    self.mark_panel_dirty();
+                    return true;
+                }
+            }
+            self.annotation_overlay = None;
+            self.annotation_preview = None;
+            self.annotation_preview_dirty = false;
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "keybinds"
+        ) {
+            if !self.keybinds_input.value().is_empty() {
+                self.keybinds_input.set_value("");
+                self.keybinds_input.set_preedit("");
+                self.keybinds_scroll = 0.0;
+                self.keybinds_status.clear();
+                self.sync_keybinds_selection();
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.keybinds_group.is_some() {
+                self.keybinds_group = None;
+                self.keybinds_scroll = 0.0;
+                self.keybinds_status.clear();
+                self.sync_keybinds_selection();
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+        }
+        if matches!(self.panel_manager.active(), Some(PanelId::Clipboard)) {
+            if self.clipboard_confirm_clear || self.clipboard_confirm_delete.is_some() {
+                self.clipboard_confirm_clear = false;
+                self.clipboard_confirm_delete = None;
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if !self.clipboard_query.is_empty() {
+                self.clipboard_query.clear();
+                self.clipboard_preedit.clear();
+                self.clipboard_editor.reset();
+                self.clipboard_cursor = 0;
+                self.clipboard_scroll = 0.0;
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.clipboard_filter != extras::ClipboardFilter::All {
+                self.clipboard_filter = extras::ClipboardFilter::All;
+                self.clipboard_scroll = 0.0;
+                self.clipboard_preview_scroll = 0.0;
+                if let Some(&first) = self.clipboard_indices().first() {
+                    self.clipboard.selected = first;
+                }
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "wallpaper"
+        ) {
+            if self.wallpaper_monitor_menu_open
+                || self.wallpaper_palette_menu_open
+                || self.wallpaper_color_picker_open
+            {
+                self.wallpaper_monitor_menu_open = false;
+                self.wallpaper_palette_menu_open = false;
+                self.wallpaper_color_picker_open = false;
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if !self.wallpaper_panel.query.is_empty() || !self.wallpaper_panel.preedit.is_empty() {
+                self.wallpaper_panel.query.clear();
+                self.wallpaper_panel.preedit.clear();
+                self.wallpaper_panel.selected = 0;
+                self.wallpaper_panel.scroll_offset = 0;
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.wallpaper_favorites_only {
+                self.wallpaper_favorites_only = false;
+                self.wallpaper_panel.selected = 0;
+                self.wallpaper_panel.scroll_offset = 0;
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.wallpaper_subdir.is_some() {
+                let _ = self.parity_wallpaper_action("navigate-up");
+                self.wallpaper_panel.selected = 0;
+                self.wallpaper_panel.scroll_offset = 0;
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+        }
+        if matches!(self.panel_manager.active(), Some(PanelId::Overview))
+            && (!self.overview_capture.query().is_empty()
+                || !self.overview_capture.preedit.is_empty())
+        {
+            self.overview_capture.reset();
+            self.overview.selected = 0;
+            self.dirty = true;
+            self.mark_panel_dirty();
+            return true;
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "theme-hub"
+        ) && !self.theme_hub_input.value().is_empty()
+        {
+            self.theme_hub_input.set_value("");
+            self.theme_hub_input.set_preedit("");
+            self.theme_hub_scroll = 0.0;
+            self.theme_hub_selected = (self.theme_hub_filtered_count() > 0).then_some(0);
+            self.dirty = true;
+            self.mark_panel_dirty();
+            return true;
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "vm"
+        ) {
+            if self.vm_hub_armed_snap_delete.take().is_some() {
+                self.vm_hub_status.clear();
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.vm_hub_armed_delete.take().is_some() {
+                self.vm_hub_status.clear();
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.vm_hub_snaps_vm.is_some() {
+                self.reset_vm_hub_snapshots();
+                self.vm_hub_status.clear();
+                let max = self.vm_hub_max_scroll();
+                self.vm_hub_scroll = self.vm_hub_scroll.clamp(0.0, max);
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+            if self.vm_hub_tab == extras::VmHubTab::Create
+                && !self.vm_hub_name_input.value().is_empty()
+            {
+                self.vm_hub_name_input.set_value("");
+                self.vm_hub_name_input.set_preedit("");
+                self.vm_hub_status.clear();
+                self.dirty = true;
+                self.mark_panel_dirty();
+                return true;
+            }
+        }
+        if matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Custom(name)) if name == "setup-wizard"
+        ) && self.setup_file_dialog_open
+        {
+            self.setup_file_dialog_open = false;
+            self.dirty = true;
+            self.mark_panel_dirty();
+            return true;
+        }
+        false
+    }
+}

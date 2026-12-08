@@ -99,6 +99,10 @@ main() {
                 ;;
             --dir=*)
                 TARGET_DIR="${1#--dir=}"
+                if [[ -z "$TARGET_DIR" ]]; then
+                    echo "bootstrap.sh: --dir requires a path" >&2
+                    exit 2
+                fi
                 shift
                 ;;
             --repo)
@@ -111,6 +115,10 @@ main() {
                 ;;
             --repo=*)
                 REPO_URL="${1#--repo=}"
+                if [[ -z "$REPO_URL" ]]; then
+                    echo "bootstrap.sh: --repo requires a URL" >&2
+                    exit 2
+                fi
                 shift
                 ;;
             --branch)
@@ -123,6 +131,10 @@ main() {
                 ;;
             --branch=*)
                 BRANCH="${1#--branch=}"
+                if [[ -z "$BRANCH" ]]; then
+                    echo "bootstrap.sh: --branch requires a ref" >&2
+                    exit 2
+                fi
                 shift
                 ;;
             --dry-run|--check)
@@ -170,13 +182,19 @@ main() {
     fi
 
     if [[ "${KAZE_SKIP_NET_CHECK:-0}" != "1" ]]; then
-        if ! command -v curl >/dev/null 2>&1; then
-            echo "bootstrap.sh: curl is required for connectivity check." >&2
-            exit 1
+        local net_check_url="${KAZE_NET_CHECK_URL:-}"
+        if [[ -z "$net_check_url" && "$REPO_URL" =~ ^(https?://[^/]+) ]]; then
+            net_check_url="${BASH_REMATCH[1]}"
         fi
-        if ! curl -fsSI --connect-timeout 5 https://github.com >/dev/null; then
-            echo "bootstrap.sh: HTTPS connectivity check to https://github.com failed." >&2
-            exit 1
+        if [[ -n "$net_check_url" ]]; then
+            if ! command -v curl >/dev/null 2>&1; then
+                echo "bootstrap.sh: curl is required for connectivity check." >&2
+                exit 1
+            fi
+            if ! curl -fsSI --connect-timeout 5 "$net_check_url" >/dev/null; then
+                echo "bootstrap.sh: HTTPS connectivity check to $net_check_url failed." >&2
+                exit 1
+            fi
         fi
     fi
 

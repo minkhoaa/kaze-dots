@@ -1,5 +1,3 @@
--- Minimal Hyprland-only settings loader (defaults + optional ~/.config/hypr/user.lua).
--- kaze-shell natively owns bar layout, theme/palettes, wallpaper, idle, lockscreen, and Night Light.
 local fs = require("kaze.fs")
 
 local M = {}
@@ -22,6 +20,7 @@ local DEFAULT_SCRATCHPADS = {
 
 local DEFAULTS = {
     profile = "minimal",
+    layout = "dwindle",
     font = "CaskaydiaCove Nerd Font",
     terminal = "kaze-footclient",
     browser = "xdg-open https://",
@@ -29,6 +28,7 @@ local DEFAULTS = {
     files = "thunar",
     cursor_theme = "Adwaita",
     cursor_size = 24,
+    no_hardware_cursors = nil,
     kb_layout = "us",
     accel_profile = "flat",
     workspace_swipe = true,
@@ -92,7 +92,45 @@ function M.defaults()
     return deepcopy(DEFAULTS)
 end
 
--- Resolved visual settings shared between hypr/core.lua and Focus/Game Mode restore.
+function M.has_hybrid_nvidia_gpu(drm_root)
+    local root = drm_root or "/sys/class/drm"
+    local has_nvidia = false
+    local has_other = false
+    for i = 0, 7 do
+        local raw = fs.read_file(root .. "/card" .. tostring(i) .. "/device/vendor")
+        if raw then
+            local vendor = raw:lower():match("0x%x+")
+            if vendor == "0x10de" then
+                has_nvidia = true
+            elseif vendor and vendor ~= "" then
+                has_other = true
+            end
+        end
+    end
+    return has_nvidia and has_other
+end
+
+function M.no_hardware_cursors(cfg, drm_root)
+    local v = nil
+    if type(cfg) == "table" then
+        v = cfg.no_hardware_cursors
+    end
+    if v == true then
+        return 1
+    elseif v == false then
+        return 0
+    elseif type(v) == "number" then
+        local n = math.floor(v)
+        if n < 0 then return 0 end
+        if n > 2 then return 2 end
+        return n
+    end
+    if M.has_hybrid_nvidia_gpu(drm_root) then
+        return 1
+    end
+    return 2
+end
+
 function M.visual_config(cfg)
     cfg = cfg or DEFAULTS
     local blur = type(cfg.blur) == "table" and cfg.blur or {}
@@ -112,8 +150,16 @@ function M.visual_config(cfg)
             enabled = cfg.shadow == true,
         }
     end
+    local valid_layouts = {
+        dwindle = true,
+        master = true,
+        scrolling = true,
+        monocle = true,
+    }
+    local layout = type(cfg.layout) == "string" and valid_layouts[cfg.layout] and cfg.layout or "dwindle"
     return {
         general = {
+            layout = layout,
             allow_tearing = false,
             gaps_in = tonumber(cfg.gaps_in) or 4,
             gaps_out = tonumber(cfg.gaps_out) or 8,
@@ -135,6 +181,10 @@ function M.visual_config(cfg)
             enabled = true,
         },
     }
+end
+
+function M.style_path(home)
+    return fs.config_dir(home) .. "/hypr/kaze-style.lua"
 end
 
 function M.user_path(home)
@@ -165,6 +215,9 @@ end
 function M.load(opts)
     opts = opts or {}
     local cfg = deepcopy(DEFAULTS)
+
+    local spath = opts.style_path or M.style_path(opts.home)
+    load_overlay(cfg, spath)
 
     local prof_path = opts.profile_path or M.profile_path(opts.home)
     local raw_prof = fs.read_file(prof_path)

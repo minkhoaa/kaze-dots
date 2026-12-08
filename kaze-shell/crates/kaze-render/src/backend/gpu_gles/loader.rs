@@ -1,0 +1,335 @@
+use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr, CString};
+
+use super::GpuRenderError;
+
+pub type GLenum = c_uint;
+pub type GLuint = c_uint;
+pub type GLint = c_int;
+pub type GLsizei = c_int;
+pub type GLfloat = f32;
+pub type GLboolean = c_uchar;
+pub type GLbitfield = c_uint;
+
+pub const GL_NO_ERROR: GLenum = 0;
+pub const GL_ZERO: GLenum = 0;
+pub const GL_TRIANGLE_STRIP: GLenum = 0x0005;
+pub const GL_ONE: GLenum = 1;
+pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
+pub const GL_BLEND: GLenum = 0x0BE2;
+pub const GL_SCISSOR_TEST: GLenum = 0x0C11;
+pub const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
+pub const GL_TEXTURE_2D: GLenum = 0x0DE1;
+pub const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+pub const GL_FLOAT: GLenum = 0x1406;
+pub const GL_ALPHA: GLenum = 0x1906;
+pub const GL_RGBA: GLenum = 0x1908;
+pub const GL_VENDOR: GLenum = 0x1F00;
+pub const GL_RENDERER: GLenum = 0x1F01;
+pub const GL_VERSION: GLenum = 0x1F02;
+pub const GL_EXTENSIONS: GLenum = 0x1F03;
+pub const GL_NEAREST: GLint = 0x2600;
+pub const GL_LINEAR: GLint = 0x2601;
+pub const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
+pub const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
+pub const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
+pub const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
+pub const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
+pub const GL_CONSTANT_COLOR: GLenum = 0x8001;
+pub const GL_ONE_MINUS_CONSTANT_COLOR: GLenum = 0x8002;
+pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
+pub const GL_TEXTURE0: GLenum = 0x84C0;
+pub const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
+pub const GL_VERTEX_SHADER: GLenum = 0x8B31;
+pub const GL_COMPILE_STATUS: GLenum = 0x8B81;
+pub const GL_LINK_STATUS: GLenum = 0x8B82;
+pub const GL_INFO_LOG_LENGTH: GLenum = 0x8B84;
+pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
+pub const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
+pub const GL_FRAMEBUFFER: GLenum = 0x8D40;
+
+pub struct GlesApi {
+    handle: *mut c_void,
+    pub viewport: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei),
+    pub scissor: unsafe extern "C" fn(GLint, GLint, GLsizei, GLsizei),
+    pub enable: unsafe extern "C" fn(GLenum),
+    pub disable: unsafe extern "C" fn(GLenum),
+    pub blend_func: unsafe extern "C" fn(GLenum, GLenum),
+    pub blend_color: unsafe extern "C" fn(GLfloat, GLfloat, GLfloat, GLfloat),
+    pub clear_color: unsafe extern "C" fn(GLfloat, GLfloat, GLfloat, GLfloat),
+    pub clear: unsafe extern "C" fn(GLbitfield),
+    pub get_error: unsafe extern "C" fn() -> GLenum,
+    pub get_string: unsafe extern "C" fn(GLenum) -> *const c_uchar,
+    pub create_shader: unsafe extern "C" fn(GLenum) -> GLuint,
+    pub shader_source: unsafe extern "C" fn(GLuint, GLsizei, *const *const c_char, *const GLint),
+    pub compile_shader: unsafe extern "C" fn(GLuint),
+    pub get_shaderiv: unsafe extern "C" fn(GLuint, GLenum, *mut GLint),
+    pub get_shader_info_log: unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut c_char),
+    pub delete_shader: unsafe extern "C" fn(GLuint),
+    pub create_program: unsafe extern "C" fn() -> GLuint,
+    pub attach_shader: unsafe extern "C" fn(GLuint, GLuint),
+    pub link_program: unsafe extern "C" fn(GLuint),
+    pub get_programiv: unsafe extern "C" fn(GLuint, GLenum, *mut GLint),
+    pub get_program_info_log: unsafe extern "C" fn(GLuint, GLsizei, *mut GLsizei, *mut c_char),
+    pub delete_program: unsafe extern "C" fn(GLuint),
+    pub use_program: unsafe extern "C" fn(GLuint),
+    pub get_attrib_location: unsafe extern "C" fn(GLuint, *const c_char) -> GLint,
+    pub get_uniform_location: unsafe extern "C" fn(GLuint, *const c_char) -> GLint,
+    pub uniform1i: unsafe extern "C" fn(GLint, GLint),
+    pub uniform1f: unsafe extern "C" fn(GLint, GLfloat),
+    pub uniform2f: unsafe extern "C" fn(GLint, GLfloat, GLfloat),
+    pub uniform4f: unsafe extern "C" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat),
+    pub uniform4fv: unsafe extern "C" fn(GLint, GLsizei, *const GLfloat),
+    pub enable_vertex_attrib_array: unsafe extern "C" fn(GLuint),
+    pub disable_vertex_attrib_array: unsafe extern "C" fn(GLuint),
+    pub vertex_attrib_pointer:
+        unsafe extern "C" fn(GLuint, GLint, GLenum, GLboolean, GLsizei, *const c_void),
+    pub draw_arrays: unsafe extern "C" fn(GLenum, GLint, GLsizei),
+    pub gen_textures: unsafe extern "C" fn(GLsizei, *mut GLuint),
+    pub delete_textures: unsafe extern "C" fn(GLsizei, *const GLuint),
+    pub bind_texture: unsafe extern "C" fn(GLenum, GLuint),
+    pub active_texture: unsafe extern "C" fn(GLenum),
+    pub tex_parameteri: unsafe extern "C" fn(GLenum, GLenum, GLint),
+    pub tex_image_2d: unsafe extern "C" fn(
+        GLenum,
+        GLint,
+        GLint,
+        GLsizei,
+        GLsizei,
+        GLint,
+        GLenum,
+        GLenum,
+        *const c_void,
+    ),
+    pub tex_sub_image_2d: unsafe extern "C" fn(
+        GLenum,
+        GLint,
+        GLint,
+        GLint,
+        GLsizei,
+        GLsizei,
+        GLenum,
+        GLenum,
+        *const c_void,
+    ),
+    pub pixel_storei: unsafe extern "C" fn(GLenum, GLint),
+    pub copy_tex_sub_image_2d:
+        unsafe extern "C" fn(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei),
+    pub gen_framebuffers: unsafe extern "C" fn(GLsizei, *mut GLuint),
+    pub delete_framebuffers: unsafe extern "C" fn(GLsizei, *const GLuint),
+    pub bind_framebuffer: unsafe extern "C" fn(GLenum, GLuint),
+    pub framebuffer_texture_2d: unsafe extern "C" fn(GLenum, GLenum, GLenum, GLuint, GLint),
+    pub check_framebuffer_status: unsafe extern "C" fn(GLenum) -> GLenum,
+    pub finish: unsafe extern "C" fn(),
+}
+
+unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, GpuRenderError> {
+    let ptr = unsafe { libc::dlsym(handle, name.as_ptr()) };
+    if ptr.is_null() {
+        return Err(GpuRenderError::Load(format!(
+            "missing GLES symbol {}",
+            name.to_string_lossy()
+        )));
+    }
+    Ok(unsafe { std::mem::transmute_copy(&ptr) })
+}
+
+impl GlesApi {
+    pub fn load() -> Result<Self, GpuRenderError> {
+        let lib_name = c"libGLESv2.so.2";
+        let handle = unsafe { libc::dlopen(lib_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            return Err(GpuRenderError::Load(
+                "unable to dlopen libGLESv2.so.2".to_owned(),
+            ));
+        }
+        let result = unsafe {
+            Ok(Self {
+                handle,
+                viewport: load_sym(handle, c"glViewport")?,
+                scissor: load_sym(handle, c"glScissor")?,
+                enable: load_sym(handle, c"glEnable")?,
+                disable: load_sym(handle, c"glDisable")?,
+                blend_func: load_sym(handle, c"glBlendFunc")?,
+                blend_color: load_sym(handle, c"glBlendColor")?,
+                clear_color: load_sym(handle, c"glClearColor")?,
+                clear: load_sym(handle, c"glClear")?,
+                get_error: load_sym(handle, c"glGetError")?,
+                get_string: load_sym(handle, c"glGetString")?,
+                create_shader: load_sym(handle, c"glCreateShader")?,
+                shader_source: load_sym(handle, c"glShaderSource")?,
+                compile_shader: load_sym(handle, c"glCompileShader")?,
+                get_shaderiv: load_sym(handle, c"glGetShaderiv")?,
+                get_shader_info_log: load_sym(handle, c"glGetShaderInfoLog")?,
+                delete_shader: load_sym(handle, c"glDeleteShader")?,
+                create_program: load_sym(handle, c"glCreateProgram")?,
+                attach_shader: load_sym(handle, c"glAttachShader")?,
+                link_program: load_sym(handle, c"glLinkProgram")?,
+                get_programiv: load_sym(handle, c"glGetProgramiv")?,
+                get_program_info_log: load_sym(handle, c"glGetProgramInfoLog")?,
+                delete_program: load_sym(handle, c"glDeleteProgram")?,
+                use_program: load_sym(handle, c"glUseProgram")?,
+                get_attrib_location: load_sym(handle, c"glGetAttribLocation")?,
+                get_uniform_location: load_sym(handle, c"glGetUniformLocation")?,
+                uniform1i: load_sym(handle, c"glUniform1i")?,
+                uniform1f: load_sym(handle, c"glUniform1f")?,
+                uniform2f: load_sym(handle, c"glUniform2f")?,
+                uniform4f: load_sym(handle, c"glUniform4f")?,
+                uniform4fv: load_sym(handle, c"glUniform4fv")?,
+                enable_vertex_attrib_array: load_sym(handle, c"glEnableVertexAttribArray")?,
+                disable_vertex_attrib_array: load_sym(handle, c"glDisableVertexAttribArray")?,
+                vertex_attrib_pointer: load_sym(handle, c"glVertexAttribPointer")?,
+                draw_arrays: load_sym(handle, c"glDrawArrays")?,
+                gen_textures: load_sym(handle, c"glGenTextures")?,
+                delete_textures: load_sym(handle, c"glDeleteTextures")?,
+                bind_texture: load_sym(handle, c"glBindTexture")?,
+                active_texture: load_sym(handle, c"glActiveTexture")?,
+                tex_parameteri: load_sym(handle, c"glTexParameteri")?,
+                tex_image_2d: load_sym(handle, c"glTexImage2D")?,
+                tex_sub_image_2d: load_sym(handle, c"glTexSubImage2D")?,
+                pixel_storei: load_sym(handle, c"glPixelStorei")?,
+                copy_tex_sub_image_2d: load_sym(handle, c"glCopyTexSubImage2D")?,
+                gen_framebuffers: load_sym(handle, c"glGenFramebuffers")?,
+                delete_framebuffers: load_sym(handle, c"glDeleteFramebuffers")?,
+                bind_framebuffer: load_sym(handle, c"glBindFramebuffer")?,
+                framebuffer_texture_2d: load_sym(handle, c"glFramebufferTexture2D")?,
+                check_framebuffer_status: load_sym(handle, c"glCheckFramebufferStatus")?,
+                finish: load_sym(handle, c"glFinish")?,
+            })
+        };
+        if result.is_err() {
+            unsafe {
+                libc::dlclose(handle);
+            }
+        }
+        result
+    }
+
+    pub fn get_string_lossy(&self, name: GLenum) -> Option<String> {
+        let ptr = unsafe { (self.get_string)(name) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(
+            unsafe { CStr::from_ptr(ptr.cast::<c_char>()) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    pub fn compile_shader(&self, kind: GLenum, source: &str) -> Result<GLuint, GpuRenderError> {
+        let c_src =
+            CString::new(source).map_err(|e| GpuRenderError::ShaderCompile(e.to_string()))?;
+        let shader = unsafe { (self.create_shader)(kind) };
+        if shader == 0 {
+            return Err(GpuRenderError::ShaderCompile(
+                "glCreateShader returned 0".to_owned(),
+            ));
+        }
+        let ptr = c_src.as_ptr();
+        unsafe {
+            (self.shader_source)(shader, 1, &ptr, std::ptr::null());
+            (self.compile_shader)(shader);
+        }
+        let mut status: GLint = 0;
+        unsafe {
+            (self.get_shaderiv)(shader, GL_COMPILE_STATUS, &mut status);
+        }
+        if status == 0 {
+            let mut log_len: GLint = 0;
+            unsafe {
+                (self.get_shaderiv)(shader, GL_INFO_LOG_LENGTH, &mut log_len);
+            }
+            let cap = log_len.clamp(0, 4096) as usize;
+            let mut buf = vec![0u8; cap.max(1)];
+            let mut written: GLsizei = 0;
+            unsafe {
+                (self.get_shader_info_log)(
+                    shader,
+                    buf.len() as GLsizei,
+                    &mut written,
+                    buf.as_mut_ptr().cast::<c_char>(),
+                );
+                (self.delete_shader)(shader);
+            }
+            buf.truncate(written.max(0) as usize);
+            let msg = String::from_utf8_lossy(&buf).into_owned();
+            return Err(GpuRenderError::ShaderCompile(msg));
+        }
+        Ok(shader)
+    }
+
+    pub fn link_program(&self, vs_src: &str, fs_src: &str) -> Result<GLuint, GpuRenderError> {
+        let vs = self.compile_shader(GL_VERTEX_SHADER, vs_src)?;
+        let fs = match self.compile_shader(GL_FRAGMENT_SHADER, fs_src) {
+            Ok(shader) => shader,
+            Err(err) => {
+                unsafe {
+                    (self.delete_shader)(vs);
+                }
+                return Err(err);
+            }
+        };
+        let prog = unsafe { (self.create_program)() };
+        if prog == 0 {
+            unsafe {
+                (self.delete_shader)(vs);
+                (self.delete_shader)(fs);
+            }
+            return Err(GpuRenderError::ProgramLink(
+                "glCreateProgram returned 0".to_owned(),
+            ));
+        }
+        unsafe {
+            (self.attach_shader)(prog, vs);
+            (self.attach_shader)(prog, fs);
+            (self.link_program)(prog);
+            (self.delete_shader)(vs);
+            (self.delete_shader)(fs);
+        }
+        let mut status: GLint = 0;
+        unsafe {
+            (self.get_programiv)(prog, GL_LINK_STATUS, &mut status);
+        }
+        if status == 0 {
+            let mut log_len: GLint = 0;
+            unsafe {
+                (self.get_programiv)(prog, GL_INFO_LOG_LENGTH, &mut log_len);
+            }
+            let cap = log_len.clamp(0, 4096) as usize;
+            let mut buf = vec![0u8; cap.max(1)];
+            let mut written: GLsizei = 0;
+            unsafe {
+                (self.get_program_info_log)(
+                    prog,
+                    buf.len() as GLsizei,
+                    &mut written,
+                    buf.as_mut_ptr().cast::<c_char>(),
+                );
+                (self.delete_program)(prog);
+            }
+            buf.truncate(written.max(0) as usize);
+            let msg = String::from_utf8_lossy(&buf).into_owned();
+            return Err(GpuRenderError::ProgramLink(msg));
+        }
+        Ok(prog)
+    }
+
+    pub fn attrib(&self, prog: GLuint, name: &CStr) -> GLint {
+        unsafe { (self.get_attrib_location)(prog, name.as_ptr()) }
+    }
+
+    pub fn uniform(&self, prog: GLuint, name: &CStr) -> GLint {
+        unsafe { (self.get_uniform_location)(prog, name.as_ptr()) }
+    }
+}
+
+impl Drop for GlesApi {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                libc::dlclose(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}

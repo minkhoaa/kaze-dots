@@ -187,7 +187,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
     -- =========================================================================
 
     local MINIMAL_PKGS = {
-        "hyprland", "xdg-desktop-portal", "xdg-desktop-portal-hyprland",
+        "hyprland", "libical", "libqalculate", "xdg-desktop-portal", "xdg-desktop-portal-hyprland",
         "xdg-desktop-portal-gtk", "dconf", "libnotify", "foot", "zsh",
         "zsh-autosuggestions", "zsh-syntax-highlighting", "zsh-completions",
         "pipewire", "pipewire-pulse", "pipewire-alsa", "wireplumber",
@@ -233,36 +233,31 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
     }
 
     local CANONICAL_STYLES = {
-        "island", "zentui", "swiss", "ghost",
+        "omarchy-rail", "swiss-grid", "corner-hud", "ghost-zero",
+        "dynamic-island", "hardware-notch", "glass-studio", "floating-rail",
+        "tui-hacker", "retro-90s", "cinema-frame",
     }
 
     local STYLE_ALIASES = {
-        ["dynamic-island"] = "island",
-        ["hardware-notch"] = "island",
-        ["glass-studio"] = "island",
-        ["concave-notch"] = "island",
-        ["glass"] = "island",
-        ["macos"] = "island",
-        ["omarchy"] = "zentui",
-        ["omarchy-rail"] = "zentui",
-        ["rail"] = "zentui",
-        ["brutalist"] = "zentui",
-        ["tui-hacker"] = "zentui",
-        ["tui"] = "zentui",
-        ["hacker"] = "zentui",
-        ["floating-rail"] = "zentui",
-        ["swiss-grid"] = "swiss",
-        ["notion"] = "swiss",
-        ["corner-hud"] = "swiss",
-        ["floating-islands"] = "swiss",
-        ["retro-90s"] = "swiss",
-        ["retro"] = "swiss",
-        ["win95"] = "swiss",
-        ["pixel"] = "swiss",
-        ["cinema-frame"] = "swiss",
-        ["cinema"] = "swiss",
-        ["ghost-zero"] = "ghost",
-        ["zero-bar"] = "ghost",
+        ["island"] = "dynamic-island",
+        ["zentui"] = "omarchy-rail",
+        ["omarchy"] = "omarchy-rail",
+        ["rail"] = "omarchy-rail",
+        ["brutalist"] = "omarchy-rail",
+        ["swiss"] = "swiss-grid",
+        ["notion"] = "swiss-grid",
+        ["floating-islands"] = "corner-hud",
+        ["ghost"] = "ghost-zero",
+        ["zero-bar"] = "ghost-zero",
+        ["concave-notch"] = "hardware-notch",
+        ["glass"] = "glass-studio",
+        ["macos"] = "glass-studio",
+        ["tui"] = "tui-hacker",
+        ["hacker"] = "tui-hacker",
+        ["retro"] = "retro-90s",
+        ["win95"] = "retro-90s",
+        ["pixel"] = "retro-90s",
+        ["cinema"] = "cinema-frame",
     }
 
     -- =========================================================================
@@ -1607,7 +1602,7 @@ exit 0
 
                 local r_def = sb:run({ INSTALL_SH, "--dry-run" })
                 assert_eq(r_def.rc, 0, "default dry-run exit 0")
-                assert_contains(r_def.combined, "Kaze style: island", "default style resolves to island")
+                assert_contains(r_def.combined, "Kaze style: dynamic-island", "default style resolves to dynamic-island")
 
                 local cases = {}
                 for _, c in ipairs(CANONICAL_STYLES) do

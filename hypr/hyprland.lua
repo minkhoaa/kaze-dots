@@ -22,6 +22,7 @@ for _, mod in ipairs({
     "kaze.json",
     "kaze.popups",
     "kaze.display",
+    "kaze.styles",
     "kaze.keybinds_data",
     "kaze-theme",
     "env",

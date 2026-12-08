@@ -78,7 +78,11 @@ local function toggle_focus_mode()
                 hl.exec_cmd("kaze-shell msg dnd-toggle >/dev/null 2>&1 || true")
             end
             if fm.hide_bar == true then
-                hl.exec_cmd("kaze-shell msg bar-hide >/dev/null 2>&1 || true")
+                local bars = active_bar_names()
+                focus_state.hidden_bars = bars
+                for _, bar_name in ipairs(bars) do
+                    hl.exec_cmd("kaze-shell msg bar-hide " .. bar_name .. " >/dev/null 2>&1 || true")
+                end
                 focus_state.bar_hidden = true
             end
             focus_state.active = true
@@ -98,7 +102,10 @@ local function toggle_focus_mode()
                 end
             end
             if focus_state.bar_hidden then
-                hl.exec_cmd("kaze-shell msg bar-show >/dev/null 2>&1 || true")
+                local bars = (#focus_state.hidden_bars > 0) and focus_state.hidden_bars or active_bar_names()
+                for _, bar_name in ipairs(bars) do
+                    hl.exec_cmd("kaze-shell msg bar-show " .. bar_name .. " >/dev/null 2>&1 || true")
+                end
             end
             focus_state.active = false
             focus_state.dnd_was_on = false
@@ -245,13 +252,13 @@ local ghost_super_down = nil
 
 local function on_ghost_super_press()
     ghost_super_down = monotonic_now()
-    hl.exec_cmd("kaze-shell msg bar-peek on >/dev/null 2>&1 || true")
+    hl.exec_cmd("kaze-shell msg bar-auto-hide-set off default >/dev/null 2>&1 || true")
 end
 
 local function on_ghost_super_release()
     local down = ghost_super_down
     ghost_super_down = nil
-    hl.exec_cmd("kaze-shell msg bar-peek off >/dev/null 2>&1 || true")
+    hl.exec_cmd("kaze-shell msg bar-auto-hide-set on default >/dev/null 2>&1 || true")
     if down and (monotonic_now() - down) < 0.25 then
         hl.exec_cmd("kaze-shell msg launcher-toggle")
     end
@@ -297,10 +304,19 @@ for _, entry in ipairs(keybinds_data.build(cfg)) do
     else
         dispatcher = make_dispatcher(entry)
     end
+    local is_switch = type(entry.chord) == "string" and entry.chord:sub(1, 7) == "switch:"
     if next(opts) then
-        hl.bind(entry.chord, dispatcher, opts)
+        if is_switch then
+            pcall(hl.bind, entry.chord, dispatcher, opts)
+        else
+            hl.bind(entry.chord, dispatcher, opts)
+        end
     else
-        hl.bind(entry.chord, dispatcher)
+        if is_switch then
+            pcall(hl.bind, entry.chord, dispatcher)
+        else
+            hl.bind(entry.chord, dispatcher)
+        end
     end
 end
 
@@ -309,5 +325,18 @@ if hl.define_submap and hl.dsp.submap then
         hl.bind("SUPER + Escape", hl.dsp.submap("reset"), {
             description = "Exit VM keybind passthrough mode",
         })
+    end)
+    hl.define_submap("resize", function()
+        hl.bind("H", resize_step(-5, 0), { repeating = true, description = "Shrink width" })
+        hl.bind("L", resize_step(5, 0), { repeating = true, description = "Grow width" })
+        hl.bind("K", resize_step(0, -5), { repeating = true, description = "Shrink height" })
+        hl.bind("J", resize_step(0, 5), { repeating = true, description = "Grow height" })
+        hl.bind("Left", resize_step(-5, 0), { repeating = true, description = "Shrink width" })
+        hl.bind("Right", resize_step(5, 0), { repeating = true, description = "Grow width" })
+        hl.bind("Up", resize_step(0, -5), { repeating = true, description = "Shrink height" })
+        hl.bind("Down", resize_step(0, 5), { repeating = true, description = "Grow height" })
+        hl.bind("Escape", hl.dsp.submap("reset"), { description = "Exit resize mode" })
+        hl.bind("Return", hl.dsp.submap("reset"), { description = "Exit resize mode" })
+        hl.bind("CTRL + SUPER + R", hl.dsp.submap("reset"), { description = "Exit resize mode" })
     end)
 end

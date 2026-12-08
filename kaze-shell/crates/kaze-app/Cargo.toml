@@ -1,0 +1,49 @@
+[package]
+name = "kaze-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["gpu-gles"]
+gpu-gles = ["kaze-shell-wayland/gpu-gles"]
+
+[dependencies]
+libc.workspace = true
+kaze-auth.workspace = true
+kaze-calendar.workspace = true
+kaze-capture.workspace = true
+kaze-cli.workspace = true
+kaze-compositors.workspace = true
+kaze-config.workspace = true
+kaze-core.workspace = true
+kaze-dbus.workspace = true
+kaze-hooks.workspace = true
+kaze-idle.workspace = true
+kaze-ipc.workspace = true
+kaze-launcher.workspace = true
+kaze-net.workspace = true
+kaze-notification.workspace = true
+kaze-pipewire.workspace = true
+kaze-render.workspace = true
+kaze-scripting.workspace = true
+kaze-security.workspace = true
+kaze-shell-bar.workspace = true
+kaze-shell-panels.workspace = true
+kaze-shell-session.workspace = true
+kaze-shell-wayland.workspace = true
+kaze-system.workspace = true
+kaze-theme.workspace = true
+kaze-ui.workspace = true
+kaze-wayland.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

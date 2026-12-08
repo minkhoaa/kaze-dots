@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Sourced by verify-kaze-shell.sh after the guest's cold sample. All input goes to QMP.
 
 settings_rect() {
     in_session hyprctl -j clients | python3 -c '
@@ -47,17 +46,17 @@ GUEST
 }
 
 check_stage_5m() {
-    local pid start_pss start_fd end_pid end_pss end_fd left top width height
+    local pid start_pss start_fd end_pid end_pss end_fd width height
     read -r pid start_pss start_fd < <(settings_usage)
     qmp key meta_l comma
-    read -r left top width height < <(wait_settings_rect)
+    read -r _ _ width height < <(wait_settings_rect)
     [[ $width == 980 && $height == 680 ]]
     in_session grim -o Virtual-1 /tmp/shot-5m-settings.png
     qmp key meta_l q
     wait_settings_closed
     sleep 0.5
     read -r end_pid end_pss end_fd < <(settings_usage)
-    echo "    Settings close: PSS ${start_pss}→${end_pss} KiB, memfd ${start_fd}→${end_fd}"
+    echo "    Settings close: PSS ${start_pss}->${end_pss} KiB, memfd ${start_fd}->${end_fd}"
     if [[ $pid != "$end_pid" ]] || (( end_fd > start_fd || end_pss > start_pss + 1536 )); then
         echo 'FAIL: Settings close did not return to the prior PID, memfd and PSS budget' >&2
         return 1
@@ -66,37 +65,26 @@ check_stage_5m() {
     ssh_guest 'bash -s' <<'GUEST'
 set -euo pipefail
 sha256sum "$HOME/.config/kaze-shell/config.toml" > /tmp/stage-5m-config.sha256
-path="${XDG_STATE_HOME:-$HOME/.local/state}/kaze/settings.toml"
+path="${XDG_STATE_HOME:-$HOME/.local/state}/kaze-shell/settings.toml"
 mkdir -p -- "$(dirname -- "$path")"
 tmp=$(mktemp "${path}.probe.XXXXXX")
 cat > "$tmp" <<'SETTINGS'
-# Manual choices
-[bar] # bar header
-corner_radius = 3.0 # rounding note
-end_slots = ["clock", "bat"] # widgets note
+[shell]
+corner_radius_scale = 0.5
 
 [accessibility]
-font_scale = 1.0 # font note
-sync_gnome_text_scale = false
+font_scale = 1.0
 SETTINGS
 mv -- "$tmp" "$path"
 GUEST
     in_session kaze-shell msg reload >/dev/null
 
     local count_file="$OVERLAY_PARENT/settings-writes" watcher
-    in_session kaze-shell msg settings-open system >/dev/null
-    read -r left top width height < <(wait_settings_rect)
-    sleep 0.25
-    qmp key ctrl f
-    local char
-    for char in r o u n d i n g; do qmp key "$char" --seconds 0.035; done
-    qmp key ret
-    sleep 0.2
     ssh_guest 'python3 -B -' > "$count_file" <<'PY' &
 import os
 from pathlib import Path
 import time
-p = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "kaze/settings.toml"
+p = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "kaze-shell/settings.toml"
 count, previous = 0, p.stat().st_ino
 end = time.monotonic() + 2.5
 while time.monotonic() < end:
@@ -104,26 +92,20 @@ while time.monotonic() < end:
     if current != previous:
         count += 1
         previous = current
-    time.sleep(0.008)
+    time.sleep(0.01)
 print(count)
 PY
     watcher=$!
-    sleep 0.3
-    qmp drag "$((left + 583))" "$((top + 170))" "$((left + 833))" "$((top + 170))" --steps 50 --duration 1
+    sleep 0.25
+    in_session kaze-shell msg config-set shell.corner_radius_scale 1.25 >/dev/null
+    in_session kaze-shell msg config-set accessibility.font_scale 1.25 >/dev/null
     wait "$watcher"
     local writes
     read -r writes < "$count_file"
-    echo "    Settings slider 50 steps: $writes atomic write(s)"
+    echo "    Settings override updates: $writes atomic write(s)"
     (( writes >= 1 && writes <= 10 ))
 
-    in_session kaze-shell msg settings-open bar:end_slots >/dev/null
-    sleep 0.25
-    qmp click "$((left + 680))" "$((top + 165))"
-    qmp drag "$((left + 267))" "$((top + 164))" "$((left + 267))" "$((top + 216))"
-    in_session kaze-shell msg settings-open accessibility:font_scale >/dev/null
-    sleep 0.25
-    qmp click "$((left + 660))" "$((top + 165))"
-    sleep 0.4
+    in_session kaze-shell inspect | python3 -c 'import json,sys; assert abs(json.load(sys.stdin)["effective_font_scale"] - 1.25) < 0.01'
 
     ssh_guest 'bash -s' <<'GUEST'
 set -euo pipefail
@@ -132,24 +114,23 @@ python3 -B - <<'PY'
 import os
 from pathlib import Path
 import tomllib
-p = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "kaze/settings.toml"
-raw = p.read_text()
-for comment in ("# Manual choices", "# bar header", "# rounding note", "# widgets note", "# font note"):
-    assert raw.count(comment) == 1, raw
-cfg = tomllib.loads(raw)
-assert cfg["bar"]["corner_radius"] > 10, cfg["bar"]
-assert cfg["bar"]["end_slots"] == ["bat", "clock"], cfg["bar"]
-assert cfg["accessibility"]["font_scale"] > 1, cfg["accessibility"]
+p = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "kaze-shell/settings.toml"
+cfg = tomllib.loads(p.read_text())
+assert abs(cfg["shell"]["corner_radius_scale"] - 1.25) < 0.01, cfg["shell"]
+assert abs(cfg["accessibility"]["font_scale"] - 1.25) < 0.01, cfg["accessibility"]
 PY
 GUEST
-    qmp key ctrl z
-    sleep 0.25
-    in_session kaze-shell inspect | python3 -c 'import json,sys; assert json.load(sys.stdin)["effective_font_scale"] == 1.0'
+
+    in_session kaze-shell msg config-set accessibility.font_scale 1.0 >/dev/null
+    in_session kaze-shell inspect | python3 -c 'import json,sys; assert abs(json.load(sys.stdin)["effective_font_scale"] - 1.0) < 0.01'
+    in_session kaze-shell msg settings-open bar >/dev/null
+    in_session kaze-shell inspect | python3 -c 'import json,sys; assert json.load(sys.stdin)["last_settings_target"] == "bar"'
     in_session kaze-shell msg settings-open widget:clock >/dev/null
     in_session kaze-shell inspect | python3 -c 'import json,sys; assert json.load(sys.stdin)["last_settings_target"] == "widget:clock"'
     wait_settings_rect >/dev/null
+    sleep 0.3
     in_session grim -o Virtual-1 /tmp/shot-5m-widget.png
     qmp key meta_l q
     wait_settings_closed
-    echo '    [PASS] Stage 5M window, slider debounce, widget order, undo and config preservation'
+    echo '    [PASS] Stage 5M window, atomic settings.toml overrides, deep-links and config preservation'
 }

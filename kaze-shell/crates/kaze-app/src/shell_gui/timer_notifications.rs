@@ -1,0 +1,732 @@
+use super::*;
+
+pub(super) fn notification_history_store_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("kaze-shell/notification-history.json"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/state/kaze-shell/notification-history.json"))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum FocusTimerState {
+    #[default]
+    Idle,
+    Running {
+        deadline: Instant,
+        total_secs: u64,
+        label: String,
+        dnd_restore_off: bool,
+        last_displayed_secs: u64,
+    },
+    Paused {
+        remaining: Duration,
+        total_secs: u64,
+        label: String,
+        dnd_restore_off: bool,
+    },
+}
+
+impl ShellGuiState {
+    pub(super) fn is_valid_otp_code(code: &str) -> bool {
+        (4..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    pub(super) fn notification_mute_filter_slug(app: &str) -> Option<String> {
+        let mut slug = String::from("mute-");
+        let mut last_dash = true;
+        for b in app.trim().bytes() {
+            if slug.len() >= 48 {
+                break;
+            }
+            if b.is_ascii_alphanumeric() {
+                slug.push(b.to_ascii_lowercase() as char);
+                last_dash = false;
+            } else if !last_dash {
+                slug.push('-');
+                last_dash = true;
+            }
+        }
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+        (slug.len() > "mute-".len()).then_some(slug)
+    }
+
+    pub(super) fn muted_notification_apps_list(&self) -> Vec<String> {
+        let mut apps = Vec::new();
+        for filter in &self.settings.config.notification.filters {
+            let token = filter.r#match.trim();
+            if filter.enabled && !filter.show_toast && !token.is_empty() {
+                let lower = token.to_ascii_lowercase();
+                if !apps.contains(&lower) {
+                    apps.push(lower);
+                }
+            }
+        }
+        apps
+    }
+
+    pub(super) fn is_notification_app_muted(&self, app: &str) -> bool {
+        let app_norm = app.trim();
+        if app_norm.is_empty() {
+            return false;
+        }
+        self.settings.config.notification.filters.iter().any(|f| {
+            f.enabled
+                && !f.show_toast
+                && !f.r#match.trim().is_empty()
+                && f.r#match.trim().eq_ignore_ascii_case(app_norm)
+        })
+    }
+
+    pub(super) fn toggle_mute_notification_app(&mut self, app: &str) -> bool {
+        let app_norm = app.trim().to_ascii_lowercase();
+        if app_norm.is_empty() || app_norm == "kaze-shell" {
+            return false;
+        }
+        let matching_rules: Vec<(String, bool)> = self
+            .settings
+            .config
+            .notification
+            .filters
+            .iter()
+            .filter(|f| {
+                f.enabled && !f.show_toast && f.r#match.trim().eq_ignore_ascii_case(&app_norm)
+            })
+            .map(|f| (f.name.clone(), f.name.starts_with("mute-")))
+            .collect();
+        if !matching_rules.is_empty() {
+            for (name, is_auto) in &matching_rules {
+                if name.is_empty() {
+                    continue;
+                }
+                if *is_auto {
+                    self.pending_settings_clears
+                        .push(format!("notification.filter.{name}"));
+                } else {
+                    self.pending_settings_patches.push(SettingsPatch {
+                        path: format!("notification.filter.{name}.enabled"),
+                        value: serde_json::Value::Bool(false),
+                    });
+                }
+            }
+            self.settings.config.notification.filters.retain_mut(|f| {
+                if f.enabled && !f.show_toast && f.r#match.trim().eq_ignore_ascii_case(&app_norm) {
+                    if f.name.starts_with("mute-") {
+                        return false;
+                    }
+                    f.enabled = false;
+                }
+                true
+            });
+            self.mark_toast_dirty();
+            self.mark_bar_dirty();
+            self.mark_panel_dirty();
+            return false;
+        }
+
+        let Some(slug) = Self::notification_mute_filter_slug(&app_norm) else {
+            return false;
+        };
+        let rule = kaze_config::config_types::NotificationFilterConfig {
+            name: slug.clone(),
+            enabled: true,
+            r#match: app_norm.clone(),
+            match_content: String::new(),
+            show_toast: false,
+            save_history: true,
+            play_sound: false,
+            bypass_dnd: false,
+            allow_permanent: true,
+            override_duration: None,
+            allowed_urgencies: Vec::new(),
+        };
+        if let Some(existing) = self
+            .settings
+            .config
+            .notification
+            .filters
+            .iter_mut()
+            .find(|f| f.name == slug)
+        {
+            *existing = rule;
+        } else {
+            self.settings.config.notification.filters.push(rule);
+        }
+        self.pending_settings_patches.push(SettingsPatch {
+            path: format!("notification.filter.{slug}.match"),
+            value: serde_json::Value::String(app_norm.clone()),
+        });
+        self.pending_settings_patches.push(SettingsPatch {
+            path: format!("notification.filter.{slug}.enabled"),
+            value: serde_json::Value::Bool(true),
+        });
+        self.pending_settings_patches.push(SettingsPatch {
+            path: format!("notification.filter.{slug}.show_toast"),
+            value: serde_json::Value::Bool(false),
+        });
+        self.pending_settings_patches.push(SettingsPatch {
+            path: format!("notification.filter.{slug}.save_history"),
+            value: serde_json::Value::Bool(true),
+        });
+        self.pending_settings_patches.push(SettingsPatch {
+            path: format!("notification.filter.{slug}.play_sound"),
+            value: serde_json::Value::Bool(false),
+        });
+        self.notifications
+            .items
+            .retain(|n| !n.data.app_name.trim().eq_ignore_ascii_case(&app_norm));
+        self.mark_toast_dirty();
+        self.mark_bar_dirty();
+        self.mark_panel_dirty();
+        true
+    }
+
+    pub(super) fn sync_notifications_from_config(&self, services: &mut BackendServices) {
+        let rules = self
+            .settings
+            .config
+            .notification
+            .filters
+            .iter()
+            .map(|f| kaze_notification::notification_filter::FilterRule {
+                name: f.name.clone(),
+                enabled: f.enabled,
+                match_token: f.r#match.clone(),
+                match_content: f.match_content.clone(),
+                show_toast: f.show_toast,
+                save_history: f.save_history,
+                play_sound: f.play_sound,
+                bypass_dnd: f.bypass_dnd,
+                allow_permanent: f.allow_permanent,
+                override_duration: f.override_duration,
+                allowed_urgencies: f
+                    .allowed_urgencies
+                    .iter()
+                    .filter_map(|u| match u.to_ascii_lowercase().as_str() {
+                        "low" => Some(kaze_notification::Urgency::Low),
+                        "normal" => Some(kaze_notification::Urgency::Normal),
+                        "critical" => Some(kaze_notification::Urgency::Critical),
+                        _ => None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        services.notifications.set_filters(rules);
+    }
+
+    pub fn sync_notifications_from_backend(&mut self, services: &BackendServices) {
+        let items: Vec<Notification> = services.notifications.all().iter().cloned().collect();
+        let now = Instant::now();
+        for item in &items {
+            if let Some(existing) = self
+                .notification_history
+                .iter_mut()
+                .find(|entry| entry.id == item.id)
+            {
+                *existing = item.clone();
+            } else {
+                self.notification_history.push(item.clone());
+            }
+        }
+        self.prune_notification_history();
+        self.notifications.items = items
+            .into_iter()
+            .filter(|item| {
+                !self.is_notification_app_muted(&item.data.app_name)
+                    && (Some(item.id) == self.hovered_toast_id
+                        || self.toast_paused_remaining.contains_key(&item.id)
+                        || item.expiry_time.is_none_or(|deadline| deadline > now))
+            })
+            .collect();
+        if self.last_config_problem.is_some()
+            && !self.notifications.items.iter().any(|item| item.id == 9950)
+        {
+            if let Some(problem_notif) = self
+                .notification_history
+                .iter()
+                .find(|item| item.id == 9950 && item.expiry_time.is_none_or(|d| d > now))
+                .cloned()
+            {
+                self.notifications.items.push(problem_notif);
+            }
+        }
+        self.notifications.dnd = services.notifications.dnd();
+        self.control_center.dnd = self.notifications.dnd;
+        self.mark_toast_dirty();
+        self.mark_bar_dirty();
+        if self.panel_manager.active() == Some(&PanelId::Notifications)
+            || self.panel_manager.active() == Some(&PanelId::ControlCenter)
+        {
+            self.mark_panel_dirty();
+        }
+    }
+
+    pub(super) fn prune_notification_history(&mut self) {
+        let retention_hours = self.settings.config.notification.history_retention_hours;
+        if retention_hours > 0 {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            let max_age_ms = i64::from(retention_hours).saturating_mul(3_600_000);
+            self.notification_history.retain(|item| {
+                item.received_wall_ms <= 0
+                    || now_ms.saturating_sub(item.received_wall_ms) <= max_age_ms
+            });
+        }
+        if self.notification_history.len() > 100 {
+            let excess = self.notification_history.len() - 100;
+            self.notification_history.drain(..excess);
+        }
+    }
+
+    pub(super) fn load_notification_snapshot(
+        &mut self,
+        snapshot: &kaze_notification::notification_history_store::HistorySnapshot,
+    ) {
+        self.notification_history = snapshot
+            .entries
+            .iter()
+            .map(|entry| entry.notification.clone())
+            .collect();
+        self.prune_notification_history();
+    }
+
+    pub(super) fn save_persisted_notifications(&mut self) {
+        if self.live_mode {
+            self.pending_save_encrypted_notifications = true;
+            return;
+        }
+        if cfg!(test) {
+            return;
+        }
+        let Some(path) = notification_history_store_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let items: Vec<PersistedNotificationItem> = self
+            .notification_history
+            .iter()
+            .map(|item| {
+                let urgency = match item.data.urgency {
+                    kaze_notification::Urgency::Low => 0,
+                    kaze_notification::Urgency::Critical => 2,
+                    kaze_notification::Urgency::Normal => 1,
+                };
+                PersistedNotificationItem {
+                    id: item.id,
+                    app_name: item.data.app_name.clone(),
+                    summary: item.data.summary.clone(),
+                    body: item.data.body.clone(),
+                    urgency,
+                    received_wall_ms: item.received_wall_ms,
+                }
+            })
+            .collect();
+        if let Ok(json) = serde_json::to_string(&items) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub(super) fn push_transient_notification(
+        &mut self,
+        id: u32,
+        app_name: String,
+        summary: String,
+        body: String,
+        ttl: Duration,
+    ) {
+        self.notifications.items.retain(|item| item.id != id);
+        let now = Instant::now();
+        let item = Notification {
+            id,
+            data: NotificationRequest {
+                app_name,
+                summary,
+                body,
+                ..NotificationRequest::default()
+            },
+            expiry_time: Some(now + ttl),
+            ..Notification::default()
+        };
+        self.notifications.push(item);
+        if let Some(pushed) = self.notifications.items.last().cloned() {
+            self.notification_history.retain(|entry| entry.id != id);
+            self.notification_history.push(pushed);
+            self.prune_notification_history();
+            self.save_persisted_notifications();
+        }
+        self.mark_toast_dirty();
+    }
+
+    pub(super) fn push_notification(
+        &mut self,
+        id: u32,
+        app_name: String,
+        summary: String,
+        body: String,
+    ) {
+        self.notifications.items.retain(|item| item.id != id);
+        let item = Notification {
+            id,
+            data: NotificationRequest {
+                app_name,
+                summary,
+                body,
+                ..NotificationRequest::default()
+            },
+            ..Notification::default()
+        };
+        self.notifications.push(item);
+        if let Some(pushed) = self.notifications.items.last().cloned() {
+            self.notification_history.retain(|entry| entry.id != id);
+            self.notification_history.push(pushed);
+            self.prune_notification_history();
+            self.save_persisted_notifications();
+        }
+    }
+
+    pub(super) fn expire_notifications(&mut self, now: Instant) -> Vec<u32> {
+        let hovered = self.hovered_toast_id;
+        let mut expired = Vec::new();
+        self.notifications.items.retain(|item| {
+            if Some(item.id) == hovered || self.toast_paused_remaining.contains_key(&item.id) {
+                return true;
+            }
+            let keep = item.expiry_time.is_none_or(|deadline| deadline > now);
+            if !keep {
+                expired.push(item.id);
+            }
+            keep
+        });
+        let active_ids: HashSet<u32> = self.notifications.items.iter().map(|i| i.id).collect();
+        self.toast_paused_remaining
+            .retain(|id, _| active_ids.contains(id));
+        if !expired.is_empty() {
+            self.mark_toast_dirty();
+        }
+        expired
+    }
+
+    pub(super) fn sync_timer_island_activity(&mut self, now: Instant) {
+        match &self.focus_timer {
+            FocusTimerState::Idle => {
+                self.island_activities.remove("timer");
+            }
+            FocusTimerState::Running {
+                deadline,
+                total_secs,
+                label,
+                ..
+            } => {
+                let rem = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .div_ceil(1000) as u64;
+                let payload = serde_json::json!({
+                    "state": "running",
+                    "remaining": rem,
+                    "total": total_secs,
+                    "label": label,
+                });
+                self.island_activities
+                    .insert("timer".to_owned(), payload.to_string());
+            }
+            FocusTimerState::Paused {
+                remaining,
+                total_secs,
+                label,
+                ..
+            } => {
+                let rem = remaining.as_millis().div_ceil(1000) as u64;
+                let payload = serde_json::json!({
+                    "state": "paused",
+                    "remaining": rem,
+                    "total": total_secs,
+                    "label": label,
+                });
+                self.island_activities
+                    .insert("timer".to_owned(), payload.to_string());
+            }
+        }
+    }
+
+    pub(super) fn timer_status_snapshot(
+        &self,
+        now: Instant,
+    ) -> crate::application_ui::TimerStatusSnapshot {
+        match &self.focus_timer {
+            FocusTimerState::Idle => crate::application_ui::TimerStatusSnapshot {
+                state: "idle".to_owned(),
+                remaining_secs: 0,
+                total_secs: 0,
+                label: String::new(),
+                dnd_managed: false,
+            },
+            FocusTimerState::Running {
+                deadline,
+                total_secs,
+                label,
+                dnd_restore_off,
+                ..
+            } => crate::application_ui::TimerStatusSnapshot {
+                state: "running".to_owned(),
+                remaining_secs: deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .div_ceil(1000) as u64,
+                total_secs: *total_secs,
+                label: label.clone(),
+                dnd_managed: *dnd_restore_off,
+            },
+            FocusTimerState::Paused {
+                remaining,
+                total_secs,
+                label,
+                dnd_restore_off,
+            } => crate::application_ui::TimerStatusSnapshot {
+                state: "paused".to_owned(),
+                remaining_secs: remaining.as_millis().div_ceil(1000) as u64,
+                total_secs: *total_secs,
+                label: label.clone(),
+                dnd_managed: *dnd_restore_off,
+            },
+        }
+    }
+
+    pub(super) fn focus_timer_next_tick_ms(&self, now: Instant) -> Option<i32> {
+        let FocusTimerState::Running { deadline, .. } = &self.focus_timer else {
+            return None;
+        };
+        let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+        if rem_ms == 0 {
+            Some(0)
+        } else {
+            let next_boundary_ms = ((rem_ms - 1) % 1000) + 1;
+            Some(next_boundary_ms.min(i32::MAX as u64) as i32)
+        }
+    }
+
+    pub(super) fn recording_next_tick_ms(&self, now: Instant) -> Option<i32> {
+        let started = self.recording_started_at?;
+        let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+        let next_ms = 1000 - (elapsed_ms % 1000);
+        Some(next_ms.clamp(1, 1000) as i32)
+    }
+
+    pub(super) fn tick_recording_activity(&mut self, now: Instant) {
+        if let Some(started) = self.recording_started_at {
+            let secs = now.saturating_duration_since(started).as_secs();
+            if self.recording_last_secs != Some(secs) {
+                self.recording_last_secs = Some(secs);
+                self.mark_bar_dirty();
+            }
+        }
+    }
+
+    pub(super) fn mark_timer_surfaces_dirty(&mut self) {
+        self.mark_bar_dirty();
+        if self.panel_manager.active() == Some(&PanelId::ControlCenter) {
+            self.mark_panel_dirty();
+        }
+    }
+
+    pub(super) fn start_focus_timer(&mut self, secs: u64, dnd: bool, label: String) {
+        let secs = secs.clamp(1, 86_400);
+        let clean_label: String = label.chars().filter(|c| !c.is_control()).take(32).collect();
+        let prev_restore = match &self.focus_timer {
+            FocusTimerState::Running {
+                dnd_restore_off, ..
+            }
+            | FocusTimerState::Paused {
+                dnd_restore_off, ..
+            } => *dnd_restore_off,
+            FocusTimerState::Idle => false,
+        };
+        let dnd_restore_off = if dnd {
+            if !self.notifications.dnd {
+                self.set_dnd_state(true, true);
+                true
+            } else {
+                prev_restore
+            }
+        } else {
+            if prev_restore {
+                self.set_dnd_state(false, true);
+            }
+            false
+        };
+        let now = Instant::now();
+        self.focus_timer = FocusTimerState::Running {
+            deadline: now + Duration::from_secs(secs),
+            total_secs: secs,
+            label: clean_label,
+            dnd_restore_off,
+            last_displayed_secs: secs,
+        };
+        self.sync_timer_island_activity(now);
+        self.mark_timer_surfaces_dirty();
+    }
+
+    pub(super) fn pause_focus_timer(&mut self) {
+        let now = Instant::now();
+        if let FocusTimerState::Running {
+            deadline,
+            total_secs,
+            label,
+            dnd_restore_off,
+            ..
+        } = &self.focus_timer
+        {
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                let restore = *dnd_restore_off;
+                self.focus_timer = FocusTimerState::Idle;
+                if restore {
+                    self.set_dnd_state(false, true);
+                }
+            } else {
+                self.focus_timer = FocusTimerState::Paused {
+                    remaining,
+                    total_secs: *total_secs,
+                    label: label.clone(),
+                    dnd_restore_off: *dnd_restore_off,
+                };
+            }
+            self.sync_timer_island_activity(now);
+            self.mark_timer_surfaces_dirty();
+        }
+    }
+
+    pub(super) fn resume_focus_timer(&mut self) {
+        let now = Instant::now();
+        if let FocusTimerState::Paused {
+            remaining,
+            total_secs,
+            label,
+            dnd_restore_off,
+        } = &self.focus_timer
+        {
+            let rem_secs = remaining.as_millis().div_ceil(1000) as u64;
+            self.focus_timer = FocusTimerState::Running {
+                deadline: now + *remaining,
+                total_secs: *total_secs,
+                label: label.clone(),
+                dnd_restore_off: *dnd_restore_off,
+                last_displayed_secs: rem_secs,
+            };
+            self.sync_timer_island_activity(now);
+            self.mark_timer_surfaces_dirty();
+        }
+    }
+
+    pub(super) fn toggle_focus_timer(&mut self) {
+        match self.focus_timer {
+            FocusTimerState::Running { .. } => self.pause_focus_timer(),
+            FocusTimerState::Paused { .. } => self.resume_focus_timer(),
+            FocusTimerState::Idle => {}
+        }
+    }
+
+    pub(super) fn stop_focus_timer(&mut self) {
+        let prev = std::mem::replace(&mut self.focus_timer, FocusTimerState::Idle);
+        if let FocusTimerState::Running {
+            dnd_restore_off: true,
+            ..
+        }
+        | FocusTimerState::Paused {
+            dnd_restore_off: true,
+            ..
+        } = prev
+        {
+            self.set_dnd_state(false, true);
+        }
+        self.island_activities.remove("timer");
+        self.mark_timer_surfaces_dirty();
+    }
+
+    pub(super) fn extend_focus_timer(&mut self, add_secs: u64) {
+        let now = Instant::now();
+        let max_dur = Duration::from_secs(86_400);
+        let changed = match &mut self.focus_timer {
+            FocusTimerState::Running {
+                deadline,
+                total_secs,
+                last_displayed_secs,
+                ..
+            } => {
+                let current_rem = deadline.saturating_duration_since(now);
+                let next_rem = current_rem
+                    .saturating_add(Duration::from_secs(add_secs))
+                    .min(max_dur);
+                *deadline = now + next_rem;
+                *total_secs = total_secs.saturating_add(add_secs).min(86_400);
+                *last_displayed_secs = next_rem.as_millis().div_ceil(1000) as u64;
+                true
+            }
+            FocusTimerState::Paused {
+                remaining,
+                total_secs,
+                ..
+            } => {
+                *remaining = remaining
+                    .saturating_add(Duration::from_secs(add_secs))
+                    .min(max_dur);
+                *total_secs = total_secs.saturating_add(add_secs).min(86_400);
+                true
+            }
+            FocusTimerState::Idle => false,
+        };
+        if changed {
+            self.sync_timer_island_activity(now);
+            self.mark_timer_surfaces_dirty();
+        }
+    }
+
+    pub(super) fn tick_focus_timer(&mut self, now: Instant) -> Option<(String, bool)> {
+        let finished = match &mut self.focus_timer {
+            FocusTimerState::Running {
+                deadline,
+                last_displayed_secs,
+                ..
+            } => {
+                if now >= *deadline {
+                    true
+                } else {
+                    let rem = deadline
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .div_ceil(1000) as u64;
+                    if rem != *last_displayed_secs {
+                        *last_displayed_secs = rem;
+                        self.sync_timer_island_activity(now);
+                        self.mark_timer_surfaces_dirty();
+                    }
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !finished {
+            return None;
+        }
+        let prev = std::mem::replace(&mut self.focus_timer, FocusTimerState::Idle);
+        self.island_activities.remove("timer");
+        self.mark_timer_surfaces_dirty();
+        match prev {
+            FocusTimerState::Running {
+                label,
+                dnd_restore_off,
+                ..
+            } => Some((label, dnd_restore_off)),
+            _ => None,
+        }
+    }
+}

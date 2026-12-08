@@ -806,6 +806,12 @@ if arg[1] == "msg" then
   elseif sub == "dnd-off" then
     write_all(mock_dir .. "/dnd_status", "off\n")
     os.exit(0)
+  elseif sub == "bar-hide" or sub == "bar-show" then
+    if arg[3] and arg[3] ~= "default" and arg[3] ~= "rail" then
+      io.stderr:write("mock kaze-shell: unknown bar " .. tostring(arg[3]) .. "\n")
+      os.exit(1)
+    end
+    os.exit(0)
   else
     os.exit(0)
   end
@@ -1496,7 +1502,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local r_pres = sb:run({ "present", "3" })
       assert_true(not r_pres.stderr:find("stack traceback:", 1, true), "present crashed with eDP-1+kaze-share")
       assert_true(
-        not log_has_line(sb:kshell_log(), "bar-hide kaze-share"),
+        not log_has_line(sb:kshell_log(), "bar-hide default kaze-share")
+          and not log_has_line(sb:kshell_log(), "bar-hide kaze-share"),
         "present must not treat headless kaze-share as external display"
       )
     end)
@@ -1595,7 +1602,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       )
 
       local nlog = sb:kshell_log()
-      assert_contains(nlog, "msg bar-hide HDMI-A-1", "present must hide kaze-shell bar on external")
+      assert_contains(nlog, "msg bar-hide default HDMI-A-1", "present must hide kaze-shell bar on external")
       assert_contains(nlog, "msg dnd-on", "present must enable DND")
       assert_eq(sb:get_dnd(), "on", "DND should now be on")
 
@@ -1611,7 +1618,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(r.code, 0, "stop-present failed: " .. r.stderr)
       local nlog2 = sb:kshell_log()
       assert_contains(nlog2, "msg dnd-off", "stop-present must restore DND off")
-      assert_contains(nlog2, "msg bar-show HDMI-A-1", "stop-present must restore bar on external")
+      assert_contains(nlog2, "msg bar-show default HDMI-A-1", "stop-present must restore bar on external")
       assert_eq(sb:get_dnd(), "off", "DND must be restored to off")
 
       local st2 = sb:read_state()
@@ -1628,11 +1635,11 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(sb:read_state().present_workspace, virtual.activeWorkspace.id)
       assert_eq(sb:get_dnd(), "on")
       assert_eq(sb:dmenu_calls(), "", "bare present must not wait for user input")
-      assert_contains(sb:kshell_log(), "msg bar-hide Virtual-1")
+      assert_contains(sb:kshell_log(), "msg bar-hide default Virtual-1")
       assert_true(not sb:hypr_ops():find("hl.monitor({", 1, true), "must not reposition the only output")
       assert_eq(sb:run({ "stop-present" }).code, 0)
       assert_eq(sb:get_dnd(), "off")
-      assert_contains(sb:kshell_log(), "msg bar-show Virtual-1")
+      assert_contains(sb:kshell_log(), "msg bar-show default Virtual-1")
       sb:set_monitors({ mon_edp(), mon_ext("HDMI-A-1") })
 
       sb:set_dnd("unavailable")
@@ -1683,7 +1690,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
       local r = sb:run({ "present", "4" })
       assert_eq(r.code, 0, "present 4 with DND already on failed: " .. r.stderr)
-      assert_contains(sb:kshell_log(), "msg bar-hide DP-1", "present must hide bar on DP-1")
+      assert_contains(sb:kshell_log(), "msg bar-hide default DP-1", "present must hide bar on DP-1")
 
       local st = sb:read_state()
       assert_true(st ~= nil, "state must exist")
@@ -1699,7 +1706,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       r = sb:run({ "stop-present" })
       assert_eq(r.code, 0, "stop-present failed: " .. r.stderr)
       local nlog = sb:kshell_log()
-      assert_contains(nlog, "msg bar-show DP-1", "stop-present must restore bar on DP-1")
+      assert_contains(nlog, "msg bar-show default DP-1", "stop-present must restore bar on DP-1")
       assert_true(
         not log_has_line(nlog, "msg dnd-off"),
         "stop-present MUST NOT turn off DND when user already had DND on! log:\n" .. nlog
@@ -1765,7 +1772,11 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         mode = function(v) return tostring(v or ""):find("1920x1080@60", 1, true) ~= nil end,
       }, "extend-left")
 
-      assert_true(not log_has_line(sb:kshell_log(), "msg bar-hide kaze-share"), "must preserve bar visibility on kaze-share")
+      assert_true(
+        not log_has_line(sb:kshell_log(), "msg bar-hide default kaze-share")
+          and not log_has_line(sb:kshell_log(), "msg bar-hide kaze-share"),
+        "must preserve bar visibility on kaze-share"
+      )
       local st = sb:read_state()
       assert_true(st ~= nil, "state missing after virtual-share")
       if type(st.bar_hidden_monitors) == "table" then
@@ -2195,7 +2206,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
       local nlog = sb:kshell_log()
       assert_true(
-        not log_has_line(nlog, "bar-show " .. presented_mon),
+        not log_has_line(nlog, "bar-show default " .. presented_mon)
+          and not log_has_line(nlog, "bar-show " .. presented_mon),
         "unplugging unrelated " .. idle_mon .. " MUST NOT restore bar on presented " .. presented_mon .. "; log:\n" .. nlog
       )
       assert_true(
@@ -2211,7 +2223,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local r_disc2 = sb:run({ "--on-disconnect", presented_mon })
       assert_eq(r_disc2.code, 0, "--on-disconnect active presented monitor failed: " .. r_disc2.stderr)
       local nlog2 = sb:kshell_log()
-      assert_contains(nlog2, "msg bar-show " .. presented_mon, "disconnecting presented monitor must restore bar")
+      assert_contains(nlog2, "msg bar-show default " .. presented_mon, "disconnecting presented monitor must restore bar")
       assert_contains(nlog2, "msg dnd-off", "disconnecting presented monitor must restore DND off when dnd_was_active=false")
       local st_cleared = sb:read_state()
       if st_cleared then
@@ -2228,7 +2240,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       sb:clear_logs()
       assert_eq(sb:run({ "--on-disconnect", "DP-1" }).code, 0, "--on-disconnect DP-1 failed")
       local nlog = sb:kshell_log()
-      assert_contains(nlog, "msg bar-show DP-1", "must restore bar on DP-1")
+      assert_contains(nlog, "msg bar-show default DP-1", "must restore bar on DP-1")
       assert_true(
         not log_has_line(nlog, "msg dnd-off"),
         "disconnecting presented monitor MUST NOT turn off DND when user already had DND on! log:\n" .. nlog
@@ -2334,7 +2346,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       end
       assert_contains(sb:hypr_ops(), "output remove kaze-share", "cleanup must remove kaze-share")
       local nlog = sb:kshell_log()
-      assert_contains(nlog, "msg bar-show HDMI-A-1", "cleanup must restore bar")
+      assert_contains(nlog, "msg bar-show default HDMI-A-1", "cleanup must restore bar")
       assert_contains(nlog, "msg dnd-off", "cleanup must restore DND off when originally off")
       assert_eq(sb:get_dnd(), "off", "DND must be off after cleanup")
 
@@ -2364,7 +2376,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       local r = sb:run({ "cleanup" })
       assert_eq(r.code, 0, "cleanup (DND originally on) failed: " .. r.stderr)
       local nlog = sb:kshell_log()
-      assert_contains(nlog, "msg bar-show HDMI-A-1", "cleanup must restore bar")
+      assert_contains(nlog, "msg bar-show default HDMI-A-1", "cleanup must restore bar")
       assert_true(
         not log_has_line(nlog, "msg dnd-off"),
         "cleanup MUST NOT turn off DND when user already had DND on! log:\n" .. nlog
@@ -2494,6 +2506,54 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_eq(sb:run({ "stop-present" }).code, 0, "stop-present after re-entrant present failed")
       assert_contains(sb:kshell_log(), "msg dnd-off", "stop-present after re-entrant present must restore DND off")
       assert_eq(sb:get_dnd(), "off", "DND must be restored to off")
+    end)
+  end)
+
+  test("bb.display.named_profiles_lifecycle", function()
+    with_sandbox(function(sb)
+      local json = require("kaze.json")
+
+      for _, bad_argv in ipairs({
+        { "profile" },
+        { "profile", "bogus" },
+        { "profile", "save" },
+        { "profile", "save", "-bad" },
+        { "profile", "save", "bad/name" },
+        { "profile", "apply", "has space" },
+        { "profile", "rm", "../escape" },
+      }) do
+        local r = sb:run(bad_argv)
+        assert_eq(r.code, 2, "invalid profile command must exit 2")
+      end
+
+      assert_eq(sb:run({ "profile", "apply", "missing" }).code, 1, "missing profile apply must exit 1")
+      assert_eq(sb:run({ "profile", "rm", "missing" }).code, 1, "missing profile rm must exit 1")
+
+      local r_empty = sb:run({ "profile", "list", "--json" })
+      assert_eq(r_empty.code, 0, "empty profile list --json failed: " .. r_empty.stderr)
+      local empty_parsed = json.decode(r_empty.stdout)
+      assert_eq(#empty_parsed.profiles, 0, "expected 0 initial profiles")
+
+      local r_save = sb:run({ "profile", "save", "desk-work" })
+      assert_eq(r_save.code, 0, "profile save failed: " .. r_save.stderr)
+
+      local r_list = sb:run({ "profile", "list" })
+      assert_eq(r_list.code, 0, "profile list failed")
+      assert_contains(r_list.stdout, "desk-work", "profile list must include desk-work")
+
+      local r_list_j = sb:run({ "profile", "list", "--json" })
+      assert_eq(r_list_j.code, 0, "profile list --json failed")
+      local parsed_list = json.decode(r_list_j.stdout)
+      assert_eq(parsed_list.profiles[1], "desk-work", "profile list --json must contain desk-work")
+
+      sb:clear_logs()
+      local r_apply = sb:run({ "profile", "apply", "desk-work" })
+      assert_eq(r_apply.code, 0, "profile apply failed: " .. r_apply.stderr)
+      assert_true(#sb:eval_chunks() >= 1, "profile apply must emit hl.monitor eval")
+
+      local r_rm = sb:run({ "profile", "rm", "desk-work" })
+      assert_eq(r_rm.code, 0, "profile rm failed: " .. r_rm.stderr)
+      assert_eq(sb:run({ "profile", "rm", "desk-work" }).code, 1, "second profile rm must exit 1")
     end)
   end)
 end

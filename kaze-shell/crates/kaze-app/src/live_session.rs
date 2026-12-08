@@ -1,0 +1,686 @@
+#![deny(clippy::unwrap_used)]
+
+use crate::live_runtime::notify_wakeup_fd;
+use kaze_auth::fingerprint_authenticator::{
+    authenticate as authenticate_fingerprint, Outcome as FingerprintOutcome,
+    Status as FingerprintStatus,
+};
+use kaze_auth::pam_authenticator::{authenticate_current_user_bytes, current_username};
+use kaze_auth::pam_helper_protocol::Status;
+use kaze_shell_session::session_menu::SessionAction;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+
+pub fn verify_user_password(password: &str) -> Result<bool, String> {
+    verify_user_password_with_message(password).map(|(ok, _)| ok)
+}
+
+pub fn verify_user_password_with_message(password: &str) -> Result<(bool, String), String> {
+    if password.is_empty() {
+        return Ok((false, "Password is empty".to_owned()));
+    }
+    let password = password.as_bytes().to_vec();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime
+        .block_on(authenticate_current_user_bytes(password))
+        .map(|reply| {
+            let ok = reply.status == Status::Success;
+            let message = if ok {
+                String::new()
+            } else {
+                format!("Authentication failed ({:?})", reply.status)
+            };
+            (ok, message)
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockAuthEvent {
+    PamResult {
+        generation: u64,
+        ok: bool,
+        message: String,
+    },
+    FingerprintStatus {
+        generation: u64,
+        message: String,
+        is_error: bool,
+    },
+    FingerprintAuthenticated {
+        generation: u64,
+    },
+}
+
+pub struct AsyncLockAuth {
+    sender: Sender<LockAuthEvent>,
+    receiver: Receiver<LockAuthEvent>,
+    wake_read: Option<OwnedFd>,
+    wake_write: Option<Arc<OwnedFd>>,
+    runtime: Option<Handle>,
+    generation: u64,
+    fingerprint_cancel: Option<watch::Sender<bool>>,
+}
+
+impl Default for AsyncLockAuth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncLockAuth {
+    pub fn new() -> Self {
+        Self::build(None)
+    }
+
+    pub fn new_with_runtime(handle: Handle) -> Self {
+        Self::build(Some(handle))
+    }
+
+    fn build(runtime: Option<Handle>) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let (wake_read, wake_write) = create_nonblock_pipe();
+        Self {
+            sender,
+            receiver,
+            wake_read,
+            wake_write: wake_write.map(Arc::new),
+            runtime,
+            generation: 0,
+            fingerprint_cancel: None,
+        }
+    }
+
+    pub fn wakeup_fd(&self) -> Option<RawFd> {
+        self.wake_read.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn bump_generation(&mut self) -> u64 {
+        self.stop_fingerprint();
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    pub fn start_pam(&mut self, mut password: String) -> u64 {
+        self.stop_fingerprint();
+        let gen = self.generation;
+        let tx = self.sender.clone();
+        let wake = self.wake_write.clone();
+        if let Some(handle) = &self.runtime {
+            let bytes = password.into_bytes();
+            handle.spawn(async move {
+                let outcome = if bytes.is_empty() {
+                    Ok((false, "Password is empty".to_owned()))
+                } else {
+                    authenticate_current_user_bytes(bytes)
+                        .await
+                        .map(|reply| {
+                            let ok = reply.status == Status::Success;
+                            let message = if ok {
+                                String::new()
+                            } else {
+                                format!("Authentication failed ({:?})", reply.status)
+                            };
+                            (ok, message)
+                        })
+                        .map_err(|error| error.to_string())
+                };
+                let event = match outcome {
+                    Ok((ok, message)) => LockAuthEvent::PamResult {
+                        generation: gen,
+                        ok,
+                        message: if ok {
+                            String::new()
+                        } else if message.trim().is_empty() {
+                            "Invalid password".to_owned()
+                        } else {
+                            message
+                        },
+                    },
+                    Err(error) => LockAuthEvent::PamResult {
+                        generation: gen,
+                        ok: false,
+                        message: error,
+                    },
+                };
+                let _ = tx.send(event);
+                notify_wakeup_fd(wake.as_ref());
+            });
+            return gen;
+        }
+        std::thread::spawn(move || {
+            let outcome = verify_user_password_with_message(&password);
+            unsafe {
+                let bytes = password.as_bytes_mut();
+                for byte in bytes {
+                    std::ptr::write_volatile(byte, 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            drop(password);
+            let event = match outcome {
+                Ok((ok, message)) => LockAuthEvent::PamResult {
+                    generation: gen,
+                    ok,
+                    message: if ok {
+                        String::new()
+                    } else if message.trim().is_empty() {
+                        "Invalid password".to_owned()
+                    } else {
+                        message
+                    },
+                },
+                Err(error) => LockAuthEvent::PamResult {
+                    generation: gen,
+                    ok: false,
+                    message: error,
+                },
+            };
+            let _ = tx.send(event);
+            notify_wakeup_fd(wake.as_ref());
+        });
+        gen
+    }
+
+    pub fn start_fingerprint(&mut self, initially_sleeping: bool) {
+        self.stop_fingerprint();
+        let gen = self.generation;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.fingerprint_cancel = Some(cancel_tx);
+        let tx = self.sender.clone();
+        let wake = self.wake_write.clone();
+        let fut = async move {
+            let outcome = authenticate_fingerprint(cancel_rx, initially_sleeping, |status| {
+                let message = fingerprint_status_text(status);
+                let is_error = status.is_error();
+                let _ = tx.send(LockAuthEvent::FingerprintStatus {
+                    generation: gen,
+                    message,
+                    is_error,
+                });
+                notify_wakeup_fd(wake.as_ref());
+            })
+            .await;
+            if matches!(outcome, Ok(FingerprintOutcome::Authenticated)) {
+                let _ = tx.send(LockAuthEvent::FingerprintAuthenticated { generation: gen });
+                notify_wakeup_fd(wake.as_ref());
+            }
+        };
+        if let Some(handle) = &self.runtime {
+            handle.spawn(fut);
+            return;
+        }
+        std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(fut);
+        });
+    }
+
+    pub fn stop_fingerprint(&mut self) {
+        if let Some(cancel) = self.fingerprint_cancel.take() {
+            let _ = cancel.send(true);
+        }
+    }
+
+    pub fn drain_events(&mut self) -> Vec<LockAuthEvent> {
+        if let Some(fd) = self.wakeup_fd() {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+        self.receiver.try_iter().collect()
+    }
+}
+
+fn fingerprint_status_text(status: FingerprintStatus) -> String {
+    status.localized().to_owned()
+}
+
+fn create_nonblock_pipe() -> (Option<OwnedFd>, Option<OwnedFd>) {
+    let mut fds = [-1; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return (None, None);
+    }
+    unsafe {
+        (
+            Some(OwnedFd::from_raw_fd(fds[0])),
+            Some(OwnedFd::from_raw_fd(fds[1])),
+        )
+    }
+}
+
+pub fn run_reboot_uefi() -> Result<(), String> {
+    let mut child = Command::new("systemctl")
+        .args(["reboot", "--firmware-setup"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+pub fn clock_boottime_secs() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 && ts.tv_sec >= 0 {
+        ts.tv_sec as u64
+    } else {
+        0
+    }
+}
+
+pub fn session_command_for(
+    action: SessionAction,
+    hypr_sig: Option<&str>,
+) -> Option<(String, Vec<String>)> {
+    let (program, args): (&str, Vec<String>) = match action {
+        SessionAction::Logout => {
+            if hypr_sig.is_some_and(|sig| !sig.is_empty()) {
+                ("hyprctl", ["dispatch", "exit"].map(str::to_owned).to_vec())
+            } else {
+                let username = current_username()?.into_string().ok()?;
+                ("loginctl", vec!["terminate-user".to_owned(), username])
+            }
+        }
+        SessionAction::Suspend => ("systemctl", vec!["suspend".to_owned()]),
+        SessionAction::Hibernate => ("systemctl", vec!["hibernate".to_owned()]),
+        SessionAction::Reboot => ("systemctl", vec!["reboot".to_owned()]),
+        SessionAction::Shutdown => ("systemctl", vec!["poweroff".to_owned()]),
+        SessionAction::Lock | SessionAction::Command => return None,
+    };
+    Some((program.to_owned(), args))
+}
+
+pub fn run_session_action(action: SessionAction) -> Result<(), String> {
+    let hypr_sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+    let Some((program, args)) = session_command_for(action, hypr_sig.as_deref()) else {
+        return if action == SessionAction::Lock {
+            Ok(())
+        } else {
+            Err("unsupported session action".to_owned())
+        };
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HyprlandEvent {
+    WorkspaceChanged(String),
+    ActiveWindowChanged(String, String),
+    MonitorChanged(String, String),
+    Urgent(String),
+    WindowEvent,
+    FullscreenChanged(bool),
+    SubmapChanged(String),
+    ActiveLayoutChanged(String),
+    MonitorsChanged,
+    ConfigReloaded,
+}
+
+pub fn parse_hyprland_event_line(line: &str) -> Option<HyprlandEvent> {
+    let (kind, value) = line.trim_end_matches(['\r', '\n']).split_once(">>")?;
+    match kind {
+        "workspace" => Some(HyprlandEvent::WorkspaceChanged(value.to_owned())),
+        "workspacev2" | "createworkspacev2" | "destroyworkspacev2" | "renameworkspace" => {
+            let name = value.split_once(',').map_or(value, |(_, name)| name);
+            Some(HyprlandEvent::WorkspaceChanged(name.to_owned()))
+        }
+        "moveworkspacev2" => {
+            let name = value.split(',').nth(1).unwrap_or(value);
+            Some(HyprlandEvent::WorkspaceChanged(name.to_owned()))
+        }
+        "createworkspace" | "destroyworkspace" | "moveworkspace" => {
+            Some(HyprlandEvent::WorkspaceChanged(value.to_owned()))
+        }
+        "activewindow" => {
+            let (class, title) = value.split_once(',')?;
+            Some(HyprlandEvent::ActiveWindowChanged(
+                class.to_owned(),
+                title.to_owned(),
+            ))
+        }
+        "activewindowv2" | "openwindow" | "closewindow" | "movewindow" | "movewindowv2"
+        | "windowtitle" | "windowtitlev2" | "activespecial" | "activespecialv2"
+        | "changefloatingmode" | "pin" | "togglegroup" | "moveintogroup" | "moveoutofgroup" => {
+            Some(HyprlandEvent::WindowEvent)
+        }
+        "focusedmon" | "focusedmonv2" => {
+            let (monitor, workspace) = value.split_once(',')?;
+            Some(HyprlandEvent::MonitorChanged(
+                monitor.to_owned(),
+                workspace.to_owned(),
+            ))
+        }
+        "fullscreen" => Some(HyprlandEvent::FullscreenChanged(value.trim() == "1")),
+        "submap" => Some(HyprlandEvent::SubmapChanged(value.to_owned())),
+        "activelayout" => {
+            let layout = value.split_once(',').map_or(value, |(_, l)| l);
+            Some(HyprlandEvent::ActiveLayoutChanged(layout.to_owned()))
+        }
+        "monitoradded" | "monitoraddedv2" | "monitorremoved" | "monitorremovedv2" => {
+            Some(HyprlandEvent::MonitorsChanged)
+        }
+        "configreloaded" => Some(HyprlandEvent::ConfigReloaded),
+        "urgent" => Some(HyprlandEvent::Urgent(value.to_owned())),
+        _ => None,
+    }
+}
+
+const MAX_PENDING_BYTES: usize = 256 * 1024;
+
+pub struct HyprlandEventStream {
+    stream: UnixStream,
+    pending: Vec<u8>,
+    closed: bool,
+    discarding_oversized: bool,
+}
+
+impl HyprlandEventStream {
+    pub fn connect() -> Option<Self> {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+        let signature = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+        if runtime_dir.is_empty() || signature.is_empty() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(runtime_dir)
+            .join("hypr")
+            .join(signature)
+            .join(".socket2.sock");
+        let stream = UnixStream::connect(path).ok()?;
+        stream.set_nonblocking(true).ok()?;
+        Some(Self {
+            stream,
+            pending: Vec::new(),
+            closed: false,
+            discarding_oversized: false,
+        })
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        use std::os::fd::AsRawFd;
+        self.stream.as_raw_fd()
+    }
+
+    pub fn drain_events(&mut self) -> Vec<HyprlandEvent> {
+        let mut events = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            match self.stream.read(&mut buffer) {
+                Ok(0) => {
+                    self.closed = true;
+                    break;
+                }
+                Ok(count) => {
+                    let mut slice = &buffer[..count];
+                    if self.discarding_oversized {
+                        if let Some(newline) = slice.iter().position(|byte| *byte == b'\n') {
+                            self.discarding_oversized = false;
+                            slice = &slice[newline + 1..];
+                        } else {
+                            continue;
+                        }
+                    }
+                    if !slice.is_empty() {
+                        self.pending.extend_from_slice(slice);
+                        while let Some(index) = self.pending.iter().position(|byte| *byte == b'\n')
+                        {
+                            let line: Vec<_> = self.pending.drain(..=index).collect();
+                            if let Ok(line) = std::str::from_utf8(&line) {
+                                if let Some(event) = parse_hyprland_event_line(line) {
+                                    events.push(event);
+                                }
+                            }
+                        }
+                        if self.pending.len() > MAX_PENDING_BYTES {
+                            self.pending.clear();
+                            self.discarding_oversized = true;
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.closed = true;
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn event_stream(stream: UnixStream) -> io::Result<HyprlandEventStream> {
+        stream.set_nonblocking(true)?;
+        Ok(HyprlandEventStream {
+            stream,
+            pending: Vec::new(),
+            closed: false,
+            discarding_oversized: false,
+        })
+    }
+
+    #[test]
+    fn parses_hyprland_event_lines() {
+        assert_eq!(
+            parse_hyprland_event_line("workspace>>2"),
+            Some(HyprlandEvent::WorkspaceChanged("2".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("createworkspacev2>>3,dev"),
+            Some(HyprlandEvent::WorkspaceChanged("dev".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("destroyworkspacev2>>3,dev"),
+            Some(HyprlandEvent::WorkspaceChanged("dev".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("moveworkspacev2>>4,code,DP-1"),
+            Some(HyprlandEvent::WorkspaceChanged("code".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("renameworkspace>>4,web"),
+            Some(HyprlandEvent::WorkspaceChanged("web".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("activespecial>>special:scratch,DP-1"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("activespecialv2>>-98,special:scratch,DP-1"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("pin>>0x1234,1"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("changefloatingmode>>0x1234,1"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("togglegroup>>1,0x1234"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("moveintogroup>>0x1234"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("moveoutofgroup>>0x1234"),
+            Some(HyprlandEvent::WindowEvent)
+        );
+        assert_eq!(
+            parse_hyprland_event_line("activewindow>>foot,bash"),
+            Some(HyprlandEvent::ActiveWindowChanged(
+                "foot".to_owned(),
+                "bash".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("urgent>>0x1234"),
+            Some(HyprlandEvent::Urgent("0x1234".to_owned()))
+        );
+        assert_eq!(
+            parse_hyprland_event_line("focusedmon>>DP-1,3"),
+            Some(HyprlandEvent::MonitorChanged(
+                "DP-1".to_owned(),
+                "3".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn maps_session_actions() {
+        let actions = [
+            (SessionAction::Suspend, "systemctl", vec!["suspend"]),
+            (SessionAction::Hibernate, "systemctl", vec!["hibernate"]),
+            (SessionAction::Reboot, "systemctl", vec!["reboot"]),
+            (SessionAction::Shutdown, "systemctl", vec!["poweroff"]),
+        ];
+        for (action, program, args) in actions {
+            let expected = Some((
+                program.to_owned(),
+                args.into_iter().map(str::to_owned).collect(),
+            ));
+            assert_eq!(session_command_for(action, None), expected);
+            assert_eq!(session_command_for(action, Some("instance")), expected);
+        }
+        assert_eq!(
+            session_command_for(SessionAction::Logout, Some("instance")),
+            Some((
+                "hyprctl".to_owned(),
+                vec!["dispatch".to_owned(), "exit".to_owned()]
+            ))
+        );
+        let expected_logout = current_username()
+            .and_then(|user| user.into_string().ok())
+            .map(|user| {
+                (
+                    "loginctl".to_owned(),
+                    vec!["terminate-user".to_owned(), user],
+                )
+            });
+        assert_eq!(
+            session_command_for(SessionAction::Logout, None),
+            expected_logout
+        );
+        assert_eq!(
+            session_command_for(SessionAction::Logout, Some("")),
+            expected_logout
+        );
+        assert_eq!(session_command_for(SessionAction::Lock, None), None);
+        assert_eq!(
+            session_command_for(SessionAction::Lock, Some("instance")),
+            None
+        );
+        assert_eq!(session_command_for(SessionAction::Command, None), None);
+    }
+
+    #[test]
+    fn stream_handles_partial_lines_and_eof() -> io::Result<()> {
+        let (mut writer, reader) = UnixStream::pair()?;
+        let mut stream = event_stream(reader)?;
+        writer.write_all(b"workspace>>")?;
+        assert!(stream.drain_events().is_empty());
+        assert!(!stream.is_closed());
+        writer.write_all(b"2\nurgent>>0x12")?;
+        assert_eq!(
+            stream.drain_events(),
+            vec![HyprlandEvent::WorkspaceChanged("2".to_owned())]
+        );
+        writer.write_all(b"34\n")?;
+        assert_eq!(
+            stream.drain_events(),
+            vec![HyprlandEvent::Urgent("0x1234".to_owned())]
+        );
+        drop(writer);
+        assert!(stream.drain_events().is_empty());
+        assert!(stream.is_closed());
+        Ok(())
+    }
+
+    #[test]
+    fn stream_discards_oversized_partial_line_and_recovers() -> io::Result<()> {
+        let (mut writer, reader) = UnixStream::pair()?;
+        let mut stream = event_stream(reader)?;
+        let writer_thread = std::thread::spawn(move || -> io::Result<()> {
+            let chunk = vec![b'x'; 16 * 1024];
+            for _ in 0..18 {
+                writer.write_all(&chunk)?;
+            }
+            writer.write_all(b"workspace>>ignored\nworkspace>>9\n")?;
+            writer.flush()
+        });
+        let mut collected = Vec::new();
+        for _ in 0..64 {
+            collected.extend(stream.drain_events());
+            if !collected.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        writer_thread
+            .join()
+            .map_err(|_| io::Error::other("writer thread panicked"))??;
+        collected.extend(stream.drain_events());
+        assert_eq!(
+            collected,
+            vec![HyprlandEvent::WorkspaceChanged("9".to_owned())]
+        );
+        assert!(stream.pending.len() <= MAX_PENDING_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_user_password_builds_runtime_with_io_driver() {
+        let result = verify_user_password("non-empty-probe");
+        assert!(!matches!(result, Ok(true)));
+    }
+}

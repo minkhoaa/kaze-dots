@@ -18,11 +18,13 @@
 - Source [packages.sh](packages.sh) from both installers. Install official Arch packages before AUR builds,
   and keep AUR helper/package failures non-fatal so core dotfile deployment is not blocked.
   The minimal font set includes the Noto CJK collection for on-demand native text rendering.
-- [bootstrap.sh](bootstrap.sh) defaults to branch `main` and hands off to [install.sh](install.sh).
+- [bootstrap.sh](bootstrap.sh) defaults to branch `main`, derives its HTTPS connectivity probe from the target repo origin (or `KAZE_NET_CHECK_URL`), and hands off to [install.sh](install.sh).
   [install.sh](install.sh) defaults to `--profile full` and `--dm kaze` (native `kaze-shell greeter` via `greetd`
-  + minimal Hyprland config + public `greeter-sync` cache), builds `kaze-shell` automatically when missing or
-  outdated (including changes to the English shell catalog; only requesting `rust` when `cargo`/`rustup`
-  is absent), and records system-level greeter artifacts in `system-changes.env` for `rollback.sh --system`.
+  + `kaze-pam-helper` + minimal Hyprland config + public `greeter-sync` cache), builds `kaze-shell`, `kaze-dmenu`
+  and `kaze-pam-helper` automatically when missing or outdated (only requesting `rust` when `cargo`/`rustup`
+  is absent), runs `kaze-tune --apply` dynamically when `--tune` is active (default when packages and system setup
+  run; opt-out via `--no-tune`, plus opt-in `--optimize-mirrors`), and records system-level greeter, tuning and
+  mirror artifacts in `system-changes.env` for `rollback.sh --system`.
   Keep install status and actionable errors on the terminal; do not create install log files.
 - [apply.sh](apply.sh) links an already-built release shell if present; it is not a Rust build step.
 - Put session dependencies in [kaze-session.target](../config/systemd/user/kaze-session.target).

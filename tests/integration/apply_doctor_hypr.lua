@@ -1013,14 +1013,14 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
       -- kaze-shell/config.toml seeded cleanly and zero noctalia artifacts created
       local kshell_cfg = read_file(sb.config .. "/kaze-shell/config.toml") or ""
-      assert_contains(kshell_cfg, '[layout]\npreset = "island"\n', "kaze-shell/config.toml must seed default layout preset")
+      assert_contains(kshell_cfg, 'builtin = "Kanagawa"\n', "kaze-shell/config.toml must seed default builtin theme")
       assert_true(not lexists(sb.config .. "/noctalia/config.toml"), "apply.sh must not seed noctalia/config.toml")
       assert_true(not lexists(sb.config .. "/noctalia/palettes/Kaze-Swiss.json"), "apply.sh must not seed noctalia palettes")
 
-      -- Seeded empty placeholder files
       local placeholders = {
         sb.config .. "/foot/themes/kaze-shell",
         sb.config .. "/gtk-3.0/kaze-shell.css",
+        sb.config .. "/gtk-3.0/kaze-style.css",
         sb.config .. "/gtk-4.0/kaze-shell.css",
       }
       for _, p in ipairs(placeholders) do
@@ -1028,11 +1028,10 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         assert_eq(read_file(p), "", "newly seeded placeholder must be empty: " .. p)
       end
 
-      -- gtk-3.0/gtk.css imports
       local gtk_css = read_file(sb.config .. "/gtk-3.0/gtk.css") or ""
       assert_eq(count_occurrences(gtk_css, "kaze-shell.css"), 1, "gtk.css must import kaze-shell.css once")
       assert_eq(count_occurrences(gtk_css, "kaze-thunar.css"), 1, "gtk.css must import kaze-thunar.css once")
-      assert_eq(count_occurrences(gtk_css, "kaze-style.css"), 0, "gtk.css must not import kaze-style.css")
+      assert_eq(count_occurrences(gtk_css, "kaze-style.css"), 1, "gtk.css must import kaze-style.css once")
 
       -- Ensure no blocked system commands were invoked
       local log_data = read_file(sb.log) or ""
@@ -1130,7 +1129,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
       assert_true(is_symlink(sb.data .. "/kaze-dots/lua/kaze"), "lua/kaze symlink must exist in spaced XDG_DATA_HOME")
 
       local kshell_cfg = read_file(sb.config .. "/kaze-shell/config.toml") or ""
-      assert_contains(kshell_cfg, '[layout]\npreset = "island"\n', "spaced XDG_CONFIG_HOME must seed kaze-shell/config.toml")
+      assert_contains(kshell_cfg, 'builtin = "Kanagawa"\n', "spaced XDG_CONFIG_HOME must seed kaze-shell/config.toml")
 
       -- Reapply in spaced paths to verify spaced baseline preservation
       local r2 = run_apply(sb, { "--yes" })
@@ -1816,6 +1815,79 @@ return {
         return value_contains_str(b[1], "SUPER + Q", true)
       end)
       assert_true(has_keybinds, "keybinds module must still load after core fails")
+    end)
+  end)
+
+  test("bb.hypr.cursor_env_hybrid_gpu_and_uwsm_compat", function()
+    with_sandbox({ minimal_bins = true }, function(sb)
+      assert_eq(run_apply(sb, { "--yes" }).rc, 0, "apply failed")
+
+      local res, cap = eval_hyprland_lua(sb, abs_repo, { UWSM_ID = "hyprland-uwsm" })
+      assert_eq(res.rc, 0, "hyprland.lua under UWSM must load cleanly:\n" .. res.combined)
+      assert_eq(cap.env["HYPRLAND_NO_SD_VARS"], nil, "UWSM session must not force HYPRLAND_NO_SD_VARS=1")
+      assert_eq(cap.env["HYPRCURSOR_THEME"], "Adwaita", "must export HYPRCURSOR_THEME")
+      assert_eq(cap.env["HYPRCURSOR_SIZE"], "24", "must export HYPRCURSOR_SIZE")
+      assert_true(value_has_kv(cap.config, "no_hardware_cursors", 1) or value_has_kv(cap.config, "no_hardware_cursors", 2), "must configure cursor.no_hardware_cursors")
+
+      local fs = require("kaze.fs")
+      local drm_hybrid = sb.root .. "/drm-hybrid"
+      fs.mkdir_p(drm_hybrid .. "/card0/device")
+      fs.mkdir_p(drm_hybrid .. "/card1/device")
+      write_file(drm_hybrid .. "/card0/device/vendor", "0x10de\n")
+      write_file(drm_hybrid .. "/card1/device/vendor", "0x8086\n")
+      local drm_single = sb.root .. "/drm-single"
+      fs.mkdir_p(drm_single .. "/card0/device")
+      write_file(drm_single .. "/card0/device/vendor", "0x8086\n")
+
+      local hypr_user = require("kaze.hypr_user")
+      assert_eq(hypr_user.has_hybrid_nvidia_gpu(drm_hybrid), true, "must detect hybrid NVIDIA + Intel GPUs")
+      assert_eq(hypr_user.has_hybrid_nvidia_gpu(drm_single), false, "single Intel GPU is not hybrid")
+      assert_eq(hypr_user.no_hardware_cursors({}, drm_hybrid), 1, "hybrid NVIDIA defaults to software cursors (1)")
+      assert_eq(hypr_user.no_hardware_cursors({}, drm_single), 2, "single GPU defaults to auto (2)")
+      assert_eq(hypr_user.no_hardware_cursors({ no_hardware_cursors = false }, drm_hybrid), 0, "explicit false overrides to 0")
+      assert_eq(hypr_user.no_hardware_cursors({ no_hardware_cursors = true }, drm_single), 1, "explicit true overrides to 1")
+
+      fs.mkdir_p(sb.data .. "/applications")
+      write_file(sb.data .. "/applications/bad-uwsm.desktop", "[Desktop Entry]\nName=Bad\nExec=uwsm-app -- foo\n")
+      local r_doc = run_doctor(sb, { "--offline" })
+      assert_contains(r_doc.combined, "user desktop entry calls uwsm-app outside UWSM session", "kaze-doctor must warn on uwsm-app desktop entry outside UWSM")
+    end)
+  end)
+
+  test("bb.doctor.resources_budget_and_json", function()
+    with_sandbox({ minimal_bins = true }, function(sb)
+      local json = require("kaze.json")
+      local fs = require("kaze.fs")
+
+      local r_bad = run_doctor(sb, { "--json" })
+      assert_eq(r_bad.rc, 2, "--json without --resources must exit 2")
+
+      local fake_proc = sb.root .. "/fake_proc"
+      fs.mkdir_p(fake_proc .. "/1234")
+      write_file(fake_proc .. "/1234/status", "Name:\tkaze-shell\nThreads:\t4\n")
+      write_file(fake_proc .. "/1234/smaps_rollup", "Pss:\t57344 kB\n")
+      fs.mkdir_p(fake_proc .. "/1235")
+      write_file(fake_proc .. "/1235/status", "Name:\tfoot\nThreads:\t1\n")
+      write_file(fake_proc .. "/1235/smaps_rollup", "Pss:\t6144 kB\n")
+
+      local r_txt = run_doctor(sb, { "--resources" }, { env = { KAZE_DOCTOR_PROC_ROOT = fake_proc } })
+      assert_eq(r_txt.rc, 0, "--resources text failed:\n" .. r_txt.combined)
+      assert_contains(r_txt.stdout, "<= 65 MiB", "--resources text must show 65 MiB T0 budget")
+      assert_contains(r_txt.stdout, "<= 95 MiB", "--resources text must show 95 MiB session budget")
+
+      local r_json = run_doctor(sb, { "--resources", "--json" }, { env = { KAZE_DOCTOR_PROC_ROOT = fake_proc } })
+      assert_eq(r_json.rc, 0, "--resources --json failed:\n" .. r_json.combined)
+      local parsed = json.decode(r_json.stdout)
+      assert_eq(parsed.shell.running, true, "shell.running must be true")
+      assert_eq(parsed.shell.pid, 1234, "shell.pid must match")
+      assert_eq(parsed.shell.pss_mib, 56, "shell.pss_mib must be 56.0")
+      assert_eq(parsed.shell.threads, 4, "shell.threads must be 4")
+      assert_eq(parsed.shell.budget_pss_mib, 65, "shell budget_pss_mib must be 65")
+      assert_eq(parsed.shell.budget_threads, 7, "shell budget_threads must be 7")
+      assert_eq(parsed.shell.ok, true, "shell.ok must be true")
+      assert_eq(parsed.session.budget_pss_mib, 95, "session budget_pss_mib must be 95")
+      assert_eq(parsed.session.pss_mib, 62, "session pss_mib must sum kaze-shell + foot")
+      assert_eq(parsed.portals.count, 0, "portals.count must be 0")
     end)
   end)
 end

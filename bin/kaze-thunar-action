@@ -1,7 +1,5 @@
 #!/usr/bin/env lua
 
--- Kaze Thunar custom-action helper (stateless, zero-dependency Lua 5.5+ CLI).
--- Actions: terminal | yazi | editor | copy-path | copy-image | wallpaper | extract | compress | checksum
 
 local script = arg and arg[0] or ""
 local data = os.getenv("XDG_DATA_HOME") or ""
@@ -248,7 +246,6 @@ local function do_extract(paths_arg)
         return 1
     end
 
-    -- Inspect top-level entries to prevent tarbombs and unsafe absolute/parent paths.
     local roots = {}
     local root_count = 0
     local single_root = nil
@@ -325,7 +322,7 @@ local function do_checksum(paths_arg)
         return 1
     end
     local out = fs.capture("sha256sum -- " .. q(path) .. " 2>/dev/null")
-    local hash = out and out:match("^([0-9a-fA-F]+)%s+")
+    local hash = out and out:match("^\\?([0-9a-fA-F]+)%s+")
     if not hash then
         notify("Checksum failed", "Could not hash " .. basename(path), "critical")
         return 1

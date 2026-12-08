@@ -6,9 +6,8 @@ local bin_dir = fs.home() .. "/.local/bin/"
 local cli = fs.shell_quote(bin_dir .. "kaze-session")
 local display_cli = fs.shell_quote(bin_dir .. "kaze-display")
 local signature = os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or ""
--- Persist initial boot timestamp across `hyprctl reload` so early `monitor.added`
--- events fired before `hyprland.start` still observe the 5s startup grace, while
--- `hyprctl reload` never re-arms it.
+local uwsm_id = os.getenv("UWSM_ID") or ""
+local uwsm_finalize = os.getenv("UWSM_FINALIZE_VARNAMES") or ""
 _G._kaze_boot_at = _G._kaze_boot_at or os.time()
 local last_added_at = nil
 
@@ -44,7 +43,14 @@ hl.on("monitor.removed", function(mon)
 end)
 
 hl.on("hyprland.shutdown", function()
-    local cmd = "HYPRLAND_INSTANCE_SIGNATURE=" .. fs.shell_quote(signature) .. " " .. cli .. " stop 2>&1"
+    local env_prefix = "HYPRLAND_INSTANCE_SIGNATURE=" .. fs.shell_quote(signature)
+    if uwsm_id ~= "" then
+        env_prefix = env_prefix .. " UWSM_ID=" .. fs.shell_quote(uwsm_id)
+    end
+    if uwsm_finalize ~= "" then
+        env_prefix = env_prefix .. " UWSM_FINALIZE_VARNAMES=" .. fs.shell_quote(uwsm_finalize)
+    end
+    local cmd = env_prefix .. " " .. cli .. " stop 2>&1"
     local proc = io.popen(cmd, "r")
     if not proc then return end
     local out = proc:read("*a")

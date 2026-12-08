@@ -1,0 +1,26 @@
+[package]
+name = "kaze-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+gpu-gles = []
+
+[dependencies]
+cosmic-text.workspace = true
+image.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+resvg.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true
+unicode-bidi.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -3,7 +3,7 @@
 # Single source of truth for official Arch Linux [core]/[extra] and AUR packages.
 # Sourced by scripts/install.sh and scripts/install-packages.sh.
 
-PKG_MIN_DESKTOP=(hyprland)
+PKG_MIN_DESKTOP=(hyprland libical libqalculate)
 PKG_MIN_PORTALS=(xdg-desktop-portal xdg-desktop-portal-hyprland xdg-desktop-portal-gtk dconf libnotify)
 PKG_MIN_TERM=(foot zsh zsh-autosuggestions zsh-syntax-highlighting zsh-completions)
 PKG_MIN_AUDIO=(pipewire pipewire-pulse pipewire-alsa wireplumber)
@@ -30,6 +30,7 @@ PKG_SHELL_BUILD=(rust gcc pkgconf)
 PKG_FULL_CAPTURE=(wf-recorder ffmpeg wl-mirror)
 PKG_FULL_APPS=(thunar adw-gtk-theme papirus-icon-theme xdg-user-dirs yazi imv zathura zathura-pdf-poppler)
 PKG_FULL_IME=(gnome-keyring fcitx5 fcitx5-gtk noto-fonts noto-fonts-emoji)
+PKG_OFFICIAL_FONTS=(ttf-cascadia-code-nerd inter-font noto-fonts noto-fonts-cjk noto-fonts-emoji)
 PKG_FULL_CLI=(fzf zoxide eza bat ripgrep fd starship fastfetch)
 
 FULL_EXTRA_PACKAGES=(

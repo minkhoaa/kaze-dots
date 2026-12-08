@@ -1,14 +1,28 @@
-# kaze-dots Starship prompt: minimal single-line config using ANSI color names
-# Adapts automatically to kaze-shell's dark/light Foot terminal palette.
 "$schema" = 'https://starship.rs/config-schema.json'
 
 add_newline = false
 command_timeout = 500
 
-format = "$directory$git_branch$git_status$cmd_duration$character"
+format = "$username$hostname$directory$git_branch$git_state$git_status$character"
+right_format = "$rust$lua$python$nodejs$golang$c$direnv$cmd_duration$jobs$status"
+
+[username]
+show_always = false
+style_user = "dimmed yellow"
+style_root = "bold red"
+format = "[$user]($style)@"
+
+[hostname]
+ssh_only = true
+style = "dimmed cyan"
+format = "[$hostname]($style) "
 
 [directory]
 style = "bold blue"
+repo_root_style = "bold cyan"
+repo_root_format = "[$before_root_path]($before_repo_root_style)[$repo_root]($repo_root_style)[$path]($style)[$read_only]($read_only_style) "
+read_only = " [ro]"
+read_only_style = "red"
 truncation_length = 3
 truncation_symbol = ".../"
 
@@ -17,13 +31,17 @@ symbol = ""
 format = "[$branch(:$remote_branch)]($style) "
 style = "magenta"
 
+[git_state]
+format = '[\($state( $progress_current/$progress_total)\)]($style) '
+style = "bold yellow"
+
 [git_status]
-format = "([$all_status$ahead_behind]($style) )"
+format = '([\[$all_status$ahead_behind\]]($style) )'
 style = "cyan"
 conflicted = "="
-ahead = "ahead ${count} "
-behind = "behind ${count} "
-diverged = "ahead ${ahead_count}, behind ${behind_count} "
+ahead = "^${count}"
+behind = "v${count}"
+diverged = "^${ahead_count}v${behind_count}"
 untracked = "?"
 stashed = "*"
 modified = "!"
@@ -31,20 +49,59 @@ staged = "+"
 renamed = "R"
 deleted = "D"
 
+[rust]
+format = "[rs:$version]($style) "
+style = "dimmed red"
+
+[lua]
+format = "[lua:$version]($style) "
+style = "dimmed blue"
+
+[python]
+format = "[py:$version($virtualenv)]($style) "
+style = "dimmed yellow"
+
+[nodejs]
+format = "[node:$version]($style) "
+style = "dimmed green"
+
+[golang]
+format = "[go:$version]($style) "
+style = "dimmed cyan"
+
+[c]
+format = "[cc:$version]($style) "
+style = "dimmed bright-black"
+
+[direnv]
+disabled = false
+format = "[env]($style) "
+style = "dimmed cyan"
+
 [cmd_duration]
 min_time = 2_000
 format = "[$duration]($style) "
 style = "yellow"
 
+[jobs]
+threshold = 1
+symbol = ""
+format = '[\[$number\]]($style) '
+style = "bright-black"
+
+[status]
+disabled = false
+format = '[\[exit $status\]]($style) '
+style = "bold red"
+
 [character]
 success_symbol = "[>](green)"
 error_symbol = "[>](red)"
 vimcmd_symbol = "[<](bright-black)"
-vimcmd_replace_one_symbol = "[<](magenta)"
-vimcmd_replace_symbol = "[<](magenta)"
-vimcmd_visual_symbol = "[<](yellow)"
+vimcmd_replace_one_symbol = "[R](magenta)"
+vimcmd_replace_symbol = "[R](magenta)"
+vimcmd_visual_symbol = "[V](yellow)"
 
-# Disable slow or noisy cloud/container/orchestration modules
 [aws]
 disabled = true
 

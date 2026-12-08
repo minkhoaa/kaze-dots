@@ -4,49 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "kaze-shell"
-path = "src/main.rs"
-
 [lints]
 workspace = true
 
 [dependencies]
-calloop.workspace = true
-calloop-wayland-source.workspace = true
-kaze-core.workspace = true
-kaze-ext-bar.workspace = true
-kaze-ext-capture.workspace = true
-kaze-ext-canvas.workspace = true
-kaze-ext-cc.workspace = true
-kaze-ext-clipboard.workspace = true
-kaze-ext-corners.workspace = true
-kaze-ext-dock.workspace = true
-kaze-ext-idle.workspace = true
-kaze-ext-island.workspace = true
-kaze-ext-launcher.workspace = true
-kaze-ext-notify.workspace = true
-kaze-ext-osd.workspace = true
-kaze-ext-polkit.workspace = true
-kaze-ext-session.workspace = true
-kaze-ext-settings.workspace = true
-kaze-ext-switcher.workspace = true
-kaze-ext-tray.workspace = true
-kaze-ext-wallpaper.workspace = true
-kaze-ext-theming.workspace = true
-kaze-greeter.workspace = true
-kaze-hypr.workspace = true
-kaze-ipc.workspace = true
-kaze-lock.workspace = true
-kaze-plugin-rt.workspace = true
-kaze-sys.workspace = true
-kaze-ui = { workspace = true, features = ["backend"] }
-kaze-wm.workspace = true
-libc.workspace = true
-notify.workspace = true
-serde_json.workspace = true
-smithay-client-toolkit.workspace = true
-zeroize.workspace = true
 
 [dev-dependencies]
-image.workspace = true
+tempfile.workspace = true

@@ -25,7 +25,7 @@ fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="full"
-STYLE="island"
+STYLE="dynamic-island"
 STYLE_EXPLICIT=false
 DRY_RUN=false
 SKIP_PACKAGES=false
@@ -37,6 +37,9 @@ SET_ZSH="auto"
 SET_ZSH_EXPLICIT=false
 SYSTEM_SETUP="auto"
 SYSTEM_SETUP_EXPLICIT=false
+KAZE_TUNE="auto"
+KAZE_TUNE_EXPLICIT=false
+OPTIMIZE_MIRRORS=false
 DM_CHOICE="auto"
 DM_EXPLICIT=false
 AUR_HELPER="auto"
@@ -60,14 +63,19 @@ services and Display Manager, and records the active profile and visual style un
 
 Options:
   --profile <minimal|full>      Select installation profile (default: full)
-  --style <preset>              Select kaze-shell layout preset (default: island)
-                                  Presets: island, zentui, swiss, ghost
-                                  Aliases: dynamic-island, omarchy, omarchy-rail, swiss-grid, ghost-zero
+  --style <preset>              Select visual layout preset (default: dynamic-island)
+                                  Angular: omarchy-rail, swiss-grid, corner-hud, ghost-zero
+                                  Dynamic: dynamic-island, hardware-notch, glass-studio, floating-rail
+                                  Retro:   tui-hacker, retro-90s, cinema-frame
   --dm <none|kaze|ly|greetd>    Official display manager (default: kaze; none = TTY1)
   --aur <none|yay-bin|paru-bin> AUR helper built after core install (default: yay-bin)
   --rebuild-shell               Force rebuilding kaze-shell release binary from source
   --system-setup                Enable systemd/audio/group/font setup explicitly
   --skip-system-setup           Skip systemd/audio/group/font setup
+  --tune                        Apply Kaze dynamic system & high-speed network tuning (kaze-tune)
+  --no-tune                     Skip Kaze dynamic system & network tuning
+  --optimize-mirrors            Optimize Pacman mirrors via kaze-mirror --fast --apply before pacman
+  --no-optimize-mirrors         Skip pre-install mirror optimization (default)
   --no-hybrid-gpu               Do not seed drm_devices / prefer_mesa_egl in new user.lua
   --replace-conflicts           In --yes mode, replace hard conflicts (pulseaudio) atomically via pacman --ask=4
   --snapshot                    Require a Snapper pre/post Btrfs snapshot around system changes
@@ -100,7 +108,7 @@ while (( $# > 0 )); do
             ;;
         --style)
             if (( $# < 2 )) || [[ -z "${2:-}" ]]; then
-                echo "install.sh: --style requires a preset name (island, zentui, swiss, ghost)" >&2
+                echo "install.sh: --style requires a preset name (e.g. dynamic-island, omarchy-rail, swiss-grid, glass-studio)" >&2
                 exit 2
             fi
             STYLE="$2"
@@ -152,6 +160,24 @@ while (( $# > 0 )); do
         --skip-system-setup)
             SYSTEM_SETUP="false"
             SYSTEM_SETUP_EXPLICIT=true
+            shift
+            ;;
+        --tune)
+            KAZE_TUNE="true"
+            KAZE_TUNE_EXPLICIT=true
+            shift
+            ;;
+        --no-tune)
+            KAZE_TUNE="false"
+            KAZE_TUNE_EXPLICIT=true
+            shift
+            ;;
+        --optimize-mirrors)
+            OPTIMIZE_MIRRORS=true
+            shift
+            ;;
+        --no-optimize-mirrors)
+            OPTIMIZE_MIRRORS=false
             shift
             ;;
         --no-hybrid-gpu)
@@ -249,13 +275,19 @@ case "$AUR_HELPER" in
 esac
 
 case "$STYLE" in
-    island|zentui|swiss|ghost) ;;
-    dynamic-island|hardware-notch|glass-studio|concave-notch|glass|macos) STYLE="island" ;;
-    omarchy|omarchy-rail|rail|brutalist|tui-hacker|tui|hacker|floating-rail) STYLE="zentui" ;;
-    swiss-grid|notion|corner-hud|floating-islands|retro-90s|retro|win95|pixel|cinema-frame|cinema) STYLE="swiss" ;;
-    ghost-zero|zero-bar) STYLE="ghost" ;;
+    omarchy-rail|swiss-grid|corner-hud|ghost-zero|dynamic-island|hardware-notch|glass-studio|floating-rail|tui-hacker|retro-90s|cinema-frame) ;;
+    brutalist|omarchy|rail|zentui) STYLE="omarchy-rail" ;;
+    swiss|notion)                  STYLE="swiss-grid" ;;
+    floating-islands)              STYLE="corner-hud" ;;
+    ghost|zero-bar)                STYLE="ghost-zero" ;;
+    island)                        STYLE="dynamic-island" ;;
+    concave-notch)                 STYLE="hardware-notch" ;;
+    glass|macos)                   STYLE="glass-studio" ;;
+    tui|hacker)                    STYLE="tui-hacker" ;;
+    retro|win95|pixel)             STYLE="retro-90s" ;;
+    cinema)                        STYLE="cinema-frame" ;;
     *)
-        echo "install.sh: invalid style '$STYLE' (expected: island, zentui, swiss, ghost)" >&2
+        echo "install.sh: invalid style '$STYLE' (expected: omarchy-rail, swiss-grid, corner-hud, ghost-zero, dynamic-island, hardware-notch, glass-studio, floating-rail, tui-hacker, retro-90s, cinema-frame)" >&2
         exit 2
         ;;
 esac
@@ -329,6 +361,13 @@ resolve_effective_defaults() {
             SYSTEM_SETUP="true"
         fi
     fi
+    if [[ "$KAZE_TUNE" == "auto" ]]; then
+        if [[ "$SKIP_PACKAGES" == false && "$SYSTEM_SETUP" == "true" ]]; then
+            KAZE_TUNE="true"
+        else
+            KAZE_TUNE="false"
+        fi
+    fi
     if [[ "$DM_CHOICE" == "auto" ]]; then
         if [[ "$SKIP_PACKAGES" == true ]]; then
             DM_CHOICE="none"
@@ -350,10 +389,9 @@ resolve_effective_defaults() {
 
 DATA_HOME=$(realpath -ms -- "${XDG_DATA_HOME:-$HOME/.local/share}")
 CONFIG_HOME=$(realpath -ms -- "${XDG_CONFIG_HOME:-$HOME/.config}")
-STATE_HOME=$(realpath -ms -- "${XDG_STATE_HOME:-$HOME/.local/state}")
 BIN_HOME="$HOME/.local/bin"
 PROFILE_FILE="$CONFIG_HOME/kaze/profile"
-LAYOUT_STATE_FILE="$STATE_HOME/kaze/layout-state.toml"
+STYLE_FILE="$CONFIG_HOME/kaze/style"
 LAST_BACKUP="$CONFIG_HOME/kaze/last-backup"
 
 if [[ "$DRY_RUN" == true ]]; then
@@ -398,6 +436,10 @@ if [[ "$DRY_RUN" == true ]]; then
         echo "Pacman command: sudo pacman -Syu ${PACMAN_FLAGS[*]} ${ALL_PACMAN_PACKAGES[*]}"
     fi
     echo "System setup: $SYSTEM_SETUP"
+    echo "Kaze tune: $KAZE_TUNE"
+    if [[ "$OPTIMIZE_MIRRORS" == true ]]; then
+        echo "Mirror optimize: kaze-mirror --fast --apply"
+    fi
     if [[ "$NEED_SHELL_BUILD" == true ]]; then
         echo "Shell build: cargo build --release --locked (in $REPO_DIR/kaze-shell)"
     else
@@ -421,7 +463,7 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "  CONFIG_HOME=$CONFIG_HOME"
     echo "  DATA_HOME=$DATA_HOME"
     echo "  PROFILE_FILE=$PROFILE_FILE (profile=$PROFILE, preserving hypr/user.lua)"
-    echo "  LAYOUT_STATE_FILE=$LAYOUT_STATE_FILE (preset=$STYLE)"
+    echo "  STYLE_FILE=$STYLE_FILE (style=$STYLE)"
     if [[ "$SKIP_PACKAGES" == false ]] && [[ "$SET_ZSH" != "false" ]]; then
         echo "Default shell: chsh -s /usr/bin/zsh ${USER:-$(id -un)} (if not already zsh)"
     fi
@@ -433,6 +475,7 @@ fi
 
 PRE_PKGS_TMP=""
 ADDED_PKGS_TMP=""
+STATE_STAGE_DIR=""
 
 cleanup() {
     tui_cleanup
@@ -441,6 +484,7 @@ cleanup() {
     fi
     [[ -n "$PRE_PKGS_TMP" && -f "$PRE_PKGS_TMP" ]] && rm -f -- "$PRE_PKGS_TMP"
     [[ -n "$ADDED_PKGS_TMP" && -f "$ADDED_PKGS_TMP" ]] && rm -f -- "$ADDED_PKGS_TMP"
+    [[ -n "$STATE_STAGE_DIR" && -d "$STATE_STAGE_DIR" ]] && rm -rf -- "$STATE_STAGE_DIR"
     kaze_stop_sudo_keepalive
     kaze_cleanup_aur_tmp
 }
@@ -524,14 +568,16 @@ if [[ "$AUTO_YES" == true ]] || [[ "$PACMAN_NOCONFIRM" == true ]]; then
 fi
 
 NEEDS_SUDO=false
-if [[ "$SKIP_PACKAGES" == false || "$SYSTEM_SETUP" == "true" || "$SET_ZSH" == "true" || "$DM_CHOICE" != "none" || "$AUR_HELPER" != "none" ]]; then
+if [[ "$SKIP_PACKAGES" == false || "$SYSTEM_SETUP" == "true" || "$KAZE_TUNE" == "true" || "$OPTIMIZE_MIRRORS" == true || "$SET_ZSH" == "true" || "$DM_CHOICE" != "none" || "$AUR_HELPER" != "none" ]]; then
     NEEDS_SUDO=true
 fi
 
-TOTAL_STEPS=3 # Preflight + Deploy + Doctor
+TOTAL_STEPS=3
+[[ "$OPTIMIZE_MIRRORS" == true && "$SKIP_PACKAGES" == false ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$SKIP_PACKAGES" == false ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$NEED_SHELL_BUILD" == true ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$SYSTEM_SETUP" == "true" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
+[[ "$KAZE_TUNE" == "true" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$DM_CHOICE" != "none" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$AUR_HELPER" != "none" || ( "$SKIP_PACKAGES" == false && ${#AUR_PACKAGES[@]} -gt 0 ) ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
 [[ "$SET_ZSH" == "true" ]] && TOTAL_STEPS=$(( TOTAL_STEPS + 1 ))
@@ -617,7 +663,13 @@ if [[ "$NEEDS_SUDO" == true ]]; then
 fi
 log_ok "Targets ready (CONFIG_HOME=$CONFIG_HOME, DATA_HOME=$DATA_HOME)"
 
-# Step 2: Pacman packages (-Syu --needed; atomic conflict replacement via --ask=4 when approved)
+if [[ "$OPTIMIZE_MIRRORS" == true && "$SKIP_PACKAGES" == false ]]; then
+    echo ""
+    log_step "$STEP_NUM" "$TOTAL_STEPS" "Optimizing Pacman mirrors (kaze-mirror --fast --apply)"
+    STEP_NUM=$(( STEP_NUM + 1 ))
+    kaze_run_fast_mirrors "$REPO_DIR"
+fi
+
 if [[ "$SKIP_PACKAGES" == false ]]; then
     echo ""
     log_step "$STEP_NUM" "$TOTAL_STEPS" "Syncing & installing official Arch packages (${#ALL_PACMAN_PACKAGES[@]} pkgs)"
@@ -645,12 +697,18 @@ if [[ "$NEED_SHELL_BUILD" == true ]]; then
     kaze_build_shell "$REPO_DIR"
 fi
 
-# Step 4: System Setup (NetworkManager, Bluetooth, PipeWire, video group, fc-cache)
 if [[ "$SYSTEM_SETUP" == "true" ]]; then
     echo ""
     log_step "$STEP_NUM" "$TOTAL_STEPS" "Configuring system services, audio & font cache"
     STEP_NUM=$(( STEP_NUM + 1 ))
     kaze_run_system_setup "$TARGET_USER"
+fi
+
+if [[ "$KAZE_TUNE" == "true" ]]; then
+    echo ""
+    log_step "$STEP_NUM" "$TOTAL_STEPS" "Applying Kaze dynamic system & high-speed network tuning"
+    STEP_NUM=$(( STEP_NUM + 1 ))
+    kaze_run_tune "$REPO_DIR"
 fi
 
 # Step 5: Apply dotfiles, profile, visual style, shell layout preset, hybrid GPU seed & backup manifest
@@ -663,39 +721,55 @@ if [[ -e "$CONFIG_HOME/hypr/user.lua" || -L "$CONFIG_HOME/hypr/user.lua" ]]; the
     HAD_PREINSTALL_USER_LUA=true
 fi
 
-HAD_PREINSTALL_PROFILE=false
-PREINSTALL_PROFILE_CONTENT=""
-if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$PROFILE_FILE" ]] || [[ -L "$PROFILE_FILE" ]]; }; then
-    HAD_PREINSTALL_PROFILE=true
-    PREINSTALL_PROFILE_CONTENT="$(cat -- "$PROFILE_FILE")"
-fi
+HYPR_STYLE_FILE="$CONFIG_HOME/hypr/kaze-style.lua"
+GTK_STYLE_FILE="$CONFIG_HOME/gtk-3.0/kaze-style.css"
+THEME_BACKUP_FILE="$CONFIG_HOME/kaze/saved-theme.json"
+STATE_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kaze-state-stage.XXXXXX")"
 
-HAD_PREINSTALL_LAYOUT_STATE=false
-PREINSTALL_LAYOUT_STATE_CONTENT=""
-if [[ ! -f "$LAST_BACKUP" ]] && { [[ -f "$LAYOUT_STATE_FILE" ]] || [[ -L "$LAYOUT_STATE_FILE" ]]; }; then
-    HAD_PREINSTALL_LAYOUT_STATE=true
-    PREINSTALL_LAYOUT_STATE_CONTENT="$(cat -- "$LAYOUT_STATE_FILE")"
-fi
+stage_preinstall_state_file() {
+    local src="$1" name="$2"
+    if [[ ! -f "$LAST_BACKUP" ]] && { [[ -e "$src" ]] || [[ -L "$src" ]]; }; then
+        cp -a -- "$src" "$STATE_STAGE_DIR/$name"
+    fi
+}
+
+stage_preinstall_state_file "$PROFILE_FILE" "profile"
+stage_preinstall_state_file "$STYLE_FILE" "style"
+stage_preinstall_state_file "$HYPR_STYLE_FILE" "hypr-style.lua"
+stage_preinstall_state_file "$GTK_STYLE_FILE" "gtk-style.css"
+stage_preinstall_state_file "$THEME_BACKUP_FILE" "saved-theme.json"
 
 "$REPO_DIR/scripts/apply.sh" ${APPLY_FLAGS[@]+"${APPLY_FLAGS[@]}"}
+if [[ "$SYSTEM_SETUP" == "true" ]] && command -v fc-cache >/dev/null 2>&1; then
+    fc-cache -f >/dev/null 2>&1 || true
+fi
+
+for state_f in "$PROFILE_FILE" "$STYLE_FILE" "$HYPR_STYLE_FILE" "$GTK_STYLE_FILE" "$THEME_BACKUP_FILE"; do
+    if [[ -L "$state_f" ]]; then
+        rm -f -- "$state_f"
+    fi
+done
 
 mkdir -p -- "$(dirname -- "$PROFILE_FILE")"
-printf '%s\n' "$PROFILE" > "$PROFILE_FILE"
+profile_tmp="$(mktemp -- "$PROFILE_FILE.XXXXXXXX")"
+printf '%s\n' "$PROFILE" > "$profile_tmp"
+chmod 0644 -- "$profile_tmp"
+mv -fT -- "$profile_tmp" "$PROFILE_FILE"
 
-SHELL_PRESET="$(kaze_style_to_shell_preset "$STYLE")"
-KAZE_DOTS_DIR="$REPO_DIR" KAZE_STYLE_QUIET=1 "$BIN_HOME/kaze-style" --no-reload "$SHELL_PRESET" >/dev/null
+KAZE_DOTS_DIR="$REPO_DIR" KAZE_STYLE_QUIET=1 "$BIN_HOME/kaze-style" --no-reload "$STYLE" >/dev/null
 
 record_state_file() {
-    local dst="$1" had_pre="$2" pre_content="$3"
+    local dst="$1" stage_name="$2"
     if [[ ! -f "$LAST_BACKUP" ]]; then
         return 0
     fi
-    local backup_dir rel_path saved_path
+    local backup_dir rel_path saved_path staged_src
     backup_dir="$(<"$LAST_BACKUP")"
+    staged_src="$STATE_STAGE_DIR/$stage_name"
     if [[ -d "$backup_dir" ]] && [[ -f "$backup_dir/installed.list" ]]; then
         if ! grep -Fxq "$dst" "$backup_dir/installed.list" 2>/dev/null; then
             printf '%s\n' "$dst" >> "$backup_dir/installed.list"
-            if [[ "$had_pre" == true ]] && [[ -f "$backup_dir/backed_up.list" ]]; then
+            if { [[ -e "$staged_src" ]] || [[ -L "$staged_src" ]]; } && [[ -f "$backup_dir/backed_up.list" ]]; then
                 rel_path="${dst#"$HOME"/}"
                 if [[ "$rel_path" == "$dst" ]]; then
                     rel_path="_abs/${dst#/}"
@@ -703,7 +777,7 @@ record_state_file() {
                 saved_path="$backup_dir/files/$rel_path"
                 if [[ ! -e "$saved_path" ]] && [[ ! -L "$saved_path" ]]; then
                     mkdir -p -- "$(dirname -- "$saved_path")"
-                    printf '%s\n' "$pre_content" > "$saved_path"
+                    cp -aT -- "$staged_src" "$saved_path"
                     printf '%s\t%s\n' "$rel_path" "$dst" >> "$backup_dir/backed_up.list"
                 fi
             fi
@@ -711,9 +785,16 @@ record_state_file() {
     fi
 }
 
-record_state_file "$PROFILE_FILE" "$HAD_PREINSTALL_PROFILE" "$PREINSTALL_PROFILE_CONTENT"
-record_state_file "$LAYOUT_STATE_FILE" "$HAD_PREINSTALL_LAYOUT_STATE" "$PREINSTALL_LAYOUT_STATE_CONTENT"
-log_ok "Profile '${PROFILE}' and layout preset '${SHELL_PRESET}' recorded under $CONFIG_HOME/kaze & $STATE_HOME/kaze"
+record_state_file "$PROFILE_FILE" "profile"
+record_state_file "$STYLE_FILE" "style"
+record_state_file "$HYPR_STYLE_FILE" "hypr-style.lua"
+record_state_file "$GTK_STYLE_FILE" "gtk-style.css"
+if [[ -f "$THEME_BACKUP_FILE" ]] || [[ -e "$STATE_STAGE_DIR/saved-theme.json" ]] || [[ -L "$STATE_STAGE_DIR/saved-theme.json" ]]; then
+    record_state_file "$THEME_BACKUP_FILE" "saved-theme.json"
+fi
+rm -rf -- "$STATE_STAGE_DIR"
+STATE_STAGE_DIR=""
+log_ok "Profile '${PROFILE}' and style '${STYLE}' recorded under $CONFIG_HOME/kaze"
 
 HYBRID_GPU_SEEDED=false
 if [[ "$HAD_PREINSTALL_USER_LUA" == false && "$GPU_MODE" == "hybrid-laptop" && "$AUTO_HYBRID_GPU" == true ]]; then

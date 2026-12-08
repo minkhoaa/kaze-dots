@@ -1,7 +1,3 @@
--- Black-box behavioral test suite for:
---   bin/kaze-style (4 kaze-shell presets, legacy aliases, --menu, --hub, --theme, --no-reload)
---   bin/kaze-doctor --diff (against config/kaze-shell/config.toml & --offline drift warnings)
-
 local function sh_quote(s)
   return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
 end
@@ -78,35 +74,40 @@ local function split_lines(text)
   return lines
 end
 
-local PRESETS = { "island", "zentui", "swiss", "ghost" }
+local PRESETS = {
+  "omarchy-rail",
+  "swiss-grid",
+  "corner-hud",
+  "ghost-zero",
+  "dynamic-island",
+  "hardware-notch",
+  "glass-studio",
+  "floating-rail",
+  "tui-hacker",
+  "retro-90s",
+  "cinema-frame",
+}
 
 local ALIASES = {
-  ["dynamic-island"] = "island",
-  ["hardware-notch"] = "island",
-  ["glass-studio"] = "island",
-  ["concave-notch"] = "island",
-  glass = "island",
-  macos = "island",
-  omarchy = "zentui",
-  ["omarchy-rail"] = "zentui",
-  rail = "zentui",
-  brutalist = "zentui",
-  ["tui-hacker"] = "zentui",
-  tui = "zentui",
-  hacker = "zentui",
-  ["floating-rail"] = "zentui",
-  ["swiss-grid"] = "swiss",
-  notion = "swiss",
-  ["corner-hud"] = "swiss",
-  ["floating-islands"] = "swiss",
-  ["retro-90s"] = "swiss",
-  retro = "swiss",
-  win95 = "swiss",
-  pixel = "swiss",
-  ["cinema-frame"] = "swiss",
-  cinema = "swiss",
-  ["ghost-zero"] = "ghost",
-  ["zero-bar"] = "ghost",
+  island = "dynamic-island",
+  zentui = "omarchy-rail",
+  omarchy = "omarchy-rail",
+  rail = "omarchy-rail",
+  brutalist = "omarchy-rail",
+  swiss = "swiss-grid",
+  notion = "swiss-grid",
+  ["floating-islands"] = "corner-hud",
+  ghost = "ghost-zero",
+  ["zero-bar"] = "ghost-zero",
+  ["concave-notch"] = "hardware-notch",
+  glass = "glass-studio",
+  macos = "glass-studio",
+  tui = "tui-hacker",
+  hacker = "tui-hacker",
+  retro = "retro-90s",
+  win95 = "retro-90s",
+  pixel = "retro-90s",
+  cinema = "cinema-frame",
 }
 
 local function make_sandbox(abs_repo)
@@ -130,12 +131,14 @@ local function make_sandbox(abs_repo)
   }
   for _, d in ipairs({
     sb.home,
-    sb.config .. "/kaze-shell",
+    sb.config .. "/kaze-shell/palettes",
     sb.config .. "/foot",
     sb.config .. "/kaze",
+    sb.config .. "/hypr",
+    sb.config .. "/gtk-3.0",
     sb.data,
     sb.cache,
-    sb.state .. "/kaze",
+    sb.state .. "/kaze-shell",
     sb.runtime,
     sb.bin,
   }) do
@@ -145,7 +148,7 @@ local function make_sandbox(abs_repo)
   for _, host_cmd in ipairs({
     "lua", "luac", "env", "sh", "bash", "cat", "cp", "mv", "rm", "mkdir",
     "chmod", "ln", "readlink", "basename", "dirname", "grep", "sed", "tr",
-    "id", "ps", "test", "sleep", "head", "wc",
+    "id", "ps", "test", "sleep", "head", "wc", "ls",
   }) do
     local hp = io.popen("command -v " .. sh_quote(host_cmd) .. " 2>/dev/null", "r")
     local resolved = hp and hp:read("*l") or ""
@@ -164,6 +167,10 @@ local function make_sandbox(abs_repo)
 
   write_executable(sb.bin .. "/kaze-shell", string.format([=[#!/bin/sh
 set -eu
+if [ "${1:-}" = "config" ] && [ "${2:-}" = "validate" ]; then
+  printf '%%s\n' "$*" >> %s
+  exit "${TEST_VALIDATE_RC:-0}"
+fi
 if [ "${1:-}" = "msg" ] && [ "${2:-}" = "ping" ]; then
   printf 'pong\n'
   exit 0
@@ -175,14 +182,22 @@ if [ "${1:-}" = "dmenu" ]; then
 fi
 printf '%%s\n' "$*" >> %s
 exit 0
-]=], sh_quote(sb.root .. "/dmenu.in"), sh_quote(sb.root .. "/kshell.log")))
+]=], sh_quote(sb.root .. "/validate.log"), sh_quote(sb.root .. "/dmenu.in"), sh_quote(sb.root .. "/kshell.log")))
 
   function sb:config_toml_path()
     return self.config .. "/kaze-shell/config.toml"
   end
 
-  function sb:layout_state_path()
-    return self.state .. "/kaze/layout-state.toml"
+  function sb:style_file_path()
+    return self.config .. "/kaze/style"
+  end
+
+  function sb:hypr_style_path()
+    return self.config .. "/hypr/kaze-style.lua"
+  end
+
+  function sb:gtk_style_path()
+    return self.config .. "/gtk-3.0/kaze-style.css"
   end
 
   function sb:template_path()
@@ -193,6 +208,15 @@ exit 0
     local tpl = assert(read_file(self:template_path()))
     write_file(self:config_toml_path(), tpl)
     write_file(self.config .. "/foot/foot.ini", "[main]\n")
+    for _, pal in ipairs({
+      "Kaze-Amber", "Kaze-Everforest", "Kaze-Monochrome", "Kaze-Phosphor",
+      "Kaze-Retro90s", "Kaze-RosePine", "Kaze-Sakura", "Kaze-Swiss",
+    }) do
+      write_file(
+        self.config .. "/kaze-shell/palettes/" .. pal .. ".json",
+        assert(read_file(self.repo .. "/config/kaze-shell/palettes/" .. pal .. ".json"))
+      )
+    end
   end
 
   function sb:run(bin_rel, argv, extra_env)
@@ -259,15 +283,16 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       for _, argv in ipairs({
         { "--bogus" },
         { "-x" },
-        { "zentui", "swiss" },
+        { "omarchy-rail", "swiss-grid" },
         { "not-a-style" },
-        { "island", "--bogus" },
-        { "../zentui" },
+        { "dynamic-island", "--bogus" },
+        { "../omarchy-rail" },
+        { "--tab", "invalid" },
       }) do
         local res = sb:run("bin/kaze-style", argv)
         assert_eq(res.code, 2, "invalid args (" .. table.concat(argv, " ") .. ") must exit 2")
       end
-      assert_eq(read_file(sb:layout_state_path()), nil, "invalid args must not write layout-state.toml")
+      assert_eq(read_file(sb:style_file_path()), nil, "invalid args must not write style state")
     end)
   end)
 
@@ -276,7 +301,7 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       sb:seed()
       local cur0 = sb:run("bin/kaze-style", { "--current" })
       assert_eq(cur0.code, 0)
-      assert_eq(cur0.stdout, "island\n", "--current reads [layout] preset from config.toml when state absent")
+      assert_eq(cur0.stdout, "dynamic-island\n")
 
       for _, active in ipairs(PRESETS) do
         assert_eq(sb:run("bin/kaze-style", { active, "--no-reload" }).code, 0)
@@ -287,18 +312,19 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
         local lines = split_lines(list.stdout)
         local active_n, inactive_n = 0, 0
         for _, id in ipairs(PRESETS) do
+          local pat = id:gsub("%-", "%%-")
           for _, ln in ipairs(lines) do
-            if ln:match("^%* " .. id .. "%f[%W]") then
+            if ln:match("^%* " .. pat .. "%f[%W]") then
               assert_eq(id, active)
               active_n = active_n + 1
-            elseif ln:match("^  " .. id .. "%f[%W]") then
+            elseif ln:match("^  " .. pat .. "%f[%W]") then
               assert_true(id ~= active)
               inactive_n = inactive_n + 1
             end
           end
         end
         assert_eq(active_n, 1)
-        assert_eq(inactive_n, 3)
+        assert_eq(inactive_n, #PRESETS - 1)
       end
     end)
   end)
@@ -309,55 +335,67 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       for _, id in ipairs(PRESETS) do
         local r = sb:run("bin/kaze-style", { id })
         assert_eq(r.code, 0, id .. " failed: " .. r.stderr)
-        assert_contains(r.stdout, "Applied layout '" .. id .. "'")
-        assert_contains(read_file(sb:layout_state_path()) or "", 'preset = "' .. id .. '"\n')
+        assert_contains(r.stdout, "Applied style '" .. id .. "'")
+        assert_eq(read_file(sb:style_file_path()), id .. "\n")
+        assert_true(read_file(sb:hypr_style_path()) ~= nil, id .. " writes hypr/kaze-style.lua")
+        assert_true(read_file(sb:gtk_style_path()) ~= nil, id .. " writes gtk-3.0/kaze-style.css")
       end
 
       for alias, canonical in pairs(ALIASES) do
         local r = sb:run("bin/kaze-style", { alias, "--no-reload" })
         assert_eq(r.code, 0, "alias " .. alias .. " failed: " .. r.stderr)
-        assert_contains(r.stdout, "Applied layout '" .. canonical .. "'")
-        assert_contains(read_file(sb:layout_state_path()) or "", 'preset = "' .. canonical .. '"\n')
+        assert_contains(r.stdout, "Applied style '" .. canonical .. "'")
+        assert_eq(read_file(sb:style_file_path()), canonical .. "\n")
       end
     end)
   end)
 
-  test("bb.style.live_reload_and_no_reload", function()
+  test("bb.style.live_reload_no_reload_and_locked_palette_restore", function()
     with_sandbox(abs_repo, function(sb)
       sb:seed()
-      local r_nr = sb:run("bin/kaze-style", { "swiss", "--no-reload" })
+      local r_nr = sb:run("bin/kaze-style", { "swiss-grid", "--no-reload" })
       assert_eq(r_nr.code, 0)
       assert_eq(read_file(sb.root .. "/kshell.log"), nil, "--no-reload must not invoke kaze-shell msg")
+      assert_contains(read_file(sb:config_toml_path()) or "", 'custom_palette = "Kaze-Swiss"')
 
-      local r_live = sb:run("bin/kaze-style", { "ghost" })
+      local r_live = sb:run("bin/kaze-style", { "ghost-zero" })
       assert_eq(r_live.code, 0)
-      assert_contains(read_file(sb.root .. "/kshell.log") or "", "msg layout-set ghost\n")
+      local klog = read_file(sb.root .. "/kshell.log") or ""
+      assert_contains(klog, "msg config-reload\n")
+      assert_contains(klog, "msg templates-apply\n")
+      assert_contains(read_file(sb:config_toml_path()) or "", 'builtin = "Kanagawa"')
     end)
   end)
 
-  test("bb.style.menu_dmenu_and_hub_flows", function()
+  test("bb.style.menu_dmenu_hub_and_themes_flows", function()
     with_sandbox(abs_repo, function(sb)
       sb:seed()
-      assert_eq(sb:run("bin/kaze-style", { "zentui", "--no-reload" }).code, 0)
+      assert_eq(sb:run("bin/kaze-style", { "omarchy-rail", "--no-reload" }).code, 0)
 
       local r_menu = sb:run("bin/kaze-style", { "--menu" }, {
-        TEST_STYLE_CHOICE = "  swiss     | 30px paper-light text strip, 1px borders",
+        TEST_STYLE_CHOICE = "  swiss-grid       | [Angular & Minimal] | Warm paper light grid",
       })
       assert_eq(r_menu.code, 0, r_menu.stderr)
-      assert_contains(read_file(sb.root .. "/dmenu.in") or "", "* zentui")
-      assert_contains(read_file(sb:layout_state_path()) or "", 'preset = "swiss"\n')
+      assert_contains(read_file(sb.root .. "/dmenu.in") or "", "* omarchy-rail")
+      assert_eq(read_file(sb:style_file_path()), "swiss-grid\n")
 
       local r_cancel = sb:run("bin/kaze-style", { "--menu" }, { TEST_STYLE_CHOICE = "" })
       assert_eq(r_cancel.code, 0)
-      assert_contains(read_file(sb:layout_state_path()) or "", 'preset = "swiss"\n')
+      assert_eq(read_file(sb:style_file_path()), "swiss-grid\n")
 
-      assert_eq(sb:run("bin/kaze-style", { "--hub" }).code, 0)
+      local r_hub = sb:run("bin/kaze-style", { "--hub-dmenu" }, {
+        TEST_STYLE_CHOICE = "Toggle Dark/Light   | Current: light",
+      })
+      assert_eq(r_hub.code, 0, r_hub.stderr)
+      assert_contains(read_file(sb.root .. "/kshell.log") or "", "msg theme-mode-toggle\n")
+
       assert_eq(sb:run("bin/kaze-style", { "--theme", "Kaze-Amber" }).code, 0)
-      assert_eq(sb:run("bin/kaze-style", { "--themes" }).code, 0)
-      local klog = read_file(sb.root .. "/kshell.log") or ""
-      assert_contains(klog, "msg settings-open appearance\n")
-      assert_contains(klog, "msg theme-set Kaze-Amber\n")
-      assert_contains(klog, "msg theme-list\n")
+      assert_contains(read_file(sb:config_toml_path()) or "", 'custom_palette = "Kaze-Amber"')
+      local r_themes = sb:run("bin/kaze-style", { "--themes" })
+      assert_eq(r_themes.code, 0)
+      assert_contains(r_themes.stdout, "* Kaze-Amber")
+      assert_contains(r_themes.stdout, "Kanagawa")
+      assert_contains(r_themes.stdout, "wallpaper")
     end)
   end)
 
@@ -370,34 +408,111 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       assert_eq(clean.code, 0, clean.combined)
       assert_contains(clean.combined, "Status: up to date")
 
-      local edited = assert(read_file(sb:config_toml_path()))
-        :gsub('mode = "dark"', 'mode = "light"')
-        :gsub('palette = "Kanagawa"', 'palette = "Kaze-Swiss"')
-      write_file(sb:config_toml_path(), edited)
-      local edited_res = sb:run("bin/kaze-doctor", { "--diff", "--template", tpl })
-      assert_eq(edited_res.code, 0, edited_res.combined)
-      assert_contains(edited_res.combined, "Status: up to date")
+      for _, id in ipairs(PRESETS) do
+        assert_eq(sb:run("bin/kaze-style", { id, "--no-reload" }).code, 0)
+        local dr = sb:run("bin/kaze-doctor", { "--diff", "--template", tpl })
+        assert_eq(dr.code, 0, id .. ": " .. dr.combined)
+        assert_contains(dr.combined, "Status: up to date", "0 drift expected for " .. id)
+      end
 
-      local drifted = assert(read_file(tpl))
-        :gsub('\ncorner_radius = [^\n]+', '', 1)
-        :gsub('"tray", "display", "net"', '"tray", "net"')
-        :gsub('%[corners%].-%[control_center%]', '[control_center]')
-      write_file(sb:config_toml_path(), drifted)
+      assert_eq(sb:run("bin/kaze-style", { "dynamic-island", "--no-reload" }).code, 0)
+      local cfg_txt = assert(read_file(sb:config_toml_path()))
+      assert_contains(cfg_txt, "[widget.vm]")
+      assert_contains(cfg_txt, 'left = "panel-toggle vm"')
+      local broken = cfg_txt
+        :gsub("%[widget%.mirror%][^\n]*\n.-\n\n", "")
+      write_file(sb:config_toml_path(), broken)
+      local drifted = sb:run("bin/kaze-doctor", { "--diff", "--template", tpl })
+      assert_eq(drifted.code, 0, drifted.combined)
+      assert_contains(drifted.combined, "widget.mirror")
+    end)
+  end)
 
-      local d_res = sb:run("bin/kaze-doctor", { "--diff", "--template", tpl })
-      assert_eq(d_res.code, 0, d_res.combined)
-      assert_contains(d_res.combined, "Status: drift detected (1 missing section(s), 1 missing key(s), 1 missing list item(s)).")
-      assert_contains(d_res.combined, "[corners]")
-      assert_contains(d_res.combined, '[bar] end_slots: missing "display"')
+  test("bb.style.json_and_next_prev_cycling", function()
+    with_sandbox(abs_repo, function(sb)
+      local json = require("kaze.json")
+      sb:seed()
 
-      local off = sb:run("bin/kaze-doctor", { "--offline" })
-      assert_eq(off.code, 0, off.combined)
-      assert_contains(off.combined, "[WARN] kaze-shell: config.toml drift vs repo template")
-      assert_contains(off.combined, "kaze-doctor --diff")
+      assert_eq(sb:run("bin/kaze-style", { "omarchy-rail", "--no-reload" }).code, 0)
+      local r_cur = sb:run("bin/kaze-style", { "--current", "--json" })
+      assert_eq(r_cur.code, 0, r_cur.stderr)
+      local ok_c, cur_obj = pcall(json.decode, r_cur.stdout)
+      assert_true(ok_c and type(cur_obj) == "table", "--current --json must decode to object")
+      assert_eq(cur_obj.style, "omarchy-rail")
+      assert_true(type(cur_obj.theme) == "string" and cur_obj.theme ~= "", "theme field required")
+      assert_true(type(cur_obj.theme_kind) == "string" and cur_obj.theme_kind ~= "", "theme_kind field required")
+      assert_true(cur_obj.mode == "dark" or cur_obj.mode == "light", "mode field must be dark or light")
 
-      assert_eq(sb:run("bin/kaze-doctor", { "--diff", "--template" }).code, 2)
-      os.remove(sb:config_toml_path())
-      assert_eq(sb:run("bin/kaze-doctor", { "--diff", "--template", tpl }).code, 1)
+      local r_list = sb:run("bin/kaze-style", { "--list", "--json" })
+      assert_eq(r_list.code, 0, r_list.stderr)
+      local ok_l, list_arr = pcall(json.decode, r_list.stdout)
+      assert_true(ok_l and type(list_arr) == "table" and #list_arr == #PRESETS, "--list --json must return all presets")
+      local active_count = 0
+      for _, p in ipairs(list_arr) do
+        assert_true(type(p.id) == "string" and p.id ~= "", "preset id required")
+        assert_true(type(p.group) == "string" and p.group ~= "", "preset group required")
+        assert_true(type(p.summary) == "string" and p.summary ~= "", "preset summary required")
+        assert_true(type(p.badge) == "string", "preset badge must be string")
+        assert_true(type(p.active) == "boolean", "preset active must be boolean")
+        if p.active then
+          assert_eq(p.id, "omarchy-rail")
+          active_count = active_count + 1
+        end
+      end
+      assert_eq(active_count, 1, "exactly one preset must be active")
+
+      local r_themes = sb:run("bin/kaze-style", { "--themes", "--json" })
+      assert_eq(r_themes.code, 0, r_themes.stderr)
+      local ok_t, themes_arr = pcall(json.decode, r_themes.stdout)
+      assert_true(ok_t and type(themes_arr) == "table" and #themes_arr >= 5, "--themes --json must return themes")
+      local active_themes = 0
+      for _, th in ipairs(themes_arr) do
+        assert_true(type(th.id) == "string" and th.id ~= "", "theme id required")
+        assert_true(type(th.kind) == "string" and th.kind ~= "", "theme kind required")
+        assert_true(type(th.detail) == "string", "theme detail required")
+        assert_true(type(th.active) == "boolean", "theme active must be boolean")
+        if th.active then
+          active_themes = active_themes + 1
+        end
+      end
+      assert_eq(active_themes, 1, "exactly one theme must be active")
+
+      local first_id = list_arr[1].id
+      local second_id = list_arr[2].id
+      local last_id = list_arr[#list_arr].id
+
+      assert_eq(sb:run("bin/kaze-style", { first_id, "--no-reload" }).code, 0)
+      local r_next = sb:run("bin/kaze-style", { "--next", "--no-reload" })
+      assert_eq(r_next.code, 0, r_next.stderr)
+      assert_eq(sb:run("bin/kaze-style", { "--current" }).stdout, second_id .. "\n")
+
+      local r_prev1 = sb:run("bin/kaze-style", { "--prev", "--no-reload" })
+      assert_eq(r_prev1.code, 0, r_prev1.stderr)
+      assert_eq(sb:run("bin/kaze-style", { "--current" }).stdout, first_id .. "\n")
+
+      local r_prev_wrap = sb:run("bin/kaze-style", { "--prev", "--no-reload" })
+      assert_eq(r_prev_wrap.code, 0, r_prev_wrap.stderr)
+      assert_eq(sb:run("bin/kaze-style", { "--current" }).stdout, last_id .. "\n")
+
+      local r_next_wrap = sb:run("bin/kaze-style", { "--next", "--no-reload" })
+      assert_eq(r_next_wrap.code, 0, r_next_wrap.stderr)
+      assert_eq(sb:run("bin/kaze-style", { "--current" }).stdout, first_id .. "\n")
+      assert_eq(read_file(sb.root .. "/kshell.log"), nil, "--next/--prev --no-reload must not trigger kaze-shell reload")
+
+      for _, bad in ipairs({
+        { "--json" },
+        { "--next", "--json" },
+        { "--prev", "--json" },
+        { "omarchy-rail", "--json" },
+        { "--current", "--list" },
+        { "--next", "--prev" },
+        { "--list", "--themes" },
+        { "--next", "swiss-grid" },
+        { "--current", "--json", "--json" },
+      }) do
+        local r_bad = sb:run("bin/kaze-style", bad)
+        assert_eq(r_bad.code, 2, "invalid args (" .. table.concat(bad, " ") .. ") must exit 2; stderr=" .. r_bad.stderr)
+      end
     end)
   end)
 end

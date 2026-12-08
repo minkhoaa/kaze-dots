@@ -1,0 +1,27 @@
+[package]
+name = "kaze-shell-wayland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["gpu-gles"]
+gpu-gles = ["kaze-render/gpu-gles"]
+
+[dependencies]
+bitflags.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+kaze-core.workspace = true
+kaze-render.workspace = true
+kaze-theme.workspace = true
+kaze-ui.workspace = true
+thiserror.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
+xkbcommon.workspace = true
+

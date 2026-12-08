@@ -1,14 +1,110 @@
 #!/usr/bin/env lua
 
-if #arg > 0 then
-    if #arg == 1 and (arg[1] == "-h" or arg[1] == "--help") then
-        io.stdout:write("Usage: kaze-keys [--list]\n")
-        os.exit(0)
+local function print_usage(out)
+    out:write("Usage: kaze-keys [--list] [--json] [--group NAME] [--search QUERY] [--exec | --print | --copy] [-h|--help]\n")
+end
+
+local mode = nil
+local json_out = false
+local group_filter = nil
+local search_query = nil
+
+do
+    local function set_mode(new_mode)
+        if mode ~= nil then
+            io.stderr:write("kaze-keys: conflicting or duplicate mode flag\n")
+            print_usage(io.stderr)
+            os.exit(2)
+        end
+        mode = new_mode
     end
-    if #arg > 1 or arg[1] ~= "--list" then
-        io.stderr:write(string.format("kaze-keys: unknown option '%s'\nUsage: kaze-keys [--list]\n", tostring(arg[1])))
-        os.exit(2)
+
+    local i = 1
+    while i <= #arg do
+        local a = arg[i]
+        if a == "-h" or a == "--help" then
+            print_usage(io.stdout)
+            os.exit(0)
+        elseif a == "--list" or a == "--exec" or a == "--print" or a == "--copy" then
+            set_mode(a:sub(3))
+        elseif a == "--json" then
+            if json_out then
+                io.stderr:write("kaze-keys: duplicate option '--json'\n")
+                print_usage(io.stderr)
+                os.exit(2)
+            end
+            json_out = true
+        elseif a == "--group" then
+            if group_filter ~= nil then
+                io.stderr:write("kaze-keys: duplicate option '--group'\n")
+                print_usage(io.stderr)
+                os.exit(2)
+            end
+            i = i + 1
+            local val = arg[i]
+            if type(val) ~= "string" or not val:find("%S") then
+                io.stderr:write("kaze-keys: --group requires a non-empty name\n")
+                print_usage(io.stderr)
+                os.exit(2)
+            end
+            group_filter = val:match("^%s*(.-)%s*$")
+        elseif a:sub(1, 8) == "--group=" then
+            if group_filter ~= nil then
+                io.stderr:write("kaze-keys: duplicate option '--group'\n")
+                print_usage(io.stderr)
+                os.exit(2)
+            end
+            local val = a:sub(9)
+            if not val:find("%S") then
+                io.stderr:write("kaze-keys: --group requires a non-empty name\n")
+                print_usage(io.stderr)
+                os.exit(2)
+            end
+            group_filter = val:match("^%s*(.-)%s*$")
+        elseif a == "--search" then
+            if search_query ~= nil then
+                io.stderr:write("kaze-keys: duplicate option '--search'\n")
+                print_usage(io.stderr)
+                os.exit(2)
+            end
+            i = i + 1
+            local val = arg[i]
+            if type(val) ~= "string" or not val:find("%S") then
+                io.stderr:write("kaze-keys: --search requires a non-empty query\n")
+                print_usage(io.stderr)
+                os.exit(2)
+            end
+            search_query = val:match("^%s*(.-)%s*$")
+        elseif a:sub(1, 9) == "--search=" then
+            if search_query ~= nil then
+                io.stderr:write("kaze-keys: duplicate option '--search'\n")
+                print_usage(io.stderr)
+                os.exit(2)
+            end
+            local val = a:sub(10)
+            if not val:find("%S") then
+                io.stderr:write("kaze-keys: --search requires a non-empty query\n")
+                print_usage(io.stderr)
+                os.exit(2)
+            end
+            search_query = val:match("^%s*(.-)%s*$")
+        else
+            io.stderr:write(string.format("kaze-keys: unknown option '%s'\n", tostring(a)))
+            print_usage(io.stderr)
+            os.exit(2)
+        end
+        i = i + 1
     end
+end
+
+if json_out and mode ~= nil and mode ~= "list" then
+    io.stderr:write("kaze-keys: --json cannot be combined with --" .. mode .. "\n")
+    print_usage(io.stderr)
+    os.exit(2)
+end
+
+if mode == nil then
+    mode = json_out and "json" or "interactive"
 end
 
 local script = (arg[0] or ""):gsub("'", "'\\''")
@@ -27,7 +123,9 @@ package.path = table.concat({
     package.path,
 }, ";")
 
+local fs = require("kaze.fs")
 local hypr_user = require("kaze.hypr_user")
+local json = require("kaze.json")
 local keybinds_data = require("kaze.keybinds_data")
 local popups = require("kaze.popups")
 
@@ -35,18 +133,234 @@ local env_home = os.getenv("HOME")
 local cfg = hypr_user.load({
     home = (not env_home or env_home == "") and "/" or nil,
 })
+local entries = keybinds_data.build(cfg)
 local rows = keybinds_data.format_rows(cfg)
+local items = {}
+do
+    local row_idx = 0
+    for _, entry in ipairs(entries) do
+        if entry.display ~= false then
+            row_idx = row_idx + 1
+            local row = rows[row_idx]
+            if row then
+                local key = type(entry.display) == "string" and entry.display or (entry.chord or "")
+                local desc = entry.display_desc or entry.desc or ""
+                items[#items + 1] = {
+                    group = entry.group or "Other",
+                    key = key,
+                    description = desc,
+                    kind = entry.kind or "unknown",
+                    live = false,
+                    row = row,
+                    action = entry,
+                }
+            end
+        end
+    end
+end
 
-if arg[1] == "--list" then
-    io.stdout:write(table.concat(rows, "\n") .. "\n")
+local hypr_live = (os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or "") ~= "" and fs.command_exists("hyprctl")
+if hypr_live and mode ~= "list" then
+    local raw = fs.capture("hyprctl -j binds 2>/dev/null")
+    if raw and raw:find("%S") then
+        local ok, live_binds = pcall(json.decode, raw)
+        if ok and type(live_binds) == "table" then
+            local seen = {}
+            for _, item in ipairs(items) do
+                seen[item.row] = true
+            end
+            for _, b in ipairs(live_binds) do
+                if type(b) == "table" and type(b.key) == "string" and b.key ~= "" and type(b.description) == "string" and b.description ~= "" then
+                    local row = string.format("[Live]  %-36s  %s", b.key, b.description)
+                    if not seen[row] then
+                        seen[row] = true
+                        items[#items + 1] = {
+                            group = "Live",
+                            key = b.key,
+                            description = b.description,
+                            kind = "dispatch",
+                            live = true,
+                            row = row,
+                            action = {
+                                kind = "dispatch",
+                                dispatcher = b.dispatcher,
+                                arg = b.arg,
+                            },
+                        }
+                    end
+                end
+            end
+        end
+    end
+end
+
+local group_low = group_filter and group_filter:lower() or nil
+local search_low = search_query and search_query:lower() or nil
+local filtered_rows = {}
+local filtered_json = {}
+local row_actions = {}
+
+for _, item in ipairs(items) do
+    local ok_group = (not group_low) or (item.group:lower() == group_low)
+    local ok_search = (not search_low)
+        or (item.key:lower():find(search_low, 1, true) ~= nil)
+        or (item.description:lower():find(search_low, 1, true) ~= nil)
+        or (item.group:lower():find(search_low, 1, true) ~= nil)
+    if ok_group and ok_search then
+        filtered_rows[#filtered_rows + 1] = item.row
+        row_actions[item.row] = item.action
+        if json_out then
+            filtered_json[#filtered_json + 1] = {
+                group = item.group,
+                key = item.key,
+                description = item.description,
+                kind = item.kind,
+                live = item.live,
+            }
+        end
+    end
+end
+
+if json_out then
+    io.stdout:write((#filtered_json == 0 and "[]" or json.encode(filtered_json)) .. "\n")
     os.exit(0)
 end
 
-local _, dmenu_err = popups.run_dmenu(rows, {
+if mode == "list" then
+    if #filtered_rows > 0 then
+        io.stdout:write(table.concat(filtered_rows, "\n") .. "\n")
+    end
+    os.exit(0)
+end
+
+local choice, dmenu_err = popups.run_dmenu(filtered_rows, {
     prompt = "Keys > ",
 })
 if dmenu_err then
     io.stderr:write("kaze-keys: " .. tostring(dmenu_err) .. "\n")
     os.exit(1)
+end
+if not choice or choice == "" then
+    os.exit(0)
+end
+if mode == "print" then
+    io.stdout:write(choice .. "\n")
+    os.exit(0)
+end
+if mode == "copy" then
+    if not fs.command_exists("wl-copy") then
+        io.stderr:write("kaze-keys: wl-copy not found in PATH\n")
+        os.exit(1)
+    end
+    local proc, popen_err = io.popen("wl-copy", "w")
+    if not proc then
+        io.stderr:write("kaze-keys: failed to start wl-copy: " .. tostring(popen_err) .. "\n")
+        os.exit(1)
+    end
+    local ok_w, write_err = proc:write(choice)
+    local ok_c, _, exit_code = proc:close()
+    if not ok_w then
+        io.stderr:write("kaze-keys: failed to write to wl-copy: " .. tostring(write_err) .. "\n")
+        os.exit(1)
+    end
+    if not (ok_c == true or ok_c == 0) then
+        io.stderr:write(string.format("kaze-keys: wl-copy exited with status %s\n", tostring(exit_code or ok_c)))
+        os.exit(1)
+    end
+    os.exit(0)
+end
+local DIR_MAP = {
+    left = "l",
+    right = "r",
+    up = "u",
+    down = "d",
+}
+
+local function hypr_dispatch(dispatcher, arg_str)
+    if not fs.command_exists("hyprctl") then
+        return
+    end
+    local cmd = "hyprctl dispatch " .. fs.shell_quote(dispatcher)
+    if type(arg_str) == "string" and arg_str ~= "" then
+        cmd = cmd .. " " .. fs.shell_quote(arg_str)
+    end
+    os.execute(cmd .. " >/dev/null 2>&1 || true")
+end
+
+local function run_action(act)
+    if type(act) ~= "table" then
+        return
+    end
+    local kind = act.kind
+    local args = type(act.args) == "table" and act.args or {}
+    if kind == "exec" and type(act.cmd) == "string" and act.cmd ~= "" then
+        popups.exec_detached(act.cmd)
+    elseif kind == "dispatch" and type(act.dispatcher) == "string" and act.dispatcher ~= "" then
+        hypr_dispatch(act.dispatcher, type(act.arg) == "string" and act.arg or "")
+    elseif kind == "window_close" then
+        hypr_dispatch("killactive")
+    elseif kind == "fullscreen" then
+        hypr_dispatch("fullscreen", args.mode == "maximized" and "1" or "0")
+    elseif kind == "float" then
+        hypr_dispatch("togglefloating")
+    elseif kind == "pin" then
+        hypr_dispatch("pin")
+    elseif kind == "window_center" then
+        hypr_dispatch("centerwindow")
+    elseif kind == "window_normalize" then
+        hypr_dispatch("resizeactive", "exact 55% 70%")
+        hypr_dispatch("centerwindow")
+    elseif kind == "window_pip" then
+        hypr_dispatch("setfloating")
+        hypr_dispatch("resizeactive", "exact 28% 28%")
+        hypr_dispatch("pin")
+    elseif kind == "window_resize_step" then
+        local dx = tonumber(args.x) or 0
+        local dy = tonumber(args.y) or 0
+        hypr_dispatch("resizeactive", string.format("%d%% %d%%", dx, dy))
+    elseif kind == "focus" then
+        if type(args.direction) == "string" and DIR_MAP[args.direction] then
+            hypr_dispatch("movefocus", DIR_MAP[args.direction])
+        elseif args.workspace ~= nil and tostring(args.workspace) ~= "" then
+            hypr_dispatch("workspace", tostring(args.workspace))
+        end
+    elseif kind == "window_move" then
+        if args.out_of_group then
+            hypr_dispatch("moveoutofgroup")
+        elseif type(args.direction) == "string" and DIR_MAP[args.direction] then
+            hypr_dispatch("movewindow", DIR_MAP[args.direction])
+        elseif args.workspace ~= nil and tostring(args.workspace) ~= "" then
+            hypr_dispatch("movetoworkspace", tostring(args.workspace))
+        end
+    elseif kind == "toggle_special" and type(act.workspace) == "string" and act.workspace ~= "" then
+        hypr_dispatch("togglespecialworkspace", act.workspace)
+    elseif kind == "group_toggle" then
+        hypr_dispatch("togglegroup")
+    elseif kind == "group_lock" then
+        hypr_dispatch("lockactivegroup", "toggle")
+    elseif kind == "group_next" then
+        hypr_dispatch("changegroupactive", "f")
+    elseif kind == "group_prev" then
+        hypr_dispatch("changegroupactive", "b")
+    elseif kind == "cycle_next" then
+        hypr_dispatch("cyclenext", args.prev and "prev" or "")
+    elseif kind == "submap" and type(act.submap) == "string" and act.submap ~= "" then
+        hypr_dispatch("submap", act.submap)
+    elseif kind == "focus_mode" and fs.command_exists("hyprctl") then
+        local opt_raw = fs.capture("hyprctl -j getoption animations:enabled 2>/dev/null") or ""
+        local ok_o, opt = pcall(json.decode, opt_raw)
+        if ok_o and type(opt) == "table" and opt.int == 0 then
+            os.execute("hyprctl reload >/dev/null 2>&1 || true")
+        else
+            os.execute("hyprctl --batch 'keyword animations:enabled 0; keyword decoration:shadow:enabled 0; keyword decoration:blur:enabled 0; keyword general:gaps_in 0; keyword general:gaps_out 0; keyword decoration:rounding 0' >/dev/null 2>&1 || true")
+        end
+        if fs.command_exists("kaze-shell") then
+            os.execute("kaze-shell msg dnd-toggle >/dev/null 2>&1 || true")
+        end
+    end
+end
+
+if mode == "exec" or hypr_live then
+    run_action(row_actions[choice])
 end
 os.exit(0)

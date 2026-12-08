@@ -1,0 +1,4547 @@
+use super::*;
+
+impl ShellGuiState {
+    pub(super) fn launcher_categories(&self) -> Vec<String> {
+        let mut categories: Vec<_> = self
+            .desktop_entries
+            .iter()
+            .flat_map(|entry| &entry.categories)
+            .cloned()
+            .collect();
+        categories.sort_unstable();
+        categories.dedup();
+        categories
+    }
+
+    pub(super) fn clipboard_indices(&self) -> Vec<usize> {
+        self.clipboard
+            .search(&self.clipboard_query)
+            .into_iter()
+            .filter(|&idx| match self.clipboard_filter {
+                extras::ClipboardFilter::All => true,
+                extras::ClipboardFilter::Pinned => {
+                    self.clipboard.entries.get(idx).is_some_and(|e| e.pinned)
+                }
+                extras::ClipboardFilter::Images => self
+                    .clipboard_meta
+                    .get(idx)
+                    .is_some_and(|m| m.mime.starts_with("image/")),
+                extras::ClipboardFilter::Links => {
+                    let is_img = self
+                        .clipboard_meta
+                        .get(idx)
+                        .is_some_and(|m| m.mime.starts_with("image/"));
+                    !is_img
+                        && self.clipboard.entries.get(idx).is_some_and(|e| {
+                            let trimmed = e.text.trim();
+                            (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                                && !trimmed.chars().any(char::is_whitespace)
+                        })
+                }
+            })
+            .collect()
+    }
+
+    fn control_center_unavailable_tabs(&self) -> Vec<ControlCenterTab> {
+        let mut unavailable_tabs = Vec::new();
+        if !self.bluetooth_available {
+            unavailable_tabs.push(ControlCenterTab::Bluetooth);
+        }
+        if !self.settings.config.weather.enabled {
+            unavailable_tabs.push(ControlCenterTab::Weather);
+        }
+        if self.battery_percent.is_none() && self.power_profiles.is_empty() {
+            unavailable_tabs.push(ControlCenterTab::Power);
+        }
+        unavailable_tabs
+    }
+
+    pub(super) fn control_center_visible_tabs(&self) -> Vec<ControlCenterTab> {
+        const ORDER: [ControlCenterTab; 13] = [
+            ControlCenterTab::Home,
+            ControlCenterTab::System,
+            ControlCenterTab::Media,
+            ControlCenterTab::Audio,
+            ControlCenterTab::Power,
+            ControlCenterTab::Network,
+            ControlCenterTab::Bluetooth,
+            ControlCenterTab::Notifications,
+            ControlCenterTab::Capture,
+            ControlCenterTab::Monitor,
+            ControlCenterTab::Weather,
+            ControlCenterTab::Calendar,
+            ControlCenterTab::ScreenTime,
+        ];
+        let cc = &self.settings.config.control_center;
+        let hidden: Vec<ControlCenterTab> = cc
+            .hidden_tabs
+            .iter()
+            .filter_map(|name| ControlCenterTab::parse(name))
+            .collect();
+        let unavailable = self.control_center_unavailable_tabs();
+        let mut tabs = vec![ControlCenterTab::Home];
+        if !cc.sidebar_order.is_empty() {
+            for name in &cc.sidebar_order {
+                if let Some(tab) = ControlCenterTab::parse(name.trim()) {
+                    if !tabs.contains(&tab) && !hidden.contains(&tab) && !unavailable.contains(&tab)
+                    {
+                        tabs.push(tab);
+                    }
+                }
+            }
+        }
+        for tab in ORDER {
+            if !tabs.contains(&tab) && !hidden.contains(&tab) && !unavailable.contains(&tab) {
+                tabs.push(tab);
+            }
+        }
+        tabs
+    }
+
+    fn control_center_tab_index(&self, active: ControlCenterTab) -> Option<usize> {
+        self.control_center_visible_tabs()
+            .iter()
+            .position(|tab| *tab == active)
+    }
+
+    pub(super) fn panel_max_body_size(&self, monitor_w: u32, monitor_h: u32) -> (f32, f32) {
+        let bar = BarGeometry {
+            bar_height: self.bar_height,
+            bar_margin_edge: self.bar_margin_edge,
+        };
+        let bar_pos = self
+            .settings
+            .config
+            .bars
+            .first()
+            .map(|b| b.position.as_str())
+            .unwrap_or("top");
+        let direction = match self.settings.config.shell.shadow.direction {
+            kaze_config::config_types::ShadowDirection::Center => {
+                kaze_render::core::styles::ShadowDirection::Center
+            }
+            kaze_config::config_types::ShadowDirection::Down => {
+                kaze_render::core::styles::ShadowDirection::Down
+            }
+            kaze_config::config_types::ShadowDirection::Up => {
+                kaze_render::core::styles::ShadowDirection::Up
+            }
+            kaze_config::config_types::ShadowDirection::Left => {
+                kaze_render::core::styles::ShadowDirection::Left
+            }
+            kaze_config::config_types::ShadowDirection::Right => {
+                kaze_render::core::styles::ShadowDirection::Right
+            }
+            kaze_config::config_types::ShadowDirection::DownLeft => {
+                kaze_render::core::styles::ShadowDirection::DownLeft
+            }
+            kaze_config::config_types::ShadowDirection::DownRight => {
+                kaze_render::core::styles::ShadowDirection::DownRight
+            }
+            kaze_config::config_types::ShadowDirection::UpLeft => {
+                kaze_render::core::styles::ShadowDirection::UpLeft
+            }
+            kaze_config::config_types::ShadowDirection::UpRight => {
+                kaze_render::core::styles::ShadowDirection::UpRight
+            }
+        };
+        let bleed = kaze_render::core::styles::SurfaceShadowBleed::compute(
+            kaze_render::core::styles::ShadowStyle {
+                direction,
+                alpha: self.settings.config.shell.shadow.alpha,
+            },
+            true,
+            kaze_ui::kit_layout::Style::POPUP_SHADOW_SAFETY_PAD,
+        );
+        let bleed_v = bleed.top + bleed.bottom;
+        let bleed_h = bleed.left + bleed.right;
+        let strip = self.bar_height as i32 + self.bar_margin_edge + 6;
+        let reserved_v = if matches!(bar_pos, "top" | "bottom") {
+            let top_y = bar.body_top_y(&self.settings.config).max(strip);
+            (top_y - bleed.top).max(0) + bleed_v + 12
+        } else {
+            24 + bleed_v
+        };
+        let reserved_h = if matches!(bar_pos, "left" | "right") {
+            strip + 16 + bleed_h
+        } else {
+            16 + bleed_h
+        };
+        let max_w = (monitor_w as i32 - reserved_h).max(280) as f32;
+        let max_h = (monitor_h as i32 - reserved_v).max(240) as f32;
+        (max_w, max_h)
+    }
+
+    pub(super) fn single_output_containing_rect(
+        &self,
+        rect: kaze_capture::screenshot_geometry::LogicalRect,
+    ) -> Option<String> {
+        let x1 = rect.x;
+        let y1 = rect.y;
+        let x2 = rect.x + rect.width.max(1);
+        let y2 = rect.y + rect.height.max(1);
+        let mut containing: Vec<&str> = self
+            .all_output_rects
+            .iter()
+            .filter_map(|(name, out)| {
+                let ox2 = out.x + out.width as i32;
+                let oy2 = out.y + out.height as i32;
+                (x1 >= out.x && y1 >= out.y && x2 <= ox2 && y2 <= oy2).then_some(name.as_str())
+            })
+            .collect();
+        if containing.len() == 1 {
+            return Some(containing.remove(0).to_owned());
+        }
+        if self.all_output_rects.len() == 1 {
+            return Some(self.all_output_rects[0].0.clone());
+        }
+        None
+    }
+
+    fn render_control_center_parity(
+        &mut self,
+        bar: BarGeometry,
+        notifications_only: bool,
+        interaction: panels::PanelInteraction<'_>,
+        max_body_size: Option<(f32, f32)>,
+    ) -> RenderedPanel {
+        self.refresh_uptime_cache(false);
+        let mut model = self.control_center.clone();
+        if notifications_only {
+            model.active_tab = ControlCenterTab::Notifications;
+        }
+        let tab_idx = self.control_center_tab_index(model.active_tab);
+        let (sidebar_indicator, tab_offset_y, tab_fade, smooth_vol, smooth_mic, smooth_bright) =
+            self.motion.sync_control_center(
+                model.active_tab,
+                tab_idx,
+                model.volume,
+                model.mic_volume,
+                model.brightness,
+                self.panel_slider.is_some(),
+            );
+        model.volume = smooth_vol;
+        model.mic_volume = smooth_mic;
+        model.brightness = smooth_bright;
+        let config = &self.settings.config;
+        model.audio_muted = self.audio_muted;
+        model.dnd = self.notifications.dnd;
+        model.network_status = self.network_status.clone();
+        model.bluetooth_connected_count = self.bluetooth_connected_count;
+        model.battery_percent = self.battery_percent;
+        model.battery_charging = self.battery_charging;
+        model.power_profile_name = self.power_profile.clone();
+        model.nightlight_forced = self.nightlight_forced;
+        model.media_playing = self.media_playing;
+        model.media_title = self.media_title.clone();
+        model.media_artist = self.media_artist.clone();
+        model.notification_count = self.notification_history.len() as u32;
+        model.cpu_percent = self.cpu_percent;
+        model.ram_percent = self.ram_percent;
+        model.date_text = self.date_text.clone();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let ui_now_ms = self.motion_elapsed_ms();
+        let ids: Vec<_> = self
+            .notification_history
+            .iter()
+            .rev()
+            .map(|item| item.id.to_string())
+            .collect();
+        let notif_timestamps: Vec<String> = self
+            .notification_history
+            .iter()
+            .rev()
+            .map(|item| {
+                if item.received_wall_ms > 0 {
+                    format_local_unix_time(item.received_wall_ms / 1000, "%H:%M")
+                } else {
+                    String::new()
+                }
+            })
+            .collect();
+        let notif_textures: Vec<Option<kaze_render::core::Texture>> = self
+            .notification_history
+            .iter()
+            .rev()
+            .map(|item| {
+                item.data
+                    .image_data
+                    .as_ref()
+                    .and_then(|img| img.pack_rgba())
+                    .and_then(|rgba| {
+                        let w = rgba.width();
+                        let h = rgba.height();
+                        kaze_render::core::Texture::new(w, h, rgba.into_raw())
+                    })
+            })
+            .collect();
+        let notif_action_owned: Vec<Vec<(String, String)>> = self
+            .notification_history
+            .iter()
+            .rev()
+            .map(|item| {
+                let mut pairs = Vec::new();
+                if let Some(code) =
+                    kaze_notification::extract_otp_code(&item.data.summary, &item.data.body)
+                {
+                    pairs.push((format!("kaze-copy-otp:{code}"), format!("Copy {code}")));
+                }
+                for pair in item.data.actions.as_chunks::<2>().0 {
+                    pairs.push((pair[0].clone(), pair[1].clone()));
+                }
+                pairs
+            })
+            .collect();
+        let notif_action_vecs: Vec<Vec<(&str, &str)>> = notif_action_owned
+            .iter()
+            .map(|pairs| {
+                pairs
+                    .iter()
+                    .map(|(k, l)| (k.as_str(), l.as_str()))
+                    .collect()
+            })
+            .collect();
+        let notification_meta: Vec<NotificationMeta<'_>> = self
+            .notification_history
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(idx, item)| NotificationMeta {
+                id: &ids[idx],
+                app_name: &item.data.app_name,
+                timestamp_text: &notif_timestamps[idx],
+                icon: notif_textures.get(idx).and_then(Option::as_ref),
+                actions: &notif_action_vecs[idx],
+                expanded: self.cc_expanded_notifications.contains(&item.id),
+            })
+            .collect();
+        let collapsed_notification_apps: Vec<&str> = self
+            .cc_collapsed_notification_apps
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let muted_notification_apps_owned = self.muted_notification_apps_list();
+        let muted_notification_apps: Vec<&str> = muted_notification_apps_owned
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let notifications: Vec<_> = self
+            .notification_history
+            .iter()
+            .rev()
+            .zip(&ids)
+            .map(|(item, id)| {
+                let age_ms = now_ms.saturating_sub(item.received_wall_ms);
+                let period = if item.received_wall_ms <= 0 || age_ms < 86_400_000 {
+                    panels::NotificationPeriod::Today
+                } else if age_ms < 172_800_000 {
+                    panels::NotificationPeriod::Yesterday
+                } else {
+                    panels::NotificationPeriod::Older
+                };
+                panels::NotificationEntry {
+                    id,
+                    title: &item.data.summary,
+                    body: &item.data.body,
+                    glyph: "bell",
+                    period,
+                }
+            })
+            .collect();
+        let uptime_raw = self.uptime_cached.clone();
+        let uptime = if uptime_raw.is_empty() {
+            String::new()
+        } else {
+            let localized =
+                kaze_core::i18n::tr_with("control-center.home.uptime", &[("uptime", &uptime_raw)]);
+            if localized.starts_with("!!") {
+                format!("Uptime - {uptime_raw}")
+            } else {
+                localized
+            }
+        };
+        let version = format!("Kaze Shell v{}", env!("CARGO_PKG_VERSION"));
+        let compositor = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        let stream_ids: Vec<String> = self
+            .audio_streams
+            .iter()
+            .map(|s| s.id.to_string())
+            .collect();
+        let audio_streams: Vec<panels::AudioStream<'_>> = self
+            .audio_streams
+            .iter()
+            .zip(&stream_ids)
+            .map(|(s, id)| panels::AudioStream {
+                id,
+                title: &s.title,
+                volume: s.volume,
+                muted: s.muted,
+            })
+            .collect();
+        let access_points: Vec<panels::NetworkAccessPoint<'_>> = self
+            .access_points
+            .iter()
+            .map(|ap| panels::NetworkAccessPoint {
+                id: &ap.id,
+                ssid: &ap.ssid,
+                signal: ap.signal,
+                secure: ap.secure,
+                saved: ap.saved,
+                connected: ap.connected,
+            })
+            .collect();
+        let bluetooth_devices: Vec<panels::BluetoothDevice<'_>> = self
+            .bluetooth_devices
+            .iter()
+            .map(|dev| panels::BluetoothDevice {
+                id: &dev.path,
+                title: &dev.name,
+                glyph: &dev.glyph,
+                state: if dev.connected {
+                    panels::BluetoothDeviceState::Connected
+                } else if dev.paired {
+                    panels::BluetoothDeviceState::Paired
+                } else {
+                    panels::BluetoothDeviceState::Available
+                },
+                battery: dev.battery,
+            })
+            .collect();
+        let power_profiles: Vec<&str> = self.power_profiles.iter().map(String::as_str).collect();
+        let audio_effects_profiles: Vec<&str> = self
+            .easyeffects
+            .effects_profiles(AudioEffectsProfileKind::Output)
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let active_audio_effects = self
+            .easyeffects
+            .active_effects_profile(AudioEffectsProfileKind::Output);
+        let audio_effects_input_profiles: Vec<&str> = self
+            .easyeffects
+            .effects_profiles(AudioEffectsProfileKind::Input)
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let active_audio_effects_input = self
+            .easyeffects
+            .active_effects_profile(AudioEffectsProfileKind::Input);
+        let output_dev_ids: Vec<String> =
+            self.audio_sinks.iter().map(|d| d.id.to_string()).collect();
+        let output_devices: Vec<AudioDevice<'_>> = self
+            .audio_sinks
+            .iter()
+            .zip(&output_dev_ids)
+            .map(|(dev, id)| AudioDevice {
+                id: id.as_str(),
+                name: &dev.label,
+                is_default: self.audio_output_device.as_deref() == Some(dev.label.as_str()),
+            })
+            .collect();
+        let input_dev_ids: Vec<String> = self
+            .audio_sources
+            .iter()
+            .map(|d| d.id.to_string())
+            .collect();
+        let input_devices: Vec<AudioDevice<'_>> = self
+            .audio_sources
+            .iter()
+            .zip(&input_dev_ids)
+            .map(|(dev, id)| AudioDevice {
+                id: id.as_str(),
+                name: &dev.label,
+                is_default: self.audio_input_device.as_deref() == Some(dev.label.as_str()),
+            })
+            .collect();
+        let audio_menu_stream_id = match self.cc_audio_menu {
+            Some(CcAudioMenu::Stream(sid)) => Some(sid.to_string()),
+            _ => None,
+        };
+        let audio_device_menu = match (&self.cc_audio_menu, audio_menu_stream_id.as_deref()) {
+            (Some(CcAudioMenu::Output), _) => Some(AudioMenuTarget::Output),
+            (Some(CcAudioMenu::Input), _) => Some(AudioMenuTarget::Input),
+            (Some(CcAudioMenu::Stream(_)), Some(sid)) => Some(AudioMenuTarget::Stream(sid)),
+            _ => None,
+        };
+        let monitor_subtitles: Vec<String> = self
+            .monitor_displays
+            .iter()
+            .map(|display| {
+                if display.logical_size.0 > 0 && display.logical_size.1 > 0 {
+                    format!(
+                        "{}x{} ({}x)",
+                        display.logical_size.0,
+                        display.logical_size.1,
+                        display.scale.max(1)
+                    )
+                } else {
+                    display.id.clone()
+                }
+            })
+            .collect();
+        let monitor_subtitle_refs: Vec<&str> =
+            monitor_subtitles.iter().map(String::as_str).collect();
+        let monitor_disabled_reasons: Vec<&str> = self
+            .monitor_displays
+            .iter()
+            .map(|display| {
+                if display.controllable {
+                    ""
+                } else if !self.settings.config.brightness.enable_ddcutil {
+                    "DDC/CI disabled in brightness settings"
+                } else {
+                    "Hardware brightness control unavailable"
+                }
+            })
+            .collect();
+        let monitors: Vec<panels::MonitorDisplay<'_>> = self
+            .monitor_displays
+            .iter()
+            .map(|display| panels::MonitorDisplay {
+                id: &display.id,
+                label: &display.label,
+                brightness: display.brightness,
+                controllable: display.controllable,
+            })
+            .collect();
+        let media_players: Vec<&str> = self.media_players.iter().map(String::as_str).collect();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let hide_past = config.control_center.calendar_tab.hide_past_events;
+        let past_grace = i64::from(
+            config
+                .control_center
+                .calendar_tab
+                .past_events_threshold_minutes,
+        )
+        .saturating_mul(60);
+        let calendar_event_lines: Vec<String> = self
+            .calendar
+            .events
+            .iter()
+            .filter(|ev| !ev.declined)
+            .filter(|ev| {
+                if let Some(day) = self.cc_cal_selected_day {
+                    cc_local_ymd_of(ev.start).is_some_and(|(y, m, d)| {
+                        y == self.cc_cal_year && m == self.cc_cal_month && d == day
+                    })
+                } else {
+                    !hide_past || ev.all_day || ev.end + past_grace >= now_unix
+                }
+            })
+            .take(12)
+            .map(|ev| {
+                let time = if ev.all_day {
+                    "All day".to_owned()
+                } else {
+                    format_local_unix_time(ev.start, "%H:%M")
+                };
+                if config.control_center.calendar_tab.show_events_location
+                    && !ev.location.trim().is_empty()
+                {
+                    format!("{time}  {} ({})", ev.title, ev.location.trim())
+                } else {
+                    format!("{time}  {}", ev.title)
+                }
+            })
+            .collect();
+        let calendar_events: Vec<&str> = calendar_event_lines.iter().map(String::as_str).collect();
+        let mut calendar_event_days: Vec<u8> = self
+            .calendar
+            .events
+            .iter()
+            .filter(|ev| !ev.declined)
+            .filter_map(|ev| cc_local_ymd_of(ev.start))
+            .filter(|&(y, m, _)| y == self.cc_cal_year && m == self.cc_cal_month)
+            .map(|(_, _, d)| d)
+            .collect();
+        calendar_event_days.sort_unstable();
+        calendar_event_days.dedup();
+        let unavailable_tabs = self.control_center_unavailable_tabs();
+        let vpns: Vec<panels::VpnConnection<'_>> = self
+            .vpns
+            .iter()
+            .map(|vpn| panels::VpnConnection {
+                id: &vpn.path,
+                name: &vpn.name,
+                active: vpn.active,
+                kind: "",
+            })
+            .collect();
+        let modems: Vec<panels::ModemInfo<'_>> = self
+            .modems
+            .iter()
+            .map(|m| panels::ModemInfo {
+                id: &m.id,
+                name: &m.name,
+                operator: &m.operator,
+                signal: m.signal,
+                enabled: m.enabled,
+                connected: m.connected,
+            })
+            .collect();
+        let network_password_prompt =
+            self.cc_network_prompt
+                .as_ref()
+                .map(|p| NetworkPasswordPrompt {
+                    id: &p.id,
+                    title: &p.title,
+                    subtitle: &p.subtitle,
+                    identity_input: Some(&p.username),
+                    input: Some(&p.password),
+                    password: p.password.value(),
+                    revealed: p.revealed,
+                    error: &p.error,
+                    is_enterprise: p.is_enterprise,
+                    username: p.username.value(),
+                });
+        let bluetooth_scan_remaining_secs = if self.bluetooth_scanning {
+            self.bluetooth_scan_started_at.map(|started| {
+                let elapsed = started.elapsed().as_secs();
+                10_u64.saturating_sub(elapsed).min(10) as u8
+            })
+        } else {
+            None
+        };
+        let scan_elapsed_ms = if self.network_scanning {
+            self.network_scan_started_at
+                .map_or(0.0, |s| s.elapsed().as_millis() as f32)
+        } else if self.bluetooth_scanning {
+            self.bluetooth_scan_started_at
+                .map_or(0.0, |s| s.elapsed().as_millis() as f32)
+        } else {
+            0.0
+        };
+        let bluetooth_pairing =
+            self.cc_bluetooth_pairing
+                .as_ref()
+                .map(|p| BluetoothPairingPrompt {
+                    id: &p.id,
+                    device_name: &p.device_name,
+                    kind: match p.kind {
+                        1 => BluetoothPairingKind::DisplayPin,
+                        2 => BluetoothPairingKind::RequestPin,
+                        3 => BluetoothPairingKind::RequestPasskey,
+                        4 => BluetoothPairingKind::Authorize,
+                        _ => BluetoothPairingKind::ConfirmPin,
+                    },
+                    pin: &p.pin,
+                    input: Some(&p.input),
+                    response: p.input.value(),
+                });
+        let peripheral_batteries: Vec<PeripheralBattery<'_>> = self
+            .peripheral_batteries
+            .iter()
+            .map(|b| PeripheralBattery {
+                id: &b.id,
+                name: &b.name,
+                percent: b.percent,
+                charging: b.charging,
+                glyph: &b.glyph,
+            })
+            .collect();
+        let cpu_history: Vec<f32> = self.cpu_history.iter().copied().collect();
+        let ram_history: Vec<f32> = self.ram_history.iter().copied().collect();
+        let gpu_history: Vec<f32> = self.gpu_history.iter().copied().collect();
+        let disks: Vec<SystemDisk<'_>> = self
+            .sys_disks
+            .iter()
+            .map(|(mount, used_percent, detail)| SystemDisk {
+                mount,
+                used_percent: *used_percent,
+                detail,
+            })
+            .collect();
+        let weather_daily: Vec<WeatherForecastRow<'_>> = self
+            .cc_weather_daily
+            .iter()
+            .map(|(label, glyph, temp, detail)| WeatherForecastRow {
+                label,
+                glyph,
+                temp,
+                detail,
+            })
+            .collect();
+        let weather_hourly: Vec<WeatherForecastRow<'_>> = self
+            .cc_weather_hourly
+            .iter()
+            .map(|(label, glyph, temp, detail)| WeatherForecastRow {
+                label,
+                glyph,
+                temp,
+                detail,
+            })
+            .collect();
+        let screen_time_apps: Vec<ScreenTimeApp<'_>> = self
+            .cc_screen_time_apps
+            .iter()
+            .map(|(app_id, name, duration_text, fraction)| ScreenTimeApp {
+                app_id,
+                name,
+                duration_text,
+                fraction: *fraction,
+            })
+            .collect();
+        let screen_time_bars: Vec<(&str, f32)> = self
+            .cc_screen_time_bars
+            .iter()
+            .map(|(label, frac)| (label.as_str(), *frac))
+            .collect();
+        let screen_time_text = if !self.cc_screen_time_total.is_empty() {
+            match self.cc_screen_time_range {
+                1 => format!("Week total: {}", self.cc_screen_time_total),
+                2 => format!("Month total: {}", self.cc_screen_time_total),
+                _ => format!("Today total: {}", self.cc_screen_time_total),
+            }
+        } else {
+            String::new()
+        };
+        let media_position_us = if self.media_playing && self.media_length_us > 0 {
+            let drift = self
+                .media_position_synced_at
+                .map_or(0, |t| t.elapsed().as_micros() as i64);
+            (self.media_position_us + drift).clamp(0, self.media_length_us)
+        } else {
+            self.media_position_us
+        };
+        let top_processes: Vec<DashboardProcess<'_>> = self
+            .top_processes
+            .iter()
+            .map(|(pid, name, cpu_percent, ram_mb)| DashboardProcess {
+                pid: *pid,
+                name: name.as_str(),
+                cpu_percent: *cpu_percent,
+                ram_mb: *ram_mb,
+            })
+            .collect();
+        let service_health = [
+            (
+                "PipeWire",
+                self.audio_output_device.is_some() || !self.audio_sinks.is_empty(),
+            ),
+            ("Network", self.network_connected),
+            ("Bluetooth", self.bluetooth_available),
+            ("Hyprland", is_hyprland_compositor()),
+        ];
+        let min_brightness = f32::from(min_brightness_percent(&config.brightness)) / 100.0;
+        let smooth_scroll = self.motion.sync_cc_scroll(self.cc_scroll);
+        let smooth_sidebar_scroll = self.motion.sync_cc_sidebar_scroll(self.cc_sidebar_scroll);
+        let popup_open = model.active_tab == ControlCenterTab::Audio && audio_device_menu.is_some()
+            || (model.active_tab == ControlCenterTab::Network && network_password_prompt.is_some())
+            || (model.active_tab == ControlCenterTab::Bluetooth && bluetooth_pairing.is_some());
+        let popup_progress = self.motion.sync_cc_popup(popup_open);
+        let timer_snap = self.timer_status_snapshot(Instant::now());
+        let timer_active = timer_snap.state != "idle";
+        let timer_paused = timer_snap.state == "paused";
+        let state = ControlCenterRenderState {
+            model,
+            unavailable_tabs: &unavailable_tabs,
+            interaction,
+            scroll_offset: smooth_scroll,
+            sidebar_scroll_offset: smooth_sidebar_scroll,
+            time_text: &self.clock_text,
+            media_art: self.media_art_path.as_deref().map(Path::new),
+            media_players: &media_players,
+            active_media_player: &self.media_player,
+            media_shuffle: self.media_shuffle,
+            media_loop: &self.media_loop,
+            media_position_us,
+            media_length_us: self.media_length_us,
+            media_spectrum: &self.media_spectrum,
+            output_device: self.audio_output_device.as_deref(),
+            input_device: self.audio_input_device.as_deref(),
+            output_devices: &output_devices,
+            input_devices: &input_devices,
+            audio_device_menu,
+            volume_overdrive: config.audio.enable_overdrive,
+            audio_streams: &audio_streams,
+            audio_effects_profiles: &audio_effects_profiles,
+            active_audio_effects,
+            audio_effects_input_profiles: &audio_effects_input_profiles,
+            active_audio_effects_input,
+            monitors: &monitors,
+            monitor_subtitles: &monitor_subtitle_refs,
+            monitor_disabled_reasons: &monitor_disabled_reasons,
+            minimum_brightness: min_brightness,
+            calendar_events: &calendar_events,
+            calendar_year: self.cc_cal_year,
+            calendar_month: self.cc_cal_month,
+            calendar_today: self.cc_cal_today,
+            calendar_selected_day: self.cc_cal_selected_day,
+            calendar_event_days: &calendar_event_days,
+            network_available: self.wifi_enabled || self.network_connected,
+            network_details: &self.network_status,
+            network_scanning: self.network_scanning,
+            access_points: &access_points,
+            vpns: &vpns,
+            modems: &modems,
+            network_password_prompt,
+            bluetooth_adapter_present: Some(self.bluetooth_available),
+            bluetooth_discoverable: self.bluetooth_discoverable,
+            bluetooth_scanning: self.bluetooth_scanning,
+            bluetooth_scan_remaining_secs,
+            bluetooth_devices: &bluetooth_devices,
+            bluetooth_pairing,
+            power_profiles: &power_profiles,
+            battery_details: &self.battery_details,
+            battery_health_percent: self.battery_health_percent,
+            battery_cycles: self.battery_cycles,
+            charge_threshold_supported: self.charge_threshold_supported,
+            charge_threshold_enabled: self.charge_threshold_enabled,
+            charge_threshold_percent: self.charge_threshold_percent,
+            peripheral_batteries: &peripheral_batteries,
+            performance_inhibited: &self.performance_inhibited,
+            notification_period: self.cc_notification_period,
+            notifications: &notifications,
+            notification_meta: &notification_meta,
+            notifications_grouped: config.notification.group_by_app,
+            collapsed_notification_apps: &collapsed_notification_apps,
+            muted_notification_apps: &muted_notification_apps,
+            replying_notification_id: self.cc_reply_state.as_ref().map(|(id, _, _)| *id),
+            reply_input: self.cc_reply_state.as_ref().map(|(_, input, _)| input),
+            cpu_history: &cpu_history,
+            cpu_cores: &self.cpu_cores,
+            ram_history: &ram_history,
+            gpu_percent: self.gpu_percent,
+            gpu_history: &gpu_history,
+            gpu_temp_c: self.gpu_temp_c,
+            gpu_vram_detail: &self.gpu_vram_detail,
+            cpu_temp_c: self.cpu_temp_c,
+            cpu_freq_ghz: self.cpu_freq_ghz,
+            ram_detail: &self.ram_detail,
+            swap_percent: self.swap_percent,
+            load_avg: &self.load_avg,
+            net_rx_rate: &self.net_rx_rate,
+            net_tx_rate: &self.net_tx_rate,
+            disks: &disks,
+            top_processes: &top_processes,
+            process_sort_ram: self.process_sort_ram,
+            service_health: &service_health,
+            recording_active: self.capture_recording_active,
+            recording_label: &self.capture_recording_label,
+            sharing_active: self.capture_sharing_active,
+            sharing_label: &self.capture_sharing_label,
+            weather_location: &self.cc_weather_location,
+            weather_glyph: &self.cc_weather_glyph,
+            weather_feels_like: &self.cc_weather_feels_like,
+            weather_humidity: &self.cc_weather_humidity,
+            weather_wind: &self.cc_weather_wind,
+            weather_forecast_mode: self.cc_weather_forecast_mode,
+            weather_daily: &weather_daily,
+            weather_hourly: &weather_hourly,
+            screen_time_range: self.cc_screen_time_range,
+            screen_time_text: &screen_time_text,
+            screen_time_total: &self.cc_screen_time_total,
+            screen_time_apps: &screen_time_apps,
+            screen_time_bars: &screen_time_bars,
+            timer_active,
+            timer_paused,
+            timer_remaining_secs: timer_snap.remaining_secs,
+            timer_total_secs: timer_snap.total_secs,
+            timer_label: &timer_snap.label,
+            timer_dnd: if timer_active {
+                timer_snap.dnd_managed
+            } else {
+                self.cc_timer_dnd
+            },
+            scan_elapsed_ms,
+            tab_offset_y,
+            tab_fade,
+            sidebar_indicator,
+            popup_progress,
+            now_ms: ui_now_ms,
+        };
+        let metadata = ControlCenterMetadata {
+            wallpaper_path: self.wallpaper_path.as_deref().map(Path::new),
+            hostname: self.hostname.as_str(),
+            uptime: &uptime,
+            version: &version,
+            compositor_label: &compositor,
+        };
+        let sidebar_to_panel =
+            |mode: kaze_config::config_types::ControlCenterSidebarMode| match mode {
+                kaze_config::config_types::ControlCenterSidebarMode::Compact => {
+                    SidebarMode::Compact
+                }
+                kaze_config::config_types::ControlCenterSidebarMode::Full => SidebarMode::Full,
+                kaze_config::config_types::ControlCenterSidebarMode::None => SidebarMode::None,
+            };
+        let is_default_shortcuts = config.control_center.shortcuts
+            == kaze_config::config_types::default_control_center_shortcuts();
+        let custom_shortcuts: Vec<HomeShortcutConfig> = if is_default_shortcuts {
+            Vec::new()
+        } else {
+            config
+                .control_center
+                .shortcuts
+                .iter()
+                .map(|sc| match sc.r#type.as_str() {
+                    "wifi" => HomeShortcutConfig {
+                        id: "toggle:0".to_owned(),
+                        label: "Wi-Fi".to_owned(),
+                        glyph: "wifi".to_owned(),
+                        active: self.wifi_enabled,
+                        forced: false,
+                        subtitle: self.network_ssid.clone(),
+                    },
+                    "bluetooth" => HomeShortcutConfig {
+                        id: "toggle:1".to_owned(),
+                        label: "Bluetooth".to_owned(),
+                        glyph: "bluetooth".to_owned(),
+                        active: self.bluetooth_powered,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "notification" | "dnd" => HomeShortcutConfig {
+                        id: "toggle:2".to_owned(),
+                        label: "DND".to_owned(),
+                        glyph: "bell-off".to_owned(),
+                        active: self.notifications.dnd,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "caffeine" => HomeShortcutConfig {
+                        id: "toggle:3".to_owned(),
+                        label: "Caffeine".to_owned(),
+                        glyph: "coffee".to_owned(),
+                        active: self.caffeine_active,
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    "nightlight" => HomeShortcutConfig {
+                        id: "toggle:4".to_owned(),
+                        label: "Night Light".to_owned(),
+                        glyph: "moon".to_owned(),
+                        active: self.nightlight_active,
+                        forced: self.nightlight_forced,
+                        subtitle: String::new(),
+                    },
+                    "power_profile" => HomeShortcutConfig {
+                        id: "toggle:5".to_owned(),
+                        label: self.power_profile.clone(),
+                        glyph: "gauge".to_owned(),
+                        active: self.power_profile != "balanced",
+                        forced: false,
+                        subtitle: String::new(),
+                    },
+                    other => {
+                        let id = if other.starts_with("plugin:") {
+                            other.to_owned()
+                        } else {
+                            format!("shortcut:{other}")
+                        };
+                        HomeShortcutConfig {
+                            id,
+                            label: other.to_owned(),
+                            glyph: "bolt".to_owned(),
+                            active: false,
+                            forced: false,
+                            subtitle: String::new(),
+                        }
+                    }
+                })
+                .collect()
+        };
+        let needs_direct = notifications_only
+            || !is_default_shortcuts
+            || config.control_center.sidebar_section_mode != config.control_center.sidebar_mode
+            || !config.control_center.sidebar_order.is_empty()
+            || !config.control_center.show_shortcut_labels
+            || !config.control_center.show_session_button
+            || !config.control_center.show_avatar_border
+            || config.control_center.calendar_tab.show_week_numbers
+            || !config.control_center.media_tab.show_visualizer;
+        if !needs_direct {
+            return parity_bridge::render_control_center_panel_parity_sized(
+                config,
+                &self.style,
+                bar,
+                &state,
+                metadata,
+                max_body_size,
+            );
+        }
+        let cc_cfg = &config.control_center;
+        let effective_mode = if notifications_only {
+            kaze_config::config_types::ControlCenterSidebarMode::None
+        } else {
+            cc_cfg.sidebar_mode
+        };
+        let (sidebar, width_factor) = match effective_mode {
+            kaze_config::config_types::ControlCenterSidebarMode::Compact => {
+                (SidebarMode::Compact, 0.85)
+            }
+            kaze_config::config_types::ControlCenterSidebarMode::Full => (SidebarMode::Full, 1.0),
+            kaze_config::config_types::ControlCenterSidebarMode::None => (SidebarMode::None, 0.75),
+        };
+        let width = (f64::from(cc_cfg.width).clamp(400.0, 1200.0) as f32) * width_factor;
+        let shell = &config.shell;
+        let mut runtime = kaze_ui::kit_layout::RuntimeStyle::default();
+        runtime.set_corner_radius_scale(shell.corner_radius_scale);
+        runtime.button_borders = shell.button_borders;
+        runtime.input_borders = shell.input_borders;
+        runtime.card_borders = shell.card_borders;
+        runtime.popup_borders = shell.popup_borders && shell.panel.borders;
+        runtime.popup_shadows = shell.panel.shadow;
+        runtime.close_buttons = shell.show_close_buttons;
+        let direction = match shell.shadow.direction {
+            kaze_config::config_types::ShadowDirection::Center => {
+                kaze_render::core::styles::ShadowDirection::Center
+            }
+            kaze_config::config_types::ShadowDirection::Down => {
+                kaze_render::core::styles::ShadowDirection::Down
+            }
+            kaze_config::config_types::ShadowDirection::Up => {
+                kaze_render::core::styles::ShadowDirection::Up
+            }
+            kaze_config::config_types::ShadowDirection::Left => {
+                kaze_render::core::styles::ShadowDirection::Left
+            }
+            kaze_config::config_types::ShadowDirection::Right => {
+                kaze_render::core::styles::ShadowDirection::Right
+            }
+            kaze_config::config_types::ShadowDirection::DownLeft => {
+                kaze_render::core::styles::ShadowDirection::DownLeft
+            }
+            kaze_config::config_types::ShadowDirection::DownRight => {
+                kaze_render::core::styles::ShadowDirection::DownRight
+            }
+            kaze_config::config_types::ShadowDirection::UpLeft => {
+                kaze_render::core::styles::ShadowDirection::UpLeft
+            }
+            kaze_config::config_types::ShadowDirection::UpRight => {
+                kaze_render::core::styles::ShadowDirection::UpRight
+            }
+        };
+        let tmode = shell.panel.transparency_mode;
+        let bg_opacity =
+            kaze_config::config_types::detached_panel_background_opacity_for_transparency_mode(
+                tmode,
+            );
+        let card_opacity = if bg_opacity < 0.99 {
+            (bg_opacity + 0.12).min(1.0)
+        } else {
+            1.0
+        };
+        let shadow_style = kaze_render::core::styles::ShadowStyle {
+            direction,
+            alpha: shell.shadow.alpha,
+        };
+        let panel_style = PanelRenderStyle {
+            runtime,
+            font_family: shell.font_family.clone(),
+            content_scale: config.accessibility.ui_scale,
+            background_opacity: bg_opacity,
+            card_opacity,
+            shadow: shadow_style,
+            ..PanelRenderStyle::default()
+        };
+        let avatar_pb =
+            (!shell.avatar_path.trim().is_empty()).then(|| PathBuf::from(shell.avatar_path.trim()));
+        let mut cc_width = width;
+        let mut cc_height = 520.0_f32;
+        if let Some((max_w, max_h)) = max_body_size {
+            let scale = panel_style.content_scale.max(0.25);
+            cc_width = cc_width.min((max_w / scale).max(320.0));
+            cc_height = cc_height.min((max_h / scale).max(240.0));
+        }
+        let render_config = ControlCenterRenderConfig {
+            width: cc_width,
+            height: cc_height,
+            sidebar,
+            sidebar_section_mode: Some(sidebar_to_panel(cc_cfg.sidebar_section_mode)),
+            hidden_tabs: cc_cfg
+                .hidden_tabs
+                .iter()
+                .filter_map(|t| ControlCenterTab::parse(t.trim()))
+                .collect(),
+            sidebar_order: cc_cfg
+                .sidebar_order
+                .iter()
+                .filter_map(|t| ControlCenterTab::parse(t.trim()))
+                .collect(),
+            shadow_enabled: shell.panel.shadow,
+            border_width: shell.panel.border_width,
+            show_shortcut_labels: cc_cfg.show_shortcut_labels,
+            show_session_button: cc_cfg.show_session_button,
+            show_avatar_border: cc_cfg.show_avatar_border,
+            shortcuts: custom_shortcuts,
+            calendar_show_week_numbers: cc_cfg.calendar_tab.show_week_numbers,
+            calendar_first_weekday: 0,
+            media_show_visualizer: cc_cfg.media_tab.show_visualizer,
+            wallpaper_path: metadata.wallpaper_path.map(Path::to_path_buf),
+            avatar_path: avatar_pb,
+            username: std::env::var("USER").unwrap_or_default(),
+            host: metadata.hostname.to_owned(),
+            uptime: metadata.uptime.to_owned(),
+            version: metadata.version.to_owned(),
+            compositor_label: metadata.compositor_label.to_owned(),
+            date_text: self.date_text.clone(),
+            style: panel_style,
+        };
+        let (mut scene, mut hits) = render_control_center_raw(
+            &render_config,
+            &state,
+            &Palette::from_theme_style(&self.style),
+        );
+        let bleed = kaze_render::core::styles::SurfaceShadowBleed::compute(
+            shadow_style,
+            true,
+            kaze_ui::kit_layout::Style::POPUP_SHADOW_SAFETY_PAD,
+        );
+        if !shell.panel.shadow {
+            let ox = bleed.left as f32;
+            let oy = bleed.top as f32;
+            let offset = kaze_render::core::styles::Mat3::translate(ox, oy);
+            scene.width += (bleed.left + bleed.right) as u32;
+            scene.height += (bleed.top + bleed.bottom) as u32;
+            if let Some(paint) = &mut scene.paint_scene {
+                paint.width = scene.width;
+                paint.height = scene.height;
+                for op in &mut paint.ops {
+                    match op {
+                        kaze_render::PaintOp::PushClip { rect, .. }
+                        | kaze_render::PaintOp::BlurRegion { rect, .. } => {
+                            rect.x += ox;
+                            rect.y += oy;
+                        }
+                        kaze_render::PaintOp::Rect { transform, .. }
+                        | kaze_render::PaintOp::Text { transform, .. }
+                        | kaze_render::PaintOp::Glyph { transform, .. }
+                        | kaze_render::PaintOp::Image { transform, .. }
+                        | kaze_render::PaintOp::Ring { transform, .. }
+                        | kaze_render::PaintOp::Spinner { transform, .. } => {
+                            *transform = offset.mul(*transform);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for hit in &mut hits {
+                hit.rect.x += ox;
+                hit.rect.y += oy;
+            }
+        }
+        let body_w = scene.width - (bleed.left + bleed.right) as u32;
+        let body_h = scene.height - (bleed.top + bleed.bottom) as u32;
+        let top_y =
+            bar.bar_margin_edge + bar.bar_height as i32 + shell.panel.floating_offset - bleed.top;
+        RenderedPanel {
+            width: scene.width,
+            height: scene.height,
+            anchor: Anchor::TOP,
+            margins: (top_y, 0, 0, 0),
+            input_rect: Some((bleed.left, bleed.top, body_w as i32, body_h as i32)),
+            scene,
+            hits,
+        }
+    }
+
+    pub(super) fn render_parity_panel(
+        &mut self,
+        active: &PanelId,
+        monitor_w: u32,
+        monitor_h: u32,
+    ) -> Option<RenderedPanel> {
+        self.last_panel_monitor = (monitor_w, monitor_h);
+        let max_body_size = Some(self.panel_max_body_size(monitor_w, monitor_h));
+        let pressed_panel_hit = self
+            .pressed_target
+            .as_ref()
+            .filter(|t| t.surface_id == "kaze-panel")
+            .map(|t| t.hit_id.clone());
+        let bar = BarGeometry {
+            bar_height: self.bar_height,
+            bar_margin_edge: self.bar_margin_edge,
+        };
+        let panel = match active {
+            PanelId::Launcher => {
+                let categories = self.launcher_categories();
+                let selected =
+                    (!self.launcher.results().is_empty()).then_some(self.launcher.selected());
+                let cols = self.launcher.columns.max(1);
+                let row_height = if cols > 1 {
+                    116.0
+                } else if self.settings.config.shell.launcher.compact {
+                    36.0
+                } else {
+                    52.0
+                };
+                let target_scroll =
+                    if self.launcher.pixel_scroll > 0.0 || self.launcher.scroll_offset == 0 {
+                        self.launcher.pixel_scroll
+                    } else {
+                        (self.launcher.scroll_offset / cols) as f32
+                            * row_height
+                            * self.settings.config.accessibility.ui_scale
+                    };
+                let (selection_glide, scroll_offset) =
+                    self.motion.sync_launcher(selected, target_scroll);
+                let panel_input = panels::PanelInteraction {
+                    hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    ..panels::PanelInteraction::default()
+                };
+                let now_ms = self.ui_started_at.elapsed().as_millis() as u64;
+                let display_query = self.launcher.display_query();
+                let mut search_input = TextInput::new(&display_query);
+                let cursor_chars = (self.launcher.cursor + self.launcher.preedit.chars().count())
+                    .min(display_query.chars().count());
+                let byte_pos = display_query
+                    .char_indices()
+                    .nth(cursor_chars)
+                    .map_or(display_query.len(), |(b, _)| b);
+                search_input.set_selection(byte_pos, byte_pos);
+                search_input.focus(true, now_ms);
+                let mut overview_providers: Vec<(String, String, String, String, String)> = vec![
+                    (
+                        "window".to_owned(),
+                        "Windows".to_owned(),
+                        "/win".to_owned(),
+                        "Switch open windows".to_owned(),
+                        "layout-grid".to_owned(),
+                    ),
+                    (
+                        "calc".to_owned(),
+                        "Calculator".to_owned(),
+                        "/calc".to_owned(),
+                        "Evaluate math expressions".to_owned(),
+                        "calculator".to_owned(),
+                    ),
+                    (
+                        "wallpaper".to_owned(),
+                        "Wallpapers".to_owned(),
+                        "/wall".to_owned(),
+                        "Browse and apply wallpapers".to_owned(),
+                        "photo".to_owned(),
+                    ),
+                    (
+                        "panel".to_owned(),
+                        "Panels".to_owned(),
+                        "/pan".to_owned(),
+                        "Open shell panels".to_owned(),
+                        "layout-dashboard".to_owned(),
+                    ),
+                    (
+                        "session".to_owned(),
+                        "Session".to_owned(),
+                        "/session".to_owned(),
+                        "Lock, suspend, reboot, or shut down".to_owned(),
+                        "power".to_owned(),
+                    ),
+                    (
+                        "vm".to_owned(),
+                        "Virtual Machines".to_owned(),
+                        "/vm".to_owned(),
+                        "Launch, SSH, and manage KVM virtual machines".to_owned(),
+                        "cpu".to_owned(),
+                    ),
+                    (
+                        "projects".to_owned(),
+                        "Projects".to_owned(),
+                        "/p".to_owned(),
+                        "Jump to recent projects and workspaces".to_owned(),
+                        "folder".to_owned(),
+                    ),
+                    (
+                        "clipboard".to_owned(),
+                        "Clipboard".to_owned(),
+                        "/clip".to_owned(),
+                        "Search and copy clipboard history".to_owned(),
+                        "clipboard".to_owned(),
+                    ),
+                    (
+                        "keybinds".to_owned(),
+                        "Keybinds".to_owned(),
+                        "/k".to_owned(),
+                        "Search compositor keybindings".to_owned(),
+                        "key".to_owned(),
+                    ),
+                    (
+                        "theme".to_owned(),
+                        "Themes".to_owned(),
+                        "/theme".to_owned(),
+                        "Switch color scheme or light/dark mode".to_owned(),
+                        "palette".to_owned(),
+                    ),
+                    (
+                        "ssh".to_owned(),
+                        "SSH Hosts".to_owned(),
+                        "/ssh".to_owned(),
+                        "Open SSH host from ~/.ssh/config".to_owned(),
+                        "terminal".to_owned(),
+                    ),
+                    (
+                        "kill".to_owned(),
+                        "Kill Process".to_owned(),
+                        "/kill".to_owned(),
+                        "Send SIGTERM to a user process".to_owned(),
+                        "x".to_owned(),
+                    ),
+                    (
+                        "services".to_owned(),
+                        "User Services".to_owned(),
+                        "/svc".to_owned(),
+                        "Restart systemd user services".to_owned(),
+                        "server".to_owned(),
+                    ),
+                ];
+                overview_providers.extend(self.launcher_dmenu_overview.iter().cloned());
+                let show_providers = self.launcher_section == 2 || display_query.trim() == "/";
+                let providers_overview: Vec<LauncherProviderOverviewItem<'_>> = if show_providers {
+                    overview_providers
+                        .iter()
+                        .map(|(id, title, prefix, description, glyph)| {
+                            LauncherProviderOverviewItem {
+                                id: id.as_str(),
+                                title: title.as_str(),
+                                prefix: prefix.as_str(),
+                                description: description.as_str(),
+                                glyph: glyph.as_str(),
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let ctx_data = self.launcher_context_menu_index.and_then(|idx| {
+                    let result = self.launcher.results().get(idx)?;
+                    let entry = self
+                        .desktop_entries
+                        .iter()
+                        .find(|e| e.path == Path::new(&result.id));
+                    let pin_key = entry.map_or(result.id.as_str(), |e| e.id.as_str());
+                    let pin_pos = self
+                        .settings
+                        .config
+                        .shell
+                        .launcher
+                        .pinned
+                        .iter()
+                        .position(|p| p == pin_key || p == &result.id);
+                    let actions: Vec<(&str, &str)> = entry
+                        .map(|e| {
+                            e.actions
+                                .iter()
+                                .map(|a| (a.id.as_str(), a.name.as_str()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let anchor_rect = self
+                        .last_panel_hits
+                        .iter()
+                        .find(|h| h.id == format!("result:{idx}"))
+                        .map(|h| h.rect);
+                    Some((
+                        idx,
+                        result.title.as_str(),
+                        pin_pos.is_some(),
+                        actions,
+                        pin_pos.is_some_and(|p| p > 0),
+                        pin_pos.is_some_and(|p| {
+                            p + 1 < self.settings.config.shell.launcher.pinned.len()
+                        }),
+                        anchor_rect,
+                    ))
+                });
+                let ctx_actions_slice: Vec<(&str, &str)> =
+                    ctx_data.as_ref().map_or_else(Vec::new, |d| d.3.clone());
+                let context_menu = ctx_data.as_ref().map(|d| LauncherContextMenu {
+                    index: d.0,
+                    title: d.1,
+                    pinned: d.2,
+                    actions: &ctx_actions_slice,
+                    can_move_up: d.4,
+                    can_move_down: d.5,
+                    anchor_rect: d.6,
+                });
+                let popup_progress = self.motion.sync_launcher_ctx(context_menu.is_some());
+                let state = panels::LauncherRenderState {
+                    query: &display_query,
+                    input: Some(&search_input),
+                    search_focused: true,
+                    ignore_mouse: self.settings.config.shell.launcher.ignore_mouse,
+                    now_ms,
+                    placeholder: self
+                        .launcher
+                        .prompt_title
+                        .as_deref()
+                        .unwrap_or("Search applications..."),
+                    results: self.launcher.results(),
+                    selected,
+                    selection_glide,
+                    scroll_offset,
+                    section: self.launcher_section,
+                    sort_by_usage: self.launcher_sort_by_usage,
+                    category: categories
+                        .iter()
+                        .position(|name| Some(name.as_str()) == self.launcher.category())
+                        .unwrap_or(0),
+                    context_menu,
+                    popup_progress,
+                    providers_overview: &providers_overview,
+                    drag_source_index: self.launcher_drag_source,
+                    reorder_target: self.launcher_reorder_target,
+                    interaction: panel_input,
+                    ..panels::LauncherRenderState::default()
+                };
+                parity_bridge::render_launcher_panel_parity_sized(
+                    &self.settings.config,
+                    &self.style,
+                    bar,
+                    &state,
+                    &categories,
+                    max_body_size,
+                )
+            }
+            PanelId::ControlCenter | PanelId::Notifications => {
+                let hovered = self.panel_hover.clone();
+                let focused = self.cc_keyboard_focused_hit.clone();
+                let panel_input = panels::PanelInteraction {
+                    hovered: hovered.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    focused: focused.as_deref(),
+                };
+                self.render_control_center_parity(
+                    bar,
+                    *active == PanelId::Notifications,
+                    panel_input,
+                    max_body_size,
+                )
+            }
+            PanelId::Clipboard => {
+                let list_offset = self.motion.sync_clipboard_scroll(self.clipboard_scroll);
+                let indices = self.clipboard_indices();
+                let decoded_images: Vec<Option<kaze_render::core::Texture>> = indices
+                    .iter()
+                    .map(|&index| {
+                        let bytes = self
+                            .clipboard_meta
+                            .get(index)
+                            .and_then(|meta| meta.image_bytes.as_deref())?;
+                        let mut key: u64 = 0xcbf2_9ce4_8422_2325;
+                        for &b in bytes {
+                            key ^= u64::from(b);
+                            key = key.wrapping_mul(0x0100_0000_01b3);
+                        }
+                        if let Some(tex) = self.clipboard_tex_cache.get(&key) {
+                            return Some(tex.clone());
+                        }
+                        let tex = if self.live_mode {
+                            let cache_key = kaze_render::core::async_cache::TextureKey {
+                                source: format!("clip:{key}"),
+                                revision: key,
+                                target_w: 128,
+                                target_h: 128,
+                            };
+                            let owned_bytes = bytes.to_vec();
+                            let wakeup = self.wallpaper_scan_wakeup.clone();
+                            match self.async_tex_cache.acquire_or_request(cache_key, move || {
+                                let res =
+                                    kaze_render::codecs::image_codec::decode_image(&owned_bytes)
+                                        .map_err(|e| format!("{e:?}"));
+                                if let Some(cb) = wakeup {
+                                    cb();
+                                }
+                                res
+                            }) {
+                                kaze_render::core::async_cache::TextureState::Ready(t) => t,
+                                _ => return None,
+                            }
+                        } else {
+                            kaze_render::codecs::image_codec::decode_image(bytes).ok()?
+                        };
+                        if self.clipboard_tex_cache.len() >= 32 {
+                            if let Some(old) = self.clipboard_tex_order.pop_front() {
+                                self.clipboard_tex_cache.remove(&old);
+                            }
+                        }
+                        self.clipboard_tex_cache.insert(key, tex.clone());
+                        self.clipboard_tex_order.push_back(key);
+                        Some(tex)
+                    })
+                    .collect();
+                let entries: Vec<_> = indices
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &index)| {
+                        let entry = &self.clipboard.entries[index];
+                        let meta = self.clipboard_meta.get(index);
+                        extras::ClipboardEntry {
+                            mime: meta.map_or("text/plain", |m| m.mime.as_str()),
+                            text: &entry.text,
+                            metadata: meta.map_or("", |m| m.metadata.as_str()),
+                            pinned: entry.pinned,
+                            image: decoded_images.get(pos).and_then(Option::as_ref),
+                            ..extras::ClipboardEntry::default()
+                        }
+                    })
+                    .collect();
+                let extra_input = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    ..extras::Interaction::default()
+                };
+                let display_clip_query = if self.clipboard_preedit.is_empty() {
+                    self.clipboard_query.clone()
+                } else {
+                    let mut at = self.clipboard_cursor.min(self.clipboard_query.len());
+                    while at > 0 && !self.clipboard_query.is_char_boundary(at) {
+                        at -= 1;
+                    }
+                    format!(
+                        "{}{}{}",
+                        &self.clipboard_query[..at],
+                        self.clipboard_preedit,
+                        &self.clipboard_query[at..]
+                    )
+                };
+                let now_ms = self.motion_elapsed_ms();
+                let mut clip_input = self.clipboard_editor.search_input.clone();
+                clip_input.focus(true, now_ms);
+                let cursor_chars = {
+                    let val = clip_input.value();
+                    let byte_at = clip_input.cursor().min(val.len());
+                    val[..byte_at].chars().count() + self.clipboard_preedit.chars().count()
+                };
+                let sel_filtered = indices
+                    .iter()
+                    .position(|&index| index == self.clipboard.selected)
+                    .or_else(|| (!indices.is_empty()).then_some(0));
+                let (selected_color_rgba, selected_url, selected_path, selected_multiline) =
+                    if let Some(&actual_idx) = sel_filtered.and_then(|pos| indices.get(pos)) {
+                        let is_img = self
+                            .clipboard_meta
+                            .get(actual_idx)
+                            .is_some_and(|m| m.mime.starts_with("image/"));
+                        if !is_img {
+                            if let Some(entry) = self.clipboard.entries.get(actual_idx) {
+                                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                                for &b in entry.text.as_bytes().iter().take(4096) {
+                                    h ^= u64::from(b);
+                                    h = h.wrapping_mul(0x0100_0000_01b3);
+                                }
+                                let cached = self
+                                    .clipboard_selected_classify
+                                    .filter(|(i, hash, ..)| *i == actual_idx && *hash == h);
+                                if let Some((_, _, color, url, path, multi)) = cached {
+                                    (color, url, path, multi)
+                                } else {
+                                    let trimmed = entry.text.trim();
+                                    let color = crate::live_features::parse_css_color(trimmed);
+                                    let url = (trimmed.starts_with("http://")
+                                        || trimmed.starts_with("https://"))
+                                        && !trimmed.chars().any(char::is_whitespace);
+                                    let path =
+                                        !url && expand_safe_local_clipboard_path(trimmed).is_some();
+                                    let multi =
+                                        entry.text.lines().filter(|l| !l.trim().is_empty()).count()
+                                            >= 2;
+                                    self.clipboard_selected_classify =
+                                        Some((actual_idx, h, color, url, path, multi));
+                                    (color, url, path, multi)
+                                }
+                            } else {
+                                (None, false, false, false)
+                            }
+                        } else {
+                            (None, false, false, false)
+                        }
+                    } else {
+                        (None, false, false, false)
+                    };
+                parity_bridge::render_clipboard_panel_parity(
+                    &self.settings.config,
+                    &self.style,
+                    monitor_h,
+                    &extras::ClipboardState {
+                        entries: &entries,
+                        query: &display_clip_query,
+                        active_filter: self.clipboard_filter,
+                        input: Some(&clip_input),
+                        cursor: Some(cursor_chars),
+                        now_ms,
+                        selected: sel_filtered,
+                        list_offset,
+                        preview_offset: self.clipboard_preview_scroll,
+                        confirming_delete: self
+                            .clipboard_confirm_delete
+                            .and_then(|idx| indices.iter().position(|&i| i == idx)),
+                        confirming_clear: self.clipboard_confirm_clear,
+                        paused: self.clipboard_paused,
+                        selected_color_rgba,
+                        selected_url,
+                        selected_path,
+                        selected_multiline,
+                        interaction: extra_input,
+                        ..extras::ClipboardState::default()
+                    },
+                )
+            }
+            PanelId::Calendar => {
+                let year = self.calendar.year;
+                let month = self.calendar.month;
+                let current_month = format_local_time("%Y-%m") == format!("{year:04}-{month:02}");
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |time| time.as_secs() as i64);
+                let month_events = self.calendar_month_event_indices();
+                let events: Vec<_> = month_events
+                    .iter()
+                    .filter_map(|&(idx, day_start, day_end)| {
+                        let event = self.calendar.events.get(idx)?;
+                        let has_link =
+                            !event.url.trim().is_empty() || !event.web_url.trim().is_empty();
+                        Some(extras::CalendarEvent {
+                            title: &event.title,
+                            detail: &event.location,
+                            days: (day_start, day_end),
+                            color: None,
+                            passed: CalendarPanel::event_passed(event, now),
+                            link: has_link,
+                        })
+                    })
+                    .collect();
+                let extra_input = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    ..extras::Interaction::default()
+                };
+                let (month_offset_x, month_fade, agenda_offset) =
+                    self.motion
+                        .sync_calendar(year, month, self.calendar_agenda_scroll);
+                parity_bridge::render_calendar_panel_parity(
+                    &self.settings.config,
+                    &self.style,
+                    bar,
+                    &extras::CalendarState {
+                        year,
+                        month,
+                        today: current_month
+                            .then(|| format_local_time("%d").parse().ok())
+                            .flatten(),
+                        selected: Some(self.calendar.selected_day),
+                        events: &events,
+                        agenda_offset,
+                        month_offset_x,
+                        month_fade,
+                        hide_passed: self
+                            .settings
+                            .config
+                            .control_center
+                            .calendar_tab
+                            .hide_past_events,
+                        show_week_numbers: self
+                            .settings
+                            .config
+                            .control_center
+                            .calendar_tab
+                            .show_week_numbers,
+                        interaction: extra_input,
+                        ..extras::CalendarState::default()
+                    },
+                )
+            }
+            PanelId::Switcher => {
+                let sw_cfg = &self.settings.config.shell.window_switcher;
+                let icon_textures: Vec<Option<kaze_render::core::Texture>> = self
+                    .switcher
+                    .windows
+                    .iter()
+                    .map(|(id, _)| {
+                        if !sw_cfg.show_app_icon {
+                            return None;
+                        }
+                        let app_id = self
+                            .running_windows
+                            .iter()
+                            .find(|w| &w.id == id)
+                            .map(|w| w.app_id.as_str())?;
+                        let entry = self.desktop_entries.iter().find(|e| {
+                            e.id.eq_ignore_ascii_case(app_id)
+                                || e.name.eq_ignore_ascii_case(app_id)
+                                || e.startup_wm_class.eq_ignore_ascii_case(app_id)
+                        })?;
+                        let path = self
+                            .icon_paths
+                            .get(&entry.path.to_string_lossy().into_owned())?;
+                        if self.live_mode {
+                            kaze_render::load_scaled_image_texture(path, 64, 64)
+                        } else {
+                            kaze_render::load_scaled_image_texture_sync(path, 64, 64)
+                        }
+                    })
+                    .collect();
+                let items: Vec<_> = self
+                    .switcher
+                    .windows
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (id, title))| extras::SwitcherItem {
+                        title,
+                        subtitle: self
+                            .running_windows
+                            .iter()
+                            .find(|window| &window.id == id)
+                            .map_or("", |window| window.app_id.as_str()),
+                        icon: icon_textures.get(idx).and_then(Option::as_ref),
+                        thumbnail: self.switcher_thumbnails.get(id),
+                        minimized: self.minimized_windows.contains(id),
+                        ..extras::SwitcherItem::default()
+                    })
+                    .collect();
+                let extra_input = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    ..extras::Interaction::default()
+                };
+                let mode = match sw_cfg.style {
+                    kaze_config::config_types::WindowSwitcherStyle::Carousel => {
+                        extras::SwitcherMode::Carousel
+                    }
+                    kaze_config::config_types::WindowSwitcherStyle::Compact => {
+                        extras::SwitcherMode::Compact
+                    }
+                    kaze_config::config_types::WindowSwitcherStyle::Grid => {
+                        extras::SwitcherMode::Grid
+                    }
+                    kaze_config::config_types::WindowSwitcherStyle::Icons => {
+                        extras::SwitcherMode::Icons
+                    }
+                };
+                let selection_glide = (!items.is_empty())
+                    .then(|| {
+                        self.motion
+                            .sync_switcher(self.switcher.selected % items.len())
+                    })
+                    .flatten();
+                parity_bridge::render_switcher_panel_parity(
+                    &self.settings.config,
+                    &self.style,
+                    &extras::SwitcherState {
+                        output_width: monitor_w,
+                        output_height: monitor_h,
+                        mode,
+                        items: &items,
+                        selected: self.switcher.selected,
+                        selection_glide,
+                        grid_first_row: self.switcher_grid_row,
+                        show_count: sw_cfg.show_count,
+                        show_caption: sw_cfg.show_caption,
+                        scope_label: Some(if self.switcher_scope == "workspace" {
+                            "Workspace"
+                        } else {
+                            "All"
+                        }),
+                        interaction: extra_input,
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "wallpaper" => {
+                let target_scroll = self.wallpaper_panel.scroll_offset as f32
+                    * 152.4
+                    * self.settings.config.accessibility.ui_scale;
+                let scroll_offset = self.motion.sync_wallpaper_scroll(target_scroll);
+                let config = &self.settings.config;
+                let style = &self.style;
+                let extra_input = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    ..extras::Interaction::default()
+                };
+                let tiles: Vec<_> = self
+                    .wallpaper_panel
+                    .items
+                    .iter()
+                    .map(|item| extras::WallpaperTile {
+                        path: &item.path,
+                        name: &item.name,
+                        active: item.active,
+                        favorite: self.wallpaper_favorites.contains(&item.path),
+                        directory: self.wallpaper_dirs.contains(&item.path),
+                        ..extras::WallpaperTile::default()
+                    })
+                    .collect();
+                let filtered = self.wallpaper_filtered_indices();
+                let selected_tile = self
+                    .wallpaper_keyboard_selected
+                    .then(|| filtered.get(self.wallpaper_panel.selected).copied())
+                    .flatten();
+                let sort_glyph = kaze_shell_panels::wallpaper_panel::WallpaperSortMode::from_index(
+                    self.wallpaper_sort_mode,
+                )
+                .glyph();
+                let theme_mode_idx = match config.theme.mode {
+                    kaze_config::config_types::ThemeMode::Light => 1,
+                    kaze_config::config_types::ThemeMode::Auto => 2,
+                    kaze_config::config_types::ThemeMode::Dark => 0,
+                };
+                let palette_src_idx = match config.theme.source {
+                    kaze_config::config_types::PaletteSource::Wallpaper => 1,
+                    kaze_config::config_types::PaletteSource::Custom => 2,
+                    kaze_config::config_types::PaletteSource::Builtin
+                    | kaze_config::config_types::PaletteSource::Community => 0,
+                };
+                let current_fav = self
+                    .wallpaper_path
+                    .as_ref()
+                    .is_some_and(|p| self.wallpaper_favorites.contains(p));
+                let wp_display_query = self.wallpaper_panel.display_query();
+                let wp_input = TextInput::new(&wp_display_query);
+                let mut monitor_opts: Vec<&str> = vec!["ALL"];
+                for (name, _) in &self.all_output_rects {
+                    if !name.is_empty() && !monitor_opts.contains(&name.as_str()) {
+                        monitor_opts.push(name.as_str());
+                    }
+                }
+                let palette_opts: Vec<&str> = kaze_theme::builtin_palettes::builtin_palettes()
+                    .iter()
+                    .map(|p| p.name)
+                    .collect();
+                let cur_subdir = self
+                    .wallpaper_subdir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let popup_progress = self.motion.sync_wp_menu(
+                    self.wallpaper_monitor_menu_open
+                        || self.wallpaper_palette_menu_open
+                        || self.wallpaper_color_picker_open,
+                );
+                parity_bridge::render_wallpaper_panel_parity(
+                    config,
+                    style,
+                    bar,
+                    &extras::WallpaperState {
+                        tiles: &tiles,
+                        filter: &wp_display_query,
+                        input: Some(&wp_input),
+                        cursor: Some(wp_input.cursor()),
+                        now_ms: self.motion_elapsed_ms(),
+                        flatten: self.wallpaper_flatten,
+                        can_navigate_up: self.wallpaper_subdir.is_some(),
+                        current_subdir: &cur_subdir,
+                        monitor: &self.wallpaper_target_monitor,
+                        palette_name: &config.theme.builtin_palette,
+                        source: palette_src_idx,
+                        crop: &self.wallpaper_panel.fill_mode,
+                        mode: theme_mode_idx,
+                        sort_glyph,
+                        selected: selected_tile,
+                        current_favorite: current_fav,
+                        favorites_only: self.wallpaper_favorites_only,
+                        scroll_offset,
+                        monitor_menu_open: self.wallpaper_monitor_menu_open,
+                        monitor_options: &monitor_opts,
+                        palette_menu_open: self.wallpaper_palette_menu_open,
+                        palette_options: &palette_opts,
+                        color_picker_open: self.wallpaper_color_picker_open,
+                        popup_progress,
+                        interaction: extra_input,
+                        ..extras::WallpaperState::default()
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "session" => {
+                let config = &self.settings.config;
+                let style = &self.style;
+                let hovered = self.panel_hover.as_deref();
+                let session = SessionParity::from_config(config);
+                let selected = if self.session_keyboard_selected && !session.entries.is_empty() {
+                    Some(self.session_selected_idx.min(session.entries.len() - 1))
+                } else {
+                    None
+                };
+                let now = Instant::now();
+                let confirming = self
+                    .session_countdown
+                    .map(|(entry, deadline, duration_seconds)| Countdown {
+                        entry,
+                        remaining_seconds: deadline.saturating_duration_since(now).as_secs_f64(),
+                        duration_seconds,
+                    })
+                    .or_else(|| {
+                        self.session_menu
+                            .pending_confirm
+                            .and_then(|action| {
+                                self.session_pending_entry
+                                    .filter(|&index| {
+                                        session.entries.get(index).is_some_and(|entry| {
+                                            session_action(&entry.action) == Some(action)
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        session.entries.iter().position(|entry| {
+                                            session_action(&entry.action) == Some(action)
+                                        })
+                                    })
+                            })
+                            .map(|entry| Countdown {
+                                entry,
+                                remaining_seconds: 1.0,
+                                duration_seconds: 1.0,
+                            })
+                    });
+                parity_bridge::render_session_panel_parity(
+                    config,
+                    style,
+                    bar,
+                    &SessionPanelState {
+                        hovered: hovered.and_then(|hit| hit_index(hit, "action:")),
+                        selected,
+                        confirming,
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "settings" => {
+                let active_tab = self.settings.active_tab();
+                let page = self.settings_page.filter(|(tab, _)| *tab == active_tab);
+                let tab_idx = page.map_or_else(|| settings_page(active_tab), |(_, index)| index);
+                let subtab_idx = if page.is_some() {
+                    self.settings_subtab
+                } else {
+                    0
+                };
+                let (
+                    sidebar_indicator_y,
+                    content_offset_x,
+                    content_offset_y,
+                    content_fade,
+                    menu_progress,
+                    content_scroll,
+                    sidebar_scroll,
+                ) = self.motion.sync_settings_motion(
+                    tab_idx,
+                    parity_session::settings_tab_rail_y(tab_idx),
+                    subtab_idx,
+                    self.settings_subview,
+                    self.settings_menu_open,
+                    self.settings_scroll,
+                    self.settings_sidebar_scroll,
+                );
+                let overridden_refs: Vec<&str> = self
+                    .settings_overridden_paths
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let state = SettingsParity {
+                    tab: tab_idx,
+                    active_subtab: subtab_idx,
+                    expanded_groups: self.settings_expanded_groups.as_deref(),
+                    query: self.settings.query(),
+                    advanced: self.settings_advanced,
+                    overridden_only: self.settings_overridden_only,
+                    overridden_paths: &overridden_refs,
+                    search_focused: self.settings_focus.as_deref() == Some("search"),
+                    focused_hit: self.settings_focus.as_deref(),
+                    hovered_hit: self.panel_hover.as_deref(),
+                    content_scroll,
+                    sidebar_scroll,
+                };
+                let subview = match self.settings_subview {
+                    1 => parity_session::SettingsSubview::PaletteInspector,
+                    2 => parity_session::SettingsSubview::Hooks,
+                    3 => parity_session::SettingsSubview::Plugins,
+                    4 => self
+                        .settings_target_widget
+                        .as_deref()
+                        .map_or(parity_session::SettingsSubview::None, |w| {
+                            parity_session::SettingsSubview::WidgetInspector(w)
+                        }),
+                    _ => parity_session::SettingsSubview::None,
+                };
+                let search_caret = (self.settings_focus.as_deref() == Some("search"))
+                    .then(|| self.settings_search_input.cursor());
+                let focused_text_caret =
+                    self.settings_text_input.as_ref().map(|(_, ti)| ti.cursor());
+                let extras = parity_session::SettingsParityExtras {
+                    search_caret,
+                    focused_text_caret,
+                    now_ms: self.motion_elapsed_ms(),
+                    menu_open: self.settings_menu_open,
+                    menu_progress,
+                    subview,
+                    scrollbar_hovered: matches!(
+                        self.panel_hover.as_deref(),
+                        Some("settings-scrollbar" | "content-scroll")
+                    ),
+                    sidebar_scrollbar_hovered: matches!(
+                        self.panel_hover.as_deref(),
+                        Some("settings-sidebar-scrollbar" | "sidebar-scroll")
+                    ),
+                    sidebar_indicator_y,
+                    content_offset_x,
+                    content_offset_y,
+                    content_fade,
+                };
+                let (w, h) = self
+                    .settings_window_size
+                    .unwrap_or_else(|| parity_session::settings_window_size(monitor_w, monitor_h));
+                let surface = parity_session::render_settings_parity_with_extras(
+                    &self.settings.config,
+                    &state,
+                    &extras,
+                    &kaze_ui::Palette::from_theme_style(&self.style),
+                    w,
+                    h,
+                );
+                let top_y = ((monitor_h.saturating_sub(surface.0.height)) / 2 + 23) as i32;
+                parity_bridge::RenderedPanel {
+                    width: surface.0.width,
+                    height: surface.0.height,
+                    anchor: Anchor::TOP,
+                    margins: (top_y, 0, 0, 0),
+                    input_rect: None,
+                    scene: surface.0,
+                    hits: surface.1,
+                }
+            }
+            PanelId::Custom(name) if name == "polkit" => {
+                let polkit_icon = (!self.polkit_icon_name.is_empty())
+                    .then(|| {
+                        let resolved = if Path::new(&self.polkit_icon_name).is_file() {
+                            Some(self.polkit_icon_name.clone())
+                        } else {
+                            self.icon_paths.get(&self.polkit_icon_name).cloned()
+                        };
+                        resolved.and_then(|path| {
+                            if self.live_mode {
+                                kaze_render::load_scaled_image_texture(&path, 48, 48)
+                            } else {
+                                kaze_render::load_scaled_image_texture_sync(&path, 48, 48)
+                            }
+                        })
+                    })
+                    .flatten();
+                parity_bridge::render_polkit_panel_parity(
+                    &self.style,
+                    &PolkitParity {
+                        message: &self.polkit.action_message,
+                        prompt: &self.polkit_prompt,
+                        supplementary: (!self.polkit.error_message.is_empty())
+                            .then_some(self.polkit.error_message.as_str()),
+                        error: !self.polkit.error_message.is_empty(),
+                        icon: polkit_icon.as_ref(),
+                        authenticating: self.polkit_authenticating,
+                        identity: self.polkit.selected_identity(),
+                        identity_switchable: self.polkit.identities.len() > 1,
+                        password_chars: self.polkit.password_mask().chars().count(),
+                        ..PolkitParity::default()
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "theme-hub" => {
+                let dark_mode =
+                    self.settings.config.theme.mode != kaze_config::config_types::ThemeMode::Light;
+                let active_palette = if self.settings.config.theme.source
+                    == kaze_config::config_types::PaletteSource::Wallpaper
+                {
+                    "wallpaper"
+                } else if self.settings.config.theme.source
+                    == kaze_config::config_types::PaletteSource::Custom
+                    && !self.settings.config.theme.custom_palette.is_empty()
+                {
+                    self.settings.config.theme.custom_palette.as_str()
+                } else {
+                    self.settings.config.theme.builtin_palette.as_str()
+                };
+                let now_ms = self.motion_elapsed_ms();
+                let hub_tab_idx =
+                    usize::from(self.theme_hub_tab == extras::ThemeHubTab::Palettes) as u8;
+                let (tab_offset_x, tab_fade, scroll_offset) = self
+                    .motion
+                    .sync_theme_hub(hub_tab_idx, self.theme_hub_scroll);
+                let mut hub_text_input = self.theme_hub_input.clone();
+                hub_text_input.focus(true, now_ms);
+                let cursor_chars = {
+                    let s = hub_text_input.value();
+                    let cur = hub_text_input.cursor().min(s.len());
+                    s.get(..cur).map_or(0, |p| p.chars().count())
+                };
+                let presets = self.theme_hub_presets();
+                let palettes = self.theme_hub_palettes_view(active_palette);
+                let hub_input = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    ..extras::Interaction::default()
+                };
+                parity_bridge::render_theme_hub_panel_parity(
+                    &self.settings.config,
+                    &self.style,
+                    monitor_h,
+                    &extras::ThemeHubState {
+                        tab: self.theme_hub_tab,
+                        active_style: &self.theme_hub_active_style,
+                        active_palette,
+                        dark_mode,
+                        presets: &presets,
+                        palettes: &palettes,
+                        query: hub_text_input.value(),
+                        input: Some(&hub_text_input),
+                        cursor: Some(cursor_chars),
+                        now_ms,
+                        selected: self.theme_hub_selected,
+                        scroll_offset,
+                        tab_offset_x,
+                        tab_fade,
+                        interaction: hub_input,
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "keybinds" => {
+                let now_ms = self.motion_elapsed_ms();
+                let mut kb_input = self.keybinds_input.clone();
+                kb_input.focus(true, now_ms);
+                let cursor_chars = {
+                    let val = kb_input.value();
+                    let byte_at = kb_input.cursor().min(val.len());
+                    val[..byte_at].chars().count()
+                };
+                let items: Vec<extras::KeybindItem<'_>> = self
+                    .keybinds_items
+                    .iter()
+                    .map(|(group, chord, desc)| extras::KeybindItem {
+                        group: group.as_str(),
+                        chord: chord.as_str(),
+                        desc: desc.as_str(),
+                    })
+                    .collect();
+                let kb_interaction = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    ..extras::Interaction::default()
+                };
+                let scroll_offset = self.motion.sync_keybinds_scroll(self.keybinds_scroll);
+                parity_bridge::render_keybinds_panel_parity(
+                    &self.settings.config,
+                    &self.style,
+                    monitor_h,
+                    &extras::KeybindsState {
+                        items: &items,
+                        query: kb_input.value(),
+                        active_group: self.keybinds_group.as_deref(),
+                        selected_index: self.keybinds_selected,
+                        status_message: &self.keybinds_status,
+                        input: Some(&kb_input),
+                        cursor: Some(cursor_chars),
+                        now_ms,
+                        scroll_offset,
+                        interaction: kb_interaction,
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "vm" => {
+                let now_ms = self.motion_elapsed_ms();
+                let mut name_input = self.vm_hub_name_input.clone();
+                if self.vm_hub_tab == extras::VmHubTab::Create {
+                    name_input.focus(true, now_ms);
+                }
+                let cursor_chars = {
+                    let val = name_input.value();
+                    let byte_at = name_input.cursor().min(val.len());
+                    val[..byte_at].chars().count()
+                };
+                let port_fwd_refs: Vec<Vec<&str>> = self
+                    .vm_hub_items
+                    .iter()
+                    .map(|v| v.port_forwards.iter().map(String::as_str).collect())
+                    .collect();
+                let items: Vec<extras::VmHubItem<'_>> = self
+                    .vm_hub_items
+                    .iter()
+                    .zip(port_fwd_refs.iter())
+                    .map(|(v, fwds)| extras::VmHubItem {
+                        name: v.name.as_str(),
+                        distro: v.distro.as_str(),
+                        state: v.state.as_str(),
+                        ssh_port: v.ssh_port,
+                        cpus: v.cpus,
+                        mem_mb: v.mem_mb,
+                        disk: v.disk_size.as_str(),
+                        firmware: v.firmware.as_str(),
+                        port_forwards: fwds.as_slice(),
+                        share_dir: v.share_dir.as_deref(),
+                    })
+                    .collect();
+                let snap_items: Vec<extras::VmHubSnapshotItem<'_>> = self
+                    .vm_hub_snaps
+                    .iter()
+                    .map(|s| extras::VmHubSnapshotItem {
+                        tag: s.tag.as_str(),
+                        date: s.date.as_str(),
+                        vm_size: s.vm_size.as_str(),
+                    })
+                    .collect();
+                let vm_interaction = extras::Interaction {
+                    hovered: self.panel_hover.as_deref(),
+                    pressed: pressed_panel_hit.as_deref(),
+                    ..extras::Interaction::default()
+                };
+                let vm_tab_idx = usize::from(self.vm_hub_tab == extras::VmHubTab::Create) as u8;
+                let (tab_offset_x, tab_fade, scroll_offset) =
+                    self.motion.sync_vm_hub(vm_tab_idx, self.vm_hub_scroll);
+                parity_bridge::render_vm_hub_panel_parity(
+                    &self.settings.config,
+                    &self.style,
+                    monitor_h,
+                    &extras::VmHubState {
+                        tab: self.vm_hub_tab,
+                        kvm_ready: self.vm_hub_kvm_ready,
+                        cli_available: self.vm_hub_cli_available,
+                        status_message: &self.vm_hub_status,
+                        items: &items,
+                        distros: extras::DEFAULT_VM_DISTROS,
+                        armed_delete: self.vm_hub_armed_delete.as_deref(),
+                        expanded_snapshots_vm: self.vm_hub_snaps_vm.as_deref(),
+                        snapshots_loading: self.vm_hub_snaps_loading,
+                        snapshots: &snap_items,
+                        armed_snapshot_delete: self.vm_hub_armed_snap_delete.as_deref(),
+                        selected_preset: self.vm_hub_preset,
+                        name_query: name_input.value(),
+                        name_input: Some(&name_input),
+                        name_cursor: Some(cursor_chars),
+                        now_ms,
+                        scroll_offset,
+                        tab_offset_x,
+                        tab_fade,
+                        interaction: vm_interaction,
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "avatar-picker" => {
+                let (dir, entries_owned): (&str, Vec<(String, bool)>) =
+                    if let Some(ref dlg) = self.avatar_file_dialog {
+                        (
+                            dlg.directory.as_str(),
+                            dlg.entries
+                                .iter()
+                                .map(|e| (e.trim_end_matches('/').to_owned(), e.ends_with('/')))
+                                .collect(),
+                        )
+                    } else {
+                        ("", Vec::new())
+                    };
+                let entries: Vec<FileEntry<'_>> = entries_owned
+                    .iter()
+                    .map(|(name, is_dir)| FileEntry {
+                        name: name.as_str(),
+                        directory: *is_dir,
+                        thumbnail: None,
+                    })
+                    .collect();
+                parity_bridge::render_dialog_panel_parity(
+                    &self.style,
+                    &DialogParity::File {
+                        directory: dir,
+                        entries: &entries,
+                        mode: FilePickerMode::Open,
+                        query: &self.avatar_dialog_query,
+                        selected: self.avatar_dialog_selected,
+                        grid: false,
+                        show_hidden: false,
+                        name: "",
+                        scroll: self.avatar_dialog_scroll,
+                    },
+                )
+            }
+            PanelId::Custom(name) if name == "setup-wizard" => {
+                let theme_str = match self.settings.config.theme.mode {
+                    kaze_config::config_types::ThemeMode::Light => "light",
+                    kaze_config::config_types::ThemeMode::Auto => "auto",
+                    kaze_config::config_types::ThemeMode::Dark => "dark",
+                };
+                let entries: Vec<FileEntry<'_>> = self
+                    .setup_file_dialog_entries
+                    .iter()
+                    .map(|e| FileEntry {
+                        name: e.trim_end_matches('/'),
+                        directory: e.ends_with('/'),
+                        thumbnail: None,
+                    })
+                    .collect();
+                let surface = parity_session::render_setup_wizard_parity(
+                    &parity_session::SetupWizardParity {
+                        wallpaper: self.wallpaper_path.as_deref().unwrap_or(""),
+                        theme: theme_str,
+                        use_wallpaper_colors: self.wizard_wallpaper_colors,
+                        selected_palette: &self.setup_palette,
+                        file_dialog_open: self.setup_file_dialog_open,
+                        directory: &self.setup_file_dialog_dir,
+                        entries: &entries,
+                        selected_file: self.setup_file_dialog_selected,
+                        file_scroll: self.setup_file_dialog_scroll,
+                        ..parity_session::SetupWizardParity::default()
+                    },
+                    &kaze_ui::Palette::from_theme_style(&self.style),
+                );
+                parity_bridge::RenderedPanel {
+                    width: surface.0.width,
+                    height: surface.0.height,
+                    anchor: Anchor::empty(),
+                    margins: (0, 0, 0, 0),
+                    input_rect: None,
+                    scene: surface.0,
+                    hits: surface.1,
+                }
+            }
+            PanelId::Custom(name) if name == "color-picker" => {
+                let palette = kaze_ui::Palette::from_theme_style(&self.style);
+                let surface =
+                    parity_session::render_color_picker_state(&self.color_picker_state, &palette);
+                parity_bridge::RenderedPanel {
+                    width: surface.0.width,
+                    height: surface.0.height,
+                    anchor: Anchor::empty(),
+                    margins: (0, 0, 0, 0),
+                    input_rect: None,
+                    scene: surface.0,
+                    hits: surface.1,
+                }
+            }
+            PanelId::Custom(name) if name == "eyedropper" => {
+                let focused = self.focused_output.clone();
+                let scene = self.render_eyedropper_scene(focused.as_deref(), monitor_w, monitor_h);
+                parity_bridge::RenderedPanel {
+                    width: monitor_w,
+                    height: monitor_h,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    margins: (0, 0, 0, 0),
+                    input_rect: None,
+                    scene,
+                    hits: Vec::new(),
+                }
+            }
+            PanelId::Custom(name) if name == "region-capture" => {
+                let focused = self.focused_output.clone();
+                let scene =
+                    self.render_region_capture_scene(focused.as_deref(), monitor_w, monitor_h);
+                parity_bridge::RenderedPanel {
+                    width: monitor_w,
+                    height: monitor_h,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    margins: (0, 0, 0, 0),
+                    input_rect: None,
+                    scene,
+                    hits: Vec::new(),
+                }
+            }
+            PanelId::Custom(name) if name == "annotate" => {
+                self.render_annotation_panel(monitor_w, monitor_h)
+            }
+            PanelId::Custom(name) if name == "plugin-layer" => {
+                let width = 420u32;
+                let height = 320u32;
+                let bounds = Rect {
+                    x: 16.0,
+                    y: 16.0,
+                    width: width as f32 - 32.0,
+                    height: height as f32 - 32.0,
+                };
+                let tree = self
+                    .plugin_layer_tree
+                    .clone()
+                    .unwrap_or_else(|| UiTreeNode {
+                        kind: "label".to_owned(),
+                        key: "empty".to_owned(),
+                        props: std::collections::BTreeMap::new(),
+                        children: Vec::new(),
+                    });
+                let mut layer = PluginLayer::from_tree(&tree, bounds);
+                let draw = layer.paint(&self.style);
+                let mut scene = Scene::new(width, height);
+                let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                scene.push(kaze_render::RenderCommand::RoundedRect {
+                    rect: kaze_render::Rect::new(0.0, 0.0, width as f32, height as f32),
+                    radius: kaze_render::core::CornerRadius::uniform(12.0),
+                    color: Color::rgba(
+                        to_u8(self.style.surface.r),
+                        to_u8(self.style.surface.g),
+                        to_u8(self.style.surface.b),
+                        245,
+                    ),
+                });
+                let fg = ui_draw_list_to_scene(&draw, width, height);
+                for cmd in fg.commands {
+                    scene.push(cmd);
+                }
+                RenderedPanel {
+                    width,
+                    height,
+                    anchor: Anchor::empty(),
+                    margins: (0, 0, 0, 0),
+                    input_rect: None,
+                    scene,
+                    hits: Vec::new(),
+                }
+            }
+            PanelId::Custom(name) if name == "confirm" => {
+                let width = 460u32;
+                let height = 240u32;
+                let draw = self
+                    .confirm_dialog
+                    .as_ref()
+                    .map(|(dialog, _)| dialog.paint_styled(&self.style, width, height))
+                    .unwrap_or_default();
+                RenderedPanel {
+                    width,
+                    height,
+                    anchor: Anchor::empty(),
+                    margins: (0, 0, 0, 0),
+                    input_rect: None,
+                    scene: ui_draw_list_to_scene(&draw, width, height),
+                    hits: draw.hit_regions,
+                }
+            }
+            PanelId::Overview => {
+                let ws_owned = self.build_overview_workspaces();
+                let mut win_cards_by_ws: Vec<Vec<extras::OverviewWindowCard<'_>>> =
+                    Vec::with_capacity(ws_owned.len());
+                for ws in &ws_owned {
+                    let cards = ws
+                        .windows
+                        .iter()
+                        .map(|w| {
+                            let rw = self.running_windows.iter().find(|r| r.id == w.id);
+                            extras::OverviewWindowCard {
+                                id: &w.id,
+                                title: &w.title,
+                                app_id: rw.map_or("", |r| r.app_id.as_str()),
+                                focused: rw.is_some_and(|r| r.focused),
+                            }
+                        })
+                        .collect();
+                    win_cards_by_ws.push(cards);
+                }
+                let ws_cards: Vec<extras::OverviewWorkspaceCard<'_>> = ws_owned
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ws)| extras::OverviewWorkspaceCard {
+                        id: ws.id,
+                        name: &ws.name,
+                        active: ws.active,
+                        urgent: ws.urgent,
+                        windows: &win_cards_by_ws[i],
+                    })
+                    .collect();
+                let shell = &self.settings.config.shell;
+                let mut runtime = kaze_ui::kit_layout::RuntimeStyle::default();
+                runtime.set_corner_radius_scale(shell.corner_radius_scale);
+                runtime.button_borders = shell.button_borders;
+                runtime.input_borders = shell.input_borders;
+                runtime.card_borders = shell.card_borders;
+                runtime.popup_borders = shell.popup_borders && shell.panel.borders;
+                runtime.popup_shadows = shell.panel.shadow;
+                runtime.close_buttons = shell.show_close_buttons;
+                let bg_opacity =
+                    kaze_config::config_types::detached_panel_background_opacity_for_transparency_mode(
+                        shell.panel.transparency_mode,
+                    );
+                let extra_style = extras::ExtraStyle {
+                    runtime,
+                    font_family: shell.font_family.clone(),
+                    ui_scale: self.settings.config.accessibility.ui_scale,
+                    panel_opacity: bg_opacity,
+                    card_opacity: (bg_opacity + 0.12).min(1.0),
+                    ..extras::ExtraStyle::default()
+                };
+                let (scene, hits) = extras::render_overview_parity(
+                    &Palette::from_theme_style(&self.style),
+                    &extra_style,
+                    &extras::OverviewState {
+                        output_width: monitor_w,
+                        output_height: monitor_h,
+                        workspaces: &ws_cards,
+                        selected_workspace: self.overview.selected,
+                        focused_window: self.overview_capture.focused_window,
+                        columns: self.overview.columns.max(3),
+                        search: self.overview_capture.query(),
+                        search_input: Some(&self.overview_capture.search_input),
+                        now_ms: self.motion_elapsed_ms(),
+                        interaction: extras::Interaction {
+                            hovered: self.panel_hover.as_deref(),
+                            pressed: pressed_panel_hit.as_deref(),
+                            ..extras::Interaction::default()
+                        },
+                    },
+                );
+                let top_y = (monitor_h.saturating_sub(scene.height) / 2) as i32;
+                RenderedPanel {
+                    width: scene.width,
+                    height: scene.height,
+                    anchor: Anchor::TOP,
+                    margins: (top_y, 0, 0, 0),
+                    input_rect: None,
+                    scene,
+                    hits,
+                }
+            }
+            _ => return None,
+        };
+        Some(panel)
+    }
+
+    fn render_fallback_panel(&self, active: &PanelId, monitor_w: u32) -> RenderedPanel {
+        let (width, height, top) = if *active == PanelId::Overview {
+            (760, 480, 80)
+        } else {
+            (480, 420, 60)
+        };
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32,
+            height: height as f32,
+        };
+        let draw = if *active == PanelId::Overview {
+            self.overview
+                .render_workspaces(&self.style, bounds, &self.build_overview_workspaces(), "")
+                .1
+        } else {
+            self.launcher.render(&self.style, bounds).1
+        };
+        let anchor_x = self.panel_manager.context().anchor_x;
+        let (anchor, margins) = if anchor_x.is_some() {
+            (
+                Anchor::TOP | Anchor::LEFT,
+                PanelManager::compute_anchored_margins(
+                    anchor_x,
+                    width,
+                    monitor_w,
+                    self.bar_height as i32 + self.bar_margin_edge + 6,
+                ),
+            )
+        } else {
+            (Anchor::TOP, (top, 0, 0, 0))
+        };
+        RenderedPanel {
+            width,
+            height,
+            anchor,
+            margins,
+            input_rect: None,
+            scene: ui_draw_list_to_scene(&draw, width, height),
+            hits: draw.hit_regions,
+        }
+    }
+
+    fn osd_parity_state(&self, level: f32) -> extras::OsdState<'_> {
+        let kind = match self.osd.kind {
+            OsdKind::Volume | OsdKind::Microphone | OsdKind::MicVolume => extras::OsdKind::Audio {
+                level,
+                muted: self.osd.muted,
+                input: !matches!(self.osd.kind, OsdKind::Volume),
+                device: None,
+            },
+            OsdKind::Brightness => extras::OsdKind::Brightness(level),
+            OsdKind::KeyboardBacklight => extras::OsdKind::KeyboardBacklight(level),
+            OsdKind::CapsLock | OsdKind::LockKeys => extras::OsdKind::LockKeys {
+                key: extras::LockKey::Caps,
+                enabled: level > 0.0,
+            },
+            OsdKind::KeyboardLayout => {
+                extras::OsdKind::KeyboardLayout(if self.keyboard_layout.is_empty() {
+                    "Keyboard layout"
+                } else {
+                    &self.keyboard_layout
+                })
+            }
+            OsdKind::Media => extras::OsdKind::Media {
+                label: &self.media_title,
+                level: None,
+            },
+            OsdKind::Privacy => extras::OsdKind::Privacy {
+                device: extras::PrivacyDevice::Microphone,
+                active: level > 0.0,
+            },
+            OsdKind::PowerProfile => extras::OsdKind::PowerProfile {
+                label: &self.power_profile,
+                glyph: "gauge",
+            },
+        };
+        extras::OsdState {
+            kind,
+            vertical: self.settings.config.osd.orientation == "vertical",
+            opacity: self.settings.config.osd.background_opacity,
+        }
+    }
+
+    fn output_matches_monitor_list(&self, monitors: &[String], output_name: Option<&str>) -> bool {
+        if monitors.is_empty() {
+            return true;
+        }
+        let Some(name) = output_name.filter(|n| !n.is_empty()) else {
+            return true;
+        };
+        let identity = Self::output_identity(name);
+        monitors.iter().any(|sel| {
+            sel.eq_ignore_ascii_case(name)
+                || kaze_config::config_types::output_matches_selector(sel, &identity)
+        })
+    }
+
+    fn osd_enabled_for_output(&self, output_name: Option<&str>, is_primary: bool) -> bool {
+        let osd_cfg = &self.settings.config.osd;
+        if !osd_cfg.monitors.is_empty() {
+            return self.output_matches_monitor_list(&osd_cfg.monitors, output_name);
+        }
+        is_primary || (!osd_cfg.follow_focused_output && !self.output_sizes.is_empty())
+    }
+
+    fn toasts_enabled_for_output(&self, output_name: Option<&str>, is_primary: bool) -> bool {
+        let notif_cfg = &self.settings.config.notification;
+        if !notif_cfg.monitors.is_empty() {
+            return self.output_matches_monitor_list(&notif_cfg.monitors, output_name);
+        }
+        is_primary
+    }
+
+    fn render_toasts(
+        &mut self,
+        output_name: Option<&str>,
+        monitor_w: u32,
+        monitor_h: u32,
+        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
+    ) {
+        let toast_out = (self.output_sizes.len() > 1)
+            .then_some(output_name)
+            .flatten()
+            .filter(|n| !n.is_empty());
+        let bar_cfg = self.primary_bar_config_for_output(toast_out, monitor_w, monitor_h);
+        let bar_pos = bar_cfg.position;
+        let bar_h = if toast_out.is_none() {
+            self.bar_height
+        } else {
+            bar_cfg.thickness.clamp(28, 72) as u32
+        };
+        let bar_margin = if toast_out.is_none() {
+            self.bar_margin_edge
+        } else {
+            bar_cfg.margin_edge.max(0)
+        };
+        self.render_toasts_for(toast_out, &bar_pos, bar_h, bar_margin, surfaces);
+    }
+
+    pub(super) fn render_toasts_for(
+        &mut self,
+        output_name: Option<&str>,
+        bar_pos: &str,
+        bar_h: u32,
+        bar_margin_edge: i32,
+        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
+    ) {
+        use kaze_notification::notification::Urgency;
+
+        let now = Instant::now();
+        let now_ms = self.ui_started_at.elapsed().as_millis() as u64;
+        let notif_cfg = self.settings.config.notification.clone();
+        let max_visible = (notif_cfg.max_visible.max(1) as usize).min(10);
+        let pos = notif_cfg.position.as_str();
+        let bottom_edge = pos.starts_with("bottom");
+        let anchor = match pos {
+            "top_left" => Anchor::TOP | Anchor::LEFT,
+            "top_center" => Anchor::TOP,
+            "bottom_left" => Anchor::BOTTOM | Anchor::LEFT,
+            "bottom_center" => Anchor::BOTTOM,
+            "bottom_right" => Anchor::BOTTOM | Anchor::RIGHT,
+            _ => Anchor::TOP | Anchor::RIGHT,
+        };
+        let layer_role = if notif_cfg.layer == "overlay" {
+            LayerRole::Overlay
+        } else {
+            LayerRole::Top
+        };
+        let bar_top_clear = if matches!(bar_pos, "top") {
+            bar_h as i32 + bar_margin_edge
+        } else {
+            0
+        };
+        let bar_bottom_clear = if matches!(bar_pos, "bottom") {
+            bar_h as i32 + bar_margin_edge
+        } else {
+            0
+        };
+        let mut edge_offset = if bottom_edge {
+            bar_bottom_clear + notif_cfg.offset_y.max(8)
+        } else {
+            bar_top_clear + notif_cfg.offset_y.max(8)
+        };
+        let side_margin = notif_cfg.offset_x.max(8);
+        let border_color =
+            parity_bridge::resolve_color_spec_f(&notif_cfg.border_color, &self.style);
+        let dnd = self.notifications.dnd;
+        let mut live_ids = HashSet::new();
+        let mut has_active_countdown = false;
+        let filtered: Vec<_> = self
+            .notifications
+            .items
+            .iter()
+            .filter(|item| {
+                (Some(item.id) == self.hovered_toast_id
+                    || self.toast_paused_remaining.contains_key(&item.id)
+                    || item.expiry_time.is_none_or(|deadline| deadline > now))
+                    && (!dnd
+                        || item.data.urgency == Urgency::Critical
+                        || item.data.dnd_policy
+                            == kaze_notification::notification::DndPolicy::Bypass)
+            })
+            .cloned()
+            .collect();
+        let grouped: Vec<(Notification, u32)> = if notif_cfg.group_by_app {
+            let mut order: Vec<Notification> = Vec::new();
+            let mut counts: Vec<u32> = Vec::new();
+            let ordered_src: Vec<_> = if notif_cfg.newest_on_edge {
+                filtered.into_iter().rev().collect()
+            } else {
+                filtered
+            };
+            for item in ordered_src {
+                let app_key = item.data.app_name.trim();
+                if !app_key.is_empty() {
+                    if let Some(pos) = order
+                        .iter()
+                        .position(|existing| existing.data.app_name.eq_ignore_ascii_case(app_key))
+                    {
+                        counts[pos] = counts[pos].saturating_add(1);
+                        continue;
+                    }
+                }
+                order.push(item);
+                counts.push(1);
+            }
+            order.into_iter().zip(counts).collect()
+        } else if notif_cfg.newest_on_edge {
+            filtered.into_iter().rev().map(|item| (item, 1)).collect()
+        } else {
+            filtered.into_iter().map(|item| (item, 1)).collect()
+        };
+        let active_items: Vec<_> = grouped.iter().take(max_visible).cloned().collect();
+        let active_id_set: HashSet<u32> = active_items.iter().map(|(item, _)| item.id).collect();
+        for item in &mut self.notifications.items {
+            if active_id_set.contains(&item.id) {
+                if self.hovered_toast_id != Some(item.id) {
+                    if let Some(rem) = self.toast_paused_remaining.remove(&item.id) {
+                        if let Some(old_deadline) = item.expiry_time {
+                            let new_deadline = now + rem;
+                            if let Some(old_received) = item.received_time {
+                                let total = old_deadline.saturating_duration_since(old_received);
+                                item.received_time = new_deadline.checked_sub(total).or(Some(now));
+                            }
+                            item.expiry_time = Some(new_deadline);
+                        }
+                    }
+                }
+            } else if item.expiry_time.is_some()
+                && (!dnd
+                    || item.data.urgency == Urgency::Critical
+                    || item.data.dnd_policy == kaze_notification::notification::DndPolicy::Bypass)
+            {
+                if let Some(deadline) = item.expiry_time {
+                    let rem = *self
+                        .toast_paused_remaining
+                        .entry(item.id)
+                        .or_insert_with(|| deadline.saturating_duration_since(now));
+                    item.expiry_time = Some(now + rem);
+                }
+            }
+        }
+        for (index, (item, group_count)) in active_items.iter().enumerate() {
+            live_ids.insert(item.id);
+            let otp_action =
+                kaze_notification::extract_otp_code(&item.data.summary, &item.data.body)
+                    .map(|code| (format!("kaze-copy-otp:{code}"), format!("Copy {code}")));
+            let mut actions: Vec<extras::ToastAction<'_>> = Vec::new();
+            if let Some((ref key, ref label)) = otp_action {
+                actions.push(extras::ToastAction { key, label });
+            }
+            if notif_cfg.show_actions {
+                for [key, label] in item.data.actions.as_chunks::<2>().0 {
+                    actions.push(extras::ToastAction { key, label });
+                }
+            }
+            let timeout_fraction = if notif_cfg.show_progress_bar {
+                if let Some(rem) = self.toast_paused_remaining.get(&item.id) {
+                    item.expiry_time
+                        .zip(item.received_time)
+                        .and_then(|(deadline, received)| {
+                            let total = deadline.saturating_duration_since(received).as_secs_f32();
+                            (total > 0.0).then(|| (rem.as_secs_f32() / total).clamp(0.0, 1.0))
+                        })
+                } else {
+                    item.expiry_time
+                        .zip(item.received_time)
+                        .and_then(|(deadline, received)| {
+                            let total = deadline.saturating_duration_since(received).as_secs_f32();
+                            if total > 0.0 {
+                                has_active_countdown = true;
+                                Some(
+                                    (deadline.saturating_duration_since(now).as_secs_f32() / total)
+                                        .clamp(0.0, 1.0),
+                                )
+                            } else {
+                                None
+                            }
+                        })
+                }
+            } else {
+                None
+            };
+            let app_icon_tex = item
+                .data
+                .image_data
+                .as_ref()
+                .and_then(|img| img.pack_rgba())
+                .and_then(|rgba| {
+                    kaze_render::core::Texture::new(rgba.width(), rgba.height(), rgba.into_raw())
+                })
+                .or_else(|| {
+                    let p = item.data.icon.as_deref()?;
+                    let resolved = if Path::new(p).is_file() {
+                        p
+                    } else {
+                        self.icon_paths.get(p).map(String::as_str)?
+                    };
+                    if self.live_mode {
+                        kaze_render::load_icon_texture_async(resolved, 48, 48)
+                    } else {
+                        kaze_render::load_icon_texture(resolved, 48, 48)
+                    }
+                });
+            let is_hovered = self.hovered_toast_id == Some(item.id);
+            let reply_for_item = self
+                .toast_reply_state
+                .as_ref()
+                .filter(|(nid, _, _)| *nid == item.id);
+            let reply_active = reply_for_item.is_some();
+            let reply_input = reply_for_item.map(|(_, ti, _)| ti);
+            let reply_text = reply_input.map_or("", TextInput::value);
+            let (width, height, mut scene, hits) =
+                parity_bridge::render_toast_scene_parity_with_hits(
+                    &self.settings.config,
+                    &self.style,
+                    &extras::ToastState {
+                        app: if notif_cfg.show_app_name {
+                            &item.data.app_name
+                        } else {
+                            ""
+                        },
+                        app_icon: app_icon_tex.as_ref(),
+                        summary: &item.data.summary,
+                        body: &item.data.body,
+                        actions: &actions,
+                        urgency: match item.data.urgency {
+                            Urgency::Low => extras::ToastUrgency::Low,
+                            Urgency::Normal => extras::ToastUrgency::Normal,
+                            Urgency::Critical => extras::ToastUrgency::Critical,
+                        },
+                        timeout_fraction,
+                        opacity: notif_cfg.background_opacity,
+                        width: notif_cfg.width.max(200) as f32,
+                        scale: notif_cfg.scale,
+                        border: notif_cfg.border,
+                        border_color: Some(border_color),
+                        border_width: Some(notif_cfg.border_width),
+                        reply_active,
+                        reply_input,
+                        reply_text,
+                        reply_placeholder: "Reply...",
+                        now_ms,
+                        group_count: (*group_count > 1).then_some(*group_count),
+                        interaction: extras::Interaction {
+                            hovered: is_hovered.then_some("toast"),
+                            ..extras::Interaction::default()
+                        },
+                    },
+                );
+            let base_id = if index == 0 {
+                "kaze-toast".to_owned()
+            } else {
+                format!("kaze-toast-{index}")
+            };
+            let id = match output_name {
+                Some(out) if !out.is_empty() => format!("{base_id}:{out}"),
+                _ => base_id,
+            };
+            self.toast_hits.insert(id.clone(), (item.id, hits));
+            if let Some(rect) = scene
+                .paint_scene
+                .iter()
+                .flat_map(|paint| &paint.ops)
+                .find_map(|op| match op {
+                    kaze_render::PaintOp::Glyph { rect, payload, .. }
+                        if payload.name == "close" =>
+                    {
+                        Some(rect)
+                    }
+                    _ => None,
+                })
+            {
+                let pad = 4.0 * self.settings.config.accessibility.ui_scale;
+                self.toast_dismiss.insert(
+                    id.clone(),
+                    (
+                        item.id,
+                        Rect {
+                            x: rect.x - pad,
+                            y: rect.y - pad,
+                            width: rect.width + 2.0 * pad,
+                            height: rect.height + 2.0 * pad,
+                        },
+                    ),
+                );
+            }
+            let margins = if bottom_edge {
+                (0, side_margin, edge_offset, side_margin)
+            } else {
+                (edge_offset, side_margin, 0, side_margin)
+            };
+            let mut spec = SurfaceSpec {
+                id,
+                namespace: "kaze-toast".to_owned(),
+                role: layer_role,
+                anchor,
+                width,
+                height,
+                exclusive_zone: -1,
+                margins,
+                keyboard_mode: if reply_active {
+                    KeyboardMode::OnDemand
+                } else {
+                    KeyboardMode::None
+                },
+                input_rect: None,
+            };
+            self.motion
+                .animate_toast(item.id, edge_offset, &mut spec, &mut scene);
+            surfaces.push((spec, scene));
+            edge_offset += height as i32 + 6;
+        }
+        self.motion.sync_toast_countdown(has_active_countdown);
+        self.motion.collect_exiting_toasts(&live_ids, surfaces);
+    }
+
+    pub fn render_surface_specs(&mut self, width: u32, height: u32) -> Vec<(SurfaceSpec, Scene)> {
+        self.render_surfaces(width, height, true, None)
+    }
+
+    fn shield_input_rect(&self, monitor_w: u32, monitor_h: u32) -> Option<(i32, i32, i32, i32)> {
+        if !self.bar_visible {
+            return None;
+        }
+        let strip = (self.bar_margin_edge + self.bar_height as i32).max(0);
+        let pos = self
+            .settings
+            .config
+            .bars
+            .first()
+            .map(|bar| bar.position.as_str())
+            .unwrap_or("top");
+        let w = monitor_w as i32;
+        let h = monitor_h as i32;
+        Some(match pos {
+            "bottom" => (0, 0, w, (h - strip).max(0)),
+            "left" => (strip, 0, (w - strip).max(0), h),
+            "right" => (0, 0, (w - strip).max(0), h),
+            _ => (0, strip, w, (h - strip).max(0)),
+        })
+    }
+
+    pub(super) fn output_smart_auto_hide_keep(&self, output_name: Option<&str>) -> bool {
+        let snapshot = self.build_bar_snapshot_for_output(output_name);
+        let overview_open = matches!(
+            self.panel_manager.active(),
+            Some(PanelId::Overview | PanelId::Switcher)
+        );
+        kaze_shell_bar::auto_hide::wants_pinned_visible(&snapshot, overview_open, output_name)
+    }
+
+    pub(super) fn wallpaper_span_for(
+        &self,
+        output_name: Option<&str>,
+        fill_mode: WallpaperFillMode,
+    ) -> Option<WallpaperSpanParams> {
+        if fill_mode != WallpaperFillMode::Span || self.all_output_rects.len() <= 1 {
+            return None;
+        }
+        let rects: Vec<OutputRect> = self.all_output_rects.iter().map(|(_, r)| *r).collect();
+        let idx = output_name
+            .and_then(|name| self.all_output_rects.iter().position(|(n, _)| n == name))
+            .unwrap_or(0);
+        compute_wallpaper_span_params(&rects, idx)
+    }
+
+    fn append_wallpaper_and_backdrop(
+        &mut self,
+        output_name: Option<&str>,
+        monitor_w: u32,
+        monitor_h: u32,
+        include_wallpaper: bool,
+        is_primary: bool,
+        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
+    ) {
+        let wp_cfg = self.settings.config.wallpaper.clone();
+        let backdrop_cfg = self.settings.config.backdrop.clone();
+        let fill_mode = match self.wallpaper_panel.fill_mode.as_str() {
+            "fit" => WallpaperFillMode::Fit,
+            "stretch" => WallpaperFillMode::Stretch,
+            "center" => WallpaperFillMode::Center,
+            "tile" => WallpaperFillMode::Tile,
+            "span" => WallpaperFillMode::Span,
+            _ => WallpaperFillMode::Fill,
+        };
+        let bg_color = resolve_fill_color(wp_cfg.fill_color.as_ref(), &self.style);
+        let span = self.wallpaper_span_for(output_name, fill_mode);
+        let wp_id = match output_name {
+            Some(out) if !is_primary => format!("kaze-wallpaper:{out}"),
+            _ => "kaze-wallpaper".to_owned(),
+        };
+        if is_primary && self.motion.is_wallpaper_animating() {
+            if let Some(wallpaper) = self.motion.wallpaper_transition_scene(monitor_w, monitor_h) {
+                surfaces.push((
+                    SurfaceSpec {
+                        id: wp_id,
+                        namespace: "kaze-wallpaper".to_owned(),
+                        role: LayerRole::Background,
+                        anchor: Anchor::TOP | Anchor::LEFT,
+                        width: monitor_w,
+                        height: monitor_h,
+                        exclusive_zone: -1,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: None,
+                    },
+                    wallpaper,
+                ));
+            }
+        } else if include_wallpaper || (!is_primary && self.motion.is_wallpaper_animating()) {
+            let resolved_wp = self.wallpaper_for_output(output_name).map(str::to_owned);
+            let mut pending = false;
+            let wallpaper = if wp_cfg.enabled {
+                let (scene, wp_pending) = wallpaper_scene_status(
+                    monitor_w,
+                    monitor_h,
+                    resolved_wp.as_deref(),
+                    fill_mode,
+                    bg_color,
+                    span,
+                );
+                pending = wp_pending;
+                scene
+            } else {
+                Scene::new(monitor_w, monitor_h)
+            };
+            let has_existing = (is_primary && self.last_wallpaper_scene.is_some())
+                || self.drawn_wallpaper_outputs.contains(&wp_id);
+            if pending {
+                self.wallpaper_pending = true;
+            } else {
+                self.drawn_wallpaper_outputs.insert(wp_id.clone());
+            }
+            if !(pending && has_existing) {
+                let final_wallpaper = if is_primary {
+                    if !pending {
+                        self.motion.begin_wallpaper_transition(
+                            resolved_wp.as_deref(),
+                            self.last_wallpaper_scene.as_ref(),
+                            &wallpaper,
+                        );
+                        self.last_wallpaper_scene = Some(wallpaper.clone());
+                    }
+                    self.motion
+                        .wallpaper_transition_scene(monitor_w, monitor_h)
+                        .unwrap_or(wallpaper)
+                } else {
+                    wallpaper
+                };
+                surfaces.push((
+                    SurfaceSpec {
+                        id: wp_id,
+                        namespace: "kaze-wallpaper".to_owned(),
+                        role: LayerRole::Background,
+                        anchor: Anchor::TOP | Anchor::LEFT,
+                        width: monitor_w,
+                        height: monitor_h,
+                        exclusive_zone: -1,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: None,
+                    },
+                    final_wallpaper,
+                ));
+            }
+        }
+
+        if BackdropSurfaceModel::is_active(&backdrop_cfg, true) {
+            let tint = Color::rgba(
+                (self.style.surface.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (self.style.surface.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (self.style.surface.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                255,
+            );
+            let out_label = if is_primary {
+                ""
+            } else {
+                output_name.unwrap_or("")
+            };
+            let model = BackdropSurfaceModel::from_config(
+                out_label,
+                (monitor_w, monitor_h),
+                &backdrop_cfg,
+                &wp_cfg,
+                self.wallpaper_for_output(output_name).map(str::to_owned),
+                tint,
+                bg_color,
+                span,
+            );
+            surfaces.push((
+                SurfaceSpec {
+                    id: model.surface_id(),
+                    namespace: BACKDROP_NAMESPACE.to_owned(),
+                    role: LayerRole::Background,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: monitor_w,
+                    height: monitor_h,
+                    exclusive_zone: -1,
+                    margins: (0, 0, 0, 0),
+                    keyboard_mode: KeyboardMode::None,
+                    input_rect: Some((0, 0, 0, 0)),
+                },
+                model.scene(),
+            ));
+        }
+    }
+
+    fn append_bars_for_output(
+        &mut self,
+        output_name: Option<&str>,
+        monitor_w: u32,
+        monitor_h: u32,
+        is_primary: bool,
+        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
+    ) -> LayerRole {
+        let primary_cfg = self.primary_bar_config_for_output(output_name, monitor_w, monitor_h);
+        let attached_panel_open = self
+            .panel_manager
+            .active()
+            .is_some_and(|panel| !matches!(panel, PanelId::Custom(name) if name == "settings"));
+        let host_layer = if resolve_bar_layer(&primary_cfg.layer, attached_panel_open) == "overlay"
+        {
+            LayerRole::Overlay
+        } else {
+            LayerRole::Top
+        };
+        if !self.bar_visible
+            || self.locked
+            || output_name.is_some_and(|name| self.hidden_bar_outputs.contains(name))
+        {
+            return host_layer;
+        }
+        let out_key = output_name
+            .filter(|n| !n.is_empty())
+            .unwrap_or("__primary__")
+            .to_owned();
+        let bars = self.matching_bars_for_output(output_name, monitor_w, monitor_h);
+        let smart_keep = self.output_smart_auto_hide_keep(output_name);
+        let panel_or_menu_open =
+            self.panel_manager.active().is_some() || self.active_tray_menu.is_some();
+        for (bar_idx, mut bar_cfg) in bars {
+            if !bar_cfg.enabled && bar_idx > 0 {
+                continue;
+            }
+            if is_primary && bar_idx == 0 {
+                bar_cfg.background_opacity = self.bar_bg_opacity;
+            }
+            let bar_position = bar_cfg.position.clone();
+            let reserve = bar_cfg.reserve_space;
+            let bar_layer = if resolve_bar_layer(&bar_cfg.layer, attached_panel_open) == "overlay" {
+                LayerRole::Overlay
+            } else {
+                LayerRole::Top
+            };
+            let auto_hide = bar_cfg.auto_hide || bar_cfg.smart_auto_hide;
+            let bar_smart_keep = bar_cfg.smart_auto_hide && smart_keep;
+            let bar_panel_open = panel_or_menu_open || self.bar_peek_forced;
+            let now_ms = self.motion_elapsed_ms();
+            let ctrl = self.bar_auto_hide_by_output.get(&out_key);
+            let target_visible = ctrl.map_or(!auto_hide || bar_smart_keep || bar_panel_open, |c| {
+                c.is_visible_at(now_ms, auto_hide, bar_smart_keep, bar_panel_open)
+            });
+            let slide_progress = if !auto_hide {
+                1.0
+            } else {
+                ctrl.map_or(if target_visible { 1.0 } else { 0.0 }, |c| c.slide_progress)
+            };
+            let slide_animating =
+                auto_hide && ctrl.is_some_and(|c| c.is_slide_animating(target_visible));
+            let bar_hidden =
+                auto_hide && !target_visible && slide_progress <= 0.001 && !slide_animating;
+            let (thickness, margin_edge, margin_ends) = if is_primary && bar_idx == 0 {
+                (self.bar_height, self.bar_margin_edge, self.bar_margin_ends)
+            } else {
+                let extent = if matches!(bar_position.as_str(), "left" | "right") {
+                    monitor_h as i32
+                } else {
+                    monitor_w as i32
+                };
+                (
+                    bar_cfg.thickness.clamp(28, 72) as u32,
+                    bar_cfg.margin_edge.max(0),
+                    bar_cfg.margin_ends.resolve(extent).clamp(0, 512),
+                )
+            };
+            let full_w = if is_primary && bar_idx == 0 {
+                self.bar_surface_width(monitor_w)
+            } else {
+                monitor_w
+                    .saturating_sub((margin_ends.max(0) as u32).saturating_mul(2))
+                    .max(320)
+            };
+            let full_h = monitor_h
+                .saturating_sub((margin_ends.max(0) as u32).saturating_mul(2))
+                .max(320);
+            let slide_offset = if auto_hide && !bar_hidden {
+                ((1.0 - slide_progress) * (thickness as f32 + margin_edge as f32)).round() as i32
+            } else {
+                0
+            };
+            let active_edge_margin = margin_edge - slide_offset;
+            let (anchor, bar_w, bar_h, margins, base_zone) = match bar_position.as_str() {
+                "bottom" => (
+                    Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                    full_w,
+                    if bar_hidden { 2 } else { thickness },
+                    if bar_hidden {
+                        (0, 0, 0, 0)
+                    } else {
+                        (0, margin_ends, active_edge_margin, margin_ends)
+                    },
+                    thickness as i32 + margin_edge,
+                ),
+                "left" => (
+                    Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
+                    if bar_hidden { 2 } else { thickness },
+                    full_h,
+                    if bar_hidden {
+                        (0, 0, 0, 0)
+                    } else {
+                        (margin_ends, 0, margin_ends, active_edge_margin)
+                    },
+                    thickness as i32 + margin_edge,
+                ),
+                "right" => (
+                    Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
+                    if bar_hidden { 2 } else { thickness },
+                    full_h,
+                    if bar_hidden {
+                        (0, 0, 0, 0)
+                    } else {
+                        (margin_ends, active_edge_margin, margin_ends, 0)
+                    },
+                    thickness as i32 + margin_edge,
+                ),
+                _ => (
+                    Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+                    full_w,
+                    if bar_hidden { 2 } else { thickness },
+                    if bar_hidden {
+                        (0, 0, 0, 0)
+                    } else {
+                        (active_edge_margin, margin_ends, 0, margin_ends)
+                    },
+                    thickness as i32 + margin_edge,
+                ),
+            };
+            let exclusive_zone =
+                if (reserve && !auto_hide) || (bar_cfg.auto_hide_reserve_space && auto_hide) {
+                    base_zone
+                } else {
+                    0
+                };
+            let cache_key = if bar_idx == 0 {
+                out_key.clone()
+            } else {
+                format!("{out_key}:{bar_idx}")
+            };
+            let hover_pos = self.bar_hover_by_output.get(&out_key).copied();
+            let scene = if bar_hidden {
+                Scene::new(bar_w, bar_h)
+            } else {
+                let (scene, _hits) = self.bar_cache_hit_and_render(
+                    &cache_key,
+                    output_name,
+                    &bar_cfg,
+                    bar_w,
+                    bar_h,
+                    hover_pos,
+                );
+                scene
+            };
+            let surface_id = match (is_primary, output_name, bar_idx) {
+                (true, _, 0) => "kaze-bar".to_owned(),
+                (true, Some(out), idx) if !out.is_empty() => format!("kaze-bar:{out}:{idx}"),
+                (true, _, idx) => format!("kaze-bar::{idx}"),
+                (false, Some(out), 0) => format!("kaze-bar:{out}"),
+                (false, Some(out), idx) => format!("kaze-bar:{out}:{idx}"),
+                (false, None, idx) => format!("kaze-bar::{idx}"),
+            };
+            surfaces.push((
+                SurfaceSpec {
+                    id: surface_id,
+                    namespace: "kaze-bar".to_owned(),
+                    role: bar_layer,
+                    anchor,
+                    width: bar_w,
+                    height: bar_h,
+                    exclusive_zone,
+                    margins,
+                    keyboard_mode: KeyboardMode::None,
+                    input_rect: None,
+                },
+                scene,
+            ));
+        }
+        host_layer
+    }
+
+    fn append_hot_corners_for_output(
+        &self,
+        output_name: Option<&str>,
+        host_layer: LayerRole,
+        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
+    ) {
+        if self.locked || !self.settings.config.hot_corners.enabled {
+            return;
+        }
+        for (base_id, edge, anchor) in [
+            (
+                "kaze-hot-corner-tl",
+                HotCornerEdge::TopLeft,
+                Anchor::TOP | Anchor::LEFT,
+            ),
+            (
+                "kaze-hot-corner-tr",
+                HotCornerEdge::TopRight,
+                Anchor::TOP | Anchor::RIGHT,
+            ),
+            (
+                "kaze-hot-corner-bl",
+                HotCornerEdge::BottomLeft,
+                Anchor::BOTTOM | Anchor::LEFT,
+            ),
+            (
+                "kaze-hot-corner-br",
+                HotCornerEdge::BottomRight,
+                Anchor::BOTTOM | Anchor::RIGHT,
+            ),
+        ] {
+            let action = self.hot_corner_config(edge).action.trim();
+            if !action.is_empty() && !action.eq_ignore_ascii_case("none") {
+                let id = match output_name {
+                    Some(out) if !out.is_empty() => format!("{base_id}:{out}"),
+                    _ => base_id.to_owned(),
+                };
+                surfaces.push((
+                    SurfaceSpec {
+                        id,
+                        namespace: "kaze-hot-corner".to_owned(),
+                        role: host_layer,
+                        anchor,
+                        width: 2,
+                        height: 2,
+                        exclusive_zone: -1,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: None,
+                    },
+                    Scene::new(2, 2),
+                ));
+            }
+        }
+    }
+
+    fn append_dock_for_output(
+        &mut self,
+        output_name: Option<&str>,
+        is_primary: bool,
+        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
+    ) {
+        if !self.dock_visible || self.locked {
+            if is_primary {
+                self.dock_blur_rect = None;
+            }
+            return;
+        }
+        let dock_cfg = match output_name.filter(|n| !n.is_empty()) {
+            Some(out) => ConfigService::resolve_dock_for_output(
+                &self.settings.config.dock,
+                &Self::output_identity(out),
+            ),
+            None => self.settings.config.dock.clone(),
+        };
+        if !is_primary && !dock_cfg.enabled {
+            return;
+        }
+        let out_key = output_name
+            .filter(|n| !n.is_empty())
+            .unwrap_or("__primary__");
+        let dock_auto = dock_cfg.auto_hide || dock_cfg.smart_auto_hide;
+        let dock_smart_keep =
+            dock_cfg.smart_auto_hide && self.output_smart_auto_hide_keep(output_name);
+        let now_ms = self.motion_elapsed_ms();
+        let dock_ctrl = self.dock_auto_hide_by_output.get(out_key);
+        let dock_target_visible = dock_ctrl.map_or(!dock_auto || dock_smart_keep, |c| {
+            c.is_visible_at(now_ms, dock_auto, dock_smart_keep, false)
+        });
+        let dock_progress = if !dock_auto {
+            1.0
+        } else {
+            dock_ctrl.map_or(if dock_target_visible { 1.0 } else { 0.0 }, |c| {
+                c.slide_progress
+            })
+        };
+        let dock_animating =
+            dock_auto && dock_ctrl.is_some_and(|c| c.is_slide_animating(dock_target_visible));
+        let dock_hidden =
+            dock_auto && !dock_target_visible && dock_progress <= 0.001 && !dock_animating;
+        let dock_layer = if dock_cfg.layer == "overlay" {
+            LayerRole::Overlay
+        } else {
+            LayerRole::Top
+        };
+        let margin = dock_cfg.margin_edge.max(6);
+        let mut dock = self.build_dock_for_output(Some(out_key));
+        let full_w = dock.size.0.max(36);
+        let full_h = dock.size.1.max(36);
+        let dock_cross = match dock_cfg.position {
+            kaze_config::config_types::DockEdge::Left
+            | kaze_config::config_types::DockEdge::Right => full_w,
+            _ => full_h,
+        };
+        let dock_slide_offset = if dock_auto && !dock_hidden {
+            ((1.0 - dock_progress) * (dock_cross as f32 + margin as f32)).round() as i32
+        } else {
+            0
+        };
+        let dock_edge_margin = margin - dock_slide_offset;
+        let (anchor, w, h, margins, zone) = match dock_cfg.position {
+            kaze_config::config_types::DockEdge::Top => (
+                Anchor::TOP,
+                full_w,
+                if dock_hidden { 2 } else { full_h },
+                if dock_hidden {
+                    (0, 0, 0, 0)
+                } else {
+                    (dock_edge_margin, 0, 0, 0)
+                },
+                if dock_cfg.reserve_space && !dock_auto {
+                    full_h as i32 + margin
+                } else {
+                    0
+                },
+            ),
+            kaze_config::config_types::DockEdge::Left => (
+                Anchor::LEFT,
+                if dock_hidden { 2 } else { full_w },
+                full_h,
+                if dock_hidden {
+                    (0, 0, 0, 0)
+                } else {
+                    (0, 0, 0, dock_edge_margin)
+                },
+                if dock_cfg.reserve_space && !dock_auto {
+                    full_w as i32 + margin
+                } else {
+                    0
+                },
+            ),
+            kaze_config::config_types::DockEdge::Right => (
+                Anchor::RIGHT,
+                if dock_hidden { 2 } else { full_w },
+                full_h,
+                if dock_hidden {
+                    (0, 0, 0, 0)
+                } else {
+                    (0, dock_edge_margin, 0, 0)
+                },
+                if dock_cfg.reserve_space && !dock_auto {
+                    full_w as i32 + margin
+                } else {
+                    0
+                },
+            ),
+            kaze_config::config_types::DockEdge::Bottom => (
+                Anchor::BOTTOM,
+                full_w,
+                if dock_hidden { 2 } else { full_h },
+                if dock_hidden {
+                    (0, 0, 0, 0)
+                } else {
+                    (0, 0, dock_edge_margin, 0)
+                },
+                if dock_cfg.reserve_space && !dock_auto {
+                    full_h as i32 + margin
+                } else {
+                    0
+                },
+            ),
+        };
+        if is_primary {
+            self.dock_blur_rect =
+                (!dock_hidden).then_some((0, 0, w as i32, h as i32, dock_cfg.radius.max(0) as f32));
+        }
+        let scene = if dock_hidden {
+            Scene::new(w, h)
+        } else {
+            dock.scene(&self.style)
+        };
+        let id = if is_primary {
+            "kaze-dock".to_owned()
+        } else {
+            format!("kaze-dock:{}", output_name.unwrap_or_default())
+        };
+        surfaces.push((
+            SurfaceSpec {
+                id,
+                namespace: "kaze-dock".to_owned(),
+                role: dock_layer,
+                anchor,
+                width: w,
+                height: h,
+                exclusive_zone: zone,
+                margins,
+                keyboard_mode: KeyboardMode::None,
+                input_rect: None,
+            },
+            scene,
+        ));
+    }
+
+    fn append_osd_for_output(
+        &mut self,
+        output_name: Option<&str>,
+        is_primary: bool,
+        surfaces: &mut Vec<(SurfaceSpec, Scene)>,
+    ) {
+        let osd_active = !self.locked && self.osd.is_active_at(Instant::now());
+        if self.should_absorb_osd(output_name) {
+            if is_primary {
+                self.motion.sync_osd(false, self.osd.value);
+            }
+            return;
+        }
+        if !self.osd_enabled_for_output(output_name, is_primary) {
+            return;
+        }
+        let (osd_visible, smooth_level) = if is_primary {
+            self.motion.sync_osd(osd_active, self.osd.value)
+        } else {
+            (osd_active, self.osd.value)
+        };
+        let osd_id = match output_name {
+            Some(out) if !is_primary && !out.is_empty() => format!("kaze-osd:{out}"),
+            _ => "kaze-osd".to_owned(),
+        };
+        if osd_active {
+            let (width, height, mut osd_scene) = parity_bridge::render_osd_scene_parity(
+                &self.settings.config,
+                &self.style,
+                &self.osd_parity_state(smooth_level),
+            );
+            let osd_cfg = &self.settings.config.osd;
+            let pos = if osd_cfg.orientation == "vertical" {
+                osd_cfg.position_vertical.as_str()
+            } else {
+                osd_cfg.position.as_str()
+            };
+            let ox = osd_cfg.offset_x.max(0);
+            let oy = osd_cfg.offset_y.max(0);
+            let bar_clear = self.bar_height as i32 + self.bar_margin_edge + oy.max(10);
+            let (osd_anchor, osd_margins) = match pos {
+                "top_left" => (Anchor::TOP | Anchor::LEFT, (bar_clear, 0, 0, ox.max(12))),
+                "top_right" => (Anchor::TOP | Anchor::RIGHT, (bar_clear, ox.max(12), 0, 0)),
+                "top_center" => (Anchor::TOP, (bar_clear, 0, 0, 0)),
+                "bottom_left" => (
+                    Anchor::BOTTOM | Anchor::LEFT,
+                    (0, 0, oy.max(48), ox.max(12)),
+                ),
+                "bottom_right" => (
+                    Anchor::BOTTOM | Anchor::RIGHT,
+                    (0, ox.max(12), oy.max(48), 0),
+                ),
+                "center_left" => (Anchor::LEFT, (0, 0, 0, ox.max(16))),
+                "center_right" => (Anchor::RIGHT, (0, ox.max(16), 0, 0)),
+                _ => (Anchor::BOTTOM, (0, 0, oy.max(64), 0)),
+            };
+            let mut osd_spec = SurfaceSpec {
+                id: osd_id,
+                namespace: "kaze-osd".to_owned(),
+                role: LayerRole::OverlayPassthrough,
+                anchor: osd_anchor,
+                width,
+                height,
+                exclusive_zone: 0,
+                margins: osd_margins,
+                keyboard_mode: KeyboardMode::None,
+                input_rect: None,
+            };
+            if is_primary {
+                self.motion
+                    .apply_osd_transition(true, &mut osd_spec, &mut osd_scene);
+            }
+            surfaces.push((osd_spec, osd_scene));
+        } else if is_primary && osd_visible {
+            if let Some((osd_spec, osd_scene)) = self.motion.exiting_osd_surface() {
+                surfaces.push((osd_spec, osd_scene));
+            }
+        }
+    }
+
+    pub(super) fn render_surfaces(
+        &mut self,
+        width: u32,
+        height: u32,
+        include_wallpaper: bool,
+        target_output: Option<&str>,
+    ) -> Vec<(SurfaceSpec, Scene)> {
+        let monitor_w = width.max(640);
+        let monitor_h = height.max(480);
+        let mut surfaces = Vec::new();
+        let active = (!self.locked)
+            .then(|| self.panel_manager.active().cloned())
+            .flatten();
+        if self.rendered_panel != active {
+            self.panel_hover = None;
+            self.panel_slider = None;
+            self.active_scrollbar = None;
+            self.session_keyboard_selected = false;
+            self.wallpaper_keyboard_selected = false;
+        }
+        self.toast_dismiss.clear();
+        self.toast_hits.clear();
+        self.motion.notify_locked(self.locked);
+        let primary_out = target_output
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.focused_output.clone())
+            .or_else(|| self.output_sizes.keys().next().cloned());
+        self.append_wallpaper_and_backdrop(
+            primary_out.as_deref(),
+            monitor_w,
+            monitor_h,
+            include_wallpaper,
+            true,
+            &mut surfaces,
+        );
+        let host_bar_layer = self.append_bars_for_output(
+            primary_out.as_deref(),
+            monitor_w,
+            monitor_h,
+            true,
+            &mut surfaces,
+        );
+
+        if !self.locked
+            && (self.settings.config.desktop_widgets.enabled || self.desktop_widgets.is_editing())
+            && !self.desktop_widgets.cards().is_empty()
+        {
+            let snapshot = DesktopSnapshot {
+                clock: self.clock_text.clone(),
+                date: format_local_time("%a, %b %d"),
+                cpu_percent: self.cpu_percent,
+                ram_percent: self.ram_percent,
+                media_title: self.media_title.clone(),
+                media_artist: self.media_artist.clone(),
+                weather_temp: String::new(),
+                weather_desc: String::new(),
+            };
+            let draw =
+                self.desktop_widgets
+                    .paint_styled(&snapshot, &self.style, monitor_w, monitor_h);
+            let scene = ui_draw_list_to_scene(&draw, monitor_w, monitor_h);
+            surfaces.push((
+                SurfaceSpec {
+                    id: "kaze-desktop-widgets".to_owned(),
+                    namespace: "kaze-desktop-widgets".to_owned(),
+                    role: LayerRole::Bottom,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: monitor_w,
+                    height: monitor_h,
+                    exclusive_zone: -1,
+                    margins: (0, 0, 0, 0),
+                    keyboard_mode: if self.desktop_widgets.is_editing() {
+                        KeyboardMode::OnDemand
+                    } else {
+                        KeyboardMode::None
+                    },
+                    input_rect: None,
+                },
+                scene,
+            ));
+        }
+
+        if !self.locked
+            && self.settings.config.shell.screen_corners.enabled
+            && self.settings.config.shell.screen_corners.size > 0
+        {
+            let size = self.settings.config.shell.screen_corners.size.clamp(4, 128) as u32;
+            for (id, edge, anchor) in [
+                (
+                    "kaze-screen-corner-tl",
+                    HotCornerEdge::TopLeft,
+                    Anchor::TOP | Anchor::LEFT,
+                ),
+                (
+                    "kaze-screen-corner-tr",
+                    HotCornerEdge::TopRight,
+                    Anchor::TOP | Anchor::RIGHT,
+                ),
+                (
+                    "kaze-screen-corner-bl",
+                    HotCornerEdge::BottomLeft,
+                    Anchor::BOTTOM | Anchor::LEFT,
+                ),
+                (
+                    "kaze-screen-corner-br",
+                    HotCornerEdge::BottomRight,
+                    Anchor::BOTTOM | Anchor::RIGHT,
+                ),
+            ] {
+                surfaces.push((
+                    SurfaceSpec {
+                        id: id.to_owned(),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Top,
+                        anchor,
+                        width: size,
+                        height: size,
+                        exclusive_zone: -1,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    concave_corner_scene(edge, size, Color::rgba(0, 0, 0, 255)),
+                ));
+            }
+        }
+
+        self.append_hot_corners_for_output(None, host_bar_layer, &mut surfaces);
+        self.append_dock_for_output(primary_out.as_deref(), true, &mut surfaces);
+
+        let panel_anchor_x = self.panel_manager.context().anchor_x;
+        let panel_anchor_y = self.panel_manager.context().anchor_y;
+        let primary_bar =
+            self.primary_bar_config_for_output(primary_out.as_deref(), monitor_w, monitor_h);
+        let bar_edge = primary_bar.position.as_str();
+        let panel_palette = Palette::from_theme_style(&self.style);
+        let outline = panel_palette.color(kaze_ui::ColorRole::OutlineVariant);
+        let accent = panel_palette.color(kaze_ui::ColorRole::Primary);
+        let panel_radius = 16.0
+            * self
+                .settings
+                .config
+                .shell
+                .corner_radius_scale
+                .clamp(0.0, 2.0);
+        self.motion.set_panel_bar_theme(
+            bar_edge,
+            panel_radius,
+            kaze_render::core::styles::ColorF::rgba(outline.r, outline.g, outline.b, outline.a),
+            kaze_render::core::styles::ColorF::rgba(accent.r, accent.g, accent.b, accent.a),
+        );
+        let next_center = self.estimate_panel_target_center(active.as_ref(), monitor_w, monitor_h);
+        self.motion.set_panel_target_center(next_center);
+        self.motion.notify_panel_change(
+            active.as_ref(),
+            self.last_panel_spec.clone(),
+            self.last_panel_scene.as_ref(),
+        );
+        self.motion
+            .set_panel_anchor_xy(panel_anchor_x, panel_anchor_y);
+        let fallback_shield_kb = if is_hyprland_compositor() {
+            KeyboardMode::Exclusive
+        } else {
+            KeyboardMode::OnDemand
+        };
+        if self.locked {
+            self.rendered_panel = None;
+            self.last_panel_hits.clear();
+            self.last_panel_spec = None;
+            self.last_panel_scene = None;
+            self.panel_blur_rect = None;
+            let scene = self.render_lock_scene_for(monitor_w, monitor_h);
+            surfaces.push((
+                SurfaceSpec {
+                    id: "kaze-lockscreen".to_owned(),
+                    namespace: "kaze-lockscreen".to_owned(),
+                    role: LayerRole::Overlay,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: monitor_w,
+                    height: monitor_h,
+                    exclusive_zone: -1,
+                    margins: (0, 0, 0, 0),
+                    keyboard_mode: KeyboardMode::Exclusive,
+                    input_rect: None,
+                },
+                scene,
+            ));
+        } else if let Some(active) = active {
+            let is_settings_toplevel =
+                matches!(&active, PanelId::Custom(name) if name == "settings");
+            let cached_opening =
+                if !is_settings_toplevel && self.rendered_panel.as_ref() == Some(&active) {
+                    self.motion.opening_panel_surface(&active)
+                } else {
+                    None
+                };
+            if let Some((mut opening_spec, opening_scene)) = cached_opening {
+                opening_spec.keyboard_mode = resolve_panel_keyboard_mode(
+                    &active,
+                    self.use_focus_grab,
+                    self.panel_keyboard_relaxed,
+                );
+                if !self.use_focus_grab {
+                    surfaces.push((
+                        SurfaceSpec {
+                            id: "kaze-panel-shield".to_owned(),
+                            namespace: "kaze-panel-shield".to_owned(),
+                            role: LayerRole::Overlay,
+                            anchor: Anchor::TOP | Anchor::LEFT,
+                            width: monitor_w,
+                            height: monitor_h,
+                            exclusive_zone: -1,
+                            margins: (0, 0, 0, 0),
+                            keyboard_mode: fallback_shield_kb,
+                            input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                        },
+                        Scene::new(monitor_w, monitor_h),
+                    ));
+                }
+                surfaces.push((opening_spec, opening_scene));
+            } else {
+                self.rendered_panel = None;
+                self.last_panel_hits.clear();
+                let panel =
+                    if let Some(panel) = self.render_parity_panel(&active, monitor_w, monitor_h) {
+                        self.rendered_panel = Some(active.clone());
+                        panel
+                    } else {
+                        self.render_fallback_panel(&active, monitor_w)
+                    };
+                self.last_panel_hits = panel.hits;
+                let (panel_anchor, panel_margins) = if !is_settings_toplevel {
+                    let has_bar_anchor = self.panel_manager.context().anchor_x.is_some()
+                        || self.panel_manager.context().anchor_y.is_some();
+                    let is_dropdown = matches!(
+                        active,
+                        PanelId::ControlCenter | PanelId::Calendar | PanelId::Notifications
+                    ) || matches!(
+                        &active,
+                        PanelId::Custom(name)
+                            if matches!(name.as_str(), "wallpaper" | "session" | "color-picker")
+                                || (has_bar_anchor
+                                    && matches!(name.as_str(), "vm" | "theme-hub" | "keybinds"))
+                    );
+                    let panel_cfg = &self.settings.config.shell.panel;
+                    let (screen_pos, open_near_click) = match &active {
+                        PanelId::Launcher => (
+                            panel_cfg.launcher_position.as_str(),
+                            panel_cfg.open_near_click_launcher
+                                || (self.dmenu_active && has_bar_anchor),
+                        ),
+                        PanelId::Clipboard => (
+                            panel_cfg.clipboard_position.as_str(),
+                            panel_cfg.open_near_click_clipboard,
+                        ),
+                        PanelId::ControlCenter | PanelId::Notifications => (
+                            panel_cfg.control_center_position.as_str(),
+                            panel_cfg.open_near_click_control_center,
+                        ),
+                        PanelId::Custom(name) if name == "wallpaper" => (
+                            panel_cfg.wallpaper_position.as_str(),
+                            panel_cfg.open_near_click_wallpaper,
+                        ),
+                        PanelId::Custom(name) if name == "session" => (
+                            panel_cfg.session_position.as_str(),
+                            panel_cfg.open_near_click_session,
+                        ),
+                        PanelId::Custom(name) if name == "polkit" => {
+                            (panel_cfg.polkit_position.as_str(), false)
+                        }
+                        _ => ("auto", false),
+                    };
+                    let bar_pos = primary_bar.position.as_str();
+                    let strip = if primary_out.is_none() {
+                        self.bar_height as i32 + self.bar_margin_edge + 6
+                    } else {
+                        primary_bar.thickness.clamp(28, 72) + primary_bar.margin_edge.max(0) + 6
+                    };
+                    let anchor_x = self.panel_manager.context().anchor_x;
+                    let anchor_y = self.panel_manager.context().anchor_y;
+                    if is_dropdown
+                        || !matches!(active, PanelId::Switcher | PanelId::Overview)
+                            && !matches!(
+                                &active,
+                                PanelId::Custom(name)
+                                    if matches!(
+                                        name.as_str(),
+                                        "annotate" | "plugin-layer" | "eyedropper" | "region-capture"
+                                    )
+                            )
+                    {
+                        parity_bridge::resolve_panel_anchor_and_margins(
+                            (panel.width, panel.height),
+                            panel.input_rect,
+                            panel.anchor,
+                            panel.margins,
+                            (monitor_w, monitor_h),
+                            bar_pos,
+                            strip,
+                            (anchor_x, anchor_y),
+                            screen_pos,
+                            open_near_click,
+                            is_dropdown,
+                        )
+                    } else {
+                        (panel.anchor, panel.margins)
+                    }
+                } else {
+                    (panel.anchor, panel.margins)
+                };
+                let mut panel_spec = SurfaceSpec {
+                    id: "kaze-panel".to_owned(),
+                    namespace: if is_settings_toplevel {
+                        "kaze-settings".to_owned()
+                    } else {
+                        match &active {
+                            PanelId::Custom(name) if name == "polkit" => "kaze-polkit".to_owned(),
+                            PanelId::Notifications => "kaze-notify".to_owned(),
+                            PanelId::Clipboard => "kaze-clipboard".to_owned(),
+                            _ => "kaze-panel".to_owned(),
+                        }
+                    },
+                    role: if is_settings_toplevel {
+                        LayerRole::Toplevel
+                    } else {
+                        LayerRole::Overlay
+                    },
+                    anchor: panel_anchor,
+                    width: panel.width,
+                    height: panel.height,
+                    exclusive_zone: -1,
+                    margins: panel_margins,
+                    keyboard_mode: resolve_panel_keyboard_mode(
+                        &active,
+                        self.use_focus_grab,
+                        self.panel_keyboard_relaxed,
+                    ),
+                    input_rect: panel.input_rect,
+                };
+                self.panel_blur_rect = if is_settings_toplevel {
+                    None
+                } else {
+                    panel
+                        .input_rect
+                        .map(|(bx, by, bw, bh)| (bx, by, bw, bh, self.style.radius))
+                };
+                let mut panel_scene = panel.scene;
+                if !is_settings_toplevel {
+                    self.last_panel_spec = Some(panel_spec.clone());
+                    self.last_panel_scene = Some(panel_scene.clone());
+                    self.motion
+                        .apply_panel_transition(&active, &mut panel_spec, &mut panel_scene);
+                    if !self.use_focus_grab {
+                        surfaces.push((
+                            SurfaceSpec {
+                                id: "kaze-panel-shield".to_owned(),
+                                namespace: "kaze-panel-shield".to_owned(),
+                                role: LayerRole::Overlay,
+                                anchor: Anchor::TOP | Anchor::LEFT,
+                                width: monitor_w,
+                                height: monitor_h,
+                                exclusive_zone: -1,
+                                margins: (0, 0, 0, 0),
+                                keyboard_mode: fallback_shield_kb,
+                                input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                            },
+                            Scene::new(monitor_w, monitor_h),
+                        ));
+                    }
+                } else {
+                    self.last_panel_spec = None;
+                    self.last_panel_scene = None;
+                }
+                surfaces.push((panel_spec, panel_scene));
+            }
+            if let Some((handoff_spec, handoff_scene)) = self.motion.handoff_closing_panel_surface()
+            {
+                surfaces.push((handoff_spec, handoff_scene));
+            }
+        } else {
+            self.rendered_panel = None;
+            self.last_panel_hits.clear();
+            self.panel_blur_rect = None;
+            if let Some((closing_spec, closing_scene)) = self.motion.closing_panel_surface() {
+                surfaces.push((closing_spec, closing_scene));
+            } else {
+                self.last_panel_spec = None;
+                self.last_panel_scene = None;
+            }
+        }
+
+        let tray_sync_edge = if self.active_tray_menu.as_ref().is_some_and(|m| m.from_dock) {
+            match self.settings.config.dock.position {
+                kaze_config::config_types::DockEdge::Top => "top",
+                kaze_config::config_types::DockEdge::Left => "left",
+                kaze_config::config_types::DockEdge::Right => "right",
+                kaze_config::config_types::DockEdge::Bottom => "bottom",
+            }
+        } else {
+            match self
+                .settings
+                .config
+                .bars
+                .first()
+                .map(|bar| bar.position.as_str())
+                .unwrap_or("top")
+            {
+                "bottom" => "bottom",
+                "left" => "left",
+                "right" => "right",
+                _ => "top",
+            }
+        };
+        let tray_key = (!self.locked)
+            .then(|| self.active_tray_menu.as_ref().map(|m| m.item_id.as_str()))
+            .flatten();
+        let tray_depth = if tray_key.is_some() {
+            self.tray_submenu_path.len()
+        } else {
+            0
+        };
+        self.motion
+            .sync_tray_menu(tray_key, tray_sync_edge, tray_depth);
+        if !self.locked {
+            if let Some(active_menu) = &self.active_tray_menu {
+                let menu_width = if active_menu.item_id == "__tray_drawer__" {
+                    let tray_cfg = kaze_shell_bar::widgets_rich::resolve_tray_config(
+                        self.settings.config.widgets.get("tray"),
+                    );
+                    kaze_shell_bar::widgets_rich::compute_tray_drawer_layout(
+                        &tray_cfg,
+                        active_menu.view.items.len(),
+                    )
+                    .width
+                    .ceil()
+                    .max(180.0) as u32
+                } else {
+                    220
+                };
+                let root_scroll = self.motion.sync_tray_scroll(0, self.tray_menu_scroll);
+                let mut menu = TrayMenu::level_with_interaction(
+                    &active_menu.view.items,
+                    menu_width,
+                    &self.style,
+                    self.tray_menu_hovered,
+                    root_scroll,
+                );
+                let mut scene = menu.scene(&self.style);
+                let bar_pos = self
+                    .settings
+                    .config
+                    .bars
+                    .first()
+                    .map(|bar| bar.position.as_str())
+                    .unwrap_or("top");
+                let strip = self.bar_margin_edge + self.bar_height as i32 + 6;
+                let max_x = (monitor_w as i32 - menu.size.0 as i32 - 8).max(8);
+                let max_y = (monitor_h as i32 - menu.size.1 as i32 - 8).max(8);
+                let (left, top) = if active_menu.from_dock {
+                    let dock_cfg = &self.settings.config.dock;
+                    let dock_h = self.build_dock().size.1.max(36) as i32;
+                    let dock_margin = dock_cfg.margin_edge.max(6) + dock_h + 6;
+                    match dock_cfg.position {
+                        kaze_config::config_types::DockEdge::Top => (
+                            active_menu.anchor_x.clamp(8, max_x),
+                            dock_margin.clamp(8, max_y),
+                        ),
+                        kaze_config::config_types::DockEdge::Left => (
+                            dock_margin.clamp(8, max_x),
+                            active_menu.anchor_y.clamp(8, max_y),
+                        ),
+                        kaze_config::config_types::DockEdge::Right => (
+                            (monitor_w as i32 - dock_margin - menu.size.0 as i32).clamp(8, max_x),
+                            active_menu.anchor_y.clamp(8, max_y),
+                        ),
+                        kaze_config::config_types::DockEdge::Bottom => (
+                            active_menu.anchor_x.clamp(8, max_x),
+                            (monitor_h as i32 - dock_margin - menu.size.1 as i32).clamp(8, max_y),
+                        ),
+                    }
+                } else {
+                    match bar_pos {
+                        "bottom" => (
+                            active_menu.anchor_x.clamp(8, max_x),
+                            (monitor_h as i32 - strip - menu.size.1 as i32).clamp(8, max_y),
+                        ),
+                        "left" => (strip.clamp(8, max_x), active_menu.anchor_y.clamp(8, max_y)),
+                        "right" => (
+                            (monitor_w as i32 - strip - menu.size.0 as i32).clamp(8, max_x),
+                            active_menu.anchor_y.clamp(8, max_y),
+                        ),
+                        _ => (
+                            active_menu.anchor_x.clamp(8, max_x),
+                            strip.max(active_menu.anchor_y).clamp(8, max_y),
+                        ),
+                    }
+                };
+                if !self.use_focus_grab {
+                    surfaces.push((
+                        SurfaceSpec {
+                            id: "kaze-tray-shield".to_owned(),
+                            namespace: "kaze-panel-shield".to_owned(),
+                            role: LayerRole::Overlay,
+                            anchor: Anchor::TOP | Anchor::LEFT,
+                            width: monitor_w,
+                            height: monitor_h,
+                            exclusive_zone: -1,
+                            margins: (0, 0, 0, 0),
+                            keyboard_mode: fallback_shield_kb,
+                            input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                        },
+                        Scene::new(monitor_w, monitor_h),
+                    ));
+                }
+                let tray_spec = SurfaceSpec {
+                    id: "kaze-tray-menu".to_owned(),
+                    namespace: "kaze-panel".to_owned(),
+                    role: LayerRole::Overlay,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: menu.size.0,
+                    height: menu.size.1,
+                    exclusive_zone: -1,
+                    margins: (top, 0, 0, left),
+                    keyboard_mode: KeyboardMode::OnDemand,
+                    input_rect: None,
+                };
+                self.motion
+                    .apply_tray_menu_transition(&tray_spec, &mut scene);
+                surfaces.push((tray_spec, scene));
+                let mut cur_items = active_menu.view.items.as_slice();
+                let mut parent_rect = (left, top, menu.size.0, menu.size.1);
+                let mut parent_menu = menu;
+                for (level_idx, &child_entry_idx) in self.tray_submenu_path.iter().enumerate() {
+                    let Some(children) = TrayMenu::children_at(cur_items, child_entry_idx) else {
+                        break;
+                    };
+                    let row_y = parent_menu
+                        .entry_visual_y(child_entry_idx)
+                        .unwrap_or(0.0)
+                        .round() as i32;
+                    let sub_hovered = self.tray_submenu_hovered.get(level_idx).copied().flatten();
+                    let raw_sub_scroll = self
+                        .tray_submenu_scroll
+                        .get(level_idx)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let sub_scroll = self.motion.sync_tray_scroll(level_idx + 1, raw_sub_scroll);
+                    let mut sub_menu = TrayMenu::level_with_interaction(
+                        children,
+                        220,
+                        &self.style,
+                        sub_hovered,
+                        sub_scroll,
+                    );
+                    let mut sub_scene = sub_menu.scene(&self.style);
+                    let (sub_left, sub_top, sub_w, sub_h) = TrayMenu::submenu_layer_rect(
+                        parent_rect,
+                        row_y,
+                        sub_menu.size,
+                        (monitor_w, monitor_h),
+                    );
+                    let sub_spec = SurfaceSpec {
+                        id: format!("kaze-tray-submenu-{}", level_idx + 1),
+                        namespace: "kaze-panel".to_owned(),
+                        role: LayerRole::Overlay,
+                        anchor: Anchor::TOP | Anchor::LEFT,
+                        width: sub_w,
+                        height: sub_h,
+                        exclusive_zone: -1,
+                        margins: (sub_top, 0, 0, sub_left),
+                        keyboard_mode: KeyboardMode::OnDemand,
+                        input_rect: None,
+                    };
+                    self.motion.apply_tray_submenu_transition(
+                        level_idx,
+                        sub_left < parent_rect.0,
+                        &sub_spec,
+                        &mut sub_scene,
+                    );
+                    surfaces.push((sub_spec, sub_scene));
+                    cur_items = children;
+                    parent_rect = (sub_left, sub_top, sub_w, sub_h);
+                    parent_menu = sub_menu;
+                }
+            } else if let Some((exit_spec, exit_scene)) = self.motion.exiting_tray_menu_surface() {
+                surfaces.push((exit_spec, exit_scene));
+            }
+        }
+
+        self.append_osd_for_output(primary_out.as_deref(), true, &mut surfaces);
+
+        let notif_center_open = self.panel_manager.active() == Some(&PanelId::Notifications)
+            || (self.panel_manager.active() == Some(&PanelId::ControlCenter)
+                && self.control_center.active_tab == ControlCenterTab::Notifications);
+        let has_critical =
+            self.notifications.items.iter().any(|item| {
+                item.data.urgency == kaze_notification::notification::Urgency::Critical
+            });
+        if !self.locked
+            && !notif_center_open
+            && (!self.notifications.dnd || has_critical)
+            && self.toasts_enabled_for_output(primary_out.as_deref(), true)
+        {
+            self.render_toasts(primary_out.as_deref(), monitor_w, monitor_h, &mut surfaces);
+        }
+
+        let raw_tip = (!self.locked
+            && self.panel_manager.active().is_none()
+            && self.active_tray_menu.is_none())
+        .then(|| self.tooltip_shown.clone())
+        .flatten();
+        if let Some((text, rect)) = raw_tip {
+            let tip_edge = if self.tooltip_from_dock {
+                match self.settings.config.dock.position {
+                    kaze_config::config_types::DockEdge::Top => "top",
+                    kaze_config::config_types::DockEdge::Left => "left",
+                    kaze_config::config_types::DockEdge::Right => "right",
+                    kaze_config::config_types::DockEdge::Bottom => "bottom",
+                }
+            } else {
+                let bar_cfg = self.primary_bar_config_for_output(
+                    self.tooltip_output.as_deref(),
+                    monitor_w,
+                    monitor_h,
+                );
+                match bar_cfg.position.as_str() {
+                    "bottom" => "bottom",
+                    "left" => "left",
+                    "right" => "right",
+                    _ => "top",
+                }
+            };
+            self.motion.sync_tooltip(Some((
+                &text,
+                rect,
+                tip_edge,
+                self.tooltip_from_dock,
+                self.tooltip_output.as_deref(),
+            )));
+        } else {
+            self.motion.sync_tooltip(None);
+        }
+
+        if !self.locked && self.panel_manager.active().is_none() && self.active_tray_menu.is_none()
+        {
+            if let Some(snap) = self.motion.active_tooltip_snapshot() {
+                let mut tip = Tooltip::new(snap.text, 0.0, 0.0, &self.style);
+                let (tw, th) = tip.size;
+                let mut scene = tip.scene(&self.style);
+                let origin = if snap.from_dock {
+                    let dock_cfg = &self.settings.config.dock;
+                    let dock = self.build_dock_for_output(snap.output.as_deref());
+                    Tooltip::dock_surface_origin(
+                        &snap.edge,
+                        (monitor_w, monitor_h),
+                        dock.size,
+                        dock_cfg.margin_edge.max(6),
+                        0,
+                    )
+                } else {
+                    let bar_cfg = self.primary_bar_config_for_output(
+                        snap.output.as_deref(),
+                        monitor_w,
+                        monitor_h,
+                    );
+                    let bar_size = self.bar_surface_dims(&bar_cfg, monitor_w, monitor_h);
+                    Tooltip::bar_surface_origin(
+                        &snap.edge,
+                        (monitor_w, monitor_h),
+                        bar_size,
+                        self.bar_margin_edge,
+                        self.bar_margin_ends,
+                    )
+                };
+                let screen_anchor = Tooltip::screen_anchor_rect(origin, snap.anchor_rect);
+                let (left, top) = Tooltip::layer_position(
+                    &snap.edge,
+                    (monitor_w, monitor_h),
+                    screen_anchor,
+                    tip.size,
+                    6,
+                );
+                let tip_spec = SurfaceSpec {
+                    id: "kaze-tooltip".to_owned(),
+                    namespace: "kaze-tooltip".to_owned(),
+                    role: LayerRole::OverlayPassthrough,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: tw,
+                    height: th,
+                    exclusive_zone: -1,
+                    margins: (top, 0, 0, left),
+                    keyboard_mode: KeyboardMode::None,
+                    input_rect: None,
+                };
+                self.motion
+                    .apply_tooltip_transition(&snap.edge, &tip_spec, &mut scene);
+                surfaces.push((tip_spec, scene));
+            }
+        }
+
+        if let Some(t) = self.motion.idle_grace_progress() {
+            let alpha = (t * 245.0).round() as u8;
+            let mut scene = Scene::new(monitor_w, monitor_h);
+            scene.push(kaze_render::RenderCommand::RoundedRect {
+                rect: kaze_render::Rect::new(0.0, 0.0, monitor_w as f32, monitor_h as f32),
+                radius: kaze_render::core::CornerRadius::uniform(0.0),
+                color: Color::rgba(0, 0, 0, alpha),
+            });
+            surfaces.push((
+                SurfaceSpec {
+                    id: "kaze-idle-grace".to_owned(),
+                    namespace: "kaze-idle-grace".to_owned(),
+                    role: LayerRole::Overlay,
+                    anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT | Anchor::BOTTOM,
+                    width: monitor_w,
+                    height: monitor_h,
+                    exclusive_zone: -1,
+                    margins: (0, 0, 0, 0),
+                    keyboard_mode: KeyboardMode::None,
+                    input_rect: None,
+                },
+                scene,
+            ));
+        }
+
+        if !self.locked {
+            if let Some((spec, scene)) = self.render_pin_surface(monitor_w, monitor_h) {
+                surfaces.push((spec, scene));
+            }
+        }
+
+        if !self.locked && !self.active_submap.is_empty() {
+            let (sw, sh, submap_scene) = render_submap_hud_scene(
+                &self.style,
+                &self.active_submap,
+                self.settings.config.accessibility.ui_scale,
+            );
+            surfaces.push((
+                SurfaceSpec {
+                    id: "kaze-submap".to_owned(),
+                    namespace: "kaze-submap".to_owned(),
+                    role: LayerRole::OverlayPassthrough,
+                    anchor: Anchor::BOTTOM,
+                    width: sw,
+                    height: sh,
+                    exclusive_zone: 0,
+                    margins: (0, 0, 24, 0),
+                    keyboard_mode: KeyboardMode::None,
+                    input_rect: None,
+                },
+                submap_scene,
+            ));
+        }
+
+        self.dirty = false;
+        surfaces
+    }
+
+    pub(super) fn render_secondary_output_surfaces(
+        &mut self,
+        output_name: &str,
+        width: u32,
+        height: u32,
+        include_wallpaper: bool,
+    ) -> Vec<(SurfaceSpec, Scene)> {
+        let monitor_w = width.max(640);
+        let monitor_h = height.max(480);
+        let mut surfaces = Vec::new();
+        self.append_wallpaper_and_backdrop(
+            Some(output_name),
+            monitor_w,
+            monitor_h,
+            include_wallpaper,
+            false,
+            &mut surfaces,
+        );
+        let host_bar_layer = self.append_bars_for_output(
+            Some(output_name),
+            monitor_w,
+            monitor_h,
+            false,
+            &mut surfaces,
+        );
+        if !self.settings.config.dock.active_monitor_only {
+            self.append_dock_for_output(Some(output_name), false, &mut surfaces);
+        }
+        self.append_hot_corners_for_output(Some(output_name), host_bar_layer, &mut surfaces);
+        if !self.locked
+            && self.settings.config.shell.screen_corners.enabled
+            && self.settings.config.shell.screen_corners.size > 0
+        {
+            let size = self.settings.config.shell.screen_corners.size.clamp(4, 128) as u32;
+            for (id, edge, anchor) in [
+                (
+                    "kaze-screen-corner-tl",
+                    HotCornerEdge::TopLeft,
+                    Anchor::TOP | Anchor::LEFT,
+                ),
+                (
+                    "kaze-screen-corner-tr",
+                    HotCornerEdge::TopRight,
+                    Anchor::TOP | Anchor::RIGHT,
+                ),
+                (
+                    "kaze-screen-corner-bl",
+                    HotCornerEdge::BottomLeft,
+                    Anchor::BOTTOM | Anchor::LEFT,
+                ),
+                (
+                    "kaze-screen-corner-br",
+                    HotCornerEdge::BottomRight,
+                    Anchor::BOTTOM | Anchor::RIGHT,
+                ),
+            ] {
+                surfaces.push((
+                    SurfaceSpec {
+                        id: format!("{id}:{output_name}"),
+                        namespace: "kaze-screen-corners".to_owned(),
+                        role: LayerRole::Top,
+                        anchor,
+                        width: size,
+                        height: size,
+                        exclusive_zone: -1,
+                        margins: (0, 0, 0, 0),
+                        keyboard_mode: KeyboardMode::None,
+                        input_rect: Some((0, 0, 0, 0)),
+                    },
+                    concave_corner_scene(edge, size, Color::rgba(0, 0, 0, 255)),
+                ));
+            }
+        }
+        self.append_osd_for_output(Some(output_name), false, &mut surfaces);
+        let notif_center_open = self.panel_manager.active() == Some(&PanelId::Notifications)
+            || (self.panel_manager.active() == Some(&PanelId::ControlCenter)
+                && self.control_center.active_tab == ControlCenterTab::Notifications);
+        let has_critical =
+            self.notifications.items.iter().any(|item| {
+                item.data.urgency == kaze_notification::notification::Urgency::Critical
+            });
+        if !self.locked
+            && !notif_center_open
+            && (!self.notifications.dnd || has_critical)
+            && self.toasts_enabled_for_output(Some(output_name), false)
+        {
+            let bar_cfg =
+                self.primary_bar_config_for_output(Some(output_name), monitor_w, monitor_h);
+            let bar_h = bar_cfg.thickness.clamp(28, 72) as u32;
+            let bar_margin = bar_cfg.margin_edge.max(0);
+            self.render_toasts_for(
+                Some(output_name),
+                &bar_cfg.position,
+                bar_h,
+                bar_margin,
+                &mut surfaces,
+            );
+        }
+        if !self.locked
+            && self.panel_manager.active() == Some(&PanelId::Custom("eyedropper".to_owned()))
+            && self.eyedropper_overlay.is_some()
+        {
+            let scene = self.render_eyedropper_scene(Some(output_name), monitor_w, monitor_h);
+            surfaces.push((
+                SurfaceSpec {
+                    id: format!("kaze-eyedropper:{output_name}"),
+                    namespace: "kaze-panel".to_owned(),
+                    role: LayerRole::Overlay,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: monitor_w,
+                    height: monitor_h,
+                    exclusive_zone: -1,
+                    margins: (0, 0, 0, 0),
+                    keyboard_mode: KeyboardMode::Exclusive,
+                    input_rect: None,
+                },
+                scene,
+            ));
+        }
+        if !self.locked
+            && self.panel_manager.active() == Some(&PanelId::Custom("region-capture".to_owned()))
+            && self.region_overlay.is_some()
+        {
+            let scene = self.render_region_capture_scene(Some(output_name), monitor_w, monitor_h);
+            surfaces.push((
+                SurfaceSpec {
+                    id: format!("kaze-region-capture:{output_name}"),
+                    namespace: "kaze-panel".to_owned(),
+                    role: LayerRole::Overlay,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: monitor_w,
+                    height: monitor_h,
+                    exclusive_zone: -1,
+                    margins: (0, 0, 0, 0),
+                    keyboard_mode: KeyboardMode::Exclusive,
+                    input_rect: None,
+                },
+                scene,
+            ));
+        }
+        let fallback_shield_kb = if is_hyprland_compositor() {
+            KeyboardMode::Exclusive
+        } else {
+            KeyboardMode::OnDemand
+        };
+        let non_settings_panel_open = !self.locked
+            && !self.use_focus_grab
+            && self
+                .panel_manager
+                .active()
+                .is_some_and(|panel| !matches!(panel, PanelId::Custom(name) if name == "settings"));
+        if non_settings_panel_open {
+            surfaces.push((
+                SurfaceSpec {
+                    id: format!("kaze-panel-shield:{output_name}"),
+                    namespace: "kaze-panel-shield".to_owned(),
+                    role: LayerRole::Overlay,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: monitor_w,
+                    height: monitor_h,
+                    exclusive_zone: -1,
+                    margins: (0, 0, 0, 0),
+                    keyboard_mode: fallback_shield_kb,
+                    input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                },
+                Scene::new(monitor_w, monitor_h),
+            ));
+        }
+        if !self.locked && !self.use_focus_grab && self.active_tray_menu.is_some() {
+            surfaces.push((
+                SurfaceSpec {
+                    id: format!("kaze-tray-shield:{output_name}"),
+                    namespace: "kaze-panel-shield".to_owned(),
+                    role: LayerRole::Overlay,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    width: monitor_w,
+                    height: monitor_h,
+                    exclusive_zone: -1,
+                    margins: (0, 0, 0, 0),
+                    keyboard_mode: fallback_shield_kb,
+                    input_rect: self.shield_input_rect(monitor_w, monitor_h),
+                },
+                Scene::new(monitor_w, monitor_h),
+            ));
+        }
+        surfaces
+    }
+}

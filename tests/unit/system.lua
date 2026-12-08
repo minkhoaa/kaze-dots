@@ -123,8 +123,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             local sh_out, sh_ok = read_all(env .. " sh " .. installer .. " --profile minimal --style floating-islands --dry-run 2>&1")
             assert_true(sh_ok, "sh scripts/install.sh --dry-run should succeed: " .. sh_out)
             assert_contains(sh_out, "Kaze profile: minimal")
-            assert_contains(sh_out, "Kaze style: swiss")
-            assert_contains(sh_out, "preset=swiss")
+            assert_contains(sh_out, "Kaze style: corner-hud")
+            assert_contains(sh_out, "style=corner-hud")
             local _, bad_style_ok = read_all(env .. " " .. installer .. " --style bogus --dry-run 2>&1")
             assert_true(not bad_style_ok)
         end)
@@ -144,7 +144,9 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
             local user_zsh = cfg .. "/zsh/user.zsh"
             local zprof_local = cfg .. "/zsh/zprofile.local"
             local prof_file = cfg .. "/kaze/profile"
-            local layout_state_file = tmp .. "/state/kaze/layout-state.toml"
+            local style_file = cfg .. "/kaze/style"
+            local hypr_style_file = cfg .. "/hypr/kaze-style.lua"
+            local gtk_style_file = cfg .. "/gtk-3.0/kaze-style.css"
             fs.write_atomic(user_lua, "return { browser = 'firefox' } -- user marker\n")
             fs.write_atomic(user_zsh, "# user zsh marker\n")
             fs.write_atomic(zprof_local, "# user zprofile marker\n")
@@ -167,6 +169,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 cfg .. "/systemd/user/kaze-fcitx5.service",
                 cfg .. "/hypr/xdph.conf",
                 cfg .. "/foot/foot.ini",
+                cfg .. "/fontconfig/conf.d/60-kaze-fonts.conf",
                 cfg .. "/starship.toml",
                 cfg .. "/yazi/yazi.toml",
                 cfg .. "/yazi/theme.toml",
@@ -190,8 +193,11 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 assert_true(os.execute("[ -L " .. q(link_path) .. " ] && [ -e " .. q(link_path) .. " ]"), "expected symlink: " .. link_path)
             end
             assert_eq(fs.read_file(prof_file), "full\n")
-            assert_contains(assert(fs.read_file(layout_state_file)), 'preset = "island"\n')
-            assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), '[layout]\npreset = "island"\n')
+            assert_eq(fs.read_file(style_file), "dynamic-island\n")
+            assert_contains(assert(fs.read_file(hypr_style_file)), "rounding = 12")
+            assert_contains(assert(fs.read_file(gtk_style_file)), "border-radius: 8px;")
+            assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), 'builtin = "Kanagawa"\n')
+            assert_contains(assert(fs.read_file(cfg .. "/btop/btop.conf")), 'color_theme = "kaze-shell"\n')
             assert_true(not fs.file_exists(cfg .. "/noctalia/config.toml"), "must not seed noctalia/config.toml")
 
             local backup_dir = assert(fs.read_file(cfg .. "/kaze/last-backup")):gsub("\n$", "")
@@ -206,6 +212,8 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 cfg .. "/systemd/user/kaze-fcitx5.service",
                 cfg .. "/hypr/xdph.conf",
                 cfg .. "/foot/foot.ini",
+                cfg .. "/fontconfig/conf.d/60-kaze-fonts.conf",
+                cfg .. "/btop/btop.conf",
                 cfg .. "/starship.toml",
                 cfg .. "/yazi/yazi.toml",
                 cfg .. "/zathura/zathurarc",
@@ -223,26 +231,32 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
                 home .. "/.local/bin/kaze-project",
                 home .. "/.local/bin/kaze-style",
                 prof_file,
-                layout_state_file,
+                style_file,
+                hypr_style_file,
+                gtk_style_file,
                 cfg .. "/kaze/last-backup",
             }) do
                 assert_true(os.execute("[ ! -e " .. q(gone) .. " ] && [ ! -L " .. q(gone) .. " ]"), "rollback must remove " .. gone)
             end
 
-            -- Non-default --style installs active preset + rollback restores pre-existing layout-state.toml
-            fs.write_atomic(layout_state_file, 'preset = "zentui"\n')
-            local st_out, st_ok = read_all(env .. " " .. installer .. " --profile full --style dynamic-island --skip-packages --yes 2>&1")
-            assert_true(st_ok, "install.sh --style dynamic-island failed: " .. st_out)
-            assert_contains(assert(fs.read_file(layout_state_file)), 'preset = "island"\n')
+            fs.write_atomic(style_file, "omarchy-rail\n")
+            local st_out, st_ok = read_all(env .. " " .. installer .. " --profile full --style glass-studio --skip-packages --yes 2>&1")
+            assert_true(st_ok, "install.sh --style glass-studio failed: " .. st_out)
+            assert_eq(fs.read_file(style_file), "glass-studio\n")
+            assert_contains(assert(fs.read_file(cfg .. "/kaze-shell/config.toml")), "enabled = true\n")
 
             local doc = q(repo_dir .. "/bin/kaze-doctor")
             local diff_dyn, diff_dyn_ok = read_all(env .. " " .. doc .. " --diff --template " .. q(repo_dir .. "/config/kaze-shell/config.toml") .. " 2>&1")
-            assert_true(diff_dyn_ok, "kaze-doctor --diff failed on island: " .. diff_dyn)
+            assert_true(diff_dyn_ok, "kaze-doctor --diff failed on glass-studio: " .. diff_dyn)
             assert_contains(diff_dyn, "Status: up to date")
 
-            for _, preset_id in ipairs({ "island", "zentui", "swiss", "ghost" }) do
+            for _, preset_id in ipairs({
+                "omarchy-rail", "swiss-grid", "corner-hud", "ghost-zero",
+                "dynamic-island", "hardware-notch", "glass-studio", "floating-rail",
+                "tui-hacker", "retro-90s", "cinema-frame",
+            }) do
                 local st_res = read_all(env .. " KAZE_DOTS_DIR=" .. q(repo_dir) .. " " .. q(home .. "/.local/bin/kaze-style") .. " --no-reload " .. preset_id .. " 2>&1")
-                assert_contains(st_res, "Applied layout '" .. preset_id .. "'")
+                assert_contains(st_res, "Applied style '" .. preset_id .. "'")
                 local d_out, d_ok = read_all(env .. " " .. doc .. " --diff --template " .. q(repo_dir .. "/config/kaze-shell/config.toml") .. " 2>&1")
                 assert_true(d_ok, "kaze-doctor --diff failed on " .. preset_id .. ": " .. d_out)
                 assert_contains(d_out, "Status: up to date", "0 drift for preset " .. preset_id)
@@ -250,7 +264,7 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
 
             local rb2_dir = assert(fs.read_file(cfg .. "/kaze/last-backup")):gsub("\n$", "")
             assert(read_all(env .. " " .. q(rb2_dir .. "/rollback.sh") .. " --yes 2>&1"))
-            assert_eq(fs.read_file(layout_state_file), 'preset = "zentui"\n')
+            assert_eq(fs.read_file(style_file), "omarchy-rail\n")
         end)
         rm_rf(tmp)
         if not ok_test then error(err_test, 0) end
@@ -621,8 +635,8 @@ if [ "${ORPHAN_NOC:-0}" = 1 ]; then printf '  299 noctalia /usr/bin/noctalia\n';
         local tmp = make_tmp_dir()
         local ok_cli, err_cli = pcall(function()
             local stub_bin = tmp .. "/bin"
-            local home, cfg, data, cache, runtime = tmp .. "/home", tmp .. "/cfg", tmp .. "/data", tmp .. "/cache", tmp .. "/runtime"
-            for _, d in ipairs({ stub_bin, home, cfg, data, cache, runtime }) do fs.mkdir_p(d) end
+            local home, cfg, data, state, cache, runtime = tmp .. "/home", tmp .. "/cfg", tmp .. "/data", tmp .. "/state", tmp .. "/cache", tmp .. "/runtime"
+            for _, d in ipairs({ stub_bin, home, cfg, data, state, cache, runtime }) do fs.mkdir_p(d) end
             for _, b in ipairs({ "lua", "readlink", "nohup", "rm", "mkdir", "kill", "cat", "id", "install", "sleep", "grep", "flock", "timeout", "env" }) do
                 link_host_bin(stub_bin, b)
             end
@@ -702,8 +716,8 @@ fi
             fs.write_atomic(home .. "/mock-activewindow.json", '{"address":"0xdef","monitor":0,"workspace":{"id":1}}')
 
             local cli_env = string.format(
-                "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_CACHE_HOME=%s XDG_RUNTIME_DIR=%s XDG_SESSION_ID=s1 PATH=%s",
-                q(home), q(cfg), q(data), q(cache), q(runtime), q(stub_bin)
+                "HOME=%s XDG_CONFIG_HOME=%s XDG_DATA_HOME=%s XDG_STATE_HOME=%s XDG_CACHE_HOME=%s XDG_RUNTIME_DIR=%s XDG_SESSION_ID=s1 PATH=%s",
+                q(home), q(cfg), q(data), q(state), q(cache), q(runtime), q(stub_bin)
             )
             local kdisplay = q(repo_dir .. "/bin/kaze-display")
 
@@ -729,7 +743,7 @@ fi
             local p_out, p_ok = read_all(cli_env .. " TEST_DND=off " .. kdisplay .. " present 3 2>&1")
             assert_true(p_ok, "present 3 failed: " .. p_out)
             local noc_log = assert(fs.read_file(home .. "/noc-calls"))
-            assert_contains(noc_log, "msg bar-hide HDMI-A-1\n")
+            assert_contains(noc_log, "msg bar-hide default HDMI-A-1\n")
             assert_contains(noc_log, "msg dnd-on\n")
             assert_contains(noc_log, "msg island-activity display ")
             local hypr_log = assert(fs.read_file(home .. "/hypr-calls"))
@@ -746,7 +760,7 @@ fi
             fs.write_atomic(home .. "/noc-calls", "")
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-present >/dev/null 2>&1"))
             local stop_noc = assert(fs.read_file(home .. "/noc-calls"))
-            assert_contains(stop_noc, "msg bar-show HDMI-A-1\n")
+            assert_contains(stop_noc, "msg bar-show default HDMI-A-1\n")
             assert_contains(stop_noc, "msg dnd-off\n")
             assert_contains(stop_noc, "msg island-clear display\n")
 
@@ -767,7 +781,7 @@ fi
             local nested_out, nested_ok = read_all(cli_env .. " TEST_DND=off " .. kdisplay .. " present 3 2>&1")
             assert_true(nested_ok, "nested present must succeed: " .. nested_out)
             local nested_log = assert(fs.read_file(home .. "/noc-calls"))
-            assert_contains(nested_log, "msg bar-hide Nested-2\n")
+            assert_contains(nested_log, "msg bar-hide default Nested-2\n")
             assert_contains(nested_log, "msg dnd-on\n")
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-present >/dev/null 2>&1"))
             assert_contains(assert(fs.read_file(home .. "/noc-calls")), "msg dnd-off\n")
@@ -784,7 +798,8 @@ fi
             local p_pin = assert(vs_log:find('output = "eDP-1"', 1, true))
             local p_ks = assert(vs_log:find('output = "kaze-share"', 1, true))
             assert_true(p_pin < p_ks, "primary must be pinned at 0x0 before configuring kaze-share")
-            assert_true(not assert(fs.read_file(home .. "/noc-calls")):find("msg bar-hide kaze-share", 1, true))
+            local vs_noc = assert(fs.read_file(home .. "/noc-calls"))
+            assert_true(not vs_noc:find("msg bar-hide default kaze-share", 1, true) and not vs_noc:find("msg bar-hide kaze-share", 1, true))
             local vs_st = json.decode(assert(fs.read_file(runtime .. "/kaze/display-state.json")))
             assert_eq(vs_st.bar_hidden_monitors, nil, "virtual-share must not record kaze-share in bar_hidden_monitors")
 
@@ -1016,7 +1031,7 @@ fi
             local p_ws_back = assert(ret_hypr:find('workspace.move({ workspace = "3", monitor = "HDMI-A-1" })', 1, true))
             local p_ws_restore = assert(ret_hypr:find('focus({ workspace = "1" })', 1, true))
             assert_true(p_reload < p_ext_pos and p_ext_pos < p_ws_back and p_ws_back < p_ws_restore)
-            assert_contains(assert(fs.read_file(home .. "/noc-calls")), "msg bar-hide HDMI-A-1\n")
+            assert_contains(assert(fs.read_file(home .. "/noc-calls")), "msg bar-hide default HDMI-A-1\n")
             local ret_st = json.decode(assert(fs.read_file(runtime .. "/kaze/display-state.json")))
             assert_eq(ret_st.control_on_laptop, false)
             assert_eq(ret_st.saved_laptop_workspace, nil)
@@ -1040,13 +1055,13 @@ fi
             fs.write_atomic(home .. "/noc-calls", "")
             assert_true(os.execute(cli_env .. " TEST_DND=off " .. kdisplay .. " present 3 >/dev/null 2>&1"))
             local multi_noc = assert(fs.read_file(home .. "/noc-calls"))
-            assert_contains(multi_noc, "msg bar-hide HDMI-A-1\n")
+            assert_contains(multi_noc, "msg bar-hide default HDMI-A-1\n")
             assert_contains(multi_noc, "msg display-status present WS 3\n")
             assert_contains(multi_noc, "msg island-activity display ")
             fs.write_atomic(home .. "/noc-calls", "")
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-present >/dev/null 2>&1"))
             local multi_stop = assert(fs.read_file(home .. "/noc-calls"))
-            assert_contains(multi_stop, "msg bar-show HDMI-A-1\n")
+            assert_contains(multi_stop, "msg bar-show default HDMI-A-1\n")
             assert_contains(multi_stop, "msg display-status idle\n")
             assert_contains(multi_stop, "msg island-clear display\n")
 
@@ -1108,7 +1123,8 @@ fi
             assert_contains(vs_reload_hypr, "reload\n")
             assert_contains(vs_reload_hypr, 'output = "kaze-share", mode = "1920x1080@60", position = "9999x0", scale = 1')
             assert_contains(vs_reload_hypr, 'name = "kaze-share-edge"')
-            assert_true(not assert(fs.read_file(home .. "/noc-calls")):find("msg bar-hide kaze-share", 1, true))
+            local vs_noc = assert(fs.read_file(home .. "/noc-calls"))
+            assert_true(not vs_noc:find("msg bar-hide default kaze-share", 1, true) and not vs_noc:find("msg bar-hide kaze-share", 1, true))
             assert_true(os.execute(cli_env .. " " .. kdisplay .. " stop-virtual >/dev/null 2>&1"))
 
             -- 11. Zero-monitor --on-disconnect still cleans up active present + restores DND
@@ -1203,6 +1219,7 @@ fi
             assert_eq(fs.read_file(home .. "/hypr-calls") or "", "", "dropped mutation must not execute hyprctl")
 
             -- 14b. Held display-menu.lock drops overlapping --hotplug / --menu cleanly without spawning second dmenu
+            os.remove(state .. "/kaze/display-profiles.json")
             fs.write_atomic(home .. "/noc-calls", "")
             local menu_drop_ok = os.execute(string.format(
                 "flock -x %s sh -c %s >/dev/null 2>&1",
@@ -1377,7 +1394,7 @@ fi
             return table.concat(list, "\n"), #list
         end
 
-        for _, prof in ipairs({ { name = "minimal", count = 27 }, { name = "full", count = 51 } }) do
+        for _, prof in ipairs({ { name = "minimal", count = 29 }, { name = "full", count = 53 } }) do
             local p_out, p_ok = read_all(pkg_script .. " --profile " .. prof.name .. " --dry-run 2>&1")
             local i_out, i_ok = read_all(inst_script .. " --profile " .. prof.name .. " --dry-run 2>&1")
             assert_true(p_ok, "install-packages.sh --dry-run failed for " .. prof.name .. ": " .. p_out)
@@ -1400,10 +1417,9 @@ fi
         local toml_diff = require("kaze.toml_diff")
         local tpl = assert(fs.read_file(repo_dir .. "/config/kaze-shell/config.toml"))
 
-        -- Modified values (user GUI edits) must produce zero drift
         local edited = tpl
             :gsub('mode = "dark"', 'mode = "light"')
-            :gsub('palette = "Kanagawa"', 'palette = "Catppuccin"')
+            :gsub('builtin = "Kanagawa"', 'builtin = "Catppuccin"')
             :gsub('directory = "~/Pictures/Wallpapers"', 'directory = "/home/tester/Pictures/Wallpapers"')
         local clean = toml_diff.diff(tpl, edited)
         assert_true(not clean.has_drift, "user value edits must not be reported as drift")
@@ -1412,23 +1428,22 @@ fi
         assert_eq(ck, 0)
         assert_eq(ci, 0)
 
-        -- Simulated older user config missing [corners], [canvas], corner_radius, and "display" end_slot
         local older = tpl
-            :gsub('\ncorner_radius = [^\n]+', '', 1)
-            :gsub('"tray", "display", "net"', '"tray", "net"')
-            :gsub('%[corners%].-%[control_center%]', '[control_center]')
+            :gsub('\nmargin_edge = [^\n]+', '', 1)
+            :gsub('"hyprland", "foot", "gtk3", "gtk4", "btop"', '"hyprland", "foot", "gtk3", "btop"')
+            :gsub('%[dock%].-%[desktop_widgets%]', '[desktop_widgets]')
         local drifted = toml_diff.diff(tpl, older)
         assert_true(drifted.has_drift, "older config must report drift")
         local ds, dk, di = toml_diff.summary_counts(drifted)
-        assert_eq(ds, 1, "missing [corners]")
-        assert_eq(dk, 1, "missing corner_radius key")
-        assert_eq(di, 1, "missing display end_slot")
+        assert_eq(ds, 1, "missing [dock]")
+        assert_eq(dk, 1, "missing margin_edge key")
+        assert_eq(di, 1, "missing gtk4 builtin_id")
 
         local report = toml_diff.format_report(drifted)
-        assert_contains(report, "[corners]")
-        assert_contains(report, "hot_enabled = false")
-        assert_contains(report, "[bar] " .. assert(tpl:match("\n(corner_radius = [^\n]+)")))
-        assert_contains(report, '[bar] end_slots: missing "display"')
+        assert_contains(report, "[dock]")
+        assert_contains(report, "enabled = false")
+        assert_contains(report, "[bar.default] " .. assert(tpl:match("\n(margin_edge = [^\n]+)")))
+        assert_contains(report, '[theme.templates] builtin_ids: missing "gtk4"')
 
         -- End-to-end CLI test for kaze-doctor --diff and normal [WARN] hint
         local tmp = make_tmp_dir()
@@ -1468,8 +1483,8 @@ fi
             local diff_out, diff_st = read_all(env .. " " .. doctor .. " --diff 2>&1")
             assert_true(diff_st, "--diff on drifted config failed: " .. diff_out)
             assert_contains(diff_out, "Status: drift detected (1 missing section(s), 1 missing key(s), 1 missing list item(s)).")
-            assert_contains(diff_out, "[corners]")
-            assert_contains(diff_out, '[bar] end_slots: missing "display"')
+            assert_contains(diff_out, "[dock]")
+            assert_contains(diff_out, '[theme.templates] builtin_ids: missing "gtk4"')
 
             local off_out, off_st = read_all(env .. " " .. doctor .. " --offline 2>&1")
             assert_true(off_st, "--offline doctor should still exit 0 on drift warning:\n" .. off_out)
@@ -2247,6 +2262,68 @@ exit 0
         end)
         rm_rf(tmp)
         if not ok_test then error(err_test, 0) end
+    end)
+
+    test("phase3: clamshell lid planner, EDID signature, layout validation, and project snapshots", function()
+        local display = require("kaze.display")
+        local hypr_user = require("kaze.hypr_user")
+        local projects = require("kaze.projects")
+
+        local dual = {
+            { name = "eDP-1", description = "BOE Panel 14", width = 1920, height = 1080, scale = 1, disabled = false },
+            { name = "DP-1", description = "Dell U2723QE", width = 3840, height = 2160, scale = 1.5, disabled = false },
+        }
+        local sig = display.edid_signature(dual)
+        assert_eq(sig, "desc:BOE Panel 14|desc:Dell U2723QE")
+
+        local ws = {
+            { id = 1, monitor = "eDP-1" },
+            { id = 2, monitor = "DP-1" },
+        }
+        local lid_dual = display.plan_lid_closed(dual, ws)
+        assert_eq(lid_dual.action, "clamshell")
+        assert_eq(#lid_dual.move_workspaces, 1)
+        assert_eq(lid_dual.move_workspaces[1].workspace, 1)
+        assert_eq(lid_dual.move_workspaces[1].target_monitor, "DP-1")
+        assert_contains(lid_dual.eval_cmds[1], 'output = "eDP-1"')
+        assert_contains(lid_dual.eval_cmds[1], "disabled = true")
+
+        local solo = {
+            { name = "eDP-1", description = "BOE Panel 14", width = 1920, height = 1080, scale = 1, disabled = false },
+        }
+        local lid_solo = display.plan_lid_closed(solo, ws)
+        assert_eq(lid_solo.action, "lock_only")
+        assert_eq(#lid_solo.eval_cmds, 0)
+
+        local open_plan = display.plan_lid_opened(dual, { mode = "extend-right" })
+        assert_eq(open_plan.action, "restore_profile")
+        assert_eq(open_plan.mode, "extend-right")
+
+        assert_eq(hypr_user.visual_config({ layout = "scrolling" }).general.layout, "scrolling")
+        assert_eq(hypr_user.visual_config({ layout = "monocle" }).general.layout, "monocle")
+        assert_eq(hypr_user.visual_config({ layout = "invalid" }).general.layout, "dwindle")
+
+        assert_eq(projects.workspace_name("/home/user/Projects/kaze-dots"), "name:kaze-dots")
+        assert_true(projects.find_existing_workspace('[{"name":"kaze-dots"}]', "name:kaze-dots"))
+        assert_true(not projects.find_existing_workspace('[{"name":"other"}]', "name:kaze-dots"))
+
+        local tmp = make_tmp_dir()
+        local ok_snap, err_snap = pcall(function()
+            local snap_path = tmp .. "/snap.json"
+            local ok, saved = projects.save_snapshot(
+                '[{"mapped":true,"class":"foot","title":"nvim","workspace":{"name":"kaze-dots"}}]',
+                { snapshot_path = snap_path }
+            )
+            assert_true(ok)
+            assert_eq(saved, snap_path)
+            local loaded, lerr = projects.load_snapshot({ snapshot_path = snap_path })
+            assert_eq(lerr, nil)
+            assert_eq(#loaded.windows, 1)
+            assert_eq(loaded.windows[1].workspace, "kaze-dots")
+            assert_eq(loaded.windows[1].class, "foot")
+        end)
+        rm_rf(tmp)
+        if not ok_snap then error(err_snap, 0) end
     end)
 end
 

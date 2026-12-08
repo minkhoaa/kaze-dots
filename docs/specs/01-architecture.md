@@ -5,18 +5,21 @@
 `kaze-dots` separates **native Rust Wayland shell rendering (`kaze-shell`)** from **lightweight Hyprland Lua configuration and on-demand CLI helpers**:
 
 ```text
-  ~/.config/kaze-shell/config.toml   (Layer 1 defaults; user-editable)
-  ~/.config/kaze-shell/settings.toml (Layer 2 GUI/IPC overrides; atomic writes)
-  ~/.local/state/kaze/layout-state.toml (Active preset: island | zentui | swiss | ghost)
+  ~/.config/kaze-shell/config.toml        (Layer 1 defaults; user-editable)
+  ~/.local/state/kaze-shell/settings.toml (Layer 2 GUI/IPC overrides; atomic writes)
+  ~/.local/state/kaze/layout-state.toml   (Active preset: island | zentui | swiss | ghost)
          │
          ▼  [kaze-shell (Rust, kaze-shell.service)]
-         │   ├─ Bar, Dynamic Island, Dock, Switcher, Launcher (dmenu), Control Center
-         │   ├─ Notifications, OSD, Wallpaper, Idle/DPMS, Lockscreen, Night Light, Polkit, Capture
+         │   ├─ Bar, Dynamic Island (live activities + Focus Timer), Dock, Switcher, Launcher (dmenu), Control Center
+         │   ├─ Notifications, OSD, Wallpaper, Idle/DPMS, Lockscreen, Night Light, Polkit, Capture (`kaze-pin`, OCR, QR, OKLCH picker)
          │   └─ Built-in Theme Templates:
          │        ├─ ~/.config/hypr/kaze-theme.lua        (required live by hypr/hyprland.lua)
          │        ├─ ~/.config/foot/themes/kaze-shell     (included by foot.ini & kaze-footclient)
          │        ├─ ~/.config/gtk-{3,4}.0/kaze-shell.css (imported without waking portals)
-         │        └─ ~/.config/btop/themes/kaze-shell.theme
+         │        ├─ ~/.config/btop/themes/kaze-shell.theme
+         │        ├─ ~/.config/zathura/kaze-theme         (included by zathurarc)
+         │        ├─ ~/.config/imv/kaze-theme             (loaded via $imv_config)
+         │        └─ optional firefox (kaze-shell firefox-theme / firefox-native-host)
 
   ~/.config/hypr/user.lua          (Optional per-machine Hyprland overrides)
          +
@@ -33,7 +36,7 @@
 ### Key Architectural Invariant
 - **Zero persistent Lua, Python, or Node processes run in the background.**
 - Lua runs only inside Hyprland 0.57+ during config load/reload and as short-lived CLI commands (`bin/kaze-*`).
-- `kaze-shell` runs offline/zero-telemetry by default, software-rendered into `wl_shm` with zero Qt/GTK/Electron/wgpu runtime dependencies.
+- `kaze-shell` runs offline/zero-telemetry by default, rendering via dynamic EGL/GLES2 (`wl_egl_window`) with software `wl_shm` fallback, using a single shared `current_thread` Tokio runtime + shared Session/System D-Bus connections, and zero Qt/GTK/Electron/wgpu runtime dependencies.
 
 ## 2. Runtime Process Graph (Steady-State Idle)
 
@@ -41,7 +44,7 @@ In the `minimal` profile, `kaze-session.target` runs **2 resident native daemons
 
 | Service / Unit | Process | Role | Notes |
 |---|---|---|---|
-| `kaze-shell.service` | `kaze-shell daemon` | Native Rust Wayland shell (bar, island, dock, launcher, notifications, OSD, idle, lock, wallpaper, capture, clipboard, Control Center, Settings) | Software `wl_shm` rendering; zero early portals |
+| `kaze-shell.service` | `kaze-shell daemon` | Native Rust Wayland shell (bar, island, dock, launcher, notifications, OSD, idle, lock, wallpaper, capture, clipboard, Control Center, Settings) | EGL/GLES2 GPU + `wl_shm` fallback; single Tokio runtime; zero early portals |
 | `foot-server.service` + `foot-server.socket` | `foot --server=3` | Shared terminal daemon for instant `kaze-footclient` and `kaze-tui` windows | Uses Arch's packaged unit via systemd drop-ins; never restarted on theme switches |
 
 Optional / on-demand units:
@@ -60,7 +63,7 @@ Optional / on-demand units:
    - `hypr/hyprland.lua` registers an early rescue terminal bind (`Super + Shift + Return` → `foot`) immediately after loading `cfg`, and wraps each sub-module (`env`, `core`, `rules`, `execs`, `keybinds`) plus `kaze_theme.apply_theme()` in `pcall`, logging failures to `stderr` so a broken module never blocks `keybinds`.
    - Runtime display overrides (from `kaze-display`) are persisted per session in `$XDG_RUNTIME_DIR/kaze/monitors.lua` and re-applied on `hyprctl reload`.
 3. **Zsh & Daily-Driver Apps (`config/zsh/`, `config/starship/`, `config/yazi/`, `config/zathura/`, `config/imv/`, `config/mimeapps.list`)**:
-   - Modular `conf.d/*.zsh` (`10-options`, `20-completion`, `30-keybinds`, `40-tools`, `50-aliases`, `60-prompt`) with guarded optional tool integration (`fzf`, `zoxide`, `eza`, `bat`, `ripgrep`, `fd`, `starship`).
+   - Modular `conf.d/*.zsh` (`10-options`, `20-completion`, `30-keybinds`, `40-tools`, `50-aliases`, `60-prompt`, `70-greet`) with atomic `$XDG_CACHE_HOME/zsh/` init caching (`_kaze_cache_source`) for guarded optional tools (`fzf`, `zoxide`, `dircolors`, `starship`) plus `eza`, `bat`, `ripgrep`, `fd`.
    - Personal machine overrides live in `~/.config/zsh/user.zsh` and `~/.config/zsh/zprofile.local` (never overwritten by `apply.sh`).
    - Omarchy-sharp flat configs for `yazi` (Foot Sixel previews, ANSI theme, Vim keymap), `zathura`, `imv`, `mimeapps.list`, and `applications/yazi.desktop`.
 
@@ -79,8 +82,12 @@ lua/kaze/
 ├── popups.lua         # Shared `kaze-shell dmenu` picker wrapper
 ├── projects.lua       # Pure-Lua zoxide/fd project discovery & launch command builder
 ├── session.lua        # kaze-session.target lifecycle, session.env renderer, lock/DPMS helpers
+├── styles.lua         # Layout preset aliases, template rendering, and style metadata
+├── theme_hub_tui.lua  # Pure-Lua theme/style hub TUI helper
 ├── toml_diff.lua      # Pure-Lua kaze-shell config.toml section/key/list drift checker
-└── utility.lua        # Shared systemd user unit query/start/stop helpers
+├── tune.lua           # Pure-Lua hardware/network sysctl, udev, and NM planner
+├── utility.lua        # Shared systemd user unit query/start/stop helpers
+└── vm.lua             # Pure-Lua multi-distro QEMU/KVM, port-forward, and cloud-init planner
 ```
 
 ## 5. Installation & Symlink Map
@@ -108,9 +115,9 @@ lua/kaze/
 | `$XDG_CONFIG_HOME/imv/config` | Symlink → `<repo>/config/imv/config` |
 | `$XDG_CONFIG_HOME/mimeapps.list` | Symlink → `<repo>/config/mimeapps.list` |
 | `$XDG_CONFIG_HOME/xdg-terminals.list` | Symlink → `<repo>/config/xdg-terminals.list` |
-| `$XDG_CONFIG_HOME/{chrome,chromium,brave,microsoft-edge-stable}-flags.conf`, `vivaldi-stable.conf` | Symlinks → `<repo>/config/browsers/chromium-flags.conf` (comment-free `ParallelDownloading` + `QUIC`) |
+| `$XDG_CONFIG_HOME/{chrome,chromium,brave,microsoft-edge-stable}-flags.conf`, `vivaldi-stable.conf` | Symlinks → `<repo>/config/browsers/chromium-flags.conf` (comment-free `ParallelDownloading`, `QUIC`, and `--ozone-platform-hint=auto`) |
 | `~/.zshrc`, `~/.zprofile`, `$XDG_CONFIG_HOME/zsh/conf.d` | Symlinks → `<repo>/config/zsh/{zshrc,zprofile,conf.d}` |
 | `$XDG_CONFIG_HOME/systemd/user/` | Symlinks → `<repo>/config/systemd/user/` units and `foot-server` drop-ins |
-| `~/.local/bin/kaze-*` | Symlinks → `<repo>/bin/kaze-*` (12 helper CLIs) + `<repo>/kaze-shell/target/release/kaze-shell` |
+| `~/.local/bin/kaze-*` | Symlinks → `<repo>/bin/kaze-*` (14 helper CLIs) + `<repo>/kaze-shell/target/release/kaze-shell` |
 | `$XDG_CONFIG_HOME/kaze/profile` & `$XDG_STATE_HOME/kaze/layout-state.toml` | Active profile (`minimal`/`full`) and active `kaze-shell` layout preset (`island`, `zentui`, `swiss`, `ghost`) |
 | `$XDG_RUNTIME_DIR/kaze/` | Private (`0700`) per-session runtime state (`session.env`, `display-state.json`, `monitors.lua`, `record.*`) |

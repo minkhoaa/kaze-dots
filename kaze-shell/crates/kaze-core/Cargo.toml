@@ -8,13 +8,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-bitflags.workspace = true
-chacha20poly1305.workspace = true
 libc.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
-toml_edit.workspace = true
-unicode-bidi.workspace = true
-unicode-segmentation.workspace = true
-zeroize.workspace = true
+thiserror.workspace = true
+xkeysym.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

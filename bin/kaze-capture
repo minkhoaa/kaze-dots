@@ -1,6 +1,5 @@
 #!/usr/bin/env lua
 
--- This launcher also runs with isolated XDG directories and no installed Lua modules.
 local function quote(value)
     return "'" .. value:gsub("'", "'\\''") .. "'"
 end

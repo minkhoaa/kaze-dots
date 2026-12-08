@@ -1671,6 +1671,36 @@ local function run_suite(test, assert_eq, assert_true, assert_contains, repo_dir
         "start after lock release must start service")
     end)
   end)
+
+  test("bb.record.countdown_validation_and_island_ticks", function()
+    with_sandbox(kaze_record_bin, function(sb)
+      for _, bad_argv in ipairs({
+        { "start", "--countdown", "0" },
+        { "start", "--countdown", "31" },
+        { "start", "--countdown", "abc" },
+        { "start", "--countdown" },
+        { "start", "--countdown=0" },
+        { "start", "--countdown=2", "--countdown=3" },
+        { "stop", "--countdown", "3" },
+        { "status", "--countdown=3" },
+      }) do
+        local r = sb:run(bad_argv)
+        assert_eq(r.code, 2, "invalid countdown args must exit 2")
+      end
+
+      sb:clear_logs()
+      local r = sb:run({ "start", "--countdown", "2" }, { KAZE_RECORD_FAST_TEST = "1" })
+      assert_eq(r.code, 0, "start --countdown 2 must succeed (err=" .. r.stderr .. ")")
+      assert_true(sb:systemctl_called_with("start kaze-record.service"), "countdown start must start service")
+      local klog = sb:read_log("kshell.log")
+      local p2 = klog:find('"label":"Rec in 2s"', 1, true)
+      local p1 = klog:find('"label":"Rec in 1s"', 1, true)
+      local pact = klog:find('"active":true', 1, true)
+      assert_true(p2 ~= nil, "countdown must emit Rec in 2s island activity")
+      assert_true(p1 ~= nil and p1 > p2, "countdown must emit Rec in 1s after 2s")
+      assert_true(pact ~= nil and pact > p1, "recording active island activity must follow countdown")
+    end)
+  end)
 end
 
 return run_suite

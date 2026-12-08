@@ -28,7 +28,7 @@ local unit = "kaze-record.service"
 local q = fs.shell_quote
 
 local function usage(out)
-    out:write("Usage: kaze-record [toggle|start|stop|status|--menu|--bar] [--region] [--audio[=desktop|mic|off]] [--gif]\n")
+    out:write("Usage: kaze-record [toggle|start|stop|status|--menu|--bar] [--region] [--audio[=desktop|mic|off]] [--gif] [--countdown N]\n")
 end
 
 local function fail(msg)
@@ -45,12 +45,24 @@ local function has_data(path)
     return path and os.execute("test -s " .. q(path))
 end
 
+local function parse_countdown(raw)
+    if type(raw) ~= "string" or not raw:match("^%d+$") then
+        return nil
+    end
+    local n = tonumber(raw)
+    if not n or n < 1 or n > 30 then
+        return nil
+    end
+    return n
+end
+
 local function parse_args(argv)
     local opts = {
         action = nil,
         region = false,
         audio = nil,
         gif = false,
+        countdown = nil,
     }
     local i = 1
     while i <= #argv do
@@ -68,6 +80,32 @@ local function parse_args(argv)
             opts.region = true
         elseif a == "--gif" then
             opts.gif = true
+        elseif a == "--countdown" then
+            if opts.countdown then
+                usage(io.stderr)
+                os.exit(2)
+            end
+            local next_a = argv[i + 1]
+            local secs = parse_countdown(next_a)
+            if not secs then
+                io.stderr:write("kaze-record: --countdown requires an integer between 1 and 30\n")
+                usage(io.stderr)
+                os.exit(2)
+            end
+            opts.countdown = secs
+            i = i + 1
+        elseif a:sub(1, 12) == "--countdown=" then
+            if opts.countdown then
+                usage(io.stderr)
+                os.exit(2)
+            end
+            local secs = parse_countdown(a:sub(13))
+            if not secs then
+                io.stderr:write("kaze-record: --countdown requires an integer between 1 and 30\n")
+                usage(io.stderr)
+                os.exit(2)
+            end
+            opts.countdown = secs
         elseif a == "--audio" then
             if opts.audio then
                 usage(io.stderr)
@@ -99,7 +137,7 @@ local function parse_args(argv)
     end
     opts.action = opts.action or "toggle"
     if (opts.action == "stop" or opts.action == "status" or opts.action == "--menu" or opts.action == "--bar")
-        and (opts.region or opts.audio or opts.gif) then
+        and (opts.region or opts.audio or opts.gif or opts.countdown) then
         usage(io.stderr)
         os.exit(2)
     end
@@ -244,8 +282,6 @@ local function start_recording(dir, opts)
     local output, geom
     if opts.region then
         if not fs.command_exists("kaze-shell") then fail("kaze-shell not found in PATH") end
-        -- Crop to the selected output. wf-recorder can otherwise silently fall
-        -- back to recording the whole display for an out-of-bounds rectangle.
         local picked = fs.capture("kaze-shell msg capture region --geom-only </dev/null")
         if not picked or picked == "" then return end
         geom, output = picked:match("^(%-?%d+,%-?%d+ [1-9]%d*x[1-9]%d*)\n([%w_.:%-]+)\n$")
@@ -255,6 +291,32 @@ local function start_recording(dir, opts)
         if not output then fail("cannot find the focused Hyprland output") end
     end
     if not session.is_active() then fail("Kaze session ended before capture") end
+
+    if opts.countdown and opts.countdown > 0 then
+        local has_kshell = fs.command_exists("kaze-shell")
+        local fast_test = os.getenv("KAZE_RECORD_FAST_TEST") == "1"
+        for rem = opts.countdown, 1, -1 do
+            if not session.is_active() then
+                sync_bar_indicator(false)
+                fail("Kaze session ended during countdown")
+            end
+            if has_kshell then
+                local cpayload = string.format(
+                    '{"active":false,"label":"Rec in %ds","mode":"countdown","count":%d}',
+                    rem,
+                    rem
+                )
+                os.execute("kaze-shell msg island-activity record " .. q(cpayload) .. " >/dev/null 2>&1 || true")
+            end
+            if not fast_test then
+                os.execute("sleep 1")
+            end
+        end
+        if not session.is_active() then
+            sync_bar_indicator(false)
+            fail("Kaze session ended during countdown")
+        end
+    end
 
     local videos = capture.directory("VIDEOS", "Videos", "Recordings")
     if videos:find("[%z\r\n]") then fail("invalid XDG Videos path") end

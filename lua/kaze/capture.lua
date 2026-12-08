@@ -15,9 +15,6 @@ function M.reserve(dir, ext)
     return path and (path:gsub("\n$", ""))
 end
 
--- Only the top-level name/focused keys in Hyprland's monitor records matter.
--- Walk strings as whole tokens so braces or escaped quotes in EDID descriptions
--- and nested data cannot masquerade as monitor records or properties.
 function M.focused_output(json)
     if not json or not json:match("^%s*%[.*%]%s*$") then return nil end
     local depth, pos = 0, 1

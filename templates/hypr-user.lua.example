@@ -24,6 +24,7 @@ return {
     -- Hybrid Intel/AMD + NVIDIA laptops running Hyprland on iGPU:
     -- drm_devices = "/dev/dri/card1",
     -- prefer_mesa_egl = true, -- prevents Chrome WebRTC EglDmaBuf from probing NVIDIA EGL
+    -- no_hardware_cursors = 1, -- 1 forces software cursors (auto-enabled on hybrid NVIDIA laptops), 0 disables, 2 auto
     -- fcitx5 = false,
     -- monitors = {
     --     { output = "eDP-1", mode = "1920x1080@60", position = "0x0", scale = 1 },

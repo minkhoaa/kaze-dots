@@ -121,13 +121,21 @@ backup_existing() {
 backup_and_link() {
     local src="$1"
     local dst="$2"
+    local already_managed=false
+    if [ "$REAPPLY" = true ] && grep -Fxq "$dst" "$INSTALLED_LIST" 2>/dev/null; then
+        already_managed=true
+    fi
     record_installed "$dst"
     if [ -L "$dst" ] && [ "$(readlink -f "$dst" 2>/dev/null || true)" = "$(readlink -f "$src")" ]; then
         return 0
     fi
 
     mkdir -p -- "$(dirname -- "$dst")"
-    backup_existing "$dst"
+    if [ "$already_managed" = true ] && [ -L "$dst" ]; then
+        rm -f -- "$dst"
+    else
+        backup_existing "$dst"
+    fi
     ln -s -- "$src" "$dst"
 }
 
@@ -156,30 +164,59 @@ ensure_gtk3_css_imports() {
     record_installed "$dst"
     mkdir -p -- "$(dirname -- "$dst")"
 
-    local existing=""
-    if [ -f "$dst" ] && [ ! -L "$dst" ]; then
-        existing=$(cat -- "$dst")
+    local tmp_css
+    tmp_css=$(mktemp -- "$dst.XXXXXXXX")
+    if [ -f "$dst" ]; then
+        cat -- "$dst" > "$tmp_css"
+    else
+        : > "$tmp_css"
     fi
+
     if [ "$already_managed" = false ] && { [ -e "$dst" ] || [ -L "$dst" ]; }; then
+        backup_existing "$dst"
+    elif [ -L "$dst" ]; then
         backup_existing "$dst"
     fi
 
-    if [ -n "$existing" ]; then
-        printf '%s\n' "$existing" > "$dst"
-    elif [ ! -f "$dst" ]; then
-        : > "$dst"
-    fi
-    if ! grep -Fq 'kaze-shell.css' "$dst" 2>/dev/null; then
-        local tmp_css
-        tmp_css=$(mktemp -- "$dst.XXXXXXXX")
+    if ! grep -Fq 'kaze-shell.css' "$tmp_css" 2>/dev/null; then
+        local tmp_pre
+        tmp_pre=$(mktemp -- "$dst.XXXXXXXX")
         {
             printf '@import url("kaze-shell.css");\n'
-            cat -- "$dst"
-        } > "$tmp_css"
-        mv -fT -- "$tmp_css" "$dst"
+            cat -- "$tmp_css"
+        } > "$tmp_pre"
+        mv -fT -- "$tmp_pre" "$tmp_css"
     fi
-    if ! grep -Fq 'kaze-thunar.css' "$dst" 2>/dev/null; then
-        printf '@import url("kaze-thunar.css");\n' >> "$dst"
+    if [ -s "$tmp_css" ] && [ -n "$(tail -c 1 "$tmp_css")" ]; then
+        printf '\n' >> "$tmp_css"
+    fi
+    if ! grep -Fq 'kaze-thunar.css' "$tmp_css" 2>/dev/null; then
+        printf '@import url("kaze-thunar.css");\n' >> "$tmp_css"
+    fi
+    if ! grep -Fq 'kaze-style.css' "$tmp_css" 2>/dev/null; then
+        printf '@import url("kaze-style.css");\n' >> "$tmp_css"
+    fi
+    chmod 0644 -- "$tmp_css"
+    mv -fT -- "$tmp_css" "$dst"
+}
+
+seed_placeholder_file() {
+    local dst="$1"
+    local already_managed=false
+    if [ "$REAPPLY" = true ] && grep -Fxq "$dst" "$INSTALLED_LIST" 2>/dev/null; then
+        already_managed=true
+    fi
+    if [ -L "$dst" ] && [ ! -e "$dst" ]; then
+        if [ "$already_managed" = false ]; then
+            backup_existing "$dst"
+        else
+            rm -f -- "$dst"
+        fi
+    fi
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+        mkdir -p -- "$(dirname -- "$dst")"
+        : > "$dst"
+        record_installed "$dst"
     fi
 }
 
@@ -191,6 +228,9 @@ done
 backup_and_link "$REPO_DIR/config/hypr/xdph.conf" "$CONFIG_HOME/hypr/xdph.conf"
 
 backup_and_link "$REPO_DIR/config/foot/foot.ini" "$CONFIG_HOME/foot/foot.ini"
+backup_and_link "$REPO_DIR/config/fontconfig/conf.d/60-kaze-fonts.conf" "$CONFIG_HOME/fontconfig/conf.d/60-kaze-fonts.conf"
+seed_editable_file "$REPO_DIR/config/btop/btop.conf" "$CONFIG_HOME/btop/btop.conf"
+seed_placeholder_file "$CONFIG_HOME/btop/themes/kaze-shell.theme"
 backup_and_link "$REPO_DIR/config/starship/starship.toml" "$CONFIG_HOME/starship.toml"
 backup_and_link "$REPO_DIR/config/fastfetch/config.jsonc" "$CONFIG_HOME/fastfetch/config.jsonc"
 backup_and_link "$REPO_DIR/config/zsh/zshrc" "$HOME/.zshrc"
@@ -201,6 +241,7 @@ for yazi_cfg in yazi.toml theme.toml keymap.toml; do
     backup_and_link "$REPO_DIR/config/yazi/$yazi_cfg" "$CONFIG_HOME/yazi/$yazi_cfg"
 done
 backup_and_link "$REPO_DIR/config/zathura/zathurarc" "$CONFIG_HOME/zathura/zathurarc"
+seed_placeholder_file "$CONFIG_HOME/zathura/kaze-theme"
 backup_and_link "$REPO_DIR/config/imv/config" "$CONFIG_HOME/imv/config"
 backup_and_link "$REPO_DIR/config/mimeapps.list" "$CONFIG_HOME/mimeapps.list"
 backup_and_link "$REPO_DIR/config/xdg-terminals.list" "$CONFIG_HOME/xdg-terminals.list"
@@ -217,26 +258,16 @@ seed_editable_file "$REPO_DIR/config/xfce4/xfconf/xfce-perchannel-xml/thunar.xml
 ensure_gtk3_css_imports
 
 GTK3_KAZE_CSS="$CONFIG_HOME/gtk-3.0/kaze-shell.css"
-if [ ! -e "$GTK3_KAZE_CSS" ] && [ ! -L "$GTK3_KAZE_CSS" ]; then
-    mkdir -p -- "$(dirname -- "$GTK3_KAZE_CSS")"
-    : > "$GTK3_KAZE_CSS"
-    record_installed "$GTK3_KAZE_CSS"
-fi
+seed_placeholder_file "$GTK3_KAZE_CSS"
+
+GTK3_STYLE="$CONFIG_HOME/gtk-3.0/kaze-style.css"
+seed_placeholder_file "$GTK3_STYLE"
 
 GTK4_KAZE_CSS="$CONFIG_HOME/gtk-4.0/kaze-shell.css"
-if [ ! -e "$GTK4_KAZE_CSS" ] && [ ! -L "$GTK4_KAZE_CSS" ]; then
-    mkdir -p -- "$(dirname -- "$GTK4_KAZE_CSS")"
-    : > "$GTK4_KAZE_CSS"
-    record_installed "$GTK4_KAZE_CSS"
-fi
+seed_placeholder_file "$GTK4_KAZE_CSS"
 
-# Ensure Foot's included kaze-shell theme file exists before kaze-shell runs its first template pass.
 FOOT_THEME="$CONFIG_HOME/foot/themes/kaze-shell"
-if [ ! -e "$FOOT_THEME" ] && [ ! -L "$FOOT_THEME" ]; then
-    mkdir -p -- "$(dirname -- "$FOOT_THEME")"
-    : > "$FOOT_THEME"
-    record_installed "$FOOT_THEME"
-fi
+seed_placeholder_file "$FOOT_THEME"
 DEFAULT_FOOT_THEME="$(realpath -ms -- "$HOME/.config/foot/themes/kaze-shell")"
 if [ "$FOOT_THEME" != "$DEFAULT_FOOT_THEME" ]; then
     # foot.ini uses include=~/.config/foot/themes/kaze-shell (Foot expands ~ via $HOME, not XDG_CONFIG_HOME).
@@ -270,6 +301,11 @@ done
 if [ -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]; then
     backup_and_link "$REPO_DIR/kaze-shell/target/release/kaze-shell" "$BIN_HOME/kaze-shell"
 fi
+for helper_bin in kaze-dmenu kaze-pam-helper; do
+    if [ -x "$REPO_DIR/kaze-shell/target/release/$helper_bin" ]; then
+        backup_and_link "$REPO_DIR/kaze-shell/target/release/$helper_bin" "$BIN_HOME/$helper_bin"
+    fi
+done
 
 seed_editable_file "$REPO_DIR/config/kaze-shell/config.toml" "$CONFIG_HOME/kaze-shell/config.toml"
 
@@ -420,9 +456,62 @@ if [ -f "$BACKUP_DIR/system-changes.env" ]; then
             sudo rm -f -- "$GREETER_BIN"
             echo "Removed greeter shell binary: $GREETER_BIN"
         fi
+        if [ -n "${PAM_HELPER_BIN:-}" ] && [ -f "$PAM_HELPER_BIN" ]; then
+            sudo rm -f -- "$PAM_HELPER_BIN"
+            echo "Removed greeter PAM helper binary: $PAM_HELPER_BIN"
+        fi
         if [ -n "${GREETER_CACHE:-}" ] && [ -d "$GREETER_CACHE" ]; then
             sudo rm -rf -- "$GREETER_CACHE"
             echo "Removed greeter asset cache: $GREETER_CACHE"
+        fi
+        if [ "${TUNE_APPLIED:-false}" = true ]; then
+            if [ -n "${TUNE_BIN:-}" ] && [ -x "$TUNE_BIN" ]; then
+                if [ -n "${TUNE_TEST_ROOT:-}" ]; then
+                    "$TUNE_BIN" --rollback --test-root "$TUNE_TEST_ROOT" || true
+                else
+                    "$TUNE_BIN" --rollback || true
+                fi
+                echo "Reverted Kaze dynamic system tuning"
+            elif command -v kaze-tune >/dev/null 2>&1; then
+                if [ -n "${TUNE_TEST_ROOT:-}" ]; then
+                    kaze-tune --rollback --test-root "$TUNE_TEST_ROOT" || true
+                else
+                    kaze-tune --rollback || true
+                fi
+                echo "Reverted Kaze dynamic system tuning"
+            else
+                tune_prefix="${TUNE_TEST_ROOT:-}"
+                for tf in /etc/sysctl.d/90-kaze-tune.conf /etc/modules-load.d/90-kaze-tcp.conf /etc/NetworkManager/conf.d/90-kaze-wifi.conf /etc/udev/rules.d/90-kaze-io.rules /var/lib/kaze-tune/state.json; do
+                    if [ -f "${tune_prefix}${tf}" ]; then
+                        if [ -n "$tune_prefix" ]; then
+                            rm -f -- "${tune_prefix}${tf}" || true
+                        else
+                            sudo rm -f -- "$tf" || true
+                        fi
+                    fi
+                done
+                if [ -z "$tune_prefix" ] && command -v sysctl >/dev/null 2>&1; then
+                    sudo sysctl --system >/dev/null 2>&1 || true
+                fi
+                echo "Reverted Kaze dynamic system tuning drop-ins"
+            fi
+        fi
+        if [ "${MIRROR_OPTIMIZED:-false}" = true ]; then
+            if [ -n "${MIRROR_BIN:-}" ] && [ -x "$MIRROR_BIN" ]; then
+                if [ -n "${MIRROR_TEST_ROOT:-}" ]; then
+                    "$MIRROR_BIN" --rollback --test-root "$MIRROR_TEST_ROOT" || true
+                else
+                    "$MIRROR_BIN" --rollback || true
+                fi
+                echo "Reverted Kaze Pacman mirror optimization"
+            elif command -v kaze-mirror >/dev/null 2>&1; then
+                if [ -n "${MIRROR_TEST_ROOT:-}" ]; then
+                    kaze-mirror --rollback --test-root "$MIRROR_TEST_ROOT" || true
+                else
+                    kaze-mirror --rollback || true
+                fi
+                echo "Reverted Kaze Pacman mirror optimization"
+            fi
         fi
         if [ -n "${ENABLED_SYS_UNITS:-}" ] && command -v systemctl >/dev/null 2>&1; then
             for u in $ENABLED_SYS_UNITS; do

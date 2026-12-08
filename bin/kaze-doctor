@@ -37,14 +37,18 @@ setup_path()
 
 local fs = require("kaze.fs")
 local hypr_user = require("kaze.hypr_user")
+local json = require("kaze.json")
+local styles = require("kaze.styles")
 local toml_diff = require("kaze.toml_diff")
 
 local function usage(out)
-    out:write("Usage: kaze-doctor [--offline] [--profile minimal|full] [--diff [--template PATH]] [-h|--help]\n")
+    out:write("Usage: kaze-doctor [--offline] [--profile minimal|full] [--diff [--template PATH]] [--resources [--json]] [-h|--help]\n")
 end
 
 local offline = false
 local diff_mode = false
+local resources_mode = false
+local json_mode = false
 local cli_profile = nil
 local cli_template = nil
 do
@@ -55,6 +59,10 @@ do
             offline = true
         elseif a == "--diff" then
             diff_mode = true
+        elseif a == "--resources" then
+            resources_mode = true
+        elseif a == "--json" then
+            json_mode = true
         elseif a == "--template" then
             i = i + 1
             cli_template = arg[i]
@@ -92,6 +100,12 @@ if cli_profile and cli_profile ~= "minimal" and cli_profile ~= "full" then
     os.exit(2)
 end
 
+if json_mode and not resources_mode then
+    io.stderr:write("kaze-doctor: --json is only supported with --resources\n")
+    usage(io.stderr)
+    os.exit(2)
+end
+
 local function resolve_kaze_shell_template()
     if cli_template and cli_template ~= "" then
         if fs.file_exists(cli_template) then
@@ -115,34 +129,16 @@ local function resolve_kaze_shell_template()
     return nil
 end
 
-local function read_active_layout_preset(kshell_cfg)
-    local state_home = os.getenv("XDG_STATE_HOME")
-    if not state_home or state_home == "" then
-        state_home = fs.home() .. "/.local/state"
+local function resolve_active_style(usr_text)
+    local saved_style, has_saved = styles.read_style()
+    if has_saved and saved_style then
+        return saved_style
     end
-    local raw_state = fs.read_file(state_home .. "/kaze/layout-state.toml")
-    if raw_state then
-        local preset = raw_state:match('preset%s*=%s*"([^"]+)"')
-        if preset and preset ~= "" then
-            return preset
-        end
+    local detected = usr_text and styles.detect_style(usr_text) or nil
+    if detected then
+        return detected
     end
-    local raw_cfg = fs.read_file(kshell_cfg)
-    if raw_cfg then
-        local in_layout = false
-        for line in raw_cfg:gmatch("[^\r\n]+") do
-            local sec = line:match("^%s*%[([^%]]+)%]")
-            if sec then
-                in_layout = (sec == "layout")
-            elseif in_layout then
-                local preset = line:match('^%s*preset%s*=%s*"([^"]+)"')
-                if preset and preset ~= "" then
-                    return preset
-                end
-            end
-        end
-    end
-    return nil
+    return styles.DEFAULT
 end
 
 if diff_mode then
@@ -162,11 +158,191 @@ if diff_mode then
         io.stderr:write("kaze-doctor: failed to read kaze-shell config files for diff\n")
         os.exit(1)
     end
+    local active_style = resolve_active_style(usr_text)
+    tpl_text = styles.render_template_for_style(tpl_text, active_style) or tpl_text
     local result = toml_diff.diff(tpl_text, usr_text)
     io.stdout:write(toml_diff.format_report(result, {
         user_path = kshell_cfg,
         template_path = tpl_path,
     }))
+    os.exit(0)
+end
+
+if resources_mode then
+    local SHELL_PSS_BUDGET_MIB = 65.0
+    local SESSION_PSS_BUDGET_MIB = 95.0
+    local SHELL_THREADS_BUDGET = 7
+
+    local proc_root = os.getenv("KAZE_DOCTOR_PROC_ROOT")
+    if not proc_root or proc_root == "" then
+        proc_root = "/proc"
+    end
+
+    local function read_proc_field(path, prefix)
+        local raw = fs.read_file(path)
+        if not raw then
+            return nil
+        end
+        for line in raw:gmatch("[^\r\n]+") do
+            if line:sub(1, #prefix) == prefix then
+                return line:sub(#prefix + 1):match("^%s*(.-)%s*$")
+            end
+        end
+        return nil
+    end
+
+    local function read_pss_kib(pid)
+        local val = read_proc_field(proc_root .. "/" .. tostring(pid) .. "/smaps_rollup", "Pss:")
+        if not val then
+            return nil
+        end
+        return tonumber(val:match("^(%d+)"))
+    end
+
+    local function round1(val)
+        return math.floor(val * 10 + 0.5) / 10
+    end
+
+    local my_uid = fs.capture("id -u 2>/dev/null")
+    my_uid = my_uid and my_uid:match("^(%d+)") or nil
+    local proc_list = fs.capture("ls -1 " .. fs.shell_quote(proc_root) .. " 2>/dev/null") or ""
+
+    local shell_pid = nil
+    local shell_pss_kib = nil
+    local shell_threads = nil
+    local session_pss_kib = 0
+    local session_procs = {}
+    local session_proc_items = {}
+    local active_portals = {}
+    local PORTAL_NAMES = {
+        ["xdg-desktop-por"] = true,
+        ["xdg-document-po"] = true,
+        ["xdg-permission-"] = true,
+    }
+    local SESSION_PROCS = {
+        ["kaze-shell"] = true,
+        ["Hyprland"] = true,
+        ["hypridle"] = true,
+        ["foot"] = true,
+    }
+
+    for entry in proc_list:gmatch("[^\r\n]+") do
+        if entry:match("^%d+$") then
+            local status_path = proc_root .. "/" .. entry .. "/status"
+            local pname = read_proc_field(status_path, "Name:")
+            local puid_line = read_proc_field(status_path, "Uid:")
+            local puid = puid_line and puid_line:match("^(%d+)") or nil
+            if pname and (not my_uid or not puid or puid == my_uid) then
+                if PORTAL_NAMES[pname] then
+                    active_portals[#active_portals + 1] = pname .. " (pid " .. entry .. ")"
+                end
+                if pname == "kaze-shell" and not shell_pid then
+                    shell_pid = entry
+                    shell_pss_kib = read_pss_kib(entry)
+                    shell_threads = tonumber(read_proc_field(status_path, "Threads:") or "")
+                end
+                if SESSION_PROCS[pname] then
+                    local pk = read_pss_kib(entry)
+                    if pk then
+                        session_pss_kib = session_pss_kib + pk
+                        session_procs[#session_procs + 1] = string.format("%s=%.1fMiB", pname, pk / 1024.0)
+                        session_proc_items[#session_proc_items + 1] = {
+                            name = pname,
+                            pss_mib = round1(pk / 1024.0),
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    local render_info = nil
+    if shell_pid and fs.command_exists("kaze-shell") then
+        local raw_inspect = fs.capture("kaze-shell inspect 2>/dev/null")
+        if raw_inspect and raw_inspect:find("%S") then
+            local ok_j, parsed = pcall(json.decode, raw_inspect)
+            if ok_j and type(parsed) == "table" and type(parsed.render) == "table" then
+                render_info = parsed.render
+            end
+        end
+    end
+
+    local shell_pss_mib = shell_pss_kib and (shell_pss_kib / 1024.0) or nil
+    local session_pss_mib = session_pss_kib / 1024.0
+    local shell_ok = (shell_pid == nil)
+        or ((shell_pss_mib == nil or shell_pss_mib <= SHELL_PSS_BUDGET_MIB)
+            and (shell_threads == nil or shell_threads <= SHELL_THREADS_BUDGET))
+
+    if json_mode then
+        local payload = {
+            shell = {
+                running = shell_pid ~= nil,
+                pid = shell_pid and tonumber(shell_pid) or nil,
+                pss_mib = shell_pss_mib and round1(shell_pss_mib) or nil,
+                threads = shell_threads,
+                budget_pss_mib = SHELL_PSS_BUDGET_MIB,
+                budget_threads = SHELL_THREADS_BUDGET,
+                ok = shell_ok,
+            },
+            session = {
+                pss_mib = round1(session_pss_mib),
+                budget_pss_mib = SESSION_PSS_BUDGET_MIB,
+                procs = session_proc_items,
+            },
+            portals = {
+                count = #active_portals,
+                active = active_portals,
+            },
+            render = render_info,
+        }
+        io.stdout:write(json.encode(payload) .. "\n")
+        os.exit(0)
+    end
+
+    io.stdout:write("kaze-doctor --resources (passive /proc snapshot)\n")
+    if shell_pid then
+        if shell_pss_mib then
+            local budget_tag = shell_ok and "OK" or "WARN"
+            io.stdout:write(string.format(
+                "[%s] kaze-shell pid=%s pss=%.1f MiB (T0 budget <= 65 MiB) threads=%s\n",
+                budget_tag,
+                shell_pid,
+                shell_pss_mib,
+                tostring(shell_threads or "?")
+            ))
+        else
+            io.stdout:write(string.format("[INFO] kaze-shell pid=%s threads=%s (smaps_rollup unreadable)\n", shell_pid, tostring(shell_threads or "?")))
+        end
+    else
+        io.stdout:write("[INFO] kaze-shell: not running\n")
+    end
+
+    if #session_procs > 0 then
+        local sess_tag = session_pss_mib <= SESSION_PSS_BUDGET_MIB and "OK" or "WARN"
+        io.stdout:write(string.format(
+            "[%s] session sample pss=%.1f MiB (T0 budget <= 95 MiB) (%s)\n",
+            sess_tag,
+            session_pss_mib,
+            table.concat(session_procs, ", ")
+        ))
+    end
+
+    if #active_portals == 0 then
+        io.stdout:write("[OK]   portals: 0 active (zero early portals)\n")
+    else
+        io.stdout:write(string.format("[WARN] portals: %d active (%s)\n", #active_portals, table.concat(active_portals, ", ")))
+    end
+
+    if render_info then
+        io.stdout:write(string.format(
+            "[INFO] render: backend=%s gpuActive=%s gpuFallbacks=%s shmCommits=%s p95FrameUs=%s\n",
+            tostring(render_info.backendMode or "?"),
+            tostring(render_info.gpuActive),
+            tostring(render_info.gpuFallbacks or 0),
+            tostring(render_info.shmCommits or 0),
+            tostring(render_info.p95FrameUs or 0)
+        ))
+    end
     os.exit(0)
 end
 
@@ -198,7 +374,6 @@ else
     report_ok(string.format("profile: %s (kaze-shell native)", profile))
 end
 
--- 1. Required binaries in PATH for active profile
 local MINIMAL_BINS = {
     "hyprland", "hyprctl", "kaze-shell", "notify-send",
     "foot", "footclient", "zsh", "wl-copy", "wl-paste",
@@ -243,7 +418,6 @@ if profile == "full" then
     end
 end
 
--- 2. Symlink integrity across XDG_CONFIG_HOME, XDG_DATA_HOME, and ~/.local/bin
 do
     local config_home = fs.config_dir()
     local data_home = fs.data_dir()
@@ -254,6 +428,7 @@ do
 for p in %s/hypr/*.lua \
          %s/hypr/xdph.conf \
          %s/foot/foot.ini \
+         %s/fontconfig/conf.d/60-kaze-fonts.conf \
          %s/starship.toml \
          %s/yazi/*.toml \
          %s/zathura/zathurarc \
@@ -279,7 +454,6 @@ for p in %s/hypr/*.lua \
     fi
 done
 ]],
-        q(config_home),
         q(config_home),
         q(config_home),
         q(config_home),
@@ -323,6 +497,7 @@ done
         config_home .. "/hypr/hyprland.lua",
         config_home .. "/hypr/xdph.conf",
         config_home .. "/foot/foot.ini",
+        config_home .. "/fontconfig/conf.d/60-kaze-fonts.conf",
         config_home .. "/starship.toml",
         config_home .. "/yazi/yazi.toml",
         config_home .. "/yazi/theme.toml",
@@ -367,7 +542,6 @@ done
     end
 end
 
--- 3. Native config syntax checks (kaze-shell + Foot)
 do
     local kshell_cfg = fs.config_dir() .. "/kaze-shell/config.toml"
     if has_kaze_shell and fs.file_exists(kshell_cfg) then
@@ -384,33 +558,75 @@ do
     end
 
     if has_kaze_shell then
-        local summary = fs.capture("kaze-shell doctor --offline 2>/dev/null") or ""
+        local doc_proc = io.popen("kaze-shell doctor --offline 2>&1", "r")
+        local summary = doc_proc and doc_proc:read("*a") or ""
+        local doc_ok, doc_why, doc_code = false, "exit", 1
+        if doc_proc then
+            doc_ok, doc_why, doc_code = doc_proc:close()
+        end
+        local doc_rc = fs.exit_status(doc_ok, doc_why, doc_code)
+        local saw_greeter_fail = false
         for line in summary:gmatch("[^\r\n]+") do
             local level, detail = line:match("^%[(%u+)%]%s+(greeter%-sync:.*)$")
-            if level == "OK" then report_ok(detail)
-            elseif level == "WARN" then report_warn(detail) end
+            if level == "OK" then
+                report_ok(detail)
+            elseif level == "WARN" then
+                report_warn(detail)
+            elseif level == "FAIL" then
+                saw_greeter_fail = true
+                report_fail(detail)
+            elseif line:match("^kaze%-shell doctor:%s*ok$") then
+                report_ok("kaze-shell: doctor --offline ok")
+            end
+        end
+        if doc_rc ~= 0 and not saw_greeter_fail then
+            local detail = summary:gsub("^%s+", ""):gsub("%s+$", ""):gsub("[\r\n]+", " ")
+            report_fail("kaze-shell: doctor --offline failed" .. (detail ~= "" and (": " .. detail) or ""))
         end
         if not offline then
             local plugins = fs.capture("kaze-shell plugin list 2>/dev/null") or ""
-            for line in plugins:gmatch("[^\r\n]+") do
-                if line:match("\tfaulted") then report_warn("kaze-shell: " .. line) end
+            local ok_pl, pl_data = pcall(json.decode, plugins)
+            if ok_pl and type(pl_data) == "table" then
+                local payload = type(pl_data.data) == "table" and pl_data.data or pl_data
+                for _, perr in ipairs(type(payload.errors) == "table" and payload.errors or {}) do
+                    if type(perr) == "string" and perr ~= "" then
+                        report_warn("kaze-shell: plugin error: " .. perr)
+                    end
+                end
+                for _, pitem in ipairs(type(payload.plugins) == "table" and payload.plugins or {}) do
+                    if type(pitem) == "table" then
+                        if pitem.state == "faulted" then
+                            local reason = (type(pitem.reason) == "string" and pitem.reason ~= "") and (" (" .. pitem.reason .. ")") or ""
+                            report_warn("kaze-shell: plugin " .. tostring(pitem.id or pitem.name or "unknown") .. " faulted" .. reason)
+                        elseif pitem.enabled == true and pitem.materialized == false then
+                            report_warn("kaze-shell: plugin " .. tostring(pitem.id or pitem.name or "unknown") .. " enabled but not materialized")
+                        end
+                    end
+                end
+            else
+                for line in plugins:gmatch("[^\r\n]+") do
+                    if line:match("\tfaulted") then report_warn("kaze-shell: " .. line) end
+                end
             end
         end
     end
 
-    local active_preset = read_active_layout_preset(kshell_cfg)
-    if active_preset then
-        report_ok("layout: active preset '" .. active_preset .. "'")
+    local usr_text = fs.file_exists(kshell_cfg) and fs.read_file(kshell_cfg) or nil
+    local saved_style, style_err = styles.read_style()
+    if not saved_style then
+        report_fail("style: " .. tostring(style_err))
     else
-        report_warn("layout: no active preset recorded")
+        local active_style = resolve_active_style(usr_text)
+        report_ok("style: active preset '" .. active_style .. "'")
     end
 
     local tpl_path = resolve_kaze_shell_template()
-    if tpl_path and fs.file_exists(kshell_cfg) then
+    if tpl_path and usr_text then
         local tpl_text = fs.read_file(tpl_path)
-        local usr_text = fs.read_file(kshell_cfg)
-        if tpl_text and usr_text then
-            local diff_res = toml_diff.diff(tpl_text, usr_text)
+        if tpl_text then
+            local active_style = resolve_active_style(usr_text)
+            local expected_tpl = styles.render_template_for_style(tpl_text, active_style) or tpl_text
+            local diff_res = toml_diff.diff(expected_tpl, usr_text)
             if diff_res.has_drift then
                 local sec_n, key_n, item_n = toml_diff.summary_counts(diff_res)
                 report_warn(string.format(
@@ -431,6 +647,19 @@ do
         end
     elseif offline then
         report_warn("foot: skipped foot.ini validation (not present or foot unavailable)")
+    end
+
+    if cmd_exists("fc-match") then
+        local font_out = fs.capture("fc-match -f '%{family}\t%{spacing}\n' monospace 2>/dev/null")
+        local family, spacing = (font_out or ""):match("^([^\t\n]*)\t([^\t\n]*)")
+        if family and family ~= "" then
+            local is_mono = spacing == "100" or spacing == "110" or family:lower():find("mono", 1, true) ~= nil
+            if is_mono then
+                report_ok("fonts: monospace resolves to " .. family)
+            else
+                report_fail("fonts: monospace resolved to non-monospace family '" .. family .. "' (run apply.sh && fc-cache -f)")
+            end
+        end
     end
 
     local zshrc = fs.home() .. "/.zshrc"
@@ -457,7 +686,6 @@ exit "$ok"
     end
 end
 
--- 4. UTF-8 locale check
 do
     local lc_all = os.getenv("LC_ALL")
     local lc_ctype = os.getenv("LC_CTYPE")
@@ -475,12 +703,17 @@ do
     end
 end
 
--- 5. Passive shell diagnostics also work on non-Hyprland sessions.
 local hypr_sig = os.getenv("HYPRLAND_INSTANCE_SIGNATURE")
 if has_kaze_shell and not offline then
     local inspect = fs.capture("kaze-shell inspect 2>/dev/null") or ""
-    local detected = inspect:match('"detected"%s*:%s*"([%w_-]+)"')
-    if detected then report_ok("compositor.detected: " .. detected) end
+    local ok_in, insp_top = pcall(json.decode, inspect)
+    local detected = nil
+    if ok_in and type(insp_top) == "table" and type(insp_top.compositor) == "table" and type(insp_top.compositor.detected) == "string" then
+        detected = insp_top.compositor.detected
+    else
+        detected = inspect:match('"detected"%s*:%s*"([%w_-]+)"')
+    end
+    if detected and detected ~= "" then report_ok("compositor.detected: " .. detected) end
 end
 if offline then
     report_ok("session: skipped live compositor/systemd/D-Bus checks (--offline)")
@@ -520,6 +753,27 @@ else
             report_ok("systemd-env: WAYLAND_DISPLAY, HYPRLAND_INSTANCE_SIGNATURE, and XDG_CURRENT_DESKTOP=Hyprland match")
         else
             report_fail("systemd-env: mismatch: " .. table.concat(mismatches, "; "))
+        end
+
+        local uwsm_active = (os.getenv("UWSM_FINALIZE_VARNAMES") or "") ~= ""
+            or (os.getenv("UWSM_ID") or "") ~= ""
+        local failed_uwsm = {}
+        for _, unit in ipairs({ "wayland-wm-app-daemon.service", "uwsm-app-daemon.service" }) do
+            local is_failed = os.execute("systemctl --user is-failed --quiet " .. fs.shell_quote(unit) .. " >/dev/null 2>&1")
+            if is_failed == true or is_failed == 0 then
+                failed_uwsm[#failed_uwsm + 1] = unit
+            end
+        end
+        if uwsm_active then
+            if sys_env.HYPRLAND_NO_SD_VARS == "1" then
+                report_warn("uwsm: HYPRLAND_NO_SD_VARS=1 is exported inside an active UWSM session")
+            elseif #failed_uwsm > 0 then
+                report_warn("uwsm: failed app daemon unit(s): " .. table.concat(failed_uwsm, ", "))
+            else
+                report_ok("uwsm: UWSM-managed session active with healthy app daemon")
+            end
+        elseif #failed_uwsm > 0 then
+            report_warn("uwsm: failed UWSM unit(s) detected outside UWSM session: " .. table.concat(failed_uwsm, ", "))
         end
     end
 
@@ -582,7 +836,16 @@ else
         local ok_ks_svc = os.execute("systemctl --user is-active --quiet kaze-shell.service >/dev/null 2>&1")
         kaze_shell_active = (ok_ks_svc == true or ok_ks_svc == 0)
         local rdir = os.getenv("XDG_RUNTIME_DIR") or ""
-        local sock_path = rdir ~= "" and (rdir .. "/kaze/shell.sock") or nil
+        local wl_disp = os.getenv("WAYLAND_DISPLAY") or ""
+        local wl_sock = rdir ~= "" and (rdir .. "/kaze-" .. (wl_disp ~= "" and wl_disp or "wayland-0") .. ".sock") or nil
+        local legacy_sock = rdir ~= "" and (rdir .. "/kaze/shell.sock") or nil
+        local sock_path = legacy_sock
+        if wl_sock then
+            local wl_ok = os.execute("test -S " .. fs.shell_quote(wl_sock))
+            if wl_ok == true or wl_ok == 0 then
+                sock_path = wl_sock
+            end
+        end
         if kaze_shell_active then
             report_ok("kaze-shell: kaze-shell.service is active")
             local sock_ok = sock_path and os.execute("test -S " .. fs.shell_quote(sock_path))
@@ -601,7 +864,12 @@ else
             local inspect_out = fs.capture("kaze-shell inspect 2>/dev/null")
                 or fs.capture("kaze-shell msg status 2>/dev/null")
                 or ""
+            local ok_ins, insp = pcall(json.decode, inspect_out)
+            if not ok_ins or type(insp) ~= "table" then
+                insp = nil
+            end
             local owns_notif = (owner_out:find("kaze%-shell") ~= nil)
+                or (insp ~= nil and insp.notifications_bus_owned == true)
                 or (inspect_out:find('"notifications_bus_owned"%s*:%s*true') ~= nil)
             if owns_notif then
                 report_ok("kaze-shell: owns D-Bus org.freedesktop.Notifications")
@@ -611,6 +879,7 @@ else
 
             local tray_out = fs.capture("busctl --user status org.kde.StatusNotifierWatcher 2>/dev/null") or ""
             local owns_tray = (tray_out:find("kaze%-shell") ~= nil)
+                or (insp ~= nil and insp.tray_bus_owned == true)
                 or (inspect_out:find('"tray_bus_owned"%s*:%s*true') ~= nil)
             if owns_tray then
                 report_ok("kaze-shell: owns D-Bus org.kde.StatusNotifierWatcher")
@@ -618,11 +887,42 @@ else
                 report_fail("kaze-shell: does not own D-Bus org.kde.StatusNotifierWatcher")
             end
 
-            local owns_polkit = inspect_out:find('"polkit_bus_owned"%s*:%s*true') ~= nil
-            if owns_polkit then
-                report_ok("kaze-shell: registered native Polkit AuthenticationAgent")
-            else
-                report_warn("kaze-shell: polkit_bus_owned=false in inspect")
+            if insp ~= nil then
+                if type(insp.hypr_connected) == "boolean" then
+                    if insp.hypr_connected then
+                        report_ok("kaze-shell: Hyprland IPC connected")
+                    else
+                        report_warn("kaze-shell: hypr_connected=false in inspect")
+                    end
+                end
+                if type(insp.render) == "table" then
+                    local mode = tostring(insp.render.backendMode or "unknown")
+                    local gpu = insp.render.gpuActive == true and "true" or "false"
+                    local fb = tonumber(insp.render.gpuFallbacks) or 0
+                    report_ok(string.format("kaze-shell: render backend=%s (gpu=%s, fallbacks=%d)", mode, gpu, fb))
+                end
+                if type(insp.namespaces) == "table" then
+                    if #insp.namespaces > 0 then
+                        report_ok(string.format("kaze-shell: %d active layer surface(s)", #insp.namespaces))
+                    else
+                        report_warn("kaze-shell: no active layer surfaces reported in inspect")
+                    end
+                end
+                if type(insp.locked) == "boolean" then
+                    if insp.locked then
+                        report_warn("kaze-shell: session currently locked")
+                    else
+                        report_ok("kaze-shell: lock state unlocked")
+                    end
+                end
+            end
+
+            if inspect_out:find('"polkit_bus_owned"%s*:') then
+                if inspect_out:find('"polkit_bus_owned"%s*:%s*true') then
+                    report_ok("kaze-shell: registered native Polkit AuthenticationAgent")
+                else
+                    report_warn("kaze-shell: polkit_bus_owned=false in inspect")
+                end
             end
 
             local native_caps = {
@@ -631,10 +931,12 @@ else
                 { key = "has_screencopy", label = "native screencopy (wlr-screencopy)" },
             }
             for _, cap in ipairs(native_caps) do
-                if inspect_out:find('"' .. cap.key .. '"%s*:%s*true') then
-                    report_ok("kaze-shell: " .. cap.label .. " ready")
-                else
-                    report_warn("kaze-shell: " .. cap.label .. " unavailable")
+                if inspect_out:find('"' .. cap.key .. '"%s*:') then
+                    if inspect_out:find('"' .. cap.key .. '"%s*:%s*true') then
+                        report_ok("kaze-shell: " .. cap.label .. " ready")
+                    else
+                        report_warn("kaze-shell: " .. cap.label .. " unavailable")
+                    end
                 end
             end
 
@@ -702,10 +1004,46 @@ else
     end
 end
 
+local uwsm_session = (os.getenv("UWSM_FINALIZE_VARNAMES") or "") ~= ""
+    or (os.getenv("UWSM_ID") or "") ~= ""
+if not uwsm_session then
+    local apps_dir = fs.data_dir() .. "/applications"
+    local scan = fs.capture(
+        "for f in " .. fs.shell_quote(apps_dir) .. "/*.desktop; do "
+            .. "[ -f \"$f\" ] && printf '%s\\n' \"$f\"; "
+            .. "done; true"
+    ) or ""
+    local uwsm_entries = {}
+    for line in scan:gmatch("[^\r\n]+") do
+        if line ~= "" then
+            local content = fs.read_file(line)
+            if content and content:find("uwsm%-app") then
+                uwsm_entries[#uwsm_entries + 1] = line
+            end
+        end
+    end
+    if #uwsm_entries > 0 then
+        report_warn("uwsm: user desktop entry calls uwsm-app outside UWSM session: " .. table.concat(uwsm_entries, ", "))
+    end
+end
+
+if fs.file_exists("/etc/sysctl.d/90-kaze-tune.conf") then
+    local cc = (fs.read_file("/proc/sys/net/ipv4/tcp_congestion_control") or "unknown"):gsub("^%s+", ""):gsub("%s+$", "")
+    local qd = (fs.read_file("/proc/sys/net/core/default_qdisc") or "unknown"):gsub("^%s+", ""):gsub("%s+$", "")
+    local rm = (fs.read_file("/proc/sys/net/core/rmem_max") or "unknown"):gsub("^%s+", ""):gsub("%s+$", "")
+    report_ok(string.format("kaze-tune: active (cc=%s, qdisc=%s, rmem_max=%s)", cc, qd, rm))
+end
+
+if fs.command_exists("qemu-system-x86_64") then
+    local kvm_ok = fs.file_exists("/dev/kvm")
+    report_ok(string.format("kaze-vm: ready (qemu-system-x86_64, kvm=%s)", kvm_ok and "ok" or "missing"))
+end
+
 io.stdout:write("\nOpt-in user integrations (user-managed, not auto-enabled by Kaze):\n")
 io.stdout:write("  - Secret Service keyring: gnome-keyring or keepassxc\n")
 io.stdout:write("  - Bluetooth media keys:   mpris-proxy (bluez-utils)\n")
 io.stdout:write("  - USB automounting:       udisks2 / udiskie\n")
+io.stdout:write("  - Fast KVM virtual machines: qemu-desktop + xorriso (kaze-vm)\n")
 io.stdout:write(string.format("\nDoctor summary: %d OK, %d WARN, %d FAIL\n", ok_count, warn_count, fail_count))
 
 if fail_count > 0 then

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Shared host-side plumbing; callers use strict mode and own all launched VMs.
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DEFAULT_KAZE_SHELL_BIN="$REPO_DIR/kaze-shell/target/release/kaze-shell"
 VMDIR="${KAZE_VM_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/shell-bench-vm}"
 
 ssh_guest() {
@@ -84,12 +85,14 @@ wait_session() {
         if ssh_guest 'bash -s' <<'GUEST'
 set -euo pipefail
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+env_out=$(systemctl --user show-environment)
+sig=$(awk -F= '$1=="HYPRLAND_INSTANCE_SIGNATURE" {print $2}' <<< "$env_out")
+wl=$(awk -F= '$1=="WAYLAND_DISPLAY" {print $2}' <<< "$env_out")
 systemctl --user is-active --quiet kaze-shell.service &&
-    [ -S "$XDG_RUNTIME_DIR/kaze/shell.sock" ] &&
+    { [ -S "$XDG_RUNTIME_DIR/kaze-${wl:-wayland-0}.sock" ] || [ -S "$XDG_RUNTIME_DIR/kaze/shell.sock" ]; } &&
     [ -S "$XDG_RUNTIME_DIR/foot.sock" ] || exit 1
-sig=$(systemctl --user show-environment | awk -F= '$1=="HYPRLAND_INSTANCE_SIGNATURE" {print $2}')
 [[ -n "$sig" ]] && layers=$(hyprctl -i "$sig" layers 2>/dev/null) &&
-    grep -q 'namespace: kaze-bar-' <<< "$layers" || exit 1
+    grep -q 'namespace: kaze-bar' <<< "$layers" || exit 1
 errors=$(hyprctl -i "$sig" configerrors)
 if [[ -n "$errors" ]]; then printf '%s\n' "$errors" >&2; exit 2; fi
 monitors=$(hyprctl -i "$sig" monitors)
@@ -104,10 +107,17 @@ GUEST
     return 1
 }
 
-in_session() { ssh_guest "\$HOME/kaze-dots/tests/vm/in_session.sh" "$@"; }
+in_session() {
+    local quoted=""
+    if (( $# )); then
+        printf -v quoted '%q ' "$@"
+    fi
+    ssh_guest "\$HOME/kaze-dots/tests/vm/in_session.sh ${quoted% }"
+}
 qmp() { python3 "$REPO_DIR/tests/vm/input.py" "$VMDIR/qmp.sock" "$@"; }
 
 stage_guest() {
+    local shell_bin=${KAZE_SHELL_BIN-$DEFAULT_KAZE_SHELL_BIN}
     # Avoid drawing with files being replaced and never mutate the backing image.
     ssh_guest 'bash -s' <<'GUEST'
 set -euo pipefail
@@ -125,15 +135,46 @@ GUEST
     {
         git -C "$REPO_DIR" ls-files --cached --others --exclude-standard --deduplicate -z "$@" |
             while IFS= read -r -d '' file; do
+                if [[ "$shell_bin" != "$DEFAULT_KAZE_SHELL_BIN" && "$REPO_DIR/$file" == "$DEFAULT_KAZE_SHELL_BIN" ]]; then
+                    continue
+                fi
                 if [[ -e "$REPO_DIR/$file" || -L "$REPO_DIR/$file" ]]; then
                     printf '%s\0' "$file"
                 fi
             done || return
-        if [[ -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]]; then
+        if [[ "$shell_bin" == "$DEFAULT_KAZE_SHELL_BIN" && -x "$shell_bin" ]]; then
             printf '%s\0' kaze-shell/target/release/kaze-shell
+            for helper_bin in kaze-dmenu kaze-pam-helper; do
+                if [[ -x "$REPO_DIR/kaze-shell/target/release/$helper_bin" ]]; then
+                    printf '%s\0' "kaze-shell/target/release/$helper_bin"
+                fi
+            done
         fi
     } | tar -C "$REPO_DIR" --null --no-recursion -czf - -T - |
-        ssh_guest 'tar xzf - -C ~/kaze-dots'
+        ssh_guest 'tar xzf - -C ~/kaze-dots' || return
+    if [[ "$shell_bin" != "$DEFAULT_KAZE_SHELL_BIN" ]]; then
+        ssh_guest 'set -e
+            dest=~/kaze-dots/kaze-shell/target/release/kaze-shell
+            mkdir -p "${dest%/*}"
+            rm -f "$dest"
+            cat > "$dest"
+            chmod +x "$dest"' < "$shell_bin"
+        local helper_src
+        for helper_bin in kaze-dmenu kaze-pam-helper; do
+            helper_src="$(dirname -- "$shell_bin")/$helper_bin"
+            if [[ ! -x "$helper_src" ]]; then
+                helper_src="$REPO_DIR/kaze-shell/target/release/$helper_bin"
+            fi
+            if [[ -x "$helper_src" ]]; then
+                ssh_guest "set -e
+                    dest=~/kaze-dots/kaze-shell/target/release/$helper_bin
+                    mkdir -p \"\${dest%/*}\"
+                    rm -f \"\$dest\"
+                    cat > \"\$dest\"
+                    chmod +x \"\$dest\"" < "$helper_src"
+            fi
+        done
+    fi
 }
 
 make_overlay() {

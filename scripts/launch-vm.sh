@@ -49,6 +49,26 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+SMP_CORES=4
+VGA_SPEC="virtio-vga-gl,xres=1920,yres=1080"
+if [ "$DUAL_MONITOR" = true ]; then
+    SMP_CORES=6
+    VGA_SPEC="virtio-vga-gl,xres=1920,yres=1080,max_outputs=2"
+fi
+
+MEM_MB=${KAZE_VM_MEM_MB-6144}
+SMP_CORES=${KAZE_VM_CPUS-$SMP_CORES}
+MEM_MB=${MEM_MB#"${MEM_MB%%[!0]*}"}
+SMP_CORES=${SMP_CORES#"${SMP_CORES%%[!0]*}"}
+if [[ ! "$MEM_MB" =~ ^[0-9]+$ || ( ${#MEM_MB} -le 4 && $MEM_MB -lt 1024 ) ]]; then
+    echo 'launch-vm.sh: KAZE_VM_MEM_MB must be an integer >= 1024' >&2
+    exit 2
+fi
+if [[ ! "$SMP_CORES" =~ ^[0-9]+$ ]]; then
+    echo 'launch-vm.sh: KAZE_VM_CPUS must be an integer >= 1' >&2
+    exit 2
+fi
+
 vm_is_running() {
     local pid cmdline
     if [ -f "$VMDIR/vm.pid" ]; then
@@ -99,19 +119,12 @@ if [ -d "$VMDIR/share" ]; then
     SHARE_ARGS=(-virtfs "local,path=$VMDIR/share,mount_tag=hostshare,security_model=mapped-xattr,readonly=on")
 fi
 
-SMP_CORES=4
-VGA_SPEC="virtio-vga-gl,xres=1920,yres=1080"
-if [ "$DUAL_MONITOR" = true ]; then
-    SMP_CORES=6
-    VGA_SPEC="virtio-vga-gl,xres=1920,yres=1080,max_outputs=2"
-fi
-
 QEMU_ARGS=(
     -name shell-bench-vm
     -machine "q35,accel=kvm"
     -cpu host
     -smp "$SMP_CORES"
-    -m 6144
+    -m "$MEM_MB"
     -drive "if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd"
     -drive "if=pflash,format=raw,file=$VMDIR/OVMF_VARS.fd"
     -drive "file=$VMDIR/arch-bench.qcow2,if=none,id=hd0,format=qcow2,discard=unmap"

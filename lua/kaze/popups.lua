@@ -17,7 +17,6 @@ function M.exec_detached(action_cmd)
     return ok == true or ok == 0
 end
 
--- Launches `kaze-shell dmenu` via a private temp file so stdin payload is never mangled by shell quoting.
 function M.run_dmenu(entries, opts)
     opts = opts or {}
     if not fs.command_exists("kaze-shell") then

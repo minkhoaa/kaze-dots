@@ -1,0 +1,617 @@
+use crate::{
+    notification_display_name::find_notification_desktop_entry,
+    notification_filter::{FilterRule, NotificationFilters},
+    notification_history_store::HistorySnapshot,
+    notifications::{HistoryEntry, NotificationEvent, MAX_HISTORY_ENTRIES},
+    CloseReason, DndPolicy, Notification, NotificationRequest, Origin, Urgency,
+};
+use kaze_system::desktop_entry::DesktopEntry;
+use std::{
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant},
+};
+
+pub const DEFAULT_TIMEOUT: i32 = 6000;
+
+pub fn normalize_notify_expire_timeout(expire_timeout: i32) -> i32 {
+    if expire_timeout == 0 {
+        0
+    } else if expire_timeout < 0 {
+        DEFAULT_TIMEOUT
+    } else {
+        expire_timeout
+    }
+}
+
+const MAX_LIVE: usize = 100;
+const INLINE_REPLY: &str = "inline-reply";
+
+type Handler = Box<dyn FnMut(&str, &str)>;
+
+pub struct NotificationManager {
+    live: VecDeque<Notification>,
+    history: HistorySnapshot,
+    suppressed: VecDeque<(u32, String)>,
+    pending: HashMap<u32, String>,
+    handlers: HashMap<u32, Handler>,
+    events: Vec<NotificationEvent>,
+    filters: NotificationFilters,
+    dnd: bool,
+    pub keep_dismissed: bool,
+    pub desktop_entries: Vec<DesktopEntry>,
+}
+
+impl Default for NotificationManager {
+    fn default() -> Self {
+        Self::with_history(HistorySnapshot::default())
+    }
+}
+
+impl NotificationManager {
+    pub fn with_history(history: HistorySnapshot) -> Self {
+        Self {
+            live: VecDeque::new(),
+            history,
+            suppressed: VecDeque::new(),
+            pending: HashMap::new(),
+            handlers: HashMap::new(),
+            events: Vec::new(),
+            filters: NotificationFilters::default(),
+            dnd: false,
+            keep_dismissed: true,
+            desktop_entries: Vec::new(),
+        }
+    }
+
+    pub fn all(&self) -> &VecDeque<Notification> {
+        &self.live
+    }
+    pub fn history(&self) -> &HistorySnapshot {
+        &self.history
+    }
+    pub fn take_events(&mut self) -> Vec<NotificationEvent> {
+        std::mem::take(&mut self.events)
+    }
+    pub fn set_filters(&mut self, filters: Vec<FilterRule>) {
+        self.filters = NotificationFilters::new(filters);
+    }
+    pub fn dnd(&self) -> bool {
+        self.dnd
+    }
+    pub fn set_dnd(&mut self, value: bool) {
+        if self.dnd != value {
+            self.dnd = value;
+            self.events.push(NotificationEvent::DndChanged(value));
+        }
+    }
+
+    pub fn register_action_handler(
+        &mut self,
+        id: u32,
+        handler: impl FnMut(&str, &str) + 'static,
+    ) -> bool {
+        if !self
+            .live
+            .iter()
+            .any(|n| n.id == id && n.data.origin == Origin::Internal)
+        {
+            return false;
+        }
+        self.handlers.insert(id, Box::new(handler));
+        true
+    }
+
+    fn allocate_id(&mut self) -> u32 {
+        loop {
+            let id = self.history.next_id.max(1);
+            self.history.next_id = id.wrapping_add(1).max(1);
+            if !self.live.iter().any(|n| n.id == id)
+                && !self.suppressed.iter().any(|s| s.0 == id)
+                && !self.history.entries.iter().any(|e| e.notification.id == id)
+            {
+                return id;
+            }
+        }
+    }
+
+    pub fn add_or_replace(
+        &mut self,
+        request: NotificationRequest,
+        now: Instant,
+        wall_ms: i64,
+    ) -> u32 {
+        self.add(request, now, wall_ms, None)
+    }
+
+    pub fn adopt_external(
+        &mut self,
+        id: u32,
+        mut request: NotificationRequest,
+        now: Instant,
+        wall_ms: i64,
+    ) -> u32 {
+        request.origin = Origin::External;
+        request.replaces_id = id;
+        self.add(request, now, wall_ms, (id != 0).then_some(id))
+    }
+
+    fn add(
+        &mut self,
+        mut request: NotificationRequest,
+        now: Instant,
+        wall_ms: i64,
+        forced_id: Option<u32>,
+    ) -> u32 {
+        request
+            .actions
+            .truncate((request.actions.len().min(12) / 2) * 2);
+        if request
+            .image_data
+            .as_mut()
+            .is_some_and(|image| !image.shrink(256))
+        {
+            request.image_data = None;
+        }
+        if request.icon.as_ref().is_none_or(String::is_empty) && request.image_data.is_none() {
+            if let Some(entry) = request
+                .desktop_entry
+                .as_deref()
+                .and_then(|key| find_notification_desktop_entry(key, &self.desktop_entries))
+                .filter(|entry| !entry.icon.is_empty())
+            {
+                request.icon = Some(entry.icon.clone());
+                request.icon_is_app_icon = true;
+            }
+        }
+        let rule = self.filters.resolve(&request);
+        let allowed = rule.is_none_or(|r| {
+            r.allowed_urgencies.is_empty() || r.allowed_urgencies.contains(&request.urgency)
+        });
+        let toast = allowed && rule.is_none_or(|r| r.show_toast);
+        let save = allowed
+            && rule.is_none_or(|r| r.save_history)
+            && !request.transient
+            && request.urgency != Urgency::Low
+            && (request.origin == Origin::External || request.persist_in_history);
+        let sound = toast && rule.is_none_or(|r| r.play_sound);
+        if rule.is_some_and(|r| r.bypass_dnd) {
+            request.dnd_policy = DndPolicy::Bypass;
+        }
+        let timeout = rule
+            .and_then(|r| r.override_duration)
+            .unwrap_or(request.timeout);
+        request.timeout =
+            if timeout < 0 || (timeout == 0 && rule.is_some_and(|r| !r.allow_permanent)) {
+                DEFAULT_TIMEOUT
+            } else {
+                timeout
+            };
+        let same_owner = |notification: &Notification| {
+            notification.data.origin == request.origin
+                && (request.sender.is_empty() || notification.data.sender == request.sender)
+        };
+        let replace = self
+            .live
+            .iter()
+            .position(|n| n.id == request.replaces_id && same_owner(n));
+        let suppressed = self
+            .suppressed
+            .iter()
+            .position(|(id, sender)| *id == request.replaces_id && sender == &request.sender);
+        let known_id = replace
+            .map(|i| self.live[i].id)
+            .or_else(|| suppressed.map(|i| self.suppressed[i].0));
+        let requested = known_id.or_else(|| {
+            forced_id.filter(|id| {
+                !self.live.iter().any(|n| n.id == *id) && !self.pending.contains_key(id)
+            })
+        });
+        if !toast && !save {
+            if let Some(index) = replace {
+                self.live.remove(index);
+                self.events.push(NotificationEvent::Closed {
+                    id: request.replaces_id,
+                    reason: CloseReason::ClosedByCall,
+                });
+                self.remove_history(request.replaces_id);
+                self.handlers.remove(&request.replaces_id);
+            }
+            let id = requested.unwrap_or_else(|| self.allocate_id());
+            if suppressed.is_none() {
+                self.suppressed.push_back((id, request.sender));
+                if self.suppressed.len() > 512 {
+                    self.suppressed.pop_front();
+                }
+            }
+            return id;
+        }
+        if replace.is_none() && requested.is_none() {
+            if let Some(duplicate) = self.live.iter().rev().find(|n| {
+                same_owner(n)
+                    && n.data.app_name == request.app_name
+                    && n.data.summary == request.summary
+                    && n.data.body == request.body
+                    && n.received_time
+                        .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+            }) {
+                return duplicate.id;
+            }
+        }
+        if let Some(i) = suppressed {
+            self.suppressed.remove(i);
+        }
+        if replace.is_none() && self.live.len() >= MAX_LIVE {
+            if let Some(victim) = self
+                .live
+                .iter()
+                .find(|n| n.data.urgency != Urgency::Critical)
+                .or_else(|| self.live.front())
+                .map(|n| n.id)
+            {
+                self.close(victim, CloseReason::Expired);
+            }
+        }
+        let id = requested.unwrap_or_else(|| self.allocate_id());
+        if let Some(i) = replace {
+            if request.sender.is_empty() {
+                request.sender.clone_from(&self.live[i].data.sender);
+            }
+        }
+        request.replaces_id = 0;
+        let changed = replace.is_none_or(|i| self.live[i].data != request);
+        let timeout_ms = i64::from(request.timeout);
+        let show_toast = toast
+            && (!self.dnd
+                || request.dnd_policy != DndPolicy::Respect
+                || request.urgency == Urgency::Critical);
+        let play_sound = sound && (!self.dnd || request.dnd_policy == DndPolicy::Bypass);
+        let notification = Notification {
+            id,
+            expiry_time: (timeout_ms > 0)
+                .then(|| now.checked_add(Duration::from_millis(timeout_ms as u64)))
+                .flatten(),
+            received_time: Some(now),
+            received_wall_ms: wall_ms,
+            expiry_wall_ms: if timeout_ms > 0 {
+                wall_ms.saturating_add(timeout_ms)
+            } else {
+                0
+            },
+            data: request,
+        };
+        if save {
+            self.history.entries.retain(|e| e.notification.id != id);
+            self.touch_history();
+            self.history.entries.push_back(HistoryEntry {
+                notification: notification.clone(),
+                active: true,
+                seen: false,
+                close_reason: None,
+                event_serial: self.history.change_serial,
+            });
+            while self.history.entries.len() > MAX_HISTORY_ENTRIES {
+                if let Some(old) = self.history.entries.pop_front() {
+                    self.complete_pending(
+                        old.notification.id,
+                        old.close_reason.unwrap_or(CloseReason::Expired),
+                    );
+                }
+            }
+        } else {
+            self.remove_history(id);
+        }
+        if let Some(i) = replace {
+            self.live[i] = notification;
+            if changed && show_toast {
+                self.events.push(NotificationEvent::Updated(id));
+            }
+        } else {
+            self.live.push_back(notification);
+            if show_toast {
+                self.events.push(NotificationEvent::Added(id));
+            }
+            if play_sound {
+                self.events.push(NotificationEvent::PlaySound);
+            }
+        }
+        id
+    }
+
+    fn touch_history(&mut self) {
+        self.history.change_serial = self.history.change_serial.wrapping_add(1);
+        self.events.push(NotificationEvent::HistoryChanged);
+    }
+
+    fn complete_pending(&mut self, id: u32, reason: CloseReason) -> bool {
+        let Some(sender) = self.pending.remove(&id) else {
+            return false;
+        };
+        self.handlers.remove(&id);
+        if !sender.is_empty() {
+            self.events
+                .push(NotificationEvent::ExternalClose { id, reason, sender });
+        }
+        true
+    }
+
+    pub fn remove_history(&mut self, id: u32) {
+        let before = self.history.entries.len();
+        self.history.entries.retain(|e| e.notification.id != id);
+        if before != self.history.entries.len() {
+            self.complete_pending(id, CloseReason::Dismissed);
+            self.touch_history();
+        }
+    }
+
+    pub fn clear_history(&mut self) {
+        if self.history.entries.is_empty() {
+            return;
+        }
+        self.history.entries.clear();
+        let ids: Vec<_> = self.pending.keys().copied().collect();
+        for id in ids {
+            self.complete_pending(id, CloseReason::Dismissed);
+        }
+        self.touch_history();
+    }
+
+    pub fn prune_history(&mut self, before_ms: i64) {
+        let ids: Vec<_> = self
+            .history
+            .entries
+            .iter()
+            .filter(|e| {
+                !e.active
+                    && e.notification.received_wall_ms > 0
+                    && e.notification.received_wall_ms < before_ms
+            })
+            .map(|e| e.notification.id)
+            .collect();
+        for id in ids {
+            self.remove_history(id);
+        }
+    }
+
+    pub fn has_unread(&self) -> bool {
+        self.history.entries.iter().any(|e| !e.seen)
+    }
+    pub fn mark_seen(&mut self) {
+        if self.has_unread() {
+            for entry in &mut self.history.entries {
+                entry.seen = true;
+            }
+            self.touch_history();
+        }
+    }
+
+    pub fn close(&mut self, id: u32, reason: CloseReason) -> bool {
+        if let Some(i) = self.suppressed.iter().position(|s| s.0 == id) {
+            self.suppressed.remove(i);
+            return true;
+        }
+        let history = self
+            .history
+            .entries
+            .iter()
+            .position(|e| e.notification.id == id);
+        let live = self
+            .live
+            .iter()
+            .position(|n| n.id == id)
+            .and_then(|i| self.live.remove(i));
+        if let Some(n) = live {
+            self.events.push(NotificationEvent::Closed { id, reason });
+            if history.is_some()
+                && reason == CloseReason::Expired
+                && n.data
+                    .actions
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|pair| !pair[0].is_empty())
+            {
+                self.pending.insert(id, n.data.sender);
+            } else {
+                self.handlers.remove(&id);
+                if n.data.origin == Origin::External {
+                    self.events.push(NotificationEvent::ExternalClose {
+                        id,
+                        reason,
+                        sender: n.data.sender,
+                    });
+                }
+            }
+        } else if !self.complete_pending(id, reason) {
+            return false;
+        }
+        if let Some(i) = history {
+            if reason == CloseReason::Dismissed && !self.keep_dismissed {
+                self.remove_history(id);
+            } else {
+                let entry = &mut self.history.entries[i];
+                entry.active = false;
+                entry.close_reason = Some(reason);
+                if !self.pending.contains_key(&id) {
+                    entry.notification.data.actions.clear();
+                }
+                self.touch_history();
+            }
+        }
+        true
+    }
+
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.live.iter().filter_map(|n| n.expiry_time).min()
+    }
+    pub fn expire(&mut self, now: Instant) {
+        let ids: Vec<_> = self
+            .live
+            .iter()
+            .filter(|n| n.expiry_time.is_some_and(|deadline| deadline <= now))
+            .map(|n| n.id)
+            .collect();
+        for id in ids {
+            self.close(id, CloseReason::Expired);
+        }
+    }
+    pub fn pause_expiry(&mut self, id: u32, now: Instant) -> Option<Duration> {
+        self.live
+            .iter_mut()
+            .find(|n| n.id == id)?
+            .expiry_time
+            .take()
+            .map(|time| time.saturating_duration_since(now))
+    }
+    pub fn resume_expiry(&mut self, id: u32, now: Instant, remaining: Duration) {
+        if let Some(n) = self
+            .live
+            .iter_mut()
+            .find(|n| n.id == id && n.data.timeout > 0)
+        {
+            n.expiry_time = now.checked_add(remaining);
+        }
+    }
+
+    pub fn update_body(&mut self, id: u32, body: String) -> bool {
+        let Some(n) = self
+            .live
+            .iter_mut()
+            .find(|n| n.id == id && n.data.body != body)
+        else {
+            return false;
+        };
+        n.data.body = body;
+        if let Some(row) = self
+            .history
+            .entries
+            .iter_mut()
+            .find(|e| e.notification.id == id)
+        {
+            row.notification.data.body.clone_from(&n.data.body);
+            self.touch_history();
+        }
+        self.events.push(NotificationEvent::Updated(id));
+        true
+    }
+
+    fn invokable(&self, id: u32, key: &str) -> Option<(Origin, String)> {
+        let n = self.live.iter().find(|n| n.id == id).or_else(|| {
+            self.pending
+                .contains_key(&id)
+                .then(|| {
+                    self.history
+                        .entries
+                        .iter()
+                        .find(|e| e.notification.id == id)
+                        .map(|e| &e.notification)
+                })
+                .flatten()
+        })?;
+        n.has_action(key)
+            .then(|| (n.data.origin, n.data.sender.clone()))
+    }
+
+    pub fn invoke_action(&mut self, id: u32, key: &str, token: &str, close: bool) -> bool {
+        if key == INLINE_REPLY {
+            return false;
+        }
+        let Some((origin, sender)) = self.invokable(id, key) else {
+            return false;
+        };
+        if origin == Origin::External {
+            self.events.push(NotificationEvent::Action {
+                id,
+                key: key.into(),
+                token: token.into(),
+                sender,
+            });
+        } else if let Some(handler) = self.handlers.get_mut(&id) {
+            handler(key, token);
+        }
+        if close {
+            self.close(id, CloseReason::Dismissed);
+        }
+        true
+    }
+
+    pub fn invoke_reply(&mut self, id: u32, text: &str, token: &str, close: bool) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        let Some((Origin::External, sender)) = self.invokable(id, INLINE_REPLY) else {
+            return false;
+        };
+        self.events.push(NotificationEvent::Reply {
+            id,
+            text: text.into(),
+            token: token.into(),
+            sender,
+        });
+        if close {
+            self.close(id, CloseReason::Dismissed);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notification_history_store::HistoryStore;
+    use kaze_security::{initialize_security_primitives, SecureKey};
+
+    #[test]
+    fn inline_reply_dnd_bypass_pause_resume_and_history_store() -> std::io::Result<()> {
+        assert!(initialize_security_primitives());
+        let mut manager = NotificationManager::default();
+        manager.set_dnd(true);
+        manager.set_filters(vec![FilterRule {
+            name: "chat".into(),
+            match_token: "chatapp".into(),
+            bypass_dnd: true,
+            ..Default::default()
+        }]);
+        let now = Instant::now();
+        let id = manager.adopt_external(
+            0,
+            NotificationRequest {
+                app_name: "ChatApp".into(),
+                summary: "Bob".into(),
+                body: "Hi".into(),
+                sender: ":1.5".into(),
+                timeout: 5000,
+                actions: vec!["inline-reply".into(), "Reply".into()],
+                ..Default::default()
+            },
+            now,
+            1000,
+        );
+        let events = manager.take_events();
+        assert!(events.contains(&NotificationEvent::Added(id)));
+        let remaining = manager
+            .pause_expiry(id, now + Duration::from_secs(2))
+            .expect("remaining");
+        assert_eq!(remaining, Duration::from_secs(3));
+        manager.expire(now + Duration::from_secs(10));
+        assert_eq!(manager.all().len(), 1);
+        manager.resume_expiry(id, now + Duration::from_secs(10), remaining);
+        assert!(!manager.invoke_reply(id, "   ", "", true));
+        assert!(manager.invoke_reply(id, "Hello", "tok", true));
+        let events = manager.take_events();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            NotificationEvent::Reply { id: eid, text, token, .. }
+                if *eid == id && text == "Hello" && token == "tok"
+        )));
+        assert!(manager.all().is_empty());
+
+        let dir = tempfile::tempdir()?;
+        let store = HistoryStore::new(dir.path().join("history.enc"))?;
+        let key = SecureKey::from_bytes(&[7; 32]).expect("key");
+        store.save(manager.history(), &key)?;
+        let loaded = store.load(&key)?;
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].notification.data.summary, "Bob");
+        Ok(())
+    }
+}

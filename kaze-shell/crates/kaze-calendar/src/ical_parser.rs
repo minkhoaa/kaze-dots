@@ -1,0 +1,697 @@
+use crate::{
+    calendar_reminders::{normalize_reminder_leads, MAX_LEAD_SECONDS},
+    event_link::resolve_event_link,
+    CalendarEvent, TimeWindow,
+};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ffi::{c_char, c_int, c_void, CStr, CString},
+    ptr::{self, NonNull},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
+
+static ICAL: Mutex<()> = Mutex::new(());
+type Handle = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IcalTime {
+    year: c_int,
+    month: c_int,
+    day: c_int,
+    hour: c_int,
+    minute: c_int,
+    second: c_int,
+    date: c_int,
+    daylight: c_int,
+    zone: *const c_void,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IcalDuration {
+    negative: c_int,
+    days: u32,
+    weeks: u32,
+    hours: u32,
+    minutes: u32,
+    seconds: u32,
+}
+#[repr(C)]
+struct IcalPeriod {
+    start: IcalTime,
+    end: IcalTime,
+    duration: IcalDuration,
+}
+#[repr(C)]
+struct DatePeriod {
+    time: IcalTime,
+    period: IcalPeriod,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Trigger {
+    time: IcalTime,
+    duration: IcalDuration,
+}
+
+extern "C" {
+    fn icalcomponent_new_from_string(text: *const c_char) -> Handle;
+    fn icalcomponent_free(component: Handle);
+    fn icalcomponent_count_errors(component: Handle) -> c_int;
+    fn icalcomponent_isa(component: Handle) -> c_int;
+    fn icalcomponent_string_to_kind(name: *const c_char) -> c_int;
+    fn icalcomponent_get_first_component(component: Handle, kind: c_int) -> Handle;
+    fn icalcomponent_get_next_component(component: Handle, kind: c_int) -> Handle;
+    fn icalproperty_string_to_kind(name: *const c_char) -> c_int;
+    fn icalcomponent_get_first_property(component: Handle, kind: c_int) -> Handle;
+    fn icalcomponent_get_next_property(component: Handle, kind: c_int) -> Handle;
+    fn icalproperty_get_property_name(property: Handle) -> *const c_char;
+    fn icalproperty_get_value_as_string(property: Handle) -> *const c_char;
+    fn icalcomponent_get_uid(component: Handle) -> *const c_char;
+    fn icalcomponent_get_summary(component: Handle) -> *const c_char;
+    fn icalcomponent_get_location(component: Handle) -> *const c_char;
+    fn icalcomponent_get_description(component: Handle) -> *const c_char;
+    fn icalcomponent_get_dtstart(component: Handle) -> IcalTime;
+    fn icalcomponent_get_dtend(component: Handle) -> IcalTime;
+    fn icalcomponent_get_recurrenceid(component: Handle) -> IcalTime;
+    fn icalproperty_get_rdate(property: Handle) -> DatePeriod;
+    fn icalproperty_get_trigger(property: Handle) -> Trigger;
+    fn kaze_ical_bad_trigger(trigger: Trigger) -> c_int;
+    fn icalparameter_string_to_kind(name: *const c_char) -> c_int;
+    fn icalproperty_get_first_parameter(property: Handle, kind: c_int) -> Handle;
+    fn icalparameter_as_ical_string(parameter: Handle) -> *const c_char;
+    fn kaze_ical_excluded(
+        component: Handle,
+        start: *mut IcalTime,
+        occurrence: *mut IcalTime,
+    ) -> c_int;
+    fn icaltime_as_timet_with_zone(time: IcalTime, zone: *const c_void) -> i64;
+    fn icaltime_from_timet_with_zone(time: i64, is_date: c_int, zone: *const c_void) -> IcalTime;
+    fn icaltimezone_get_utc_timezone() -> *const c_void;
+    fn icaltimezone_get_builtin_timezone(name: *const c_char) -> *const c_void;
+    fn icaltimezone_get_builtin_timezone_from_tzid(name: *const c_char) -> *const c_void;
+    fn icalcomponent_get_timezone(component: Handle, name: *const c_char) -> *const c_void;
+    fn icalrecur_iterator_next(iter: Handle) -> IcalTime;
+    fn icalrecur_iterator_free(iter: Handle);
+    fn kaze_ical_recur(property: Handle, start: IcalTime, lower: IcalTime) -> Handle;
+    fn kaze_ical_local(
+        year: c_int,
+        month: c_int,
+        day: c_int,
+        hour: c_int,
+        minute: c_int,
+        second: c_int,
+    ) -> i64;
+    fn kaze_ical_local_bound(when: i64) -> IcalTime;
+}
+
+struct Component(NonNull<c_void>);
+impl Drop for Component {
+    fn drop(&mut self) {
+        unsafe { icalcomponent_free(self.0.as_ptr()) };
+    }
+}
+struct Recurrence(NonNull<c_void>);
+impl Drop for Recurrence {
+    fn drop(&mut self) {
+        unsafe { icalrecur_iterator_free(self.0.as_ptr()) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ParseError {
+    #[error("invalid iCalendar document")]
+    InvalidCalendar,
+    #[error("calendar parse cancelled")]
+    Cancelled,
+    #[error("recurrence work budget exceeded")]
+    WorkBudgetExceeded,
+}
+
+pub struct ParseControl<'a> {
+    pub cancelled: Option<&'a AtomicBool>,
+    pub remaining_work: usize,
+}
+impl Default for ParseControl<'_> {
+    fn default() -> Self {
+        Self {
+            cancelled: None,
+            remaining_work: 250_000,
+        }
+    }
+}
+impl ParseControl<'_> {
+    pub fn check(&self) -> Result<(), ParseError> {
+        if self
+            .cancelled
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            Err(ParseError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+    fn consume(&mut self) -> Result<(), ParseError> {
+        self.check()?;
+        self.remaining_work = self
+            .remaining_work
+            .checked_sub(1)
+            .ok_or(ParseError::WorkBudgetExceeded)?;
+        Ok(())
+    }
+}
+
+fn owned(text: *const c_char) -> String {
+    if text.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn properties(component: Handle, name: &CStr) -> Vec<Handle> {
+    unsafe {
+        let kind = icalproperty_string_to_kind(name.as_ptr());
+        let mut current = icalcomponent_get_first_property(component, kind);
+        let mut result = Vec::new();
+        while !current.is_null() {
+            result.push(current);
+            current = icalcomponent_get_next_property(component, kind);
+        }
+        result
+    }
+}
+
+fn children(component: Handle, name: &CStr) -> Vec<Handle> {
+    unsafe {
+        let kind = icalcomponent_string_to_kind(name.as_ptr());
+        let mut current = icalcomponent_get_first_component(component, kind);
+        let mut result = Vec::new();
+        while !current.is_null() {
+            result.push(current);
+            current = icalcomponent_get_next_component(component, kind);
+        }
+        result
+    }
+}
+
+fn value(component: Handle, name: &CStr) -> String {
+    properties(component, name)
+        .first()
+        .map(|&p| owned(unsafe { icalproperty_get_value_as_string(p) }))
+        .unwrap_or_default()
+}
+
+fn parameter(property: Handle, name: &CStr) -> String {
+    unsafe {
+        let p =
+            icalproperty_get_first_parameter(property, icalparameter_string_to_kind(name.as_ptr()));
+        if p.is_null() {
+            String::new()
+        } else {
+            owned(icalparameter_as_ical_string(p))
+                .split_once('=')
+                .map(|(_, value)| value.trim_matches('"').to_owned())
+                .unwrap_or_default()
+        }
+    }
+}
+
+fn resolve_zone(mut time: IcalTime, component: Handle, property: Handle) -> IcalTime {
+    if !time.zone.is_null() || time.date != 0 {
+        return time;
+    }
+    if let Ok(id) = CString::new(parameter(property, c"TZID")) {
+        if id.as_bytes().is_empty() {
+            return time;
+        }
+        unsafe {
+            let mut zone = icalcomponent_get_timezone(component, id.as_ptr());
+            if zone.is_null() {
+                zone = icaltimezone_get_builtin_timezone(id.as_ptr());
+            }
+            if zone.is_null() {
+                zone = icaltimezone_get_builtin_timezone_from_tzid(id.as_ptr());
+            }
+            time.zone = zone;
+        }
+    }
+    time
+}
+
+fn date_valid(year: i32, month: i32, day: i32) -> bool {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    (1..=9999).contains(&year) && (1..=max).contains(&day)
+}
+
+impl IcalTime {
+    fn valid(self) -> bool {
+        date_valid(self.year, self.month, self.day)
+            && (0..=23).contains(&self.hour)
+            && (0..=59).contains(&self.minute)
+            && (0..=60).contains(&self.second)
+    }
+    fn local(self) -> bool {
+        self.date != 0 || self.zone.is_null()
+    }
+    fn unix(self) -> Option<i64> {
+        if !self.valid() {
+            return None;
+        }
+        Some(unsafe {
+            if self.local() {
+                kaze_ical_local(
+                    self.year,
+                    self.month,
+                    self.day,
+                    self.hour,
+                    self.minute,
+                    self.second,
+                )
+            } else {
+                icaltime_as_timet_with_zone(self, self.zone)
+            }
+        })
+    }
+    fn wall_unix(self) -> i64 {
+        unsafe {
+            icaltime_as_timet_with_zone(
+                self,
+                if self.zone.is_null() || self.date != 0 {
+                    icaltimezone_get_utc_timezone()
+                } else {
+                    self.zone
+                },
+            )
+        }
+    }
+}
+
+impl IcalDuration {
+    fn seconds(self) -> i64 {
+        let seconds = i64::from(self.seconds)
+            + 60 * i64::from(self.minutes)
+            + 3600 * i64::from(self.hours)
+            + 86400 * (i64::from(self.days) + 7 * i64::from(self.weeks));
+        if self.negative != 0 {
+            -seconds
+        } else {
+            seconds
+        }
+    }
+}
+
+pub(crate) fn parse_iso(input: &str, zone: Option<&str>) -> Option<(i64, bool)> {
+    let bytes = input.as_bytes();
+    let num = |start, end| -> Option<i32> {
+        let raw: &[u8] = bytes.get(start..end)?;
+        raw.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| std::str::from_utf8(raw).ok()?.parse().ok())
+            .flatten()
+    };
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    let mut time = IcalTime {
+        year: num(0, 4)?,
+        month: num(5, 7)?,
+        day: num(8, 10)?,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        date: i32::from(bytes.len() == 10),
+        daylight: 0,
+        zone: ptr::null(),
+    };
+    if time.date != 0 {
+        return time.unix().map(|t| (t, true));
+    }
+    if bytes.get(10) != Some(&b'T') || bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    time.hour = num(11, 13)?;
+    time.minute = num(14, 16)?;
+    time.second = num(17, 19)?;
+    if !time.valid() {
+        return None;
+    }
+    let mut at = 19;
+    if bytes.get(at) == Some(&b'.') {
+        at += 1;
+        let begin = at;
+        while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if begin == at {
+            return None;
+        }
+    }
+    let _guard = ICAL.lock().ok()?;
+    let offset = match bytes.get(at) {
+        None => {
+            if let Some(zone) = zone.and_then(|s| CString::new(s).ok()) {
+                time.zone = unsafe { icaltimezone_get_builtin_timezone(zone.as_ptr()) };
+            }
+            return time.unix().map(|t| (t, false));
+        }
+        Some(b'Z') if bytes.len() == at + 1 => 0,
+        Some(sign @ (b'+' | b'-')) if bytes.len() == at + 6 && bytes.get(at + 3) == Some(&b':') => {
+            let h = num(at + 1, at + 3)?;
+            let m = num(at + 4, at + 6)?;
+            if h > 23 || m > 59 {
+                return None;
+            }
+            i64::from(h * 3600 + m * 60) * if *sign == b'-' { -1 } else { 1 }
+        }
+        _ => return None,
+    };
+    Some((time.wall_unix() - offset, false))
+}
+
+fn alarms(component: Handle, event: &CalendarEvent, recurring: bool) -> Option<Vec<i32>> {
+    let mut leads = Vec::new();
+    for alarm in children(component, c"VALARM") {
+        if !matches!(value(alarm, c"ACTION").as_str(), "" | "DISPLAY" | "AUDIO") {
+            continue;
+        }
+        let Some(&property) = properties(alarm, c"TRIGGER").first() else {
+            continue;
+        };
+        let trigger = unsafe { icalproperty_get_trigger(property) };
+        if unsafe { kaze_ical_bad_trigger(trigger) } != 0 {
+            continue;
+        }
+        let lead = if let Some(absolute) = trigger.time.unix() {
+            if recurring {
+                continue;
+            }
+            event.start.saturating_sub(absolute)
+        } else {
+            let anchor = if parameter(property, c"RELATED").eq_ignore_ascii_case("END") {
+                (event.end - event.start).max(0)
+            } else {
+                0
+            };
+            -trigger.duration.seconds() - anchor
+        };
+        if (0..=i64::from(MAX_LEAD_SECONDS)).contains(&lead) {
+            leads.push(lead as i32);
+        }
+    }
+    normalize_reminder_leads(&mut leads);
+    (!leads.is_empty()).then_some(leads)
+}
+
+pub(crate) fn normalize_color(color: &str) -> String {
+    let color = color.trim().to_ascii_lowercase();
+    if let Some(hex) = color
+        .strip_prefix('#')
+        .filter(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        match hex.len() {
+            6 | 8 => return format!("#{}", &hex[..6]),
+            3 | 4 => {
+                return format!(
+                    "#{}",
+                    hex.chars().take(3).flat_map(|c| [c, c]).collect::<String>()
+                )
+            }
+            _ => {}
+        }
+    }
+    match color.as_str() {
+        "black" => "#000000",
+        "white" => "#ffffff",
+        "red" => "#ff0000",
+        "green" => "#008000",
+        "blue" => "#0000ff",
+        "lime" => "#00ff00",
+        "orange" => "#ffa500",
+        "yellow" => "#ffff00",
+        "purple" => "#800080",
+        "cyan" | "aqua" => "#00ffff",
+        "grey" | "gray" => "#808080",
+        "magenta" | "fuchsia" => "#ff00ff",
+        "rebeccapurple" => "#663399",
+        _ => "",
+    }
+    .into()
+}
+
+fn collect_events(root: Handle, out: &mut Vec<Handle>) {
+    unsafe {
+        if icalcomponent_isa(root) == icalcomponent_string_to_kind(c"VEVENT".as_ptr()) {
+            out.push(root);
+            return;
+        }
+    }
+    for child in children(root, c"ANY") {
+        collect_events(child, out);
+    }
+}
+
+struct Occurrences<'a> {
+    component: Handle,
+    start: IcalTime,
+    duration: i64,
+    window: TimeWindow,
+    overrides: Option<&'a HashSet<i64>>,
+    instances: BTreeMap<i64, i64>,
+}
+
+impl Occurrences<'_> {
+    fn add(
+        &mut self,
+        mut time: IcalTime,
+        explicit_end: Option<IcalTime>,
+        explicit_duration: Option<i64>,
+    ) {
+        let Some(start) = time.unix() else {
+            return;
+        };
+        if start < self.window.start
+            || start > self.window.end
+            || self.overrides.is_some_and(|ids| ids.contains(&start))
+        {
+            return;
+        }
+        let mut original = self.start;
+        if unsafe { kaze_ical_excluded(self.component, &mut original, &mut time) } != 0 {
+            return;
+        }
+        let duration = explicit_duration.unwrap_or(self.duration);
+        let end = explicit_end.and_then(IcalTime::unix).unwrap_or_else(|| {
+            if time.local() {
+                let when = time.wall_unix().saturating_add(duration);
+                let mut wall = unsafe {
+                    icaltime_from_timet_with_zone(when, time.date, icaltimezone_get_utc_timezone())
+                };
+                wall.zone = ptr::null();
+                wall.unix().unwrap_or(start)
+            } else {
+                start.saturating_add(duration)
+            }
+        });
+        if explicit_end.is_some() || explicit_duration.is_some() {
+            self.instances.insert(start, end);
+        } else {
+            self.instances.entry(start).or_insert(end);
+        }
+    }
+}
+
+pub fn parse_ical_events(
+    text: &str,
+    window: TimeWindow,
+    control: &mut ParseControl<'_>,
+) -> Result<Vec<CalendarEvent>, ParseError> {
+    control.check()?;
+    if text.len() > 16 * 1024 * 1024 || window.start > window.end {
+        return Err(ParseError::InvalidCalendar);
+    }
+    let _guard = ICAL.lock().map_err(|_| ParseError::InvalidCalendar)?;
+    let text = CString::new(text).map_err(|_| ParseError::InvalidCalendar)?;
+    let root = Component(
+        NonNull::new(unsafe { icalcomponent_new_from_string(text.as_ptr()) })
+            .ok_or(ParseError::InvalidCalendar)?,
+    );
+    let root = root.0.as_ptr();
+    let mut components = Vec::new();
+    collect_events(root, &mut components);
+    let mut overrides: HashMap<String, HashSet<i64>> = HashMap::new();
+    for &component in &components {
+        control.check()?;
+        if let Some(&prop) = properties(component, c"RECURRENCE-ID").first() {
+            let id = resolve_zone(
+                unsafe { icalcomponent_get_recurrenceid(component) },
+                component,
+                prop,
+            );
+            if (unsafe { icalcomponent_get_dtstart(component) }.valid()
+                || value(component, c"STATUS") == "CANCELLED")
+                && id.valid()
+            {
+                if let Some(unix) = id.unix() {
+                    overrides
+                        .entry(owned(unsafe { icalcomponent_get_uid(component) }))
+                        .or_default()
+                        .insert(unix);
+                }
+            }
+        }
+    }
+    let mut events = Vec::new();
+    for component in components {
+        control.consume()?;
+        if value(component, c"STATUS") == "CANCELLED" {
+            continue;
+        }
+        let Some(&property) = properties(component, c"DTSTART").first() else {
+            continue;
+        };
+        let start = resolve_zone(
+            unsafe { icalcomponent_get_dtstart(component) },
+            component,
+            property,
+        );
+        let Some(unix_start) = start.unix() else {
+            continue;
+        };
+        let mut end = unsafe { icalcomponent_get_dtend(component) };
+        if let Some(&end_prop) = properties(component, c"DTEND").first() {
+            end = resolve_zone(end, component, end_prop);
+        }
+        if end.zone.is_null() && !start.local() {
+            end.zone = start.zone;
+        }
+        let unix_end = end.unix().unwrap_or(unix_start);
+        let rrules = properties(component, c"RRULE");
+        let rdates = properties(component, c"RDATE");
+        let recurring = !rrules.is_empty() || !rdates.is_empty();
+        let location = owned(unsafe { icalcomponent_get_location(component) });
+        let url = resolve_event_link(
+            &location,
+            &owned(unsafe { icalcomponent_get_description(component) }),
+            &value(component, c"URL"),
+        );
+        let mut color = normalize_color(&value(component, c"COLOR"));
+        if color.is_empty() {
+            for prop in properties(component, c"X") {
+                if matches!(
+                    owned(unsafe { icalproperty_get_property_name(prop) })
+                        .to_ascii_uppercase()
+                        .as_str(),
+                    "X-APPLE-CALENDAR-COLOR" | "X-COLOR" | "X-OUTLOOK-COLOR"
+                ) {
+                    color =
+                        normalize_color(&owned(unsafe { icalproperty_get_value_as_string(prop) }));
+                    if !color.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut event = CalendarEvent {
+            id: owned(unsafe { icalcomponent_get_uid(component) }),
+            title: owned(unsafe { icalcomponent_get_summary(component) }),
+            location,
+            url,
+            start: unix_start,
+            end: unix_end,
+            all_day: start.date != 0,
+            color_hex: color,
+            ..Default::default()
+        };
+        event.reminder_lead_seconds = alarms(component, &event, recurring);
+        if !recurring || !properties(component, c"RECURRENCE-ID").is_empty() {
+            events.push(event);
+            continue;
+        }
+        let mut lower = unsafe {
+            if start.local() {
+                kaze_ical_local_bound(window.start)
+            } else {
+                icaltime_from_timet_with_zone(window.start, 0, start.zone)
+            }
+        };
+        lower.date = start.date;
+        if lower.date != 0 {
+            lower.hour = 0;
+            lower.minute = 0;
+            lower.second = 0;
+        }
+        let mut data = Occurrences {
+            component,
+            start,
+            duration: if end.valid() {
+                end.wall_unix() - start.wall_unix()
+            } else {
+                0
+            },
+            window,
+            overrides: overrides.get(&event.id),
+            instances: BTreeMap::new(),
+        };
+        if rrules.is_empty() {
+            data.add(start, None, None);
+        }
+        for prop in rrules {
+            let Some(iter) =
+                NonNull::new(unsafe { kaze_ical_recur(prop, start, lower) }).map(Recurrence)
+            else {
+                continue;
+            };
+            loop {
+                control.consume()?;
+                let occurrence = unsafe { icalrecur_iterator_next(iter.0.as_ptr()) };
+                let Some(when) = occurrence.unix() else {
+                    break;
+                };
+                if when > window.end {
+                    break;
+                }
+                data.add(occurrence, None, None);
+            }
+        }
+        for prop in rdates {
+            control.consume()?;
+            let rdate = unsafe { icalproperty_get_rdate(prop) };
+            if rdate.time.valid() {
+                data.add(resolve_zone(rdate.time, component, prop), None, None);
+            } else if rdate.period.start.valid() {
+                let time = resolve_zone(rdate.period.start, component, prop);
+                let end = rdate
+                    .period
+                    .end
+                    .valid()
+                    .then(|| resolve_zone(rdate.period.end, component, prop));
+                data.add(time, end, Some(rdate.period.duration.seconds()));
+            }
+        }
+        for (start, end) in data.instances {
+            events.push(CalendarEvent {
+                start,
+                end,
+                ..event.clone()
+            });
+        }
+    }
+    if events.is_empty() && unsafe { icalcomponent_count_errors(root) } > 0 {
+        return Err(ParseError::InvalidCalendar);
+    }
+    Ok(events)
+}

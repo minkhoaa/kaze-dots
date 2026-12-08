@@ -4,11 +4,9 @@ local cfg = ctx.cfg
 
 local vis = hypr_user.visual_config(cfg)
 
--- Fallback neutral colors before kaze-shell's built-in Hyprland template runs.
--- Once ~/.config/hypr/kaze-theme.lua exists, kaze_theme.apply_theme() overrides these live.
 hl.config({
     general = {
-        layout = "dwindle",
+        layout = vis.general.layout or "dwindle",
         allow_tearing = vis.general.allow_tearing,
         gaps_in = vis.general.gaps_in,
         gaps_out = vis.general.gaps_out,
@@ -42,7 +40,7 @@ hl.config({
 
     group = {
         groupbar = {
-            font_family = cfg.font or "CaskaydiaCove Nerd Font",
+            font_family = cfg.font or "JetBrainsMono Nerd Font",
             font_size = 11,
             height = 18,
             indicator_height = 2,
@@ -57,6 +55,7 @@ hl.config({
     input = {
         kb_layout = cfg.kb_layout or "us",
         accel_profile = cfg.accel_profile or "flat",
+        sensitivity = tonumber(cfg.sensitivity) or 0.5,
         numlock_by_default = false,
         repeat_delay = 240,
         repeat_rate = 35,
@@ -81,7 +80,11 @@ hl.config({
     },
 
     render = {
-        direct_scanout = 1,
+        direct_scanout = 2,
+    },
+
+    cursor = {
+        no_hardware_cursors = hypr_user.no_hardware_cursors(cfg),
     },
 
     xwayland = {
@@ -100,15 +103,24 @@ if cfg.workspace_swipe ~= false then
         direction = "horizontal",
         action = "workspace",
     })
+    hl.gesture({
+        fingers = 3,
+        direction = "vertical",
+        action = "workspace",
+    })
 end
 
 hl.curve("snappy", { type = "bezier", points = { { 0.08, 0.9 }, { 0.15, 1.0 } } })
 hl.curve("fastOut", { type = "bezier", points = { { 0.2, 0.0 }, { 0.0, 1.0 } } })
+hl.curve("expressiveFastSpatial", { type = "bezier", points = { { 0.42, 1.67 }, { 0.21, 0.90 } } })
+hl.curve("expressiveDefaultSpatial", { type = "bezier", points = { { 0.38, 1.21 }, { 0.22, 1.00 } } })
+hl.curve("emphasizedDecel", { type = "bezier", points = { { 0.05, 0.70 }, { 0.10, 1.00 } } })
+hl.curve("emphasizedAccel", { type = "bezier", points = { { 0.30, 0.00 }, { 0.80, 0.15 } } })
 
-hl.animation({ leaf = "windowsIn", enabled = true, speed = 2.5, bezier = "snappy", style = "popin 88%" })
-hl.animation({ leaf = "windowsOut", enabled = true, speed = 2.0, bezier = "fastOut", style = "popin 90%" })
-hl.animation({ leaf = "windowsMove", enabled = true, speed = 3.0, bezier = "snappy" })
-hl.animation({ leaf = "workspaces", enabled = true, speed = 2.5, bezier = "snappy", style = "slide" })
-hl.animation({ leaf = "fade", enabled = true, speed = 2.5, bezier = "fastOut" })
-hl.animation({ leaf = "border", enabled = true, speed = 3.0, bezier = "fastOut" })
-hl.animation({ leaf = "layers", enabled = true, speed = 2.0, bezier = "snappy", style = "fade" })
+hl.animation({ leaf = "windowsIn", enabled = true, speed = 4.2, bezier = "expressiveDefaultSpatial", style = "popin 84%" })
+hl.animation({ leaf = "windowsOut", enabled = true, speed = 2.6, bezier = "emphasizedAccel", style = "popin 90%" })
+hl.animation({ leaf = "windowsMove", enabled = true, speed = 4.0, bezier = "expressiveDefaultSpatial" })
+hl.animation({ leaf = "workspaces", enabled = true, speed = 4.2, bezier = "expressiveDefaultSpatial", style = "slide" })
+hl.animation({ leaf = "fade", enabled = true, speed = 3.2, bezier = "emphasizedDecel" })
+hl.animation({ leaf = "border", enabled = true, speed = 4.0, bezier = "emphasizedDecel" })
+hl.animation({ leaf = "layers", enabled = true, speed = 3.2, bezier = "expressiveDefaultSpatial", style = "fade" })
