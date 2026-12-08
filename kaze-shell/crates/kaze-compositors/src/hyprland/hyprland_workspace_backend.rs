@@ -458,6 +458,14 @@ impl Workspaces {
                         self.snapshot
                             .windows
                             .retain(|_, w| w.workspace_key != id.key);
+                        if self
+                            .snapshot
+                            .focused_window
+                            .as_ref()
+                            .is_some_and(|focused| !self.snapshot.windows.contains_key(focused))
+                        {
+                            self.snapshot.focused_window = None;
+                        }
                         Changes::OUTPUTS
                     }
                     "moveworkspacev2" => {

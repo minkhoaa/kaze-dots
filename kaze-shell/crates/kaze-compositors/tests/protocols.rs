@@ -539,3 +539,85 @@ fn workspace_alerts_and_subscriptions_have_independent_state() {
     list[0].active = true;
     assert_eq!(alerts.clear_active(&list), 1);
 }
+
+#[test]
+fn kwin_dbus_object_path_is_spec_compliant_and_matches_script() {
+    assert!(kwin::PATH.starts_with('/'));
+    assert!(!kwin::PATH.ends_with('/'));
+    assert!(kwin::PATH
+        .split('/')
+        .skip(1)
+        .all(|segment| !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')));
+    assert!(kwin::SCRIPT.contains(&format!("const path = '{}';", kwin::PATH)));
+}
+
+#[test]
+fn socket_pollerr_with_zero_so_error_returns_err_and_non_utf8_lines_survive() -> io::Result<()> {
+    let (_server, client) = UnixStream::pair()?;
+    let mut socket = kaze_compositors::unix_socket::Socket::from_stream(client)?;
+    assert!(socket.dispatch(libc::POLLERR).is_err());
+
+    let (mut server, client) = UnixStream::pair()?;
+    let mut stream = kaze_compositors::compositor_runtime::EventStream::from_stream(client, b"")?;
+    server.write_all(b"openwindow>>10,1,term,bad\xfftitle\r\nactivewindowv2>>10\n")?;
+    let batch = stream.dispatch_lines(READABLE)?;
+    assert_eq!(batch.messages.len(), 2);
+    assert!(batch.messages[0].starts_with("openwindow>>10,1,term,bad"));
+    assert_eq!(batch.messages[1], "activewindowv2>>10");
+    Ok(())
+}
+
+#[test]
+fn hyprland_destroyworkspace_clears_stale_focused_window_and_platform_reconnect_reports_connection(
+) -> io::Result<()> {
+    use hypr::Query::*;
+    let mut state = hypr::State::default();
+    state.reply(
+        Workspaces,
+        br#"[{"id":1,"name":"1","monitor":"DP-1"},{"id":2,"name":"2","monitor":"DP-1"}]"#,
+    )?;
+    state.reply(
+        Clients,
+        br#"[{"address":"0x0010","workspace":{"id":2,"name":"2"},"class":"term","title":"t","focused":true}]"#,
+    )?;
+    assert_eq!(
+        state.workspaces.snapshot.focused_window.as_deref(),
+        Some("10")
+    );
+    let (changes, _) = state.handle_event(Event {
+        name: "destroyworkspacev2",
+        data: "2,2",
+    });
+    assert!(changes.contains(Changes::WINDOWS | Changes::WORKSPACES));
+    assert_eq!(state.workspaces.snapshot.focused_window, None);
+
+    use kaze_compositors::compositor_platform::{Endpoint, Platform};
+    use std::os::fd::AsRawFd;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("niri-reconnect.sock");
+    let listener = UnixListener::bind(&path)?;
+    let mut platform = Platform::new(CompositorKind::Niri);
+    platform.connect(Endpoint::Niri(path))?;
+    let (events, _) = listener.accept()?;
+    let (_query, _) = listener.accept()?;
+    drop(events);
+    let fds: Vec<_> = platform
+        .poll_sources()
+        .map(|(fd, events)| libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events,
+            revents: READABLE,
+        })
+        .collect();
+    let now = Instant::now();
+    assert!(platform.dispatch(&fds, now).contains(Changes::CONNECTION));
+    assert!(!platform.is_connected());
+    let deadline = platform.deadline().expect("reconnect deadline");
+    let reconnected = platform.dispatch(&[], deadline);
+    assert!(platform.is_connected());
+    assert!(reconnected.contains(Changes::CONNECTION));
+    Ok(())
+}

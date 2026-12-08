@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     os::fd::{AsFd, FromRawFd, OwnedFd},
     time::Instant,
 };
@@ -154,5 +154,6 @@ fn paste_keymap() -> io::Result<(std::fs::File, u32, u32, u32)> {
     let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
     file.write_all(text.as_bytes())?;
     file.write_all(&[0])?;
+    file.seek(SeekFrom::Start(0))?;
     Ok((file, size, ctrl, shift))
 }

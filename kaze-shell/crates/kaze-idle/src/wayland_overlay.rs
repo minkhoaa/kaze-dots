@@ -29,6 +29,9 @@ struct FrameData {
 }
 
 unsafe extern "C" fn frame_ready(data: *mut c_void) {
+    if data.is_null() {
+        return;
+    }
     let data = unsafe { &*data.cast::<FrameData>() };
     data.events.borrow_mut().insert(data.output);
 }

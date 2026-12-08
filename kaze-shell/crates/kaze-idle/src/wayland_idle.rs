@@ -40,6 +40,9 @@ impl Drop for Watch {
 }
 
 unsafe extern "C" fn event(data: *mut c_void, idle: bool) {
+    if data.is_null() {
+        return;
+    }
     let data = unsafe { &*data.cast::<WatchData>() };
     data.events.borrow_mut().push((data.notification, idle));
 }

@@ -116,6 +116,21 @@ pub struct ShellState {
     pub idle_events: Vec<(u64, bool)>,
 }
 
+impl Drop for ShellState {
+    fn drop(&mut self) {
+        for (_, (ctrl, _)) in self.gamma_controls.drain() {
+            if ctrl.is_alive() {
+                ctrl.destroy();
+            }
+        }
+        for (_, watch) in self.idle_watches.drain() {
+            if watch.is_alive() {
+                watch.destroy();
+            }
+        }
+    }
+}
+
 pub struct ShellWayland {
     pub state: ShellState,
     queue: EventQueue<ShellState>,
@@ -231,7 +246,9 @@ impl ShellWayland {
         self.state.gamma_target_kelvin = kelvin;
         let Some(kelvin) = kelvin else {
             for (_, (ctrl, _)) in self.state.gamma_controls.drain() {
-                ctrl.destroy();
+                if ctrl.is_alive() {
+                    ctrl.destroy();
+                }
             }
             if let Some(conn) = core.live_connection() {
                 let _ = conn.flush();
@@ -266,7 +283,7 @@ impl ShellWayland {
         }
         self.state.gamma_controls.retain(|id, (ctrl, _)| {
             let keep = live_ids.contains(id);
-            if !keep {
+            if !keep && ctrl.is_alive() {
                 ctrl.destroy();
             }
             keep
@@ -321,7 +338,9 @@ impl ShellWayland {
 
     pub fn disarm_idle_watch(&mut self, tag: u64) {
         if let Some(watch) = self.state.idle_watches.remove(&tag) {
-            watch.destroy();
+            if watch.is_alive() {
+                watch.destroy();
+            }
         }
     }
 

@@ -78,15 +78,19 @@ impl<B: InhibitBackend> IdleInhibitor<B> {
         Ok(self.set_enabled(next).then_some(next))
     }
 
-    fn clear(&mut self) {
-        self.logind = None;
+    fn clear_wayland(&mut self) {
         for (_, handle) in std::mem::take(&mut self.wayland) {
             self.backend.destroy_wayland(handle);
         }
     }
 
+    fn clear(&mut self) {
+        self.logind = None;
+        self.clear_wayland();
+    }
+
     pub fn outputs_changed(&mut self) {
-        self.clear();
+        self.clear_wayland();
         self.sync();
     }
 

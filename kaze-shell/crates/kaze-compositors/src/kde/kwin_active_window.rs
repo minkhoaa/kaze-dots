@@ -6,7 +6,7 @@ use crate::wire::single_line;
 use crate::workspace_backend::{WindowMinimizeState, WorkspaceWindow};
 
 pub const BUS: &str = "dev.kaze.KWinActiveWindow";
-pub const PATH: &str = "/dev/kaze-shell/KWinActiveWindow";
+pub const PATH: &str = "/dev/kaze_shell/KWinActiveWindow";
 pub const KWIN_BUS: &str = "org.kde.KWin";
 pub const SCRIPTING_PATH: &str = "/Scripting";
 pub const SCRIPTING_INTERFACE: &str = "org.kde.kwin.Scripting";
@@ -14,7 +14,7 @@ pub const SCRIPT_LABEL: &str = "kaze-active-window";
 
 pub const SCRIPT: &str = r#"
 const bus = 'dev.kaze.KWinActiveWindow';
-const path = '/dev/kaze-shell/KWinActiveWindow';
+const path = '/dev/kaze_shell/KWinActiveWindow';
 const clean = s => String(s || '').replace(/[\x1e\x1f]/g, ' ');
 const uuid = w => w.internalId === undefined ? '' : String(w.internalId);
 function track(w) {

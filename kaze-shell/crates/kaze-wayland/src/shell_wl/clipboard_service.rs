@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs::File,
     io::{self, Read, Write},
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
@@ -297,11 +297,56 @@ struct Outgoing {
     offset: usize,
 }
 
+const MAX_OFFERS: usize = 16;
+
+struct OfferQueue<T> {
+    items: VecDeque<(ObjectId, T)>,
+}
+
+impl<T> Default for OfferQueue<T> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> OfferQueue<T> {
+    fn insert(&mut self, id: ObjectId, value: T) {
+        if let Some(pos) = self.items.iter().position(|(existing, _)| *existing == id) {
+            self.items.remove(pos);
+        }
+        while self.items.len() >= MAX_OFFERS {
+            self.items.pop_front();
+        }
+        self.items.push_back((id, value));
+    }
+
+    fn get_mut(&mut self, id: &ObjectId) -> Option<&mut T> {
+        self.items
+            .iter_mut()
+            .find_map(|(existing, value)| (existing == id).then_some(value))
+    }
+
+    fn remove(&mut self, id: &ObjectId) -> Option<T> {
+        let pos = self.items.iter().position(|(existing, _)| existing == id)?;
+        self.items.remove(pos).map(|(_, value)| value)
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.items.shrink_to_fit();
+    }
+}
+
 pub struct ClipboardService {
     device: Option<Device>,
     seat: Option<WlSeat>,
     manager: Option<ObjectId>,
-    offers: HashMap<ObjectId, Offered>,
+    offers: OfferQueue<Offered>,
     source: Option<(Source, ClipboardEntry)>,
     read: Option<Incoming>,
     writes: Vec<Outgoing>,
@@ -327,7 +372,7 @@ impl Default for ClipboardService {
             device: None,
             seat: None,
             manager: None,
-            offers: HashMap::new(),
+            offers: OfferQueue::default(),
             source: None,
             read: None,
             writes: Vec::new(),
@@ -615,15 +660,17 @@ impl ClipboardService {
     }
 
     fn announce(&mut self, offer: Offer) {
-        if self.offers.len() < 16 {
-            self.offers.insert(
-                offer.id(),
-                Offered {
-                    offer,
-                    mimes: Vec::new(),
-                },
-            );
-        }
+        self.offers.insert(
+            offer.id(),
+            Offered {
+                offer,
+                mimes: Vec::new(),
+            },
+        );
+    }
+
+    fn drop_offer(&mut self, id: &ObjectId) -> bool {
+        self.offers.remove(id).is_some()
     }
 
     fn offer_mime(&mut self, offer: &ObjectId, mime: String) {
@@ -927,7 +974,16 @@ macro_rules! dispatch_data_control {
                     $device_mod::Event::DataOffer { id } if current => state.announce(Offer::$variant(id)),
                     $device_mod::Event::DataOffer { id } => id.destroy(),
                     $device_mod::Event::Selection { id } if current => state.select(id.map(|id| id.id())),
-                    $device_mod::Event::PrimarySelection { id: Some(id) } => { state.offers.remove(&id.id()); }
+                    $device_mod::Event::Selection { id: Some(id) } => {
+                        if !state.drop_offer(&id.id()) && id.is_alive() {
+                            id.destroy();
+                        }
+                    }
+                    $device_mod::Event::PrimarySelection { id: Some(id) } => {
+                        if !state.drop_offer(&id.id()) && id.is_alive() {
+                            id.destroy();
+                        }
+                    }
                     $device_mod::Event::Finished if current => state.cleanup(),
                     _ => {}
                 }
@@ -1045,5 +1101,48 @@ mod tests {
             "base64 serialization should stay compact, got {} bytes",
             serialized.len()
         );
+    }
+
+    #[test]
+    fn offer_queue_evicts_oldest_unclaimed_offer_instead_of_dropping_newest() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wayland_client::protocol::wl_registry::WlRegistry;
+        struct DummyState;
+        wayland_client::delegate_noop!(DummyState: ignore WlRegistry);
+        struct Tracked {
+            id: usize,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let (_a, b) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let conn = Connection::from_socket(b).expect("wayland conn");
+        let queue = conn.new_event_queue::<DummyState>();
+        let qh = queue.handle();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut offers: OfferQueue<Tracked> = OfferQueue::default();
+        let mut ids = Vec::new();
+        for idx in 0..(MAX_OFFERS + 4) {
+            let proxy = conn.display().get_registry(&qh, ());
+            let oid = proxy.id();
+            ids.push(oid.clone());
+            offers.insert(
+                oid,
+                Tracked {
+                    id: idx,
+                    drops: Arc::clone(&drops),
+                },
+            );
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 4);
+        assert!(offers.remove(&ids[0]).is_none());
+        assert!(offers.remove(&ids[3]).is_none());
+        let newest = offers
+            .remove(&ids[MAX_OFFERS + 3])
+            .expect("newest retained");
+        assert_eq!(newest.id, MAX_OFFERS + 3);
     }
 }

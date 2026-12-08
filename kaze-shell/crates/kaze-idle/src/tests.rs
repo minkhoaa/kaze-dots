@@ -338,3 +338,91 @@ fn wayland_adapter_handles_missing_globals_without_connection() {
     notifier.clear_globals();
     assert!(notifier.take_events().is_empty());
 }
+
+#[test]
+fn outputs_changed_preserves_logind_inhibitor_and_refreshes_wayland_anchors() -> std::io::Result<()>
+{
+    let now = Instant::now();
+    let mut session = session();
+    session.inhibitor_mut().logind_available = true;
+    session.inhibitor_mut().logind = Some(tempfile::tempfile()?.into());
+    assert!(matches!(
+        session.caffeine(Caffeine::Enable, now),
+        Ok(Some(true))
+    ));
+    assert!(session.inhibited());
+    assert!(session.inhibitor_mut().created.is_empty());
+
+    session.outputs_changed(now);
+    assert!(session.inhibited());
+    assert!(session.inhibitor_mut().created.is_empty());
+
+    session.inhibitor_mut().logind_available = false;
+    session.inhibitor_mut().anchors.insert(7);
+    session.sync_inhibitor(now);
+    assert!(session.inhibited());
+    assert_eq!(session.inhibitor_mut().created, [7]);
+
+    session.inhibitor_mut().anchors.clear();
+    session.inhibitor_mut().anchors.insert(9);
+    session.outputs_changed(now);
+    assert!(session.inhibited());
+    assert_eq!(session.inhibitor_mut().destroyed, [7]);
+    assert_eq!(session.inhibitor_mut().created, [7, 9]);
+    Ok(())
+}
+
+#[test]
+fn native_c_shim_handles_null_pointers_safely() {
+    use libc::{c_char, c_void};
+    unsafe extern "C" fn dummy_idle(_: *mut c_void, _: bool) {}
+    unsafe extern "C" fn dummy_ready(_: *mut c_void) {}
+    unsafe extern "C" {
+        fn nt_idle_arm(
+            notifier: *mut c_void,
+            seat: *mut c_void,
+            timeout: u32,
+            input_only: bool,
+            event: unsafe extern "C" fn(*mut c_void, bool),
+            user: *mut c_void,
+        ) -> *mut c_void;
+        fn nt_idle_disarm(watch: *mut c_void);
+        fn nt_idle_inhibit(manager: *mut c_void, surface: *mut c_void) -> *mut c_void;
+        fn nt_idle_uninhibit(inhibitor: *mut c_void);
+        fn nt_fade_new(
+            compositor: *mut c_void,
+            shm: *mut c_void,
+            layer_shell: *mut c_void,
+            viewporter: *mut c_void,
+            output: *mut c_void,
+            name: *const c_char,
+            ready: unsafe extern "C" fn(*mut c_void),
+            user: *mut c_void,
+        ) -> *mut c_void;
+        fn nt_fade_paint(surface: *mut c_void, alpha: u8);
+        fn nt_fade_request_frame(surface: *mut c_void);
+        fn nt_fade_free(surface: *mut c_void);
+    }
+
+    let null = std::ptr::null_mut();
+    unsafe {
+        assert!(nt_idle_arm(null, null, 1000, false, dummy_idle, null).is_null());
+        nt_idle_disarm(null);
+        assert!(nt_idle_inhibit(null, null).is_null());
+        nt_idle_uninhibit(null);
+        assert!(nt_fade_new(
+            null,
+            null,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+            dummy_ready,
+            null
+        )
+        .is_null());
+        nt_fade_paint(null, 128);
+        nt_fade_request_frame(null);
+        nt_fade_free(null);
+    }
+}

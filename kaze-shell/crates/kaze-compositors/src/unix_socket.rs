@@ -35,15 +35,21 @@ pub fn connect(path: &Path) -> io::Result<UnixStream> {
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let len = (offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-    let rc = unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            (&address as *const libc::sockaddr_un).cast(),
-            len,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
+    loop {
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&address as *const libc::sockaddr_un).cast(),
+                len,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
     Ok(fd.into())
 }
@@ -141,6 +147,7 @@ impl Socket {
         }
         if ready & libc::POLLERR != 0 {
             socket_error(self.as_fd())?;
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
         if ready & WRITABLE != 0 {
             while self.offset < self.pending_write.len() {
