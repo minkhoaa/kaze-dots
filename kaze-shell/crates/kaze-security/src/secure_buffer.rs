@@ -84,7 +84,14 @@ impl SecureBuffer {
 
     pub fn from_string(mut secret: String) -> Self {
         let buffer = Self::from_bytes(secret.as_bytes());
-        secret.zeroize();
+        let vec = unsafe { secret.as_mut_vec() };
+        vec.clear();
+        for slot in vec.spare_capacity_mut() {
+            unsafe {
+                std::ptr::write_volatile(slot.as_mut_ptr(), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         buffer
     }
 
@@ -238,7 +245,10 @@ mod tests {
 
     #[test]
     fn secure_buffer_from_string_copies_and_redacts() {
-        let buf = SecureBuffer::from_string("s3cr3t!".to_owned());
+        let mut raw = String::with_capacity(32);
+        raw.push_str("s3cr3t!-trailing-bytes");
+        raw.truncate(7);
+        let buf = SecureBuffer::from_string(raw);
         assert_eq!(buf.bytes(), b"s3cr3t!");
         let debug = format!("{buf:?}");
         assert!(debug.contains("REDACTED"));

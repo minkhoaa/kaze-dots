@@ -1,3 +1,4 @@
+use crate::SecretString;
 use std::fmt;
 
 #[derive(PartialEq, Eq)]
@@ -22,34 +23,13 @@ impl fmt::Debug for GreeterAction {
     }
 }
 
-fn zeroize_spare_capacity(text: &mut String) {
-    let vec = unsafe { text.as_mut_vec() };
-    for slot in vec.spare_capacity_mut() {
-        unsafe {
-            std::ptr::write_volatile(slot.as_mut_ptr(), 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-fn zeroize_string_capacity(text: &mut String) {
-    let vec = unsafe { text.as_mut_vec() };
-    vec.clear();
-    for slot in vec.spare_capacity_mut() {
-        unsafe {
-            std::ptr::write_volatile(slot.as_mut_ptr(), 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 #[derive(Default)]
 pub struct GreeterView {
     pub users: Vec<String>,
     pub sessions: Vec<String>,
     user: usize,
     session: usize,
-    password: String,
+    password: SecretString,
 }
 
 impl GreeterView {
@@ -70,19 +50,16 @@ impl GreeterView {
         }
     }
     pub fn set_password(&mut self, value: &str) {
-        zeroize_string_capacity(&mut self.password);
-        self.password.push_str(value);
+        self.password.set(value);
     }
     pub fn push_password_str(&mut self, value: &str) {
         self.password.push_str(value);
     }
     pub fn pop_password_char(&mut self) {
-        if self.password.pop().is_some() {
-            zeroize_spare_capacity(&mut self.password);
-        }
+        self.password.pop();
     }
     pub fn password_len(&self) -> usize {
-        self.password.chars().count()
+        self.password.chars_count()
     }
     pub fn current_user(&self) -> &str {
         self.users.get(self.user).map_or("", String::as_str)
@@ -106,13 +83,12 @@ impl GreeterView {
         }
     }
     pub fn password_mask(&self) -> String {
-        "*".repeat(self.password.chars().count())
+        "*".repeat(self.password.chars_count())
     }
     pub fn submit(&mut self) -> Option<GreeterAction> {
         let user = self.users.get(self.user)?.clone();
         let session = self.sessions.get(self.session)?.clone();
-        zeroize_spare_capacity(&mut self.password);
-        let password = std::mem::take(&mut self.password);
+        let password = self.password.take();
         Some(GreeterAction::Login {
             user,
             session,
@@ -120,13 +96,7 @@ impl GreeterView {
         })
     }
     pub fn clear(&mut self) {
-        zeroize_string_capacity(&mut self.password);
-    }
-}
-
-impl Drop for GreeterView {
-    fn drop(&mut self) {
-        zeroize_string_capacity(&mut self.password);
+        self.password.clear();
     }
 }
 
@@ -136,17 +106,14 @@ mod tests {
 
     #[test]
     fn greeter_redacts_action_debug_and_zeroizes_password_capacity() {
-        let mut view = GreeterView::default();
-        view.users = vec!["alice".to_owned()];
-        view.sessions = vec!["Hyprland".to_owned()];
+        let mut view = GreeterView {
+            users: vec!["alice".to_owned()],
+            sessions: vec!["Hyprland".to_owned()],
+            ..GreeterView::default()
+        };
         view.set_password("hunter2-secret!");
         view.pop_password_char();
-        {
-            let vec = unsafe { view.password.as_mut_vec() };
-            for slot in vec.spare_capacity_mut() {
-                assert_eq!(unsafe { slot.assume_init_read() }, 0);
-            }
-        }
+        view.password.assert_spare_capacity_zeroed();
 
         let action = view.submit().expect("login action");
         let debug = format!("{action:?}");
@@ -155,13 +122,13 @@ mod tests {
         assert_eq!(view.password_len(), 0);
 
         view.set_password("second-passphrase");
+        for _ in 0..24 {
+            view.push_password_str("xyz");
+        }
         let cap = view.password.capacity();
-        assert!(cap >= "second-passphrase".len());
+        assert!(cap >= "second-passphrase".len() + 72);
         view.clear();
         assert_eq!(view.password.capacity(), cap);
-        let vec = unsafe { view.password.as_mut_vec() };
-        for slot in vec.spare_capacity_mut() {
-            assert_eq!(unsafe { slot.assume_init_read() }, 0);
-        }
+        view.password.assert_spare_capacity_zeroed();
     }
 }

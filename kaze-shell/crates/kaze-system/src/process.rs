@@ -368,6 +368,12 @@ fn nonblocking(fd: RawFd, enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum DrainBudget {
+    Reads(usize),
+    FinalBytes(usize),
+}
+
 #[derive(Default)]
 struct Capture {
     bytes: Vec<u8>,
@@ -379,13 +385,22 @@ impl Capture {
         &mut self,
         fd: &mut Option<impl Read>,
         limit: usize,
-        max_reads: usize,
+        budget: DrainBudget,
         mut on_output: impl FnMut(&[u8]),
     ) -> io::Result<()> {
         let Some(input) = fd else { return Ok(()) };
         let mut buffer = [0; 8192];
         let mut reads = 0usize;
-        while reads < max_reads {
+        let mut drained_bytes = 0usize;
+        loop {
+            match budget {
+                DrainBudget::Reads(max_reads) if reads >= max_reads => break,
+                DrainBudget::FinalBytes(max_bytes) if drained_bytes >= max_bytes => {
+                    self.truncated = true;
+                    break;
+                }
+                _ => {}
+            }
             match input.read(&mut buffer) {
                 Ok(0) => {
                     *fd = None;
@@ -393,6 +408,7 @@ impl Capture {
                 }
                 Ok(n) => {
                     reads += 1;
+                    drained_bytes = drained_bytes.saturating_add(n);
                     on_output(&buffer[..n]);
                     let keep = n.min(limit.saturating_sub(self.bytes.len()));
                     self.bytes.extend_from_slice(&buffer[..keep]);
@@ -562,25 +578,34 @@ pub fn run_streaming<S: AsRef<OsStr>>(
                 stdin_write = None;
             }
         }
-        out.drain(&mut out_read, options.max_output_bytes, 32, |bytes| {
-            on_output(OutputStream::Stdout, bytes)
-        })?;
-        err.drain(&mut err_read, options.max_output_bytes, 32, |bytes| {
-            on_output(OutputStream::Stderr, bytes)
-        })?;
+        out.drain(
+            &mut out_read,
+            options.max_output_bytes,
+            DrainBudget::Reads(32),
+            |bytes| on_output(OutputStream::Stdout, bytes),
+        )?;
+        err.drain(
+            &mut err_read,
+            options.max_output_bytes,
+            DrainBudget::Reads(32),
+            |bytes| on_output(OutputStream::Stderr, bytes),
+        )?;
     };
     drop(stdin_write);
-    let final_reads = options.max_output_bytes.div_ceil(8192).max(4096);
+    let final_bytes = options
+        .max_output_bytes
+        .saturating_add(1024 * 1024)
+        .max(32 * 1024 * 1024);
     out.drain(
         &mut out_read,
         options.max_output_bytes,
-        final_reads,
+        DrainBudget::FinalBytes(final_bytes),
         |bytes| on_output(OutputStream::Stdout, bytes),
     )?;
     err.drain(
         &mut err_read,
         options.max_output_bytes,
-        final_reads,
+        DrainBudget::FinalBytes(final_bytes),
         |bytes| on_output(OutputStream::Stderr, bytes),
     )?;
     out.trim();
@@ -1028,18 +1053,64 @@ mod tests {
 
     #[test]
     fn final_drain_captures_more_than_256k_without_silent_loss() {
+        struct ChunkedReader {
+            data: Vec<u8>,
+            offset: usize,
+            chunk: usize,
+        }
+        impl Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.offset >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = (self.data.len() - self.offset)
+                    .min(self.chunk)
+                    .min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.offset..self.offset + n]);
+                self.offset += n;
+                Ok(n)
+            }
+        }
+
         let payload = vec![b'x'; 320 * 1024];
-        let mut cursor = Some(io::Cursor::new(payload.clone()));
+        let mut reader = Some(ChunkedReader {
+            data: payload.clone(),
+            offset: 0,
+            chunk: 64,
+        });
         let mut capture = Capture::default();
         let mut streamed = 0usize;
         capture
-            .drain(&mut cursor, 512 * 1024, 4096, |chunk| {
-                streamed += chunk.len()
-            })
-            .expect("drain full cursor");
-        assert!(cursor.is_none());
+            .drain(
+                &mut reader,
+                512 * 1024,
+                DrainBudget::FinalBytes(32 * 1024 * 1024),
+                |chunk| streamed += chunk.len(),
+            )
+            .expect("drain full small-chunk stream");
+        assert!(reader.is_none());
         assert!(!capture.truncated);
         assert_eq!(streamed, payload.len());
         assert_eq!(capture.bytes.len(), payload.len());
+
+        struct InfiniteReader;
+        impl Read for InfiniteReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(b'a');
+                Ok(buf.len())
+            }
+        }
+        let mut infinite = Some(InfiniteReader);
+        let mut bounded = Capture::default();
+        bounded
+            .drain(
+                &mut infinite,
+                64 * 1024,
+                DrainBudget::FinalBytes(128 * 1024),
+                |_| {},
+            )
+            .expect("bounded drain");
+        assert!(bounded.truncated);
+        assert_eq!(bounded.bytes.len(), 64 * 1024);
     }
 }

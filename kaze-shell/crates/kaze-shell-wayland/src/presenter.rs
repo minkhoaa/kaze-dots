@@ -2654,11 +2654,18 @@ fn teardown_surface_tree(state: &mut WaylandState, id: &str) {
 
 fn teardown_live_surface(state: &mut WaylandState, id: &str, surface: LiveSurface) {
     state.surface_ids_by_object.remove(&surface.surface.id());
+    state.pending_redraws.retain(|pending| pending != id);
     if state.pointer_focus.as_deref() == Some(id) {
         state.pointer_focus = None;
+        state.cursor_shape = None;
+        state.pending_scroll = PendingScroll::default();
     }
     if state.keyboard_focus.as_deref() == Some(id) {
         state.keyboard_focus = None;
+        state.compose_preedit_active = false;
+        if let Some(compose) = &mut state.compose_state {
+            compose.reset();
+        }
     }
     if state.ime_surface.as_deref() == Some(id) {
         state.ime_surface = None;
@@ -3651,16 +3658,44 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         out.proxy.release();
                     }
                 }
-                for live in state.surfaces.values_mut() {
+                let mut redraw_ids = Vec::new();
+                let mut need_wp_redraw = false;
+                for (sid, live) in &mut state.surfaces {
                     live.entered_outputs.retain(|&oid| oid != id);
                     if live.output_id == Some(id) {
                         live.output_id = live.entered_outputs.last().copied();
+                        if let Some(fallback_oid) = live.output_id {
+                            let fallback_scale = state
+                                .outputs
+                                .get(&fallback_oid)
+                                .map(|o| o.info.scale.max(1))
+                                .unwrap_or(1);
+                            if live.fractional_scale_120.is_none() && live.scale != fallback_scale {
+                                live.scale = fallback_scale;
+                                live.surface.set_buffer_scale(fallback_scale);
+                                if live.configured {
+                                    if live.scene.is_some() {
+                                        redraw_ids.push(sid.clone());
+                                    } else if is_wallpaper_surface_id(sid) {
+                                        need_wp_redraw = true;
+                                    }
+                                }
+                            }
+                        }
                     }
+                }
+                if need_wp_redraw {
+                    state.wallpaper_redraw_needed = true;
+                }
+                for sid in redraw_ids {
+                    state.queue_redraw(&sid);
                 }
                 state.outputs_changed = true;
             }
+            let mut lock_redraws = Vec::new();
             if let Some(lock) = &mut state.lock_state {
                 if let Some(surface) = lock.surfaces.remove(&name) {
+                    state.pending_lock_redraws.retain(|&g| g != name);
                     teardown_lock_surface(
                         &mut state.surface_ids_by_object,
                         &mut state.pointer_focus,
@@ -3673,6 +3708,33 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         surface,
                     );
                 }
+                if let Some(id) = removed {
+                    for (&global_name, live) in lock.surfaces.iter_mut() {
+                        live.entered_outputs.retain(|&oid| oid != id);
+                        if live.output_id == id {
+                            if let Some(&fallback_oid) = live.entered_outputs.last() {
+                                live.output_id = fallback_oid;
+                                let fallback_scale = state
+                                    .outputs
+                                    .get(&fallback_oid)
+                                    .map(|o| o.info.scale.max(1))
+                                    .unwrap_or(1);
+                                if live.fractional_scale_120.is_none()
+                                    && live.scale != fallback_scale
+                                {
+                                    live.scale = fallback_scale;
+                                    live.surface.set_buffer_scale(fallback_scale);
+                                    if live.configured {
+                                        lock_redraws.push(global_name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for global_name in lock_redraws {
+                state.queue_lock_redraw(global_name);
             }
             return;
         }
@@ -4147,6 +4209,19 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                 size,
             } => {
                 state.held_key = None;
+                if state.compose_preedit_active {
+                    state.compose_preedit_active = false;
+                    if let Some(id) = state.keyboard_focus.clone() {
+                        state.input_events.push((
+                            id,
+                            InputEvent::TextInput(TextEvent::Preedit(String::new())),
+                            None,
+                        ));
+                    }
+                }
+                if let Some(compose) = &mut state.compose_state {
+                    compose.reset();
+                }
                 const MAX_KEYMAP_SIZE: usize = 16 * 1024 * 1024;
                 if size == 0 || (size as usize) > MAX_KEYMAP_SIZE {
                     return;

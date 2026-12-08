@@ -750,6 +750,9 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         let mut timeout_ms = presenter.next_repeat_timeout().map_or(idle_clock_ms, |d| {
             d.as_millis().clamp(1, idle_clock_ms as u128) as i32
         });
+        if authenticating && auth_wake_r.is_none() {
+            timeout_ms = timeout_ms.min(50);
+        }
         if presenter.dispatch_pending()? > 0 {
             timeout_ms = 0;
         }
@@ -787,19 +790,19 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            for result in auth_rx.try_iter() {
-                match result {
-                    Ok(()) => logged_in = true,
-                    Err(err) => {
-                        status_error = Some(err);
-                        authenticating = false;
-                        dirty = true;
-                    }
+        }
+        for result in auth_rx.try_iter() {
+            match result {
+                Ok(()) => logged_in = true,
+                Err(err) => {
+                    status_error = Some(err);
+                    authenticating = false;
+                    dirty = true;
                 }
             }
-            if logged_in {
-                break;
-            }
+        }
+        if logged_in {
+            break;
         }
         let mut submit_now = false;
         if pfds[0].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
@@ -846,12 +849,13 @@ pub fn run_greeter(args: &[String]) -> Result<(), String> {
         let _ = presenter.poll_key_repeat();
         for (surface_id, event) in presenter.drain_input_events() {
             match event {
-                InputEvent::TextInput(TextEvent::Commit(text) | TextEvent::Paste(text)) => {
+                InputEvent::TextInput(TextEvent::Commit(mut text) | TextEvent::Paste(mut text)) => {
                     if !authenticating {
                         view.push_password_str(&text);
                         status_error = None;
                         dirty = true;
                     }
+                    scrub_secret_string(&mut text);
                 }
                 InputEvent::KeyPress { key, modifiers } => {
                     if authenticating {

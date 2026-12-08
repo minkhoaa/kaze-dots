@@ -1,6 +1,7 @@
+use crate::SecretString;
 use kaze_ui::input::InputEvent;
 use kaze_ui::{DrawCommand, DrawList, Palette, Point, Rect, ThemeStyle, UiRoot};
-use zeroize::{Zeroize, Zeroizing};
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AuthState {
@@ -11,7 +12,7 @@ pub enum AuthState {
     FingerprintPrompt,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LockScreenAction {
     SubmitPassword(String),
     Suspend,
@@ -19,10 +20,36 @@ pub enum LockScreenAction {
     Shutdown,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+impl fmt::Debug for LockScreenAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SubmitPassword(_) => f
+                .debug_tuple("SubmitPassword")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::Suspend => f.write_str("Suspend"),
+            Self::Reboot => f.write_str("Reboot"),
+            Self::Shutdown => f.write_str("Shutdown"),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub enum LockAction {
     SubmitPassword(String),
     Media(String),
+}
+
+impl fmt::Debug for LockAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SubmitPassword(_) => f
+                .debug_tuple("SubmitPassword")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::Media(action) => f.debug_tuple("Media").field(action).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +67,7 @@ pub struct LockScreenView {
     pub user_name: String,
     pub auth_state: AuthState,
     pub error_shake_offset: f32,
-    password: Zeroizing<String>,
+    password: SecretString,
     error_text: String,
     pub media_controls: Vec<String>,
     pub caps_lock: bool,
@@ -88,10 +115,7 @@ impl LockScreenView {
                     self.error_text.clear();
                     self.error_shake_offset = 0.0;
                 }
-                self.password.extend(
-                    text.chars()
-                        .filter(|character| !character.is_ascii_control()),
-                );
+                self.password.push_filtered(text);
                 None
             }
             InputEvent::KeyPress { key, modifiers } => match key.as_str() {
@@ -130,7 +154,7 @@ impl LockScreenView {
                         && self.auth_state != AuthState::Authenticating
                         && !self.authenticating =>
                 {
-                    let password = std::mem::take(&mut *self.password);
+                    let password = self.password.take();
                     self.auth_state = AuthState::Authenticating;
                     self.authenticating = true;
                     self.error_text.clear();
@@ -151,7 +175,7 @@ impl LockScreenView {
                             && self.auth_state != AuthState::Authenticating
                             && !self.authenticating =>
                     {
-                        let password = std::mem::take(&mut *self.password);
+                        let password = self.password.take();
                         self.auth_state = AuthState::Authenticating;
                         self.authenticating = true;
                         self.error_text.clear();
@@ -231,14 +255,13 @@ impl LockScreenView {
         &self.error_text
     }
     pub fn password_text(&self) -> &str {
-        &self.password
+        self.password.as_str()
     }
     pub fn set_password(&mut self, password: &str) {
-        self.password.zeroize();
-        self.password.push_str(password);
+        self.password.set(password);
     }
     pub fn password_mask(&self) -> String {
-        "*".repeat(self.password.chars().count())
+        "*".repeat(self.password.chars_count())
     }
     pub fn submit(&mut self) -> Option<LockAction> {
         if self.password.is_empty()
@@ -247,7 +270,7 @@ impl LockScreenView {
         {
             return None;
         }
-        let password = std::mem::take(&mut *self.password);
+        let password = self.password.take();
         self.auth_state = AuthState::Authenticating;
         self.authenticating = true;
         self.error_text.clear();
@@ -260,7 +283,6 @@ impl LockScreenView {
         self.clear_password();
     }
     pub fn clear_password(&mut self) {
-        self.password.zeroize();
         self.password.clear();
     }
     pub fn media_action(&self, action: &str) -> Option<LockAction> {
@@ -789,5 +811,49 @@ mod tests {
             ),
             Some(LockScreenAction::Suspend)
         );
+    }
+
+    #[test]
+    fn lockscreen_redacts_action_debug_and_zeroizes_password_capacity() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut view = LockScreenView::default();
+        view.set_password("lock-secret-12345");
+        let _ = view.handle_input(
+            &InputEvent::KeyPress {
+                key: "BackSpace".to_owned(),
+                modifiers: kaze_ui::input::Modifiers::default(),
+            },
+            bounds,
+        );
+        let _ = view.handle_input(
+            &InputEvent::TextInput(kaze_ui::input::TextEvent::DeleteSurrounding {
+                before_bytes: 4,
+                after_bytes: 0,
+            }),
+            bounds,
+        );
+        view.password.assert_spare_capacity_zeroed();
+
+        let screen_action = LockScreenAction::SubmitPassword("top-secret-pw".to_owned());
+        let screen_dbg = format!("{screen_action:?}");
+        assert!(screen_dbg.contains("REDACTED"));
+        assert!(!screen_dbg.contains("top-secret-pw"));
+
+        let lock_action = view.submit().expect("submit");
+        let lock_dbg = format!("{lock_action:?}");
+        assert!(lock_dbg.contains("REDACTED"));
+        assert!(!lock_dbg.contains("lock-secret"));
+
+        view.reset_for_lock();
+        view.set_password("another-lock-secret");
+        let cap = view.password.capacity();
+        view.clear_password();
+        assert_eq!(view.password.capacity(), cap);
+        view.password.assert_spare_capacity_zeroed();
     }
 }

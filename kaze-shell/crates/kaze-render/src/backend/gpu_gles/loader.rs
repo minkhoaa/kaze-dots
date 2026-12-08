@@ -135,12 +135,16 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, GpuRenderEr
 
 impl GlesApi {
     pub fn load() -> Result<Self, GpuRenderError> {
-        let lib_name = c"libGLESv2.so.2";
+        Self::load_from_library(c"libGLESv2.so.2")
+    }
+
+    fn load_from_library(lib_name: &CStr) -> Result<Self, GpuRenderError> {
         let handle = unsafe { libc::dlopen(lib_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if handle.is_null() {
-            return Err(GpuRenderError::Load(
-                "unable to dlopen libGLESv2.so.2".to_owned(),
-            ));
+            return Err(GpuRenderError::Load(format!(
+                "unable to dlopen {}",
+                lib_name.to_string_lossy()
+            )));
         }
         let result = (|| -> Result<Self, GpuRenderError> {
             unsafe {
@@ -333,5 +337,20 @@ impl Drop for GlesApi {
             }
             self.handle = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_from_library_closes_handle_on_missing_symbol_and_missing_library() {
+        assert!(GlesApi::load_from_library(c"libkaze_nonexistent_gles.so.0").is_err());
+        let err = match GlesApi::load_from_library(c"libc.so.6") {
+            Ok(_) => panic!("libc should not export GLES symbols"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("missing GLES symbol"));
     }
 }

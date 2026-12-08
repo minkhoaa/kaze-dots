@@ -2317,3 +2317,56 @@ fn teardown_surface_clears_active_touch_and_held_key_and_global_remove_clears_st
     server.sync(&mut presenter);
     assert_eq!(presenter.focused_output_name().as_deref(), Some("DP-1"));
 }
+
+#[test]
+fn global_remove_recomputes_fallback_integer_scale_and_queues_redraw() {
+    let (mut presenter, server) = MockServer::start_with_options(false, true);
+    let bar_spec = SurfaceSpec {
+        id: "kaze-bar".to_owned(),
+        namespace: "kaze-bar".to_owned(),
+        role: LayerRole::Top,
+        anchor: Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+        width: 0,
+        height: 36,
+        exclusive_zone: 36,
+        margins: (0, 0, 0, 0),
+        keyboard_mode: KeyboardMode::None,
+        input_rect: None,
+    };
+    presenter
+        .upsert_surface(bar_spec, &non_empty_scene(1920, 36))
+        .expect("bar");
+    server.sync(&mut presenter);
+    let bar_surf_id = server.find_object("wl_surface").expect("bar wl_surface");
+    let outputs = server.find_objects("wl_output");
+    assert_eq!(outputs.len(), 2);
+    let dp1_output_id = outputs[0];
+    let dp2_output_id = outputs[1];
+
+    server.send_event(bar_surf_id, 0, &dp1_output_id.to_ne_bytes());
+    server.send_event(bar_surf_id, 0, &dp2_output_id.to_ne_bytes());
+    server.sync(&mut presenter);
+
+    let entered_msgs = server.take_log();
+    assert!(entered_msgs.iter().any(|m| {
+        m.sender == bar_surf_id
+            && m.iface == "wl_surface"
+            && m.opcode == 8
+            && wire_words(&m.body).first().copied() == Some(2)
+    }));
+
+    let registry_id = server.find_object("wl_registry").expect("wl_registry");
+    server.send_event(registry_id, 1, &14u32.to_ne_bytes());
+    server.sync(&mut presenter);
+
+    let removed_msgs = server.take_log();
+    assert!(removed_msgs.iter().any(|m| {
+        m.sender == bar_surf_id
+            && m.iface == "wl_surface"
+            && m.opcode == 8
+            && wire_words(&m.body).first().copied() == Some(1)
+    }));
+    assert!(removed_msgs
+        .iter()
+        .any(|m| m.sender == bar_surf_id && m.iface == "wl_surface" && m.opcode == 6));
+}

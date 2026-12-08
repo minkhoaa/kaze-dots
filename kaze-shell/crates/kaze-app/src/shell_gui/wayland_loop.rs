@@ -1071,7 +1071,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         start_move = true;
                     }
                     if let Some(pw) = state.pending_lock_password.take() {
-                        lock_auth.start_pam(pw);
+                        lock_auth.start_pam(pw.into_inner());
                     }
                     state.flush_live_backends(
                         &mut live_backends,

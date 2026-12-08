@@ -157,6 +157,48 @@ use timer_notifications::*;
 pub use system_helpers::{load_desktop_entries, parse_hyprland_snapshot, read_battery_percentage};
 pub use wayland_loop::run_live_wayland_shell;
 
+pub(super) struct ScrubbedSecret(String);
+
+impl ScrubbedSecret {
+    pub(super) fn new(secret: String) -> Self {
+        Self(secret)
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(super) fn into_inner(mut self) -> String {
+        let vec = unsafe { self.0.as_mut_vec() };
+        for slot in vec.spare_capacity_mut() {
+            unsafe {
+                std::ptr::write_volatile(slot.as_mut_ptr(), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::fmt::Debug for ScrubbedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScrubbedSecret([REDACTED])")
+    }
+}
+
+impl Drop for ScrubbedSecret {
+    fn drop(&mut self) {
+        let vec = unsafe { self.0.as_mut_vec() };
+        vec.clear();
+        for slot in vec.spare_capacity_mut() {
+            unsafe {
+                std::ptr::write_volatile(slot.as_mut_ptr(), 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone, Debug)]
 enum PendingAudioOp {
     CycleOutput,
@@ -747,7 +789,7 @@ pub struct ShellGuiState {
     polkit_prompt: String,
     polkit_authenticating: bool,
     polkit_agent_enabled: bool,
-    pending_lock_password: Option<String>,
+    pending_lock_password: Option<ScrubbedSecret>,
     lock_started_boottime_secs: Option<u64>,
     lock_grace_revoked: bool,
     lock_last_pointer_pos: Option<Point>,

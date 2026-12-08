@@ -345,6 +345,10 @@ void nt_media_free(struct media *m) {
 }
 
 struct media *nt_media_new(const struct events *events, void *user, int *error) {
+    if (!events || !error) {
+        if (error) *error = -EINVAL;
+        return NULL;
+    }
     pw_init(NULL, NULL);
     struct media *m = calloc(1, sizeof(*m));
     if (!m) { *error = -ENOMEM; return NULL; }
@@ -369,8 +373,12 @@ struct media *nt_media_new(const struct events *events, void *user, int *error) 
     return NULL;
 }
 
-int nt_media_fd(struct media *m) { return pw_loop_get_fd(pw_main_loop_get_loop(m->loop)); }
+int nt_media_fd(struct media *m) {
+    if (!m || !m->loop) return -EINVAL;
+    return pw_loop_get_fd(pw_main_loop_get_loop(m->loop));
+}
 int nt_media_dispatch(struct media *m) {
+    if (!m || !m->loop) return -EINVAL;
     struct pw_loop *loop = pw_main_loop_get_loop(m->loop);
     pw_loop_enter(loop);
     int result = pw_loop_iterate(loop, 0);
@@ -379,10 +387,12 @@ int nt_media_dispatch(struct media *m) {
 }
 
 int nt_media_property(struct media *m, uint32_t id, const char *key, const char *type, const char *val) {
+    if (!m || !key) return -EINVAL;
     return m->metadata ? pw_metadata_set_property(m->metadata, id, key, type, val) : -ENOTCONN;
 }
 
 int nt_media_mixer_props(struct media *m, uint32_t id, uint32_t channels, const struct volume *value) {
+    if (!m || !value) return -EINVAL;
     struct binding *b = binding(m, id);
     if (!b || !b->is_node) return -ENOENT;
     uint8_t buffer[2048];
@@ -457,15 +467,17 @@ static void stream_process(void *data) {
                 uint32_t size = SPA_MIN(d->chunk->size, d->maxsize - offset);
                 if (s->channels && s->rate && offset % sizeof(float) == 0 && size >= sizeof(float))
                     s->events.capture(s->user, (const float *)((const uint8_t *)d->data + offset), size / sizeof(float), s->channels, s->rate);
-            } else {
+            } else if (s->channels > 0 && s->channels <= SPA_AUDIO_MAX_CHANNELS) {
                 uint32_t frames = d->maxsize / (s->channels * sizeof(float));
                 if (b->requested) frames = SPA_MIN(frames, b->requested);
-                uint32_t samples = s->ended ? 0 : s->events.play(s->user, d->data, frames * s->channels);
+                uint32_t max_samples = frames * s->channels;
+                uint32_t samples = (s->ended || max_samples == 0) ? 0 : s->events.play(s->user, d->data, max_samples);
+                if (samples > max_samples) samples = max_samples;
                 d->chunk->offset = 0;
                 d->chunk->stride = s->channels * sizeof(float);
                 d->chunk->size = samples * sizeof(float);
                 b->size = samples / s->channels;
-                if (!s->ended && samples < frames * s->channels) drain = s->ended = true;
+                if (!s->ended && samples < max_samples) drain = s->ended = true;
             }
         }
         pw_stream_queue_buffer(s->stream, b);
@@ -490,6 +502,11 @@ void nt_stream_free(struct media_stream *s) {
 
 struct media_stream *nt_stream_new(struct media *m, const struct stream_events *events, void *user,
     bool input, const char *name, const char *target, uint32_t rate, uint32_t channels, int *error) {
+    if (!m || !m->core || !events || !name || !error || channels > SPA_AUDIO_MAX_CHANNELS ||
+        (!input && (channels == 0 || rate == 0))) {
+        if (error) *error = -EINVAL;
+        return NULL;
+    }
     struct media_stream *s = calloc(1, sizeof(*s));
     if (!s) { *error = -ENOMEM; return NULL; }
     s->input = input;
@@ -518,6 +535,7 @@ struct media_stream *nt_stream_new(struct media *m, const struct stream_events *
     else if (channels == 2) { audio.position[0] = SPA_AUDIO_CHANNEL_FL; audio.position[1] = SPA_AUDIO_CHANNEL_FR; }
     else if (channels > 2) audio.flags = SPA_AUDIO_FLAG_UNPOSITIONED;
     const struct spa_pod *param = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &audio);
+    if (!param) { *error = -ENOMEM; nt_stream_free(s); return NULL; }
     *error = pw_stream_connect(s->stream, input ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY,
         PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, &param, 1);
     if (*error < 0) { nt_stream_free(s); return NULL; }
@@ -599,7 +617,7 @@ void nt_mixer_free(struct mixer *m) {
         g_object_set_data(G_OBJECT(m->core), mixer_key, NULL);
         g_signal_handlers_disconnect_by_data(m->core, m);
     }
-    g_cancellable_cancel(m->cancel);
+    if (m->cancel) g_cancellable_cancel(m->cancel);
     if (m->volume) {
         g_signal_handlers_disconnect_by_data(m->volume, m);
         g_object_unref(m->volume);
@@ -609,9 +627,11 @@ void nt_mixer_free(struct mixer *m) {
         wp_core_disconnect(m->core);
         g_object_unref(m->core);
     }
-    for (int i = 0; i < 64 && g_main_context_iteration(m->context, FALSE); ++i) {}
-    g_object_unref(m->cancel);
-    g_main_context_unref(m->context);
+    if (m->context) {
+        for (int i = 0; i < 64 && g_main_context_iteration(m->context, FALSE); ++i) {}
+    }
+    if (m->cancel) g_object_unref(m->cancel);
+    if (m->context) g_main_context_unref(m->context);
     g_free(m->poll);
     free(m);
 }

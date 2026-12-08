@@ -118,22 +118,22 @@ unsafe fn load_opt_sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
 
 impl EglApi {
     fn load() -> Result<Self, String> {
-        let lib_wlegl = unsafe {
-            libc::dlopen(
-                c"libwayland-egl.so.1".as_ptr(),
-                libc::RTLD_LAZY | libc::RTLD_LOCAL,
-            )
-        };
+        Self::load_from_libraries(c"libwayland-egl.so.1", c"libEGL.so.1")
+    }
+
+    fn load_from_libraries(wlegl_name: &CStr, egl_name: &CStr) -> Result<Self, String> {
+        let lib_wlegl =
+            unsafe { libc::dlopen(wlegl_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if lib_wlegl.is_null() {
-            return Err("unable to dlopen libwayland-egl.so.1".to_owned());
+            return Err(format!("unable to dlopen {}", wlegl_name.to_string_lossy()));
         }
         let lib_egl =
-            unsafe { libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+            unsafe { libc::dlopen(egl_name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
         if lib_egl.is_null() {
             unsafe {
                 libc::dlclose(lib_wlegl);
             }
-            return Err("unable to dlopen libEGL.so.1".to_owned());
+            return Err(format!("unable to dlopen {}", egl_name.to_string_lossy()));
         }
         let loaded = (|| -> Result<Self, String> {
             unsafe {
@@ -631,5 +631,22 @@ mod tests {
         ));
         assert_eq!(egl_damage_rect((10, 5, 100, 20), 44), [10, 19, 100, 20]);
         assert_eq!(egl_damage_rect((0, 0, 1920, 44), 44), [0, 0, 1920, 44]);
+    }
+
+    #[test]
+    fn egl_api_load_closes_handles_on_missing_library_or_symbol() {
+        assert!(EglApi::load_from_libraries(
+            c"libkaze_nonexistent_wlegl.so.0",
+            c"libkaze_nonexistent_egl.so.0",
+        )
+        .is_err());
+        assert!(
+            EglApi::load_from_libraries(c"libc.so.6", c"libkaze_nonexistent_egl.so.0").is_err()
+        );
+        let err = match EglApi::load_from_libraries(c"libc.so.6", c"libc.so.6") {
+            Ok(_) => panic!("libc should not export EGL symbols"),
+            Err(err) => err,
+        };
+        assert!(err.contains("missing symbol"));
     }
 }

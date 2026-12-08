@@ -362,7 +362,9 @@ impl<T: StreamData> Stream<T> {
         }
         let samples: &[f32] = if len == 0 {
             &[]
-        } else if input.is_null() {
+        } else if input.is_null()
+            || (len as usize) > (isize::MAX as usize) / std::mem::size_of::<f32>()
+        {
             return;
         } else {
             unsafe { std::slice::from_raw_parts(input, len as usize) }
@@ -380,12 +382,15 @@ impl<T: StreamData> Stream<T> {
         }
         let samples: &mut [f32] = if len == 0 {
             &mut []
-        } else if output.is_null() {
+        } else if output.is_null()
+            || (len as usize) > (isize::MAX as usize) / std::mem::size_of::<f32>()
+        {
             return 0;
         } else {
             unsafe { std::slice::from_raw_parts_mut(output, len as usize) }
         };
-        unsafe { (*data.cast::<RefCell<T>>()).borrow_mut().play(samples) as u32 }
+        let written = unsafe { (*data.cast::<RefCell<T>>()).borrow_mut().play(samples) };
+        written.min(samples.len()) as u32
     }
 
     unsafe extern "C" fn drained(data: *mut c_void) {
@@ -410,6 +415,7 @@ mod tests {
     struct DummyStream {
         capture_calls: usize,
         play_calls: usize,
+        overreport_play: bool,
     }
 
     impl StreamData for DummyStream {
@@ -425,7 +431,11 @@ mod tests {
             if output.is_empty() {
                 self.play_calls += 1;
             }
-            0
+            if self.overreport_play {
+                output.len().saturating_add(128)
+            } else {
+                0
+            }
         }
 
         fn drained(&mut self) {}
@@ -445,10 +455,16 @@ mod tests {
         }
 
         let mut queue: Queue = RefCell::new(Vec::new());
+        let queue_ptr = &mut queue as *mut Queue;
         unsafe {
-            volume(&mut queue as *mut Queue, 7, ptr::null());
+            volume(queue_ptr, 7, ptr::null());
+            global(queue_ptr, 8, ptr::null(), ptr::null());
+            info(queue_ptr, 9, ptr::null(), 0);
+            route(queue_ptr, 10, false, true, ptr::null());
+            property(queue_ptr, 11, ptr::null(), ptr::null());
+            error(queue_ptr, 12, -5, ptr::null());
         }
-        assert!(queue.borrow().is_empty());
+        assert_eq!(queue.borrow().len(), 4);
 
         let mut stream_data = RefCell::new(DummyStream::default());
         let data_ptr = (&mut stream_data as *mut RefCell<DummyStream>).cast::<c_void>();
@@ -467,5 +483,41 @@ mod tests {
         }
         assert_eq!(stream_data.borrow().capture_calls, 1);
         assert_eq!(stream_data.borrow().play_calls, 1);
+
+        stream_data.borrow_mut().overreport_play = true;
+        let mut buf = [0.0_f32; 4];
+        let clamped =
+            unsafe { Stream::<DummyStream>::play(data_ptr, buf.as_mut_ptr(), buf.len() as u32) };
+        assert_eq!(clamped, 4);
+
+        let vol = Volume::default();
+        let mut err = 0;
+        unsafe {
+            assert_eq!(nt_media_fd(ptr::null_mut()), -libc::EINVAL);
+            assert_eq!(nt_media_dispatch(ptr::null_mut()), -libc::EINVAL);
+            assert_eq!(
+                nt_media_property(ptr::null_mut(), 1, c"k".as_ptr(), ptr::null(), ptr::null()),
+                -libc::EINVAL
+            );
+            assert_eq!(
+                nt_media_mixer_props(ptr::null_mut(), 1, 2, &vol),
+                -libc::EINVAL
+            );
+            assert!(nt_media_new(ptr::null(), ptr::null_mut(), &mut err).is_null());
+            assert_eq!(err, -libc::EINVAL);
+            assert!(nt_stream_new(
+                ptr::null_mut(),
+                &Stream::<DummyStream>::CALLBACKS,
+                ptr::null_mut(),
+                false,
+                c"test".as_ptr(),
+                ptr::null(),
+                48_000,
+                0,
+                &mut err,
+            )
+            .is_null());
+            assert_eq!(err, -libc::EINVAL);
+        }
     }
 }

@@ -332,8 +332,16 @@ impl ShellWayland {
 
 const MAX_GAMMA_SIZE: u32 = 65_536;
 
+fn sanitize_gamma_size(size: u32) -> u32 {
+    if size > 0 && size <= MAX_GAMMA_SIZE {
+        size
+    } else {
+        0
+    }
+}
+
 fn build_gamma_ramp_bytes(size: u32, kelvin: i32) -> Option<Vec<u8>> {
-    if size == 0 || size > MAX_GAMMA_SIZE {
+    if sanitize_gamma_size(size) == 0 {
         return None;
     }
     let temp = f64::from(kelvin.clamp(1000, 10000)) / 100.0;
@@ -421,9 +429,12 @@ impl Dispatch<ZwlrGammaControlV1, u32> for ShellState {
             zwlr_gamma_control_v1::Event::GammaSize { size } => {
                 if let Some((ctrl, stored_size)) = state.gamma_controls.get_mut(output_name) {
                     if ctrl.id() == proxy.id() {
-                        *stored_size = size;
-                        if let Some(kelvin) = state.gamma_target_kelvin {
-                            let _ = upload_gamma_ramp(ctrl, size, kelvin);
+                        let valid_size = sanitize_gamma_size(size);
+                        *stored_size = valid_size;
+                        if valid_size > 0 {
+                            if let Some(kelvin) = state.gamma_target_kelvin {
+                                let _ = upload_gamma_ramp(ctrl, valid_size, kelvin);
+                            }
                         }
                     }
                 }
@@ -436,7 +447,9 @@ impl Dispatch<ZwlrGammaControlV1, u32> for ShellState {
                 {
                     state.gamma_controls.remove(output_name);
                 }
-                proxy.destroy();
+                if proxy.is_alive() {
+                    proxy.destroy();
+                }
             }
             _ => {}
         }
@@ -446,12 +459,19 @@ impl Dispatch<ZwlrGammaControlV1, u32> for ShellState {
 impl Dispatch<ExtIdleNotificationV1, u64> for ShellState {
     fn event(
         state: &mut Self,
-        _: &ExtIdleNotificationV1,
+        proxy: &ExtIdleNotificationV1,
         event: ext_idle_notification_v1::Event,
         tag: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state
+            .idle_watches
+            .get(tag)
+            .is_some_and(|watch| watch.id() == proxy.id())
+        {
+            return;
+        }
         match event {
             ext_idle_notification_v1::Event::Idled => {
                 state.idle_events.push((*tag, true));
@@ -530,10 +550,14 @@ ignore_events!(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_gamma_ramp_bytes, MAX_GAMMA_SIZE};
+    use super::{build_gamma_ramp_bytes, sanitize_gamma_size, MAX_GAMMA_SIZE};
 
     #[test]
     fn gamma_ramp_builder_enforces_size_bounds() {
+        assert_eq!(sanitize_gamma_size(0), 0);
+        assert_eq!(sanitize_gamma_size(MAX_GAMMA_SIZE + 1), 0);
+        assert_eq!(sanitize_gamma_size(u32::MAX), 0);
+        assert_eq!(sanitize_gamma_size(256), 256);
         assert!(build_gamma_ramp_bytes(0, 6500).is_none());
         assert!(build_gamma_ramp_bytes(MAX_GAMMA_SIZE + 1, 6500).is_none());
         assert!(build_gamma_ramp_bytes(u32::MAX, 6500).is_none());

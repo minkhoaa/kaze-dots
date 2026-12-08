@@ -1,11 +1,25 @@
+use crate::SecretString;
 use kaze_ui::input::{InputEvent, TextEvent};
 use kaze_ui::{DrawCommand, DrawList, Palette, Point, Rect, ThemeStyle, UiRoot};
-use zeroize::{Zeroize, Zeroizing};
+use std::fmt;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PolkitAction {
     Authenticate { identity: String, password: String },
     Cancel,
+}
+
+impl fmt::Debug for PolkitAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Authenticate { identity, .. } => f
+                .debug_struct("Authenticate")
+                .field("identity", identity)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::Cancel => f.write_str("Cancel"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,7 +34,7 @@ pub struct PolkitDialog {
     pub action_message: String,
     pub identities: Vec<String>,
     selected: usize,
-    password: Zeroizing<String>,
+    password: SecretString,
     pub error_message: String,
     pressed_hit: Option<PolkitHit>,
 }
@@ -38,11 +52,10 @@ impl PolkitDialog {
         self.identities.get(self.selected).map(String::as_str)
     }
     pub fn set_password(&mut self, value: &str) {
-        self.password.zeroize();
-        self.password.push_str(value);
+        self.password.set(value);
     }
     pub fn password_mask(&self) -> String {
-        "*".repeat(self.password.chars().count())
+        "*".repeat(self.password.chars_count())
     }
     pub fn key(&mut self, key: &str) -> Option<PolkitAction> {
         match key {
@@ -71,8 +84,7 @@ impl PolkitDialog {
         }
     }
     pub fn push_text(&mut self, text: &str) {
-        self.password
-            .extend(text.chars().filter(|ch| !ch.is_ascii_control()));
+        self.password.push_filtered(text);
     }
     pub fn handle_input(&mut self, event: &InputEvent, bounds: Rect) -> Option<PolkitAction> {
         match event {
@@ -133,12 +145,11 @@ impl PolkitDialog {
             return None;
         }
         let identity = self.selected_identity()?.to_owned();
-        let password = std::mem::take(&mut *self.password);
+        let password = self.password.take();
         Some(PolkitAction::Authenticate { identity, password })
     }
     pub fn cancel(&mut self) -> PolkitAction {
         self.pressed_hit = None;
-        self.password.zeroize();
         self.password.clear();
         PolkitAction::Cancel
     }
@@ -432,5 +443,40 @@ mod tests {
             ),
             Some(PolkitAction::Cancel)
         );
+    }
+
+    #[test]
+    fn polkit_redacts_action_debug_and_zeroizes_password_capacity() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let mut dialog = PolkitDialog {
+            identities: vec!["admin".to_owned()],
+            ..PolkitDialog::default()
+        };
+        dialog.push_text("polkit-root-pw!");
+        assert_eq!(dialog.key("BackSpace"), None);
+        let _ = dialog.handle_input(
+            &InputEvent::TextInput(TextEvent::DeleteSurrounding {
+                before_bytes: 3,
+                after_bytes: 0,
+            }),
+            bounds,
+        );
+        dialog.password.assert_spare_capacity_zeroed();
+
+        let action = dialog.authenticate().expect("auth action");
+        let debug = format!("{action:?}");
+        assert!(debug.contains("REDACTED"));
+        assert!(!debug.contains("polkit-root"));
+
+        dialog.set_password("second-polkit-secret");
+        let cap = dialog.password.capacity();
+        assert_eq!(dialog.cancel(), PolkitAction::Cancel);
+        assert_eq!(dialog.password.capacity(), cap);
+        dialog.password.assert_spare_capacity_zeroed();
     }
 }

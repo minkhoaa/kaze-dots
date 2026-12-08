@@ -4754,11 +4754,12 @@ impl ShellGuiState {
                 if let Some(action) = action {
                     match action {
                         LockScreenAction::SubmitPassword(password) => {
+                            let password = ScrubbedSecret::new(password);
                             if self.live_mode {
                                 self.lockscreen.authenticating = true;
                                 self.pending_lock_password = Some(password);
                             } else {
-                                match (self.password_verifier)(&password) {
+                                match (self.password_verifier)(password.as_str()) {
                                     Ok(true) => {
                                         self.locked = false;
                                         self.lockscreen.reset_for_lock();
