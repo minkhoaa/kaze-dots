@@ -39,6 +39,10 @@ impl ShellGuiState {
         self.annotation_overlay = None;
         self.annotation_preview = None;
         self.annotation_preview_dirty = false;
+        self.region_overlay = None;
+        self.pending_region_geom_tx = None;
+        self.eyedropper_overlay = None;
+        self.cancel_pending_screen_capture();
         self.switcher_suppress_ctrl_release = false;
         self.setup_file_dialog_open = false;
         self.avatar_file_dialog = None;
@@ -46,7 +50,7 @@ impl ShellGuiState {
 
     pub(super) fn close_active_panel_with_cleanup(&mut self) {
         self.cleanup_closed_panel_state();
-        self.panel_manager.close();
+        self.close_panel_and_sync();
         self.dirty = true;
         self.mark_panel_dirty();
     }

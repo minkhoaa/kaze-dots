@@ -25,6 +25,7 @@
   is absent), runs `kaze-tune --apply` dynamically when `--tune` is active (default when packages and system setup
   run; opt-out via `--no-tune`, plus opt-in `--optimize-mirrors`), and records system-level greeter, tuning and
   mirror artifacts in `system-changes.env` for `rollback.sh --system`.
+  Pass `--fast` (alias `--quick`) to skip packages/`sudo`/system setup, preserve existing saved profile/style when omitted, incrementally rebuild `kaze-shell` when changed, apply dotfiles and refresh user `fc-cache`. By default (unless `--reboot` or `--no-reload` is passed), `install.sh` hot-reloads an active user `kaze-shell.service` and Hyprland session when a live user bus / `HYPRLAND_INSTANCE_SIGNATURE` is present.
   Keep install status and actionable errors on the terminal; do not create install log files.
 - [apply.sh](apply.sh) links an already-built release shell if present; it is not a Rust build step.
 - Put session dependencies in [kaze-session.target](../config/systemd/user/kaze-session.target).

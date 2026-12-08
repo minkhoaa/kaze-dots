@@ -655,6 +655,46 @@ impl WaylandConnection {
         self.live_connection.as_ref()
     }
 
+    pub fn flush_nonblocking(&self) -> Result<(), String> {
+        let Some(conn) = self.live_connection.as_ref() else {
+            return Ok(());
+        };
+        match conn.flush() {
+            Ok(()) => Ok(()),
+            Err(wayland_client::backend::WaylandError::Io(io_err))
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    pub fn read_events_nonblocking(&self) -> Result<(), String> {
+        let Some(conn) = self.live_connection.as_ref() else {
+            return Ok(());
+        };
+        if let Some(guard) = conn.prepare_read() {
+            match guard.read() {
+                Ok(_) => Ok(()),
+                Err(wayland_client::backend::WaylandError::Io(io_err))
+                    if matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn poll_fd(&self) -> Option<RawFd> {
         self.live_connection
             .as_ref()
@@ -1542,5 +1582,30 @@ mod tests {
         conn.mark_connected_for_testing();
         let msg = conn.describe_display_error(libc::EMFILE);
         assert!(msg.contains("open_fds="));
+    }
+
+    #[test]
+    fn read_events_nonblocking_detects_peer_disconnect_after_queued_event() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, mut server_sock) = UnixStream::pair().expect("socketpair");
+        let live = Connection::from_socket(client_sock).expect("wayland connection");
+        let mut conn = WaylandConnection::from_connection(live, ConnectionPurpose::Primary);
+
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&2u32.to_ne_bytes());
+        msg.extend_from_slice(&(28u32 << 16).to_ne_bytes());
+        msg.extend_from_slice(&1u32.to_ne_bytes());
+        msg.extend_from_slice(&7u32.to_ne_bytes());
+        msg.extend_from_slice(b"wl_shm\0\0");
+        msg.extend_from_slice(&1u32.to_ne_bytes());
+        server_sock.write_all(&msg).expect("send global event");
+        drop(server_sock);
+
+        assert!(conn.read_events_nonblocking().is_ok());
+        assert!(conn.dispatch_pending().expect("dispatch queued global") >= 1);
+        assert!(conn.has_shm());
+        assert!(conn.read_events_nonblocking().is_err());
     }
 }

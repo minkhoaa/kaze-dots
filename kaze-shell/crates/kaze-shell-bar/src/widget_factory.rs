@@ -33,7 +33,7 @@ pub fn create_widget(
             "kb" => "keyboard_layout",
             "bt" => "bluetooth",
             "pwr" => "power_profile",
-            "display" => "custom_button",
+            "display" | "record" | "present" | "mirror" | "vm" | "theme" => "custom_button",
             other => other,
         });
     create_shell_widget(name, widget_type, bar, config)

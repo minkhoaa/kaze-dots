@@ -25,9 +25,12 @@ fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="full"
+PROFILE_EXPLICIT=false
 STYLE="dynamic-island"
 STYLE_EXPLICIT=false
 DRY_RUN=false
+FAST_MODE=false
+RELOAD_SESSION="auto"
 SKIP_PACKAGES=false
 SKIP_PACKAGES_EXPLICIT=false
 REBUILD_SHELL=false
@@ -81,6 +84,10 @@ Options:
   --snapshot                    Require a Snapper pre/post Btrfs snapshot around system changes
   --no-snapshot                 Skip automatic Snapper pre/post snapshot even if configured
   --dry-run, --check            Print installation plan without writing any files
+  --fast, --quick               Fast host update: skip packages/sudo, rebuild shell if changed, apply dotfiles, refresh fc-cache, and reload live session
+  --no-fast                     Disable --fast and run the full installation flow
+  --reload                      Reload live user kaze-shell.service and Hyprland after applying (default when not rebooting)
+  --no-reload                   Do not reload live user services or Hyprland after applying
   --skip-packages               Skip pacman package installation and apply dotfiles only
   --no-zsh                      Do not change the default login shell to Zsh
   --yes, -y                     Non-interactive mode (--noconfirm for pacman, --yes for apply.sh)
@@ -100,10 +107,12 @@ while (( $# > 0 )); do
                 exit 2
             fi
             PROFILE="$2"
+            PROFILE_EXPLICIT=true
             shift 2
             ;;
         --profile=*)
             PROFILE="${1#--profile=}"
+            PROFILE_EXPLICIT=true
             shift
             ;;
         --style)
@@ -203,6 +212,27 @@ while (( $# > 0 )); do
             ;;
         --dry-run|--check)
             DRY_RUN=true
+            shift
+            ;;
+        --fast|--quick)
+            FAST_MODE=true
+            SKIP_PACKAGES=true
+            SKIP_PACKAGES_EXPLICIT=true
+            AUTO_YES=true
+            shift
+            ;;
+        --no-fast)
+            FAST_MODE=false
+            SKIP_PACKAGES=false
+            SKIP_PACKAGES_EXPLICIT=false
+            shift
+            ;;
+        --reload)
+            RELOAD_SESSION="true"
+            shift
+            ;;
+        --no-reload)
+            RELOAD_SESSION="false"
             shift
             ;;
         --skip-packages)
@@ -320,7 +350,7 @@ compute_pacman_packages() {
     NEED_SHELL_BUILD=false
     if kaze_shell_needs_build "$REPO_DIR" "$REBUILD_SHELL"; then
         if [[ "$SKIP_PACKAGES" == false || "$REBUILD_SHELL" == true ]] || \
-           { [[ ! -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]] && command -v cargo >/dev/null 2>&1; }; then
+           { [[ "$FAST_MODE" == true || ! -x "$REPO_DIR/kaze-shell/target/release/kaze-shell" ]] && command -v cargo >/dev/null 2>&1; }; then
             NEED_SHELL_BUILD=true
         fi
     fi
@@ -342,6 +372,24 @@ compute_pacman_packages() {
 }
 
 resolve_effective_defaults() {
+    if [[ "$FAST_MODE" == true ]]; then
+        if [[ "$PROFILE_EXPLICIT" == false && -r "$PROFILE_FILE" ]]; then
+            local saved_profile=""
+            saved_profile="$(tr -d '[:space:]' < "$PROFILE_FILE" 2>/dev/null || true)"
+            if [[ "$saved_profile" == "minimal" || "$saved_profile" == "full" ]]; then
+                PROFILE="$saved_profile"
+            fi
+        fi
+        if [[ "$STYLE_EXPLICIT" == false && -r "$STYLE_FILE" ]]; then
+            local saved_style=""
+            saved_style="$(tr -d '[:space:]' < "$STYLE_FILE" 2>/dev/null || true)"
+            case "$saved_style" in
+                omarchy-rail|swiss-grid|corner-hud|ghost-zero|dynamic-island|hardware-notch|glass-studio|floating-rail|tui-hacker|retro-90s|cinema-frame)
+                    STYLE="$saved_style"
+                    ;;
+            esac
+        fi
+    fi
     if [[ "$SKIP_PACKAGES_EXPLICIT" == false ]] && [[ "$HAS_ARCH" == false || "$HAS_PACMAN" == false ]]; then
         if [[ "$DRY_RUN" == false ]]; then
             SKIP_PACKAGES=true
@@ -384,6 +432,13 @@ resolve_effective_defaults() {
     fi
     if [[ "$REBOOT" == "auto" ]] && [[ "$SKIP_PACKAGES" == true ]]; then
         REBOOT="no"
+    fi
+    if [[ "$RELOAD_SESSION" == "auto" ]]; then
+        if [[ "$REBOOT" == "yes" ]]; then
+            RELOAD_SESSION="false"
+        else
+            RELOAD_SESSION="true"
+        fi
     fi
 }
 
@@ -469,6 +524,12 @@ if [[ "$DRY_RUN" == true ]]; then
     fi
     if [[ "$REBOOT" == "yes" ]]; then
         echo "Post-install: sudo systemctl reboot"
+    fi
+    if [[ "$FAST_MODE" == true ]]; then
+        echo "Fast mode: enabled (no sudo/pacman, incremental shell build if changed, refresh user fc-cache)"
+    fi
+    if [[ "$RELOAD_SESSION" == "true" ]]; then
+        echo "Post-install reload: restart active kaze-shell.service && hyprctl reload (if live session detected)"
     fi
     exit 0
 fi
@@ -740,7 +801,7 @@ stage_preinstall_state_file "$GTK_STYLE_FILE" "gtk-style.css"
 stage_preinstall_state_file "$THEME_BACKUP_FILE" "saved-theme.json"
 
 "$REPO_DIR/scripts/apply.sh" ${APPLY_FLAGS[@]+"${APPLY_FLAGS[@]}"}
-if [[ "$SYSTEM_SETUP" == "true" ]] && command -v fc-cache >/dev/null 2>&1; then
+if [[ "$SYSTEM_SETUP" == "true" || "$FAST_MODE" == true ]] && command -v fc-cache >/dev/null 2>&1; then
     fc-cache -f >/dev/null 2>&1 || true
 fi
 
@@ -930,6 +991,23 @@ if (( ${#CONFLICT_SOFT[@]} > 0 )); then
     echo "Note: Optional soft conflict cleanup: sudo pacman -Rns ${CONFLICT_SOFT[*]}"
 fi
 kaze_stop_sudo_keepalive
+
+if [[ "$RELOAD_SESSION" == "true" ]]; then
+    if command -v systemctl >/dev/null 2>&1 && { [[ -S "${XDG_RUNTIME_DIR:-}/bus" ]] || [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; }; then
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+        if systemctl --user is-active --quiet kaze-noctalia.service 2>/dev/null; then
+            systemctl --user stop kaze-noctalia.service >/dev/null 2>&1 || true
+        fi
+        if systemctl --user is-active --quiet kaze-shell.service 2>/dev/null || systemctl --user is-active --quiet kaze-session.target 2>/dev/null; then
+            systemctl --user restart kaze-shell.service >/dev/null 2>&1 || true
+        fi
+    fi
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1; then
+        hyprctl reload >/dev/null 2>&1 || true
+    fi
+elif [[ "$FAST_MODE" == true ]]; then
+    echo "Next: run 'systemctl --user restart kaze-shell.service && hyprctl reload' to apply to the live session."
+fi
 
 if [[ "$REBOOT" == "yes" ]]; then
     echo "Rebooting into Kaze Hyprland..."

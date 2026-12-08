@@ -1037,8 +1037,9 @@ impl ShellGuiState {
                 let ssid = parts.next().unwrap_or("").trim();
                 let pw = parts
                     .next()
-                    .map(|p| p.trim().to_owned())
-                    .filter(|p| !p.is_empty());
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| kaze_security::SecureBuffer::from_bytes(p.as_bytes()));
                 if let Some(ap) = self
                     .access_points
                     .iter()
@@ -1546,6 +1547,7 @@ impl ShellGuiState {
                 }
             }
             "clipboard-clear" => {
+                self.owned_clipboard_selection = None;
                 if self.live_mode {
                     spawn_detached_wl_copy_clear();
                     self.pending_clipboard_ops

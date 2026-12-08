@@ -726,6 +726,7 @@ pub struct ShellGuiState {
     clipboard_preview_scroll: f32,
     clipboard_cursor: usize,
     clipboard_paused: bool,
+    owned_clipboard_selection: Option<Option<String>>,
     clipboard_selected_classify: Option<ClipboardClassifyCache>,
     switcher_shortcut: WindowSwitcherShortcutState,
     switcher_scope: String,
@@ -774,8 +775,10 @@ pub struct ShellGuiState {
     pending_eyedropper_capture: bool,
     eyedropper_overlay: Option<EyedropperOverlayState>,
     pending_region_capture: bool,
+    pending_region_post_capture: Option<PendingRegionPostCapture>,
     pending_region_geom_tx: Option<std::sync::mpsc::Sender<String>>,
     region_overlay: Option<RegionOverlayState>,
+    screen_capture: ScreenCaptureCoordinator,
     last_region_rect: Option<kaze_capture::screenshot_geometry::LogicalRect>,
     pin_overlay: Option<PinOverlayState>,
     pin_trim_pending: bool,
@@ -1055,7 +1058,7 @@ impl ShellGuiState {
             .and_then(|v| v.as_strings())
             .map(|s| s.to_vec())
             .unwrap_or_default();
-        let style = theme_style_from_config(&config);
+        let (style, initial_dark) = theme_style_with_wallpaper(&config, None);
         let bar_cfg = config.bars.first();
         let bar_visible = bar_cfg.is_none_or(|bar| bar.enabled);
         let bar_height = bar_cfg.map_or(38, |bar| bar.thickness.clamp(28, 72) as u32);
@@ -1147,7 +1150,7 @@ impl ShellGuiState {
             nightlight_active: false,
             nightlight_temp_override: None,
             nightlight_forced: false,
-            dark_mode: true,
+            dark_mode: initial_dark,
             theme_initialized: false,
             settings_target_widget: None,
             workspace_alerts: Vec::new(),
@@ -1274,6 +1277,7 @@ impl ShellGuiState {
             clipboard_preview_scroll: 0.0,
             clipboard_cursor: 0,
             clipboard_paused: false,
+            owned_clipboard_selection: None,
             clipboard_selected_classify: None,
             switcher_shortcut: WindowSwitcherShortcutState::default(),
             switcher_scope: "all".to_owned(),
@@ -1322,8 +1326,10 @@ impl ShellGuiState {
             pending_eyedropper_capture: false,
             eyedropper_overlay: None,
             pending_region_capture: false,
+            pending_region_post_capture: None,
             pending_region_geom_tx: None,
             region_overlay: None,
+            screen_capture: ScreenCaptureCoordinator::new(),
             last_region_rect: None,
             pin_overlay: None,
             pin_trim_pending: false,
@@ -1899,11 +1905,13 @@ impl ShellGuiState {
                     }
                     LiveBackendEvent::TrayChanged(items) => {
                         self.tray_items = items;
+                        self.reconcile_tray_menu_with_items();
                         self.mark_bar_dirty();
                     }
                     LiveBackendEvent::TrayItemsChanged(items) => {
                         self.tray_items = items.iter().map(|i| i.id.clone()).collect();
                         self.tray_meta = items;
+                        self.reconcile_tray_menu_with_items();
                         self.mark_bar_dirty();
                     }
                     LiveBackendEvent::TrayMenuLoaded {
@@ -1954,6 +1962,7 @@ impl ShellGuiState {
             }
             if manager_mutated {
                 self.sync_notifications_from_backend(services);
+                let _ = services.notifications.take_events();
             }
         } else {
             for event in events {
@@ -1996,11 +2005,13 @@ impl ShellGuiState {
                     }
                     LiveBackendEvent::TrayChanged(items) => {
                         self.tray_items = items;
+                        self.reconcile_tray_menu_with_items();
                         self.mark_bar_dirty();
                     }
                     LiveBackendEvent::TrayItemsChanged(items) => {
                         self.tray_items = items.iter().map(|i| i.id.clone()).collect();
                         self.tray_meta = items;
+                        self.reconcile_tray_menu_with_items();
                         self.mark_bar_dirty();
                     }
                     LiveBackendEvent::TrayMenuLoaded {
@@ -2198,10 +2209,33 @@ impl ShellGuiState {
                 }
             }
             self.sync_notifications_from_backend(services);
+            let _ = services.notifications.take_events();
         }
         if std::mem::take(&mut self.pending_save_encrypted_notifications) {
             let _ = services.save_encrypted_notification_history();
         }
+    }
+
+    pub(super) fn trim_idle_state(&mut self) {
+        self.pin_trim_pending = false;
+        self.last_panel_scene = None;
+        self.last_panel_spec = None;
+        self.last_panel_hits.clear();
+        self.last_panel_hits.shrink_to_fit();
+        self.last_wallpaper_scene = None;
+        self.clipboard_tex_cache.clear();
+        self.clipboard_tex_cache.shrink_to_fit();
+        self.clipboard_tex_order.clear();
+        self.clipboard_tex_order.shrink_to_fit();
+        self.async_tex_cache.clear();
+        self.switcher_thumbnails.clear();
+        self.switcher_thumbnails.shrink_to_fit();
+        self.notification_history.shrink_to_fit();
+        self.notifications.items.shrink_to_fit();
+        self.cc_expanded_notifications.shrink_to_fit();
+        self.toast_paused_remaining.shrink_to_fit();
+        self.clipboard.entries.shrink_to_fit();
+        self.clipboard_meta.shrink_to_fit();
     }
 
     fn has_pending_backend_work(&self) -> bool {
@@ -2474,6 +2508,7 @@ impl ShellGuiState {
 
     fn enqueue_copy_text(&mut self, text: String) {
         if self.live_mode {
+            self.owned_clipboard_selection = Some(Some(text.clone()));
             spawn_detached_wl_copy_text(text.clone());
         }
         self.pending_clipboard_ops
@@ -2529,6 +2564,9 @@ impl ShellGuiState {
                 );
             }
             CaptureJobResult::PinPngCopied(png) => {
+                if self.live_mode {
+                    self.owned_clipboard_selection = Some(None);
+                }
                 self.pending_clipboard_ops
                     .push(PendingClipboardOp::CopyImagePng(png.clone()));
                 if self.live_mode {
@@ -2677,6 +2715,12 @@ impl ShellGuiState {
                 let max = self.vm_hub_max_scroll();
                 self.vm_hub_scroll = self.vm_hub_scroll.clamp(0.0, max);
                 self.mark_panel_dirty();
+            }
+            CaptureJobResult::ScreenCaptureReady {
+                generation,
+                payload,
+            } => {
+                self.apply_screen_capture_result(generation, payload);
             }
         }
     }
@@ -3504,10 +3548,15 @@ impl ShellGuiState {
         self.lock_grace_revoked = from_suspend;
         self.lock_last_pointer_pos = None;
         self.pending_lock_password = None;
+        self.pending_eyedropper_capture = false;
+        self.pending_region_capture = false;
+        self.pending_annotation_capture = false;
+        self.cancel_pending_screen_capture();
         self.close_panel_and_sync();
         if self.active_tray_menu.is_some() {
             self.close_tray_menu();
         }
+        self.cancel_pending_network_and_bluetooth_prompts();
         self.cancel_polkit_if_inactive();
         self.dirty = true;
         true
@@ -3810,6 +3859,9 @@ impl ShellGuiState {
         if prev == curr.as_ref() {
             return;
         }
+        if curr.is_some() {
+            self.cancel_pending_screen_capture();
+        }
         if curr.is_some() && self.active_tray_menu.is_some() {
             self.close_tray_menu();
         }
@@ -3865,12 +3917,16 @@ impl ShellGuiState {
             self.cc_sidebar_scroll = 0.0;
             self.control_center.active_tab = ControlCenterTab::Home;
             self.control_center.focused_hit = None;
+            self.cc_keyboard_focused_hit = None;
             self.cc_audio_menu = None;
-            self.cc_network_prompt = None;
-            self.cc_bluetooth_pairing = None;
+            self.cancel_pending_network_and_bluetooth_prompts();
             self.cc_reply_state = None;
             self.proc_prev_ticks.clear();
             self.proc_prev_total_ticks = 0;
+        }
+        if prev == Some(&PanelId::Notifications) && curr != Some(PanelId::Notifications) {
+            self.cancel_pending_network_and_bluetooth_prompts();
+            self.cc_reply_state = None;
         }
         if prev == Some(&PanelId::Switcher) && curr != Some(PanelId::Switcher) {
             self.switcher_shortcut.reset();
@@ -3942,6 +3998,21 @@ impl ShellGuiState {
             self.session_pending_entry = None;
             self.session_menu.cancel_confirmation();
             self.session_keyboard_selected = false;
+        }
+        if matches!(prev, Some(PanelId::Custom(name)) if name == "polkit")
+            && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "polkit")
+        {
+            if let Some(cookie) = self.polkit_cookie.take() {
+                self.pending_media_net
+                    .push(LiveMediaNetCommand::CancelPolkit { cookie });
+            }
+            self.polkit_authenticating = false;
+            self.polkit.set_password("");
+        }
+        if matches!(prev, Some(PanelId::Custom(name)) if name == "settings")
+            && !matches!(curr, Some(PanelId::Custom(ref name)) if name == "settings")
+        {
+            self.avatar_file_dialog = None;
         }
         if matches!(prev, Some(PanelId::Custom(name)) if name == "color-picker") {
             self.color_picker_state.focused_field = None;
@@ -4055,18 +4126,35 @@ impl ShellGuiState {
             Some(id) if id == "kaze-lockscreen" || id.starts_with("kaze-lockscreen:") => {
                 CursorShape::Text
             }
-            Some("kaze-panel") => match self.panel_hover.as_deref() {
-                Some("header-drag") => CursorShape::Grab,
-                Some("canvas") => CursorShape::Crosshair,
-                Some(id)
-                    if matches!(id, "search" | "input" | "filter" | "password" | "hex")
-                        || id.starts_with("text:") =>
-                {
-                    CursorShape::Text
+            Some(id)
+                if id.starts_with("kaze-region-capture:") || id.starts_with("kaze-eyedropper:") =>
+            {
+                CursorShape::Crosshair
+            }
+            Some("kaze-panel") => {
+                let active = self.panel_manager.active();
+                if matches!(
+                    active,
+                    Some(PanelId::Custom(name)) if name == "region-capture" || name == "eyedropper"
+                ) {
+                    return CursorShape::Crosshair;
                 }
-                Some(_) => CursorShape::Pointer,
-                None => CursorShape::Default,
-            },
+                match self.panel_hover.as_deref() {
+                    Some("header-drag") => CursorShape::Grab,
+                    Some("canvas") => CursorShape::Crosshair,
+                    Some(id)
+                        if matches!(id, "search" | "input" | "filter" | "password" | "hex")
+                            || id.starts_with("text:") =>
+                    {
+                        CursorShape::Text
+                    }
+                    Some(_) => CursorShape::Pointer,
+                    None if matches!(active, Some(PanelId::Custom(name)) if name == "annotate") => {
+                        CursorShape::Crosshair
+                    }
+                    None => CursorShape::Default,
+                }
+            }
             _ => CursorShape::Default,
         }
     }
@@ -4992,6 +5080,27 @@ impl ShellGuiState {
                 _ => {}
             }
             self.finalize_panel_open_anchor(&id, prev_active.as_ref(), prev_anchor, anchor);
+        }
+    }
+
+    fn cancel_pending_network_and_bluetooth_prompts(&mut self) {
+        if let Some(prompt) = self.cc_network_prompt.take() {
+            if !prompt.id.is_empty() {
+                self.pending_media_net
+                    .push(LiveMediaNetCommand::RespondNetworkSecret {
+                        id: prompt.id,
+                        username: String::new(),
+                        password: None,
+                    });
+            }
+        }
+        if let Some(pair) = self.cc_bluetooth_pairing.take() {
+            self.pending_media_net
+                .push(LiveMediaNetCommand::RespondBluetoothPairing {
+                    id: pair.id,
+                    accepted: false,
+                    response: String::new(),
+                });
         }
     }
 

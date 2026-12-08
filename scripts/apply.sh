@@ -118,6 +118,39 @@ backup_existing() {
     printf '%s\t%s\n' "$rel" "$dst" >> "$BACKED_UP_LIST"
 }
 
+backup_existing_copy() {
+    local dst="$1"
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+        return 0
+    fi
+    local rel="${dst#"$HOME"/}"
+    if [ "$rel" = "$dst" ]; then
+        rel="_abs/${dst#/}"
+    fi
+    local saved="$BACKUP_DIR/files/$rel"
+    if [ -e "$saved" ] || [ -L "$saved" ]; then
+        saved="$BACKUP_DIR/reapply/$rel"
+        mkdir -p -- "$(dirname -- "$saved")"
+        rm -rf -- "$saved"
+        cp -aT -- "$dst" "$saved"
+        return 0
+    fi
+    mkdir -p -- "$(dirname -- "$saved")"
+    cp -aT -- "$dst" "$saved"
+    printf '%s\t%s\n' "$rel" "$dst" >> "$BACKED_UP_LIST"
+}
+
+atomic_symlink() {
+    local src="$1"
+    local dst="$2"
+    local dst_dir tmp_dir
+    dst_dir="$(dirname -- "$dst")"
+    tmp_dir="$(mktemp -d -- "$dst_dir/.kaze-link.XXXXXXXX")"
+    ln -s -- "$src" "$tmp_dir/link"
+    mv -fT -- "$tmp_dir/link" "$dst"
+    rm -rf -- "$tmp_dir"
+}
+
 backup_and_link() {
     local src="$1"
     local dst="$2"
@@ -131,12 +164,15 @@ backup_and_link() {
     fi
 
     mkdir -p -- "$(dirname -- "$dst")"
-    if [ "$already_managed" = true ] && [ -L "$dst" ]; then
-        rm -f -- "$dst"
-    else
+    if [ -d "$dst" ] && [ ! -L "$dst" ]; then
         backup_existing "$dst"
+        ln -s -- "$src" "$dst"
+        return 0
     fi
-    ln -s -- "$src" "$dst"
+    if [ "$already_managed" = false ] || [ ! -L "$dst" ]; then
+        backup_existing_copy "$dst"
+    fi
+    atomic_symlink "$src" "$dst"
 }
 
 seed_editable_file() {
@@ -222,7 +258,7 @@ seed_placeholder_file() {
 
 backup_and_link "$REPO_DIR/lua/kaze" "$DATA_HOME/kaze-dots/lua/kaze"
 
-for f in hyprland.lua env.lua core.lua rules.lua execs.lua keybinds.lua; do
+for f in env.lua core.lua rules.lua execs.lua keybinds.lua hyprland.lua; do
     backup_and_link "$REPO_DIR/hypr/$f" "$CONFIG_HOME/hypr/$f"
 done
 backup_and_link "$REPO_DIR/config/hypr/xdph.conf" "$CONFIG_HOME/hypr/xdph.conf"

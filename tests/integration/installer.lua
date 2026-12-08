@@ -1681,6 +1681,11 @@ exit 0
                 local r_def = sb:run({ INSTALL_SH, "--dry-run" })
                 assert_eq(r_def.rc, 0, "default dry-run")
                 assert_contains(r_def.combined, "pacman -Syu --needed", "default runs pacman")
+                assert_contains(r_def.combined, "Post-install reload:", "default install enables hot reload")
+
+                local r_reboot = sb:run({ INSTALL_SH, "--reboot", "--dry-run" })
+                assert_eq(r_reboot.rc, 0, "--reboot dry-run")
+                assert_true(not r_reboot.combined:find("Post-install reload:", 1, true), "--reboot disables hot reload")
 
                 local r_skip = sb:run({ INSTALL_SH, "--skip-packages", "--dry-run" })
                 assert_eq(r_skip.rc, 0, "--skip-packages --dry-run")
@@ -1690,6 +1695,37 @@ exit 0
                 local r_live_skip = sb:run({ INSTALL_SH, "--skip-packages", "--yes", "--no-log" })
                 assert_eq(r_live_skip.rc, 0, "live --skip-packages exit 0: " .. r_live_skip.combined)
                 assert_no_mutating_calls(sb:calls(), "live --skip-packages defaults SYSTEM_SETUP=false & SET_ZSH=false (zero mutating calls)")
+            end)
+
+            with_sandbox({}, function(sb)
+                mkdir_p(sb.xdg_config .. "/kaze")
+                write_file(sb.xdg_config .. "/kaze/profile", "minimal\n")
+                write_file(sb.xdg_config .. "/kaze/style", "omarchy-rail\n")
+                local r_fast_dry = sb:run({ INSTALL_SH, "--fast", "--dry-run" })
+                assert_eq(r_fast_dry.rc, 0, "--fast --dry-run exit 0: " .. r_fast_dry.combined)
+                assert_contains(r_fast_dry.combined, "Fast mode: enabled", "--fast dry-run prints fast mode")
+                assert_contains(r_fast_dry.combined, "Post-install reload:", "--fast defaults to reload")
+                assert_contains(r_fast_dry.combined, "Kaze profile: minimal", "--fast preserves saved profile")
+                assert_contains(r_fast_dry.combined, "Kaze style: omarchy-rail", "--fast preserves saved style")
+                assert_true(not r_fast_dry.combined:find("sudo pacman -Syu", 1, true), "--fast skips pacman")
+
+                local r_fast_no_reload = sb:run({ INSTALL_SH, "--fast", "--no-reload", "--dry-run" })
+                assert_eq(r_fast_no_reload.rc, 0, "--fast --no-reload --dry-run exit 0")
+                assert_true(not r_fast_no_reload.combined:find("Post-install reload:", 1, true), "--no-reload disables reload")
+
+                local r_no_fast = sb:run({ INSTALL_SH, "--fast", "--no-fast", "--dry-run" })
+                assert_eq(r_no_fast.rc, 0, "--fast --no-fast --dry-run exit 0")
+                assert_contains(r_no_fast.combined, "sudo pacman -Syu", "--no-fast restores full pacman sync")
+
+                sb:clear_calls()
+                local r_fast = sb:run({ INSTALL_SH, "--fast", "--no-reload" })
+                assert_eq(r_fast.rc, 0, "--fast --no-reload live exit 0: " .. r_fast.combined)
+                assert_true(not sb:calls():find("PACMAN -S", 1, true), "--fast never runs pacman")
+                assert_true(not sb:calls():find("CHSH", 1, true), "--fast never runs chsh")
+                assert_true(not sb:calls():find("SYSTEMCTL", 1, true), "--fast --no-reload skips systemctl")
+                assert_eq(read_file(sb.xdg_config .. "/kaze/profile"), "minimal\n", "--fast keeps saved profile")
+                assert_eq(read_file(sb.xdg_config .. "/kaze/style"), "omarchy-rail\n", "--fast keeps saved style")
+                assert_contains(read_file(sb.xdg_config .. "/kaze-shell/config.toml") or "", "font_weight = 600", "--fast applies heavier bar font_weight")
             end)
 
             -- --skip-packages + explicit --system-setup overrides SYSTEM_SETUP=true while keeping SET_ZSH=false

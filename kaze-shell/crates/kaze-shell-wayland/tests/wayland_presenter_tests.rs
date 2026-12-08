@@ -656,6 +656,16 @@ impl MockServer {
         let w = self.peer_writer.lock().expect("writer lock");
         wire_send_event_with_fd(&w, object, opcode, args, fd);
     }
+
+    fn disconnect(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(w) = self.peer_writer.lock() {
+            let _ = w.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Drop for MockServer {
@@ -1907,4 +1917,146 @@ fn modifier_shortcut_skips_compose_and_clears_preedit_in_presenter() {
             env::remove_var("LC_ALL");
         }
     }
+}
+
+#[test]
+fn dropping_confirmed_lock_presenter_fails_closed_with_destroy_only() {
+    let (mut presenter, server) = MockServer::start();
+    let locked = presenter
+        .lock_session(&[("DP-1".to_owned(), non_empty_scene(1920, 1080))])
+        .expect("lock session");
+    assert!(locked);
+    server.sync(&mut presenter);
+    assert!(presenter.is_session_locked());
+    let _ = server.take_log();
+
+    drop(presenter);
+    thread::sleep(Duration::from_millis(50));
+
+    let msgs = server.take_log();
+    assert!(msgs
+        .iter()
+        .any(|m| m.iface == "ext_session_lock_v1" && m.opcode == 0));
+    assert!(!msgs
+        .iter()
+        .any(|m| m.iface == "ext_session_lock_v1" && m.opcode == 2));
+}
+
+#[test]
+fn session_lock_finished_after_confirmed_sends_destroy_not_unlock() {
+    let (mut presenter, server) = MockServer::start();
+    let locked = presenter
+        .lock_session(&[("DP-1".to_owned(), non_empty_scene(1920, 1080))])
+        .expect("lock session");
+    assert!(locked);
+    server.sync(&mut presenter);
+    assert!(presenter.is_session_locked());
+    let lock_id = server
+        .find_object("ext_session_lock_v1")
+        .expect("ext_session_lock_v1");
+    let _ = server.take_log();
+
+    server.send_event(lock_id, 1, &[]);
+    server.sync(&mut presenter);
+    assert!(presenter.take_lock_finished());
+    assert!(!presenter.has_lock_state());
+
+    let msgs = server.take_log();
+    assert!(msgs
+        .iter()
+        .any(|m| m.iface == "ext_session_lock_v1" && m.opcode == 0));
+    assert!(!msgs
+        .iter()
+        .any(|m| m.iface == "ext_session_lock_v1" && m.opcode == 2));
+}
+
+#[test]
+fn explicit_unlock_session_after_confirmed_sends_unlock_and_destroy() {
+    let (mut presenter, server) = MockServer::start();
+    let locked = presenter
+        .lock_session(&[("DP-1".to_owned(), non_empty_scene(1920, 1080))])
+        .expect("lock session");
+    assert!(locked);
+    server.sync(&mut presenter);
+    assert!(presenter.is_session_locked());
+    let _ = server.take_log();
+
+    presenter.unlock_session().expect("unlock");
+    server.sync(&mut presenter);
+    assert!(!presenter.has_lock_state());
+
+    let msgs = server.take_log();
+    assert!(msgs
+        .iter()
+        .any(|m| m.iface == "ext_session_lock_v1" && m.opcode == 2));
+}
+
+#[test]
+fn read_and_dispatch_returns_err_when_compositor_disconnects() {
+    let (mut presenter, mut server) = MockServer::start();
+    assert!(presenter.read_and_dispatch().is_ok());
+
+    server.disconnect();
+
+    let mut failed = false;
+    for _ in 0..4 {
+        if presenter.read_and_dispatch().is_err() {
+            failed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(failed);
+}
+
+#[test]
+fn global_remove_releases_wl_output_proxy_v3_plus() {
+    let (mut presenter, server) = MockServer::start_with_options(true, true);
+    let outputs = server.find_objects("wl_output");
+    assert_eq!(outputs.len(), 2);
+    let dp2_output_id = outputs[1];
+    let registry_id = server.find_object("wl_registry").expect("wl_registry");
+    let _ = server.take_log();
+
+    server.send_event(registry_id, 1, &14u32.to_ne_bytes());
+    server.sync(&mut presenter);
+
+    let msgs = server.take_log();
+    assert!(msgs
+        .iter()
+        .any(|m| m.sender == dp2_output_id && m.iface == "wl_output" && m.opcode == 0));
+}
+
+#[test]
+fn lock_surface_integer_scale_event_queues_and_flushes_redraw() {
+    let (mut presenter, server) = MockServer::start_with_options(false, false);
+    let locked = presenter
+        .lock_session(&[("DP-1".to_owned(), non_empty_scene(1920, 1080))])
+        .expect("lock session");
+    assert!(locked);
+    server.sync(&mut presenter);
+    let lock_msgs = server.take_log();
+    let lock_wl_surface = lock_msgs
+        .iter()
+        .find(|m| m.iface == "ext_session_lock_v1" && m.opcode == 1)
+        .map(|m| wire_words(&m.body)[1])
+        .expect("lock wl_surface");
+    let output_id = server.find_object("wl_output").expect("wl_output");
+
+    server.send_event(output_id, 3, &2i32.to_ne_bytes());
+    server.sync(&mut presenter);
+
+    let msgs = server.take_log();
+    assert!(msgs.iter().any(|m| {
+        m.sender == lock_wl_surface
+            && m.iface == "wl_surface"
+            && m.opcode == 8
+            && wire_words(&m.body).first().copied() == Some(2)
+    }));
+    assert!(msgs
+        .iter()
+        .any(|m| m.sender == lock_wl_surface && m.iface == "wl_surface" && m.opcode == 1));
+    assert!(msgs
+        .iter()
+        .any(|m| m.sender == lock_wl_surface && m.iface == "wl_surface" && m.opcode == 6));
 }

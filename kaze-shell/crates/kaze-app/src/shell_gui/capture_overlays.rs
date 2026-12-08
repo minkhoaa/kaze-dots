@@ -6,8 +6,7 @@ impl ShellGuiState {
         outcome: kaze_capture::RegionOutcome,
         frozen: Option<kaze_capture::ScreencopyImage>,
     ) {
-        use kaze_capture::screenshot_image::{encode, ScreenshotFormat};
-        use kaze_capture::{ConfirmAction, RegionOutcome};
+        use kaze_capture::RegionOutcome;
 
         let (rect, confirm) = match outcome {
             RegionOutcome::Selected(rect, confirm) => {
@@ -65,24 +64,14 @@ impl ShellGuiState {
                 return;
             };
             cropped
-        } else if self.live_mode {
-            match crate::live_features::capture_wayland_image(
-                self.focused_output.as_deref(),
-                Some(rect),
-                self.settings.config.shell.screenshot.show_cursor,
-            ) {
-                Ok(img) => img,
-                Err(_) => {
-                    self.pending_screenshot = Some(format!(
-                        "region {},{} {}x{}",
-                        rect.x,
-                        rect.y,
-                        rect.width.max(1),
-                        rect.height.max(1)
-                    ));
-                    return;
-                }
-            }
+        } else if self.live_mode && !cfg!(test) {
+            self.pending_region_post_capture = Some(PendingRegionPostCapture {
+                rect,
+                confirm,
+                focused_output: self.focused_output.clone(),
+                show_cursor: self.settings.config.shell.screenshot.show_cursor,
+            });
+            return;
         } else {
             self.pending_screenshot = Some(format!(
                 "region {},{} {}x{}",
@@ -93,6 +82,18 @@ impl ShellGuiState {
             ));
             return;
         };
+        self.finish_region_with_cropped(rect, confirm, cropped);
+    }
+
+    pub(super) fn finish_region_with_cropped(
+        &mut self,
+        rect: kaze_capture::screenshot_geometry::LogicalRect,
+        confirm: kaze_capture::ConfirmAction,
+        cropped: kaze_capture::ScreencopyImage,
+    ) {
+        use kaze_capture::screenshot_image::{encode, ScreenshotFormat};
+        use kaze_capture::ConfirmAction;
+
         match confirm {
             ConfirmAction::Annotate => {
                 self.open_annotation_overlay(Some(cropped));
@@ -150,6 +151,9 @@ impl ShellGuiState {
                 ScreenshotFormat::Png => "image/png",
             };
             if matches!(format, ScreenshotFormat::Png) {
+                if self.live_mode {
+                    self.owned_clipboard_selection = Some(None);
+                }
                 self.pending_clipboard_ops
                     .push(PendingClipboardOp::CopyImagePng(encoded.clone()));
             }
@@ -224,9 +228,9 @@ impl ShellGuiState {
         self.annotation_overlay = Some(overlay);
         self.annotation_preview = None;
         self.annotation_preview_dirty = true;
-        self.panel_manager
-            .open(PanelId::Custom("annotate".to_owned()));
+        self.open_panel_and_sync(PanelId::Custom("annotate".to_owned()));
         self.dirty = true;
+        self.mark_panel_dirty();
     }
 
     const ANNOTATION_SWATCHES: [[u8; 4]; 6] = [
@@ -271,7 +275,7 @@ impl ShellGuiState {
         self.annotation_overlay = None;
         self.annotation_preview = None;
         self.annotation_preview_dirty = false;
-        self.panel_manager.close();
+        self.close_panel_and_sync();
         self.open_pin_overlay(
             exported,
             LogicalRect {
@@ -282,6 +286,7 @@ impl ShellGuiState {
             },
         );
         self.dirty = true;
+        self.mark_panel_dirty();
     }
 
     fn export_annotation(&mut self, save_file: bool, copy_clip: bool) {
@@ -299,6 +304,9 @@ impl ShellGuiState {
             return;
         }
         if copy_clip {
+            if self.live_mode {
+                self.owned_clipboard_selection = Some(None);
+            }
             self.pending_clipboard_ops
                 .push(PendingClipboardOp::CopyImagePng(png_bytes.clone()));
             if self.live_mode {
@@ -364,9 +372,7 @@ impl ShellGuiState {
                         "c" => {
                             self.export_annotation(false, true);
                             if self.settings.config.shell.screenshot.close_on_copy {
-                                self.annotation_overlay = None;
-                                self.annotation_preview = None;
-                                self.panel_manager.close();
+                                self.close_panel_and_sync();
                             }
                             self.dirty = true;
                             self.mark_panel_dirty();
@@ -375,9 +381,7 @@ impl ShellGuiState {
                         "s" => {
                             self.export_annotation(true, false);
                             if self.settings.config.shell.screenshot.close_on_save {
-                                self.annotation_overlay = None;
-                                self.annotation_preview = None;
-                                self.panel_manager.close();
+                                self.close_panel_and_sync();
                             }
                             self.dirty = true;
                             self.mark_panel_dirty();
@@ -401,11 +405,9 @@ impl ShellGuiState {
                                 return true;
                             }
                         }
-                        self.annotation_overlay = None;
-                        self.annotation_preview = None;
-                        self.annotation_preview_dirty = false;
-                        self.panel_manager.close();
+                        self.close_panel_and_sync();
                         self.dirty = true;
+                        self.mark_panel_dirty();
                         return true;
                     }
                     "BackSpace" | "Backspace" => {
@@ -595,9 +597,7 @@ impl ShellGuiState {
                         "annotate:copy" => {
                             self.export_annotation(false, true);
                             if self.settings.config.shell.screenshot.close_on_copy {
-                                self.annotation_overlay = None;
-                                self.annotation_preview = None;
-                                self.panel_manager.close();
+                                self.close_panel_and_sync();
                             }
                             self.dirty = true;
                             self.mark_panel_dirty();
@@ -606,19 +606,16 @@ impl ShellGuiState {
                         "annotate:save" => {
                             self.export_annotation(true, false);
                             if self.settings.config.shell.screenshot.close_on_save {
-                                self.annotation_overlay = None;
-                                self.annotation_preview = None;
-                                self.panel_manager.close();
+                                self.close_panel_and_sync();
                             }
                             self.dirty = true;
                             self.mark_panel_dirty();
                             return true;
                         }
                         "annotate:close" => {
-                            self.annotation_overlay = None;
-                            self.annotation_preview = None;
-                            self.panel_manager.close();
+                            self.close_panel_and_sync();
                             self.dirty = true;
+                            self.mark_panel_dirty();
                             return true;
                         }
                         _ => {}
@@ -962,7 +959,7 @@ impl ShellGuiState {
                     text: (*label).to_owned(),
                     font_family: String::new(),
                     font_size: 11.5,
-                    font_weight: if selected { 700 } else { 500 },
+                    font_weight: if selected { 800 } else { 600 },
                     italic: false,
                     color: if selected {
                         ColorF::rgba(on_primary.r, on_primary.g, on_primary.b, 1.0)
@@ -1001,7 +998,7 @@ impl ShellGuiState {
                 text: format!("{active_width:.0}px"),
                 font_family: String::new(),
                 font_size: 11.0,
-                font_weight: 500,
+                font_weight: 600,
                 italic: false,
                 color: ColorF::rgba(fg.r, fg.g, fg.b, 0.78),
                 align: TextAlign::Center,
@@ -1043,7 +1040,7 @@ impl ShellGuiState {
                 text: fill_label.to_owned(),
                 font_family: String::new(),
                 font_size: 11.5,
-                font_weight: if fill_active { 600 } else { 500 },
+                font_weight: if fill_active { 700 } else { 600 },
                 italic: false,
                 color: if fill_active {
                     ColorF::rgba(on_primary.r, on_primary.g, on_primary.b, 1.0)
@@ -1088,7 +1085,7 @@ impl ShellGuiState {
                 text: "Clear".to_owned(),
                 font_family: String::new(),
                 font_size: 11.5,
-                font_weight: 500,
+                font_weight: 600,
                 italic: false,
                 color: ColorF::rgba(fg.r, fg.g, fg.b, if has_items { 1.0 } else { 0.42 }),
                 align: TextAlign::Center,
@@ -1142,7 +1139,7 @@ impl ShellGuiState {
                     text: (*label).to_owned(),
                     font_family: String::new(),
                     font_size: 11.5,
-                    font_weight: if selected { 600 } else { 500 },
+                    font_weight: if selected { 700 } else { 600 },
                     italic: false,
                     color,
                     align: TextAlign::Center,

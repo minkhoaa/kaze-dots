@@ -55,7 +55,7 @@ impl Default for TextSpec {
             text: String::new(),
             font_family: String::new(),
             font_size: 14.0,
-            font_weight: 400,
+            font_weight: 600,
             italic: false,
             scale: 1.0,
             max_width: None,
@@ -436,11 +436,33 @@ impl ExactTextEngine {
     }
 
     pub fn trim_idle(&mut self) {
-        self.raster_cache.trim_to(48);
-        self.measure_cache.trim_to(128);
-        if self.swash_ops >= 128 {
+        self.raster_cache.trim_to(16);
+        self.measure_cache.trim_to(64);
+        if self.swash_ops > 0 {
             self.swash_cache = SwashCache::new();
             self.swash_ops = 0;
+        }
+        let has_shared_faces = self
+            .font_system
+            .db()
+            .faces()
+            .any(|face| matches!(face.source, cosmic_text::fontdb::Source::SharedFile(..)));
+        if has_shared_faces {
+            let empty = FontSystem::new_with_locale_and_db(
+                String::new(),
+                cosmic_text::fontdb::Database::new(),
+            );
+            let prev = std::mem::replace(&mut self.font_system, empty);
+            let (locale, mut db) = prev.into_locale_and_db();
+            let shared_ids: Vec<_> = db
+                .faces()
+                .filter(|face| matches!(face.source, cosmic_text::fontdb::Source::SharedFile(..)))
+                .map(|face| face.id)
+                .collect();
+            for id in shared_ids {
+                db.make_face_data_unshared(id);
+            }
+            self.font_system = FontSystem::new_with_locale_and_db(locale, db);
         }
     }
 
@@ -1151,8 +1173,16 @@ mod tests {
         assert!(engine.cache_lengths().0 > 128);
         assert!(engine.cache_lengths().1 > 48);
         engine.trim_idle();
-        assert!(engine.cache_lengths().0 <= 128);
-        assert!(engine.cache_lengths().1 <= 48);
+        assert!(engine.cache_lengths().0 <= 64);
+        assert!(engine.cache_lengths().1 <= 16);
+        assert!(
+            !engine
+                .font_system
+                .db()
+                .faces()
+                .any(|face| matches!(face.source, cosmic_text::fontdb::Source::SharedFile(..))),
+            "trim_idle must unmap shared font files"
+        );
         let check = TextSpec {
             text: "AfterTrim".to_owned(),
             font_size: 12.0,

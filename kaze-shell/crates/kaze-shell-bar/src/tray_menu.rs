@@ -1036,7 +1036,7 @@ impl TrayMenu {
                     text: row.label.clone(),
                     font_family: String::new(),
                     font_size: 13.0,
-                    font_weight: if is_hovered { 600 } else { 500 },
+                    font_weight: if is_hovered { 700 } else { 600 },
                     italic: false,
                     color: text_color,
                     align: TextAlign::Start,

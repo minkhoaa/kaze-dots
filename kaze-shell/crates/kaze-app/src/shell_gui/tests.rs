@@ -4598,3 +4598,1633 @@ fn control_center_screenshot_buttons_use_native_region_overlay_and_close_panel()
     assert_eq!(state.pending_screenshot.as_deref(), Some("fullscreen"));
     assert!(state.pending_screenshot_delay_ms >= 100);
 }
+
+#[test]
+fn region_capture_pointer_drag_and_right_click_cancel_with_rendered_panel() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::{ScreencopyImage, ScreenshotRegionOverlay};
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 200;
+    state.monitor_h = 100;
+    state.click_on_release = true;
+    let desktop = LogicalRect {
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 100,
+    };
+    let frozen =
+        ScreencopyImage::from_raw(200, 100, vec![90u8; 200 * 100 * 4]).expect("frozen image");
+    state.region_overlay = Some((
+        ScreenshotRegionOverlay::new(desktop, None, false, false),
+        Some(frozen),
+        (0, 0, 200, 100),
+    ));
+    state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
+    let surfaces = state.render_surface_specs(200, 100);
+    assert_eq!(
+        state.rendered_panel,
+        Some(PanelId::Custom("region-capture".to_owned()))
+    );
+    assert!(!state.motion.has_panel_animations());
+    assert!(!surfaces
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-panel-shield"));
+    assert_eq!(
+        state.desired_cursor_shape(Some("kaze-panel")),
+        CursorShape::Crosshair
+    );
+
+    assert!(!state.handle_input("kaze-panel", InputEvent::Move(Point { x: 10.0, y: 10.0 })));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 20.0, y: 15.0 },
+            button: 0x110,
+        }
+    ));
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(Point { x: 120.0, y: 75.0 })));
+    let drag_sel = state
+        .region_overlay
+        .as_ref()
+        .and_then(|(ov, _, _)| ov.valid_selection())
+        .expect("selection updated during drag");
+    assert_eq!(drag_sel.width, 100);
+    assert_eq!(drag_sel.height, 60);
+
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: Point { x: 120.0, y: 75.0 },
+            button: 0x110,
+        }
+    ));
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.region_overlay.is_none());
+    assert_eq!(state.last_region_rect, Some(drag_sel));
+    assert!(state
+        .pending_clipboard_ops
+        .iter()
+        .any(|op| matches!(op, PendingClipboardOp::CopyImagePng(bytes) if !bytes.is_empty())));
+
+    state.region_overlay = Some((
+        ScreenshotRegionOverlay::new(desktop, None, false, false),
+        None,
+        (0, 0, 200, 100),
+    ));
+    state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
+    let _ = state.render_surface_specs(200, 100);
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: Point { x: 30.0, y: 30.0 },
+            button: 0x111,
+        }
+    ));
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.region_overlay.is_none());
+}
+
+#[test]
+fn eyedropper_and_annotate_pointer_motion_reach_handlers_when_rendered() {
+    use kaze_capture::screenshot_image::{CursorToggleStatus, FrozenScreenshot, ScreenshotImage};
+    use kaze_capture::{ColorPickerOverlay, ScreencopyImage};
+    use kaze_wayland::core_wl::wayland_connection::OutputId;
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 200;
+    state.monitor_h = 100;
+    state.click_on_release = true;
+    let img = ScreencopyImage::from_raw(200, 100, vec![120u8; 200 * 100 * 4]).expect("img");
+    let frame = FrozenScreenshot {
+        output: OutputId(1),
+        image: ScreenshotImage {
+            image: img.clone(),
+            alternative: None,
+            cursor_visible: false,
+            cursor_status: CursorToggleStatus::NotCaptured,
+        },
+    };
+    state.eyedropper_overlay = Some((
+        ColorPickerOverlay::new(vec![frame], None),
+        vec![("eDP-1".to_owned(), 1, 200, 100)],
+        false,
+    ));
+    state.open_panel_and_sync(PanelId::Custom("eyedropper".to_owned()));
+    let _ = state.render_surface_specs(200, 100);
+    assert_eq!(
+        state.desired_cursor_shape(Some("kaze-panel")),
+        CursorShape::Crosshair
+    );
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(Point { x: 50.0, y: 40.0 })));
+    assert_eq!(
+        state
+            .eyedropper_overlay
+            .as_ref()
+            .and_then(|(ov, _, _)| ov.sample_pixel()),
+        Some((OutputId(1), 50, 40))
+    );
+
+    state.open_annotation_overlay(Some(img));
+    let _ = state.render_surface_specs(640, 480);
+    assert_eq!(
+        state.desired_cursor_shape(Some("kaze-panel")),
+        CursorShape::Crosshair
+    );
+    let canvas_rect = state
+        .annotation_overlay
+        .as_ref()
+        .expect("annotation overlay")
+        .display_rect();
+    let p0 = Point {
+        x: (canvas_rect.x + canvas_rect.width * 0.25) as f32,
+        y: (canvas_rect.y + canvas_rect.height * 0.25) as f32,
+    };
+    let p1 = Point {
+        x: (canvas_rect.x + canvas_rect.width * 0.75) as f32,
+        y: (canvas_rect.y + canvas_rect.height * 0.75) as f32,
+    };
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Press {
+            position: p0,
+            button: 0x110,
+        }
+    ));
+    assert!(state
+        .annotation_overlay
+        .as_ref()
+        .is_some_and(|ov| ov.has_active_gesture()));
+    assert!(state.handle_input("kaze-panel", InputEvent::Move(p1)));
+    assert!(state.handle_input(
+        "kaze-panel",
+        InputEvent::Release {
+            position: p1,
+            button: 0x110,
+        }
+    ));
+    let stroke_points = state
+        .annotation_overlay
+        .as_ref()
+        .and_then(|ov| ov.document.annotations().first())
+        .map(|item| item.points.len())
+        .unwrap_or(0);
+    assert!(stroke_points >= 2);
+}
+
+#[test]
+fn sync_panel_lifecycle_cancels_network_bluetooth_and_polkit_prompts_on_close_or_switch() {
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    state.cc_network_prompt = Some(CcNetworkPrompt {
+        id: "secret:42".to_owned(),
+        title: "HomeWifi".to_owned(),
+        subtitle: "802-11-wireless-security".to_owned(),
+        error: String::new(),
+        ap_path: None,
+        is_enterprise: false,
+        username: TextInput::new(""),
+        password: TextInput::new("pass"),
+        revealed: false,
+        focus_identity: false,
+    });
+    state.cc_bluetooth_pairing = Some(CcBluetoothPairing {
+        id: "btpair:7".to_owned(),
+        device_name: "Headset".to_owned(),
+        kind: 0,
+        pin: "123456".to_owned(),
+        input: TextInput::new(""),
+    });
+
+    state.open_panel_and_sync(PanelId::Launcher);
+    assert!(state.cc_network_prompt.is_none());
+    assert!(state.cc_bluetooth_pairing.is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondNetworkSecret {
+            id,
+            password: None,
+            ..
+        } if id == "secret:42"
+    )));
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondBluetoothPairing {
+            id,
+            accepted: false,
+            ..
+        } if id == "btpair:7"
+    )));
+
+    state.pending_media_net.clear();
+    state.open_panel_and_sync(PanelId::Custom("polkit".into()));
+    state.polkit_cookie = Some("cookie-99".to_owned());
+    state.polkit_authenticating = true;
+    state.polkit.set_password("hunter2");
+
+    state.close_panel_and_sync();
+    assert!(state.polkit_cookie.is_none());
+    assert!(!state.polkit_authenticating);
+    assert!(state.polkit.password_mask().is_empty());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::CancelPolkit { cookie } if cookie == "cookie-99"
+    )));
+}
+
+#[test]
+fn clipboard_thumbnail_id_hashes_content_and_compositor_kind_maps_all_known_names() {
+    let a = wayland_loop::clipboard_thumbnail_id(&[1, 2, 3, 4]);
+    let b = wayland_loop::clipboard_thumbnail_id(&[1, 2, 3, 5]);
+    let a2 = wayland_loop::clipboard_thumbnail_id(&[1, 2, 3, 4]);
+    assert_eq!(a, a2);
+    assert_ne!(a, b);
+
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("hyprland"),
+        CompositorKind::Hyprland
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("niri"),
+        CompositorKind::Niri
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("sway"),
+        CompositorKind::Sway
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("labwc"),
+        CompositorKind::Labwc
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("mango"),
+        CompositorKind::Mango
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("dwl"),
+        CompositorKind::Dwl
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("kde"),
+        CompositorKind::Kde
+    );
+    assert_eq!(
+        wayland_loop::wayland_compositor_kind_from_name("unknown"),
+        CompositorKind::Unknown
+    );
+}
+
+#[test]
+fn network_password_submit_uses_secure_buffer() {
+    let mut state = ShellGuiState::new();
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    state.cc_network_prompt = Some(CcNetworkPrompt {
+        id: "secret:55".to_owned(),
+        title: "Office".to_owned(),
+        subtitle: "802-11-wireless-security".to_owned(),
+        error: String::new(),
+        ap_path: None,
+        is_enterprise: false,
+        username: TextInput::new(""),
+        password: TextInput::new("top-secret"),
+        revealed: false,
+        focus_identity: false,
+    });
+    let _ = state.parity_control_action("network-password-submit");
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondNetworkSecret {
+            id,
+            password: Some(buf),
+            ..
+        } if id == "secret:55" && buf.bytes() == b"top-secret"
+    )));
+}
+
+#[test]
+fn lock_auth_rejects_stale_generation_and_polkit_fails_closed_while_locked() {
+    let mut state = ShellGuiState::new();
+    state.begin_lock(false);
+    assert!(state.locked);
+
+    let (unlocked, restart) = wayland_loop::apply_lock_auth_events(
+        &mut state,
+        2,
+        vec![
+            live_session::LockAuthEvent::PamResult {
+                generation: 1,
+                ok: true,
+                message: String::new(),
+            },
+            live_session::LockAuthEvent::FingerprintAuthenticated { generation: 1 },
+        ],
+    );
+    assert!(!unlocked);
+    assert!(!restart);
+    assert!(state.locked);
+
+    let cancel_dmenu = wayland_loop::apply_polkit_requested(
+        &mut state,
+        "cookie-locked".to_owned(),
+        "Authenticate".to_owned(),
+        "dialog-password".to_owned(),
+        vec![1000],
+    );
+    assert!(!cancel_dmenu);
+    assert!(state.polkit_cookie.is_none());
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::CancelPolkit { cookie } if cookie == "cookie-locked"
+    )));
+
+    let (unlocked, restart) = wayland_loop::apply_lock_auth_events(
+        &mut state,
+        2,
+        vec![live_session::LockAuthEvent::PamResult {
+            generation: 2,
+            ok: true,
+            message: String::new(),
+        }],
+    );
+    assert!(unlocked);
+    assert!(!restart);
+    assert!(!state.locked);
+
+    let (unlocked_again, _) = wayland_loop::apply_lock_auth_events(
+        &mut state,
+        2,
+        vec![live_session::LockAuthEvent::FingerprintAuthenticated { generation: 2 }],
+    );
+    assert!(!unlocked_again);
+}
+
+#[test]
+fn network_and_bluetooth_prompts_reject_while_locked_and_replace_cancels_previous() {
+    let mut state = ShellGuiState::new();
+    state.begin_lock(false);
+
+    wayland_loop::apply_network_secret_requested(
+        &mut state,
+        "secret:locked".to_owned(),
+        "Office".to_owned(),
+        "Enter password".to_owned(),
+        false,
+    );
+    assert!(state.cc_network_prompt.is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondNetworkSecret {
+            id,
+            password: None,
+            ..
+        } if id == "secret:locked"
+    )));
+
+    wayland_loop::apply_bluetooth_pairing_requested(
+        &mut state,
+        "pair:locked".to_owned(),
+        "Headset".to_owned(),
+        0,
+        "123456".to_owned(),
+    );
+    assert!(state.cc_bluetooth_pairing.is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondBluetoothPairing {
+            id,
+            accepted: false,
+            ..
+        } if id == "pair:locked"
+    )));
+
+    state.locked = false;
+    state.pending_media_net.clear();
+    let _ = wayland_loop::apply_polkit_requested(
+        &mut state,
+        "cookie-1".to_owned(),
+        "First".to_owned(),
+        "dialog-password".to_owned(),
+        vec![1000],
+    );
+    let _ = wayland_loop::apply_polkit_requested(
+        &mut state,
+        "cookie-2".to_owned(),
+        "Second".to_owned(),
+        "dialog-password".to_owned(),
+        vec![1000],
+    );
+    assert_eq!(state.polkit_cookie.as_deref(), Some("cookie-2"));
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::CancelPolkit { cookie } if cookie == "cookie-1"
+    )));
+
+    state.pending_media_net.clear();
+    state.close_panel_and_sync();
+    wayland_loop::apply_network_secret_requested(
+        &mut state,
+        "secret:orphan".to_owned(),
+        "Guest".to_owned(),
+        "Enter password".to_owned(),
+        false,
+    );
+    wayland_loop::apply_bluetooth_pairing_requested(
+        &mut state,
+        "pair:orphan".to_owned(),
+        "Speaker".to_owned(),
+        0,
+        "654321".to_owned(),
+    );
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.begin_lock(false));
+    assert!(state.cc_network_prompt.is_none());
+    assert!(state.cc_bluetooth_pairing.is_none());
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondNetworkSecret {
+            id,
+            password: None,
+            ..
+        } if id == "secret:orphan"
+    )));
+    assert!(state.pending_media_net.iter().any(|cmd| matches!(
+        cmd,
+        LiveMediaNetCommand::RespondBluetoothPairing {
+            id,
+            accepted: false,
+            ..
+        } if id == "pair:orphan"
+    )));
+}
+
+#[test]
+fn blocking_hook_runner_enforces_timeout_and_kills_process_group() {
+    let mut cfg = kaze_config::config_types::Config::default();
+    cfg.hooks.commands.insert(
+        kaze_config::config_types::HookKind::LoggingOut,
+        vec!["true".to_owned()],
+    );
+    let manager =
+        wayland_loop::build_hook_manager_with_blocking_timeout(&cfg, Duration::from_millis(250));
+    assert!(manager.fire_blocking(kaze_hooks::HookKind::LoggingOut));
+
+    assert!(wayland_loop::run_blocking_hook_command(
+        "test \"$HOOK_TEST_VAL\" = ok",
+        &[kaze_hooks::EnvOverride::new("HOOK_TEST_VAL", "ok")],
+        Duration::from_millis(500),
+    ));
+    assert!(!wayland_loop::run_blocking_hook_command(
+        "exit 1",
+        &[],
+        Duration::from_millis(500),
+    ));
+
+    let tmp = tempfile::tempdir().expect("tempdir for blocking hook test");
+    let pid_file = tmp.path().join("child.pid");
+    let mut hang_cfg = kaze_config::config_types::Config::default();
+    hang_cfg.hooks.commands.insert(
+        kaze_config::config_types::HookKind::ShuttingDown,
+        vec![format!(
+            "sleep 30 & pid=$!; printf '%s' \"$pid\" > '{}'; wait",
+            pid_file.display()
+        )],
+    );
+    let hang_manager = wayland_loop::build_hook_manager_with_blocking_timeout(
+        &hang_cfg,
+        Duration::from_millis(250),
+    );
+    let start = Instant::now();
+    let ok = hang_manager.fire_blocking(kaze_hooks::HookKind::ShuttingDown);
+    let elapsed = start.elapsed();
+    assert!(!ok);
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+        "blocking hook did not terminate near timeout: {elapsed:?}"
+    );
+    let raw = std::fs::read_to_string(&pid_file).expect("child pid file written before timeout");
+    let child_pid: libc::pid_t = raw.trim().parse().expect("valid child pid");
+    assert!(child_pid > 0);
+    let mut dead = false;
+    for _ in 0..25 {
+        if unsafe { libc::kill(child_pid, 0) } != 0 {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        dead,
+        "child process {child_pid} survived process-group kill"
+    );
+
+    assert!(wayland_loop::run_blocking_hook_command_fallback(
+        "true",
+        &[],
+        Duration::from_millis(500),
+    ));
+    let fallback_pid_file = tmp.path().join("fallback-child.pid");
+    let fallback_cmd = format!(
+        "sleep 30 & pid=$!; printf '%s' \"$pid\" > '{}'; wait",
+        fallback_pid_file.display()
+    );
+    let fb_start = Instant::now();
+    let fb_ok = wayland_loop::run_blocking_hook_command_fallback(
+        &fallback_cmd,
+        &[],
+        Duration::from_millis(250),
+    );
+    let fb_elapsed = fb_start.elapsed();
+    assert!(!fb_ok);
+    assert!(
+        fb_elapsed >= Duration::from_millis(200) && fb_elapsed < Duration::from_secs(2),
+        "fallback hook did not terminate near timeout: {fb_elapsed:?}"
+    );
+    let fb_raw = std::fs::read_to_string(&fallback_pid_file)
+        .expect("fallback child pid file written before timeout");
+    let fb_child_pid: libc::pid_t = fb_raw.trim().parse().expect("valid fallback child pid");
+    assert!(fb_child_pid > 0);
+    let mut fb_dead = false;
+    for _ in 0..25 {
+        if unsafe { libc::kill(fb_child_pid, 0) } != 0 {
+            fb_dead = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        fb_dead,
+        "fallback child process {fb_child_pid} survived process-group kill"
+    );
+}
+
+#[test]
+fn switcher_thumbnail_capture_retries_transient_errors_and_respects_budget() {
+    use kaze_capture::{
+        pointer_cursor_capture::CapturedCursor, screenshot_capture::CaptureBackend,
+        screenshot_geometry::LogicalRect, CaptureError, Result as CaptureResult, ScreencopyImage,
+    };
+    use kaze_wayland::core_wl::wayland_connection::OutputId;
+    use std::collections::VecDeque;
+
+    struct MockBackend {
+        responses: VecDeque<CaptureResult<ScreencopyImage>>,
+        calls: usize,
+        deadlines: Vec<Instant>,
+        delay: Duration,
+    }
+
+    impl CaptureBackend for MockBackend {
+        fn available(&self) -> bool {
+            true
+        }
+        fn cursor_available(&self) -> bool {
+            false
+        }
+        fn output_frame(
+            &mut self,
+            _output: OutputId,
+            _region: Option<LogicalRect>,
+            _overlay_cursor: bool,
+            _deadline: Instant,
+        ) -> CaptureResult<ScreencopyImage> {
+            Err(CaptureError::Unavailable)
+        }
+        fn cursor_frame(
+            &mut self,
+            _output: OutputId,
+            _deadline: Instant,
+        ) -> CaptureResult<CapturedCursor> {
+            Err(CaptureError::Unavailable)
+        }
+        fn toplevel_frame(
+            &mut self,
+            _handle: &str,
+            deadline: Instant,
+        ) -> CaptureResult<ScreencopyImage> {
+            self.calls += 1;
+            self.deadlines.push(deadline);
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            self.responses
+                .pop_front()
+                .unwrap_or(Err(CaptureError::Timeout))
+        }
+    }
+
+    let ok_frame = || {
+        ScreencopyImage::from_raw(2, 2, [0xee, 0x23, 0x9f, 0xff].repeat(4))
+            .expect("valid screencopy frame")
+    };
+
+    let mut retry_timeout = MockBackend {
+        responses: VecDeque::from([Err(CaptureError::Timeout), Ok(ok_frame())]),
+        calls: 0,
+        deadlines: Vec::new(),
+        delay: Duration::ZERO,
+    };
+    let batch_budget = Instant::now() + Duration::from_secs(1);
+    let captured = wayland_loop::capture_toplevel_frame_with_retry(
+        &mut retry_timeout,
+        "win-1",
+        batch_budget,
+        Duration::from_millis(250),
+        2,
+    );
+    assert!(captured.is_some());
+    assert_eq!(retry_timeout.calls, 2);
+    assert!(retry_timeout.deadlines.iter().all(|&d| d <= batch_budget));
+
+    let mut retry_protocol = MockBackend {
+        responses: VecDeque::from([
+            Err(CaptureError::Protocol("image copy frame failed (2)".into())),
+            Ok(ok_frame()),
+        ]),
+        calls: 0,
+        deadlines: Vec::new(),
+        delay: Duration::ZERO,
+    };
+    let captured = wayland_loop::capture_toplevel_frame_with_retry(
+        &mut retry_protocol,
+        "win-2",
+        Instant::now() + Duration::from_secs(1),
+        Duration::from_millis(250),
+        2,
+    );
+    assert!(captured.is_some());
+    assert_eq!(retry_protocol.calls, 2);
+
+    let mut unavailable = MockBackend {
+        responses: VecDeque::from([Err(CaptureError::Unavailable), Ok(ok_frame())]),
+        calls: 0,
+        deadlines: Vec::new(),
+        delay: Duration::ZERO,
+    };
+    let captured = wayland_loop::capture_toplevel_frame_with_retry(
+        &mut unavailable,
+        "win-3",
+        Instant::now() + Duration::from_secs(1),
+        Duration::from_millis(250),
+        2,
+    );
+    assert!(captured.is_none());
+    assert_eq!(unavailable.calls, 1);
+
+    let mut expired = MockBackend {
+        responses: VecDeque::from([Ok(ok_frame())]),
+        calls: 0,
+        deadlines: Vec::new(),
+        delay: Duration::ZERO,
+    };
+    let captured = wayland_loop::capture_toplevel_frame_with_retry(
+        &mut expired,
+        "win-4",
+        Instant::now(),
+        Duration::from_millis(250),
+        2,
+    );
+    assert!(captured.is_none());
+    assert_eq!(expired.calls, 0);
+
+    let mut slow_batch = MockBackend {
+        responses: VecDeque::new(),
+        calls: 0,
+        deadlines: Vec::new(),
+        delay: Duration::from_millis(30),
+    };
+    let tight_batch = Instant::now() + Duration::from_millis(75);
+    for idx in 0..8 {
+        let _ = wayland_loop::capture_toplevel_frame_with_retry(
+            &mut slow_batch,
+            &format!("win-slow-{idx}"),
+            tight_batch,
+            Duration::from_millis(250),
+            2,
+        );
+    }
+    assert!(slow_batch.calls <= 4);
+    assert!(slow_batch.deadlines.iter().all(|&d| d <= tight_batch));
+}
+
+#[test]
+fn network_prompt_initializes_password_input_as_secret() {
+    let mut state = ShellGuiState::new();
+    wayland_loop::apply_network_secret_requested(
+        &mut state,
+        "secret:wpa".to_owned(),
+        "HomeWifi".to_owned(),
+        "Enter Wi-Fi password".to_owned(),
+        false,
+    );
+    let prompt = state.cc_network_prompt.as_mut().expect("network prompt");
+    let _ = prompt.password.handle_key(
+        kaze_ui::kit_controls::TextKey::Text("super-secret-wifi"),
+        kaze_ui::kit_controls::TextModifiers::default(),
+        1,
+    );
+    let _ = prompt.password.handle_key(
+        kaze_ui::kit_controls::TextKey::Left,
+        kaze_ui::kit_controls::TextModifiers::default(),
+        2,
+    );
+    let cursor_before = prompt.password.cursor();
+    assert_eq!(cursor_before, "super-secret-wifi".len() - 1);
+    let dbg = format!("{:?}", prompt.password);
+    assert!(!dbg.contains("super-secret-wifi"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    let mut revealed_clone = prompt.password.clone();
+    revealed_clone.set_password(false);
+    assert_eq!(revealed_clone.cursor(), cursor_before);
+    let revealed_dbg = format!("{revealed_clone:?}");
+    assert!(!revealed_dbg.contains("super-secret-wifi"));
+    assert!(revealed_dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn screen_capture_coordinator_schedules_cancels_and_rejects_stale_results() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::ScreencopyImage;
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 640;
+    state.monitor_h = 360;
+    assert!(state.screen_capture.next_deadline().is_none());
+    assert!(!state.screen_capture.is_active());
+
+    let t0 = Instant::now();
+    state.open_panel_and_sync(PanelId::Custom("color-picker".to_owned()));
+    let gen_a = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Eyedropper {
+                reopen_color_picker: true,
+                monitor_w: 640,
+                monitor_h: 360,
+            },
+            SCREEN_CAPTURE_HIDE_DELAY,
+            t0,
+        )
+        .expect("eyedropper scheduled");
+    assert!(state.panel_manager.active().is_none());
+    assert!(state.motion.closing_panel_surface().is_none());
+    assert_eq!(
+        state.screen_capture.next_deadline(),
+        Some(t0 + SCREEN_CAPTURE_HIDE_DELAY)
+    );
+    assert!(state
+        .screen_capture
+        .take_due(t0 + Duration::from_millis(30))
+        .is_none());
+
+    let dispatch_a = state
+        .screen_capture
+        .take_due(t0 + SCREEN_CAPTURE_HIDE_DELAY)
+        .expect("eyedropper ready after hide delay");
+    let cancel_a = match dispatch_a {
+        ScreenCaptureDispatch::SpawnWorker {
+            generation, cancel, ..
+        } => {
+            assert_eq!(generation, gen_a);
+            cancel
+        }
+        _ => panic!("expected SpawnWorker for eyedropper"),
+    };
+    assert!(!cancel_a.load(Ordering::Acquire));
+
+    let desktop = LogicalRect {
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 360,
+    };
+    let gen_b = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Annotate {
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(70),
+        )
+        .expect("annotate scheduled");
+    assert_ne!(gen_a, gen_b);
+    assert!(cancel_a.load(Ordering::Acquire));
+
+    let dispatch_b = state
+        .screen_capture
+        .take_due(t0 + Duration::from_millis(70))
+        .expect("annotate immediate dispatch");
+    let cancel_b = match dispatch_b {
+        ScreenCaptureDispatch::SpawnWorker {
+            generation, cancel, ..
+        } => {
+            assert_eq!(generation, gen_b);
+            cancel
+        }
+        _ => panic!("expected SpawnWorker for annotate"),
+    };
+
+    let stale_img = ScreencopyImage::from_raw(4, 4, vec![255u8; 4 * 4 * 4]).expect("img");
+    state.apply_background_job(CaptureJobResult::ScreenCaptureReady {
+        generation: gen_a,
+        payload: ScreenCapturePayload::Annotate {
+            captured: Some(stale_img),
+        },
+    });
+    assert!(state.annotation_overlay.is_none());
+    assert!(state.screen_capture.is_active());
+
+    let fresh_img = ScreencopyImage::from_raw(8, 6, vec![128u8; 8 * 6 * 4]).expect("img");
+    state.apply_background_job(CaptureJobResult::ScreenCaptureReady {
+        generation: gen_b,
+        payload: ScreenCapturePayload::Annotate {
+            captured: Some(fresh_img),
+        },
+    });
+    assert!(!cancel_b.load(Ordering::Acquire));
+    assert!(!state.screen_capture.is_active());
+    assert!(state.screen_capture.next_deadline().is_none());
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("annotate".to_owned()))
+    );
+    assert_eq!(
+        state
+            .annotation_overlay
+            .as_ref()
+            .and_then(|o| o.background())
+            .map(ScreencopyImage::dimensions),
+        Some((8, 6))
+    );
+
+    let (geom_tx, geom_rx) = std::sync::mpsc::channel();
+    state.pending_region_geom_tx = Some(geom_tx);
+    let gen_region = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Region {
+                freeze: true,
+                confirm: false,
+                remember: false,
+                last_region: None,
+                desktop,
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(90),
+        )
+        .expect("region scheduled");
+    let cancel_region = match state
+        .screen_capture
+        .take_due(t0 + Duration::from_millis(90))
+        .expect("region dispatch")
+    {
+        ScreenCaptureDispatch::SpawnWorker {
+            generation, cancel, ..
+        } => {
+            assert_eq!(generation, gen_region);
+            cancel
+        }
+        _ => panic!("expected SpawnWorker for frozen region"),
+    };
+    state.open_panel_and_sync(PanelId::Launcher);
+    assert!(cancel_region.load(Ordering::Acquire));
+    assert!(!state.screen_capture.is_active());
+    assert!(geom_rx.try_recv().is_err());
+    state.apply_background_job(CaptureJobResult::ScreenCaptureReady {
+        generation: gen_region,
+        payload: ScreenCapturePayload::Region {
+            frozen: None,
+            desktop,
+            confirm: false,
+            remember: false,
+            last_region: None,
+        },
+    });
+    assert_eq!(state.panel_manager.active(), Some(&PanelId::Launcher));
+    assert!(state.region_overlay.is_none());
+
+    let (geom_tx2, geom_rx2) = std::sync::mpsc::channel();
+    state.pending_region_geom_tx = Some(geom_tx2);
+    let gen_lock = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Region {
+                freeze: true,
+                confirm: false,
+                remember: false,
+                last_region: None,
+                desktop,
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(120),
+        )
+        .expect("region before lock");
+    let cancel_lock = match state
+        .screen_capture
+        .take_due(t0 + Duration::from_millis(120))
+        .expect("region dispatch before lock")
+    {
+        ScreenCaptureDispatch::SpawnWorker { cancel, .. } => cancel,
+        _ => panic!("expected SpawnWorker"),
+    };
+    assert!(state.begin_lock(false));
+    assert!(cancel_lock.load(Ordering::Acquire));
+    assert!(!state.screen_capture.is_active());
+    assert!(matches!(
+        geom_rx2.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    state.apply_background_job(CaptureJobResult::ScreenCaptureReady {
+        generation: gen_lock,
+        payload: ScreenCapturePayload::Region {
+            frozen: None,
+            desktop,
+            confirm: false,
+            remember: false,
+            last_region: None,
+        },
+    });
+    assert!(state.region_overlay.is_none());
+    assert!(state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Annotate {
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(130),
+        )
+        .is_none());
+
+    state.locked = false;
+    let _gen_unfrozen = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Region {
+                freeze: false,
+                confirm: false,
+                remember: false,
+                last_region: None,
+                desktop,
+                focused_output: None,
+            },
+            SCREEN_CAPTURE_HIDE_DELAY,
+            t0 + Duration::from_millis(150),
+        )
+        .expect("unfrozen region");
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0 + Duration::from_millis(150) + SCREEN_CAPTURE_HIDE_DELAY,
+    );
+    assert!(!state.screen_capture.is_active());
+    assert_eq!(state.screen_capture.active_worker_count(), 0);
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("region-capture".to_owned()))
+    );
+    assert!(state.region_overlay.is_some());
+
+    let _gen_timeout = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Eyedropper {
+                reopen_color_picker: true,
+                monitor_w: 640,
+                monitor_h: 360,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(300),
+        )
+        .expect("timeout test capture");
+    let cancel_timeout = match state
+        .screen_capture
+        .take_due(t0 + Duration::from_millis(300))
+        .expect("spawn worker")
+    {
+        ScreenCaptureDispatch::SpawnWorker { cancel, .. } => cancel,
+        _ => panic!("expected SpawnWorker"),
+    };
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0 + Duration::from_millis(300) + SCREEN_CAPTURE_WORKER_HARD_TIMEOUT,
+    );
+    assert!(cancel_timeout.load(Ordering::Acquire));
+    assert!(!state.screen_capture.is_active());
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("color-picker".to_owned()))
+    );
+
+    let slot1 = state.screen_capture.try_acquire_worker_slot();
+    let slot2 = state.screen_capture.try_acquire_worker_slot();
+    let slot3 = state.screen_capture.try_acquire_worker_slot();
+    assert!(slot1.is_some());
+    assert!(slot2.is_some());
+    assert!(slot3.is_none());
+    assert_eq!(state.screen_capture.active_worker_count(), 2);
+    drop(slot1);
+    drop(slot2);
+    assert_eq!(state.screen_capture.active_worker_count(), 0);
+}
+
+#[test]
+fn bounded_capture_command_enforces_timeout_and_precancel_and_reaper_fallback_kills_group() {
+    use std::os::unix::process::CommandExt;
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let started = Instant::now();
+    let timed_out = capture_image_via_command_bounded(
+        "sh",
+        &["-c", "sleep 10"],
+        Duration::from_millis(90),
+        &cancel,
+    );
+    assert!(timed_out.is_none());
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    cancel.store(true, Ordering::Release);
+    let precancel_start = Instant::now();
+    let precancelled = capture_image_via_command_bounded(
+        "sh",
+        &["-c", "sleep 10"],
+        Duration::from_secs(5),
+        &cancel,
+    );
+    assert!(precancelled.is_none());
+    assert!(precancel_start.elapsed() < Duration::from_millis(50));
+
+    let pid_file =
+        std::env::temp_dir().join(format!("kaze-reaper-fallback-{}.pid", std::process::id()));
+    let _ = std::fs::remove_file(&pid_file);
+    let script = format!(
+        "sleep 30 & pid=$!; printf '%s' \"$pid\" > '{}'; wait",
+        pid_file.display()
+    );
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", &script])
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = cmd.spawn().expect("spawn test hook child");
+    let wait_until = Instant::now() + Duration::from_secs(2);
+    let mut grandchild_pid: Option<libc::pid_t> = None;
+    while Instant::now() < wait_until {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            if let Ok(parsed) = raw.trim().parse::<libc::pid_t>() {
+                if parsed > 0 {
+                    grandchild_pid = Some(parsed);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let grandchild = grandchild_pid.expect("grandchild pid recorded");
+    let spawned_ok =
+        wayland_loop::reap_hook_child_with_spawner(child, Duration::from_millis(250), |_job| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "eagain",
+            ))
+        });
+    assert!(!spawned_ok);
+    let _ = std::fs::remove_file(&pid_file);
+    let mut gone = false;
+    for _ in 0..40 {
+        let rc = unsafe { libc::kill(grandchild, 0) };
+        if rc != 0 {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(gone, "reaper fallback must kill child process group");
+}
+
+#[test]
+fn capture_hidden_surfaces_midflight_cancel_and_post_select_fallback_are_enforced() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::ConfirmAction;
+
+    assert!(wayland_loop::is_capture_hidden_surface_id("kaze-panel"));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-panel-shield"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-panel-closing"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-panel-shield:DP-1"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-region-capture:DP-1"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-eyedropper:HDMI-A-1"
+    ));
+    assert!(!wayland_loop::is_capture_hidden_surface_id("kaze-bar:DP-1"));
+    assert!(!wayland_loop::is_capture_hidden_surface_id(
+        "kaze-wallpaper:DP-1"
+    ));
+    assert!(!wayland_loop::is_capture_hidden_surface_id(
+        "kaze-lockscreen:DP-1"
+    ));
+
+    let pid_file =
+        std::env::temp_dir().join(format!("kaze-capture-midcancel-{}.pid", std::process::id()));
+    let _ = std::fs::remove_file(&pid_file);
+    let script = format!(
+        "sleep 30 & pid=$!; printf '%s' \"$pid\" > '{}'; wait",
+        pid_file.display()
+    );
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    let pid_file_watcher = pid_file.clone();
+    let trigger = std::thread::spawn(move || {
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        let mut grandchild: Option<libc::pid_t> = None;
+        while Instant::now() < wait_until {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file_watcher) {
+                if let Ok(parsed) = raw.trim().parse::<libc::pid_t>() {
+                    if parsed > 0 {
+                        grandchild = Some(parsed);
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel_trigger.store(true, Ordering::Release);
+        grandchild
+    });
+    let started = Instant::now();
+    let result =
+        capture_image_via_command_bounded("sh", &["-c", &script], Duration::from_secs(5), &cancel);
+    let elapsed = started.elapsed();
+    let grandchild = trigger
+        .join()
+        .expect("trigger thread joined")
+        .expect("grandchild pid recorded");
+    let _ = std::fs::remove_file(&pid_file);
+    assert!(result.is_none());
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "mid-flight cancel should abort promptly, took {elapsed:?}"
+    );
+    let mut gone = false;
+    for _ in 0..40 {
+        let rc = unsafe { libc::kill(grandchild, 0) };
+        if rc != 0 {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(gone, "mid-flight cancel must kill capture process group");
+
+    let mut state = ShellGuiState::new();
+    let slot1 = state
+        .screen_capture
+        .try_acquire_worker_slot()
+        .expect("slot 1");
+    let slot2 = state
+        .screen_capture
+        .try_acquire_worker_slot()
+        .expect("slot 2");
+    let t0 = Instant::now();
+    let rect = LogicalRect {
+        x: 10,
+        y: 20,
+        width: 120,
+        height: 80,
+    };
+    let _gen = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::RegionPostSelect {
+                rect,
+                confirm: ConfirmAction::Default,
+                focused_output: None,
+                show_cursor: false,
+            },
+            Duration::ZERO,
+            t0,
+        )
+        .expect("scheduled post-select");
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0,
+    );
+    assert!(!state.screen_capture.is_active());
+    assert_eq!(
+        state.pending_screenshot.as_deref(),
+        Some("region 10,20 120x80")
+    );
+    drop(slot1);
+    drop(slot2);
+
+    let host = wayland_loop::SharedGuiHost {
+        gui: Arc::new(Mutex::new(ShellGuiState::new())),
+    };
+    assert!(host.request_region_geom().is_err());
+    {
+        let mut guard = host.gui.lock().expect("lock gui");
+        guard.live_mode = true;
+        guard.locked = true;
+    }
+    let locked_err = host.request_region_geom().expect_err("locked must refuse");
+    assert!(locked_err.contains("locked"));
+    {
+        let guard = host.gui.lock().expect("lock gui");
+        assert!(guard.pending_region_geom_tx.is_none());
+        assert!(!guard.pending_region_capture);
+    }
+}
+
+#[test]
+fn screen_capture_suppresses_closing_panel_and_tray_surfaces_and_recovers_all_timeouts() {
+    use kaze_capture::screenshot_geometry::LogicalRect;
+    use kaze_capture::ConfirmAction;
+    use kaze_shell_bar::tray_menu::{TrayMenuItem, TrayMenuView};
+
+    assert!(wayland_loop::is_capture_hidden_surface_id("kaze-tray-menu"));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-tray-menu-closing"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-tray-shield"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-tray-shield:DP-1"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id(
+        "kaze-tray-submenu-1"
+    ));
+    assert!(wayland_loop::is_capture_hidden_surface_id("kaze-tooltip"));
+
+    let mut state = ShellGuiState::new();
+    state.monitor_w = 1280;
+    state.monitor_h = 720;
+    state.motion.enable_live(1.0);
+    state.motion.set_gpu_transitions(true);
+    assert!(state.motion.is_active_mode());
+
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    let open_surfaces = state.render_surface_specs(1280, 720);
+    assert!(open_surfaces
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-panel"));
+    let mut anim_now = Instant::now();
+    for _ in 0..20 {
+        anim_now += Duration::from_millis(16);
+        let _ = state.motion.tick(anim_now);
+    }
+    let _ = state.render_surface_specs(1280, 720);
+    assert!(state.last_panel_spec.is_some());
+    assert!(state.last_panel_scene.is_some());
+
+    state.close_panel_and_sync();
+    let normal_closing = state.render_surface_specs(1280, 720);
+    assert!(
+        normal_closing
+            .iter()
+            .any(|(spec, _)| spec.id == "kaze-panel"),
+        "normal animated panel close should produce closing panel surface"
+    );
+
+    state.open_panel_and_sync(PanelId::ControlCenter);
+    let _ = state.render_surface_specs(1280, 720);
+    for _ in 0..20 {
+        anim_now += Duration::from_millis(16);
+        let _ = state.motion.tick(anim_now);
+    }
+    let _ = state.render_surface_specs(1280, 720);
+
+    let t0 = Instant::now();
+    let desktop = LogicalRect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+    let _gen = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Region {
+                freeze: true,
+                confirm: false,
+                remember: false,
+                last_region: None,
+                desktop,
+                focused_output: None,
+            },
+            SCREEN_CAPTURE_HIDE_DELAY,
+            t0,
+        )
+        .expect("region capture scheduled");
+    let hidden_surfaces = state.render_surface_specs(1280, 720);
+    assert!(
+        !hidden_surfaces
+            .iter()
+            .any(|(spec, _)| wayland_loop::is_capture_hidden_surface_id(&spec.id)),
+        "closing panel animation must not re-map during 60ms capture hide window"
+    );
+
+    let make_tray_menu = || ActiveTrayMenu {
+        item_id: ":1.42/StatusNotifierItem".to_owned(),
+        menu_path: "/MenuBar".to_owned(),
+        anchor_x: 100,
+        anchor_y: 40,
+        local_anchor_rect: None,
+        serial: None,
+        from_dock: false,
+        output: None,
+        view: TrayMenuView {
+            items: vec![TrayMenuItem::Entry {
+                id: 1,
+                label: "Quit".to_owned(),
+                enabled: true,
+                checked: None,
+                children: Vec::new(),
+            }],
+        },
+    };
+    state.active_tray_menu = Some(make_tray_menu());
+    let tray_open_surfaces = state.render_surface_specs(1280, 720);
+    assert!(tray_open_surfaces
+        .iter()
+        .any(|(spec, _)| spec.id == "kaze-tray-menu"));
+    for _ in 0..20 {
+        anim_now += Duration::from_millis(16);
+        let _ = state.motion.tick(anim_now);
+    }
+    let _ = state.render_surface_specs(1280, 720);
+    state.close_tray_menu();
+    let normal_tray_closing = state.render_surface_specs(1280, 720);
+    assert!(
+        normal_tray_closing
+            .iter()
+            .any(|(spec, _)| spec.id == "kaze-tray-menu-closing"),
+        "normal animated tray close should produce closing tray surface"
+    );
+
+    state.active_tray_menu = Some(make_tray_menu());
+    let _ = state.render_surface_specs(1280, 720);
+    for _ in 0..20 {
+        anim_now += Duration::from_millis(16);
+        let _ = state.motion.tick(anim_now);
+    }
+    let _ = state.render_surface_specs(1280, 720);
+    let _gen2 = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Annotate {
+                focused_output: None,
+            },
+            SCREEN_CAPTURE_HIDE_DELAY,
+            t0 + Duration::from_millis(10),
+        )
+        .expect("annotate capture scheduled");
+    assert!(state.active_tray_menu.is_none());
+    let tray_hidden_surfaces = state.render_surface_specs(1280, 720);
+    assert!(
+        !tray_hidden_surfaces
+            .iter()
+            .any(|(spec, _)| wayland_loop::is_capture_hidden_surface_id(&spec.id)),
+        "closing tray menu animation must not re-map during 60ms capture hide window"
+    );
+
+    let (geom_tx, geom_rx) = std::sync::mpsc::channel();
+    state.pending_region_geom_tx = Some(geom_tx);
+    let _gen_reg = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Region {
+                freeze: true,
+                confirm: false,
+                remember: false,
+                last_region: None,
+                desktop,
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(20),
+        )
+        .expect("region timeout schedule");
+    assert!(matches!(
+        state
+            .screen_capture
+            .take_due(t0 + Duration::from_millis(20)),
+        Some(ScreenCaptureDispatch::SpawnWorker { .. })
+    ));
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0 + Duration::from_millis(20) + SCREEN_CAPTURE_WORKER_HARD_TIMEOUT,
+    );
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("region-capture".to_owned()))
+    );
+    assert!(state.region_overlay.is_some());
+    assert!(state.pending_region_geom_tx.is_some());
+    assert!(matches!(
+        geom_rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+
+    let _gen_ann = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::Annotate {
+                focused_output: None,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(30),
+        )
+        .expect("annotate timeout schedule");
+    assert!(matches!(
+        state
+            .screen_capture
+            .take_due(t0 + Duration::from_millis(30)),
+        Some(ScreenCaptureDispatch::SpawnWorker { .. })
+    ));
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0 + Duration::from_millis(30) + SCREEN_CAPTURE_WORKER_HARD_TIMEOUT,
+    );
+    assert_eq!(
+        state.panel_manager.active(),
+        Some(&PanelId::Custom("annotate".to_owned()))
+    );
+    assert!(state.annotation_overlay.is_some());
+
+    let post_rect = LogicalRect {
+        x: 40,
+        y: 50,
+        width: 320,
+        height: 180,
+    };
+    let _gen_post = state
+        .schedule_screen_capture(
+            ScreenCaptureRequest::RegionPostSelect {
+                rect: post_rect,
+                confirm: ConfirmAction::Default,
+                focused_output: None,
+                show_cursor: true,
+            },
+            Duration::ZERO,
+            t0 + Duration::from_millis(40),
+        )
+        .expect("post-select timeout schedule");
+    assert!(matches!(
+        state
+            .screen_capture
+            .take_due(t0 + Duration::from_millis(40)),
+        Some(ScreenCaptureDispatch::SpawnWorker { .. })
+    ));
+    state.dispatch_due_screen_capture(
+        kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind::Hyprland,
+        t0 + Duration::from_millis(40) + SCREEN_CAPTURE_WORKER_HARD_TIMEOUT,
+    );
+    assert_eq!(
+        state.pending_screenshot.as_deref(),
+        Some("region 40,50 320x180")
+    );
+
+    assert_eq!(
+        grim_region_args(post_rect, false),
+        vec!["-g", "40,50 320x180", "-t", "png", "-"]
+    );
+    assert_eq!(
+        grim_region_args(
+            LogicalRect {
+                x: -10,
+                y: 5,
+                width: 0,
+                height: -4,
+            },
+            true
+        ),
+        vec!["-c", "-g", "-10,5 1x1", "-t", "png", "-"]
+    );
+}
+
+#[test]
+fn tray_item_disappearance_closes_external_tray_menu_but_preserves_internal_menu() {
+    use kaze_shell_bar::tray_menu::{TrayMenuItem, TrayMenuView};
+
+    let mut state = ShellGuiState::new();
+    let sample_view = || TrayMenuView {
+        items: vec![TrayMenuItem::Entry {
+            id: 1,
+            label: "Open".to_owned(),
+            enabled: true,
+            checked: None,
+            children: Vec::new(),
+        }],
+    };
+    state.tray_items = vec![":1.77/StatusNotifierItem".to_owned()];
+    state.active_tray_menu = Some(ActiveTrayMenu {
+        item_id: ":1.77/StatusNotifierItem".to_owned(),
+        menu_path: "/MenuBar".to_owned(),
+        anchor_x: 100,
+        anchor_y: 40,
+        local_anchor_rect: None,
+        serial: None,
+        from_dock: false,
+        output: None,
+        view: sample_view(),
+    });
+    state.reconcile_tray_menu_with_items();
+    assert!(state.active_tray_menu.is_some());
+
+    state.tray_items.clear();
+    state.reconcile_tray_menu_with_items();
+    assert!(state.active_tray_menu.is_none());
+    assert!(state.pending_tray_commands.iter().any(|cmd| matches!(
+        cmd,
+        LiveTrayCommand::CloseMenu { item_id, menu_path }
+            if item_id == ":1.77/StatusNotifierItem" && menu_path == "/MenuBar"
+    )));
+
+    state.active_tray_menu = Some(ActiveTrayMenu {
+        item_id: "__tray_drawer__".to_owned(),
+        menu_path: String::new(),
+        anchor_x: 100,
+        anchor_y: 40,
+        local_anchor_rect: None,
+        serial: None,
+        from_dock: false,
+        output: None,
+        view: sample_view(),
+    });
+    state.reconcile_tray_menu_with_items();
+    assert!(state.active_tray_menu.is_some());
+}
+
+#[test]
+fn sustained_clipboard_png_and_notification_churn_stays_bounded_after_idle_trim() {
+    use kaze_render::core::async_cache::TextureKey;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = ShellGuiState::new();
+    let mut services = BackendServices::new_headless(tmp.path()).expect("headless services");
+    let mut dbus_to_mgr: HashMap<u32, u32> = HashMap::new();
+
+    for idx in 1u32..=2250 {
+        state.cc_expanded_notifications.insert(idx);
+        let events = vec![LiveBackendEvent::NotificationAdded {
+            id: idx,
+            app_name: "SoakApp".to_owned(),
+            summary: format!("Soak {idx}"),
+            body: format!("Notification churn payload {idx}"),
+            icon: String::new(),
+            icon_is_app_icon: false,
+            image: None,
+            image_bytes: None,
+            actions: Vec::new(),
+            urgency: 1,
+            transient: false,
+            resident: false,
+            category: String::new(),
+            desktop_entry: String::new(),
+            sender: format!(":1.{}", idx % 64),
+            timeout_ms: 1000,
+        }];
+        state.apply_live_events(events, Some(&mut services), &mut dbus_to_mgr);
+        if idx % 20 == 0 {
+            let expired_ids: Vec<u32> = services.notifications.all().iter().map(|n| n.id).collect();
+            for mgr_id in expired_ids {
+                let _ = services.notifications.close(mgr_id, CloseReason::Expired);
+            }
+            let _ = services.notifications.take_events();
+            dbus_to_mgr.clear();
+        }
+    }
+
+    for idx in 0u64..1050 {
+        let key = TextureKey {
+            source: format!("clip:{idx}"),
+            revision: idx,
+            target_w: 128,
+            target_h: 128,
+        };
+        let tex = kaze_render::core::Texture::new(128, 128, vec![0xff; 128 * 128 * 4])
+            .expect("128x128 thumbnail");
+        state.async_tex_cache.insert_prepared(key, tex.clone());
+        state.clipboard_tex_cache.insert(idx, tex);
+        state.clipboard_tex_order.push_back(idx);
+    }
+
+    let remaining_ids: Vec<u32> = services.notifications.all().iter().map(|n| n.id).collect();
+    for mgr_id in remaining_ids {
+        let _ = services.notifications.close(mgr_id, CloseReason::Expired);
+    }
+    state.sync_notifications_from_backend(&services);
+    state.trim_idle_state();
+    services.notifications.trim_idle();
+
+    assert!(state.notification_history.len() <= 100);
+    assert!(state.cc_expanded_notifications.len() <= 100);
+    assert!(state.notifications.items.is_empty());
+    assert!(state.clipboard_tex_cache.is_empty());
+    assert!(state.clipboard_tex_order.is_empty());
+    assert_eq!(state.async_tex_cache.resident_bytes(), 0);
+    assert!(services.notifications.all().is_empty());
+    assert!(services.notifications.take_events().is_empty());
+    assert!(services.notifications.history().entries.len() <= 100);
+}

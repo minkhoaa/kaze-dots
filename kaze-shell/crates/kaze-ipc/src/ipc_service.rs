@@ -16,6 +16,7 @@ use crate::{
 };
 
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
+const MAX_DRAIN_BYTES: usize = 512 * 1024;
 const MAX_CONNECTIONS: usize = 128;
 const DEADLINE: Duration = Duration::from_millis(500);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
@@ -261,8 +262,24 @@ impl Connection {
                     Err(_) => break,
                 }
             }
+            let _ = self.socket.shutdown(std::net::Shutdown::Write);
+            drain_unread_nonblocking(&mut self.socket);
         }
         false
+    }
+}
+
+fn drain_unread_nonblocking(socket: &mut UnixStream) {
+    let mut scratch = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < MAX_DRAIN_BYTES {
+        let to_read = scratch.len().min(MAX_DRAIN_BYTES - drained);
+        match socket.read(&mut scratch[..to_read]) {
+            Ok(0) => break,
+            Ok(count) => drained += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
     }
 }
 
@@ -959,6 +976,85 @@ mod tests {
         reply.clear();
         oversized.read_to_string(&mut reply)?;
         assert_eq!(reply, "error: IPC command too large\n");
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_ipc_client_requests_receive_clean_error_without_reset() -> io::Result<()> {
+        use crate::ipc_client::{response_indicates_error, IpcClient, DEFAULT_IPC_TIMEOUT};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ipc.sock");
+        let done = Arc::new(AtomicBool::new(false));
+        let done_server = Arc::clone(&done);
+        let server_path = path.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+        let server = std::thread::spawn(move || -> io::Result<usize> {
+            let mut service = IpcService::new();
+            service.start_at(&server_path)?;
+            service.bind(
+                find_msg_command("clipboard-copy").expect("schema"),
+                |args| format!("copied:{}\n", args.len()),
+                IpcHandlerOptions::default(),
+            );
+            let _ = ready_tx.send(());
+            let mut source = IpcPollSource::new(&service);
+            let mut fds = Vec::new();
+            while !done_server.load(Ordering::Acquire) {
+                fds.clear();
+                source.append_poll_fds(&mut fds);
+                let timeout = source.poll_timeout_ms();
+                let wait = if timeout < 0 { 20 } else { timeout.min(20) };
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, wait) };
+                if ready > 0 || timeout == 0 {
+                    source.dispatch(&fds, 0);
+                }
+            }
+            let remaining = service.connections.borrow().len();
+            Ok(remaining)
+        });
+        ready_rx.recv().expect("server ready");
+
+        let clip_64k = format!("clipboard-copy {}", "x".repeat(64 * 1024));
+        let reply_64k =
+            IpcClient::send_to(&path, &clip_64k, DEFAULT_IPC_TIMEOUT).expect("64k clean reply");
+        assert_eq!(reply_64k, "error: IPC command too large\n");
+        assert!(response_indicates_error(&reply_64k));
+
+        let payload_512k = vec![b'z'; 512 * 1024];
+        let reply_512k = IpcClient::send_raw(&path, &payload_512k, DEFAULT_IPC_TIMEOUT)
+            .expect("512k clean reply");
+        assert_eq!(reply_512k, "error: IPC command too large\n");
+        assert!(response_indicates_error(&reply_512k));
+
+        let payload_2m = vec![b'y'; 2 * 1024 * 1024];
+        let reply_2m =
+            IpcClient::send_raw(&path, &payload_2m, DEFAULT_IPC_TIMEOUT).expect("2m clean reply");
+        assert_eq!(reply_2m, "error: IPC command too large\n");
+        assert!(response_indicates_error(&reply_2m));
+
+        let mut raw_128k = UnixStream::connect(&path)?;
+        raw_128k.set_read_timeout(Some(Duration::from_secs(2)))?;
+        raw_128k.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let raw_payload = vec![b'q'; 128 * 1024];
+        raw_128k.write_all(&raw_payload)?;
+        raw_128k.shutdown(Shutdown::Write)?;
+        let mut raw_reply = String::new();
+        raw_128k.read_to_string(&mut raw_reply)?;
+        assert_eq!(raw_reply, "error: IPC command too large\n");
+
+        let ok_reply = IpcClient::send_to(&path, "clipboard-copy small", DEFAULT_IPC_TIMEOUT)
+            .expect("followup ok");
+        assert_eq!(ok_reply, "copied:5\n");
+
+        done.store(true, Ordering::Release);
+        let remaining_conns = server.join().expect("server thread")?;
+        assert_eq!(remaining_conns, 0);
         Ok(())
     }
 }

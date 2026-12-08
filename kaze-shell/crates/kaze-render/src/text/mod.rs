@@ -33,12 +33,12 @@ impl Default for TextEngine {
 
 pub(crate) fn configure_default_families(db: &mut cosmic_text::fontdb::Database) {
     const SANS: &[&str] = &[
+        "Inter",
         "Inter Variable",
         "Adwaita Sans",
         "Noto Sans",
         "DejaVu Sans",
         "Liberation Sans",
-        "Inter",
         "Cantarell",
         "Roboto",
         "Open Sans",

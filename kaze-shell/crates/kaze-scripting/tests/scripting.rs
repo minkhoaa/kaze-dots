@@ -773,3 +773,50 @@ fn git_source_catalog_export_and_cache_use_exact_revision() {
     cache.invalidate_source(&source).expect("invalidate");
     assert!(!saved.exists());
 }
+
+#[test]
+fn plugin_run_async_bounds_timeout_and_saturated_pool_returns_nonblocking_false() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cx = context(dir.path(), "test/demo:widget", PluginEntryKind::Widget);
+    cx.api.allow_processes = true;
+    cx.api.io = Some(ScriptIoPool::new(1, 1).expect("IO"));
+    let pool = ScriptRuntimePool::new(1, 8).expect("pool");
+    let (runtime, wake) = runtime(&pool, cx);
+    let start = Instant::now();
+    runtime
+        .load_source(
+            r#"
+        local a1 = kaze.runAsync({'/bin/sh', '-c', 'sleep 30'}, function(result)
+            assert(result.timedOut)
+            widget.setText('timed-out')
+        end, { timeoutMs = 150 })
+        assert(a1 == true)
+        local rejected = false
+        for i = 1, 4 do
+            if not kaze.runAsync({'/bin/sh', '-c', 'sleep 30'}, function() end, { timeoutMs = 150 }) then
+                rejected = true
+                break
+            end
+        end
+        assert(rejected == true)
+        kaze.log('loaded-nonblocking')
+    "#
+            .into(),
+            "=bounded-proc".into(),
+            ScriptSettings::new(),
+        )
+        .expect("script");
+    let loaded = receive(&runtime, &wake, |r| {
+        r.side_effects
+            .contains(&ScriptSideEffect::Log("loaded-nonblocking".into()))
+            || !r.is_ok()
+    });
+    good(&loaded);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "plugin load blocked on async process"
+    );
+    let result = receive(&runtime, &wake, |r| r.patch.text.is_some() || !r.is_ok());
+    good(&result);
+    assert_eq!(result.patch.text.as_deref(), Some("timed-out"));
+}

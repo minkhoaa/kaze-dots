@@ -424,7 +424,7 @@ config_struct! {
         capsule_thickness: f32 = 0.76,
         scale: f32 = 1.0,
         font_scale: f32 = 1.0,
-        font_weight: i32 = 500,
+        font_weight: i32 = 600,
         #[serde(deserialize_with = "deserialize_trimmed_optional")]
         font_family: Option<String>,
         #[serde(rename = "start")]

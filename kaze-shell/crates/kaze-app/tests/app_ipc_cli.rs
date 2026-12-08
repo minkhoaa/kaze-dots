@@ -214,7 +214,11 @@ fn cli_dispatch_handles_root_commands_and_errors() {
     );
 }
 
-struct LockedUi(AtomicBool, Mutex<Vec<String>>);
+struct LockedUi(
+    AtomicBool,
+    Mutex<Vec<String>>,
+    Mutex<Option<Option<String>>>,
+);
 
 impl UiSurfaceHost for LockedUi {
     fn dispatch_action(&self, action: &str) -> Result<(), String> {
@@ -231,6 +235,10 @@ impl UiSurfaceHost for LockedUi {
             ..UiStatusSnapshot::default()
         })
     }
+
+    fn owned_clipboard_selection(&self) -> Option<Option<String>> {
+        self.2.lock().ok().and_then(|slot| slot.clone())
+    }
 }
 
 #[test]
@@ -242,7 +250,11 @@ fn ipc_enforces_lockscreen_guards_and_validates_wallpaper_palette_osd_and_notifi
     let backends = std::rc::Rc::new(std::cell::RefCell::new(
         BackendServices::new_headless(config_root.clone()).map_err(std::io::Error::other)?,
     ));
-    let ui = Arc::new(LockedUi(AtomicBool::new(false), Mutex::new(Vec::new())));
+    let ui = Arc::new(LockedUi(
+        AtomicBool::new(false),
+        Mutex::new(Vec::new()),
+        Mutex::new(None),
+    ));
     let ipc = ApplicationIpc::new(
         &socket,
         backends,
@@ -331,5 +343,106 @@ fn ipc_enforces_lockscreen_guards_and_validates_wallpaper_palette_osd_and_notifi
     }
     assert_eq!(locked[13], "ok\n");
     assert_eq!(locked[14], "ok\n");
+
+    let locked_bt_theme = run_cmds(vec![
+        "bluetooth-toggle".to_owned(),
+        "bluetooth-set on".to_owned(),
+        "bluetooth-enable".to_owned(),
+        "bluetooth-disable".to_owned(),
+        "theme-mode-set light".to_owned(),
+        "theme-mode-toggle".to_owned(),
+        "theme-mode-get".to_owned(),
+    ])?;
+    for reply in &locked_bt_theme[..6] {
+        assert!(
+            reply.starts_with("error: ") && reply.contains("locked"),
+            "expected lock error, got: {reply}"
+        );
+    }
+    assert!(!locked_bt_theme[6].starts_with("error: "));
+
+    ui.0.store(false, std::sync::atomic::Ordering::Release);
+    let cli_timer_line = match kaze_ipc::cli::build_cli_action(&[
+        "kaze-shell",
+        "msg",
+        "timer",
+        "start",
+        "5m",
+        "T\u{1ead}p trung",
+    ]) {
+        kaze_ipc::cli::CliAction::Send(line) => line,
+        other => panic!("expected send action, got: {other:?}"),
+    };
+    let cli_timer_flag_line = match kaze_ipc::cli::build_cli_action(&[
+        "kaze-shell",
+        "msg",
+        "timer",
+        "start",
+        "10m",
+        "--dnd",
+        "--label",
+        "Deep Work Session",
+    ]) {
+        kaze_ipc::cli::CliAction::Send(line) => line,
+        other => panic!("expected send action, got: {other:?}"),
+    };
+    let cli_timer_apostrophe_line = match kaze_ipc::cli::build_cli_action(&[
+        "kaze-shell",
+        "msg",
+        "timer",
+        "start",
+        "7m",
+        "It's Focus Time",
+    ]) {
+        kaze_ipc::cli::CliAction::Send(line) => line,
+        other => panic!("expected send action, got: {other:?}"),
+    };
+    let timer_replies = run_cmds(vec![
+        cli_timer_line,
+        cli_timer_flag_line,
+        "timer start 3m --no-dnd Focus Sprint".to_owned(),
+        cli_timer_apostrophe_line,
+        "timer start 5m extra --label Conflict".to_owned(),
+    ])?;
+    assert_eq!(timer_replies[..4], vec!["ok\n", "ok\n", "ok\n", "ok\n"]);
+    assert!(
+        timer_replies[4].starts_with("error: "),
+        "expected conflicting positional + --label error, got: {}",
+        timer_replies[4]
+    );
+    {
+        let actions = ui.1.lock().map_err(|_| "action lock poisoned")?;
+        let timer_actions: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| a.strip_prefix("timer-start "))
+            .collect();
+        assert_eq!(timer_actions.len(), 4);
+        let parsed0: serde_json::Value = serde_json::from_str(timer_actions[0])?;
+        assert_eq!(parsed0["secs"], 300);
+        assert_eq!(parsed0["dnd"], false);
+        assert_eq!(parsed0["label"], "T\u{1ead}p trung");
+        let parsed1: serde_json::Value = serde_json::from_str(timer_actions[1])?;
+        assert_eq!(parsed1["secs"], 600);
+        assert_eq!(parsed1["dnd"], true);
+        assert_eq!(parsed1["label"], "Deep Work Session");
+        let parsed2: serde_json::Value = serde_json::from_str(timer_actions[2])?;
+        assert_eq!(parsed2["secs"], 180);
+        assert_eq!(parsed2["dnd"], false);
+        assert_eq!(parsed2["label"], "Focus Sprint");
+        let parsed3: serde_json::Value = serde_json::from_str(timer_actions[3])?;
+        assert_eq!(parsed3["secs"], 420);
+        assert_eq!(parsed3["dnd"], false);
+        assert_eq!(parsed3["label"], "It's Focus Time");
+    }
+
+    *ui.2.lock().map_err(|_| "clipboard lock poisoned")? = Some(Some("owned text".to_owned()));
+    let owned_text_reply = run_cmds(vec!["clipboard-text".to_owned()])?;
+    assert_eq!(owned_text_reply, vec!["owned text"]);
+
+    *ui.2.lock().map_err(|_| "clipboard lock poisoned")? = Some(None);
+    let owned_png_reply = run_cmds(vec!["clipboard-text".to_owned()])?;
+    assert_eq!(owned_png_reply, vec![""]);
+
+    *ui.2.lock().map_err(|_| "clipboard lock poisoned")? = None;
     Ok(())
 }

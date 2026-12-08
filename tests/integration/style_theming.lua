@@ -425,6 +425,20 @@ local function register_tests(test, assert_eq, assert_true, assert_contains, rep
       local drifted = sb:run("bin/kaze-doctor", { "--diff", "--template", tpl })
       assert_eq(drifted.code, 0, drifted.combined)
       assert_contains(drifted.combined, "widget.mirror")
+
+      local stripped = cfg_txt
+        :gsub("%[widget%.display%][^\n]*\n.-\n\n", "")
+        :gsub("%[widget%.display%.actions%][^\n]*\n.-\n\n", "")
+        :gsub("%[widget%.record%.actions%][^\n]*\n.-\n\n", "")
+      write_file(sb:config_toml_path(), stripped)
+      assert_eq(sb:run("bin/kaze-style", { "omarchy-rail", "--no-reload" }).code, 0)
+      local restored = assert(read_file(sb:config_toml_path()))
+      assert_contains(restored, "[widget.display]")
+      assert_contains(restored, "[widget.display.actions]")
+      assert_contains(restored, 'left = "exec kaze-display --menu"')
+      assert_contains(restored, "[widget.record.actions]")
+      assert_contains(restored, 'left = "exec kaze-record --bar"')
+      assert_contains(restored, 'right = "exec kaze-record"')
     end)
   end)
 

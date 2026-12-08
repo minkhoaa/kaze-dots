@@ -320,7 +320,11 @@ impl SceneGraph {
 
     pub fn set_opacity(&mut self, id: NodeId, opacity: f32) {
         if let Some(node) = self.nodes.get_mut(&id) {
-            let value = opacity.clamp(0.0, 1.0);
+            let value = if opacity.is_finite() {
+                opacity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             if node.opacity != value {
                 node.opacity = value;
                 node.dirty |= Invalidation::PAINT;
@@ -353,9 +357,14 @@ impl SceneGraph {
 
     pub fn set_clip(&mut self, id: NodeId, clip_children: bool, clip_radius: f32) {
         if let Some(node) = self.nodes.get_mut(&id) {
-            if node.clip_children != clip_children || node.clip_radius != clip_radius {
+            let radius = if clip_radius.is_finite() {
+                clip_radius.max(0.0)
+            } else {
+                0.0
+            };
+            if node.clip_children != clip_children || node.clip_radius != radius {
                 node.clip_children = clip_children;
-                node.clip_radius = clip_radius.max(0.0);
+                node.clip_radius = radius;
                 node.dirty |= Invalidation::PAINT;
             }
         }
@@ -496,7 +505,10 @@ impl SceneGraph {
                 Some(hit_id) => hit_id,
                 None => continue,
             };
-            let point = transform_point(inverse(world), x, y);
+            let Some(inv) = try_inverse(world) else {
+                continue;
+            };
+            let point = transform_point(inv, x, y);
             let inside = if node.hit_circle {
                 let dx = point.0 - node.rect.width * 0.5;
                 let dy = point.1 - node.rect.height * 0.5;
@@ -617,15 +629,15 @@ fn local_transform(node: &NodeState) -> Mat3 {
     )
 }
 
-fn inverse(matrix: Mat3) -> Mat3 {
+fn try_inverse(matrix: Mat3) -> Option<Mat3> {
     let m = matrix.m;
     let det = m[0] * (m[4] * m[8] - m[7] * m[5]) - m[3] * (m[1] * m[8] - m[7] * m[2])
         + m[6] * (m[1] * m[5] - m[4] * m[2]);
-    if det.abs() <= 0.000001 {
-        return identity();
+    if !det.is_finite() || det.abs() <= 0.000001 {
+        return None;
     }
     let d = 1.0 / det;
-    Mat3 {
+    Some(Mat3 {
         m: [
             (m[4] * m[8] - m[7] * m[5]) * d,
             (m[7] * m[2] - m[1] * m[8]) * d,
@@ -637,7 +649,7 @@ fn inverse(matrix: Mat3) -> Mat3 {
             (m[6] * m[1] - m[0] * m[7]) * d,
             (m[0] * m[4] - m[3] * m[1]) * d,
         ],
-    }
+    })
 }
 
 fn transform_point(matrix: Mat3, x: f32, y: f32) -> (f32, f32) {
@@ -648,7 +660,10 @@ fn transform_point(matrix: Mat3, x: f32, y: f32) -> (f32, f32) {
 }
 
 fn inside_rect(rect: Rect, transform: Mat3, x: f32, y: f32) -> bool {
-    let point = transform_point(inverse(transform), x, y);
+    let Some(inv) = try_inverse(transform) else {
+        return false;
+    };
+    let point = transform_point(inv, x, y);
     point.0 >= 0.0 && point.0 < rect.width && point.1 >= 0.0 && point.1 < rect.height
 }
 
@@ -745,5 +760,42 @@ mod tests {
         assert_eq!(radii, vec![1.0, 2.0, 3.0]);
         let hit_order: Vec<_> = graph.roots.to_vec();
         assert_eq!(hit_order, vec![low, high, mid]);
+    }
+
+    #[test]
+    fn singular_transform_never_matches_hit_test_or_clip() {
+        let mut graph = SceneGraph::default();
+        let collapsed = graph.create_node(NodeKind::Group);
+        graph.set_rect(collapsed, Rect::new(0.0, 0.0, 50.0, 50.0));
+        graph.set_transform(collapsed, 0.0, 1.0, 0.0);
+        graph.set_hit_id(collapsed, Some(String::from("collapsed")), false);
+        assert!(graph.hit_test(10.0, 10.0).is_none());
+
+        let clip_parent = graph.create_node(NodeKind::Group);
+        let child = graph.create_node(NodeKind::Group);
+        graph.set_rect(clip_parent, Rect::new(0.0, 0.0, 50.0, 50.0));
+        graph.set_transform(clip_parent, 1.0, 0.0, 0.0);
+        graph.set_clip(clip_parent, true, 0.0);
+        graph.set_rect(child, Rect::new(0.0, 0.0, 50.0, 50.0));
+        graph.set_hit_id(child, Some(String::from("child")), false);
+        assert!(graph.append_child(clip_parent, child));
+        assert!(graph.hit_test(10.0, 10.0).is_none());
+    }
+
+    #[test]
+    fn non_finite_opacity_and_negative_clip_radius_are_sanitized() {
+        let mut graph = SceneGraph::default();
+        let id = graph.create_node(NodeKind::Group);
+        graph.set_opacity(id, f32::NAN);
+        assert_eq!(graph.node(id).map(|n| n.opacity), Some(0.0));
+        graph.clear_dirty();
+        graph.set_opacity(id, f32::NAN);
+        assert_eq!(graph.node(id).map(|n| n.dirty), Some(0));
+
+        graph.set_clip(id, true, -8.0);
+        assert_eq!(graph.node(id).map(|n| n.clip_radius), Some(0.0));
+        graph.clear_dirty();
+        graph.set_clip(id, true, -8.0);
+        assert_eq!(graph.node(id).map(|n| n.dirty), Some(0));
     }
 }

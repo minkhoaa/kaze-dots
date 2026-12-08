@@ -87,14 +87,24 @@ struct CallbackState {
 }
 
 unsafe extern "C" fn completed(_session: Pointer, success: c_int, data: Pointer) {
+    if data.is_null() {
+        return;
+    }
     unsafe { &mut *data.cast::<CallbackState>() }.completed = Some(success != 0);
 }
 
 unsafe extern "C" fn request(_session: Pointer, text: *const c_char, echo: c_int, data: Pointer) {
+    if data.is_null() {
+        return;
+    }
     let state = unsafe { &mut *data.cast::<CallbackState>() };
-    let text = unsafe { CStr::from_ptr(text) }
-        .to_string_lossy()
-        .into_owned();
+    let text = if text.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned()
+    };
     state.awaiting_answer = true;
     state.failed |= state
         .events
@@ -114,10 +124,17 @@ unsafe extern "C" fn error(_session: Pointer, text: *const c_char, data: Pointer
 }
 
 fn message(text: *const c_char, data: Pointer, error: bool) {
+    if data.is_null() {
+        return;
+    }
     let state = unsafe { &mut *data.cast::<CallbackState>() };
-    let text = unsafe { CStr::from_ptr(text) }
-        .to_string_lossy()
-        .into_owned();
+    let text = if text.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned()
+    };
     let _result = state
         .events
         .try_send(ConversationEvent::Message { text, error });
@@ -295,4 +312,52 @@ fn run(
         }
     }
     success
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    #[test]
+    fn polkit_callbacks_handle_null_pointers_safely() {
+        unsafe {
+            completed(ptr::null_mut(), 1, ptr::null_mut());
+            request(ptr::null_mut(), ptr::null(), 0, ptr::null_mut());
+            info(ptr::null_mut(), ptr::null(), ptr::null_mut());
+            error(ptr::null_mut(), ptr::null(), ptr::null_mut());
+        }
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut state = CallbackState {
+            events: tx,
+            completed: None,
+            failed: false,
+            awaiting_answer: false,
+        };
+        let state_ptr: Pointer = (&mut state as *mut CallbackState).cast();
+
+        unsafe {
+            request(ptr::null_mut(), ptr::null(), 0, state_ptr);
+            info(ptr::null_mut(), ptr::null(), state_ptr);
+            error(ptr::null_mut(), ptr::null(), state_ptr);
+            completed(ptr::null_mut(), 1, state_ptr);
+        }
+
+        assert!(state.awaiting_answer);
+        assert!(!state.failed);
+        assert_eq!(state.completed, Some(true));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ConversationEvent::Prompt { text, echo: false }) if text.is_empty()
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ConversationEvent::Message { text, error: false }) if text.is_empty()
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ConversationEvent::Message { text, error: true }) if text.is_empty()
+        ));
+    }
 }

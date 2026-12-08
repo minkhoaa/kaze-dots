@@ -10,7 +10,7 @@ use zbus::{
 const NAME: &str = "org.freedesktop.PolicyKit1";
 const AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 const AUTHORITY: &str = "org.freedesktop.PolicyKit1.Authority";
-const PATH: &str = "/org/kaze-shell/PolkitAuthenticationAgent";
+const PATH: &str = "/org/kaze_shell/PolkitAuthenticationAgent";
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]

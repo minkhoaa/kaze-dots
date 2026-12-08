@@ -183,6 +183,14 @@ impl AsyncTextureCache {
         }
     }
 
+    pub fn clear(&self) {
+        if let Ok(mut data) = self.inner.data.lock() {
+            data.entries.clear();
+            data.entries.shrink_to_fit();
+            data.resident_bytes = 0;
+        }
+    }
+
     pub fn has_pending(&self, keys: &[TextureKey]) -> bool {
         self.inner.data.lock().is_ok_and(|data| {
             keys.iter().any(|key| {
@@ -374,6 +382,9 @@ mod tests {
             cache.acquire_or_request(b, || Err("unused".to_owned())),
             super::TextureState::Pending
         ));
+        cache.clear();
+        assert_eq!(cache.resident_bytes(), 0);
+        assert_eq!(cache.pending_count(), 0);
     }
 
     #[test]

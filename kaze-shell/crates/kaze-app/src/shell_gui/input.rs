@@ -988,7 +988,14 @@ impl ShellGuiState {
                                 let native_press_release = matches!(
                                     self.panel_manager.active(),
                                     Some(PanelId::Custom(name))
-                                        if name == "color-picker" || name == "confirm" || name == "annotate"
+                                        if matches!(
+                                            name.as_str(),
+                                            "color-picker"
+                                                | "confirm"
+                                                | "annotate"
+                                                | "region-capture"
+                                                | "eyedropper"
+                                        )
                                 );
                                 let allow_slider = !native_press_release
                                     && (matches!(
@@ -1042,7 +1049,14 @@ impl ShellGuiState {
                             let native_press_release = matches!(
                                 self.panel_manager.active(),
                                 Some(PanelId::Custom(name))
-                                    if name == "color-picker" || name == "confirm" || name == "annotate"
+                                    if matches!(
+                                        name.as_str(),
+                                        "color-picker"
+                                            | "confirm"
+                                            | "annotate"
+                                            | "region-capture"
+                                            | "eyedropper"
+                                    )
                             );
                             if self.click_on_release && !native_press_release {
                                 if let Some(hit) = self.panel_hit(position).cloned() {
@@ -1068,7 +1082,14 @@ impl ShellGuiState {
                             && !matches!(
                                 self.panel_manager.active(),
                                 Some(PanelId::Custom(name))
-                                    if name == "color-picker" || name == "confirm" || name == "annotate"
+                                    if matches!(
+                                        name.as_str(),
+                                        "color-picker"
+                                            | "confirm"
+                                            | "annotate"
+                                            | "region-capture"
+                                            | "eyedropper"
+                                    )
                             ) =>
                         {
                             self.motion.notify_panel_press(false);
@@ -1099,7 +1120,14 @@ impl ShellGuiState {
                             && !matches!(
                                 self.panel_manager.active(),
                                 Some(PanelId::Custom(name))
-                                    if name == "color-picker" || name == "confirm" || name == "annotate"
+                                    if matches!(
+                                        name.as_str(),
+                                        "color-picker"
+                                            | "confirm"
+                                            | "annotate"
+                                            | "region-capture"
+                                            | "eyedropper"
+                                    )
                             ) =>
                         {
                             self.motion.notify_panel_press(false);
@@ -2540,6 +2568,8 @@ impl ShellGuiState {
                         if let Some(action) = action {
                             match action {
                                 PolkitAction::Authenticate { identity, password } => {
+                                    let secret = kaze_security::SecureBuffer::from_string(password);
+                                    self.polkit.set_password("");
                                     let idx = self
                                         .polkit
                                         .identities
@@ -2565,7 +2595,7 @@ impl ShellGuiState {
                                             LiveMediaNetCommand::RespondPolkit {
                                                 cookie,
                                                 uid,
-                                                password,
+                                                password: secret,
                                             },
                                         );
                                         if !self.live_mode {

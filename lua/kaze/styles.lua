@@ -91,6 +91,7 @@ local INT_KEYS = {
     min_length = true,
     max_length = true,
     max_label_chars = true,
+    font_weight = true,
 }
 
 local FLOAT_KEYS = {
@@ -123,7 +124,7 @@ local BAR_DEFAULT_ORDER = {
     "margin_edge", "margin_ends", "margin_opposite_edge",
     "auto_hide", "auto_hide_delay_ms", "smart_auto_hide", "show_on_workspace_switch",
     "reserve_space", "auto_hide_reserve_space",
-    "font_family",
+    "font_family", "font_weight",
     "background_opacity", "compositor_blur", "border", "border_width",
     "radius", "radius_top_left", "radius_top_right", "radius_bottom_left", "radius_bottom_right",
     "concave_edge_corners", "shadow", "contact_shadow", "capsule", "capsule_border_width",
@@ -208,6 +209,7 @@ local function make_bar(overrides)
         reserve_space = true,
         auto_hide_reserve_space = false,
         font_family = "",
+        font_weight = 600,
         background_opacity = 0.94,
         compositor_blur = true,
         border = "outline_variant",
@@ -287,6 +289,7 @@ M.PRESETS = {
                 "background_opacity", "compositor_blur", "border", "border_width",
                 "radius", "radius_top_left", "radius_top_right", "radius_bottom_left", "radius_bottom_right",
                 "concave_edge_corners", "shadow", "contact_shadow", "capsule", "capsule_border_width",
+                "font_weight",
                 "start", "center", "end",
             },
             values = {
@@ -311,6 +314,7 @@ M.PRESETS = {
                 contact_shadow = false,
                 capsule = false,
                 capsule_border_width = 1.0,
+                font_weight = 600,
                 start = { "launcher", "ws" },
                 center = { "vclock" },
                 ["end"] = { "record", "tray", "display", "mirror", "vm", "net", "vol", "bat", "theme", "notifications", "control-center", "session" },
@@ -1585,6 +1589,31 @@ local EXTRA_WIDGETS = {
             "min_length = 80",
             "max_length = 180",
             'title_scroll = "none"',
+        },
+    },
+    {
+        name = "widget.display",
+        lines = {
+            "[widget.display]",
+            'type = "custom_button"',
+            'glyph = "device-desktop"',
+            'tooltip = "Display & Share (Left: Menu, Right: Push/Pull Window)"',
+        },
+    },
+    {
+        name = "widget.display.actions",
+        lines = {
+            "[widget.display.actions]",
+            'left = "exec kaze-display --menu"',
+            'right = "exec kaze-display toggle-window-share"',
+        },
+    },
+    {
+        name = "widget.record.actions",
+        lines = {
+            "[widget.record.actions]",
+            'left = "exec kaze-record --bar"',
+            'right = "exec kaze-record"',
         },
     },
     {

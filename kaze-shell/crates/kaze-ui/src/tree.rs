@@ -63,6 +63,9 @@ impl UiRoot {
     }
     pub fn set_password(&mut self, id: WidgetId, password: bool) {
         if let Some(w) = self.widgets.get_mut(&id) {
+            if password {
+                w.mark_secret();
+            }
             w.password = password;
             w.dirty = true;
             self.dirty = true;
@@ -239,6 +242,7 @@ impl UiRoot {
             return;
         };
         let mut action = None;
+        let secret = w.is_secret();
         match &mut w.kind {
             WidgetKind::Toggle(v) | WidgetKind::Checkbox(v) if key == "Space" || key == "Enter" => {
                 *v = !*v;
@@ -264,14 +268,27 @@ impl UiRoot {
             WidgetKind::TextInput(value) => {
                 let mut graphemes: Vec<String> = value.graphemes(true).map(str::to_owned).collect();
                 let caret = w.caret.min(graphemes.len());
+                let mut selection_deleted = false;
                 if let Some((start, end)) = w.selection.take() {
                     if key == "Backspace" || key == "Delete" {
-                        let start = start.min(end).min(graphemes.len());
-                        let end = start.max(end).min(graphemes.len());
-                        graphemes.drain(start..end);
-                        *value = graphemes.concat();
-                        w.caret = start;
+                        let lo = start.min(end).min(graphemes.len());
+                        let hi = start.max(end).min(graphemes.len());
+                        for mut removed in graphemes.drain(lo..hi) {
+                            if secret {
+                                crate::zeroize_string(&mut removed);
+                            }
+                        }
+                        let mut next = graphemes.concat();
+                        if secret {
+                            crate::zeroize_string(value);
+                            value.push_str(&next);
+                            crate::zeroize_string(&mut next);
+                        } else {
+                            *value = next;
+                        }
+                        w.caret = lo;
                         action = Some("change");
+                        selection_deleted = true;
                     } else {
                         w.selection = Some((start, end));
                     }
@@ -282,7 +299,11 @@ impl UiRoot {
                     ("b", true, false) => w.caret = caret.saturating_sub(1),
                     ("f", true, false) => w.caret = (caret + 1).min(graphemes.len()),
                     ("u", true, false) => {
-                        value.clear();
+                        if secret {
+                            crate::zeroize_string(value);
+                        } else {
+                            value.clear();
+                        }
                         w.caret = 0;
                         action = Some("change");
                     }
@@ -292,7 +313,14 @@ impl UiRoot {
                             .nth(caret)
                             .map(|(i, _)| i)
                             .unwrap_or(value.len());
-                        value.truncate(byte);
+                        if secret {
+                            let mut kept = value[..byte].to_owned();
+                            crate::zeroize_string(value);
+                            value.push_str(&kept);
+                            crate::zeroize_string(&mut kept);
+                        } else {
+                            value.truncate(byte);
+                        }
                         action = Some("change");
                     }
                     ("w", true, false) => {
@@ -302,7 +330,14 @@ impl UiRoot {
                             .nth(keep)
                             .map(|(i, _)| i)
                             .unwrap_or(0);
-                        value.drain(byte..);
+                        if secret {
+                            let mut kept = value[..byte].to_owned();
+                            crate::zeroize_string(value);
+                            value.push_str(&kept);
+                            crate::zeroize_string(&mut kept);
+                        } else {
+                            value.drain(byte..);
+                        }
                         w.caret = keep;
                         action = Some("change");
                     }
@@ -310,22 +345,52 @@ impl UiRoot {
                     ("ArrowRight" | "Right", _, _) => w.caret = (caret + 1).min(graphemes.len()),
                     ("Home", _, _) => w.caret = 0,
                     ("End", _, _) => w.caret = graphemes.len(),
-                    ("Backspace", _, _) if caret > 0 => {
-                        graphemes.remove(caret - 1);
-                        *value = graphemes.concat();
+                    ("Backspace", _, _) if !selection_deleted && caret > 0 => {
+                        let mut removed = graphemes.remove(caret - 1);
+                        if secret {
+                            crate::zeroize_string(&mut removed);
+                        }
+                        let mut next = graphemes.concat();
+                        if secret {
+                            crate::zeroize_string(value);
+                            value.push_str(&next);
+                            crate::zeroize_string(&mut next);
+                        } else {
+                            *value = next;
+                        }
                         w.caret -= 1;
                         action = Some("change");
                     }
-                    ("Delete", _, _) if caret < graphemes.len() => {
-                        graphemes.remove(caret);
-                        *value = graphemes.concat();
+                    ("Delete", _, _) if !selection_deleted && caret < graphemes.len() => {
+                        let mut removed = graphemes.remove(caret);
+                        if secret {
+                            crate::zeroize_string(&mut removed);
+                        }
+                        let mut next = graphemes.concat();
+                        if secret {
+                            crate::zeroize_string(value);
+                            value.push_str(&next);
+                            crate::zeroize_string(&mut next);
+                        } else {
+                            *value = next;
+                        }
                         action = Some("change");
                     }
                     ("Enter", _, _) => {
-                        w.committed = value.clone();
+                        if secret {
+                            crate::zeroize_string(&mut w.committed);
+                            w.committed.push_str(value);
+                        } else {
+                            w.committed = value.clone();
+                        }
                         action = Some("commit");
                     }
                     _ => {}
+                }
+                if secret {
+                    for g in &mut graphemes {
+                        crate::zeroize_string(g);
+                    }
                 }
             }
             WidgetKind::ListView { selected, .. } if key == "ArrowDown" || key == "Down" => {
@@ -431,9 +496,10 @@ impl UiRoot {
         let Some(w) = self.widgets.get_mut(&id) else {
             return;
         };
+        let secret = w.is_secret();
         if let WidgetKind::TextInput(value) = &mut w.kind {
             match event {
-                TextEvent::Commit(text) | TextEvent::Paste(text) => {
+                TextEvent::Commit(mut text) | TextEvent::Paste(mut text) => {
                     let indices: Vec<usize> = value
                         .grapheme_indices(true)
                         .map(|(index, _)| index)
@@ -444,8 +510,22 @@ impl UiRoot {
                     });
                     let start_byte = indices.get(start).copied().unwrap_or(value.len());
                     let end_byte = indices.get(end).copied().unwrap_or(value.len());
-                    value.replace_range(start_byte..end_byte, &text);
-                    w.caret = value[..start_byte + text.len()].graphemes(true).count();
+                    let inserted_len = text.len();
+                    if secret {
+                        let mut next = String::with_capacity(
+                            start_byte + inserted_len + (value.len() - end_byte),
+                        );
+                        next.push_str(&value[..start_byte]);
+                        next.push_str(&text);
+                        next.push_str(&value[end_byte..]);
+                        crate::zeroize_string(&mut text);
+                        crate::zeroize_string(value);
+                        value.push_str(&next);
+                        crate::zeroize_string(&mut next);
+                    } else {
+                        value.replace_range(start_byte..end_byte, &text);
+                    }
+                    w.caret = value[..start_byte + inserted_len].graphemes(true).count();
                     self.actions.push(Action {
                         target: id.0,
                         name: "change".to_owned(),
@@ -474,5 +554,136 @@ impl UiRoot {
     }
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+}
+
+#[cfg(test)]
+mod password_widget_tests {
+    use super::UiRoot;
+    use crate::{
+        controls,
+        geometry::{Point, Rect},
+        input::{InputEvent, Modifiers, TextEvent},
+        widget::WidgetKind,
+    };
+
+    #[test]
+    fn password_widget_zeroizes_on_edit_and_clear_and_redacts_debug() {
+        let mut root = UiRoot::new();
+        let id = root.insert(controls::text_input(""));
+        root.set_rect(
+            id,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 120.0,
+                height: 30.0,
+            },
+        );
+        root.set_password(id, true);
+        root.dispatch_input(InputEvent::Press {
+            position: Point { x: 4.0, y: 4.0 },
+            button: 1,
+        });
+        root.dispatch_input(InputEvent::TextInput(TextEvent::Commit(
+            "secret-pass-42".to_owned(),
+        )));
+
+        let dbg = format!("{:?}", root.widget(id).expect("password widget"));
+        assert!(!dbg.contains("secret-pass-42"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        root.dispatch_input(InputEvent::KeyPress {
+            key: "Backspace".to_owned(),
+            modifiers: Modifiers::default(),
+        });
+        {
+            let w = root.widgets.get_mut(&id).expect("widget");
+            if let WidgetKind::TextInput(ref mut value) = w.kind {
+                assert_eq!(value, "secret-pass-4");
+                let vec = unsafe { value.as_mut_vec() };
+                for slot in vec.spare_capacity_mut() {
+                    assert_eq!(unsafe { slot.assume_init_read() }, 0);
+                }
+            } else {
+                panic!("expected text input");
+            }
+        }
+
+        root.set_password(id, false);
+        let unmasked_dbg = format!("{:?}", root.widget(id).expect("password widget"));
+        assert!(!unmasked_dbg.contains("secret-pass-4"));
+        assert!(unmasked_dbg.contains("[REDACTED]"));
+
+        root.dispatch_input(InputEvent::KeyPress {
+            key: "a".to_owned(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        });
+        root.dispatch_input(InputEvent::KeyPress {
+            key: "Backspace".to_owned(),
+            modifiers: Modifiers::default(),
+        });
+        {
+            let w = root.widgets.get_mut(&id).expect("widget");
+            assert_eq!(w.caret, 0);
+            if let WidgetKind::TextInput(ref mut value) = w.kind {
+                assert!(value.is_empty());
+                assert!(value.capacity() >= 14);
+                let vec = unsafe { value.as_mut_vec() };
+                for slot in vec.spare_capacity_mut() {
+                    assert_eq!(unsafe { slot.assume_init_read() }, 0);
+                }
+            } else {
+                panic!("expected text input");
+            }
+        }
+
+        root.dispatch_input(InputEvent::TextInput(TextEvent::Commit(
+            "secret-pass-99".to_owned(),
+        )));
+        root.dispatch_input(InputEvent::TextInput(TextEvent::Selection {
+            start: 11,
+            end: 6,
+        }));
+        root.dispatch_input(InputEvent::KeyPress {
+            key: "Delete".to_owned(),
+            modifiers: Modifiers::default(),
+        });
+        {
+            let w = root.widgets.get_mut(&id).expect("widget");
+            if let WidgetKind::TextInput(ref mut value) = w.kind {
+                assert_eq!(value, "secret-99");
+                let vec = unsafe { value.as_mut_vec() };
+                for slot in vec.spare_capacity_mut() {
+                    assert_eq!(unsafe { slot.assume_init_read() }, 0);
+                }
+            } else {
+                panic!("expected text input");
+            }
+        }
+
+        root.dispatch_input(InputEvent::KeyPress {
+            key: "u".to_owned(),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+        });
+        {
+            let w = root.widgets.get_mut(&id).expect("widget");
+            if let WidgetKind::TextInput(ref mut value) = w.kind {
+                assert!(value.is_empty());
+                assert!(value.capacity() >= 14);
+                let vec = unsafe { value.as_mut_vec() };
+                for slot in vec.spare_capacity_mut() {
+                    assert_eq!(unsafe { slot.assume_init_read() }, 0);
+                }
+            } else {
+                panic!("expected text input");
+            }
+        }
     }
 }

@@ -35,7 +35,7 @@ const IMAGE: &[&str] = &[
     "image/webp",
 ];
 const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
-const HISTORY_BYTES: usize = 256 * 1024 * 1024;
+const HISTORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WRITES: usize = 16;
 const MAX_TRANSFER_TIME: Duration = Duration::from_secs(4);
 const IO_BUDGET: usize = 256 * 1024;
@@ -53,14 +53,112 @@ pub struct ClipboardEntry {
     pub pinned: bool,
 }
 
+const BASE64_ENCODE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_ENCODE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_ENCODE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_ENCODE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_ENCODE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let pad = bytes.iter().rev().take(2).filter(|&&b| b == b'=').count();
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3 - pad);
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0]).ok_or("invalid base64 character")?;
+        let b = val(chunk[1]).ok_or("invalid base64 character")?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err("invalid base64 padding");
+            }
+            break;
+        }
+        let c = val(chunk[2]).ok_or("invalid base64 character")?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err("invalid base64 padding");
+            }
+            break;
+        }
+        let d = val(chunk[3]).ok_or("invalid base64 character")?;
+        out.push((c << 6) | d);
+    }
+    Ok(out)
+}
+
 fn serialize_data<S: serde::Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-    data.serialize(serializer)
+    serializer.serialize_str(&encode_base64(data))
 }
 
 fn deserialize_data<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Arc<[u8]>, D::Error> {
-    Vec::<u8>::deserialize(deserializer).map(Arc::from)
+    struct DataVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for DataVisitor {
+        type Value = Arc<[u8]>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a base64 string or byte sequence")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            decode_base64(value)
+                .map(Arc::from)
+                .map_err(serde::de::Error::custom)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(byte) = seq.next_element::<u8>()? {
+                bytes.push(byte);
+            }
+            Ok(Arc::from(bytes))
+        }
+    }
+
+    deserializer.deserialize_any(DataVisitor)
 }
 
 impl ClipboardEntry {
@@ -302,10 +400,23 @@ impl ClipboardService {
         &self.history
     }
     pub fn clipboard_text(&self) -> Option<String> {
-        self.selection
+        self.selection.as_ref().and_then(entry_plain_text)
+    }
+    pub fn owns_selection(&self) -> bool {
+        self.source.is_some()
+    }
+    pub fn owned_clipboard_text(&self) -> Option<Option<String>> {
+        self.source
             .as_ref()
-            .filter(|entry| !entry.is_image())
-            .map(|entry| String::from_utf8_lossy(&entry.data).into_owned())
+            .map(|(_, entry)| entry_plain_text(entry))
+    }
+    pub fn history_bytes_used(&self) -> usize {
+        self.history.iter().map(|entry| entry.data.len()).sum()
+    }
+    pub fn trim_idle(&mut self) {
+        self.history.shrink_to_fit();
+        self.offers.shrink_to_fit();
+        self.writes.shrink_to_fit();
     }
     pub fn has_pending_orphan_adopt(&self) -> bool {
         self.orphan
@@ -747,6 +858,13 @@ impl ClipboardService {
     }
 }
 
+fn entry_plain_text(entry: &ClipboardEntry) -> Option<String> {
+    if !TEXT.contains(&entry.mime_type.as_str()) || entry.data.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(&entry.data).ok().map(str::to_owned)
+}
+
 fn make_entry(mime: &str, data: impl Into<Arc<[u8]>>) -> ClipboardEntry {
     ClipboardEntry {
         mime_type: mime.to_owned(),
@@ -858,5 +976,74 @@ mod tests {
     fn truncated_image_is_discarded() {
         assert!(!valid_payload("image/png", b"IEND"));
         assert!(valid_payload("image/jpeg", b"\xff\xd8\xff\xd9"));
+    }
+
+    #[test]
+    fn clipboard_text_returns_none_for_png_selection_and_base64_roundtrips_legacy() {
+        let mut service = ClipboardService::default();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[1, 2, 3, 4]);
+        png.extend_from_slice(b"\x00\x00\x00\x00IEND\xaeB\x60\x82");
+        let png_entry = make_entry("image/png", png.clone());
+        assert_eq!(entry_plain_text(&png_entry), None);
+        assert_eq!(service.owned_clipboard_text(), None);
+        assert!(!service.owns_selection());
+        service.selection = Some(png_entry);
+        assert_eq!(service.clipboard_text(), None);
+
+        let text_entry = make_entry(TEXT[0], b"hello".to_vec());
+        assert_eq!(entry_plain_text(&text_entry).as_deref(), Some("hello"));
+        let nul_entry = make_entry(TEXT[0], b"hel\0lo".to_vec());
+        assert_eq!(entry_plain_text(&nul_entry), None);
+        service.selection = Some(text_entry);
+        assert_eq!(service.clipboard_text().as_deref(), Some("hello"));
+
+        let entry = make_entry("image/png", png.clone());
+        let encoded = serde_json::to_string(&entry).expect("serialize base64 entry");
+        assert!(encoded.contains("\"data\":\""));
+        let decoded: ClipboardEntry =
+            serde_json::from_str(&encoded).expect("deserialize base64 entry");
+        assert_eq!(decoded.data.as_ref(), png.as_slice());
+
+        let legacy_json = serde_json::json!({
+            "mime_type": "image/png",
+            "mime_types": ["image/png"],
+            "data": png,
+            "captured_at": entry.captured_at,
+            "pinned": false,
+        });
+        let legacy: ClipboardEntry =
+            serde_json::from_value(legacy_json).expect("deserialize legacy byte array");
+        assert_eq!(legacy.data.as_ref(), decoded.data.as_ref());
+    }
+
+    #[test]
+    fn clipboard_history_stays_bounded_over_1000_png_churn_cycles() {
+        let mut service = ClipboardService::default();
+        let cap = 4 * 1024 * 1024;
+        service.set_history_limits(100, cap);
+        let trailer = b"\x00\x00\x00\x00IEND\xaeB\x60\x82";
+        for idx in 0u32..1100 {
+            let mut png = vec![0x42u8; 96 * 1024];
+            png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            png[8..12].copy_from_slice(&idx.to_le_bytes());
+            let end = png.len() - trailer.len();
+            png[end..].copy_from_slice(trailer);
+            let entry = make_entry("image/png", png);
+            service.selection = Some(entry.clone());
+            service.add_history(entry);
+        }
+        service.trim_idle();
+        assert!(service.history().len() <= 100);
+        assert!(service.history_bytes_used() <= cap);
+        assert!(service.history().capacity() <= service.history().len().saturating_add(16));
+        assert_eq!(service.clipboard_text(), None);
+
+        let serialized = serde_json::to_vec(service.history()).expect("serialize history");
+        assert!(
+            serialized.len() < 6 * 1024 * 1024,
+            "base64 serialization should stay compact, got {} bytes",
+            serialized.len()
+        );
     }
 }

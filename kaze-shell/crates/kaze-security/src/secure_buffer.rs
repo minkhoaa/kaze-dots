@@ -82,6 +82,12 @@ impl SecureBuffer {
         buffer
     }
 
+    pub fn from_string(mut secret: String) -> Self {
+        let buffer = Self::from_bytes(secret.as_bytes());
+        secret.zeroize();
+        buffer
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.data
     }
@@ -228,5 +234,14 @@ mod tests {
         let copy = SecureKey::from_bytes(key_a.bytes()).expect("copy key");
         assert!(key_a.constant_time_eq(&copy));
         assert_eq!(format!("{key_a:?}"), "SecureKey([REDACTED; 32 bytes])");
+    }
+
+    #[test]
+    fn secure_buffer_from_string_copies_and_redacts() {
+        let buf = SecureBuffer::from_string("s3cr3t!".to_owned());
+        assert_eq!(buf.bytes(), b"s3cr3t!");
+        let debug = format!("{buf:?}");
+        assert!(debug.contains("REDACTED"));
+        assert!(!debug.contains("s3cr3t"));
     }
 }

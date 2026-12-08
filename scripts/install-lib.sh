@@ -491,6 +491,7 @@ kaze_build_shell() {
         return 1
     fi
     local bins=(--bin kaze-shell --bin kaze-dmenu --bin kaze-pam-helper)
+    _kaze_msg_info "Building kaze-shell release binaries (incremental)..."
     if (cd -- "$repo_dir/kaze-shell" && cargo build --release --offline --locked "${bins[@]}" >/dev/null 2>&1); then
         _kaze_msg_ok "Built kaze-shell, kaze-dmenu, and kaze-pam-helper release binaries (offline --locked)"
     else

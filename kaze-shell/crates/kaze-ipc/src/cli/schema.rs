@@ -319,7 +319,8 @@ cmd!("timer", "Control the built-in focus/Pomodoro countdown timer", &[], &[], &
 cmd!("start", "Start a countdown timer (e.g. 25m, 90s, 1h30m, 05:00)", &[
 flag!("--label", "Custom timer label", "<text>", &[]),
 flag!("--dnd", "Enable DND while running and restore on finish"),
-], &[pos!("duration", true)]),
+flag!("--no-dnd", "Keep DND disabled while running"),
+], &[pos!("duration", true), pos!("label", "Optional custom timer label", &[], false, true)]),
 cmd!("pause", "Pause the running timer"),
 cmd!("resume", "Resume a paused timer"),
 cmd!("stop", "Stop and clear the timer"),

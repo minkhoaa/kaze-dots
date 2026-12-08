@@ -29,6 +29,276 @@ pub(super) enum CaptureJobResult {
         tag: String,
         result: Result<Vec<crate::live_features::VmSnapshotEntry>, String>,
     },
+    ScreenCaptureReady {
+        generation: u64,
+        payload: ScreenCapturePayload,
+    },
+}
+
+pub(super) const SCREEN_CAPTURE_HIDE_DELAY: Duration = Duration::from_millis(60);
+pub(super) const SCREEN_CAPTURE_OUTPUT_TIMEOUT: Duration = Duration::from_millis(1500);
+pub(super) const SCREEN_CAPTURE_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const SCREEN_CAPTURE_GRIM_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const SCREEN_CAPTURE_WORKER_HARD_TIMEOUT: Duration = Duration::from_secs(6);
+pub(super) const MAX_CONCURRENT_CAPTURE_WORKERS: usize = 2;
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingRegionPostCapture {
+    pub(super) rect: kaze_capture::screenshot_geometry::LogicalRect,
+    pub(super) confirm: kaze_capture::ConfirmAction,
+    pub(super) focused_output: Option<String>,
+    pub(super) show_cursor: bool,
+}
+
+pub(super) enum ScreenCaptureRequest {
+    Eyedropper {
+        reopen_color_picker: bool,
+        monitor_w: u32,
+        monitor_h: u32,
+    },
+    Region {
+        freeze: bool,
+        confirm: bool,
+        remember: bool,
+        last_region: Option<kaze_capture::screenshot_geometry::LogicalRect>,
+        desktop: kaze_capture::screenshot_geometry::LogicalRect,
+        focused_output: Option<String>,
+    },
+    Annotate {
+        focused_output: Option<String>,
+    },
+    RegionPostSelect {
+        rect: kaze_capture::screenshot_geometry::LogicalRect,
+        confirm: kaze_capture::ConfirmAction,
+        focused_output: Option<String>,
+        show_cursor: bool,
+    },
+}
+
+pub(super) type EyedropperOutputMap = Vec<(String, u64, u32, u32)>;
+
+pub(super) enum ScreenCapturePayload {
+    Eyedropper {
+        frames: Vec<kaze_capture::screenshot_image::FrozenScreenshot>,
+        out_map: EyedropperOutputMap,
+        reopen_color_picker: bool,
+    },
+    Region {
+        frozen: Option<kaze_capture::ScreencopyImage>,
+        desktop: kaze_capture::screenshot_geometry::LogicalRect,
+        confirm: bool,
+        remember: bool,
+        last_region: Option<kaze_capture::screenshot_geometry::LogicalRect>,
+    },
+    Annotate {
+        captured: Option<kaze_capture::ScreencopyImage>,
+    },
+    RegionPostSelect {
+        rect: kaze_capture::screenshot_geometry::LogicalRect,
+        confirm: kaze_capture::ConfirmAction,
+        image: Option<kaze_capture::ScreencopyImage>,
+    },
+}
+
+pub(super) enum ScreenCaptureDispatch {
+    Immediate(ScreenCapturePayload),
+    SpawnWorker {
+        generation: u64,
+        request: ScreenCaptureRequest,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    },
+    TimedOut(CaptureSpawnFallback),
+}
+
+pub(super) struct CaptureWorkerSlot {
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for CaptureWorkerSlot {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum ScreenCaptureStage {
+    Idle,
+    WaitingHide {
+        generation: u64,
+        ready_at: Instant,
+        request: ScreenCaptureRequest,
+    },
+    InFlight {
+        generation: u64,
+        deadline: Instant,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        fallback: CaptureSpawnFallback,
+    },
+}
+
+pub(super) struct ScreenCaptureCoordinator {
+    generation: u64,
+    stage: ScreenCaptureStage,
+    active_workers: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ScreenCaptureCoordinator {
+    pub(super) fn new() -> Self {
+        Self {
+            generation: 0,
+            stage: ScreenCaptureStage::Idle,
+            active_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub(super) fn schedule(
+        &mut self,
+        request: ScreenCaptureRequest,
+        hide_delay: Duration,
+        now: Instant,
+    ) -> u64 {
+        if let ScreenCaptureStage::InFlight { ref cancel, .. } = self.stage {
+            cancel.store(true, Ordering::Release);
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        let generation = self.generation;
+        self.stage = ScreenCaptureStage::WaitingHide {
+            generation,
+            ready_at: now + hide_delay,
+            request,
+        };
+        generation
+    }
+
+    pub(super) fn cancel(&mut self) -> bool {
+        let was_active = !matches!(self.stage, ScreenCaptureStage::Idle);
+        if let ScreenCaptureStage::InFlight { ref cancel, .. } = self.stage {
+            cancel.store(true, Ordering::Release);
+        }
+        if was_active {
+            self.generation = self.generation.wrapping_add(1).max(1);
+            self.stage = ScreenCaptureStage::Idle;
+        }
+        was_active
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        match &self.stage {
+            ScreenCaptureStage::Idle => None,
+            ScreenCaptureStage::WaitingHide { ready_at, .. } => Some(*ready_at),
+            ScreenCaptureStage::InFlight { deadline, .. } => Some(*deadline),
+        }
+    }
+
+    pub(super) fn take_due(&mut self, now: Instant) -> Option<ScreenCaptureDispatch> {
+        match &self.stage {
+            ScreenCaptureStage::Idle => None,
+            ScreenCaptureStage::WaitingHide { ready_at, .. } if now < *ready_at => None,
+            ScreenCaptureStage::InFlight { deadline, .. } if now < *deadline => None,
+            ScreenCaptureStage::WaitingHide { .. } => {
+                let prev = std::mem::replace(&mut self.stage, ScreenCaptureStage::Idle);
+                let ScreenCaptureStage::WaitingHide {
+                    generation,
+                    request,
+                    ..
+                } = prev
+                else {
+                    return None;
+                };
+                match request {
+                    ScreenCaptureRequest::Region {
+                        freeze: false,
+                        confirm,
+                        remember,
+                        last_region,
+                        desktop,
+                        ..
+                    } => Some(ScreenCaptureDispatch::Immediate(
+                        ScreenCapturePayload::Region {
+                            frozen: None,
+                            desktop,
+                            confirm,
+                            remember,
+                            last_region,
+                        },
+                    )),
+                    request => {
+                        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let fallback = capture_spawn_fallback_hint(&request);
+                        self.stage = ScreenCaptureStage::InFlight {
+                            generation,
+                            deadline: now + SCREEN_CAPTURE_WORKER_HARD_TIMEOUT,
+                            cancel: Arc::clone(&cancel),
+                            fallback,
+                        };
+                        Some(ScreenCaptureDispatch::SpawnWorker {
+                            generation,
+                            request,
+                            cancel,
+                        })
+                    }
+                }
+            }
+            ScreenCaptureStage::InFlight { .. } => {
+                let prev = std::mem::replace(&mut self.stage, ScreenCaptureStage::Idle);
+                let ScreenCaptureStage::InFlight {
+                    cancel, fallback, ..
+                } = prev
+                else {
+                    return None;
+                };
+                cancel.store(true, Ordering::Release);
+                self.generation = self.generation.wrapping_add(1).max(1);
+                Some(ScreenCaptureDispatch::TimedOut(fallback))
+            }
+        }
+    }
+
+    pub(super) fn accept_result(&mut self, generation: u64) -> bool {
+        if matches!(
+            self.stage,
+            ScreenCaptureStage::InFlight {
+                generation: active_gen,
+                ..
+            } if active_gen == generation
+        ) {
+            self.stage = ScreenCaptureStage::Idle;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn try_acquire_worker_slot(&self) -> Option<CaptureWorkerSlot> {
+        let mut current = self.active_workers.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_CAPTURE_WORKERS {
+                return None;
+            }
+            match self.active_workers.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(CaptureWorkerSlot {
+                        counter: Arc::clone(&self.active_workers),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_active(&self) -> bool {
+        !matches!(self.stage, ScreenCaptureStage::Idle)
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_worker_count(&self) -> usize {
+        self.active_workers.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,7 +577,7 @@ impl ShellGuiState {
                         text: label.to_owned(),
                         font_family: String::new(),
                         font_size: 11.0,
-                        font_weight: 700,
+                        font_weight: 800,
                         italic: false,
                         color: if hot { fg_hot } else { fg_idle },
                         align: kaze_render::scene::graph::TextAlign::Center,
@@ -354,7 +624,7 @@ impl ShellGuiState {
                         text: badge_text,
                         font_family: String::new(),
                         font_size: 10.5,
-                        font_weight: 600,
+                        font_weight: 700,
                         italic: false,
                         color: fg_idle,
                         align: kaze_render::scene::graph::TextAlign::Center,
@@ -809,18 +1079,16 @@ impl ShellGuiState {
                             Duration::from_secs(3),
                         );
                         if should_reopen {
-                            self.panel_manager
-                                .open(PanelId::Custom("color-picker".into()));
+                            self.open_panel_and_sync(PanelId::Custom("color-picker".into()));
                         } else {
-                            self.panel_manager.close();
+                            self.close_panel_and_sync();
                         }
                     }
                     ScreenOutcome::Cancelled => {
                         if should_reopen {
-                            self.panel_manager
-                                .open(PanelId::Custom("color-picker".into()));
+                            self.open_panel_and_sync(PanelId::Custom("color-picker".into()));
                         } else {
-                            self.panel_manager.close();
+                            self.close_panel_and_sync();
                         }
                     }
                 }
@@ -838,6 +1106,7 @@ impl ShellGuiState {
     ) -> bool {
         use kaze_capture::annotation_document::AnnotationPoint as CapPoint;
         use kaze_capture::screenshot_geometry::LogicalRect as CapRect;
+        use kaze_capture::screenshot_region_gesture::DragMode;
 
         let (ox, oy, ow, oh) =
             self.output_rect_for_name(output_name, self.monitor_w, self.monitor_h);
@@ -851,24 +1120,37 @@ impl ShellGuiState {
                 };
                 let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
                 match event {
-                    InputEvent::Press { position, button } => (
-                        overlay.press_in_output(
-                            oid,
-                            out_rect,
-                            CapPoint::new(f64::from(position.x), f64::from(position.y)),
-                            *button == 3 || *button == 0x111,
-                            false,
-                            false,
-                        ),
-                        false,
-                    ),
+                    InputEvent::Press { position, button } => {
+                        let right = *button == 3 || *button == 0x111;
+                        let outcome = if right
+                            && !overlay.confirming()
+                            && overlay.drag_mode() == DragMode::None
+                        {
+                            overlay.cancel()
+                        } else {
+                            overlay.press_in_output(
+                                oid,
+                                out_rect,
+                                CapPoint::new(f64::from(position.x), f64::from(position.y)),
+                                right,
+                                false,
+                                false,
+                            )
+                        };
+                        (outcome, false)
+                    }
                     InputEvent::Move(position) => {
+                        let dragging = overlay.drag_mode() != DragMode::None;
                         overlay.motion_in_output(
                             out_rect,
                             CapPoint::new(f64::from(position.x), f64::from(position.y)),
                         );
-                        self.mark_panel_dirty();
-                        return true;
+                        if dragging {
+                            self.dirty = true;
+                            self.mark_panel_dirty();
+                            return true;
+                        }
+                        return false;
                     }
                     InputEvent::Release { .. } => (overlay.release(), false),
                     InputEvent::KeyPress { key, modifiers } => overlay.handle_key_with_modifiers(
@@ -884,8 +1166,11 @@ impl ShellGuiState {
             };
         if let Some(outcome) = handled_outcome {
             let frozen = self.region_overlay.take().and_then(|(_, img, _)| img);
-            self.panel_manager.close();
+            let geom_tx = self.pending_region_geom_tx.take();
+            self.close_panel_and_sync();
+            self.pending_region_geom_tx = geom_tx;
             self.finish_region_outcome(outcome, frozen);
+            self.dirty = true;
             self.mark_panel_dirty();
             return true;
         }
@@ -1115,4 +1400,617 @@ pub(super) fn run_capture_tool_with_png(
         });
     }
     Ok(text)
+}
+
+impl ShellGuiState {
+    pub(super) fn cancel_pending_screen_capture(&mut self) {
+        if self.screen_capture.cancel() {
+            self.pending_region_geom_tx = None;
+        }
+        self.pending_region_post_capture = None;
+    }
+
+    pub(super) fn desktop_capture_rect(
+        &self,
+        monitor_w: u32,
+        monitor_h: u32,
+    ) -> kaze_capture::screenshot_geometry::LogicalRect {
+        if self.all_output_rects.is_empty() {
+            return kaze_capture::screenshot_geometry::LogicalRect {
+                x: 0,
+                y: 0,
+                width: monitor_w as i32,
+                height: monitor_h as i32,
+            };
+        }
+        let min_x = self
+            .all_output_rects
+            .iter()
+            .map(|(_, r)| r.x)
+            .min()
+            .unwrap_or(0);
+        let min_y = self
+            .all_output_rects
+            .iter()
+            .map(|(_, r)| r.y)
+            .min()
+            .unwrap_or(0);
+        let max_x = self
+            .all_output_rects
+            .iter()
+            .map(|(_, r)| r.x + r.width as i32)
+            .max()
+            .unwrap_or(monitor_w as i32);
+        let max_y = self
+            .all_output_rects
+            .iter()
+            .map(|(_, r)| r.y + r.height as i32)
+            .max()
+            .unwrap_or(monitor_h as i32);
+        kaze_capture::screenshot_geometry::LogicalRect {
+            x: min_x,
+            y: min_y,
+            width: (max_x - min_x).max(1),
+            height: (max_y - min_y).max(1),
+        }
+    }
+
+    pub(super) fn schedule_screen_capture(
+        &mut self,
+        request: ScreenCaptureRequest,
+        hide_delay: Duration,
+        now: Instant,
+    ) -> Option<u64> {
+        if self.locked {
+            self.cancel_pending_screen_capture();
+            self.pending_region_geom_tx = None;
+            return None;
+        }
+        let preserve_geom_tx = matches!(request, ScreenCaptureRequest::Region { .. });
+        let saved_geom_tx = if preserve_geom_tx {
+            self.pending_region_geom_tx.take()
+        } else {
+            self.pending_region_geom_tx = None;
+            None
+        };
+        if self.panel_manager.active().is_some() {
+            self.close_panel_and_sync();
+        }
+        if self.active_tray_menu.is_some() {
+            self.close_tray_menu();
+        }
+        self.clear_tooltip();
+        self.rendered_panel = None;
+        self.last_panel_spec = None;
+        self.last_panel_scene = None;
+        self.last_panel_hits.clear();
+        self.panel_blur_rect = None;
+        self.motion.clear_transient_surfaces_for_capture();
+        self.pending_region_geom_tx = saved_geom_tx;
+        let generation = self.screen_capture.schedule(request, hide_delay, now);
+        self.dirty = true;
+        self.mark_panel_dirty();
+        self.mark_tray_dirty();
+        Some(generation)
+    }
+
+    pub(super) fn apply_screen_capture_result(
+        &mut self,
+        generation: u64,
+        payload: ScreenCapturePayload,
+    ) {
+        if self.locked {
+            self.cancel_pending_screen_capture();
+            return;
+        }
+        if !self.screen_capture.accept_result(generation) {
+            return;
+        }
+        self.apply_screen_capture_payload(payload);
+    }
+
+    pub(super) fn apply_screen_capture_payload(&mut self, payload: ScreenCapturePayload) {
+        if self.locked {
+            self.pending_region_geom_tx = None;
+            return;
+        }
+        match payload {
+            ScreenCapturePayload::Eyedropper {
+                frames,
+                out_map,
+                reopen_color_picker,
+            } => {
+                if !frames.is_empty() {
+                    let overlay = kaze_capture::ColorPickerOverlay::new(frames, None);
+                    self.eyedropper_overlay = Some((overlay, out_map, reopen_color_picker));
+                    self.open_panel_and_sync(PanelId::Custom("eyedropper".to_owned()));
+                    self.dirty = true;
+                    self.mark_panel_dirty();
+                } else if reopen_color_picker {
+                    self.open_panel_and_sync(PanelId::Custom("color-picker".to_owned()));
+                    self.dirty = true;
+                    self.mark_panel_dirty();
+                }
+            }
+            ScreenCapturePayload::Region {
+                frozen,
+                desktop,
+                confirm,
+                remember,
+                last_region,
+            } => {
+                let overlay = kaze_capture::ScreenshotRegionOverlay::new(
+                    desktop,
+                    remember.then_some(last_region).flatten(),
+                    confirm,
+                    false,
+                );
+                self.region_overlay = Some((
+                    overlay,
+                    frozen,
+                    (
+                        desktop.x,
+                        desktop.y,
+                        desktop.width.max(1) as u32,
+                        desktop.height.max(1) as u32,
+                    ),
+                ));
+                self.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
+                self.dirty = true;
+                self.mark_panel_dirty();
+            }
+            ScreenCapturePayload::Annotate { captured } => {
+                self.open_annotation_overlay(captured);
+            }
+            ScreenCapturePayload::RegionPostSelect {
+                rect,
+                confirm,
+                image,
+            } => {
+                if let Some(cropped) = image {
+                    self.finish_region_with_cropped(rect, confirm, cropped);
+                } else {
+                    self.pending_screenshot = Some(format!(
+                        "region {},{} {}x{}",
+                        rect.x,
+                        rect.y,
+                        rect.width.max(1),
+                        rect.height.max(1)
+                    ));
+                }
+                self.dirty = true;
+                self.mark_panel_dirty();
+            }
+        }
+    }
+
+    pub(super) fn dispatch_due_screen_capture(
+        &mut self,
+        compositor_kind: kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind,
+        now: Instant,
+    ) {
+        if self.locked {
+            self.cancel_pending_screen_capture();
+            return;
+        }
+        let Some(dispatch) = self.screen_capture.take_due(now) else {
+            return;
+        };
+        match dispatch {
+            ScreenCaptureDispatch::Immediate(payload) => {
+                self.apply_screen_capture_payload(payload);
+            }
+            ScreenCaptureDispatch::TimedOut(fallback) => {
+                if !matches!(fallback, CaptureSpawnFallback::OpenUnfrozenRegion { .. }) {
+                    self.pending_region_geom_tx = None;
+                }
+                self.apply_capture_spawn_fallback(fallback);
+            }
+            ScreenCaptureDispatch::SpawnWorker {
+                generation,
+                request,
+                cancel,
+            } => {
+                let Some(slot) = self.screen_capture.try_acquire_worker_slot() else {
+                    self.recover_failed_capture_spawn(request);
+                    return;
+                };
+                let tx = self.capture_job_tx.clone();
+                let wakeup = self.wallpaper_scan_wakeup.clone();
+                let spawn_slot = slot;
+                let fallback_kind = capture_spawn_fallback_hint(&request);
+                let spawned = std::thread::Builder::new()
+                    .name("kaze-capture-worker".to_owned())
+                    .spawn(move || {
+                        let _slot = spawn_slot;
+                        let payload = run_screen_capture_worker(
+                            request,
+                            compositor_kind,
+                            &cancel,
+                            SCREEN_CAPTURE_GRIM_TIMEOUT,
+                        );
+                        if !cancel.load(Ordering::Acquire) {
+                            let _ = tx.send(CaptureJobResult::ScreenCaptureReady {
+                                generation,
+                                payload,
+                            });
+                            if let Some(wake) = wakeup {
+                                wake();
+                            }
+                        }
+                    });
+                if spawned.is_err() {
+                    self.screen_capture.cancel();
+                    self.apply_capture_spawn_fallback(fallback_kind);
+                }
+            }
+        }
+    }
+
+    fn recover_failed_capture_spawn(&mut self, request: ScreenCaptureRequest) {
+        let hint = capture_spawn_fallback_hint(&request);
+        self.screen_capture.cancel();
+        self.apply_capture_spawn_fallback(hint);
+    }
+
+    fn apply_capture_spawn_fallback(&mut self, hint: CaptureSpawnFallback) {
+        match hint {
+            CaptureSpawnFallback::ReopenColorPicker => {
+                self.open_panel_and_sync(PanelId::Custom("color-picker".to_owned()));
+                self.dirty = true;
+                self.mark_panel_dirty();
+            }
+            CaptureSpawnFallback::OpenEmptyAnnotate => {
+                self.open_annotation_overlay(None);
+            }
+            CaptureSpawnFallback::OpenUnfrozenRegion {
+                desktop,
+                confirm,
+                remember,
+                last_region,
+            } => {
+                self.apply_screen_capture_payload(ScreenCapturePayload::Region {
+                    frozen: None,
+                    desktop,
+                    confirm,
+                    remember,
+                    last_region,
+                });
+            }
+            CaptureSpawnFallback::PendingRegionFallback(rect) => {
+                self.pending_screenshot = Some(format!(
+                    "region {},{} {}x{}",
+                    rect.x,
+                    rect.y,
+                    rect.width.max(1),
+                    rect.height.max(1)
+                ));
+                self.dirty = true;
+                self.mark_panel_dirty();
+            }
+            CaptureSpawnFallback::None => {}
+        }
+    }
+}
+
+pub(super) enum CaptureSpawnFallback {
+    None,
+    ReopenColorPicker,
+    OpenEmptyAnnotate,
+    OpenUnfrozenRegion {
+        desktop: kaze_capture::screenshot_geometry::LogicalRect,
+        confirm: bool,
+        remember: bool,
+        last_region: Option<kaze_capture::screenshot_geometry::LogicalRect>,
+    },
+    PendingRegionFallback(kaze_capture::screenshot_geometry::LogicalRect),
+}
+
+fn capture_spawn_fallback_hint(request: &ScreenCaptureRequest) -> CaptureSpawnFallback {
+    match request {
+        ScreenCaptureRequest::Eyedropper {
+            reopen_color_picker: true,
+            ..
+        } => CaptureSpawnFallback::ReopenColorPicker,
+        ScreenCaptureRequest::Eyedropper {
+            reopen_color_picker: false,
+            ..
+        } => CaptureSpawnFallback::None,
+        ScreenCaptureRequest::Annotate { .. } => CaptureSpawnFallback::OpenEmptyAnnotate,
+        ScreenCaptureRequest::Region {
+            desktop,
+            confirm,
+            remember,
+            last_region,
+            ..
+        } => CaptureSpawnFallback::OpenUnfrozenRegion {
+            desktop: *desktop,
+            confirm: *confirm,
+            remember: *remember,
+            last_region: *last_region,
+        },
+        ScreenCaptureRequest::RegionPostSelect { rect, .. } => {
+            CaptureSpawnFallback::PendingRegionFallback(*rect)
+        }
+    }
+}
+
+pub(super) fn capture_image_via_command_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<kaze_capture::ScreencopyImage> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    let output =
+        crate::live_features::command_output_bounded_cancellable(&mut cmd, timeout, Some(cancel))
+            .ok()?;
+    if cancel.load(Ordering::Acquire) || !output.status.success() {
+        return None;
+    }
+    let tex = kaze_render::codecs::image_codec::decode_image(&output.stdout).ok()?;
+    kaze_capture::ScreencopyImage::from_raw(tex.width, tex.height, tex.pixels.to_vec())
+}
+
+fn capture_output_via_grim_bounded(
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<kaze_capture::ScreencopyImage> {
+    capture_image_via_command_bounded("grim", &["-t", "png", "-"], timeout, cancel)
+}
+
+pub(super) fn grim_region_args(
+    rect: kaze_capture::screenshot_geometry::LogicalRect,
+    show_cursor: bool,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(6);
+    if show_cursor {
+        args.push("-c".to_owned());
+    }
+    args.push("-g".to_owned());
+    args.push(format!(
+        "{},{} {}x{}",
+        rect.x,
+        rect.y,
+        rect.width.max(1),
+        rect.height.max(1)
+    ));
+    args.push("-t".to_owned());
+    args.push("png".to_owned());
+    args.push("-".to_owned());
+    args
+}
+
+fn capture_region_via_grim_bounded(
+    rect: kaze_capture::screenshot_geometry::LogicalRect,
+    show_cursor: bool,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<kaze_capture::ScreencopyImage> {
+    let owned = grim_region_args(rect, show_cursor);
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    capture_image_via_command_bounded("grim", &refs, timeout, cancel)
+}
+
+fn capture_wayland_outputs_for_eyedropper(
+    compositor_kind: kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind,
+    total_budget: Duration,
+    per_output_timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (
+    Vec<kaze_capture::screenshot_image::FrozenScreenshot>,
+    EyedropperOutputMap,
+) {
+    use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
+    use kaze_capture::wayland_capture::WaylandCaptureConnection;
+    use kaze_wayland::core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection};
+    use kaze_wayland::shell_wl::state::ShellWayland;
+
+    let mut frames = Vec::new();
+    let mut out_map = Vec::new();
+    if cancel.load(Ordering::Acquire) {
+        return (frames, out_map);
+    }
+    let batch_deadline = Instant::now() + total_budget;
+    let mut core = WaylandConnection::new(ConnectionPurpose::Primary);
+    if core.connect().is_err() {
+        return (frames, out_map);
+    }
+    let _ = core.roundtrip();
+    let Some(mut shell) = ShellWayland::new(&core, compositor_kind) else {
+        return (frames, out_map);
+    };
+    shell.synchronize(&mut core);
+    let _ = core.roundtrip();
+    let _ = shell.dispatch_pending();
+    let Ok(conn) = WaylandCaptureConnection::new(&core, &shell.state) else {
+        return (frames, out_map);
+    };
+    let mut backend = ProtocolBackend { connection: conn };
+    if !backend.available() {
+        return (frames, out_map);
+    }
+    for out in core.outputs() {
+        if cancel.load(Ordering::Acquire) {
+            return (Vec::new(), Vec::new());
+        }
+        let now = Instant::now();
+        if now >= batch_deadline {
+            break;
+        }
+        let deadline = (now + per_output_timeout).min(batch_deadline);
+        if let Ok(img) = backend.output_frame(out.id, None, false, deadline) {
+            out_map.push((
+                out.connector_name.clone(),
+                out.id.0,
+                out.width.max(1) as u32,
+                out.height.max(1) as u32,
+            ));
+            frames.push(kaze_capture::screenshot_image::FrozenScreenshot {
+                output: out.id,
+                image: kaze_capture::screenshot_image::ScreenshotImage {
+                    image: img,
+                    alternative: None,
+                    cursor_visible: false,
+                    cursor_status: kaze_capture::screenshot_image::CursorToggleStatus::NotCaptured,
+                },
+            });
+        }
+    }
+    (frames, out_map)
+}
+
+fn capture_wayland_single_output(
+    compositor_kind: kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind,
+    focused_output: Option<&str>,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<kaze_capture::ScreencopyImage> {
+    use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
+    use kaze_capture::wayland_capture::WaylandCaptureConnection;
+    use kaze_wayland::core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection};
+    use kaze_wayland::shell_wl::state::ShellWayland;
+
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut core = WaylandConnection::new(ConnectionPurpose::Primary);
+    core.connect().ok()?;
+    let _ = core.roundtrip();
+    let mut shell = ShellWayland::new(&core, compositor_kind)?;
+    shell.synchronize(&mut core);
+    let _ = core.roundtrip();
+    let _ = shell.dispatch_pending();
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let conn = WaylandCaptureConnection::new(&core, &shell.state).ok()?;
+    let mut backend = ProtocolBackend { connection: conn };
+    if !backend.available() {
+        return None;
+    }
+    let outputs = core.outputs();
+    let chosen = focused_output
+        .and_then(|name| {
+            outputs
+                .iter()
+                .find(|out| out.connector_name == name || out.description == name)
+        })
+        .or_else(|| outputs.first())?;
+    let deadline = Instant::now() + timeout;
+    backend.output_frame(chosen.id, None, false, deadline).ok()
+}
+
+fn run_screen_capture_worker(
+    request: ScreenCaptureRequest,
+    compositor_kind: kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind,
+    cancel: &std::sync::atomic::AtomicBool,
+    grim_timeout: Duration,
+) -> ScreenCapturePayload {
+    match request {
+        ScreenCaptureRequest::Eyedropper {
+            reopen_color_picker,
+            monitor_w,
+            monitor_h,
+        } => {
+            let (mut frames, mut out_map) = capture_wayland_outputs_for_eyedropper(
+                compositor_kind,
+                SCREEN_CAPTURE_TOTAL_TIMEOUT,
+                SCREEN_CAPTURE_OUTPUT_TIMEOUT,
+                cancel,
+            );
+            if frames.is_empty() && !cancel.load(Ordering::Acquire) {
+                if let Some(img) = capture_output_via_grim_bounded(grim_timeout, cancel) {
+                    let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
+                    out_map.push((String::new(), 1, monitor_w, monitor_h));
+                    frames.push(kaze_capture::screenshot_image::FrozenScreenshot {
+                        output: oid,
+                        image: kaze_capture::screenshot_image::ScreenshotImage {
+                            image: img,
+                            alternative: None,
+                            cursor_visible: false,
+                            cursor_status:
+                                kaze_capture::screenshot_image::CursorToggleStatus::NotCaptured,
+                        },
+                    });
+                }
+            }
+            ScreenCapturePayload::Eyedropper {
+                frames,
+                out_map,
+                reopen_color_picker,
+            }
+        }
+        ScreenCaptureRequest::Region {
+            freeze,
+            confirm,
+            remember,
+            last_region,
+            desktop,
+            focused_output,
+        } => {
+            let frozen = if freeze && !cancel.load(Ordering::Acquire) {
+                capture_wayland_single_output(
+                    compositor_kind,
+                    focused_output.as_deref(),
+                    SCREEN_CAPTURE_OUTPUT_TIMEOUT,
+                    cancel,
+                )
+                .or_else(|| capture_output_via_grim_bounded(grim_timeout, cancel))
+            } else {
+                None
+            };
+            ScreenCapturePayload::Region {
+                frozen,
+                desktop,
+                confirm,
+                remember,
+                last_region,
+            }
+        }
+        ScreenCaptureRequest::Annotate { focused_output } => {
+            let captured = if !cancel.load(Ordering::Acquire) {
+                capture_wayland_single_output(
+                    compositor_kind,
+                    focused_output.as_deref(),
+                    SCREEN_CAPTURE_OUTPUT_TIMEOUT,
+                    cancel,
+                )
+                .or_else(|| capture_output_via_grim_bounded(grim_timeout, cancel))
+            } else {
+                None
+            };
+            ScreenCapturePayload::Annotate { captured }
+        }
+        ScreenCaptureRequest::RegionPostSelect {
+            rect,
+            confirm,
+            focused_output,
+            show_cursor,
+        } => {
+            let image = if !cancel.load(Ordering::Acquire) {
+                crate::live_features::capture_wayland_image_cancellable(
+                    focused_output.as_deref(),
+                    Some(rect),
+                    show_cursor,
+                    Some(cancel),
+                )
+                .ok()
+                .or_else(|| {
+                    capture_region_via_grim_bounded(rect, show_cursor, grim_timeout, cancel)
+                })
+            } else {
+                None
+            };
+            ScreenCapturePayload::RegionPostSelect {
+                rect,
+                confirm,
+                image,
+            }
+        }
+    }
 }

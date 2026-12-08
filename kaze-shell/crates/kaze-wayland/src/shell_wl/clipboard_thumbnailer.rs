@@ -153,10 +153,12 @@ impl ClipboardThumbnailer {
 
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.cache.shrink_to_fit();
         self.bytes = 0;
         for job in &mut self.jobs {
             job.discarded = true;
         }
+        self.jobs.shrink_to_fit();
     }
 }
 

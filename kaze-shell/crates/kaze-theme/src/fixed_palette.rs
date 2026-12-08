@@ -113,6 +113,7 @@ impl FixedPaletteMode {
     pub fn expand(&self, dark: bool) -> TokenMap {
         let mut tokens = expand_fixed_palette_mode(&self.palette, dark);
         apply_terminal_palette(&mut tokens, &self.terminal);
+        synthesize_terminal_palette_mode_tokens(&mut tokens);
         tokens
     }
 }
@@ -157,6 +158,36 @@ pub fn expand_fixed_palette_mode(palette: &FixedPalette, dark: bool) -> TokenMap
             .fields()
             .map(|(key, color)| (key.into(), color.to_argb())),
     );
+    let surface_container_high = Color::from_hsl(
+        ch,
+        cs,
+        if dark {
+            (cl + 0.04).min(0.40)
+        } else {
+            (cl - 0.04).max(0.60)
+        },
+    );
+    let resolved_hover = if palette.hover.a > 0.0 {
+        palette.hover.to_color()
+    } else if palette.tertiary.a > 0.0 {
+        palette.tertiary.to_color()
+    } else {
+        surface_container_high
+    };
+    let resolved_on_hover = if palette.on_hover.a > 0.0 {
+        palette.on_hover.to_color()
+    } else if palette.hover.a == 0.0 && palette.tertiary.a > 0.0 && palette.on_tertiary.a > 0.0 {
+        readable(palette.on_tertiary.to_color(), resolved_hover)
+    } else {
+        readable(palette.on_surface.to_color(), resolved_hover)
+    };
+    let resolved_shadow = if palette.shadow.a > 0.0 {
+        palette.shadow.to_color()
+    } else if dark {
+        Color::new(0, 0, 0)
+    } else {
+        surface
+    };
     let derived = [
         ("source_color", primary),
         ("surface_variant", container),
@@ -168,18 +199,7 @@ pub fn expand_fixed_palette_mode(palette: &FixedPalette, dark: bool) -> TokenMap
             "surface_container_low",
             interpolate(surface, container, 0.5),
         ),
-        (
-            "surface_container_high",
-            Color::from_hsl(
-                ch,
-                cs,
-                if dark {
-                    (cl + 0.04).min(0.40)
-                } else {
-                    (cl - 0.04).max(0.60)
-                },
-            ),
-        ),
+        ("surface_container_high", surface_container_high),
         (
             "surface_container_highest",
             Color::from_hsl(
@@ -214,6 +234,9 @@ pub fn expand_fixed_palette_mode(palette: &FixedPalette, dark: bool) -> TokenMap
             ensure_contrast(palette.outline_variant.to_color(), surface, 3.0, 0),
         ),
         ("scrim", Color::new(0, 0, 0)),
+        ("shadow", resolved_shadow),
+        ("hover", resolved_hover),
+        ("on_hover", resolved_on_hover),
         (
             "inverse_surface",
             Color::from_hsl(h, 0.08, if dark { 0.90 } else { 0.15 }),
@@ -329,11 +352,15 @@ pub fn set_generated_hover_tokens(palette: &mut GeneratedPalette) {
 pub fn apply_terminal_palette(tokens: &mut TokenMap, terminal: &TerminalPalette) {
     for (group, colors) in [("normal", terminal.normal), ("bright", terminal.bright)] {
         for (key, color) in colors.fields() {
-            tokens.insert(format!("terminal_{group}_{key}"), color.to_argb());
+            if color.a > 0.0 {
+                tokens.insert(format!("terminal_{group}_{key}"), color.to_argb());
+            }
         }
     }
     for (key, color) in terminal.direct_fields() {
-        tokens.insert(format!("terminal_{key}"), color.to_argb());
+        if color.a > 0.0 {
+            tokens.insert(format!("terminal_{key}"), color.to_argb());
+        }
     }
 }
 

@@ -111,6 +111,7 @@ show_on_workspace_switch = true
 reserve_space = true
 auto_hide_reserve_space = false
 font_family = ""
+font_weight = 600
 
 [[bar.default.capsule_group]]
 id = "island_left"

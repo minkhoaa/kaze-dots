@@ -81,10 +81,15 @@ fn centered(r: Rect, width: f32, height: f32) -> Rect {
 }
 
 fn label(text: &str, size: f32, color: ColorF, weight: u16, align: TextAlign) -> Label<'_> {
+    let boosted_weight = match weight {
+        0..=550 => 600,
+        551..=650 => 700,
+        _ => 800,
+    };
     Label {
         family: ORACLE_FONT,
         size,
-        weight,
+        weight: boosted_weight,
         color: Some(color),
         align,
         ..Label::new(text)

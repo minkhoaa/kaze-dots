@@ -505,7 +505,10 @@ pub fn render_lockscreen_parity(state: &LockscreenParity<'_>, palette: &Palette)
                 ..ControlState::default()
             };
             if state.password_revealed {
-                let mut input = TextInput::new(state.password_plain.unwrap_or_default());
+                let mut input = TextInput::new("");
+                input.set_password(true);
+                input.set_password(false);
+                input.set_value(state.password_plain.unwrap_or_default());
                 input.placeholder = "Password".to_owned();
                 input.draw(
                     canvas,

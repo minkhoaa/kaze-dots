@@ -253,21 +253,45 @@ impl IpcClient {
             .map_err(IpcClientError::ConnectFailed)?;
         connect(stream.as_raw_fd(), &addr).map_err(IpcClientError::ConnectFailed)?;
 
+        let mut write_error: Option<io::Error> = None;
         while !payload.is_empty() {
             let left = remaining(start, timeout).map_err(IpcClientError::WriteFailed)?;
             stream
                 .set_write_timeout(Some(left))
                 .map_err(IpcClientError::WriteFailed)?;
             match stream.write(payload) {
-                Ok(0) => return Err(IpcClientError::WriteFailed(io::ErrorKind::WriteZero.into())),
+                Ok(0) => {
+                    write_error = Some(io::ErrorKind::WriteZero.into());
+                    break;
+                }
                 Ok(count) => payload = &payload[count..],
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    write_error = Some(error);
+                    break;
+                }
                 Err(error) => return Err(IpcClientError::WriteFailed(error)),
             }
         }
-        stream
-            .shutdown(Shutdown::Write)
-            .map_err(IpcClientError::ShutdownFailed)?;
+        if write_error.is_none() {
+            if let Err(error) = stream.shutdown(Shutdown::Write) {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
+                ) {
+                    write_error = Some(error);
+                } else {
+                    return Err(IpcClientError::ShutdownFailed(error));
+                }
+            }
+        }
 
         let mut response = Vec::new();
         let mut buf = [0; 4096];
@@ -288,7 +312,22 @@ impl IpcClient {
                     response.extend_from_slice(&buf[..count]);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(IpcClientError::ReadFailed(error)),
+                Err(error)
+                    if error.kind() == io::ErrorKind::ConnectionReset && !response.is_empty() =>
+                {
+                    break;
+                }
+                Err(error) => {
+                    if let Some(write_err) = write_error {
+                        return Err(IpcClientError::WriteFailed(write_err));
+                    }
+                    return Err(IpcClientError::ReadFailed(error));
+                }
+            }
+        }
+        if response.is_empty() {
+            if let Some(write_err) = write_error {
+                return Err(IpcClientError::WriteFailed(write_err));
             }
         }
         String::from_utf8(response).map_err(|_| IpcClientError::InvalidUtf8)

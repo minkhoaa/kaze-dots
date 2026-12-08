@@ -68,6 +68,9 @@ pub trait UiSurfaceHost: Send + Sync {
     fn request_region_geom(&self) -> Result<std::sync::mpsc::Receiver<String>, String> {
         Err("region geometry selection unavailable".to_owned())
     }
+    fn owned_clipboard_selection(&self) -> Option<Option<String>> {
+        None
+    }
 }
 
 impl<T: UiSurfaceHost + ?Sized> crate::application_events::ShellActionHost for T {

@@ -1,6 +1,6 @@
 use kaze_ui::input::InputEvent;
 use kaze_ui::{DrawCommand, DrawList, Palette, Point, Rect, ThemeStyle, UiRoot};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AuthState {
@@ -40,7 +40,7 @@ pub struct LockScreenView {
     pub user_name: String,
     pub auth_state: AuthState,
     pub error_shake_offset: f32,
-    password: String,
+    password: Zeroizing<String>,
     error_text: String,
     pub media_controls: Vec<String>,
     pub caps_lock: bool,
@@ -130,7 +130,7 @@ impl LockScreenView {
                         && self.auth_state != AuthState::Authenticating
                         && !self.authenticating =>
                 {
-                    let password = std::mem::take(&mut self.password);
+                    let password = std::mem::take(&mut *self.password);
                     self.auth_state = AuthState::Authenticating;
                     self.authenticating = true;
                     self.error_text.clear();
@@ -151,7 +151,7 @@ impl LockScreenView {
                             && self.auth_state != AuthState::Authenticating
                             && !self.authenticating =>
                     {
-                        let password = std::mem::take(&mut self.password);
+                        let password = std::mem::take(&mut *self.password);
                         self.auth_state = AuthState::Authenticating;
                         self.authenticating = true;
                         self.error_text.clear();
@@ -247,7 +247,7 @@ impl LockScreenView {
         {
             return None;
         }
-        let password = std::mem::take(&mut self.password);
+        let password = std::mem::take(&mut *self.password);
         self.auth_state = AuthState::Authenticating;
         self.authenticating = true;
         self.error_text.clear();

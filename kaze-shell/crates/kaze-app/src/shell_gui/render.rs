@@ -1418,10 +1418,11 @@ impl ShellGuiState {
                 let decoded_images: Vec<Option<kaze_render::core::Texture>> = indices
                     .iter()
                     .map(|&index| {
-                        let bytes = self
+                        let arc_bytes = self
                             .clipboard_meta
                             .get(index)
-                            .and_then(|meta| meta.image_bytes.as_deref())?;
+                            .and_then(|meta| meta.image_bytes.as_ref())?;
+                        let bytes = arc_bytes.as_ref();
                         let mut key: u64 = 0xcbf2_9ce4_8422_2325;
                         for &b in bytes {
                             key ^= u64::from(b);
@@ -1437,12 +1438,22 @@ impl ShellGuiState {
                                 target_w: 128,
                                 target_h: 128,
                             };
-                            let owned_bytes = bytes.to_vec();
+                            let owned_bytes = Arc::clone(arc_bytes);
                             let wakeup = self.wallpaper_scan_wakeup.clone();
                             match self.async_tex_cache.acquire_or_request(cache_key, move || {
                                 let res =
-                                    kaze_render::codecs::image_codec::decode_image(&owned_bytes)
-                                        .map_err(|e| format!("{e:?}"));
+                                    kaze_wayland::shell_wl::clipboard_thumbnailer::make_thumbnail(
+                                        &owned_bytes,
+                                        128,
+                                    )
+                                    .and_then(|thumb| {
+                                        kaze_render::core::Texture::new(
+                                            thumb.width,
+                                            thumb.height,
+                                            thumb.rgba,
+                                        )
+                                    })
+                                    .ok_or_else(|| "clipboard thumbnail decode failed".to_owned());
                                 if let Some(cb) = wakeup {
                                     cb();
                                 }
@@ -1452,7 +1463,11 @@ impl ShellGuiState {
                                 _ => return None,
                             }
                         } else {
-                            kaze_render::codecs::image_codec::decode_image(bytes).ok()?
+                            let thumb =
+                                kaze_wayland::shell_wl::clipboard_thumbnailer::make_thumbnail(
+                                    bytes, 128,
+                                )?;
+                            kaze_render::core::Texture::new(thumb.width, thumb.height, thumb.rgba)?
                         };
                         if self.clipboard_tex_cache.len() >= 32 {
                             if let Some(old) = self.clipboard_tex_order.pop_front() {
@@ -3789,12 +3804,15 @@ impl ShellGuiState {
         } else if let Some(active) = active {
             let is_settings_toplevel =
                 matches!(&active, PanelId::Custom(name) if name == "settings");
-            let cached_opening =
-                if !is_settings_toplevel && self.rendered_panel.as_ref() == Some(&active) {
-                    self.motion.opening_panel_surface(&active)
-                } else {
-                    None
-                };
+            let is_instant_overlay = crate::motion::is_instant_overlay_panel(&active);
+            let cached_opening = if !is_settings_toplevel
+                && !is_instant_overlay
+                && self.rendered_panel.as_ref() == Some(&active)
+            {
+                self.motion.opening_panel_surface(&active)
+            } else {
+                None
+            };
             if let Some((mut opening_spec, opening_scene)) = cached_opening {
                 opening_spec.keyboard_mode = resolve_panel_keyboard_mode(
                     &active,
@@ -3947,11 +3965,19 @@ impl ShellGuiState {
                 };
                 let mut panel_scene = panel.scene;
                 if !is_settings_toplevel {
-                    self.last_panel_spec = Some(panel_spec.clone());
-                    self.last_panel_scene = Some(panel_scene.clone());
-                    self.motion
-                        .apply_panel_transition(&active, &mut panel_spec, &mut panel_scene);
-                    if !self.use_focus_grab {
+                    if is_instant_overlay {
+                        self.last_panel_spec = None;
+                        self.last_panel_scene = None;
+                    } else {
+                        self.last_panel_spec = Some(panel_spec.clone());
+                        self.last_panel_scene = Some(panel_scene.clone());
+                        self.motion.apply_panel_transition(
+                            &active,
+                            &mut panel_spec,
+                            &mut panel_scene,
+                        );
+                    }
+                    if !self.use_focus_grab && !is_instant_overlay {
                         surfaces.push((
                             SurfaceSpec {
                                 id: "kaze-panel-shield".to_owned(),
@@ -4504,10 +4530,10 @@ impl ShellGuiState {
         };
         let non_settings_panel_open = !self.locked
             && !self.use_focus_grab
-            && self
-                .panel_manager
-                .active()
-                .is_some_and(|panel| !matches!(panel, PanelId::Custom(name) if name == "settings"));
+            && self.panel_manager.active().is_some_and(|panel| {
+                !matches!(panel, PanelId::Custom(name) if name == "settings")
+                    && !crate::motion::is_instant_overlay_panel(panel)
+            });
         if non_settings_panel_open {
             surfaces.push((
                 SurfaceSpec {

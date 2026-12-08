@@ -11,7 +11,7 @@ use zbus::{
     Connection,
 };
 
-const PATH: &str = "/org/kaze-shell/BluetoothAgent";
+const PATH: &str = "/org/kaze_shell/BluetoothAgent";
 const MANAGER: &str = "org.bluez.AgentManager1";
 
 #[derive(Debug, zbus::DBusError)]

@@ -700,7 +700,10 @@ impl ApplicationIpc {
                                 Ok(json!({"level": current}))
                             }
                         },
-                        "theme-mode-get" | "theme-mode-set" | "theme-mode-toggle" => match backends.try_borrow_mut() {
+                        "theme-mode-get" | "theme-mode-set" | "theme-mode-toggle" => if name != "theme-mode-get" && is_locked() {
+                            Err(format!("{name} refused while session is locked"))
+                        } else {
+                            match backends.try_borrow_mut() {
                             Ok(mut services) => {
                                 let current = format!("{:?}", services.config.config().theme.mode).to_ascii_lowercase();
                                 let next = match name {
@@ -733,8 +736,12 @@ impl ApplicationIpc {
                                 }
                             }
                             Err(_) => Err("backend services busy".to_owned()),
+                        }
                         },
                         "bluetooth-status" | "bluetooth-toggle" | "bluetooth-set" | "bluetooth-enable" | "bluetooth-disable" => {
+                            if name != "bluetooth-status" && is_locked() {
+                                Err(format!("{name} refused while session is locked"))
+                            } else {
                             if name == "bluetooth-enable" && !args.trim().is_empty() {
                                 return "error: bluetooth-enable takes no arguments\n".to_owned();
                             }
@@ -772,6 +779,7 @@ impl ApplicationIpc {
                                 host.dispatch_action(&action).map(|_| json!({}))
                             } else {
                                 Err("bluetooth state unavailable".to_owned())
+                            }
                             }
                         }
                         "nightlight-status" => match ui.as_deref().and_then(|h| h.status_snapshot().ok()) {
@@ -927,75 +935,81 @@ impl ApplicationIpc {
                                 }
                             }
                         }
-                        "timer" => {
-                            let words = kaze_ipc::split_words(args);
-                            let sub = words.first().map(String::as_str).unwrap_or("status");
-                            match sub {
-                                "status" => match ui.as_deref() {
-                                    Some(host) => host.status_snapshot().map(|snapshot| {
-                                        let st = if snapshot.timer_status.state.is_empty() {
-                                            "idle"
+                        "timer" => match kaze_core::util::string_utils::split_shell_words(args) {
+                            Err(err) => Err(err.to_string()),
+                            Ok(words) => {
+                                let sub = words.first().map(String::as_str).unwrap_or("status");
+                                match sub {
+                                    "status" => match ui.as_deref() {
+                                        Some(host) => host.status_snapshot().map(|snapshot| {
+                                            let st = if snapshot.timer_status.state.is_empty() {
+                                                "idle"
+                                            } else {
+                                                snapshot.timer_status.state.as_str()
+                                            };
+                                            json!({
+                                                "state": st,
+                                                "remaining_secs": snapshot.timer_status.remaining_secs,
+                                                "total_secs": snapshot.timer_status.total_secs,
+                                                "label": snapshot.timer_status.label,
+                                                "dnd_managed": snapshot.timer_status.dnd_managed,
+                                            })
+                                        }),
+                                        None => Err("UI status unavailable".to_owned()),
+                                    },
+                                    "start" => {
+                                        if is_locked() {
+                                            Err("timer start refused while session is locked"
+                                                .to_owned())
                                         } else {
-                                            snapshot.timer_status.state.as_str()
-                                        };
-                                        json!({
-                                            "state": st,
-                                            "remaining_secs": snapshot.timer_status.remaining_secs,
-                                            "total_secs": snapshot.timer_status.total_secs,
-                                            "label": snapshot.timer_status.label,
-                                            "dnd_managed": snapshot.timer_status.dnd_managed,
-                                        })
-                                    }),
-                                    None => Err("UI status unavailable".to_owned()),
-                                },
-                                "start" => {
-                                    if is_locked() {
-                                        Err("timer start refused while session is locked"
-                                            .to_owned())
-                                    } else {
-                                        match parse_timer_start_args(&words[1..]) {
-                                            Ok((secs, dnd, label)) => {
-                                                let payload = json!({
-                                                    "secs": secs,
-                                                    "dnd": dnd,
-                                                    "label": label,
-                                                });
-                                                match ui.as_deref() {
-                                                    Some(host) => host
-                                                        .dispatch_action(&format!(
-                                                            "timer-start {payload}"
-                                                        ))
-                                                        .map(|_| json!({"message": "timer started"})),
-                                                    None => Err(
-                                                        "UI action requested without a UI delegate"
-                                                            .to_owned(),
-                                                    ),
+                                            match parse_timer_start_args(&words[1..]) {
+                                                Ok((secs, dnd, label)) => {
+                                                    let payload = json!({
+                                                        "secs": secs,
+                                                        "dnd": dnd,
+                                                        "label": label,
+                                                    });
+                                                    match ui.as_deref() {
+                                                        Some(host) => host
+                                                            .dispatch_action(&format!(
+                                                                "timer-start {payload}"
+                                                            ))
+                                                            .map(|_| {
+                                                                json!({"message": "timer started"})
+                                                            }),
+                                                        None => Err(
+                                                            "UI action requested without a UI delegate"
+                                                                .to_owned(),
+                                                        ),
+                                                    }
                                                 }
+                                                Err(err) => Err(err),
                                             }
-                                            Err(err) => Err(err),
                                         }
                                     }
-                                }
-                                "pause" | "resume" | "stop" => {
-                                    if is_locked() {
-                                        Err(format!("timer {sub} refused while session is locked"))
-                                    } else {
-                                        match ui.as_deref() {
-                                            Some(host) => host
-                                                .dispatch_action(&format!("timer-{sub}"))
-                                                .map(|_| json!({"message": "ok"})),
-                                            None => Err(
-                                                "UI action requested without a UI delegate"
-                                                    .to_owned(),
-                                            ),
+                                    "pause" | "resume" | "stop" => {
+                                        if is_locked() {
+                                            Err(format!(
+                                                "timer {sub} refused while session is locked"
+                                            ))
+                                        } else {
+                                            match ui.as_deref() {
+                                                Some(host) => host
+                                                    .dispatch_action(&format!("timer-{sub}"))
+                                                    .map(|_| json!({"message": "ok"})),
+                                                None => Err(
+                                                    "UI action requested without a UI delegate"
+                                                        .to_owned(),
+                                                ),
+                                            }
                                         }
                                     }
+                                    _ => Err(format!(
+                                        "unknown timer subcommand '{sub}' (expected: start, pause, resume, stop, status)"
+                                    )),
                                 }
-                                _ => Err(format!(
-                                    "unknown timer subcommand '{sub}' (expected: start, pause, resume, stop, status)"
-                                )),
                             }
-                        }
+                        },
                         "panel-open" | "panel-close" | "panel-toggle" | "bar-show" | "bar-hide" | "bar-toggle" | "bar-peek" | "dock-show" | "dock-hide" | "dock-toggle" | "dock-reload" | "bar-auto-hide-set" | "bar-layer-set" | "bar-reserve-toggle" | "desktop-widgets-hide" | "desktop-widgets-show" | "desktop-widgets-toggle" | "desktop-widgets-edit" | "desktop-widgets-toggle-edit" | "desktop-widgets-exit" | "lockscreen-widgets-edit" | "lockscreen-widgets-toggle-edit" | "lockscreen-widgets-exit" | "dpms-off" | "osd-enable" | "osd-disable" | "osd-toggle" | "settings-open" | "settings-close" | "settings-toggle" | "settings-open-widget" | "window-switcher" | "volume-down" | "volume-mute" | "volume-set" | "volume-up" | "brightness-down" | "brightness-set" | "brightness-up" | "workspace-switch" | "power-cycle" | "network-toggle" | "media" | "taskbar-cycle" | "keyboard-layout-cycle" | "color-pick" | "nightlight-toggle" | "nightlight-force-toggle" | "display-status" | "vm-status" | "island-activity" | "island-clear" | "island-toggle" | "layout-next" => {
                             let blocked_when_locked = matches!(
                                 name,
@@ -1371,6 +1385,11 @@ impl ApplicationIpc {
                         "clipboard-text" => {
                             if is_locked() {
                                 Err("clipboard-text refused while session is locked".to_owned())
+                            } else if let Some(owned) = ui
+                                .as_deref()
+                                .and_then(crate::application_ui::UiSurfaceHost::owned_clipboard_selection)
+                            {
+                                Ok(json!({"text": owned.unwrap_or_default()}))
                             } else {
                                 let text = crate::live_features::read_clipboard_text_bounded(1024 * 1024, 500)
                                     .or_else(|| clipboard_text.lock().ok().map(|text| text.clone()))
@@ -2203,43 +2222,81 @@ pub(crate) fn parse_duration_secs(raw: &str) -> Result<u64, String> {
     Ok(total)
 }
 
+fn sanitize_timer_label(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 fn parse_timer_start_args(args: &[String]) -> Result<(u64, bool, String), String> {
     let mut duration: Option<u64> = None;
     let mut dnd = false;
-    let mut label = String::new();
+    let mut explicit_label: Option<String> = None;
+    let mut positional_label: Vec<&str> = Vec::new();
+    let mut end_of_flags = false;
     let mut idx = 0;
     while idx < args.len() {
-        match args[idx].as_str() {
-            "--dnd" => {
-                dnd = true;
-                idx += 1;
-            }
-            "--label" => {
-                let value = args
-                    .get(idx + 1)
-                    .ok_or_else(|| "timer start --label requires a value".to_owned())?;
-                label = value
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(32)
-                    .collect::<String>()
-                    .trim()
-                    .to_owned();
-                idx += 2;
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("unknown flag '{other}' for timer start"));
-            }
-            other => {
-                if duration.is_some() {
-                    return Err(format!("unexpected extra argument '{other}'"));
+        let token = args[idx].as_str();
+        if !end_of_flags {
+            match token {
+                "--" => {
+                    end_of_flags = true;
+                    idx += 1;
+                    continue;
                 }
-                duration = Some(parse_duration_secs(other)?);
-                idx += 1;
+                "--dnd" => {
+                    dnd = true;
+                    idx += 1;
+                    continue;
+                }
+                "--no-dnd" => {
+                    dnd = false;
+                    idx += 1;
+                    continue;
+                }
+                "--label" => {
+                    if let Some(extra) = positional_label.first() {
+                        return Err(format!("unexpected extra argument '{extra}'"));
+                    }
+                    let value = args
+                        .get(idx + 1)
+                        .ok_or_else(|| "timer start --label requires a value".to_owned())?;
+                    explicit_label = Some(sanitize_timer_label(value));
+                    idx += 2;
+                    continue;
+                }
+                other if other.starts_with("--label=") => {
+                    if let Some(extra) = positional_label.first() {
+                        return Err(format!("unexpected extra argument '{extra}'"));
+                    }
+                    let value = other.trim_start_matches("--label=");
+                    explicit_label = Some(sanitize_timer_label(value));
+                    idx += 1;
+                    continue;
+                }
+                other if other.len() > 1 && other.starts_with('-') => {
+                    return Err(format!("unknown flag '{other}' for timer start"));
+                }
+                _ => {}
             }
         }
+        if duration.is_none() {
+            duration = Some(parse_duration_secs(token)?);
+        } else if explicit_label.is_some() {
+            return Err(format!("unexpected extra argument '{token}'"));
+        } else {
+            positional_label.push(token);
+        }
+        idx += 1;
     }
     let secs = duration.ok_or_else(|| "timer start requires <duration>".to_owned())?;
+    let label = explicit_label.unwrap_or_else(|| sanitize_timer_label(&positional_label.join(" ")));
     Ok((secs, dnd, label))
 }
 
@@ -2270,5 +2327,54 @@ mod wave2_ipc_tests {
         assert_eq!(canonical_layout_preset("swiss-grid"), Some("swiss"));
         assert_eq!(canonical_layout_preset("zero-bar"), Some("ghost"));
         assert_eq!(canonical_layout_preset("bogus"), None);
+    }
+
+    #[test]
+    fn parses_timer_start_multiword_utf8_labels_and_dnd_flags() {
+        let words = |raw: &str| {
+            kaze_core::util::string_utils::split_shell_words(raw).expect("valid shell words")
+        };
+
+        assert_eq!(
+            parse_timer_start_args(&words("5m 'T\u{1ead}p trung'")),
+            Ok((300, false, "T\u{1ead}p trung".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m T\u{1ead}p trung")),
+            Ok((300, false, "T\u{1ead}p trung".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("25m --dnd --label 'Deep Work Session'")),
+            Ok((1500, true, "Deep Work Session".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("--dnd 10m --no-dnd 'Short Break'")),
+            Ok((600, false, "Short Break".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m --label=Focus")),
+            Ok((300, false, "Focus".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m -- -dash- label")),
+            Ok((300, false, "-dash- label".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m Work - Part 2")),
+            Ok((300, false, "Work - Part 2".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m \"It's Focus Time\"")),
+            Ok((300, false, "It's Focus Time".to_owned()))
+        );
+        assert_eq!(
+            parse_timer_start_args(&words("5m")),
+            Ok((300, false, String::new()))
+        );
+        assert!(parse_timer_start_args(&words("5m --unknown")).is_err());
+        assert!(parse_timer_start_args(&words("5m --label A extra")).is_err());
+        assert!(parse_timer_start_args(&words("5m extra --label A")).is_err());
+        assert!(parse_timer_start_args(&words("5m extra --label=A")).is_err());
+        assert!(parse_timer_start_args(&words("")).is_err());
     }
 }

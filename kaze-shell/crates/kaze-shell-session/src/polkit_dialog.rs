@@ -1,6 +1,6 @@
 use kaze_ui::input::{InputEvent, TextEvent};
 use kaze_ui::{DrawCommand, DrawList, Palette, Point, Rect, ThemeStyle, UiRoot};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PolkitAction {
@@ -20,7 +20,7 @@ pub struct PolkitDialog {
     pub action_message: String,
     pub identities: Vec<String>,
     selected: usize,
-    password: String,
+    password: Zeroizing<String>,
     pub error_message: String,
     pressed_hit: Option<PolkitHit>,
 }
@@ -133,7 +133,7 @@ impl PolkitDialog {
             return None;
         }
         let identity = self.selected_identity()?.to_owned();
-        let password = std::mem::take(&mut self.password);
+        let password = std::mem::take(&mut *self.password);
         Some(PolkitAction::Authenticate { identity, password })
     }
     pub fn cancel(&mut self) -> PolkitAction {

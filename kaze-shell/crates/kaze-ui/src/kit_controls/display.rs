@@ -34,7 +34,7 @@ impl<'a> Label<'a> {
             text,
             family: "",
             size: FONT_BODY,
-            weight: 400,
+            weight: 600,
             italic: false,
             color: None,
             align: TextAlign::Start,

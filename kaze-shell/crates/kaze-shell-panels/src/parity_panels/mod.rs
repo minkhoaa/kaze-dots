@@ -141,10 +141,15 @@ impl<'a> Painter<'a> {
         weight: u16,
         role: ColorRole,
     ) -> Label<'a> {
+        let boosted_weight = match weight {
+            0..=550 => 600,
+            551..=650 => 700,
+            _ => 800,
+        };
         Label {
             family: &self.style.font_family,
             size: self.px(size),
-            weight,
+            weight: boosted_weight,
             color: Some(canvas.color(role)),
             ellipsis: true,
             ..Label::new(text)

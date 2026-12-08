@@ -2294,8 +2294,12 @@ fn network(
                 cy += input_h + gap;
             }
             let mut pass_input = prompt.input.cloned().unwrap_or_else(|| {
-                let mut ti = TextInput::new(prompt.password);
-                ti.set_password(!prompt.revealed);
+                let mut ti = TextInput::new("");
+                ti.set_password(true);
+                if prompt.revealed {
+                    ti.set_password(false);
+                }
+                ti.set_value(prompt.password);
                 if !identity_focused {
                     ti.focus(true, state.now_ms);
                 }

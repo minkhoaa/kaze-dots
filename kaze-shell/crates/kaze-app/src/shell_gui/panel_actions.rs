@@ -328,6 +328,26 @@ impl ShellGuiState {
         {
             return None;
         }
+        match self.panel_manager.active() {
+            Some(PanelId::Custom(name)) if name == "region-capture" || name == "eyedropper" => {
+                return None;
+            }
+            Some(PanelId::Custom(name))
+                if name == "annotate"
+                    && self
+                        .annotation_overlay
+                        .as_ref()
+                        .is_some_and(|o| o.has_active_gesture()) =>
+            {
+                return None;
+            }
+            Some(PanelId::Custom(name))
+                if name == "color-picker" && self.color_picker_state.dragging.is_some() =>
+            {
+                return None;
+            }
+            _ => {}
+        }
         if matches!(event, InputEvent::Release { .. }) && self.active_scrollbar.is_some() {
             if let Some(mut drag) = self.active_scrollbar.take() {
                 drag.scrollbar
@@ -677,7 +697,8 @@ impl ShellGuiState {
             }
             "network-password-submit" => {
                 if let Some(prompt) = self.cc_network_prompt.take() {
-                    let password = prompt.password.value().to_owned();
+                    let password =
+                        kaze_security::SecureBuffer::from_bytes(prompt.password.value().as_bytes());
                     let username = prompt.username.value().to_owned();
                     if let Some(ap_path) = prompt.ap_path {
                         self.pending_media_net
@@ -918,7 +939,19 @@ impl ShellGuiState {
                                     password: None,
                                 });
                         } else {
+                            if let Some(prev) = self.cc_network_prompt.take() {
+                                if !prev.id.is_empty() {
+                                    self.pending_media_net.push(
+                                        LiveMediaNetCommand::RespondNetworkSecret {
+                                            id: prev.id,
+                                            username: String::new(),
+                                            password: None,
+                                        },
+                                    );
+                                }
+                            }
                             let mut pw_input = TextInput::new("");
+                            pw_input.set_password(true);
                             let mut un_input = TextInput::new("");
                             if ap.enterprise {
                                 un_input.focus(true, self.motion_elapsed_ms());

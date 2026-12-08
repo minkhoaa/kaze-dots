@@ -29,3 +29,39 @@ pub use style::{
 pub use tree::{UiRoot, WidgetId};
 pub use virtual_grid_layout::{GridSection, VirtualGridLayout};
 pub use widget::WidgetKind;
+
+pub(crate) fn zeroize_string(text: &mut String) {
+    let vec = unsafe { text.as_mut_vec() };
+    vec.clear();
+    for slot in vec.spare_capacity_mut() {
+        unsafe {
+            std::ptr::write_volatile(slot.as_mut_ptr(), 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod zeroize_tests {
+    use super::zeroize_string;
+
+    #[test]
+    fn zeroize_string_overwrites_entire_capacity() {
+        let mut secret = String::with_capacity(32);
+        secret.push_str("super-secret-passphrase");
+        let cap = secret.capacity();
+        assert!(cap >= 32);
+        zeroize_string(&mut secret);
+        assert!(secret.is_empty());
+        assert_eq!(secret.capacity(), cap);
+        let vec = unsafe { secret.as_mut_vec() };
+        for slot in vec.spare_capacity_mut() {
+            assert_eq!(unsafe { slot.assume_init_read() }, 0);
+        }
+
+        let mut empty = String::new();
+        zeroize_string(&mut empty);
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+    }
+}

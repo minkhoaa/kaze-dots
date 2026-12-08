@@ -129,10 +129,15 @@ impl Draw<'_> {
     where
         Self: 'a,
     {
+        let boosted_weight = match weight {
+            0..=550 => 600,
+            551..=650 => 700,
+            _ => 800,
+        };
         Label {
             family: &self.style.font_family,
             size: self.px(font),
-            weight,
+            weight: boosted_weight,
             color: Some(canvas.color(role)),
             ellipsis: true,
             ..Label::new(text)

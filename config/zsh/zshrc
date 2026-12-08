@@ -54,7 +54,7 @@ if [[ -r "$XDG_CONFIG_HOME/zsh/user.zsh" ]]; then
 fi
 
 kaze-switch-reskin() {
-    bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/reskin/scripts/bootstrap.sh) --branch reskin --dir "$HOME/kaze-dots-reskin" --profile full --style omarchy-rail --yes "$@" || return $?
+    bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/reskin/scripts/bootstrap.sh) --branch reskin --dir "$HOME/kaze-dots-reskin" --profile full --style omarchy-rail --fast --no-reload "$@" || return $?
     systemctl --user daemon-reload >/dev/null 2>&1 || true
     systemctl --user stop kaze-noctalia.service >/dev/null 2>&1 || true
     systemctl --user restart kaze-shell.service >/dev/null 2>&1 || true
@@ -67,6 +67,21 @@ kaze-switch-legacy() {
     systemctl --user stop kaze-shell.service >/dev/null 2>&1 || true
     systemctl --user restart kaze-noctalia.service >/dev/null 2>&1 || true
     command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1 || true
+}
+
+kaze-fast-install() {
+    local repo="${1:-$PWD}"
+    if [[ -x "$repo/scripts/install.sh" ]]; then
+        shift 2>/dev/null || true
+    elif [[ -x "$HOME/Projects/kaze-dots/scripts/install.sh" ]]; then
+        repo="$HOME/Projects/kaze-dots"
+    elif [[ -x "$HOME/kaze-dots-reskin/scripts/install.sh" ]]; then
+        repo="$HOME/kaze-dots-reskin"
+    else
+        echo "kaze-fast-install: pass path to a kaze-dots checkout" >&2
+        return 1
+    fi
+    "$repo/scripts/install.sh" --fast "$@"
 }
 
 if [[ -r /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then

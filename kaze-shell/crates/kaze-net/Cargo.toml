@@ -10,9 +10,6 @@ workspace = true
 [dependencies]
 libc.workspace = true
 kaze-core.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
-zbus.workspace = true

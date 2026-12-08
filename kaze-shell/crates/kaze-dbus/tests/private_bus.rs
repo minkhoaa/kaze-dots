@@ -475,3 +475,686 @@ async fn shared_session_connection_hosts_notifications_screensaver_and_tray(
     assert!(tray.registered_items().await?.is_empty());
     Ok(())
 }
+
+struct MockPowerProfiles {
+    active: String,
+}
+
+#[zbus::interface(name = "org.freedesktop.UPower.PowerProfiles")]
+impl MockPowerProfiles {
+    #[zbus(property)]
+    fn active_profile(&self) -> &str {
+        &self.active
+    }
+
+    #[zbus(property)]
+    fn set_active_profile(&mut self, value: String) {
+        self.active = value;
+    }
+
+    #[zbus(property)]
+    fn performance_inhibited(&self) -> &str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn profiles(&self) -> Vec<kaze_dbus::Properties> {
+        ["power-saver", "balanced", "performance"]
+            .into_iter()
+            .filter_map(|name| {
+                let val =
+                    zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(name)).ok()?;
+                Some(kaze_dbus::Properties::from([("Profile".to_owned(), val)]))
+            })
+            .collect()
+    }
+}
+
+struct MockBluezAgentManager {
+    registered: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[zbus::interface(name = "org.bluez.AgentManager1")]
+impl MockBluezAgentManager {
+    fn register_agent(
+        &self,
+        _agent: zbus::zvariant::ObjectPath<'_>,
+        _capability: &str,
+    ) -> zbus::fdo::Result<()> {
+        self.registered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn request_default_agent(
+        &self,
+        _agent: zbus::zvariant::ObjectPath<'_>,
+    ) -> zbus::fdo::Result<()> {
+        Ok(())
+    }
+
+    fn unregister_agent(&self, _agent: zbus::zvariant::ObjectPath<'_>) -> zbus::fdo::Result<()> {
+        Ok(())
+    }
+}
+
+struct MockPolkitAuthority {
+    registered: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+impl MockPolkitAuthority {
+    fn register_authentication_agent(
+        &self,
+        _subject: (String, kaze_dbus::Properties),
+        _locale: &str,
+        object_path: &str,
+    ) -> zbus::fdo::Result<()> {
+        if zbus::zvariant::ObjectPath::try_from(object_path).is_err() {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "invalid agent object path".into(),
+            ));
+        }
+        self.registered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn unregister_authentication_agent(
+        &self,
+        _subject: (String, kaze_dbus::Properties),
+        _object_path: &str,
+    ) -> zbus::fdo::Result<()> {
+        Ok(())
+    }
+}
+
+struct MockNmAgentManager {
+    registered: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.AgentManager")]
+impl MockNmAgentManager {
+    fn register_with_capabilities(&self, _identifier: &str, _caps: u32) -> zbus::fdo::Result<()> {
+        self.registered
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn unregister(&self) -> zbus::fdo::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn power_profiles_and_bluetooth_agent_recover_across_daemon_restart(
+) -> Result<(), Box<dyn Error>> {
+    use kaze_dbus::{
+        bluetooth::bluetooth_agent::BluetoothAgent,
+        network::network_secret_agent::NetworkSecretAgent,
+        polkit::{polkit_agent::PolkitAgent, polkit_session_support::AgentSubject},
+        power::power_profiles_service::PowerProfilesService,
+        SessionBus, SystemBus,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let bus = PrivateBus::start()?;
+    let client = bus.connect().await?;
+    let _ = client.object_server();
+    tokio::task::yield_now().await;
+
+    let daemon1 = bus
+        .builder()?
+        .serve_at(
+            "/org/freedesktop/UPower/PowerProfiles",
+            MockPowerProfiles {
+                active: "balanced".to_owned(),
+            },
+        )?
+        .name("org.freedesktop.UPower.PowerProfiles")?
+        .build()
+        .await?;
+
+    let profiles = PowerProfilesService::new(SystemBus::from_connection(client.clone()));
+    let snap1 = profiles.snapshot().await?;
+    assert_eq!(snap1.active, "balanced");
+    assert_eq!(snap1.available.len(), 3);
+
+    daemon1.close().await?;
+    assert!(profiles.snapshot().await.is_err());
+
+    let daemon2 = bus
+        .builder()?
+        .serve_at(
+            "/org/freedesktop/UPower/PowerProfiles",
+            MockPowerProfiles {
+                active: "performance".to_owned(),
+            },
+        )?
+        .name("org.freedesktop.UPower.PowerProfiles")?
+        .build()
+        .await?;
+
+    let mut changes = Box::pin(profiles.changes().await?);
+    let snap2 = profiles.snapshot().await?;
+    assert_eq!(snap2.active, "performance");
+    profiles.set_active("power-saver").await?;
+    let (changed, _) = tokio::time::timeout(Duration::from_secs(3), changes.next())
+        .await?
+        .ok_or("Missing PowerProfiles PropertiesChanged signal after restart")?;
+    assert!(changed.contains_key("ActiveProfile"));
+    daemon2.close().await?;
+
+    let reg1 = Arc::new(AtomicUsize::new(0));
+    let bt1 = bus
+        .builder()?
+        .serve_at(
+            "/org/bluez",
+            MockBluezAgentManager {
+                registered: Arc::clone(&reg1),
+            },
+        )?
+        .name("org.bluez")?
+        .build()
+        .await?;
+    let (agent1, _rx1) = BluetoothAgent::start_on(client.clone(), true).await?;
+    assert_eq!(reg1.load(Ordering::SeqCst), 1);
+
+    bt1.close().await?;
+    let _ = agent1.stop().await;
+
+    let reg2 = Arc::new(AtomicUsize::new(0));
+    let bt2 = bus
+        .builder()?
+        .serve_at(
+            "/org/bluez",
+            MockBluezAgentManager {
+                registered: Arc::clone(&reg2),
+            },
+        )?
+        .name("org.bluez")?
+        .build()
+        .await?;
+    let (agent2, _rx2) = BluetoothAgent::start_on(client.clone(), true).await?;
+    assert_eq!(reg2.load(Ordering::SeqCst), 1);
+    let _ = agent2.stop().await;
+    bt2.close().await?;
+
+    let pk_reg1 = Arc::new(AtomicUsize::new(0));
+    let pk1 = bus
+        .builder()?
+        .serve_at(
+            "/org/freedesktop/PolicyKit1/Authority",
+            MockPolkitAuthority {
+                registered: Arc::clone(&pk_reg1),
+            },
+        )?
+        .name("org.freedesktop.PolicyKit1")?
+        .build()
+        .await?;
+    let (pk_agent1, _pk_rx1) =
+        PolkitAgent::start_on(client.clone(), AgentSubject::User(1000), "en_US.UTF-8").await?;
+    assert_eq!(pk_reg1.load(Ordering::SeqCst), 1);
+
+    pk1.close().await?;
+    let _ = pk_agent1.stop().await;
+
+    let pk_reg2 = Arc::new(AtomicUsize::new(0));
+    let pk2 = bus
+        .builder()?
+        .serve_at(
+            "/org/freedesktop/PolicyKit1/Authority",
+            MockPolkitAuthority {
+                registered: Arc::clone(&pk_reg2),
+            },
+        )?
+        .name("org.freedesktop.PolicyKit1")?
+        .build()
+        .await?;
+    let (pk_agent2, _pk_rx2) =
+        PolkitAgent::start_on(client.clone(), AgentSubject::User(1000), "en_US.UTF-8").await?;
+    assert_eq!(pk_reg2.load(Ordering::SeqCst), 1);
+    let _ = pk_agent2.stop().await;
+    pk2.close().await?;
+
+    let nm_reg1 = Arc::new(AtomicUsize::new(0));
+    let nm1 = bus
+        .builder()?
+        .serve_at(
+            "/org/freedesktop/NetworkManager/AgentManager",
+            MockNmAgentManager {
+                registered: Arc::clone(&nm_reg1),
+            },
+        )?
+        .name("org.freedesktop.NetworkManager")?
+        .build()
+        .await?;
+    let (nm_agent1, _nm_rx1) =
+        NetworkSecretAgent::start_on(client.clone(), SessionBus::from_connection(client.clone()))
+            .await?;
+    assert_eq!(nm_reg1.load(Ordering::SeqCst), 1);
+
+    nm1.close().await?;
+    let _ = nm_agent1.stop().await;
+
+    let nm_reg2 = Arc::new(AtomicUsize::new(0));
+    let nm2 = bus
+        .builder()?
+        .serve_at(
+            "/org/freedesktop/NetworkManager/AgentManager",
+            MockNmAgentManager {
+                registered: Arc::clone(&nm_reg2),
+            },
+        )?
+        .name("org.freedesktop.NetworkManager")?
+        .build()
+        .await?;
+    let (nm_agent2, _nm_rx2) =
+        NetworkSecretAgent::start_on(client.clone(), SessionBus::from_connection(client.clone()))
+            .await?;
+    assert_eq!(nm_reg2.load(Ordering::SeqCst), 1);
+    let _ = nm_agent2.stop().await;
+    nm2.close().await?;
+    Ok(())
+}
+
+struct MockUPower {
+    on_battery: bool,
+}
+
+#[zbus::interface(name = "org.freedesktop.UPower")]
+impl MockUPower {
+    #[zbus(property)]
+    fn on_battery(&self) -> bool {
+        self.on_battery
+    }
+
+    fn get_display_device(&self) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+        zbus::zvariant::OwnedObjectPath::try_from("/org/freedesktop/UPower/devices/DisplayDevice")
+            .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))
+    }
+
+    fn enumerate_devices(&self) -> zbus::fdo::Result<Vec<zbus::zvariant::OwnedObjectPath>> {
+        Ok(vec![zbus::zvariant::OwnedObjectPath::try_from(
+            "/org/freedesktop/UPower/devices/DisplayDevice",
+        )
+        .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))?])
+    }
+}
+
+struct MockUPowerDevice {
+    percentage: f64,
+    state: u32,
+}
+
+#[zbus::interface(name = "org.freedesktop.UPower.Device")]
+impl MockUPowerDevice {
+    #[zbus(property)]
+    fn percentage(&self) -> f64 {
+        self.percentage
+    }
+
+    #[zbus(property)]
+    fn set_percentage(&mut self, value: f64) {
+        self.percentage = value;
+    }
+
+    #[zbus(property)]
+    fn state(&self) -> u32 {
+        self.state
+    }
+
+    #[zbus(property, name = "Type")]
+    fn device_type(&self) -> u32 {
+        2
+    }
+
+    #[zbus(property)]
+    fn power_supply(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn is_present(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn upower_service_and_name_owner_changed_recover_across_daemon_restart(
+) -> Result<(), Box<dyn Error>> {
+    use kaze_dbus::{upower::upower_service::UPowerService, SystemBus};
+
+    let bus = PrivateBus::start()?;
+    let client = bus.connect().await?;
+    let dbus = zbus::fdo::DBusProxy::new(&client).await?;
+    let mut owner_changes = Box::pin(
+        dbus.receive_name_owner_changed_with_args(&[(0, "org.freedesktop.UPower")])
+            .await?,
+    );
+
+    let up1 = bus
+        .builder()?
+        .serve_at("/org/freedesktop/UPower", MockUPower { on_battery: true })?
+        .serve_at(
+            "/org/freedesktop/UPower/devices/DisplayDevice",
+            MockUPowerDevice {
+                percentage: 75.0,
+                state: 2,
+            },
+        )?
+        .name("org.freedesktop.UPower")?
+        .build()
+        .await?;
+
+    let ev_acquired1 = tokio::time::timeout(Duration::from_secs(3), owner_changes.next())
+        .await?
+        .ok_or("Missing initial UPower NameOwnerChanged signal")?;
+    assert!(ev_acquired1
+        .args()?
+        .new_owner
+        .as_ref()
+        .is_some_and(|o| !o.as_str().is_empty()));
+
+    let upower = UPowerService::new(SystemBus::from_connection(client.clone()));
+    let snap1 = upower.snapshot().await?;
+    assert!(snap1.on_battery);
+    assert_eq!(snap1.display.as_ref().map(|d| d.percentage), Some(75.0));
+
+    up1.close().await?;
+    let ev_lost = tokio::time::timeout(Duration::from_secs(3), owner_changes.next())
+        .await?
+        .ok_or("Missing UPower owner-loss signal")?;
+    assert!(ev_lost
+        .args()?
+        .new_owner
+        .as_ref()
+        .is_none_or(|o| o.as_str().is_empty()));
+    assert!(upower.snapshot().await.is_err());
+
+    let up2 = bus
+        .builder()?
+        .serve_at("/org/freedesktop/UPower", MockUPower { on_battery: false })?
+        .serve_at(
+            "/org/freedesktop/UPower/devices/DisplayDevice",
+            MockUPowerDevice {
+                percentage: 92.0,
+                state: 1,
+            },
+        )?
+        .name("org.freedesktop.UPower")?
+        .build()
+        .await?;
+
+    let ev_acquired2 = tokio::time::timeout(Duration::from_secs(3), owner_changes.next())
+        .await?
+        .ok_or("Missing UPower restart owner-acquire signal")?;
+    assert!(ev_acquired2
+        .args()?
+        .new_owner
+        .as_ref()
+        .is_some_and(|o| !o.as_str().is_empty()));
+
+    let mut changes = Box::pin(upower.changes().await?);
+    let snap2 = upower.snapshot().await?;
+    assert!(!snap2.on_battery);
+    assert_eq!(snap2.display.as_ref().map(|d| d.percentage), Some(92.0));
+
+    let iface_ref = up2
+        .object_server()
+        .interface::<_, MockUPowerDevice>("/org/freedesktop/UPower/devices/DisplayDevice")
+        .await?;
+    {
+        let mut iface = iface_ref.get_mut().await;
+        iface.percentage = 95.0;
+        iface.percentage_changed(iface_ref.signal_emitter()).await?;
+    }
+    let _msg = tokio::time::timeout(Duration::from_secs(3), changes.next())
+        .await?
+        .ok_or("Missing UPower PropertiesChanged signal after restart")?;
+    let snap3 = upower.snapshot().await?;
+    assert_eq!(snap3.display.as_ref().map(|d| d.percentage), Some(95.0));
+
+    up2.close().await?;
+    Ok(())
+}
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.login1")]
+enum MockLogindError {
+    #[zbus(name = "NoSessionForPID")]
+    NoSessionForPid(String),
+    #[zbus(name = "NoSuchUser")]
+    NoSuchUser(String),
+    #[zbus(error)]
+    Bus(zbus::Error),
+}
+
+struct MockLogindManager {
+    session_pid: u32,
+    deny_pid: u32,
+    user_path: Option<String>,
+}
+
+#[zbus::interface(name = "org.freedesktop.login1.Manager")]
+impl MockLogindManager {
+    #[zbus(name = "GetSessionByPID")]
+    fn get_session_by_pid(
+        &self,
+        pid: u32,
+    ) -> Result<zbus::zvariant::OwnedObjectPath, MockLogindError> {
+        if pid == self.session_pid {
+            return Ok(zbus::zvariant::OwnedObjectPath::try_from(
+                "/org/freedesktop/login1/session/_37",
+            )
+            .expect("valid session object path"));
+        }
+        if pid == self.deny_pid {
+            return Err(MockLogindError::Bus(zbus::Error::FDO(Box::new(
+                zbus::fdo::Error::AccessDenied("permission denied".into()),
+            ))));
+        }
+        Err(MockLogindError::NoSessionForPid(format!(
+            "PID {pid} does not belong to any known session"
+        )))
+    }
+
+    fn get_user(&self, uid: u32) -> Result<zbus::zvariant::OwnedObjectPath, MockLogindError> {
+        if let Some(ref path) = self.user_path {
+            Ok(zbus::zvariant::OwnedObjectPath::try_from(path.as_str())
+                .expect("valid user object path"))
+        } else {
+            Err(MockLogindError::NoSuchUser(format!("No user {uid} known")))
+        }
+    }
+}
+
+struct MockLogindSession {
+    id: String,
+}
+
+#[zbus::interface(name = "org.freedesktop.login1.Session")]
+impl MockLogindSession {
+    #[zbus(property)]
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+struct MockLogindUser {
+    display_id: String,
+    display_path: String,
+}
+
+#[zbus::interface(name = "org.freedesktop.login1.User")]
+impl MockLogindUser {
+    #[zbus(property)]
+    fn display(&self) -> (String, zbus::zvariant::OwnedObjectPath) {
+        (
+            self.display_id.clone(),
+            zbus::zvariant::OwnedObjectPath::try_from(self.display_path.as_str())
+                .expect("valid display path"),
+        )
+    }
+}
+
+struct RecordingPolkitAuthority {
+    subjects: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+impl RecordingPolkitAuthority {
+    fn register_authentication_agent(
+        &self,
+        subject: (String, kaze_dbus::Properties),
+        _locale: &str,
+        _object_path: &str,
+    ) -> zbus::fdo::Result<()> {
+        let detail = if subject.0 == "unix-session" {
+            subject
+                .1
+                .get("session-id")
+                .and_then(|v| <&str>::try_from(v).ok())
+                .unwrap_or("")
+                .to_owned()
+        } else {
+            subject
+                .1
+                .get("uid")
+                .and_then(|v| u32::try_from(v).ok())
+                .map(|uid| uid.to_string())
+                .unwrap_or_default()
+        };
+        if let Ok(mut guard) = self.subjects.lock() {
+            guard.push((subject.0, detail));
+        }
+        Ok(())
+    }
+
+    fn unregister_authentication_agent(
+        &self,
+        _subject: (String, kaze_dbus::Properties),
+        _object_path: &str,
+    ) -> zbus::fdo::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn polkit_agent_resolves_systemd_user_display_session_and_user_fallback(
+) -> Result<(), Box<dyn Error>> {
+    use kaze_dbus::{
+        logind::LogindService,
+        polkit::{polkit_agent::PolkitAgent, polkit_session_support::AgentSubject},
+        SystemBus,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let bus = PrivateBus::start()?;
+    let client = bus.connect().await?;
+    let system_bus = SystemBus::from_connection(client.clone());
+
+    let subjects = Arc::new(Mutex::new(Vec::new()));
+    let polkit_daemon = bus
+        .builder()?
+        .serve_at(
+            "/org/freedesktop/PolicyKit1/Authority",
+            RecordingPolkitAuthority {
+                subjects: Arc::clone(&subjects),
+            },
+        )?
+        .name("org.freedesktop.PolicyKit1")?
+        .build()
+        .await?;
+
+    let logind_display = bus
+        .builder()?
+        .serve_at(
+            "/org/freedesktop/login1",
+            MockLogindManager {
+                session_pid: 4242,
+                deny_pid: 9999,
+                user_path: Some("/org/freedesktop/login1/user/_1000".into()),
+            },
+        )?
+        .serve_at(
+            "/org/freedesktop/login1/session/_37",
+            MockLogindSession { id: "7".into() },
+        )?
+        .serve_at(
+            "/org/freedesktop/login1/user/_1000",
+            MockLogindUser {
+                display_id: "2".into(),
+                display_path: "/org/freedesktop/login1/session/_32".into(),
+            },
+        )?
+        .name("org.freedesktop.login1")?
+        .build()
+        .await?;
+
+    let direct = AgentSubject::resolve_from_logind(system_bus.clone(), 4242, 1000).await?;
+    assert_eq!(direct, AgentSubject::Session("7".into()));
+
+    let via_display = AgentSubject::resolve_from_logind(system_bus.clone(), 535707, 1000).await?;
+    assert_eq!(via_display, AgentSubject::Session("2".into()));
+
+    let logind_svc = LogindService::new(system_bus.clone());
+    let resolved_path = logind_svc
+        .session_path_for_pid_or_user(535707, 1000)
+        .await?;
+    assert_eq!(
+        resolved_path.as_str(),
+        "/org/freedesktop/login1/session/_32"
+    );
+
+    let (agent_session, _rx1) = PolkitAgent::start_on(client.clone(), via_display, "C").await?;
+    agent_session.stop().await?;
+
+    let denied = AgentSubject::resolve_from_logind(system_bus.clone(), 9999, 1000).await;
+    assert!(denied.is_err());
+
+    logind_display.close().await?;
+
+    let logind_no_display = bus
+        .builder()?
+        .serve_at(
+            "/org/freedesktop/login1",
+            MockLogindManager {
+                session_pid: 4242,
+                deny_pid: 9999,
+                user_path: Some("/org/freedesktop/login1/user/_1000".into()),
+            },
+        )?
+        .serve_at(
+            "/org/freedesktop/login1/user/_1000",
+            MockLogindUser {
+                display_id: String::new(),
+                display_path: "/".into(),
+            },
+        )?
+        .name("org.freedesktop.login1")?
+        .build()
+        .await?;
+
+    let via_user = AgentSubject::resolve_from_logind(system_bus.clone(), 535707, 1000).await?;
+    assert_eq!(via_user, AgentSubject::User(1000));
+
+    let (agent_user, _rx2) = PolkitAgent::start_on(client.clone(), via_user, "C").await?;
+    agent_user.stop().await?;
+
+    logind_no_display.close().await?;
+    polkit_daemon.close().await?;
+
+    let recorded = subjects.lock().expect("subjects lock").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            ("unix-session".into(), "2".into()),
+            ("unix-user".into(), "1000".into()),
+        ]
+    );
+    Ok(())
+}

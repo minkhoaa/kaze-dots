@@ -19,6 +19,16 @@ impl ShellGuiState {
         self.mark_tray_dirty();
     }
 
+    pub(super) fn reconcile_tray_menu_with_items(&mut self) {
+        let should_close = self.active_tray_menu.as_ref().is_some_and(|active| {
+            !active.item_id.starts_with("__")
+                && !self.tray_items.iter().any(|id| id == &active.item_id)
+        });
+        if should_close {
+            self.close_tray_menu();
+        }
+    }
+
     fn tray_items_at_depth<'a>(
         root: &'a [kaze_shell_bar::tray_menu::TrayMenuItem],
         path: &[usize],

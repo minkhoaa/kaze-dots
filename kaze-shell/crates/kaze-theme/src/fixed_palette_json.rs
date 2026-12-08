@@ -135,18 +135,15 @@ pub(crate) fn expand_cli_fixed_mode(
     };
     let mut missing = false;
     let fixed = FixedPalette::from_fields(|key| {
-        let color = parse_color(&mode, key).ok().flatten().or_else(|| {
-            (key == "shadow")
-                .then(|| parse_color(&mode, "surface").ok().flatten())
-                .flatten()
-        });
-        color.map_or_else(
-            || {
+        let color = parse_color(&mode, key).ok().flatten();
+        match color {
+            Some(color) => RgbaColor::rgb_hex(color.to_argb()),
+            None if matches!(key, "shadow" | "hover" | "on_hover") => RgbaColor::clear(),
+            None => {
                 missing = true;
                 RgbaColor::clear()
-            },
-            |color| RgbaColor::rgb_hex(color.to_argb()),
-        )
+            }
+        }
     });
     if missing {
         return Err("fixed palette json is missing required colors".into());
@@ -159,9 +156,22 @@ pub(crate) fn expand_cli_fixed_mode(
             }
         }
         for group in ["normal", "bright"] {
-            if let Some(colors) = terminal.get(group) {
+            if let Some(colors) = terminal.get(group).filter(|value| value.is_object()) {
                 for (key, _) in V1_ANSI {
                     if let Some(color) = parse_color(colors, key).map_err(|e| e.to_string())? {
+                        tokens.insert(format!("terminal_{group}_{key}"), color.to_argb());
+                    }
+                }
+            } else {
+                for (key, _) in V1_ANSI {
+                    let flat_key = if group == "bright" {
+                        format!("bright_{key}")
+                    } else {
+                        key.to_owned()
+                    };
+                    if let Some(color) =
+                        parse_color(terminal, &flat_key).map_err(|e| e.to_string())?
+                    {
                         tokens.insert(format!("terminal_{group}_{key}"), color.to_argb());
                     }
                 }
@@ -175,11 +185,17 @@ fn read_mode(mode: &mut Value, version: u64) -> Option<FixedPaletteMode> {
     upgrade_fixed_palette_mode_json(mode, version);
     let terminal = mode.get("terminal").filter(|value| value.is_object())?;
     let ansi = |group| {
-        terminal
-            .get(group)
-            .map_or_else(TerminalAnsiColors::default, |colors| {
-                TerminalAnsiColors::from_fields(|key| read_color(colors, key))
+        if let Some(colors) = terminal.get(group).filter(|value| value.is_object()) {
+            TerminalAnsiColors::from_fields(|key| read_color(colors, key))
+        } else {
+            TerminalAnsiColors::from_fields(|key| {
+                if group == "bright" {
+                    read_color(terminal, &format!("bright_{key}"))
+                } else {
+                    read_color(terminal, key)
+                }
             })
+        }
     };
     Some(FixedPaletteMode {
         palette: FixedPalette::from_fields(|key| read_color(mode, key)),
@@ -315,5 +331,209 @@ mod tests {
         assert!(parse_palette_json(br#"{"dark":{}}"#).is_none());
         assert!(parse_palette_json(br#"{"version":3,"dark":{"terminal":{}}}"#).is_none());
         assert!(parse_palette_json(br#"{"version":2.0,"dark":{"terminal":{}}}"#).is_none());
+    }
+
+    #[test]
+    fn custom_v2_palette_without_hover_derives_non_black_contrast_hover_and_flat_terminal() {
+        use crate::builtin_palettes::{builtin_palettes, expand_builtin_palette};
+        use crate::contrast::contrast_ratio;
+        use crate::fixed_palette::map_generated_palette_mode;
+
+        let everforest = br##"{
+          "version": 2,
+          "base": "Kaze-Everforest",
+          "dark": {
+            "primary": "#a7c080",
+            "on_primary": "#1e2326",
+            "secondary": "#83c092",
+            "on_secondary": "#1e2326",
+            "tertiary": "#dbbc7f",
+            "on_tertiary": "#1e2326",
+            "error": "#e67e80",
+            "on_error": "#1e2326",
+            "surface": "#1e2326",
+            "on_surface": "#d3c6aa",
+            "surface_container": "#272e33",
+            "on_surface_variant": "#9da9a0",
+            "outline_variant": "#374145",
+            "terminal": {
+              "black": "#272e33",
+              "red": "#e67e80",
+              "green": "#a7c080",
+              "yellow": "#dbbc7f",
+              "blue": "#7fbbb3",
+              "magenta": "#d699b6",
+              "cyan": "#83c092",
+              "white": "#d3c6aa",
+              "bright_black": "#7a8478",
+              "bright_red": "#e67e80",
+              "bright_green": "#a7c080",
+              "bright_yellow": "#dbbc7f",
+              "bright_blue": "#7fbbb3",
+              "bright_magenta": "#d699b6",
+              "bright_cyan": "#83c092",
+              "bright_white": "#e4dcc8",
+              "foreground": "#d3c6aa",
+              "background": "#1e2326",
+              "selection_fg": "#1e2326",
+              "selection_bg": "#a7c080",
+              "cursor": "#a7c080",
+              "cursor_text": "#1e2326"
+            }
+          },
+          "light": {
+            "primary": "#5b7a38",
+            "on_primary": "#fdf6e3",
+            "secondary": "#35a77c",
+            "on_secondary": "#fdf6e3",
+            "tertiary": "#dfa000",
+            "on_tertiary": "#fdf6e3",
+            "error": "#f85552",
+            "on_error": "#fdf6e3",
+            "surface": "#fdf6e3",
+            "on_surface": "#5c6a72",
+            "surface_container": "#f4f0d9",
+            "on_surface_variant": "#829181",
+            "outline_variant": "#d5d8c4",
+            "terminal": {
+              "black": "#5c6a72",
+              "white": "#efebd4",
+              "bright_white": "#fdf6e3",
+              "foreground": "#5c6a72",
+              "background": "#fdf6e3"
+            }
+          }
+        }"##;
+        let parsed = parse_palette_json(everforest).expect("everforest parses");
+        let expanded = parsed.expand();
+        for tokens in [&expanded.dark, &expanded.light] {
+            let ui = map_generated_palette_mode(tokens);
+            assert_ne!(
+                ui.hover,
+                RgbaColor::rgb_hex(0x0000_0000),
+                "hover must never default to pure black"
+            );
+            assert_ne!(ui.hover, ui.surface);
+            assert!(
+                contrast_ratio(ui.on_hover.to_color(), ui.hover.to_color()) >= 4.5,
+                "derived on_hover must be readable against derived hover"
+            );
+        }
+        assert_eq!(expanded.dark["hover"], 0xffdb_bc7f);
+        assert_eq!(expanded.dark["on_hover"], 0xff1e_2326);
+        assert_eq!(expanded.dark["terminal_normal_white"], 0xffd3_c6aa);
+        assert_eq!(expanded.dark["terminal_bright_white"], 0xffe4_dcc8);
+
+        let cli_root: Value = serde_json::from_slice(everforest).expect("json");
+        let cli_dark = expand_cli_fixed_mode(&cli_root["dark"], 2, true).expect("cli dark");
+        assert_eq!(cli_dark["hover"], 0xffdb_bc7f);
+        assert_eq!(cli_dark["terminal_bright_white"], 0xffe4_dcc8);
+
+        let no_tertiary = br##"{
+          "version": 2,
+          "dark": {
+            "primary": "#a7c080",
+            "on_primary": "#1e2326",
+            "surface": "#1e2326",
+            "on_surface": "#d3c6aa",
+            "surface_container": "#272e33",
+            "terminal": {}
+          }
+        }"##;
+        let fallback_ui = map_generated_palette_mode(
+            &parse_palette_json(no_tertiary)
+                .expect("fallback parses")
+                .expand()
+                .dark,
+        );
+        assert_ne!(fallback_ui.hover, RgbaColor::rgb_hex(0x0000_0000));
+        assert_eq!(fallback_ui.hover, fallback_ui.surface_container_high);
+        assert!(
+            contrast_ratio(
+                fallback_ui.on_hover.to_color(),
+                fallback_ui.hover.to_color()
+            ) >= 4.5
+        );
+
+        for builtin in builtin_palettes() {
+            let gen = expand_builtin_palette(builtin);
+            for tokens in [&gen.dark, &gen.light] {
+                let ui = map_generated_palette_mode(tokens);
+                assert_ne!(
+                    ui.hover,
+                    RgbaColor::rgb_hex(0x0000_0000),
+                    "builtin {} must not have black hover",
+                    builtin.name
+                );
+                assert_ne!(ui.hover, ui.surface);
+            }
+        }
+
+        let null_group = br##"{
+          "version": 2,
+          "dark": {
+            "primary": "#a7c080",
+            "on_primary": "#1e2326",
+            "secondary": "#83c092",
+            "on_secondary": "#1e2326",
+            "tertiary": "#dbbc7f",
+            "on_tertiary": "#1e2326",
+            "error": "#e67e80",
+            "on_error": "#1e2326",
+            "surface": "#1e2326",
+            "on_surface": "#d3c6aa",
+            "surface_container": "#272e33",
+            "on_surface_variant": "#9da9a0",
+            "outline_variant": "#374145",
+            "terminal": {
+              "normal": null,
+              "bright": null,
+              "white": "#d3c6aa",
+              "bright_white": "#e4dcc8"
+            }
+          }
+        }"##;
+        let parsed_null = parse_palette_json(null_group).expect("null group parses");
+        let expanded_null = parsed_null.expand();
+        assert_eq!(expanded_null.dark["terminal_normal_white"], 0xffd3_c6aa);
+        assert_eq!(expanded_null.dark["terminal_bright_white"], 0xffe4_dcc8);
+
+        let palettes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../config/kaze-shell/palettes");
+        if palettes_dir.is_dir() {
+            let mut checked = 0usize;
+            for entry in std::fs::read_dir(&palettes_dir).expect("read palettes dir") {
+                let path = entry.expect("dir entry").path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                checked += 1;
+                let parsed = parse_palette_file(&path).expect("bundled custom v2 palette parses");
+                let gen = parsed.expand();
+                for (mode_name, tokens) in [("dark", &gen.dark), ("light", &gen.light)] {
+                    let ui = map_generated_palette_mode(tokens);
+                    assert_ne!(
+                        ui.hover,
+                        RgbaColor::rgb_hex(0x0000_0000),
+                        "{} {mode_name} hover must not be black",
+                        path.display()
+                    );
+                    assert_ne!(
+                        ui.hover,
+                        ui.surface,
+                        "{} {mode_name} hover must differ from surface",
+                        path.display()
+                    );
+                    assert!(
+                        contrast_ratio(ui.on_hover.to_color(), ui.hover.to_color()) >= 4.5,
+                        "{} {mode_name} on_hover contrast must be >= 4.5",
+                        path.display()
+                    );
+                    assert_ne!(tokens["terminal_normal_white"], 0xff00_0000);
+                    assert_ne!(tokens["terminal_bright_white"], 0xff00_0000);
+                }
+            }
+            assert!(checked >= 8, "expected all 8 bundled custom v2 palettes");
+        }
     }
 }

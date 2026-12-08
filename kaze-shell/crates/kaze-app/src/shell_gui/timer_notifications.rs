@@ -280,6 +280,11 @@ impl ShellGuiState {
             let excess = self.notification_history.len() - 100;
             self.notification_history.drain(..excess);
         }
+        if !self.cc_expanded_notifications.is_empty() {
+            let valid_ids: HashSet<u32> = self.notification_history.iter().map(|n| n.id).collect();
+            self.cc_expanded_notifications
+                .retain(|id| valid_ids.contains(id));
+        }
     }
 
     pub(super) fn load_notification_snapshot(

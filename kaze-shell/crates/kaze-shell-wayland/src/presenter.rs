@@ -232,6 +232,7 @@ fn teardown_lock_surface(
     surface_ids_by_object: &mut HashMap<ObjectId, String>,
     pointer_focus: &mut Option<String>,
     keyboard_focus: &mut Option<String>,
+    ime_surface: &mut Option<String>,
     #[cfg(feature = "gpu-gles")] egl: Option<&mut crate::egl_surface::EglRuntime>,
     surface: LockSurface,
 ) {
@@ -241,6 +242,9 @@ fn teardown_lock_surface(
     }
     if keyboard_focus.as_deref() == Some(surface.lock_id.as_str()) {
         *keyboard_focus = None;
+    }
+    if ime_surface.as_deref() == Some(surface.lock_id.as_str()) {
+        *ime_surface = None;
     }
     drop(surface.frame_callback);
     #[cfg(feature = "gpu-gles")]
@@ -805,17 +809,15 @@ impl Drop for WaylandPresenter {
                     &mut self.state.surface_ids_by_object,
                     &mut self.state.pointer_focus,
                     &mut self.state.keyboard_focus,
+                    &mut self.state.ime_surface,
                     #[cfg(feature = "gpu-gles")]
                     self.state.egl.as_mut(),
                     surface,
                 );
             }
-            if lock.confirmed {
-                lock.lock.unlock_and_destroy();
-            } else {
-                lock.lock.destroy();
-            }
+            lock.lock.destroy();
         }
+        let _ = self.connection.flush();
         #[cfg(feature = "gpu-gles")]
         if let Some(mut egl) = self.state.egl.take() {
             egl.shutdown();
@@ -1022,20 +1024,42 @@ impl WaylandPresenter {
         Ok(dispatched)
     }
     pub fn read_and_dispatch(&mut self) -> Result<usize, String> {
-        let _ = self.connection.flush();
-        if let Some(guard) = self.connection.prepare_read() {
-            let _ = guard.read();
+        self.flush_nonblocking()?;
+        let mut dispatched = 0usize;
+        let guard = match self.connection.prepare_read() {
+            Some(guard) => Some(guard),
+            None => {
+                dispatched += self
+                    .queue
+                    .dispatch_pending(&mut self.state)
+                    .map_err(|error| error.to_string())?;
+                self.connection.prepare_read()
+            }
+        };
+        if let Some(guard) = guard {
+            if let Err(error) = guard.read() {
+                if !is_transient_wayland_error(&error) {
+                    return Err(error.to_string());
+                }
+            }
         }
-        let dispatched = self
+        dispatched += self
             .queue
             .dispatch_pending(&mut self.state)
             .map_err(|error| error.to_string())?;
         self.flush_pending_redraws();
-        let _ = self.connection.flush();
+        self.flush_nonblocking()?;
         Ok(dispatched)
     }
     pub fn flush(&mut self) -> Result<(), String> {
         self.connection.flush().map_err(|error| error.to_string())
+    }
+    pub fn flush_nonblocking(&mut self) -> Result<(), String> {
+        match self.connection.flush() {
+            Ok(()) => Ok(()),
+            Err(error) if is_transient_wayland_error(&error) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
     }
     pub fn outputs_changed(&mut self) -> bool {
         std::mem::take(&mut self.state.outputs_changed)
@@ -2246,6 +2270,11 @@ impl WaylandPresenter {
         if !self.state.outputs.is_empty() && initial_scenes.is_empty() {
             return Err("lock scene required for each connected output".to_owned());
         }
+        let compositor = self
+            .state
+            .compositor
+            .as_ref()
+            .ok_or_else(|| "wl_compositor unavailable".to_owned())?;
         self.state.lock_finished = false;
         let lock = manager.lock(&self.queue.handle(), ());
         let mut surfaces = HashMap::new();
@@ -2255,14 +2284,21 @@ impl WaylandPresenter {
                 .find(|(name, _)| !name.is_empty() && name == &output.info.name)
                 .or_else(|| initial_scenes.first())
             else {
+                for live in surfaces.into_values() {
+                    teardown_lock_surface(
+                        &mut self.state.surface_ids_by_object,
+                        &mut self.state.pointer_focus,
+                        &mut self.state.keyboard_focus,
+                        &mut self.state.ime_surface,
+                        #[cfg(feature = "gpu-gles")]
+                        self.state.egl.as_mut(),
+                        live,
+                    );
+                }
+                lock.destroy();
                 return Err("lock scene required for each connected output".to_owned());
             };
-            let surface = self
-                .state
-                .compositor
-                .as_ref()
-                .ok_or_else(|| "wl_compositor unavailable".to_owned())?
-                .create_surface(&self.queue.handle(), ());
+            let surface = compositor.create_surface(&self.queue.handle(), ());
             let lock_id = if output.info.name.is_empty() {
                 "kaze-lockscreen".to_owned()
             } else {
@@ -2465,6 +2501,7 @@ impl WaylandPresenter {
                     &mut self.state.surface_ids_by_object,
                     &mut self.state.pointer_focus,
                     &mut self.state.keyboard_focus,
+                    &mut self.state.ime_surface,
                     #[cfg(feature = "gpu-gles")]
                     self.state.egl.as_mut(),
                     surface,
@@ -3484,23 +3521,19 @@ impl Dispatch<ExtSessionLockV1, ()> for WaylandState {
             }
             ext_session_lock_v1::Event::Finished => {
                 if let Some(mut lock) = state.lock_state.take() {
-                    let was_confirmed = lock.confirmed;
                     let _ = apply_lock_transition(&mut lock.confirmed, LockTransition::Finished);
                     for surface in lock.surfaces.into_values() {
                         teardown_lock_surface(
                             &mut state.surface_ids_by_object,
                             &mut state.pointer_focus,
                             &mut state.keyboard_focus,
+                            &mut state.ime_surface,
                             #[cfg(feature = "gpu-gles")]
                             state.egl.as_mut(),
                             surface,
                         );
                     }
-                    if was_confirmed {
-                        lock.lock.unlock_and_destroy();
-                    } else {
-                        lock.lock.destroy();
-                    }
+                    lock.lock.destroy();
                     state.lock_finished = true;
                 }
             }
@@ -3578,6 +3611,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                     if let Some(xdg) = out.xdg_output {
                         xdg.destroy();
                     }
+                    if out.proxy.version() >= 3 {
+                        out.proxy.release();
+                    }
                 }
                 state.outputs_changed = true;
             }
@@ -3587,6 +3623,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
                         &mut state.surface_ids_by_object,
                         &mut state.pointer_focus,
                         &mut state.keyboard_focus,
+                        &mut state.ime_surface,
                         #[cfg(feature = "gpu-gles")]
                         state.egl.as_mut(),
                         surface,
@@ -3701,7 +3738,7 @@ impl Dispatch<WlOutput, ()> for WaylandState {
         event: wl_output::Event,
         _: &(),
         _: &Connection,
-        queue: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
         let oid = output.id().protocol_id();
         if let Some(info) = state.outputs.get_mut(&oid) {
@@ -3766,20 +3803,22 @@ impl Dispatch<WlOutput, ()> for WaylandState {
                     for sid in redraw_ids {
                         state.queue_redraw(&sid);
                     }
+                    let mut lock_redraws = Vec::new();
                     if let Some(lock) = state.lock_state.as_mut() {
-                        for live in lock.surfaces.values_mut() {
+                        for (&global_name, live) in lock.surfaces.iter_mut() {
                             if live.output_id == oid {
                                 live.scale = next_scale;
                                 if live.fractional_scale_120.is_none() {
                                     live.surface.set_buffer_scale(live.scale);
                                     if live.configured {
-                                        let scene = live.scene.clone();
-                                        let _ =
-                                            render_lock_surface(&state.shm, live, &scene, queue);
+                                        lock_redraws.push(global_name);
                                     }
                                 }
                             }
                         }
+                    }
+                    for global_name in lock_redraws {
+                        state.queue_lock_redraw(global_name);
                     }
                 }
                 wl_output::Event::Name { name } => {
@@ -4561,6 +4600,17 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
         }
     }
 }
+fn is_transient_wayland_error(error: &wayland_client::backend::WaylandError) -> bool {
+    matches!(
+        error,
+        wayland_client::backend::WaylandError::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            )
+    )
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::{

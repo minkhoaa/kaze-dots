@@ -6,8 +6,8 @@ extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::Release);
 }
 
-struct SharedGuiHost {
-    gui: Arc<Mutex<ShellGuiState>>,
+pub(super) struct SharedGuiHost {
+    pub(super) gui: Arc<Mutex<ShellGuiState>>,
 }
 
 impl UiSurfaceHost for SharedGuiHost {
@@ -23,15 +23,24 @@ impl UiSurfaceHost for SharedGuiHost {
             .gui
             .lock()
             .map_err(|_| "shell GUI state lock poisoned".to_owned())?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        state.pending_region_geom_tx = Some(tx);
-        if state.live_mode {
-            state.pending_region_capture = true;
-            state.dirty = true;
-        } else {
+        if state.locked {
+            return Err("screenshot refused while session is locked".to_owned());
+        }
+        if !state.live_mode {
             return Err("interactive region selection requires a live Wayland session".to_owned());
         }
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.pending_region_geom_tx = Some(tx);
+        state.pending_region_capture = true;
+        state.dirty = true;
         Ok(rx)
+    }
+
+    fn owned_clipboard_selection(&self) -> Option<Option<String>> {
+        self.gui
+            .lock()
+            .ok()
+            .and_then(|state| state.owned_clipboard_selection.clone())
     }
 
     fn status_snapshot(&self) -> Result<crate::application_ui::UiStatusSnapshot, String> {
@@ -341,23 +350,27 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     let mut hook_manager = build_hook_manager(backends.borrow().config.config());
     hook_manager.fire(kaze_hooks::HookKind::Started);
     let img_pipe = create_wakeup_pipe();
-    if let Some((_, img_w)) = img_pipe {
+    let _async_wakeup_guard = AsyncWakeupGuard {
+        gui: Arc::clone(&gui),
+    };
+    if let Some((_, ref img_w)) = img_pipe {
+        let render_wake = Arc::clone(img_w);
         kaze_render::set_async_image_wakeup(Some(Arc::new(move || {
-            let byte = [1_u8];
-            let _ = unsafe { libc::write(img_w, byte.as_ptr().cast(), 1) };
+            crate::live_runtime::notify_wakeup_fd(Some(&render_wake));
         })));
         if let Ok(mut state) = gui.lock() {
+            let scan_wake = Arc::clone(img_w);
             state.wallpaper_scan_wakeup = Some(Arc::new(move || {
-                let byte = [1_u8];
-                let _ = unsafe { libc::write(img_w, byte.as_ptr().cast(), 1) };
+                crate::live_runtime::notify_wakeup_fd(Some(&scan_wake));
             }));
         }
     }
+    let aux_compositor_kind = wayland_compositor_kind_from_name(compositor.detected_name());
     let mut aux_wayland: Option<(WaylandConnection, ShellWayland, u64)> = {
         let mut core = WaylandConnection::new(ConnectionPurpose::Primary);
         if core.connect().is_ok() {
             let _ = core.roundtrip();
-            if let Some(mut shell) = ShellWayland::new(&core, CompositorKind::Hyprland) {
+            if let Some(mut shell) = ShellWayland::new(&core, aux_compositor_kind) {
                 shell.synchronize(&mut core);
                 let _ = shell.dispatch_pending();
                 if let Some(conn) = core.live_connection() {
@@ -380,7 +393,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     shell
                         .state
                         .clipboard
-                        .set_history_limits(max_entries, 32 * 1024 * 1024);
+                        .set_history_limits(max_entries, CLIPBOARD_HISTORY_MAX_BYTES);
                     let persistence = backends.borrow_mut().encrypted_clipboard_persistence();
                     shell.state.clipboard.set_persistence(persistence);
                 }
@@ -530,10 +543,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 revents: 0,
             });
         }
-        let img_idx = img_pipe.map(|(img_r, _)| {
+        let img_idx = img_pipe.as_ref().map(|(img_r, _)| {
             let index = poll_fds.len();
             poll_fds.push(libc::pollfd {
-                fd: img_r,
+                fd: std::os::fd::AsRawFd::as_raw_fd(img_r),
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -557,27 +570,42 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             });
             index
         });
+        let mut aux_wayland_broken = false;
         let (aux_wl_idx, clip_start, clip_count, clip_deadline) =
             if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                if let Some(conn) = core.live_connection() {
-                    let _ = conn.flush();
-                }
-                let wl_idx = core.poll_fd().map(|fd| {
-                    let index = poll_fds.len();
-                    poll_fds.push(libc::pollfd {
-                        fd,
-                        events: libc::POLLIN,
-                        revents: 0,
+                if core.flush_nonblocking().is_err() {
+                    aux_wayland_broken = true;
+                    (None, 0, 0, None)
+                } else {
+                    let wl_idx = core.poll_fd().map(|fd| {
+                        let index = poll_fds.len();
+                        poll_fds.push(libc::pollfd {
+                            fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        });
+                        index
                     });
-                    index
-                });
-                let before = poll_fds.len();
-                let start = shell.append_clipboard_fds(&mut poll_fds);
-                let count = poll_fds.len().saturating_sub(before);
-                (wl_idx, start, count, shell.clipboard_deadline())
+                    let before = poll_fds.len();
+                    let start = shell.append_clipboard_fds(&mut poll_fds);
+                    let count = poll_fds.len().saturating_sub(before);
+                    (wl_idx, start, count, shell.clipboard_deadline())
+                }
             } else {
                 (None, 0, 0, None)
             };
+        if aux_wayland_broken {
+            eprintln!("kaze-shell: auxiliary Wayland connection closed; disabling aux protocols");
+            aux_wayland = None;
+            idle_tags.clear();
+            idle_rev.clear();
+            if let Ok(mut state) = gui.lock() {
+                state.owned_clipboard_selection = None;
+            }
+            if let Ok(mut services) = backends.try_borrow_mut() {
+                services.aux_wayland_idle = false;
+            }
+        }
         let thumb_start = poll_fds.len();
         if let Some(ref thumb) = clipboard_thumbnailer {
             for bfd in thumb.pending_fds() {
@@ -613,8 +641,25 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if !state.pending_clipboard_ops.is_empty()
                 || state.pending_theme_templates.is_some()
                 || state.pending_save_encrypted_notifications
+                || state.pending_eyedropper_capture
+                || state.pending_region_capture
+                || state.pending_annotation_capture
+                || state.pending_region_post_capture.is_some()
+                || state.pending_screenshot.is_some()
             {
                 timeout_ms = 0;
+            }
+            if let Some(deadline) = state.screen_capture.next_deadline() {
+                let clamped = if deadline <= loop_now {
+                    0
+                } else {
+                    deadline
+                        .saturating_duration_since(loop_now)
+                        .as_nanos()
+                        .div_ceil(1_000_000)
+                        .min(i32::MAX as u128) as i32
+                };
+                timeout_ms = timeout_ms.min(clamped);
             }
             let osd_rem = state.osd.remaining_ms(loop_now);
             if osd_rem > 0 {
@@ -763,10 +808,10 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 .min(i32::MAX as u128) as i32;
             timeout_ms = timeout_ms.min(ms);
         }
-        if presenter.dispatch_pending().unwrap_or(0) > 0 {
+        if presenter.dispatch_pending()? > 0 {
             timeout_ms = 0;
         }
-        let _ = presenter.flush();
+        presenter.flush_nonblocking()?;
         let ready = unsafe {
             libc::poll(
                 poll_fds.as_mut_ptr(),
@@ -782,6 +827,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             return Err(err.to_string());
         }
         if poll_fds[0].revents != 0 {
+            if (poll_fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                return Err("primary Wayland display socket error".to_owned());
+            }
             presenter.read_and_dispatch()?;
             if let Ok(mut state) = gui.lock() {
                 state.render_telemetry = presenter.render_telemetry();
@@ -797,14 +845,6 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                             |panel| !matches!(panel, PanelId::Custom(name) if name == "settings"),
                         );
                     if close_panel {
-                        if state.dmenu_active {
-                            state.dmenu_finished = Some(None);
-                        }
-                        if let Some(cookie) = state.polkit_cookie.take() {
-                            state
-                                .pending_media_net
-                                .push(LiveMediaNetCommand::CancelPolkit { cookie });
-                        }
                         state.close_panel_and_sync();
                         state.dirty = true;
                     }
@@ -820,17 +860,38 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
             if presenter.take_lock_finished() {
+                let was_locked = session_lock_active;
                 session_lock_active = false;
                 if locked_hint_sent {
                     power_services.send_command(LivePowerCommand::SetLockedHint(false));
                     locked_hint_sent = false;
                 }
                 pending_sleep_cycle = None;
+                lock_auth.bump_generation();
                 if let Ok(mut state) = gui.lock() {
                     state.locked = false;
                     state.lock_confirmed = false;
+                    state.pending_suspend_after_lock = false;
                     state.lockscreen.reset_for_lock();
                     state.dirty = true;
+                }
+                if was_locked {
+                    hook_manager.fire(kaze_hooks::HookKind::SessionUnlocked);
+                    if let Ok(mut services) = backends.try_borrow_mut() {
+                        services.aux_wayland_idle = aux_wayland.is_some();
+                    }
+                    if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                        if let Ok(mut services) = backends.try_borrow_mut() {
+                            let mut notifier = AuxIdleNotifier {
+                                core,
+                                shell,
+                                tags: &mut idle_tags,
+                                reverse: &mut idle_rev,
+                                next_tag: &mut next_idle_tag,
+                            };
+                            services.idle.set_locked(false, &mut notifier);
+                        }
+                    }
                 }
             }
             if presenter.is_session_locked() {
@@ -1139,105 +1200,131 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 }
             }
         }
+        let mut aux_wayland_drop = false;
         if let Some((core, shell, last_clip_serial)) = aux_wayland.as_mut() {
             let mut wl_dispatched = false;
-            if aux_wl_idx.is_some_and(|index| poll_fds[index].revents != 0) {
-                if let Some(conn) = core.live_connection() {
-                    if let Some(guard) = conn.prepare_read() {
-                        let _ = guard.read();
+            if let Some(revents) = aux_wl_idx
+                .map(|index| poll_fds[index].revents)
+                .filter(|&revents| revents != 0)
+            {
+                if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+                    || core.read_events_nonblocking().is_err()
+                    || core.dispatch_pending().is_err()
+                {
+                    aux_wayland_drop = true;
+                } else {
+                    shell.synchronize(core);
+                    if shell.dispatch_pending().is_err()
+                        || ((revents & libc::POLLHUP) != 0
+                            && core.read_events_nonblocking().is_err())
+                    {
+                        aux_wayland_drop = true;
+                    } else {
+                        wl_dispatched = true;
                     }
                 }
-                let _ = core.dispatch_pending();
-                shell.synchronize(core);
-                let _ = shell.dispatch_pending();
-                wl_dispatched = true;
             }
-            let clip_ready = clip_count > 0
-                && poll_fds
-                    .get(clip_start..clip_start + clip_count)
-                    .is_some_and(|slice| slice.iter().any(|pfd| pfd.revents != 0));
-            let clip_due = clip_deadline.is_some_and(|d| Instant::now() >= d);
-            if wl_dispatched || clip_ready || clip_due {
-                let _ = shell.dispatch_clipboard(&poll_fds, clip_start, Instant::now());
-            }
-            if shell.state.clipboard.has_pending_orphan_adopt() {
-                let qh = shell.queue_handle();
-                let globals = &shell.state.clipboard_globals;
-                let _ = shell.state.clipboard.adopt_orphan(globals, &qh);
-            }
-            let clip_ops = gui
-                .lock()
-                .map(|mut state| std::mem::take(&mut state.pending_clipboard_ops))
-                .unwrap_or_default();
-            let mut do_auto_paste = false;
-            if !clip_ops.is_empty() {
-                let qh = shell.queue_handle();
-                let globals = &shell.state.clipboard_globals;
-                for op in clip_ops {
-                    match op {
-                        PendingClipboardOp::CopyIndex(idx) => {
-                            if let Some(entry) = shell.state.clipboard.history().get(idx).cloned() {
-                                let _ = shell.state.clipboard.copy_entry(globals, entry, &qh);
+            if !aux_wayland_drop {
+                let clip_ready = clip_count > 0
+                    && poll_fds
+                        .get(clip_start..clip_start + clip_count)
+                        .is_some_and(|slice| slice.iter().any(|pfd| pfd.revents != 0));
+                let clip_due = clip_deadline.is_some_and(|d| Instant::now() >= d);
+                if wl_dispatched || clip_ready || clip_due {
+                    let _ = shell.dispatch_clipboard(&poll_fds, clip_start, Instant::now());
+                }
+                if shell.state.clipboard.has_pending_orphan_adopt() {
+                    let qh = shell.queue_handle();
+                    let globals = &shell.state.clipboard_globals;
+                    let _ = shell.state.clipboard.adopt_orphan(globals, &qh);
+                }
+                let clip_ops = gui
+                    .lock()
+                    .map(|mut state| std::mem::take(&mut state.pending_clipboard_ops))
+                    .unwrap_or_default();
+                let mut do_auto_paste = false;
+                if !clip_ops.is_empty() {
+                    let qh = shell.queue_handle();
+                    let globals = &shell.state.clipboard_globals;
+                    for op in clip_ops {
+                        match op {
+                            PendingClipboardOp::CopyIndex(idx) => {
+                                if let Some(entry) =
+                                    shell.state.clipboard.history().get(idx).cloned()
+                                {
+                                    let _ = shell.state.clipboard.copy_entry(globals, entry, &qh);
+                                }
                             }
-                        }
-                        PendingClipboardOp::CopyIndexAndPaste(idx) => {
-                            if let Some(entry) = shell.state.clipboard.history().get(idx).cloned() {
-                                let _ = shell.state.clipboard.copy_entry(globals, entry, &qh);
-                                do_auto_paste = true;
+                            PendingClipboardOp::CopyIndexAndPaste(idx) => {
+                                if let Some(entry) =
+                                    shell.state.clipboard.history().get(idx).cloned()
+                                {
+                                    let _ = shell.state.clipboard.copy_entry(globals, entry, &qh);
+                                    do_auto_paste = true;
+                                }
                             }
-                        }
-                        PendingClipboardOp::CopyText(text) => {
-                            let _ = shell.state.clipboard.copy_text(globals, text, &qh);
-                        }
-                        PendingClipboardOp::CopyImagePng(png) => {
-                            let _ = shell.state.clipboard.copy_image_png(globals, png, &qh);
-                        }
-                        PendingClipboardOp::TogglePin(idx) => {
-                            let current = shell
-                                .state
-                                .clipboard
-                                .history()
-                                .get(idx)
-                                .is_some_and(|e| e.pinned);
-                            if shell.state.clipboard.set_entry_pinned(idx, !current) && !current {
-                                let _ = shell.state.clipboard.promote_entry(idx);
+                            PendingClipboardOp::CopyText(text) => {
+                                let _ = shell.state.clipboard.copy_text(globals, text, &qh);
                             }
-                        }
-                        PendingClipboardOp::Delete(idx) => {
-                            let _ = shell.state.clipboard.remove_history_entry(idx);
-                        }
-                        PendingClipboardOp::ClearUnpinned => {
-                            shell.state.clipboard.clear_unpinned_history();
-                        }
-                        PendingClipboardOp::ClearAll => {
-                            shell.state.clipboard.clear_history();
-                        }
-                        PendingClipboardOp::SetPaused(paused) => {
-                            shell.state.clipboard.set_paused(paused);
+                            PendingClipboardOp::CopyImagePng(png) => {
+                                let _ = shell.state.clipboard.copy_image_png(globals, png, &qh);
+                            }
+                            PendingClipboardOp::TogglePin(idx) => {
+                                let current = shell
+                                    .state
+                                    .clipboard
+                                    .history()
+                                    .get(idx)
+                                    .is_some_and(|e| e.pinned);
+                                if shell.state.clipboard.set_entry_pinned(idx, !current) && !current
+                                {
+                                    let _ = shell.state.clipboard.promote_entry(idx);
+                                }
+                            }
+                            PendingClipboardOp::Delete(idx) => {
+                                let _ = shell.state.clipboard.remove_history_entry(idx);
+                            }
+                            PendingClipboardOp::ClearUnpinned => {
+                                shell.state.clipboard.clear_unpinned_history();
+                            }
+                            PendingClipboardOp::ClearAll => {
+                                shell.state.clipboard.clear_history();
+                            }
+                            PendingClipboardOp::SetPaused(paused) => {
+                                shell.state.clipboard.set_paused(paused);
+                            }
                         }
                     }
+                    if let Some(conn) = core.live_connection() {
+                        let _ = conn.flush();
+                    }
+                    shell.state.clipboard.sync_persistence();
                 }
-                if let Some(conn) = core.live_connection() {
-                    let _ = conn.flush();
+                if let Ok(mut state) = gui.lock() {
+                    if state.pending_clipboard_ops.is_empty()
+                        && (state.owned_clipboard_selection.is_some()
+                            || shell.state.clipboard.owns_selection())
+                    {
+                        state.owned_clipboard_selection =
+                            shell.state.clipboard.owned_clipboard_text();
+                    }
                 }
-                shell.state.clipboard.sync_persistence();
-            }
-            if do_auto_paste {
-                let _ = reconcile_surfaces(
-                    &mut presenter,
-                    &gui,
-                    &mut active_ids,
-                    &mut active_popups,
-                    &mut cached_specs,
-                    &mut wallpaper_key,
-                    &mut session_lock_active,
-                    &mut locked_hint_sent,
-                    &mut pending_sleep_cycle,
-                    &power_services,
-                    monitor_w,
-                    monitor_h,
-                );
-                let paste_shortcut = gui.lock().map_or(
+                if do_auto_paste {
+                    let _ = reconcile_surfaces(
+                        &mut presenter,
+                        &gui,
+                        &mut active_ids,
+                        &mut active_popups,
+                        &mut cached_specs,
+                        &mut wallpaper_key,
+                        &mut session_lock_active,
+                        &mut locked_hint_sent,
+                        &mut pending_sleep_cycle,
+                        &power_services,
+                        monitor_w,
+                        monitor_h,
+                    );
+                    let paste_shortcut = gui.lock().map_or(
                     kaze_wayland::shell_wl::virtual_keyboard_service::VirtualPasteShortcut::CtrlV,
                     |mut s| {
                         s.pending_clipboard_auto_paste = false;
@@ -1267,56 +1354,76 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         }
                     },
                 );
-                if let Some(conn) = core.live_connection() {
-                    let qh = shell.queue_handle();
-                    let _ =
-                        shell
-                            .state
-                            .virtual_keyboard
-                            .send_paste_shortcut(paste_shortcut, conn, &qh);
-                    let _ = conn.flush();
-                }
-            }
-            let serial = shell.state.clipboard.change_serial();
-            if serial != *last_clip_serial {
-                *last_clip_serial = serial;
-                if let Some(img_entry) = shell
-                    .state
-                    .clipboard
-                    .history()
-                    .iter()
-                    .find(|e| e.is_image())
-                {
-                    let thumb = clipboard_thumbnailer.get_or_insert_with(Default::default);
-                    let id = format!("clip:{}", img_entry.data.len());
-                    if thumb.find(&id, 128).is_none() {
-                        let _ = thumb.request(id, 128, Arc::clone(&img_entry.data));
+                    if let Some(conn) = core.live_connection() {
+                        let qh = shell.queue_handle();
+                        let _ = shell.state.virtual_keyboard.send_paste_shortcut(
+                            paste_shortcut,
+                            conn,
+                            &qh,
+                        );
+                        let _ = conn.flush();
                     }
                 }
-                if let Ok(mut state) = gui.lock() {
-                    state.sync_clipboard_from_wayland(&shell.state.clipboard);
+                let serial = shell.state.clipboard.change_serial();
+                if serial != *last_clip_serial {
+                    *last_clip_serial = serial;
+                    idle_trim_needed = true;
+                    let clipboard_open = gui
+                        .lock()
+                        .map(|mut state| {
+                            state.sync_clipboard_from_wayland(&shell.state.clipboard);
+                            state.panel_manager.active() == Some(&PanelId::Clipboard)
+                        })
+                        .unwrap_or(false);
+                    if clipboard_open {
+                        if let Some(img_entry) = shell
+                            .state
+                            .clipboard
+                            .history()
+                            .iter()
+                            .find(|e| e.is_image())
+                        {
+                            let thumb = clipboard_thumbnailer.get_or_insert_with(Default::default);
+                            let id = clipboard_thumbnail_id(&img_entry.data);
+                            if thumb.find(&id, 128).is_none() {
+                                let _ = thumb.request(id, 128, Arc::clone(&img_entry.data));
+                            }
+                        }
+                    }
+                    shell.state.clipboard.sync_persistence();
                 }
-                shell.state.clipboard.sync_persistence();
-            }
-            let idle_events = shell.drain_idle_events();
-            if !idle_events.is_empty() {
-                if let Ok(mut services) = backends.try_borrow_mut() {
-                    let now_idle = Instant::now();
-                    for (tag, is_idle) in idle_events {
-                        if let Some(&notif) = idle_tags.get(&tag) {
-                            let mut notifier = AuxIdleNotifier {
-                                core,
-                                shell,
-                                tags: &mut idle_tags,
-                                reverse: &mut idle_rev,
-                                next_tag: &mut next_idle_tag,
-                            };
-                            services
-                                .idle
-                                .notification(notif, is_idle, now_idle, &mut notifier);
+                let idle_events = shell.drain_idle_events();
+                if !idle_events.is_empty() {
+                    if let Ok(mut services) = backends.try_borrow_mut() {
+                        let now_idle = Instant::now();
+                        for (tag, is_idle) in idle_events {
+                            if let Some(&notif) = idle_tags.get(&tag) {
+                                let mut notifier = AuxIdleNotifier {
+                                    core,
+                                    shell,
+                                    tags: &mut idle_tags,
+                                    reverse: &mut idle_rev,
+                                    next_tag: &mut next_idle_tag,
+                                };
+                                services
+                                    .idle
+                                    .notification(notif, is_idle, now_idle, &mut notifier);
+                            }
                         }
                     }
                 }
+            }
+        }
+        if aux_wayland_drop {
+            eprintln!("kaze-shell: auxiliary Wayland connection closed; disabling aux protocols");
+            aux_wayland = None;
+            idle_tags.clear();
+            idle_rev.clear();
+            if let Ok(mut state) = gui.lock() {
+                state.owned_clipboard_selection = None;
+            }
+            if let Ok(mut services) = backends.try_borrow_mut() {
+                services.aux_wayland_idle = false;
             }
         }
         if storage_key_idx.is_some_and(|index| poll_fds[index].revents != 0) {
@@ -1359,49 +1466,14 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if lock_auth_idx.is_some_and(|index| poll_fds[index].revents != 0) {
             let current_gen = lock_auth.generation();
             let auth_events = lock_auth.drain_events();
-            let mut restart_fp = false;
-            if let Ok(mut state) = gui.lock() {
-                for ev in auth_events {
-                    match ev {
-                        live_session::LockAuthEvent::PamResult {
-                            generation,
-                            ok,
-                            message,
-                        } if generation == current_gen => {
-                            if ok {
-                                state.locked = false;
-                                state.lock_confirmed = false;
-                                state.lockscreen.reset_for_lock();
-                            } else {
-                                state.lockscreen.set_auth_failed(message);
-                                if state.locked && state.settings.config.lockscreen.fingerprint {
-                                    restart_fp = true;
-                                }
-                            }
-                            state.dirty = true;
-                        }
-                        live_session::LockAuthEvent::FingerprintStatus {
-                            generation,
-                            message,
-                            is_error,
-                        } if generation == current_gen => {
-                            state.lockscreen.fingerprint_status = message;
-                            state.lockscreen.fingerprint_error = is_error;
-                            state.dirty = true;
-                        }
-                        live_session::LockAuthEvent::FingerprintAuthenticated { generation }
-                            if generation == current_gen =>
-                        {
-                            state.locked = false;
-                            state.lock_confirmed = false;
-                            state.lockscreen.reset_for_lock();
-                            state.dirty = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if restart_fp {
+            let (unlocked_now, restart_fp) = if let Ok(mut state) = gui.lock() {
+                apply_lock_auth_events(&mut state, current_gen, auth_events)
+            } else {
+                (false, false)
+            };
+            if unlocked_now {
+                lock_auth.bump_generation();
+            } else if restart_fp {
                 let sleeping = gui
                     .lock()
                     .map(|state| state.lock_grace_revoked)
@@ -1412,8 +1484,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         }
         if img_idx.is_some_and(|index| poll_fds[index].revents != 0) {
             idle_trim_needed = true;
-            if let Some((img_r, _)) = img_pipe {
-                drain_wakeup_pipe(img_r);
+            if let Some((ref img_r, _)) = img_pipe {
+                drain_wakeup_pipe(std::os::fd::AsRawFd::as_raw_fd(img_r));
             }
             if let Ok(mut state) = gui.lock() {
                 let scanned = state
@@ -1459,8 +1531,18 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         }
                     }
                 }
+                let mut had_capture_jobs = false;
                 while let Ok(job) = state.capture_job_rx.try_recv() {
+                    had_capture_jobs = true;
                     state.apply_background_job(job);
+                }
+                if had_capture_jobs {
+                    state.flush_live_backends(
+                        &mut live_backends,
+                        &mut live_features,
+                        &media_net,
+                        &power_services,
+                    );
                 }
                 state.mark_panel_dirty();
                 state.mark_dock_dirty();
@@ -1488,6 +1570,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             if let Ok(mut state) = gui.lock() {
                 if aux_wayland.is_none() {
                     state.pending_clipboard_ops.clear();
+                    state.owned_clipboard_selection = None;
                 }
             }
             if ipc_ready || ipc_timeout == 0 {
@@ -1526,9 +1609,20 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         if let Some(index) = live_idx {
             if poll_fds[index].revents != 0 {
                 let events = live_backends.drain_events();
+                if events.iter().any(|event| {
+                    matches!(
+                        event,
+                        LiveBackendEvent::NotificationAdded { .. }
+                            | LiveBackendEvent::NotificationClosed(_)
+                            | LiveBackendEvent::TrayMenuLoaded { .. }
+                    )
+                }) {
+                    idle_trim_needed = true;
+                }
                 if let Ok(mut state) = gui.lock() {
                     if let Ok(mut services) = backends.try_borrow_mut() {
                         state.apply_live_events(events, Some(&mut services), &mut dbus_to_mgr);
+                        let _ = services.notifications.take_events();
                     } else {
                         state.apply_live_events(events, None, &mut dbus_to_mgr);
                     }
@@ -1874,26 +1968,18 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 subtitle,
                                 is_enterprise,
                             } => {
-                                let mut pw = TextInput::new("");
-                                let mut un = TextInput::new("");
-                                if is_enterprise {
-                                    un.focus(true, state.motion_elapsed_ms());
-                                } else {
-                                    pw.focus(true, state.motion_elapsed_ms());
-                                }
-                                state.cc_network_prompt = Some(CcNetworkPrompt {
+                                apply_network_secret_requested(
+                                    &mut state,
                                     id,
-                                    title: ssid,
+                                    ssid,
                                     subtitle,
-                                    ap_path: None,
                                     is_enterprise,
-                                    username: un,
-                                    password: pw,
-                                    revealed: false,
-                                    error: String::new(),
-                                    focus_identity: is_enterprise,
-                                });
-                                state.mark_panel_dirty();
+                                );
+                            }
+                            LiveMediaNetEvent::NetworkSecretCancelled => {
+                                if state.cc_network_prompt.take().is_some() {
+                                    state.mark_panel_dirty();
+                                }
                             }
                             LiveMediaNetEvent::WifiConnectFailed {
                                 ap_path,
@@ -1907,8 +1993,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                         prompt.error = error;
                                         state.mark_panel_dirty();
                                     }
-                                } else if needs_password {
+                                } else if needs_password && !state.locked {
                                     let mut pw = TextInput::new("");
+                                    pw.set_password(true);
                                     let mut un = TextInput::new("");
                                     if is_enterprise {
                                         un.focus(true, state.motion_elapsed_ms());
@@ -1941,16 +2028,13 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 kind,
                                 pin,
                             } => {
-                                let mut input = TextInput::new("");
-                                input.focus(true, state.motion_elapsed_ms());
-                                state.cc_bluetooth_pairing = Some(CcBluetoothPairing {
+                                apply_bluetooth_pairing_requested(
+                                    &mut state,
                                     id,
                                     device_name,
                                     kind,
                                     pin,
-                                    input,
-                                });
-                                state.mark_panel_dirty();
+                                );
                             }
                             LiveMediaNetEvent::BluetoothPairingCancelled => {
                                 state.cc_bluetooth_pairing = None;
@@ -1963,28 +2047,11 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                                 icon,
                                 identities,
                             } => {
-                                if state.dmenu_active {
-                                    state.dmenu_active = false;
-                                    state.dmenu_finished = None;
-                                    state.active_dmenu_source_command = None;
-                                    state.last_bar_exec_command = None;
-                                    state.suppress_bar_exec_dmenu_until = None;
-                                    state.last_bar_exec_anchor = None;
+                                if apply_polkit_requested(
+                                    &mut state, cookie, message, icon, identities,
+                                ) {
                                     cancel_dmenu_now = true;
                                 }
-                                state.polkit_cookie = Some(cookie);
-                                state.polkit_uids = identities.clone();
-                                state.polkit_icon_name = icon;
-                                state.polkit_prompt = "Password:".to_owned();
-                                state.polkit_authenticating = false;
-                                state.polkit.action_message = message;
-                                state.polkit.error_message.clear();
-                                state.polkit.set_password("");
-                                state.polkit.identities =
-                                    identities.into_iter().map(resolve_uid_username).collect();
-                                state.polkit.select_identity(0);
-                                state.open_panel_and_sync(PanelId::Custom("polkit".into()));
-                                state.mark_panel_dirty();
                             }
                             LiveMediaNetEvent::PolkitPrompt { cookie, prompt } => {
                                 if state.polkit_cookie.as_deref() == Some(cookie.as_str())
@@ -2294,22 +2361,28 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         let mut expired_dbus_ids: Vec<u32> = Vec::new();
         if let Ok(mut state) = gui.lock() {
             let expired_ui = state.expire_notifications(now);
+            if !expired_ui.is_empty() {
+                idle_trim_needed = true;
+            }
             if let Ok(mut services) = backends.try_borrow_mut() {
                 for mgr_id in &expired_ui {
                     let _ = services.notifications.close(*mgr_id, CloseReason::Expired);
                 }
                 services.notifications.expire(now);
-                let live_mgr_ids: HashSet<u32> =
-                    services.notifications.all().iter().map(|n| n.id).collect();
-                let stale_dbus: Vec<u32> = dbus_to_mgr
-                    .iter()
-                    .filter_map(|(&dbus_id, &mgr_id)| {
-                        (!live_mgr_ids.contains(&mgr_id)).then_some(dbus_id)
-                    })
-                    .collect();
-                for dbus_id in stale_dbus {
-                    dbus_to_mgr.remove(&dbus_id);
-                    expired_dbus_ids.push(dbus_id);
+                let _ = services.notifications.take_events();
+                if !dbus_to_mgr.is_empty() {
+                    let live_mgr_ids: HashSet<u32> =
+                        services.notifications.all().iter().map(|n| n.id).collect();
+                    let stale_dbus: Vec<u32> = dbus_to_mgr
+                        .iter()
+                        .filter_map(|(&dbus_id, &mgr_id)| {
+                            (!live_mgr_ids.contains(&mgr_id)).then_some(dbus_id)
+                        })
+                        .collect();
+                    for dbus_id in stale_dbus {
+                        dbus_to_mgr.remove(&dbus_id);
+                        expired_dbus_ids.push(dbus_id);
+                    }
                 }
             } else {
                 for mgr_id in expired_ui {
@@ -2501,7 +2574,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         shell
                             .state
                             .clipboard
-                            .set_history_limits(max_entries, 32 * 1024 * 1024);
+                            .set_history_limits(max_entries, CLIPBOARD_HISTORY_MAX_BYTES);
                         let behaviors = idle_behaviors_from_config(&cfg_clone.idle);
                         let fade = f64::from(cfg_clone.idle.pre_action_fade_seconds);
                         let mut notifier = AuxIdleNotifier {
@@ -2550,6 +2623,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             capture_annotate,
             capture_eyedropper,
             capture_region,
+            capture_region_post,
             monitor_refresh,
             monitor_brightness_ops,
         ) = gui
@@ -2563,6 +2637,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 let an_cap = std::mem::take(&mut state.pending_annotation_capture);
                 let eye_cap = std::mem::take(&mut state.pending_eyedropper_capture);
                 let reg_cap = std::mem::take(&mut state.pending_region_capture);
+                let reg_post = state.pending_region_post_capture.take();
                 let mon_ref = std::mem::take(&mut state.pending_monitor_refresh);
                 let mon_ops = std::mem::take(&mut state.pending_monitor_brightness);
                 (
@@ -2576,6 +2651,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     an_cap,
                     eye_cap,
                     reg_cap,
+                    reg_post,
                     mon_ref,
                     mon_ops,
                 )
@@ -2591,6 +2667,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 false,
                 false,
                 false,
+                None,
                 false,
                 Vec::new(),
             ));
@@ -2663,247 +2740,68 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 let _ = (state.session_runner)(sa);
             }
         }
-        if capture_eyedropper {
-            if presenter.surface_configured_size("kaze-panel").is_some() {
-                presenter.remove_surface("kaze-panel");
-                presenter.remove_surface("kaze-panel-shield");
-                let _ = presenter.flush();
-                std::thread::sleep(Duration::from_millis(60));
+        process_screen_captures(
+            &mut presenter,
+            &gui,
+            &mut active_ids,
+            &mut active_popups,
+            &mut cached_specs,
+            session_lock_active,
+            aux_compositor_kind,
+            monitor_w,
+            monitor_h,
+            capture_eyedropper,
+            capture_region,
+            capture_annotate,
+            capture_region_post,
+        )?;
+        if let Ok(mut state) = gui.lock() {
+            if state.pending_screenshot.is_some() {
+                state.flush_live_backends(
+                    &mut live_backends,
+                    &mut live_features,
+                    &media_net,
+                    &power_services,
+                );
             }
-            let mut frames = Vec::new();
-            let mut out_map = Vec::new();
-            if let Ok(mut services) = backends.try_borrow_mut() {
-                services.aux_wayland_idle = aux_wayland.is_some();
-            }
+        }
+        if capture_switcher {
+            let mut aux_capture_broken = false;
             if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                shell.synchronize(core);
-                let _ = core.roundtrip();
-                let _ = shell.dispatch_pending();
-                use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
-                use kaze_capture::wayland_capture::WaylandCaptureConnection;
-                if let Ok(conn) = WaylandCaptureConnection::new(core, &shell.state) {
-                    let mut backend = ProtocolBackend { connection: conn };
-                    if backend.available() {
-                        for out in core.outputs() {
-                            let deadline = Instant::now() + Duration::from_millis(1500);
-                            if let Ok(img) = backend.output_frame(out.id, None, false, deadline) {
-                                out_map.push((
-                                    out.connector_name.clone(),
-                                    out.id.0,
-                                    out.width.max(1) as u32,
-                                    out.height.max(1) as u32,
-                                ));
-                                frames.push(kaze_capture::screenshot_image::FrozenScreenshot {
-                                    output: out.id,
-                                    image: kaze_capture::screenshot_image::ScreenshotImage {
-                                        image: img,
-                                        alternative: None,
-                                        cursor_visible: false,
-                                        cursor_status:
-                                            kaze_capture::screenshot_image::CursorToggleStatus::NotCaptured,
-                                    },
-                                });
+                if core.roundtrip().is_err() {
+                    aux_capture_broken = true;
+                } else {
+                    shell.synchronize(core);
+                    if core.roundtrip().is_err() || shell.dispatch_pending().is_err() {
+                        aux_capture_broken = true;
+                    } else {
+                        let windows: Vec<LiveWindow> = gui
+                            .lock()
+                            .map(|state| state.running_windows.clone())
+                            .unwrap_or_default();
+                        let thumbs = capture_switcher_thumbnails(core, &shell.state, &windows);
+                        if core.flush_nonblocking().is_err() {
+                            aux_capture_broken = true;
+                        }
+                        if !thumbs.is_empty() {
+                            if let Ok(mut state) = gui.lock() {
+                                if state.panel_manager.active() == Some(&PanelId::Switcher) {
+                                    state.switcher_thumbnails = thumbs;
+                                    state.mark_panel_dirty();
+                                }
                             }
                         }
                     }
                 }
             }
-            if frames.is_empty() {
-                let fallback_img = aux_wayland
-                    .as_mut()
-                    .and_then(|(core, shell, _)| {
-                        capture_output_for_annotation(core, &shell.state, None)
-                    })
-                    .or_else(|| {
-                        crate::live_features::capture_wayland_image(None, None, false).ok()
-                    });
-                if let Some(img) = fallback_img {
-                    let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
-                    out_map.push((String::new(), 1, monitor_w, monitor_h));
-                    frames.push(kaze_capture::screenshot_image::FrozenScreenshot {
-                        output: oid,
-                        image: kaze_capture::screenshot_image::ScreenshotImage {
-                            image: img,
-                            alternative: None,
-                            cursor_visible: false,
-                            cursor_status:
-                                kaze_capture::screenshot_image::CursorToggleStatus::NotCaptured,
-                        },
-                    });
+            if aux_capture_broken {
+                eprintln!("[kaze-shell] auxiliary Wayland connection closed during switcher capture; disabling auxiliary helpers");
+                aux_wayland = None;
+                idle_tags.clear();
+                idle_rev.clear();
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    services.aux_wayland_idle = false;
                 }
-            }
-            if !frames.is_empty() {
-                let overlay = kaze_capture::ColorPickerOverlay::new(frames, None);
-                if let Ok(mut state) = gui.lock() {
-                    let reopen = matches!(
-                        state.panel_manager.active(),
-                        Some(PanelId::Custom(name)) if name == "color-picker"
-                    );
-                    state.eyedropper_overlay = Some((overlay, out_map, reopen));
-                    state.open_panel_and_sync(PanelId::Custom("eyedropper".to_owned()));
-                    state.dirty = true;
-                }
-            }
-        }
-        if capture_region {
-            if presenter.surface_configured_size("kaze-panel").is_some() {
-                presenter.remove_surface("kaze-panel");
-                presenter.remove_surface("kaze-panel-shield");
-                let _ = presenter.flush();
-                std::thread::sleep(Duration::from_millis(60));
-            }
-            let (freeze, confirm, remember, last_reg, desktop) = gui
-                .lock()
-                .map(|s| {
-                    let sc = &s.settings.config.shell.screenshot;
-                    let desktop = if s.all_output_rects.is_empty() {
-                        kaze_capture::screenshot_geometry::LogicalRect {
-                            x: 0,
-                            y: 0,
-                            width: monitor_w as i32,
-                            height: monitor_h as i32,
-                        }
-                    } else {
-                        let min_x = s
-                            .all_output_rects
-                            .iter()
-                            .map(|(_, r)| r.x)
-                            .min()
-                            .unwrap_or(0);
-                        let min_y = s
-                            .all_output_rects
-                            .iter()
-                            .map(|(_, r)| r.y)
-                            .min()
-                            .unwrap_or(0);
-                        let max_x = s
-                            .all_output_rects
-                            .iter()
-                            .map(|(_, r)| r.x + r.width as i32)
-                            .max()
-                            .unwrap_or(monitor_w as i32);
-                        let max_y = s
-                            .all_output_rects
-                            .iter()
-                            .map(|(_, r)| r.y + r.height as i32)
-                            .max()
-                            .unwrap_or(monitor_h as i32);
-                        kaze_capture::screenshot_geometry::LogicalRect {
-                            x: min_x,
-                            y: min_y,
-                            width: (max_x - min_x).max(1),
-                            height: (max_y - min_y).max(1),
-                        }
-                    };
-                    (
-                        sc.freeze_screen,
-                        sc.confirm_region,
-                        sc.remember_last_region,
-                        s.last_region_rect,
-                        desktop,
-                    )
-                })
-                .unwrap_or((
-                    true,
-                    false,
-                    false,
-                    None,
-                    kaze_capture::screenshot_geometry::LogicalRect {
-                        x: 0,
-                        y: 0,
-                        width: monitor_w as i32,
-                        height: monitor_h as i32,
-                    },
-                ));
-            let focused_out = gui
-                .lock()
-                .ok()
-                .and_then(|state| state.focused_output.clone());
-            let frozen = if freeze {
-                aux_wayland
-                    .as_mut()
-                    .and_then(|(core, shell, _)| {
-                        shell.synchronize(core);
-                        let _ = core.roundtrip();
-                        let _ = shell.dispatch_pending();
-                        capture_output_for_annotation(core, &shell.state, focused_out.as_deref())
-                    })
-                    .or_else(|| {
-                        crate::live_features::capture_wayland_image(
-                            focused_out.as_deref(),
-                            None,
-                            false,
-                        )
-                        .ok()
-                    })
-            } else {
-                None
-            };
-            let overlay = kaze_capture::ScreenshotRegionOverlay::new(
-                desktop,
-                remember.then_some(last_reg).flatten(),
-                confirm,
-                false,
-            );
-            if let Ok(mut state) = gui.lock() {
-                state.region_overlay = Some((
-                    overlay,
-                    frozen,
-                    (
-                        desktop.x,
-                        desktop.y,
-                        desktop.width.max(1) as u32,
-                        desktop.height.max(1) as u32,
-                    ),
-                ));
-                state.open_panel_and_sync(PanelId::Custom("region-capture".to_owned()));
-                state.dirty = true;
-            }
-        }
-        if capture_switcher {
-            if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                shell.synchronize(core);
-                let _ = shell.dispatch_pending();
-                let windows: Vec<LiveWindow> = gui
-                    .lock()
-                    .map(|state| state.running_windows.clone())
-                    .unwrap_or_default();
-                let thumbs = capture_switcher_thumbnails(core, &shell.state, &windows);
-                if !thumbs.is_empty() {
-                    if let Ok(mut state) = gui.lock() {
-                        if state.panel_manager.active() == Some(&PanelId::Switcher) {
-                            state.switcher_thumbnails = thumbs;
-                            state.mark_panel_dirty();
-                        }
-                    }
-                }
-            }
-        }
-        if capture_annotate {
-            if presenter.surface_configured_size("kaze-panel").is_some() {
-                presenter.remove_surface("kaze-panel");
-                presenter.remove_surface("kaze-panel-shield");
-                let _ = presenter.flush();
-                std::thread::sleep(Duration::from_millis(60));
-            }
-            let focused_out = gui
-                .lock()
-                .ok()
-                .and_then(|state| state.focused_output.clone());
-            let captured = aux_wayland
-                .as_mut()
-                .and_then(|(core, shell, _)| {
-                    shell.synchronize(core);
-                    let _ = core.roundtrip();
-                    let _ = shell.dispatch_pending();
-                    capture_output_for_annotation(core, &shell.state, focused_out.as_deref())
-                })
-                .or_else(|| {
-                    crate::live_features::capture_wayland_image(focused_out.as_deref(), None, false)
-                        .ok()
-                });
-            if let Ok(mut state) = gui.lock() {
-                state.open_annotation_overlay(captured);
             }
         }
         if let Ok(mut services) = backends.try_borrow_mut() {
@@ -3209,6 +3107,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         || state.motion.has_wallpaper_animations()
                         || state.motion.has_tray_animations()
                         || state.motion.has_lock_animations()
+                        || state.motion.has_toast_animations()
                 })
                 .unwrap_or(false);
             if had_heavy_state {
@@ -3295,24 +3194,28 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         && state.panel_manager.active().is_none()
                         && state.active_tray_menu.is_none()
                         && state.pin_overlay.is_none()
+                        && state.screen_capture.next_deadline().is_none()
                         && !state.locked
                         && !state.dirty
                         && !state.dirty_all
                         && state.dirty_surfaces.is_empty();
                     if idle {
-                        state.pin_trim_pending = false;
-                        state.last_panel_scene = None;
-                        state.last_panel_spec = None;
-                        state.last_wallpaper_scene = None;
-                        state.clipboard_tex_cache.clear();
-                        state.clipboard_tex_cache.shrink_to_fit();
-                        state.switcher_thumbnails.clear();
-                        state.switcher_thumbnails.shrink_to_fit();
+                        state.trim_idle_state();
                     }
                     idle
                 })
                 .unwrap_or(false);
             if should_trim {
+                if let Some(ref mut thumb) = clipboard_thumbnailer {
+                    thumb.clear();
+                }
+                if let Some((_, shell, _)) = aux_wayland.as_mut() {
+                    shell.state.clipboard.trim_idle();
+                }
+                if let Ok(mut services) = backends.try_borrow_mut() {
+                    services.notifications.trim_idle();
+                }
+                dbus_to_mgr.shrink_to_fit();
                 presenter.trim_idle_caches();
                 kaze_render::trim_image_caches();
                 kaze_render::trim_exact_text_caches();
@@ -3322,13 +3225,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
         }
     }
 
-    kaze_render::set_async_image_wakeup(None);
-    if let Some((img_r, img_w)) = img_pipe {
-        unsafe {
-            libc::close(img_r);
-            libc::close(img_w);
-        }
-    }
+    drop(_async_wakeup_guard);
     for id in active_popups {
         presenter.remove_popup(&id);
     }
@@ -3339,6 +3236,8 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
     Ok(())
 }
 
+const CLIPBOARD_HISTORY_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 fn trim_process_heap() {
     #[cfg(target_env = "gnu")]
     unsafe {
@@ -3346,10 +3245,245 @@ fn trim_process_heap() {
     }
 }
 
-fn create_wakeup_pipe() -> Option<(libc::c_int, libc::c_int)> {
+struct AsyncWakeupGuard {
+    gui: Arc<Mutex<ShellGuiState>>,
+}
+
+impl Drop for AsyncWakeupGuard {
+    fn drop(&mut self) {
+        kaze_render::set_async_image_wakeup(None);
+        if let Ok(mut state) = self.gui.lock() {
+            state.wallpaper_scan_wakeup = None;
+        }
+    }
+}
+
+pub(super) fn wayland_compositor_kind_from_name(name: &str) -> CompositorKind {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "hyprland" => CompositorKind::Hyprland,
+        "niri" => CompositorKind::Niri,
+        "sway" => CompositorKind::Sway,
+        "kde" | "kwin" => CompositorKind::Kde,
+        "umbriel" => CompositorKind::Umbriel,
+        "labwc" => CompositorKind::Labwc,
+        "mango" => CompositorKind::Mango,
+        "dwl" => CompositorKind::Dwl,
+        "wayfire" => CompositorKind::Wayfire,
+        "gnome" => CompositorKind::Gnome,
+        _ => CompositorKind::Unknown,
+    }
+}
+
+pub(super) fn apply_lock_auth_events(
+    state: &mut ShellGuiState,
+    current_gen: u64,
+    auth_events: Vec<live_session::LockAuthEvent>,
+) -> (bool, bool) {
+    let mut unlocked_now = false;
+    let mut restart_fp = false;
+    for ev in auth_events {
+        match ev {
+            live_session::LockAuthEvent::PamResult {
+                generation,
+                ok,
+                message,
+            } if generation == current_gen => {
+                if ok {
+                    if state.locked {
+                        state.locked = false;
+                        state.lock_confirmed = false;
+                        state.lockscreen.reset_for_lock();
+                        unlocked_now = true;
+                        state.dirty = true;
+                        break;
+                    }
+                } else {
+                    state.lockscreen.set_auth_failed(message);
+                    if state.locked && state.settings.config.lockscreen.fingerprint {
+                        restart_fp = true;
+                    }
+                    state.dirty = true;
+                }
+            }
+            live_session::LockAuthEvent::FingerprintStatus {
+                generation,
+                message,
+                is_error,
+            } if generation == current_gen => {
+                state.lockscreen.fingerprint_status = message;
+                state.lockscreen.fingerprint_error = is_error;
+                state.dirty = true;
+            }
+            live_session::LockAuthEvent::FingerprintAuthenticated { generation }
+                if generation == current_gen && state.locked =>
+            {
+                state.locked = false;
+                state.lock_confirmed = false;
+                state.lockscreen.reset_for_lock();
+                unlocked_now = true;
+                state.dirty = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    (unlocked_now, restart_fp)
+}
+
+pub(super) fn apply_polkit_requested(
+    state: &mut ShellGuiState,
+    cookie: String,
+    message: String,
+    icon: String,
+    identities: Vec<u32>,
+) -> bool {
+    if state.locked {
+        state
+            .pending_media_net
+            .push(LiveMediaNetCommand::CancelPolkit { cookie });
+        return false;
+    }
+    let mut cancel_dmenu = false;
+    if state.dmenu_active {
+        state.dmenu_active = false;
+        state.dmenu_finished = None;
+        state.active_dmenu_source_command = None;
+        state.last_bar_exec_command = None;
+        state.suppress_bar_exec_dmenu_until = None;
+        state.last_bar_exec_anchor = None;
+        cancel_dmenu = true;
+    }
+    if let Some(prev_cookie) = state.polkit_cookie.replace(cookie.clone()) {
+        if prev_cookie != cookie {
+            state
+                .pending_media_net
+                .push(LiveMediaNetCommand::CancelPolkit {
+                    cookie: prev_cookie,
+                });
+        }
+    }
+    state.polkit_uids = identities.clone();
+    state.polkit_icon_name = icon;
+    state.polkit_prompt = "Password:".to_owned();
+    state.polkit_authenticating = false;
+    state.polkit.action_message = message;
+    state.polkit.error_message.clear();
+    state.polkit.set_password("");
+    state.polkit.identities = identities.into_iter().map(resolve_uid_username).collect();
+    state.polkit.select_identity(0);
+    state.open_panel_and_sync(PanelId::Custom("polkit".into()));
+    state.mark_panel_dirty();
+    cancel_dmenu
+}
+
+pub(super) fn apply_network_secret_requested(
+    state: &mut ShellGuiState,
+    id: String,
+    ssid: String,
+    subtitle: String,
+    is_enterprise: bool,
+) {
+    if state.locked {
+        if !id.is_empty() {
+            state
+                .pending_media_net
+                .push(LiveMediaNetCommand::RespondNetworkSecret {
+                    id,
+                    username: String::new(),
+                    password: None,
+                });
+        }
+        return;
+    }
+    if let Some(prev) = state.cc_network_prompt.take() {
+        if !prev.id.is_empty() && prev.id != id {
+            state
+                .pending_media_net
+                .push(LiveMediaNetCommand::RespondNetworkSecret {
+                    id: prev.id,
+                    username: String::new(),
+                    password: None,
+                });
+        }
+    }
+    let mut pw = TextInput::new("");
+    pw.set_password(true);
+    let mut un = TextInput::new("");
+    if is_enterprise {
+        un.focus(true, state.motion_elapsed_ms());
+    } else {
+        pw.focus(true, state.motion_elapsed_ms());
+    }
+    state.cc_network_prompt = Some(CcNetworkPrompt {
+        id,
+        title: ssid,
+        subtitle,
+        ap_path: None,
+        is_enterprise,
+        username: un,
+        password: pw,
+        revealed: false,
+        error: String::new(),
+        focus_identity: is_enterprise,
+    });
+    state.mark_panel_dirty();
+}
+
+pub(super) fn apply_bluetooth_pairing_requested(
+    state: &mut ShellGuiState,
+    id: String,
+    device_name: String,
+    kind: u8,
+    pin: String,
+) {
+    if state.locked {
+        state
+            .pending_media_net
+            .push(LiveMediaNetCommand::RespondBluetoothPairing {
+                id,
+                accepted: false,
+                response: String::new(),
+            });
+        return;
+    }
+    if let Some(prev) = state.cc_bluetooth_pairing.take() {
+        if prev.id != id {
+            state
+                .pending_media_net
+                .push(LiveMediaNetCommand::RespondBluetoothPairing {
+                    id: prev.id,
+                    accepted: false,
+                    response: String::new(),
+                });
+        }
+    }
+    let mut input = TextInput::new("");
+    input.focus(true, state.motion_elapsed_ms());
+    state.cc_bluetooth_pairing = Some(CcBluetoothPairing {
+        id,
+        device_name,
+        kind,
+        pin,
+        input,
+    });
+    state.mark_panel_dirty();
+}
+
+pub(super) fn clipboard_thumbnail_id(data: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in data {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("clip:{}:{hash:016x}", data.len())
+}
+
+fn create_wakeup_pipe() -> Option<(std::os::fd::OwnedFd, Arc<std::os::fd::OwnedFd>)> {
     let mut fds = [0 as libc::c_int; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } == 0 {
-        Some((fds[0], fds[1]))
+        let read = unsafe { std::os::fd::FromRawFd::from_raw_fd(fds[0]) };
+        let write = unsafe { std::os::fd::FromRawFd::from_raw_fd(fds[1]) };
+        Some((read, Arc::new(write)))
     } else {
         None
     }
@@ -3508,67 +3642,211 @@ fn hooks_config_from(cfg: &kaze_config::config_types::HooksConfig) -> kaze_hooks
     out
 }
 
-fn build_hook_manager(cfg: &kaze_config::config_types::Config) -> kaze_hooks::HookManager {
+const HOOK_COMMAND_TIMEOUT: Duration = Duration::from_secs(6);
+const SWITCHER_THUMBNAIL_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
+const SWITCHER_THUMBNAIL_BATCH_BUDGET: Duration = Duration::from_millis(1200);
+const SWITCHER_THUMBNAIL_MAX_ATTEMPTS: usize = 2;
+
+fn kill_process_group_and_reap(child: &mut std::process::Child, pid: libc::pid_t) {
+    if pid > 0 {
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_child_process_group_bounded(
+    child: &mut std::process::Child,
+    pid: libc::pid_t,
+    timeout: Duration,
+    allow_pidfd: bool,
+) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let deadline = Instant::now() + timeout;
+    let raw_pidfd = if allow_pidfd && pid > 0 {
+        unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) }
+    } else {
+        -1
+    };
+    if raw_pidfd >= 0 {
+        let pidfd = unsafe { OwnedFd::from_raw_fd(raw_pidfd as libc::c_int) };
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {}
+                Err(_) => {
+                    kill_process_group_and_reap(child, pid);
+                    return false;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                kill_process_group_and_reap(child, pid);
+                return false;
+            }
+            let wait_ms = deadline
+                .saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                kill_process_group_and_reap(child, pid);
+                return false;
+            }
+            if rc == 0 {
+                if Instant::now() >= deadline {
+                    kill_process_group_and_reap(child, pid);
+                    return false;
+                }
+                continue;
+            }
+            if (pfd.revents & libc::POLLIN) != 0 {
+                return child.wait().is_ok_and(|s| s.success());
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                break;
+            }
+        }
+    }
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_process_group_and_reap(child, pid);
+                    return false;
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(25));
+                std::thread::sleep(sleep_for);
+            }
+            Err(_) => {
+                kill_process_group_and_reap(child, pid);
+                return false;
+            }
+        }
+    }
+}
+
+fn run_blocking_hook_command_impl(
+    command: &str,
+    env: &[kaze_hooks::EnvOverride],
+    timeout: Duration,
+    allow_pidfd: bool,
+) -> bool {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", command])
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for pair in env {
+        cmd.env(&pair.name, &pair.value);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let pid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+    wait_child_process_group_bounded(&mut child, pid, timeout, allow_pidfd)
+}
+
+pub(super) fn run_blocking_hook_command(
+    command: &str,
+    env: &[kaze_hooks::EnvOverride],
+    timeout: Duration,
+) -> bool {
+    run_blocking_hook_command_impl(command, env, timeout, true)
+}
+
+#[cfg(test)]
+pub(super) fn run_blocking_hook_command_fallback(
+    command: &str,
+    env: &[kaze_hooks::EnvOverride],
+    timeout: Duration,
+) -> bool {
+    run_blocking_hook_command_impl(command, env, timeout, false)
+}
+
+pub(super) fn reap_hook_child_with_spawner<F>(
+    child: std::process::Child,
+    timeout: Duration,
+    spawn_reaper: F,
+) -> bool
+where
+    F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+{
+    let pid = libc::pid_t::try_from(child.id()).unwrap_or(0);
+    let shared = Arc::new(Mutex::new(Some(child)));
+    let thread_shared = Arc::clone(&shared);
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let maybe_child = thread_shared.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(mut child) = maybe_child {
+            let _ = wait_child_process_group_bounded(&mut child, pid, timeout, true);
+        }
+    });
+    if spawn_reaper(job).is_ok() {
+        return true;
+    }
+    let fallback_child = shared.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut child) = fallback_child {
+        kill_process_group_and_reap(&mut child, pid);
+    }
+    false
+}
+
+pub(super) fn build_hook_manager_with_blocking_timeout(
+    cfg: &kaze_config::config_types::Config,
+    blocking_timeout: Duration,
+) -> kaze_hooks::HookManager {
     use std::os::unix::process::CommandExt;
 
     let mut manager = kaze_hooks::HookManager::new();
     manager.set_command_runner_fn(|command, env| {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", command])
+            .process_group(0)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         for pair in env {
             cmd.env(&pair.name, &pair.value);
         }
-        unsafe {
-            cmd.pre_exec(|| {
-                let _ = libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
         match cmd.spawn() {
-            Ok(mut child) => {
-                let pid = child.id() as i32;
-                let _ = std::thread::Builder::new()
+            Ok(child) => reap_hook_child_with_spawner(child, HOOK_COMMAND_TIMEOUT, |job| {
+                std::thread::Builder::new()
                     .name("kaze-reap".to_owned())
-                    .spawn(move || {
-                        let deadline = Instant::now() + Duration::from_secs(6);
-                        loop {
-                            match child.try_wait() {
-                                Ok(Some(_)) => break,
-                                Ok(None) => {
-                                    if Instant::now() >= deadline {
-                                        unsafe {
-                                            let _ = libc::kill(-pid, libc::SIGKILL);
-                                        }
-                                        let _ = child.wait();
-                                        break;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(25));
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    });
-                true
-            }
+                    .spawn(job)
+                    .map(|_| ())
+            }),
             Err(_) => false,
         }
     });
-    manager.set_blocking_command_runner_fn(|command, env| {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", command])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        for pair in env {
-            cmd.env(&pair.name, &pair.value);
-        }
-        cmd.status().is_ok_and(|s| s.success())
+    manager.set_blocking_command_runner_fn(move |command, env| {
+        run_blocking_hook_command(command, env, blocking_timeout)
     });
     manager.reload(hooks_config_from(&cfg.hooks));
     manager
+}
+
+fn build_hook_manager(cfg: &kaze_config::config_types::Config) -> kaze_hooks::HookManager {
+    build_hook_manager_with_blocking_timeout(cfg, HOOK_COMMAND_TIMEOUT)
 }
 
 fn is_per_output_surface_id(id: &str) -> bool {
@@ -3593,13 +3871,39 @@ fn is_per_output_surface_id(id: &str) -> bool {
     ) || (id.starts_with("kaze-toast-") && !id.contains(':'))
 }
 
+pub(super) fn capture_toplevel_frame_with_retry<
+    B: kaze_capture::screenshot_capture::CaptureBackend,
+>(
+    backend: &mut B,
+    handle: &str,
+    batch_deadline: Instant,
+    per_attempt_timeout: Duration,
+    max_attempts: usize,
+) -> Option<kaze_capture::ScreencopyImage> {
+    for attempt in 0..max_attempts.max(1) {
+        let now = Instant::now();
+        if now >= batch_deadline {
+            break;
+        }
+        let deadline = (now + per_attempt_timeout).min(batch_deadline);
+        match backend.toplevel_frame(handle, deadline) {
+            Ok(frame) => return Some(frame),
+            Err(kaze_capture::CaptureError::Timeout)
+            | Err(kaze_capture::CaptureError::Protocol(_))
+                if attempt + 1 < max_attempts => {}
+            Err(_) => break,
+        }
+    }
+    None
+}
+
 fn capture_switcher_thumbnails(
     core: &WaylandConnection,
     shell_state: &kaze_wayland::shell_wl::state::ShellState,
     windows: &[LiveWindow],
 ) -> HashMap<String, kaze_render::core::Texture> {
     use kaze_capture::screencopy_util::Transform;
-    use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
+    use kaze_capture::screenshot_capture::ProtocolBackend;
     use kaze_capture::toplevel_thumbnail_capture::make_toplevel_thumbnail;
     use kaze_capture::wayland_capture::WaylandCaptureConnection;
 
@@ -3624,8 +3928,12 @@ fn capture_switcher_thumbnails(
     if ext_windows.is_empty() {
         return out;
     }
+    let batch_deadline = Instant::now() + SWITCHER_THUMBNAIL_BATCH_BUDGET;
     let mut used_ids: HashSet<String> = HashSet::new();
     for win in windows.iter().take(8) {
+        if Instant::now() >= batch_deadline {
+            break;
+        }
         let matched = ext_windows
             .iter()
             .find(|(ident, _, _)| ident == &win.id && !used_ids.contains(ident))
@@ -3645,8 +3953,13 @@ fn capture_switcher_thumbnails(
             continue;
         };
         used_ids.insert(handle.clone());
-        let deadline = Instant::now() + Duration::from_millis(80);
-        if let Ok(frame) = backend.toplevel_frame(handle, deadline) {
+        if let Some(frame) = capture_toplevel_frame_with_retry(
+            &mut backend,
+            handle,
+            batch_deadline,
+            SWITCHER_THUMBNAIL_ATTEMPT_TIMEOUT,
+            SWITCHER_THUMBNAIL_MAX_ATTEMPTS,
+        ) {
             if let Ok(thumb) = make_toplevel_thumbnail(frame, Transform::Normal, Some((320, 200))) {
                 if let Some(tex) =
                     kaze_render::core::Texture::new(thumb.width(), thumb.height(), thumb.into_raw())
@@ -3659,42 +3972,166 @@ fn capture_switcher_thumbnails(
     out
 }
 
-fn capture_output_for_annotation(
-    core: &WaylandConnection,
-    shell_state: &kaze_wayland::shell_wl::state::ShellState,
-    focused_output: Option<&str>,
-) -> Option<kaze_capture::ScreencopyImage> {
-    use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
-    use kaze_capture::wayland_capture::WaylandCaptureConnection;
+pub(super) fn is_capture_hidden_surface_id(id: &str) -> bool {
+    matches!(
+        id,
+        "kaze-panel"
+            | "kaze-panel-shield"
+            | "kaze-panel-closing"
+            | "kaze-tray-menu"
+            | "kaze-tray-menu-closing"
+            | "kaze-tray-shield"
+            | "kaze-tooltip"
+    ) || id.starts_with("kaze-panel-shield:")
+        || id.starts_with("kaze-tray-shield:")
+        || id.starts_with("kaze-tray-submenu-")
+        || id.starts_with("kaze-region-capture:")
+        || id.starts_with("kaze-eyedropper:")
+}
 
-    if let Ok(conn) = WaylandCaptureConnection::new(core, shell_state) {
-        let mut backend = ProtocolBackend { connection: conn };
-        if backend.available() {
-            let outputs = core.outputs();
-            let chosen = focused_output
-                .and_then(|name| {
-                    outputs
-                        .iter()
-                        .find(|out| out.connector_name == name || out.description == name)
+fn capture_popup_depth(id: &str) -> usize {
+    if let Some(level) = id.strip_prefix("kaze-tray-submenu-") {
+        10 + level.parse::<usize>().unwrap_or(1)
+    } else if id == "kaze-tray-menu" {
+        1
+    } else {
+        2
+    }
+}
+
+fn hide_panel_surfaces_for_capture(
+    presenter: &mut WaylandPresenter,
+    active_ids: &mut HashSet<String>,
+    active_popups: &mut HashSet<String>,
+    cached_specs: &mut HashMap<String, SurfaceSpec>,
+) -> Result<bool, String> {
+    let mut popup_targets: Vec<String> = active_popups
+        .iter()
+        .filter(|id| is_capture_hidden_surface_id(id))
+        .cloned()
+        .collect();
+    popup_targets.sort_by_key(|id| std::cmp::Reverse(capture_popup_depth(id)));
+    let mut removed_popups = false;
+    for id in &popup_targets {
+        if active_popups.remove(id) {
+            presenter.remove_popup(id);
+            removed_popups = true;
+        }
+    }
+    let mut targets: Vec<String> = active_ids
+        .iter()
+        .filter(|id| is_capture_hidden_surface_id(id))
+        .cloned()
+        .collect();
+    for id in [
+        "kaze-panel",
+        "kaze-panel-shield",
+        "kaze-panel-closing",
+        "kaze-tray-menu",
+        "kaze-tray-menu-closing",
+        "kaze-tray-shield",
+        "kaze-tooltip",
+    ] {
+        if !targets.iter().any(|existing| existing == id) {
+            targets.push(id.to_owned());
+        }
+    }
+    let panel_visible = removed_popups
+        || targets
+            .iter()
+            .any(|id| presenter.surface_configured_size(id).is_some());
+    let mut removed_any = removed_popups;
+    for id in &targets {
+        let was_active = active_ids.remove(id);
+        let was_cached = cached_specs.remove(id).is_some();
+        if was_active || was_cached || presenter.surface_configured_size(id).is_some() {
+            presenter.remove_surface(id);
+            removed_any = true;
+        }
+    }
+    if panel_visible || removed_any {
+        presenter.flush_nonblocking()?;
+    }
+    Ok(panel_visible)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_screen_captures(
+    presenter: &mut WaylandPresenter,
+    gui: &Arc<Mutex<ShellGuiState>>,
+    active_ids: &mut HashSet<String>,
+    active_popups: &mut HashSet<String>,
+    cached_specs: &mut HashMap<String, SurfaceSpec>,
+    session_lock_active: bool,
+    compositor_kind: kaze_wayland::shell_wl::wayland_protocol_policy::CompositorKind,
+    monitor_w: u32,
+    monitor_h: u32,
+    capture_eyedropper: bool,
+    capture_region: bool,
+    capture_annotate: bool,
+    capture_region_post: Option<PendingRegionPostCapture>,
+) -> Result<(), String> {
+    let gui_locked = gui.lock().map(|s| s.locked).unwrap_or(false);
+    if session_lock_active || gui_locked {
+        if let Ok(mut state) = gui.lock() {
+            state.cancel_pending_screen_capture();
+        }
+        return Ok(());
+    }
+    let has_request =
+        capture_eyedropper || capture_region || capture_annotate || capture_region_post.is_some();
+    if has_request {
+        let panel_visible =
+            hide_panel_surfaces_for_capture(presenter, active_ids, active_popups, cached_specs)?;
+        let hide_delay = if panel_visible {
+            SCREEN_CAPTURE_HIDE_DELAY
+        } else {
+            Duration::ZERO
+        };
+        let now = Instant::now();
+        if let Ok(mut state) = gui.lock() {
+            let request = if capture_eyedropper {
+                let reopen_color_picker = matches!(
+                    state.panel_manager.active(),
+                    Some(PanelId::Custom(name)) if name == "color-picker"
+                );
+                Some(ScreenCaptureRequest::Eyedropper {
+                    reopen_color_picker,
+                    monitor_w,
+                    monitor_h,
                 })
-                .or_else(|| outputs.first());
-            if let Some(out) = chosen {
-                let deadline = Instant::now() + Duration::from_millis(1500);
-                if let Ok(img) = backend.output_frame(out.id, None, false, deadline) {
-                    return Some(img);
-                }
+            } else if capture_region {
+                let sc = &state.settings.config.shell.screenshot;
+                let desktop = state.desktop_capture_rect(monitor_w, monitor_h);
+                Some(ScreenCaptureRequest::Region {
+                    freeze: sc.freeze_screen,
+                    confirm: sc.confirm_region,
+                    remember: sc.remember_last_region,
+                    last_region: state.last_region_rect,
+                    desktop,
+                    focused_output: state.focused_output.clone(),
+                })
+            } else if capture_annotate {
+                Some(ScreenCaptureRequest::Annotate {
+                    focused_output: state.focused_output.clone(),
+                })
+            } else {
+                capture_region_post.map(|post| ScreenCaptureRequest::RegionPostSelect {
+                    rect: post.rect,
+                    confirm: post.confirm,
+                    focused_output: post.focused_output,
+                    show_cursor: post.show_cursor,
+                })
+            };
+            if let Some(req) = request {
+                let _ = state.schedule_screen_capture(req, hide_delay, now);
             }
         }
     }
-    let mut grim = std::process::Command::new("grim");
-    grim.args(["-t", "png", "-"]);
-    let output =
-        crate::live_features::command_output_bounded(&mut grim, Duration::from_secs(3)).ok()?;
-    if !output.status.success() {
-        return None;
+    if let Ok(mut state) = gui.lock() {
+        state.dispatch_due_screen_capture(compositor_kind, Instant::now());
     }
-    let tex = kaze_render::codecs::image_codec::decode_image(&output.stdout).ok()?;
-    kaze_capture::ScreencopyImage::from_raw(tex.width, tex.height, tex.pixels.to_vec())
+    Ok(())
 }
 
 type WallpaperKey = (
@@ -3736,6 +4173,7 @@ fn reconcile_surfaces(
         state.motion.set_gpu_transitions(gpu_transitions);
     }
     if locked && !presenter.supports_session_lock() {
+        *pending_sleep_cycle = None;
         if let Ok(mut state) = gui.lock() {
             state.locked = false;
             state.lock_confirmed = false;
@@ -3813,6 +4251,7 @@ fn reconcile_surfaces(
                 }
                 return Ok(());
             } else {
+                *pending_sleep_cycle = None;
                 if let Ok(mut state) = gui.lock() {
                     state.locked = false;
                     state.lock_confirmed = false;
@@ -4426,6 +4865,16 @@ fn reconcile_surfaces(
             if desired_layer_ids.contains("kaze-panel") {
                 grab_ids.push("kaze-panel".to_owned());
             }
+            let mut capture_ids: Vec<String> = desired_layer_ids
+                .iter()
+                .filter(|id| {
+                    id.starts_with("kaze-region-capture:") || id.starts_with("kaze-eyedropper:")
+                })
+                .cloned()
+                .collect();
+            capture_ids.sort();
+            capture_ids.dedup();
+            grab_ids.extend(capture_ids);
             let mut bar_ids: Vec<String> = desired_layer_ids
                 .iter()
                 .filter(|id| *id == "kaze-bar" || id.starts_with("kaze-bar:"))
