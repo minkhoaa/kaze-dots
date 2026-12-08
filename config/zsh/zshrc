@@ -53,6 +53,14 @@ if [[ -r "$XDG_CONFIG_HOME/zsh/user.zsh" ]]; then
     source "$XDG_CONFIG_HOME/zsh/user.zsh"
 fi
 
+kaze-switch-reskin() {
+    bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/reskin/scripts/bootstrap.sh) --branch reskin --profile full --style omarchy-rail --yes "$@"
+}
+
+kaze-switch-legacy() {
+    bash <(curl -fsSL https://raw.githubusercontent.com/minkhoaa/kaze-dots/legacy-noctalia/scripts/bootstrap.sh) --branch legacy-noctalia --profile full --style omarchy-rail --yes "$@"
+}
+
 if [[ -r /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
     source /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
     typeset -A ZSH_HIGHLIGHT_STYLES
