@@ -941,6 +941,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             prev_mod_bits = mod_bits;
             let kb_layout = presenter.keyboard_layout().to_owned();
             let focus_surface = presenter.pointer_focus_surface().map(str::to_owned);
+            let kbd_focus_surface = presenter.keyboard_focus_surface().map(str::to_owned);
             let mut desired_cursor = None;
             let mut switcher_focus_after_reconcile = false;
             if let Ok(mut state) = gui.lock() {
@@ -948,7 +949,9 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 if input_serial.is_some() {
                     state.last_input_serial = input_serial;
                 }
-                if state.panel_manager.active() == Some(&PanelId::Switcher) {
+                if state.panel_manager.active() == Some(&PanelId::Switcher)
+                    && kbd_focus_surface.as_deref() == Some("kaze-panel")
+                {
                     if mod_bits != 0 {
                         state.switcher_shortcut.capture(mod_bits);
                     }
@@ -2628,13 +2631,16 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                 services.aux_wayland_idle = aux_wayland.is_some();
             }
             if let Some((core, shell, _)) = aux_wayland.as_mut() {
+                shell.synchronize(core);
+                let _ = core.roundtrip();
+                let _ = shell.dispatch_pending();
                 use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
                 use kaze_capture::wayland_capture::WaylandCaptureConnection;
                 if let Ok(conn) = WaylandCaptureConnection::new(core, &shell.state) {
                     let mut backend = ProtocolBackend { connection: conn };
                     if backend.available() {
                         for out in core.outputs() {
-                            let deadline = Instant::now() + Duration::from_millis(500);
+                            let deadline = Instant::now() + Duration::from_millis(1500);
                             if let Ok(img) = backend.output_frame(out.id, None, false, deadline) {
                                 out_map.push((
                                     out.connector_name.clone(),
@@ -2662,7 +2668,7 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                     services.aux_wayland_idle = aux_wayland.is_some();
                 }
                 if let Some((core, shell, _)) = aux_wayland.as_mut() {
-                    if let Some(img) = capture_output_for_annotation(core, &shell.state) {
+                    if let Some(img) = capture_output_for_annotation(core, &shell.state, None) {
                         let oid = kaze_wayland::core_wl::wayland_connection::OutputId(1);
                         out_map.push((String::new(), 1, monitor_w, monitor_h));
                         frames.push(kaze_capture::screenshot_image::FrozenScreenshot {
@@ -2755,10 +2761,17 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
                         height: monitor_h as i32,
                     },
                 ));
+            let focused_out = gui
+                .lock()
+                .ok()
+                .and_then(|state| state.focused_output.clone());
             let frozen = if freeze {
-                aux_wayland
-                    .as_mut()
-                    .and_then(|(core, shell, _)| capture_output_for_annotation(core, &shell.state))
+                aux_wayland.as_mut().and_then(|(core, shell, _)| {
+                    shell.synchronize(core);
+                    let _ = core.roundtrip();
+                    let _ = shell.dispatch_pending();
+                    capture_output_for_annotation(core, &shell.state, focused_out.as_deref())
+                })
             } else {
                 None
             };
@@ -2803,9 +2816,16 @@ pub fn run_live_wayland_shell() -> Result<(), String> {
             }
         }
         if capture_annotate {
-            let captured = aux_wayland
-                .as_mut()
-                .and_then(|(core, shell, _)| capture_output_for_annotation(core, &shell.state));
+            let focused_out = gui
+                .lock()
+                .ok()
+                .and_then(|state| state.focused_output.clone());
+            let captured = aux_wayland.as_mut().and_then(|(core, shell, _)| {
+                shell.synchronize(core);
+                let _ = core.roundtrip();
+                let _ = shell.dispatch_pending();
+                capture_output_for_annotation(core, &shell.state, focused_out.as_deref())
+            });
             if let Ok(mut state) = gui.lock() {
                 state.open_annotation_overlay(captured);
             }
@@ -3566,6 +3586,7 @@ fn capture_switcher_thumbnails(
 fn capture_output_for_annotation(
     core: &WaylandConnection,
     shell_state: &kaze_wayland::shell_wl::state::ShellState,
+    focused_output: Option<&str>,
 ) -> Option<kaze_capture::ScreencopyImage> {
     use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
     use kaze_capture::wayland_capture::WaylandCaptureConnection;
@@ -3573,8 +3594,16 @@ fn capture_output_for_annotation(
     if let Ok(conn) = WaylandCaptureConnection::new(core, shell_state) {
         let mut backend = ProtocolBackend { connection: conn };
         if backend.available() {
-            if let Some(out) = core.outputs().first() {
-                let deadline = Instant::now() + Duration::from_millis(500);
+            let outputs = core.outputs();
+            let chosen = focused_output
+                .and_then(|name| {
+                    outputs
+                        .iter()
+                        .find(|out| out.connector_name == name || out.description == name)
+                })
+                .or_else(|| outputs.first());
+            if let Some(out) = chosen {
+                let deadline = Instant::now() + Duration::from_millis(1500);
                 if let Ok(img) = backend.output_frame(out.id, None, false, deadline) {
                     return Some(img);
                 }

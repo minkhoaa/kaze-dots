@@ -780,6 +780,7 @@ fn left_bar_exec_dmenu_and_theme_hub_anchor_to_clicked_widget() {
     assert!(dmenu_panel.margins.0 > 400);
 
     state.dmenu_active = false;
+    state.last_bar_exec_anchor = Some((anchor.0, anchor.1, Instant::now()));
     assert!(state.handle_action("panel-toggle theme-hub").is_ok());
     let theme_surfaces = state.render_surface_specs(1920, 1080);
     let theme_panel = theme_surfaces

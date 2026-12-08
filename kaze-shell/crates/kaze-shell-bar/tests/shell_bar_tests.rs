@@ -423,6 +423,7 @@ fn hover_pill_z_order_cached_bar_layout_and_vertical_widgets() {
 
     let mut cfg = BarConfig {
         background_opacity: 0.0,
+        hover_highlight: true,
         start_widgets: vec!["clock".into(), "active_window".into()],
         center_widgets: Vec::new(),
         end_widgets: vec!["notifications".into()],
@@ -1050,6 +1051,7 @@ fn parity_bar_cache_hits_with_icon_lookup_and_invalidates_on_hover() {
 
     let cfg = BarConfig {
         background_opacity: 0.0,
+        hover_highlight: true,
         start_widgets: vec!["workspaces".into(), "clock".into()],
         center_widgets: Vec::new(),
         end_widgets: Vec::new(),

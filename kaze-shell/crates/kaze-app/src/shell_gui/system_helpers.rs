@@ -906,28 +906,3 @@ pub(super) fn render_submap_hud_scene(
 }
 
 pub(super) type ImeCursorRect = (i32, i32, i32, i32);
-
-pub(super) fn is_glidable_panel_hit(hit: &HitRegion) -> bool {
-    let id = hit.id.as_str();
-    if id.is_empty()
-        || id.contains("scrollbar")
-        || id.ends_with("-scroll")
-        || id.starts_with("slider:")
-        || id.starts_with("text:")
-        || matches!(
-            id,
-            "search"
-                | "input"
-                | "filter"
-                | "password"
-                | "hex"
-                | "network-identity-input"
-                | "network-password-input"
-                | "bluetooth-pair-input"
-                | "notification-reply-input"
-        )
-    {
-        return false;
-    }
-    !(hit.rect.width > 520.0 && hit.rect.height > 180.0)
-}

@@ -360,13 +360,9 @@ impl ShellGuiState {
             self.mark_panel_dirty();
             return Some(true);
         }
-        let hovered_hit = position.and_then(|position| self.panel_hit(position));
-        let hovered = hovered_hit.map(|hit| hit.id.clone());
-        let glidable = hovered_hit
-            .filter(|hit| is_glidable_panel_hit(hit))
-            .map(|hit| (hit.id.clone(), hit.rect));
-        self.motion
-            .notify_panel_hover(glidable.as_ref().map(|(id, rect)| (id.as_str(), *rect)));
+        let hovered = position
+            .and_then(|position| self.panel_hit(position))
+            .map(|hit| hit.id.clone());
         let changed = self.panel_hover != hovered;
         self.panel_hover = hovered;
         if changed {

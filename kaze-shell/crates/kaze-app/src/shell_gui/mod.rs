@@ -3351,9 +3351,24 @@ impl ShellGuiState {
         self.resolve_needed_icons(backends);
         if let Some(mode) = self.pending_screenshot.take() {
             let cfg_snap = self.settings.config.clone();
-            std::thread::spawn(move || {
-                let _ = LiveFeatures::take_screenshot_with_config(&cfg_snap, &mode);
-            });
+            let tx = self.capture_job_tx.clone();
+            let wakeup = self.wallpaper_scan_wakeup.clone();
+            let _ = std::thread::Builder::new()
+                .name("kaze-screenshot".to_owned())
+                .spawn(move || {
+                    let res =
+                        LiveFeatures::take_screenshot_with_config(&cfg_snap, &mode).map(|path| {
+                            if path.as_os_str().is_empty() {
+                                "Copied screenshot to clipboard.".to_owned()
+                            } else {
+                                path.display().to_string()
+                            }
+                        });
+                    let _ = tx.send(CaptureJobResult::RegionSaved(res));
+                    if let Some(wake) = wakeup {
+                        wake();
+                    }
+                });
         }
     }
 

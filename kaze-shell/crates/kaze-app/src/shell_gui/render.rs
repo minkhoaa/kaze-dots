@@ -3829,16 +3829,6 @@ impl ShellGuiState {
                         self.render_fallback_panel(&active, monitor_w)
                     };
                 self.last_panel_hits = panel.hits;
-                if let Some(ref hover_id) = self.panel_hover {
-                    if let Some(hit) = self
-                        .last_panel_hits
-                        .iter()
-                        .rev()
-                        .find(|h| &h.id == hover_id && is_glidable_panel_hit(h))
-                    {
-                        self.motion.reanchor_panel_hover_rect(hit.rect);
-                    }
-                }
                 let (panel_anchor, panel_margins) = if !is_settings_toplevel {
                     let has_bar_anchor = self.panel_manager.context().anchor_x.is_some()
                         || self.panel_manager.context().anchor_y.is_some();
@@ -3955,25 +3945,6 @@ impl ShellGuiState {
                         .map(|(bx, by, bw, bh)| (bx, by, bw, bh, self.style.radius))
                 };
                 let mut panel_scene = panel.scene;
-                let hover_overlay_excluded = matches!(
-                    &active,
-                    PanelId::Custom(name)
-                        if matches!(
-                            name.as_str(),
-                            "eyedropper" | "region-capture" | "annotate" | "color-picker" | "plugin-layer"
-                        )
-                );
-                if !hover_overlay_excluded {
-                    if let Some((hover_rect, alpha, _press)) = self.motion.panel_hover_overlay() {
-                        paint_panel_hover_overlay(
-                            &mut panel_scene,
-                            &panel_spec,
-                            &self.style,
-                            hover_rect,
-                            alpha,
-                        );
-                    }
-                }
                 if !is_settings_toplevel {
                     self.last_panel_spec = Some(panel_spec.clone());
                     self.last_panel_scene = Some(panel_scene.clone());
@@ -4074,11 +4045,6 @@ impl ShellGuiState {
                     self.tray_menu_hovered,
                     root_scroll,
                 );
-                let root_band = self
-                    .tray_menu_hovered
-                    .and_then(|idx| menu.entry_visual_band(idx));
-                let root_pill = self.motion.sync_tray_hover(0, root_band);
-                menu = menu.with_hover_motion(root_pill);
                 let mut scene = menu.scene(&self.style);
                 let bar_pos = self
                     .settings
@@ -4186,9 +4152,6 @@ impl ShellGuiState {
                         sub_hovered,
                         sub_scroll,
                     );
-                    let sub_band = sub_hovered.and_then(|idx| sub_menu.entry_visual_band(idx));
-                    let sub_pill = self.motion.sync_tray_hover(level_idx + 1, sub_band);
-                    sub_menu = sub_menu.with_hover_motion(sub_pill);
                     let mut sub_scene = sub_menu.scene(&self.style);
                     let (sub_left, sub_top, sub_w, sub_h) = TrayMenu::submenu_layer_rect(
                         parent_rect,
@@ -4580,65 +4543,4 @@ impl ShellGuiState {
         }
         surfaces
     }
-}
-
-fn paint_panel_hover_overlay(
-    scene: &mut Scene,
-    spec: &SurfaceSpec,
-    style: &ThemeStyle,
-    hover_rect: Rect,
-    alpha: f32,
-) {
-    let Some(paint) = scene.paint_scene.as_mut() else {
-        return;
-    };
-    let a = alpha.clamp(0.0, 1.0);
-    if a <= 0.005 || hover_rect.width <= 2.0 || hover_rect.height <= 2.0 {
-        return;
-    }
-    let palette = Palette::from_theme_style(style);
-    let primary = palette.color(kaze_ui::ColorRole::Primary);
-    let clip_rect = match spec.input_rect {
-        Some((ix, iy, iw, ih)) if iw > 2 && ih > 2 => kaze_render::core::Rect::new(
-            ix as f32 + 1.0,
-            iy as f32 + 1.0,
-            (iw as f32 - 2.0).max(1.0),
-            (ih as f32 - 2.0).max(1.0),
-        ),
-        _ => kaze_render::core::Rect::new(
-            1.0,
-            1.0,
-            (spec.width as f32 - 2.0).max(1.0),
-            (spec.height as f32 - 2.0).max(1.0),
-        ),
-    };
-    let radius = (hover_rect.width.min(hover_rect.height) * 0.35).clamp(6.0, 12.0);
-    paint.ops.push(kaze_render::PaintOp::PushClip {
-        rect: clip_rect,
-        radius: 0.0,
-    });
-    paint.ops.push(kaze_render::PaintOp::Rect {
-        rect: kaze_render::core::Rect::new(
-            hover_rect.x,
-            hover_rect.y,
-            hover_rect.width,
-            hover_rect.height,
-        ),
-        style: kaze_render::core::styles::RectStyle {
-            fill: kaze_render::core::styles::FillStyle::Solid(
-                kaze_render::core::styles::ColorF::rgba(primary.r, primary.g, primary.b, 0.08 * a),
-            ),
-            border_color: kaze_render::core::styles::ColorF::rgba(
-                primary.r,
-                primary.g,
-                primary.b,
-                0.32 * a,
-            ),
-            border_width: 1.25,
-            radii: kaze_render::core::styles::Radii::uniform(radius),
-            ..kaze_render::core::styles::RectStyle::default()
-        },
-        transform: kaze_render::core::styles::Mat3::identity(),
-    });
-    paint.ops.push(kaze_render::PaintOp::PopClip);
 }

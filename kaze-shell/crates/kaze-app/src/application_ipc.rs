@@ -1139,6 +1139,16 @@ impl ApplicationIpc {
                                                     .take_screenshot(mode, &request)
                                                     .map(|path| json!({"path": path.display().to_string()}))
                                             }
+                                        } else if request.options.save_only_path.is_none()
+                                            && args.trim().is_empty()
+                                            && ui.is_some()
+                                        {
+                                            match ui.as_deref() {
+                                                Some(host) => host
+                                                    .dispatch_action(name)
+                                                    .map(|_| json!({"message": "screenshot dispatched"})),
+                                                None => Err("UI action requested without a UI delegate".to_owned()),
+                                            }
                                         } else if SCREENSHOT_IN_FLIGHT
                                             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                                             .is_err()

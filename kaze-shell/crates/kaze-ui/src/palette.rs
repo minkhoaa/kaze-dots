@@ -135,7 +135,7 @@ impl Palette {
             outline_variant: RgbaColor::rgba(1.0, 1.0, 1.0, 0.10),
             shadow: RgbaColor::rgba(0.0, 0.0, 0.0, 0.55),
             scrim: RgbaColor::rgb_hex(0x000000),
-            hover: RgbaColor::rgba(1.0, 1.0, 1.0, 0.08),
+            hover: RgbaColor::rgb_hex(0x1c1e22),
             on_hover: RgbaColor::rgb_hex(0xe8edf5),
         }
     }
@@ -253,11 +253,7 @@ impl Palette {
                 base.outline_variant
             },
             error: style.danger,
-            hover: if light {
-                base.hover
-            } else {
-                RgbaColor::rgba(1.0, 1.0, 1.0, 0.08)
-            },
+            hover: if light { base.hover } else { high },
             ..base
         }
     }

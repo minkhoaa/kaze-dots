@@ -1179,6 +1179,9 @@ impl WaylandPresenter {
     pub fn pointer_focus_surface(&self) -> Option<&str> {
         self.state.pointer_focus.as_deref()
     }
+    pub fn keyboard_focus_surface(&self) -> Option<&str> {
+        self.state.keyboard_focus.as_deref()
+    }
     pub fn focused_output_name(&self) -> Option<String> {
         let focus_id = self
             .state

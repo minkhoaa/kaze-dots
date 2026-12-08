@@ -36,35 +36,61 @@ impl ShellGuiState {
             let _ = tx.send(reply);
             return;
         }
-        let Some(img) = frozen else {
-            self.pending_screenshot = Some("region".to_owned());
-            return;
-        };
-        let (ox, oy, ow, oh) = self.output_rect_for_name(
-            self.focused_output.as_deref(),
-            self.monitor_w,
-            self.monitor_h,
-        );
-        let sx = f64::from(img.width()) / f64::from(ow.max(1));
-        let sy = f64::from(img.height()) / f64::from(oh.max(1));
-        let rel_x = f64::from(rect.x - ox).max(0.0);
-        let rel_y = f64::from(rect.y - oy).max(0.0);
-        let x = ((rel_x * sx).floor() as u32).min(img.width().saturating_sub(1));
-        let y = ((rel_y * sy).floor() as u32).min(img.height().saturating_sub(1));
-        let w = ((f64::from(rect.width.max(1)) * sx).round().max(1.0) as u32)
-            .min(img.width().saturating_sub(x));
-        let h = ((f64::from(rect.height.max(1)) * sy).round().max(1.0) as u32)
-            .min(img.height().saturating_sub(y));
-        if w == 0 || h == 0 {
-            return;
-        }
-        let mut cropped_buf = Vec::with_capacity((w as usize) * (h as usize) * 4);
-        for row in y..y + h {
-            for col in x..x + w {
-                cropped_buf.extend_from_slice(&img.get_pixel(col, row).0);
+        let cropped = if let Some(img) = frozen {
+            let (ox, oy, ow, oh) = self.output_rect_for_name(
+                self.focused_output.as_deref(),
+                self.monitor_w,
+                self.monitor_h,
+            );
+            let sx = f64::from(img.width()) / f64::from(ow.max(1));
+            let sy = f64::from(img.height()) / f64::from(oh.max(1));
+            let rel_x = f64::from(rect.x - ox).max(0.0);
+            let rel_y = f64::from(rect.y - oy).max(0.0);
+            let x = ((rel_x * sx).floor() as u32).min(img.width().saturating_sub(1));
+            let y = ((rel_y * sy).floor() as u32).min(img.height().saturating_sub(1));
+            let w = ((f64::from(rect.width.max(1)) * sx).round().max(1.0) as u32)
+                .min(img.width().saturating_sub(x));
+            let h = ((f64::from(rect.height.max(1)) * sy).round().max(1.0) as u32)
+                .min(img.height().saturating_sub(y));
+            if w == 0 || h == 0 {
+                return;
             }
-        }
-        let Some(cropped) = kaze_capture::ScreencopyImage::from_raw(w, h, cropped_buf) else {
+            let mut cropped_buf = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for row in y..y + h {
+                for col in x..x + w {
+                    cropped_buf.extend_from_slice(&img.get_pixel(col, row).0);
+                }
+            }
+            let Some(cropped) = kaze_capture::ScreencopyImage::from_raw(w, h, cropped_buf) else {
+                return;
+            };
+            cropped
+        } else if self.live_mode {
+            match crate::live_features::capture_wayland_image(
+                self.focused_output.as_deref(),
+                Some(rect),
+                self.settings.config.shell.screenshot.show_cursor,
+            ) {
+                Ok(img) => img,
+                Err(_) => {
+                    self.pending_screenshot = Some(format!(
+                        "region {},{} {}x{}",
+                        rect.x,
+                        rect.y,
+                        rect.width.max(1),
+                        rect.height.max(1)
+                    ));
+                    return;
+                }
+            }
+        } else {
+            self.pending_screenshot = Some(format!(
+                "region {},{} {}x{}",
+                rect.x,
+                rect.y,
+                rect.width.max(1),
+                rect.height.max(1)
+            ));
             return;
         };
         match confirm {

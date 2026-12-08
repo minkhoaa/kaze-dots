@@ -307,13 +307,6 @@ impl ShellGuiState {
                             entry.hovered = next_hovered;
                         }
                         let changed = hover_changed || entered || !was_visible;
-                        let hovered_rect = entry.hovered.as_ref().and_then(|(w, s)| {
-                            entry
-                                .hits
-                                .iter()
-                                .find(|h| h.widget == *w && h.sub_item == *s)
-                                .map(|h| h.rect)
-                        });
                         let hovered_tip = entry.hovered.as_ref().and_then(|(w, s)| {
                             entry
                                 .hits
@@ -334,7 +327,6 @@ impl ShellGuiState {
                             self.clear_tooltip();
                         }
                         if changed {
-                            self.motion.notify_bar_hover(hovered_rect);
                             self.mark_dirty(id);
                         }
                         changed
@@ -355,7 +347,6 @@ impl ShellGuiState {
                         }
                         let changed = hover_taken || left;
                         if changed {
-                            self.motion.notify_bar_hover(None);
                             self.mark_dirty(id);
                         }
                         changed

@@ -2867,8 +2867,34 @@ mod tests {
                 .expect("raster");
         assert_eq!(raster.pixel(80, 20).expect("dead zone").alpha(), 0);
         assert!(raster.pixel(150, 20).expect("capsule edge").alpha() > 0);
-        let (hovered, _) = paint_configured_bar_scene_with_resources(
+        let (hovered_default, _) = paint_configured_bar_scene_with_resources(
             &config,
+            (321, 40),
+            &start,
+            &center,
+            &end,
+            &snapshot,
+            &theme,
+            Some(&(2, None)),
+            &configs,
+            &resources,
+        );
+        assert!(!rects(&hovered_default).iter().any(|(r, s)| {
+            r.x == 20.0
+                && r.y == 7.0
+                && r.width == 26.0
+                && r.height == 26.0
+                && s.fill
+                    == FillStyle::Solid(
+                        ControlPalette(&palette)
+                            .color(UiRole::OnSurface)
+                            .with_alpha(HOVER_ALPHA),
+                    )
+        }));
+        let mut hover_config = config.clone();
+        hover_config.hover_highlight = true;
+        let (hovered, _) = paint_configured_bar_scene_with_resources(
+            &hover_config,
             (321, 40),
             &start,
             &center,

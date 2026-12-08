@@ -188,15 +188,121 @@ fn read_pipe_text_bounded(
     result
 }
 
-fn capture_wayland_output_to_file(
+fn parse_hyprctl_active_window_rect(
+    bytes: &[u8],
+) -> Result<kaze_capture::screenshot_geometry::LogicalRect, String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| format!("invalid active window response: {e}"))?;
+    let pos = value
+        .get("at")
+        .and_then(|v| v.as_array())
+        .filter(|v| v.len() == 2)
+        .ok_or_else(|| "active window position unavailable".to_owned())?;
+    let size = value
+        .get("size")
+        .and_then(|v| v.as_array())
+        .filter(|v| v.len() == 2)
+        .ok_or_else(|| "active window size unavailable".to_owned())?;
+    let numbers: Option<Vec<i64>> = pos
+        .iter()
+        .chain(size)
+        .map(serde_json::Value::as_i64)
+        .collect();
+    let n = numbers.ok_or_else(|| "invalid active window geometry".to_owned())?;
+    if n[2] <= 0 || n[3] <= 0 {
+        return Err("active window has empty geometry".to_owned());
+    }
+    Ok(kaze_capture::screenshot_geometry::LogicalRect {
+        x: n[0] as i32,
+        y: n[1] as i32,
+        width: n[2] as i32,
+        height: n[3] as i32,
+    })
+}
+
+fn parse_geometry_rect(spec: &str) -> Option<kaze_capture::screenshot_geometry::LogicalRect> {
+    let mut parts = spec.split_whitespace();
+    let origin = parts.next()?;
+    let dims = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (xs, ys) = origin.split_once(',')?;
+    let (ws, hs) = dims.split_once('x')?;
+    let x = xs.parse::<i32>().ok()?;
+    let y = ys.parse::<i32>().ok()?;
+    let width = ws.parse::<i32>().ok()?;
+    let height = hs.parse::<i32>().ok()?;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(kaze_capture::screenshot_geometry::LogicalRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+fn local_region_for_output(
+    global: kaze_capture::screenshot_geometry::LogicalRect,
+    ox: i32,
+    oy: i32,
+    ow: i32,
+    oh: i32,
+) -> Option<kaze_capture::screenshot_geometry::LogicalRect> {
+    if ow <= 0 || oh <= 0 || global.width <= 0 || global.height <= 0 {
+        return None;
+    }
+    let x0 = (global.x - ox).clamp(0, ow);
+    let y0 = (global.y - oy).clamp(0, oh);
+    let x1 = (global.x.saturating_add(global.width) - ox).clamp(0, ow);
+    let y1 = (global.y.saturating_add(global.height) - oy).clamp(0, oh);
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(kaze_capture::screenshot_geometry::LogicalRect {
+        x: x0,
+        y: y0,
+        width,
+        height,
+    })
+}
+
+fn crop_screencopy_image(
+    img: &kaze_capture::ScreencopyImage,
+    local: kaze_capture::screenshot_geometry::LogicalRect,
+    logical_w: i32,
+    logical_h: i32,
+) -> Option<kaze_capture::ScreencopyImage> {
+    let sx = f64::from(img.width()) / f64::from(logical_w.max(1));
+    let sy = f64::from(img.height()) / f64::from(logical_h.max(1));
+    let x = ((f64::from(local.x.max(0)) * sx).floor() as u32).min(img.width().saturating_sub(1));
+    let y = ((f64::from(local.y.max(0)) * sy).floor() as u32).min(img.height().saturating_sub(1));
+    let w = ((f64::from(local.width.max(1)) * sx).round().max(1.0) as u32)
+        .min(img.width().saturating_sub(x));
+    let h = ((f64::from(local.height.max(1)) * sy).round().max(1.0) as u32)
+        .min(img.height().saturating_sub(y));
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for row in y..y + h {
+        for col in x..x + w {
+            buf.extend_from_slice(&img.get_pixel(col, row).0);
+        }
+    }
+    kaze_capture::ScreencopyImage::from_raw(w, h, buf)
+}
+
+pub(crate) fn capture_wayland_image(
     target_output: Option<&str>,
+    region: Option<kaze_capture::screenshot_geometry::LogicalRect>,
     show_cursor: bool,
-    jpeg: bool,
-    quality: u8,
-    dest: &Path,
-) -> Result<(), String> {
+) -> Result<kaze_capture::ScreencopyImage, String> {
     use kaze_capture::screenshot_capture::{CaptureBackend, ProtocolBackend};
-    use kaze_capture::screenshot_image::{encode, ScreenshotFormat};
     use kaze_capture::wayland_capture::WaylandCaptureConnection;
     use kaze_wayland::core_wl::wayland_connection::{ConnectionPurpose, WaylandConnection};
     use kaze_wayland::shell_wl::state::ShellWayland;
@@ -205,8 +311,11 @@ fn capture_wayland_output_to_file(
     let mut core = WaylandConnection::new(ConnectionPurpose::Primary);
     core.connect().map_err(|err| err.to_string())?;
     let _ = core.roundtrip();
-    let shell = ShellWayland::new(&core, CompositorKind::Hyprland)
+    let mut shell = ShellWayland::new(&core, CompositorKind::Hyprland)
         .ok_or_else(|| "wayland shell globals unavailable".to_owned())?;
+    shell.synchronize(&mut core);
+    let _ = core.roundtrip();
+    let _ = shell.dispatch_pending();
     let conn = WaylandCaptureConnection::new(&core, &shell.state).map_err(|err| err.to_string())?;
     let mut backend = ProtocolBackend { connection: conn };
     if !backend.available() {
@@ -218,15 +327,80 @@ fn capture_wayland_output_to_file(
             .iter()
             .find(|out| out.connector_name == selector || out.description == selector)
             .ok_or_else(|| format!("unknown output: {selector}"))?
+    } else if let Some(rect) = region {
+        let cx = rect.x.saturating_add(rect.width / 2);
+        let cy = rect.y.saturating_add(rect.height / 2);
+        outputs
+            .iter()
+            .find(|out| {
+                let ow = if out.logical_width > 0 {
+                    out.logical_width
+                } else {
+                    out.width
+                };
+                let oh = if out.logical_height > 0 {
+                    out.logical_height
+                } else {
+                    out.height
+                };
+                cx >= out.logical_x
+                    && cy >= out.logical_y
+                    && cx < out.logical_x.saturating_add(ow)
+                    && cy < out.logical_y.saturating_add(oh)
+            })
+            .or_else(|| outputs.first())
+            .ok_or_else(|| "no Wayland outputs available".to_owned())?
     } else {
         outputs
             .first()
             .ok_or_else(|| "no Wayland outputs available".to_owned())?
     };
+    let out_w = if chosen.logical_width > 0 {
+        chosen.logical_width
+    } else {
+        chosen.width.max(1)
+    };
+    let out_h = if chosen.logical_height > 0 {
+        chosen.logical_height
+    } else {
+        chosen.height.max(1)
+    };
+    let local_region = match region {
+        Some(rect) => Some(
+            local_region_for_output(rect, chosen.logical_x, chosen.logical_y, out_w, out_h)
+                .ok_or_else(|| "capture region outside output bounds".to_owned())?,
+        ),
+        None => None,
+    };
     let deadline = Instant::now() + Duration::from_secs(3);
-    let img = backend
-        .output_frame(chosen.id, None, show_cursor, deadline)
-        .map_err(|err| err.to_string())?;
+    match backend.output_frame(chosen.id, local_region, show_cursor, deadline) {
+        Ok(img) => Ok(img),
+        Err(err) => {
+            if let Some(local) = local_region {
+                let fallback_deadline = Instant::now() + Duration::from_secs(3);
+                let full = backend
+                    .output_frame(chosen.id, None, show_cursor, fallback_deadline)
+                    .map_err(|fallback_err| fallback_err.to_string())?;
+                crop_screencopy_image(&full, local, out_w, out_h)
+                    .ok_or_else(|| "failed to crop captured output frame".to_owned())
+            } else {
+                Err(err.to_string())
+            }
+        }
+    }
+}
+
+fn capture_wayland_output_to_file(
+    target_output: Option<&str>,
+    region: Option<kaze_capture::screenshot_geometry::LogicalRect>,
+    show_cursor: bool,
+    jpeg: bool,
+    quality: u8,
+    dest: &Path,
+) -> Result<(), String> {
+    use kaze_capture::screenshot_image::{encode, ScreenshotFormat};
+
+    let img = capture_wayland_image(target_output, region, show_cursor)?;
     let format = if jpeg {
         ScreenshotFormat::Jpeg
     } else {
@@ -236,6 +410,55 @@ fn capture_wayland_output_to_file(
     encode(&img, format, quality, &mut encoded).map_err(|err| err.to_string())?;
     fs::write(dest, &encoded).map_err(|err| err.to_string())?;
     Ok(())
+}
+
+fn finalize_captured_file(
+    capture_path: PathBuf,
+    options: &kaze_capture::screenshot_service::OutputOptions,
+    jpeg: bool,
+) -> PathBuf {
+    let need_bytes = options.copy_to_clipboard
+        || (options.pipe_to_command && !options.pipe_command.trim().is_empty());
+    if need_bytes {
+        if let Ok(bytes) = fs::read(&capture_path) {
+            if options.copy_to_clipboard {
+                let mime = if jpeg { "image/jpeg" } else { "image/png" };
+                if let Ok(mut child) = Command::new("wl-copy")
+                    .args(["--type", mime])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        let _ = stdin.write_all(&bytes);
+                    }
+                    let _ = child.wait();
+                }
+            }
+            if options.pipe_to_command && !options.pipe_command.trim().is_empty() {
+                if let Ok(mut child) = Command::new("/bin/sh")
+                    .args(["-c", &options.pipe_command])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        let _ = stdin.write_all(&bytes);
+                    }
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+    if !options.save_to_file && options.save_only_path.is_none() {
+        let _ = fs::remove_file(&capture_path);
+        return PathBuf::new();
+    }
+    capture_path
 }
 
 pub(crate) fn command_output_bounded(
@@ -2367,59 +2590,20 @@ impl LiveFeatures {
         };
         let mut grim_geometry: Option<String> = None;
         let mut grim_output: Option<String> = None;
+        let mut wayland_error: Option<String> = None;
         let target_arg = request.target.trim();
-        if mode == "fullscreen"
-            && target_arg != "pick"
-            && target_arg != "all"
-            && capture_wayland_output_to_file(
+        if mode == "fullscreen" && target_arg != "pick" && target_arg != "all" {
+            match capture_wayland_output_to_file(
                 (!target_arg.is_empty()).then_some(target_arg),
+                None,
                 options.show_cursor,
                 jpeg,
                 quality,
                 &capture_path,
-            )
-            .is_ok()
-        {
-            let need_bytes = options.copy_to_clipboard
-                || (options.pipe_to_command && !options.pipe_command.trim().is_empty());
-            if need_bytes {
-                use std::io::Write;
-                if let Ok(bytes) = fs::read(&capture_path) {
-                    if options.copy_to_clipboard {
-                        let mime = if jpeg { "image/jpeg" } else { "image/png" };
-                        if let Ok(mut child) = Command::new("wl-copy")
-                            .args(["--type", mime])
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                        {
-                            if let Some(mut stdin) = child.stdin.take() {
-                                let _ = stdin.write_all(&bytes);
-                            }
-                            let _ = child.wait();
-                        }
-                    }
-                    if options.pipe_to_command && !options.pipe_command.trim().is_empty() {
-                        if let Ok(mut child) = Command::new("sh")
-                            .args(["-c", &options.pipe_command])
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn()
-                        {
-                            if let Some(mut stdin) = child.stdin.take() {
-                                let _ = stdin.write_all(&bytes);
-                            }
-                            let _ = child.wait();
-                        }
-                    }
-                }
+            ) {
+                Ok(()) => return Ok(finalize_captured_file(capture_path, options, jpeg)),
+                Err(err) => wayland_error = Some(err),
             }
-            if !options.save_to_file {
-                let _ = fs::remove_file(&capture_path);
-            }
-            return Ok(capture_path);
         }
         match mode {
             "fullscreen" => {
@@ -2437,16 +2621,51 @@ impl LiveFeatures {
                 }
             }
             "region" => {
-                if !target_arg.is_empty() {
+                if let Some(rect) = parse_geometry_rect(target_arg) {
+                    match capture_wayland_output_to_file(
+                        None,
+                        Some(rect),
+                        options.show_cursor,
+                        jpeg,
+                        quality,
+                        &capture_path,
+                    ) {
+                        Ok(()) => return Ok(finalize_captured_file(capture_path, options, jpeg)),
+                        Err(err) => {
+                            wayland_error = Some(err);
+                            grim_geometry = Some(format!(
+                                "{},{} {}x{}",
+                                rect.x, rect.y, rect.width, rect.height
+                            ));
+                        }
+                    }
+                } else if !target_arg.is_empty() {
                     return Err("screenshot-region does not accept a positional target".into());
+                } else {
+                    let geometry =
+                        command_output_bounded(&mut Command::new("slurp"), Duration::from_secs(30))
+                            .map_err(|e| format!("slurp unavailable or timed out: {e}"))?;
+                    if !geometry.status.success() {
+                        return Err("slurp did not select a region".into());
+                    }
+                    let geom_str = String::from_utf8_lossy(&geometry.stdout).trim().to_owned();
+                    if let Some(rect) = parse_geometry_rect(&geom_str) {
+                        match capture_wayland_output_to_file(
+                            None,
+                            Some(rect),
+                            options.show_cursor,
+                            jpeg,
+                            quality,
+                            &capture_path,
+                        ) {
+                            Ok(()) => {
+                                return Ok(finalize_captured_file(capture_path, options, jpeg))
+                            }
+                            Err(err) => wayland_error = Some(err),
+                        }
+                    }
+                    grim_geometry = Some(geom_str);
                 }
-                let geometry =
-                    command_output_bounded(&mut Command::new("slurp"), Duration::from_secs(30))
-                        .map_err(|e| format!("slurp unavailable or timed out: {e}"))?;
-                if !geometry.status.success() {
-                    return Err("slurp did not select a region".into());
-                }
-                grim_geometry = Some(String::from_utf8_lossy(&geometry.stdout).trim().to_owned());
             }
             "window" => {
                 if !target_arg.is_empty() {
@@ -2460,25 +2679,22 @@ impl LiveFeatures {
                 if !active.status.success() {
                     return Err("hyprctl could not query the active window".into());
                 }
-                let value: serde_json::Value = serde_json::from_slice(&active.stdout)
-                    .map_err(|e| format!("invalid active window response: {e}"))?;
-                let pos = value
-                    .get("at")
-                    .and_then(|v| v.as_array())
-                    .filter(|v| v.len() == 2)
-                    .ok_or("active window position unavailable")?;
-                let size = value
-                    .get("size")
-                    .and_then(|v| v.as_array())
-                    .filter(|v| v.len() == 2)
-                    .ok_or("active window size unavailable")?;
-                let numbers: Option<Vec<i64>> = pos
-                    .iter()
-                    .chain(size)
-                    .map(serde_json::Value::as_i64)
-                    .collect();
-                let n = numbers.ok_or("invalid active window geometry")?;
-                grim_geometry = Some(format!("{},{} {}x{}", n[0], n[1], n[2], n[3]));
+                let win_rect = parse_hyprctl_active_window_rect(&active.stdout)?;
+                match capture_wayland_output_to_file(
+                    None,
+                    Some(win_rect),
+                    options.show_cursor,
+                    jpeg,
+                    quality,
+                    &capture_path,
+                ) {
+                    Ok(()) => return Ok(finalize_captured_file(capture_path, options, jpeg)),
+                    Err(err) => wayland_error = Some(err),
+                }
+                grim_geometry = Some(format!(
+                    "{},{} {}x{}",
+                    win_rect.x, win_rect.y, win_rect.width, win_rect.height
+                ));
             }
             _ => return Err("unsupported screenshot request".into()),
         }
@@ -2496,8 +2712,14 @@ impl LiveFeatures {
             command.args(["-g", geom]);
         }
         command.arg(&capture_path);
-        let output = command_output_bounded(&mut command, Duration::from_secs(30))
-            .map_err(|e| format!("grim unavailable or timed out: {e}"))?;
+        let output =
+            command_output_bounded(&mut command, Duration::from_secs(30)).map_err(|e| {
+                if let Some(wl) = wayland_error.as_deref() {
+                    format!("wayland screencopy failed ({wl}); grim fallback unavailable: {e}")
+                } else {
+                    format!("grim unavailable or timed out: {e}")
+                }
+            })?;
         if !output.status.success() {
             if !options.save_to_file {
                 let _ = fs::remove_file(&capture_path);
@@ -2510,48 +2732,7 @@ impl LiveFeatures {
         if !capture_path.is_file() {
             return Err("grim reported success but did not write a screenshot".into());
         }
-        let need_bytes = options.copy_to_clipboard
-            || (options.pipe_to_command && !options.pipe_command.trim().is_empty());
-        if need_bytes {
-            if let Ok(bytes) = fs::read(&capture_path) {
-                if options.copy_to_clipboard {
-                    let mime = if jpeg { "image/jpeg" } else { "image/png" };
-                    if let Ok(mut child) = Command::new("wl-copy")
-                        .args(["--type", mime])
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            use std::io::Write;
-                            let _ = stdin.write_all(&bytes);
-                        }
-                        let _ = child.wait();
-                    }
-                }
-                if options.pipe_to_command && !options.pipe_command.trim().is_empty() {
-                    if let Ok(mut child) = Command::new("/bin/sh")
-                        .args(["-c", &options.pipe_command])
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            use std::io::Write;
-                            let _ = stdin.write_all(&bytes);
-                        }
-                        let _ = child.wait();
-                    }
-                }
-            }
-        }
-        if !options.save_to_file {
-            let _ = fs::remove_file(&capture_path);
-            return Ok(PathBuf::new());
-        }
-        Ok(capture_path)
+        Ok(finalize_captured_file(capture_path, options, jpeg))
     }
 
     pub fn resolve_theme_style(config: &PublicConfig) -> ThemeStyle {
@@ -4925,7 +5106,10 @@ mod tests {
     fn screenshot_failure_reports_missing_grim_and_creates_output_dir() -> std::io::Result<()> {
         let directory = tempfile::tempdir()?;
         let output = directory.path().join("screenshots");
-        let _env = EnvVarGuard::set(&[("PATH", Some(directory.path().as_os_str()))]);
+        let _env = EnvVarGuard::set(&[
+            ("PATH", Some(directory.path().as_os_str())),
+            ("WAYLAND_DISPLAY", None),
+        ]);
         let request = ScreenshotIpcRequest {
             options: OutputOptions {
                 directory: output.clone(),
@@ -5240,5 +5424,30 @@ mod tests {
         let mut slow = spawn("sleep 5");
         assert_eq!(super::read_pipe_text_bounded(&mut slow, 64, 80), None);
         assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn parse_active_window_and_local_region_geometry() {
+        let raw = br#"{"at":[1950,40],"size":[800,600]}"#;
+        let rect = super::parse_hyprctl_active_window_rect(raw).expect("valid activewindow json");
+        assert_eq!(rect.x, 1950);
+        assert_eq!(rect.y, 40);
+        assert_eq!(rect.width, 800);
+        assert_eq!(rect.height, 600);
+
+        let local = super::local_region_for_output(rect, 1920, 0, 1920, 1080)
+            .expect("region inside second monitor");
+        assert_eq!(local.x, 30);
+        assert_eq!(local.y, 40);
+        assert_eq!(local.width, 800);
+        assert_eq!(local.height, 600);
+
+        let parsed = super::parse_geometry_rect("10,20 300x200").expect("valid geometry");
+        assert_eq!(parsed.x, 10);
+        assert_eq!(parsed.y, 20);
+        assert_eq!(parsed.width, 300);
+        assert_eq!(parsed.height, 200);
+        assert!(super::parse_geometry_rect("10,20 0x200").is_none());
+        assert!(super::parse_geometry_rect("invalid").is_none());
     }
 }

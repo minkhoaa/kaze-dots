@@ -458,7 +458,7 @@ config_struct! {
         widget_capsule_border: CapsuleBorder,
         #[serde(rename = "capsule_border_width")]
         widget_capsule_border_width: f32 = BORDER_WIDTH,
-        hover_highlight: bool = true,
+        hover_highlight: bool = false,
         show_tooltip: bool = true,
         dead_zone: BarDeadZoneConfig,
         #[serde(rename = "monitor", with = "named_map", skip_serializing_if = "Vec::is_empty")]
@@ -599,7 +599,7 @@ config_struct! {
         padding: f32 = BAR_CAPSULE_PADDING,
         radius: Option<f32>,
         opacity: f32 = 1.0,
-        hover_highlight: bool = true,
+        hover_highlight: bool = false,
         accordion: bool,
         accordion_direction: BarAccordionDirection,
         accordion_duration_ms: Option<f32>,
