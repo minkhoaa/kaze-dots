@@ -806,6 +806,24 @@ pub(super) fn layout_state_path() -> Option<PathBuf> {
 
 pub(super) fn load_layout_state_preset() -> Option<String> {
     let path = layout_state_path()?;
+    let state_mtime = std::fs::metadata(&path).ok()?.modified().ok();
+    let cfg_path = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+        .map(|base| base.join("kaze-shell/config.toml"));
+    if let (Some(state_ts), Some(cfg_ts)) = (
+        state_mtime,
+        cfg_path.and_then(|p| std::fs::metadata(p).ok()?.modified().ok()),
+    ) {
+        if cfg_ts > state_ts {
+            return None;
+        }
+    }
     let raw = std::fs::read_to_string(path).ok()?;
     for line in raw.lines() {
         let trimmed = line.trim();

@@ -21,7 +21,21 @@ pub fn create_widget(
     let widget_type = config
         .map(|entry| entry.r#type.as_str())
         .filter(|value| !value.is_empty())
-        .unwrap_or(name);
+        .unwrap_or(match name {
+            "ws" => "workspaces",
+            "vclock" | "hclock" | "island_clock" | "clock_minimal" => "clock",
+            "net" => "network",
+            "vol" => "volume",
+            "bat" => "battery",
+            "cc" => "control-center",
+            "notif" => "notifications",
+            "sys" => "sysmon",
+            "kb" => "keyboard_layout",
+            "bt" => "bluetooth",
+            "pwr" => "power_profile",
+            "display" => "custom_button",
+            other => other,
+        });
     create_shell_widget(name, widget_type, bar, config)
         .or_else(|| create_system_widget(name, widget_type, bar, config))
         .or_else(|| create_rich_widget(name, widget_type, bar, config))
@@ -101,5 +115,34 @@ mod tests {
         };
         let scene = bar.scene(&crate::widget::BarSnapshot::default(), &style);
         assert_eq!((scene.width, scene.height), (1920, 38));
+    }
+
+    #[test]
+    fn short_widget_aliases_build_without_explicit_widget_type() {
+        let bar_cfg = BarConfig {
+            position: "left".into(),
+            thickness: 42,
+            start_widgets: vec!["launcher".into(), "ws".into()],
+            center_widgets: vec!["vclock".into()],
+            end_widgets: vec![
+                "tray".into(),
+                "display".into(),
+                "net".into(),
+                "vol".into(),
+                "bat".into(),
+                "notifications".into(),
+                "control-center".into(),
+                "session".into(),
+            ],
+            ..BarConfig::default()
+        };
+        let mut widgets = BTreeMap::new();
+        widgets.insert("ws".into(), WidgetConfig::default());
+        let bar = build_configured_bar(&bar_cfg, &widgets, 42, 1080);
+        assert_eq!(bar.start.len(), 2);
+        assert_eq!(bar.start[1].widget_type(), "workspaces");
+        assert_eq!(bar.center.len(), 1);
+        assert_eq!(bar.center[0].widget_type(), "clock");
+        assert_eq!(bar.end.len(), 8);
     }
 }

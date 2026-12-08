@@ -332,8 +332,9 @@ M.PRESETS = {
             values = { enabled = false },
         },
         widget_ws = {
-            order = { "style", "show_labels", "active_pill_size", "capsule_radius", "focused_color", "occupied_color", "empty_color" },
+            order = { "type", "style", "show_labels", "active_pill_size", "capsule_radius", "focused_color", "occupied_color", "empty_color" },
             values = {
+                type = "workspaces",
                 style = "regular",
                 show_labels = true,
                 active_pill_size = 1.0,
@@ -2776,6 +2777,14 @@ function M.apply(style_name, opts)
 
     if remove_backup then
         os.remove(backup_path)
+    end
+
+    if not opts.config_path then
+        local state_base = os.getenv("XDG_STATE_HOME")
+        if not state_base or state_base == "" then
+            state_base = fs.home() .. "/.local/state"
+        end
+        os.remove(state_base .. "/kaze/layout-state.toml")
     end
 
     local theme_changed = not themes_equal(M.extract_theme(src_text), M.extract_theme(rendered))
